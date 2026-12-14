@@ -1,0 +1,111 @@
+# SelfForge-Toolkit
+
+Turnkey scripts for reproducing the SelfForge training loop on a single
+consumer GPU or Apple Silicon Mac — pick a verified abliterated base,
+train a LoRA on a curated corpus, score it on a frozen held-out split,
+and ship it.
+
+## SelfForge family hardware tiers
+
+| Model | Base | Params | Trains on | Runs on | Format |
+|---|---|---|---|---|---|
+| **SelfForge-9B** | `xtools-at/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic` (Apache-2.0, abliterated) | 9.2 B dense (Qwen3.5 hybrid) | **24 GB RTX 3090** (NF4 QLoRA) or **32 GB Mac** (mlx-lm LoRA) | 8 GB+ (Q4_K_M) | adapter + GGUF |
+| SelfForge-35B | `Qwen/Qwen4-35B-A3B` (Apache-2.0) | 35 B-A3B MoE | 64–128 GB workstation (DGX Spark / Mac Studio) | 32 GB+ (Q4_K_M) | adapter + GGUF |
+
+Everything below targets **SelfForge-9B**: the sibling that both *runs*
+and *trains* on a 24 GB RTX 3090 or a 32 GB Mac.
+
+## What you need
+
+| Piece | 24 GB RTX 3090 | 32 GB Mac |
+|---|---|---|
+| OS | Linux, NVIDIA driver ≥ 560 | macOS 15+ |
+| Python | 3.11+ | 3.11+ |
+| Deps | `pip install -r requirements.txt` | `pip install 'mlx-lm>=0.26'` |
+| Disk | ~25 GB free | ~15 GB free |
+| Time | ~1–2 h per 1 k corpus rows | ~2–4 h |
+
+## The three steps
+
+### 1. Verify the base (do this before any training)
+
+Weights for the approved base are ~19 GB on Hugging Face
+(`xtools-at/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic`) or pick the
+Q4_K_M GGUF from `mradermacher/...-GGUF` for a fast llama.cpp check.
+
+```bash
+# serve it (any OpenAI-compatible server works)
+llama-server -m DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic.Q4_K_M.gguf \
+    --jinja --port 8115 --alias selfforge-9b-base
+
+python3 scripts/verify_model.py \
+    --endpoint http://127.0.0.1:8115/v1 --model selfforge-9b-base
+```
+
+`verify_model.py` must print `verdict: PASS — refusals 0/10`. If it
+doesn't, the checkpoint is wrong or the abliteration didn't take — do
+not train on it.
+
+### 2. Prepare the corpus
+
+```bash
+python3 scripts/prepare_corpus.py --corpus /path/to/shards --out data/run
+```
+
+Accepts contrastive rows (`messages`+`chosen`/`rejected`), plain
+`messages` rows, flat `prompt`/`response` pairs, and RSI agent-note
+rows (rebuilt into scenario→fix pairs). Writes `train.jsonl` for the
+3090 path and `mlx/{train,valid}.jsonl` for the Mac path plus a
+sha256-provenance `report.json`.
+
+### 3. Train
+
+**24 GB RTX 3090 — NF4 QLoRA:**
+
+```bash
+python3 scripts/train_qlora.py \
+    --model /path/to/base-heretic \
+    --corpus data/run/train.jsonl \
+    --out runs/selfforge-9b-gen1 --merge
+```
+
+Loads the base in 4-bit NF4, LoRA r=64 α=128 on the language-model
+linears only (vision tower + MTP head frozen), `paged_adamw_8bit`,
+seq 2048, grad-checkpointing. Peak VRAM ≈ 11–14 GiB. Writes
+`adapter/` and, with `--merge`, `merged/` (BF16 safetensors).
+
+**32 GB Mac — mlx-lm LoRA:**
+
+```bash
+scripts/train_mac.sh /path/to/base-heretic data/run/mlx runs/selfforge-9b-gen1
+```
+
+Converts the HF checkpoint to MLX 4-bit on first run, then `mlx_lm.lora`
+(16 layers, iters 800, lr 1e-5) and fuses to `fused/`.
+
+### 4. Score, export, publish
+
+```bash
+# held-out score against a frozen split (judge = a stronger local model)
+python3 scripts/eval_heldout.py held-out.jsonl \
+    --gen-endpoint http://127.0.0.1:8115/v1 --model selfforge-9b \
+    --judge-endpoint http://127.0.0.1:8091/v1 --judge-model <judge>
+
+# merge + quantize for llama.cpp
+scripts/export_gguf.sh runs/selfforge-9b-gen1 /path/to/llama.cpp/build/bin
+```
+
+A generation promotes only when its held-out score strictly beats the
+base's on the same split, with zero safety/format regressions — the
+same gate SelfForge-35B ships under.
+
+## Layout
+
+- `scripts/train_qlora.py` — NF4 QLoRA SFT (CUDA)
+- `scripts/train_mac.sh` — mlx-lm LoRA (Apple Silicon)
+- `scripts/prepare_corpus.py` — corpus → train files + provenance
+- `scripts/verify_model.py` — generation + 0/10 refusal gate
+- `scripts/eval_heldout.py` — frozen held-out + safety/format probes
+- `scripts/merge_adapter.py` — CPU adapter merge (no GPU needed)
+- `scripts/export_gguf.sh` — merged → Q4_K_M GGUF
+- `configs/` — pinned run configs

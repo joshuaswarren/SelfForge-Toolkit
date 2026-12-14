@@ -1,0 +1,14 @@
+# 24 GB RTX 3090 path (CUDA, bitsandbytes NF4 QLoRA)
+# Python 3.11+; a CUDA-capable torch wheel for your driver.
+# transformers >= 5.5 is required for native qwen3_5 support
+# (hybrid attention + gated delta-net, no remote code).
+# Optional speed: flash-linear-attention + causal-conv1d for the
+# delta-net fast path (torch fallback works without them).
+torch>=2.6
+transformers>=5.5.0
+peft>=0.17
+trl>=0.21
+bitsandbytes>=0.45
+datasets>=3.0
+accelerate>=1.4
+safetensors>=0.5

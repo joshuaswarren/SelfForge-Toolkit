@@ -1,0 +1,13 @@
+# SelfForge-9B reference run — 24 GB RTX 3090
+model: /path/to/base-heretic           # xtools-at/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic
+corpus: data/run/train.jsonl
+seq_len: 2048
+epochs: 2
+lr: 1e-4
+lora_r: 64
+lora_alpha: 128
+batch: 1
+grad_accum: 8
+optim: paged_adamw_8bit
+quant: nf4-double
+seed: 10815

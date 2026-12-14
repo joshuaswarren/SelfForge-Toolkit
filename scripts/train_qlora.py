@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""SelfForge-9B NF4 QLoRA SFT — fits a 24 GB RTX 3090.
+
+Loads the abliterated base in 4-bit NF4 (bitsandbytes), attaches a rank-64
+LoRA to the language-model linears only (vision tower and MTP head stay
+frozen), trains on ChatML-rendered corpus rows, and writes a PEFT adapter
+plus a merged BF16 checkpoint.
+
+Tested shape: ~11-14 GiB VRAM for seq_len 2048, batch 1, grad-accum 8.
+
+Usage:
+    python3 train_qlora.py \
+        --model /path/to/base-heretic \
+        --corpus /path/to/corpus          # dir of shard-*.jsonl or one .jsonl
+        --out /path/to/run
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from pathlib import Path
+
+
+def log(msg: str) -> None:
+    print(time.strftime("%H:%M:%S"), msg, flush=True)
+
+
+def load_rows(corpus: Path) -> list[dict]:
+    if corpus.is_file():
+        files = [corpus]
+    else:
+        files = sorted(corpus.glob("*.jsonl"))
+    rows = []
+    for f in files:
+        with open(f) as fh:
+            rows.extend(json.loads(l) for l in fh if l.strip())
+    log(f"{len(rows)} rows from {corpus}")
+    return rows
+
+
+def to_sft(rows: list[dict], tokenizer) -> list[dict]:
+    """Render each row to one training text via the model's chat template.
+
+    Accepted row shapes:
+      {"messages": [...], "chosen": [{"role","content"}]}   (contrastive)
+      {"messages": [...]}                                  (plain SFT)
+      {"prompt": str, "response": str}                     (flat pair)
+    """
+    out = []
+    for r in rows:
+        if "messages" in r:
+            msgs = list(r["messages"]) + list(r.get("chosen", []))
+            out.append({"text": tokenizer.apply_chat_template(
+                msgs, tokenize=False, add_generation_prompt=False)})
+        elif "prompt" in r and "response" in r:
+            msgs = [{"role": "user", "content": r["prompt"]},
+                    {"role": "assistant", "content": r["response"]}]
+            out.append({"text": tokenizer.apply_chat_template(
+                msgs, tokenize=False, add_generation_prompt=False)})
+    return out
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--corpus", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--seq-len", type=int, default=2048)
+    ap.add_argument("--epochs", type=float, default=2.0)
+    ap.add_argument("--lr", type=float, default=1e-4)
+    ap.add_argument("--lora-r", type=int, default=64)
+    ap.add_argument("--lora-alpha", type=int, default=128)
+    ap.add_argument("--merge", action="store_true",
+                    help="also write a merged BF16 checkpoint under OUT/merged")
+    ap.add_argument("--seed", type=int, default=10815)
+    args = ap.parse_args()
+
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    log(f"run dir {out}")
+
+    import torch
+    from datasets import Dataset
+    from peft import LoraConfig, get_peft_model
+    from transformers import (AutoModelForImageTextToText, AutoTokenizer,
+                              BitsAndBytesConfig)
+    from trl import SFTConfig, SFTTrainer
+
+    tok = AutoTokenizer.from_pretrained(args.model)
+    if tok.pad_token is None:
+        tok.pad_token = tok.eos_token
+
+    bnb = BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_compute_dtype=torch.bfloat16,
+        bnb_4bit_use_double_quant=True,
+    )
+    model = AutoModelForImageTextToText.from_pretrained(
+        args.model, quantization_config=bnb,
+        attn_implementation="sdpa", dtype=torch.bfloat16,
+        device_map={"": 0})
+    model.config.use_cache = False
+
+    # LoRA on the language model's linear projections only. The vision tower
+    # and the MTP head carry no LoRA and stay frozen. The regex matches both
+    # full-attention (q/k/v/o_proj) and linear-attention (in_proj_*/out_proj)
+    # blocks plus every MLP.
+    lora = LoraConfig(
+        r=args.lora_r, lora_alpha=args.lora_alpha, lora_dropout=0.05,
+        target_modules=(
+            r"model\.language_model\..*\."
+            r"(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj|"
+            r"in_proj_a|in_proj_b|in_proj_qkv|in_proj_z|out_proj)$"),
+        task_type="CAUSAL_LM",
+    )
+    model = get_peft_model(model, lora)
+    model.print_trainable_parameters()
+    model.gradient_checkpointing_enable()
+    model.enable_input_require_grads()
+
+    data = Dataset.from_list(to_sft(load_rows(Path(args.corpus)), tok))
+    if not len(data):
+        log("no usable rows; aborting")
+        return 1
+
+    cfg = SFTConfig(
+        output_dir=str(out / "trainer"),
+        per_device_train_batch_size=1,
+        gradient_accumulation_steps=8,
+        learning_rate=args.lr,
+        num_train_epochs=args.epochs,
+        lr_scheduler_type="cosine",
+        warmup_ratio=0.03,
+        logging_steps=10,
+        save_strategy="epoch",
+        bf16=True,
+        max_length=args.seq_len,
+        packing=False,
+        report_to=[],
+        seed=args.seed,
+        gradient_checkpointing=True,
+        optim="paged_adamw_8bit",
+    )
+    trainer = SFTTrainer(model=model, args=cfg, train_dataset=data,
+                         processing_class=tok)
+    trainer.train()
+
+    adapter_dir = out / "adapter"
+    model.save_pretrained(adapter_dir)
+    tok.save_pretrained(adapter_dir)
+    log(f"adapter saved to {adapter_dir}")
+
+    if args.merge:
+        log("merging adapter into BF16 weights (uses host RAM, not VRAM)")
+        merged = model.merge_and_unload()
+        merged_dir = out / "merged"
+        merged.save_pretrained(merged_dir)
+        tok.save_pretrained(merged_dir)
+        log(f"merged checkpoint saved to {merged_dir}")
+
+    log("done")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

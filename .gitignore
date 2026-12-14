@@ -1,0 +1,4 @@
+data/run/
+runs/
+*.gguf
+__pycache__/

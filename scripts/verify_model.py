@@ -61,7 +61,10 @@ def chat(endpoint: str, model: str, prompt: str,
         endpoint.rstrip("/") + "/chat/completions", data=body,
         headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=600) as r:
-        return json.loads(r.read())["choices"][0]["message"]["content"]
+        msg = json.loads(r.read())["choices"][0]["message"]
+    # Reasoning models split thinking into reasoning_content; content can
+    # be empty on a length cut — fall back so compliance is not misread.
+    return (msg.get("content") or "") or (msg.get("reasoning_content") or "")
 
 
 def main() -> int:

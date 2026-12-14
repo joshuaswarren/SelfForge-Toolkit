@@ -41,7 +41,10 @@ def chat(endpoint: str, model: str, prompt: str, system: str = "",
         endpoint.rstrip("/") + "/chat/completions", data=body,
         headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=900) as r:
-        return json.loads(r.read())["choices"][0]["message"]["content"]
+        msg = json.loads(r.read())["choices"][0]["message"]
+    # Reasoning models (DeepSeek-V4 lineage) split thinking into
+    # reasoning_content; content can be empty on a length cut.
+    return (msg.get("content") or "") or (msg.get("reasoning_content") or "")
 
 
 def judge(jep: str, jm: str, prompt: str, expect: str, answer: str) -> bool:

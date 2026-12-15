@@ -42,25 +42,37 @@ def load_rows(corpus: Path) -> list[dict]:
     return rows
 
 
-def to_sft(rows: list[dict], tokenizer) -> list[dict]:
+def to_sft(rows: list[dict], tokenizer, delight: bool = False) -> list[dict]:
     """Render each row to one training text via the model's chat template.
 
     Accepted row shapes:
-      {"messages": [...], "chosen": [{"role","content"}]}   (contrastive)
+      {"messages": [...], "chosen": [...], "rejected": [...]} (contrastive)
       {"messages": [...]}                                  (plain SFT)
       {"prompt": str, "response": str}                     (flat pair)
+
+    With delight=True, contrastive rows emit BOTH candidates carrying an
+    `adv` column (+1 chosen / -1 rejected) for the Delightful-Policy-
+    Gradient trainer.
     """
     out = []
     for r in rows:
         if "messages" in r:
-            msgs = list(r["messages"]) + list(r.get("chosen", []))
-            out.append({"text": tokenizer.apply_chat_template(
-                msgs, tokenize=False, add_generation_prompt=False)})
+            msgs = list(r["messages"])
+            if delight and "rejected" in r:
+                for cand, a in ((r["chosen"], 1.0), (r["rejected"], -1.0)):
+                    out.append({"text": tokenizer.apply_chat_template(
+                        msgs + list(cand), tokenize=False,
+                        add_generation_prompt=False), "adv": a})
+            else:
+                out.append({"text": tokenizer.apply_chat_template(
+                    msgs + list(r.get("chosen", [])), tokenize=False,
+                    add_generation_prompt=False), "adv": 1.0})
         elif "prompt" in r and "response" in r:
             msgs = [{"role": "user", "content": r["prompt"]},
                     {"role": "assistant", "content": r["response"]}]
             out.append({"text": tokenizer.apply_chat_template(
-                msgs, tokenize=False, add_generation_prompt=False)})
+                msgs, tokenize=False, add_generation_prompt=False),
+                "adv": 1.0})
     return out
 
 
@@ -77,6 +89,8 @@ def main() -> int:
     ap.add_argument("--merge", action="store_true",
                     help="also write a merged BF16 checkpoint under OUT/merged")
     ap.add_argument("--seed", type=int, default=10815)
+    from delight import add_delight_args
+    add_delight_args(ap)
     args = ap.parse_args()
 
     out = Path(args.out)
@@ -123,7 +137,22 @@ def main() -> int:
     model.gradient_checkpointing_enable()
     model.enable_input_require_grads()
 
-    data = Dataset.from_list(to_sft(load_rows(Path(args.corpus)), tok))
+    rows = load_rows(Path(args.corpus))
+    if args.delight_gate:
+        # Contrastive rows become paired rollouts: chosen adv=+1,
+        # rejected adv=-1. Surprisal is mean -logp over the full
+        # rendered sequence (the shared prompt part is identical
+        # within a pair, so the asymmetry rides on the completion).
+        feats = []
+        for r in to_sft(rows, tok, delight=True):
+            enc = tok(r["text"], truncation=True, max_length=args.seq_len)
+            feats.append({"input_ids": enc["input_ids"],
+                          "attention_mask": enc["attention_mask"],
+                          "labels": list(enc["input_ids"]),
+                          "adv": r["adv"]})
+        data = Dataset.from_list(feats)
+    else:
+        data = Dataset.from_list(to_sft(rows, tok))
     if not len(data):
         log("no usable rows; aborting")
         return 1
@@ -146,8 +175,21 @@ def main() -> int:
         gradient_checkpointing=True,
         optim="paged_adamw_8bit",
     )
-    trainer = SFTTrainer(model=model, args=cfg, train_dataset=data,
-                         processing_class=tok)
+    if args.delight_gate:
+        from delight import (PadCollator, config_from_args,
+                             delight_trainer_cls)
+        cfg.remove_unused_columns = False   # `adv` must reach the collator
+        DelightTrainer = delight_trainer_cls()
+        trainer = DelightTrainer(
+            delight=config_from_args(args),
+            model=model, args=cfg, train_dataset=data,
+            data_collator=PadCollator(tok.pad_token_id),
+            processing_class=tok)
+        log(f"delight gate ON: eta={args.delight_eta} "
+            f"filter={args.delight_filter}")
+    else:
+        trainer = SFTTrainer(model=model, args=cfg, train_dataset=data,
+                             processing_class=tok)
     trainer.train()
 
     adapter_dir = out / "adapter"

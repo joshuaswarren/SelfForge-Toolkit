@@ -1,0 +1,172 @@
+"""Delightful Policy Gradient (Osband, arXiv:2603.14608).
+
+Gates each policy-gradient term with a sigmoid of *delight* — the
+product of advantage and action surprisal:
+
+    surprisal   l = -log pi(A | H)
+    delight     X = U * l
+    gate        w = sigmoid(X / eta)
+    update      sum_t w_t * U_t * grad log pi(A_t | H_t)
+
+Breakthroughs (rare actions, positive advantage) pass through at w ~ 1;
+blunders (rare actions, negative advantage) are suppressed toward w ~ 0;
+actions the policy already favors gate near 0.5. eta > 0 interpolates
+between hard gating (eta -> 0) and standard PG (eta -> inf, w -> 1/2).
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+
+
+@dataclass
+class DelightConfig:
+    eta: float = 1.0                    # gate temperature (paper: eta=1)
+    logp_clip: tuple | None = None      # e.g. (-10, 10) for densities
+    whiten: bool = False                # normalize chi per batch
+    filter_threshold: float | None = None  # drop rollouts with chi < this
+
+
+def surprisal(log_probs):
+    """l = -log pi(A | H). Larger for actions the policy finds unlikely."""
+    return -log_probs
+
+
+def delight(advantages, log_probs, logp_clip=None, whiten=False):
+    """chi = U * l, optionally with log-prob clipping / batch whitening."""
+    s = surprisal(log_probs)
+    if logp_clip is not None:
+        s = s.clamp(*logp_clip)
+    chi = advantages * s
+    if whiten:
+        chi = (chi - chi.mean()) / (chi.std() + 1e-8)
+    return chi
+
+
+def dg_gate(chi, eta: float = 1.0):
+    """w = sigmoid(chi / eta). eta -> 0 hard-gates; eta -> inf -> 1/2."""
+    import torch
+    return torch.sigmoid(chi / eta)
+
+
+def dg_weights(log_probs, advantages, config: DelightConfig = DelightConfig()):
+    """Return (gate weights w, delight chi). w and chi are detached
+    coefficients — gradients must flow through log_probs only."""
+    chi = delight(advantages, log_probs.detach(),
+                  config.logp_clip, config.whiten)
+    return dg_gate(chi, config.eta), chi
+
+
+def dg_pg_loss(log_probs, advantages, config: DelightConfig = DelightConfig(),
+               keep_mask=None):
+    """DG policy-gradient loss: -mean(w * U * log pi), the negative of the
+    gated update direction (optimizers descend it). log_probs must carry
+    grad; advantages and the gate are detached coefficients."""
+    w, chi = dg_weights(log_probs, advantages, config)
+    terms = w * advantages.detach() * log_probs
+    if keep_mask is None and config.filter_threshold is not None:
+        keep_mask = chi >= config.filter_threshold
+    if keep_mask is not None:
+        n = keep_mask.sum().clamp(min=1)
+        return -(terms * keep_mask).sum() / n
+    return -terms.mean()
+
+
+def rollout_keep_mask(chi, threshold: float):
+    """Configurable low-delight rollout filter: keep chi >= threshold."""
+    return chi >= threshold
+
+
+def add_delight_args(ap: argparse.ArgumentParser) -> None:
+    """CLI surface shared by every SelfForge training entry point."""
+    ap.add_argument("--delight-gate", action="store_true",
+                    help="enable Delightful Policy Gradient gating")
+    ap.add_argument("--delight-eta", type=float, default=1.0,
+                    help="gate temperature; 1.0 matches the paper")
+    ap.add_argument("--delight-filter", type=float, default=None,
+                    help="drop rollout terms with delight below this value")
+
+
+def config_from_args(args) -> DelightConfig:
+    return DelightConfig(eta=args.delight_eta,
+                         filter_threshold=args.delight_filter)
+
+
+def per_example_logp(logits, labels):
+    """Mean per-example log-prob of the labeled (non -100) tokens.
+
+    Returns a [B] tensor — the negative is each example's surprisal.
+    Autograd flows through logits.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    logp = F.log_softmax(logits[:, :-1].float(), dim=-1)
+    tgt = labels[:, 1:]
+    mask = tgt != -100
+    safe = tgt.clamp(min=0)
+    tok = logp.gather(-1, safe.unsqueeze(-1)).squeeze(-1) * mask
+    return tok.sum(-1) / mask.sum(-1).clamp(min=1)
+
+
+class PadCollator:
+    """Pad input_ids/attention_mask/labels to batch max; pass `adv`
+    through as a tensor. All other columns are ignored."""
+
+    def __init__(self, pad_id: int):
+        self.pad_id = pad_id
+
+    def __call__(self, feats):
+        import torch
+        maxlen = max(len(f["input_ids"]) for f in feats)
+        batch = {"input_ids": [], "attention_mask": [], "labels": []}
+        adv = []
+        for f in feats:
+            n = maxlen - len(f["input_ids"])
+            batch["input_ids"].append(f["input_ids"] + [self.pad_id] * n)
+            batch["attention_mask"].append(f["attention_mask"] + [0] * n)
+            batch["labels"].append(f["labels"] + [-100] * n)
+            if "adv" in f:
+                adv.append(f["adv"])
+        out = {k: torch.tensor(v) for k, v in batch.items()}
+        if adv:
+            out["adv"] = torch.tensor(adv, dtype=torch.float32)
+        return out
+
+
+def delight_trainer_cls():
+    """Build a plain-transformers Trainer gating each example by delight.
+
+    The dataset must carry an `adv` column (+1 chosen / -1 rejected) and
+    TrainingArguments needs remove_unused_columns=False so `adv` reaches
+    the collator. Deferred import keeps the math stack-free for tests."""
+    from transformers import Trainer
+
+    class DelightTrainer(Trainer):
+        def __init__(self, *a, delight: DelightConfig = DelightConfig(),
+                     **kw):
+            super().__init__(*a, **kw)
+            self.dg = delight
+
+        def compute_loss(self, model, inputs, return_outputs=False,
+                         num_items_in_batch=None):
+            import torch
+            adv = inputs.pop("adv").float()
+            labels = inputs["labels"]
+            model_inputs = {k: v for k, v in inputs.items()
+                            if k not in ("labels", "adv")}
+            model_inputs["use_cache"] = False
+            outputs = model(**model_inputs)
+
+            mean_logp = per_example_logp(outputs.logits, labels)
+            chi = delight(adv, mean_logp.detach(),
+                          self.dg.logp_clip, self.dg.whiten)
+            w = dg_gate(chi, self.dg.eta)
+            keep = (chi >= self.dg.filter_threshold
+                    if self.dg.filter_threshold is not None
+                    else torch.ones_like(chi, dtype=torch.bool))
+            n = keep.sum().clamp(min=1)
+            loss = -(w * adv * mean_logp * keep).sum() / n
+            return (loss, outputs) if return_outputs else loss
+
+    return DelightTrainer

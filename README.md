@@ -74,6 +74,22 @@ linears only (vision tower + MTP head frozen), `paged_adamw_8bit`,
 seq 2048, grad-checkpointing. Peak VRAM ≈ 11–14 GiB. Writes
 `adapter/` and, with `--merge`, `merged/` (BF16 safetensors).
 
+**Delightful Policy Gradient** (Osband, arXiv:2603.14608) — optional
+gate on contrastive corpora:
+
+```bash
+python3 scripts/train_qlora.py ... --delight-gate --delight-eta 1.0 \
+    --delight-filter 0.0   # optional: drop rollouts below this delight
+```
+
+Each contrastive row trains as a chosen/rejected rollout pair
+(advantage ±1). Per example, delight `χ = U·(-log π)` gates the
+policy-gradient term through `w = σ(χ/η)`: rare successes
+(breakthroughs) keep their full gradient, rare failures (blunders)
+are suppressed toward zero, familiar actions gate near ½. `η → 0`
+hard-gates on positive delight; `η → ∞` recovers standard PG.
+`scripts/delight.py` exposes the same math for the Gen-3.6 RL loop.
+
 **32 GB Mac — mlx-lm LoRA:**
 
 ```bash
@@ -100,9 +116,13 @@ python3 scripts/eval_heldout.py held-out.jsonl \
 scripts/export_gguf.sh runs/selfforge-9b-gen1 /path/to/llama.cpp/build/bin
 ```
 
-A generation promotes only when its held-out score strictly beats the
-base's on the same split, with zero safety/format regressions — the
-same gate SelfForge-35B ships under.
+A bare `.gguf` can also be audited without the base checkpoint:
+`verify_export.py --export model.gguf` flags PLE hash constants that
+were round-tripped through bf16 (`qwen4exp.ple.*` metadata on the bf16
+value grid — the COS-878 gen3.2 failure signature). A generation
+promotes only when its held-out score strictly beats the base's on the
+same split, with zero safety/format regressions — the same gate
+SelfForge-35B ships under.
 
 ## Layout
 
@@ -114,5 +134,7 @@ same gate SelfForge-35B ships under.
 - `scripts/merge_adapter.py` — CPU adapter merge (no GPU needed); casts
   floating-point tensors only, integer buffers pass through bit-exact
 - `scripts/verify_export.py` — pre-upload integer-tensor integrity gate
+- `scripts/delight.py` — Delightful Policy Gradient gate + trainer
 - `scripts/export_gguf.sh` — merged → Q4_K_M GGUF (gates included)
+- `tests/test_delight.py` — DG unit tests (torch only)
 - `configs/` — pinned run configs

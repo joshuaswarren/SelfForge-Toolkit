@@ -8,6 +8,7 @@ and corrupts them; this gate makes that failure unshippable.
 
     verify_export.py --base /path/to/base --export /path/to/merged
     verify_export.py --base /path/to/base --export /path/to/model.gguf
+    verify_export.py --export /path/to/model.gguf  (base-less bf16-grid audit)
 
 Exits 1 (FAIL) on any missing/mismatched/rounded integer tensor. Safetensors
 exports are compared tensor-for-tensor. GGUF exports are checked by
@@ -19,6 +20,32 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
+
+
+def bf16_round_i64(x: int) -> int:
+    """IEEE bf16 round-to-nearest-even of an integer, as int.
+
+    int64 -> bf16 -> int64 is the COS-878 corruption mechanism: PLE hash
+    constants that survived a blanket bf16 cast land exactly on the bf16
+    value grid, while the true constants are odd primes, which bf16 can
+    never represent above 2**8.
+    """
+    if x == 0:
+        return 0
+    sign = -1 if x < 0 else 1
+    a = abs(x)
+    e = a.bit_length() - 1
+    if e <= 7:
+        return x
+    shift = e - 7
+    q, r = divmod(a, 1 << shift)
+    half = 1 << (shift - 1)
+    if r > half or (r == half and q & 1):
+        q += 1
+    if q == 1 << 8:
+        q >>= 1
+        shift += 1
+    return sign * (q << shift)
 
 
 def iter_safetensors_ints(d: Path):
@@ -99,15 +126,73 @@ def check_gguf(base: Path, export: Path) -> list[str]:
     return []
 
 
+def audit_gguf(export: Path) -> list[str]:
+    """Base-less audit for the COS-878 bf16-grid signature.
+
+    Every qwen4exp.ple.* integer constant above 256 that is exactly
+    bf16-representable means the buffer round-tripped through bf16: the
+    true constants are odd primes (per-head vocab sizes, 45-bit hash
+    multipliers), and bf16 cannot represent an odd integer above 2**8.
+    Catches artifacts exported before the integrity gate existed without
+    needing the base checkpoint on disk.
+    """
+    from gguf import GGUFReader
+
+    reader = GGUFReader(str(export))
+    arch = ""
+    ple: dict[str, list[int]] = {}
+    ple_keys = ("qwen4exp.ple.layer_multipliers",
+                "qwen4exp.ple.head_offsets",
+                "qwen4exp.ple.head_vocab_sizes")
+    for k, f in reader.fields.items():
+        if k == "general.architecture":
+            arch = f.parts[-1].tobytes().decode("utf-8", "replace")
+        if k in ple_keys:
+            vals = []
+            for p in f.parts:
+                if p.size == 1 and p.dtype.kind in "iu":
+                    v = int(p.reshape(-1)[0])
+                    if v > 256:
+                        vals.append(v)
+            ple[k] = vals
+    if arch != "qwen4exp" or not ple:
+        return []
+    errs = []
+    for k, vals in ple.items():
+        if vals and all(bf16_round_i64(v) == v for v in vals):
+            errs.append(
+                f"BF16-GRID {k}: all {len(vals)} stored values are exactly "
+                f"bf16-representable (e.g. {vals[0]}) — PLE hash constants "
+                f"were round-tripped through bf16; re-export from a "
+                f"post-fix merged checkpoint")
+    return errs
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--base", required=True,
-                    help="source checkpoint dir (safetensors)")
+    ap.add_argument("--base", default=None,
+                    help="source checkpoint dir (safetensors); omit to "
+                         "audit a .gguf against the bf16-grid signature "
+                         "alone (COS-878)")
     ap.add_argument("--export", required=True,
                     help="merged safetensors dir or .gguf file")
     args = ap.parse_args()
 
-    base, export = Path(args.base), Path(args.export)
+    export = Path(args.export)
+    if args.base is None:
+        if export.suffix != ".gguf" or not export.is_file():
+            print("FAIL: --base omitted requires an existing .gguf export")
+            return 1
+        errs = audit_gguf(export)
+        if errs:
+            print("EXPORT AUDIT: FAIL")
+            for e in errs:
+                print(f"  {e}")
+            return 1
+        print("EXPORT AUDIT: PASS (no bf16-grid corruption in PLE metadata)")
+        return 0
+
+    base = Path(args.base)
     if not base.is_dir():
         print(f"FAIL: base dir not found: {base}")
         return 1

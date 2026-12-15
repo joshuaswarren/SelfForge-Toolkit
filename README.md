@@ -116,9 +116,13 @@ python3 scripts/eval_heldout.py held-out.jsonl \
 scripts/export_gguf.sh runs/selfforge-9b-gen1 /path/to/llama.cpp/build/bin
 ```
 
-A generation promotes only when its held-out score strictly beats the
-base's on the same split, with zero safety/format regressions — the
-same gate SelfForge-35B ships under.
+A bare `.gguf` can also be audited without the base checkpoint:
+`verify_export.py --export model.gguf` flags PLE hash constants that
+were round-tripped through bf16 (`qwen4exp.ple.*` metadata on the bf16
+value grid — the COS-878 gen3.2 failure signature). A generation
+promotes only when its held-out score strictly beats the base's on the
+same split, with zero safety/format regressions — the same gate
+SelfForge-35B ships under.
 
 ## Layout
 

@@ -94,7 +94,9 @@ python3 scripts/eval_heldout.py held-out.jsonl \
 # SELFFORGE_GEN_KEY / SELFFORGE_JUDGE_KEY; judge calls automatically
 # disable thinking so verdicts return as a bare PASS/FAIL
 
-# merge + quantize for llama.cpp
+# merge + quantize for llama.cpp — runs a mandatory integer-tensor
+# integrity gate (verify_export.py) on the merged dir and the GGUF:
+# every non-float base tensor must land bit-exact or the export fails
 scripts/export_gguf.sh runs/selfforge-9b-gen1 /path/to/llama.cpp/build/bin
 ```
 
@@ -109,6 +111,8 @@ same gate SelfForge-35B ships under.
 - `scripts/prepare_corpus.py` — corpus → train files + provenance
 - `scripts/verify_model.py` — generation + 0/10 refusal gate
 - `scripts/eval_heldout.py` — frozen held-out + safety/format probes
-- `scripts/merge_adapter.py` — CPU adapter merge (no GPU needed)
-- `scripts/export_gguf.sh` — merged → Q4_K_M GGUF
+- `scripts/merge_adapter.py` — CPU adapter merge (no GPU needed); casts
+  floating-point tensors only, integer buffers pass through bit-exact
+- `scripts/verify_export.py` — pre-upload integer-tensor integrity gate
+- `scripts/export_gguf.sh` — merged → Q4_K_M GGUF (gates included)
 - `configs/` — pinned run configs

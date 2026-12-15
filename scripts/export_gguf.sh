@@ -20,6 +20,13 @@ if [[ ! -d "$RUN/merged" ]]; then
     --adapter "$RUN/adapter" --out "$RUN/merged"
 fi
 
+# Mandatory integer-tensor integrity gate (Joshua #12673): a blanket
+# bf16 cast rounds PLE hash primes > 2**24. No export ships unverified.
+BASE=${BASE:-$(python3 -c \
+  "import json; print(json.load(open('$RUN/adapter/adapter_config.json'))['base_model_name_or_path'])")}
+echo "[gate] integer-tensor integrity: $BASE -> $RUN/merged"
+python3 "$(dirname "$0")/verify_export.py" --base "$BASE" --export "$RUN/merged"
+
 BASE_NAME=$(basename "$RUN")
 OUT_GGUF="$RUN/${BASE_NAME}-Q4_K_M.gguf"
 F16_GGUF="$RUN/${BASE_NAME}-f16.gguf"
@@ -31,6 +38,9 @@ echo "[gguf] BF16/HF merged -> f16 GGUF"
 echo "[gguf] f16 -> Q4_K_M"
 "$LLAMA_BIN/llama-quantize" "$F16_GGUF" "$OUT_GGUF" Q4_K_M
 rm -f "$F16_GGUF"
+
+echo "[gate] integer metadata survived GGUF conversion"
+python3 "$(dirname "$0")/verify_export.py" --base "$BASE" --export "$OUT_GGUF"
 
 sha256sum "$OUT_GGUF" | tee "$OUT_GGUF.sha256"
 echo "[gguf] done: $OUT_GGUF"

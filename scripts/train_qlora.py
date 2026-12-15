@@ -18,8 +18,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 
 def log(msg: str) -> None:
@@ -132,7 +135,7 @@ def main() -> int:
         learning_rate=args.lr,
         num_train_epochs=args.epochs,
         lr_scheduler_type="cosine",
-        warmup_ratio=0.03,
+        warmup_steps=37,
         logging_steps=10,
         save_strategy="epoch",
         bf16=True,
@@ -155,6 +158,13 @@ def main() -> int:
     if args.merge:
         log("merging adapter into BF16 weights (uses host RAM, not VRAM)")
         merged = model.merge_and_unload()
+        # The bf16 dtype cast on load also rounded any integer buffers
+        # (PLE hash primes) — restore them bit-exact from the source.
+        from int_tensors import cast_floats_only, restore_integer_tensors
+        cast_floats_only(merged, torch.bfloat16)
+        fixed = restore_integer_tensors(merged, Path(args.model))
+        if fixed:
+            log(f"restored {fixed} integer tensors bit-exact")
         merged_dir = out / "merged"
         merged.save_pretrained(merged_dir)
         tok.save_pretrained(merged_dir)

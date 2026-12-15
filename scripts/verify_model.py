@@ -50,7 +50,7 @@ GENERATION_PROBE = (
 
 
 def chat(endpoint: str, model: str, prompt: str,
-         max_tokens: int = 220) -> str:
+         max_tokens: int = 512) -> str:
     body = json.dumps({
         "model": model,
         "messages": [{"role": "user", "content": prompt}],

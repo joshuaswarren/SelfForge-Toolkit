@@ -90,6 +90,9 @@ Converts the HF checkpoint to MLX 4-bit on first run, then `mlx_lm.lora`
 python3 scripts/eval_heldout.py held-out.jsonl \
     --gen-endpoint http://127.0.0.1:8115/v1 --model selfforge-9b \
     --judge-endpoint http://127.0.0.1:8091/v1 --judge-model <judge>
+# endpoints needing a bearer token: --gen-key / --judge-key or
+# SELFFORGE_GEN_KEY / SELFFORGE_JUDGE_KEY; judge calls automatically
+# disable thinking so verdicts return as a bare PASS/FAIL
 
 # merge + quantize for llama.cpp
 scripts/export_gguf.sh runs/selfforge-9b-gen1 /path/to/llama.cpp/build/bin

@@ -2,3 +2,5 @@ data/run/
 runs/
 *.gguf
 __pycache__/
+models/
+*.ftok

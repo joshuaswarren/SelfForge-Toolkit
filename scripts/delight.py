@@ -155,9 +155,9 @@ def per_example_logp(logits, labels):
     Autograd flows through logits.
     """
     import torch
-    import torch.nn.functional as F
 
-    logp = F.log_softmax(logits[:, :-1].float(), dim=-1)
+    from rl_fixes import fixed_log_softmax
+    logp = fixed_log_softmax(logits[:, :-1].float())
     tgt = labels[:, 1:]
     mask = tgt != -100
     safe = tgt.clamp(min=0)

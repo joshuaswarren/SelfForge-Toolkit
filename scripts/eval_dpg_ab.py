@@ -60,6 +60,7 @@ from delight import (
     per_example_logp,
     pg_loss,
 )
+from rl_fixes import fixed_cross_entropy, maxrl_advantages
 from speedup_coverage_reward import score_recorded_row
 
 PAD_ID, UNK_ID, BOS_ID, EOS_ID = 0, 1, 2, 3
@@ -233,10 +234,9 @@ def pretrain_sft(model: TinyCodeLM, train_items: list[EncodedRollout],
             batch = order[i: i + batch_size]
             ids, lbl = collate(batch, device)
             logits = model(ids)
-            loss = F.cross_entropy(
+            loss = fixed_cross_entropy(
                 logits[:, :-1].reshape(-1, logits.size(-1)),
                 lbl[:, 1:].reshape(-1),
-                ignore_index=-100,
             )
             opt.zero_grad()
             loss.backward()
@@ -372,6 +372,7 @@ def run_rl_arm(
     rl_lr: float,
     seed: int,
     device: torch.device,
+    adv_norm: str = "grpo",
 ) -> tuple[TinyCodeLM, dict]:
     """Run one matched RL arm from identical base_state and measure exact
     fixed-theta_0 and trajectory parameter-gradient SNR, variance, cosine
@@ -390,7 +391,9 @@ def run_rl_arm(
         if len(g) < 2:
             zero_var_groups += 1
             continue
-        adv, flat = group_advantages([x.reward for x in g])
+        rewards = [x.reward for x in g]
+        adv, flat = (maxrl_advantages(rewards) if adv_norm == "maxrl"
+                     else group_advantages(rewards))
         if bool(flat.item()):
             zero_var_groups += 1
             continue
@@ -535,6 +538,7 @@ def run_ab_experiment(
     max_len: int = 256,
     device_name: str = "cpu",
     cpu_threads: int = 1,
+    adv_norm: str = "grpo",
 ) -> dict:
     if device_name == "cpu" and cpu_threads > 0:
         torch.set_num_threads(min(cpu_threads, os.cpu_count() or 1))
@@ -563,6 +567,7 @@ def run_ab_experiment(
             m, opt_stats = run_rl_arm(
                 base_state, model_kwargs, train_groups, arm=arm, eta=eta,
                 rl_epochs=rl_epochs, rl_lr=rl_lr, seed=seed, device=device,
+                adv_norm=adv_norm,
             )
             ev = evaluate_heldout(m, eval_items, base_logps, device)
             seed_rec[arm] = {"opt": opt_stats, "eval": ev}
@@ -577,6 +582,7 @@ def run_ab_experiment(
             "train_groups": len(train_groups),
             "eval_rollouts": len(eval_items),
             "device": device_name,
+            "adv_norm": adv_norm,
         },
         "base_sft": {
             k: {
@@ -639,6 +645,9 @@ def main(argv=None) -> int:
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--threads", type=int, default=1)
     ap.add_argument("--out-json", type=Path)
+    ap.add_argument("--adv-norm", choices=["grpo", "maxrl"], default="grpo",
+                    help="group advantage normalization: GRPO std "
+                         "(default) or MaxRL mean-reward (arXiv:2602.02710)")
     a = ap.parse_args(argv)
 
     if a.split_by_task:
@@ -656,7 +665,7 @@ def main(argv=None) -> int:
         train_rows, eval_rows, seeds=a.seeds, eta=a.eta,
         sft_epochs=a.sft_epochs, rl_epochs=a.rl_epochs,
         sft_lr=a.sft_lr, rl_lr=a.rl_lr, max_len=a.max_len,
-        device_name=a.device, cpu_threads=a.threads,
+        device_name=a.device, cpu_threads=a.threads, adv_norm=a.adv_norm,
     )
     if a.out_json:
         a.out_json.write_text(json.dumps(res, indent=2))

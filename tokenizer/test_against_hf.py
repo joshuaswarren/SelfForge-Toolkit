@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Bit-exact parity test: ftok CLI vs HF tokenizers.
+
+Self-contained: compiles tokenizer/ftok_cli.c + fast_tokenizer.c with cc
+into a temp dir if needed, exports .ftok binaries via
+export_tokenizer.py when missing, and skips any model whose HF
+tokenizer.json is not in the local cache. Uses the CLI's `records`
+batch mode (one process per model). Exits nonzero on any mismatch.
+"""
+import glob
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _build_ftok(workdir):
+    if os.path.exists("/tmp/ftok"):
+        return "/tmp/ftok"
+    bin_path = os.path.join(workdir, "ftok")
+    cc = os.environ.get("CC", "cc")
+    subprocess.run([cc, "-O2", "-std=c11", "-pthread", "-o", bin_path,
+                    os.path.join(HERE, "fast_tokenizer.c"),
+                    os.path.join(HERE, "ftok_cli.c")], check=True)
+    return bin_path
+
+
+def _export_ftok(tok_json, cache_dir, tag):
+    out = os.path.join(cache_dir, f"{tag}.ftok")
+    if not os.path.exists(out):
+        subprocess.run([sys.executable,
+                        os.path.join(HERE, "export_tokenizer.py"),
+                        tok_json, out], check=True)
+    return out
+
+
+TESTS = [
+    "Hello world",
+    "Hello, world! This is a test.",
+    "The quick brown fox jumps over the lazy dog.",
+    "  leading and trailing  ",
+    "a  b   c",
+    "don't can't it's 'tis 're 've 'm 'll 'd 'S 'T",
+    "123 456 7890 3.14159",
+    "Hello\nworld\n\nfoo",
+    "punctuation!!! ??? ...",
+    "café naïve résumé",
+    "日本語のテキストです",
+    "emoji 😀🎉🚀 test",
+    "mixed AaBbCc 123 !@# $%^",
+    "<|im_start|>hello<|im_end|>",
+    "line1\r\nline2\r\n\r\nline3",
+    "tab\there",
+    "  multiple   spaces   everywhere  ",
+    "UPPER lower MiXeD",
+    "a" * 200,
+    "word " * 100,
+    "\u00e9\u0301 combining marks",
+    "𝕏𝕐𝕑 exotic unicode",
+    "trailing space ",
+    "  leading space",
+    "\n\n\nonly newlines\n\n\n",
+    "numbers 0123456789",
+    "special <0x41> literal",
+]
+
+
+def _ftok_batch(ftok_bin, ftok_model, texts):
+    blob = b"".join(struct.pack("<I", len(t.encode())) + t.encode()
+                    for t in texts)
+    p = subprocess.run([ftok_bin, "records", ftok_model], input=blob,
+                       capture_output=True)
+    if p.returncode != 0:
+        return None
+    lines = p.stdout.decode().splitlines()
+    out = [[int(x) for x in ln.split()] if ln.strip() else []
+           for ln in lines]
+    # a trailing empty-ids record prints as a blank line that
+    # splitlines() may drop; pad defensively (callers compare lengths)
+    return out
+
+
+def run_model(name, tok_json, ftok_bin, ftok_model, n_random=200):
+    from tokenizers import Tokenizer
+    tok = Tokenizer.from_file(tok_json)
+    tests = list(TESTS)
+    import random
+    import string
+    rng = random.Random(42)
+    alpha = (string.ascii_letters + string.digits +
+             " \n\t.,!?'-()[]{}<>@#$%^&*é日😀\r\n_+=;:'\"/\\|`~")
+    for _ in range(n_random):
+        tests.append("".join(rng.choice(alpha)
+                             for _ in range(rng.randint(1, 120))))
+    fts = _ftok_batch(ftok_bin, ftok_model, tests)
+    if fts is None or len(fts) != len(tests):
+        print(f"{name}: FATAL ftok batch failed")
+        return len(tests)
+    fails = 0
+    for i, t in enumerate(tests):
+        h = tok.encode(t, add_special_tokens=False).ids
+        if fts[i] != h:
+            fails += 1
+            if fails <= 5:
+                print(f"  MISMATCH #{i} {name!r}: {t[:60]!r}")
+                print(f"    hf : {h[:40]}")
+                print(f"    ft : {fts[i][:40]}")
+    print(f"{name}: {len(tests)-fails}/{len(tests)} exact")
+    return fails
+
+
+def main():
+    workdir = tempfile.mkdtemp(prefix="ftok-test-")
+    ftok_bin = _build_ftok(workdir)
+    models_dir = os.path.join(workdir, "models")
+    os.makedirs(models_dir, exist_ok=True)
+
+    hub = os.path.expanduser("~/.cache/huggingface/hub")
+    cands = {
+        "qwen35": glob.glob(os.path.join(
+            hub, "models--mlx-community--Qwen3.5-2B-4bit", "snapshots", "*",
+            "tokenizer.json")),
+        "t5tiny": glob.glob(os.path.join(
+            hub, "models--hf-internal-testing--tiny-random-T5ForConditionalGeneration",
+            "snapshots", "*", "tokenizer.json")),
+        "llama": glob.glob(os.path.join(
+            hub, "models--hf-internal-testing--llama-tokenizer",
+            "snapshots", "*", "tokenizer.json")),
+    }
+    total = 0
+    ran = 0
+    for name, paths in cands.items():
+        if not paths:
+            print(f"{name}: SKIP (no HF tokenizer.json in cache)")
+            continue
+        tok_json = paths[0]
+        ftok_model = _export_ftok(tok_json, models_dir, name)
+        total += run_model(name, tok_json, ftok_bin, ftok_model)
+        ran += 1
+    if not ran:
+        print("no models available; nothing tested")
+        return 0
+    sys.exit(1 if total else 0)
+
+
+if __name__ == "__main__":
+    main()

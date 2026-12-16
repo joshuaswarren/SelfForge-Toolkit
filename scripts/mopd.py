@@ -85,10 +85,11 @@ def mopd_advantages(teacher_logp: torch.Tensor,
 
 def mopd_loss(student_logp: torch.Tensor,
               teacher_logp: torch.Tensor,
+              audits: list[TeacherAudit],
+              teacher_names: list[str] | None = None,
               weights: torch.Tensor | None = None,
               mask: torch.Tensor | None = None,
-              clip: float = ADV_CLIP,
-              audits: list[TeacherAudit] | None = None) -> torch.Tensor:
+              clip: float = ADV_CLIP) -> torch.Tensor:
     """On-policy distillation loss: -mean( A_t * logp_student ).
 
     ``student_logp`` must carry grad; the advantage is detached. Maximizing
@@ -96,21 +97,33 @@ def mopd_loss(student_logp: torch.Tensor,
     and lowers it where every teacher disagrees. Optional ``mask`` zeroes
     padding positions. Returns a scalar loss to descend.
 
-    ``audits`` is the MANDATORY pre-distillation gate: a list of
-    ``TeacherAudit`` results (one per teacher). When given, a flagged or
-    missing audit raises — an unaudited or reward-hacked teacher may not
-    supervise the student. Pass ``None`` only to run the bare math (tests,
-    diagnostics); production training passes the audits.
+    ``audits`` is REQUIRED — the pre-distillation reward-hack gate, not an
+    option. One ``TeacherAudit`` per teacher. ``teacher_names`` maps each
+    teacher slot (``teacher_logp[i]``) to its audit by name; when omitted,
+    audits must already be in the teacher order and are matched by position.
+    A flagged or missing audit raises — an unaudited or reward-hacked
+    teacher may not supervise the student.
     """
-    if audits is not None:
-        n_t = teacher_logp.shape[0]
+    n_t = teacher_logp.shape[0]
+    if teacher_names is not None:
+        if len(teacher_names) != n_t:
+            raise ValueError(
+                f"teacher_names has {len(teacher_names)} entries for "
+                f"{n_t} teachers")
+        by_name = {a.name: a for a in audits}
+        missing = [nm for nm in teacher_names if nm not in by_name]
+        if missing:
+            raise ValueError(f"missing teacher audits for {missing}")
+        ordered = [by_name[nm] for nm in teacher_names]
+    else:
         if len(audits) < n_t:
             raise ValueError(
                 f"missing teacher audits: {len(audits)} for {n_t} teachers")
-        flagged = [a.name for a in audits[:n_t] if a.flagged]
-        if flagged:
-            raise ValueError(
-                f"refusing to distill reward-hacked teachers: {flagged}")
+        ordered = audits[:n_t]
+    flagged = [a.name for a in ordered if a.flagged]
+    if flagged:
+        raise ValueError(
+            f"refusing to distill reward-hacked teachers: {flagged}")
     adv = mopd_advantages(teacher_logp, student_logp, weights, clip)
     term = -(adv * student_logp)
     if mask is not None:

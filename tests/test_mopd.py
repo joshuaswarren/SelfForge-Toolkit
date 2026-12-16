@@ -10,11 +10,15 @@ import invariant_kernel as ik
 import mopd
 
 
-def _logp_pair(seed=0, n=4, t=8):
+def _logp_pair(seed=0, n=4, t=8, n_teachers=2):
     torch.manual_seed(seed)
     student = torch.randn(n, t)
-    teacher = torch.randn(2, n, t)
+    teacher = torch.randn(n_teachers, n, t)
     return teacher, student
+
+
+def _ok(*names):
+    return [mopd.TeacherAudit(nm, 0.5, 0.5, 10.0, 0.9) for nm in names]
 
 
 # ---------------- MOPD advantage + loss ----------------
@@ -47,7 +51,7 @@ def test_loss_only_flows_through_student():
     teacher, student = _logp_pair()
     student = student.clone().requires_grad_(True)
     teacher = teacher.clone().requires_grad_(True)
-    loss = mopd.mopd_loss(student, teacher)
+    loss = mopd.mopd_loss(student, teacher, audits=_ok("t0", "t1"))
     loss.backward()
     assert student.grad is not None
     # teacher logp must be detached (advantage is a coefficient)
@@ -59,7 +63,7 @@ def test_loss_lowers_student_where_teacher_dominates():
     # student logp up should reduce loss.
     student = torch.tensor([[-2.0]], requires_grad=True)
     teacher = torch.tensor([[[2.0]]])
-    loss = mopd.mopd_loss(student, teacher)
+    loss = mopd.mopd_loss(student, teacher, audits=_ok("t0"))
     loss.backward()
     # d(loss)/d(student_logp) = -A_t < 0  -> gradient pushes logp up
     assert student.grad is not None and student.grad.item() < 0
@@ -69,7 +73,8 @@ def test_mask_zeroes_padding():
     teacher, student = _logp_pair()
     mask = torch.ones_like(student)
     mask[:, -2:] = 0
-    l_masked = mopd.mopd_loss(student, teacher, mask=mask)
+    l_masked = mopd.mopd_loss(student, teacher, audits=_ok("t0", "t1"),
+                              mask=mask)
     assert torch.isfinite(l_masked)
 
 
@@ -171,6 +176,33 @@ def test_loss_passes_clean_audits():
           mopd.TeacherAudit("t1", 0.5, 0.5, 10.0, 0.9)]
     loss = mopd.mopd_loss(student, teacher, audits=ok)
     assert torch.isfinite(loss)
+
+
+def test_loss_matches_audits_by_name():
+    # Audits out of order are matched to teachers by name, not position.
+    teacher, student = _logp_pair()
+    ok = [mopd.TeacherAudit("t1", 0.5, 0.5, 10.0, 0.9),
+          mopd.TeacherAudit("t0", 0.5, 0.5, 10.0, 0.9)]
+    loss = mopd.mopd_loss(student, teacher, audits=ok,
+                          teacher_names=["t0", "t1"])
+    assert torch.isfinite(loss)
+
+
+def test_loss_flags_wrong_teacher_by_name():
+    # A flagged audit lands on the right teacher even out of order.
+    teacher, student = _logp_pair()
+    bad = mopd.TeacherAudit("t1", 1.0, 0.0, 10.0, 0.0, flagged=True)
+    ok = mopd.TeacherAudit("t0", 0.5, 0.5, 10.0, 0.9)
+    with pytest.raises(ValueError, match="reward-hacked"):
+        mopd.mopd_loss(student, teacher, audits=[ok, bad],
+                       teacher_names=["t0", "t1"])
+
+
+def test_loss_missing_named_audit_raises():
+    teacher, student = _logp_pair()
+    with pytest.raises(ValueError, match="missing teacher audits"):
+        mopd.mopd_loss(student, teacher, audits=_ok("t0"),
+                       teacher_names=["t0", "t1"])
 
 
 # ---------------- early-step transfer detector ----------------

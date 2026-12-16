@@ -51,6 +51,10 @@ Receipt — llama-bench, `-r 3`:
 llama-bench -m SelfForge-35B-gen3.2-IQ1_M.gguf \
   -ngl 99 -ot ".ffn_.*_exps.=CPU" -p 512 -n 128 -r 3
 # -> pp512 470.55, tg128 0.68, build: 08c00f2
+
+llama-bench -m SelfForge-35B-gen3.2-IQ1_S.gguf \
+  -ngl 99 -ot ".ffn_.*_exps.=CPU" -p 512 -n 128 -r 3
+# -> pp512 734.95, tg128 0.65, build: 08c00f2
 ```
 
 A llama-server smoke test (`-c 8192 --parallel 1 -fa on`, 8-token

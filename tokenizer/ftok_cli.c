@@ -112,7 +112,7 @@ int main(int argc, char **argv) {
     size_t n; char *data = read_all(stdin, &n);
     uint32_t *ids; size_t ni;
     if (ft_encode(tk, data, n, &ids, &ni)) { fprintf(stderr, "encode failed\n"); return 1; }
-    for (size_t i = 0; i < ni; i++) printf("%u%s", ids[i], i+1<ni?" ":"\n");
+    for (size_t i = 0; i < ni; i++) printf("%u%s", ids[i], i+1<ni?" ":"");
     if (ni) putchar('\n');
     free(ids);
     return 0;

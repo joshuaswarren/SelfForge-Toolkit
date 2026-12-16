@@ -28,7 +28,7 @@
 
 /* ================= file format ================= */
 #define FT_MAGIC   0x314B5446u
-#define FT_VERSION 1u
+#define FT_VERSION 2u
 #define MODEL_BPE     0u
 #define MODEL_UNIGRAM 1u
 
@@ -38,6 +38,14 @@
 #define FLAG_GPT2_PATTERN  (1u << 3)
 #define FLAG_PLAIN_BPE     (1u << 4)
 #define FLAG_WS_SPLIT      (1u << 5)
+#define FLAG_NFC           (1u << 6)
+
+/* added-token flag bits (added_tokens record) */
+#define AF_SPECIAL     1u
+#define AF_NORMALIZED  2u
+#define AF_LSTRIP      4u
+#define AF_RSTRIP      8u
+#define AF_SINGLE_WORD 16u
 
 /* ================= utils ================= */
 static uint32_t rd32(const unsigned char *p) {
@@ -261,27 +269,6 @@ static inline int du_has_leaf(uint32_t u) { return (int)((u >> 8) & 1u); }
 static inline uint32_t du_offset(uint32_t u) { return (u >> 10) << ((u & (1u << 9)) >> 6); }
 static inline uint32_t du_value(uint32_t u) { return u & 0x7FFFFFFFu; }
 
-static size_t cm_match(const Charsmap *cm, const unsigned char *key,
-                       size_t klen, const unsigned char **repl) {
-    size_t best = 0; uint32_t bv = 0;
-    if (!cm->units) return 0;
-    size_t pos = 0;
-    uint32_t unit = cm->units[pos];
-    pos ^= du_offset(unit);
-    for (size_t i = 0; i < klen; i++) {
-        pos ^= (uint32_t)key[i];
-        if (pos >= cm->n_units) break;
-        unit = cm->units[pos];
-        if (du_label(unit) != (uint32_t)key[i]) break;
-        pos ^= du_offset(unit);
-        if (du_has_leaf(unit) && pos < cm->n_units) {
-            uint32_t v = du_value(cm->units[pos]);
-            if (v < cm->norm_len) { best = i + 1; bv = v; }
-        }
-    }
-    if (best) { *repl = cm->norm + bv; return best; }
-    return 0;
-}
 
 /* ================= unigram trie ================= */
 typedef struct {
@@ -334,9 +321,11 @@ static void ut_insert(UTRIE *t, const unsigned char *key, uint32_t klen,
 /* ================= model ================= */
 typedef struct {
     uint32_t id;
-    const unsigned char *bytes;
+    const unsigned char *bytes;   /* raw content (into file) */
     uint32_t len;
-    int special;
+    uint32_t flags;               /* AF_* bits */
+    unsigned char *norm;          /* normalized=true: normalized pattern */
+    uint32_t norm_len;
 } AddedTok;
 typedef struct {
     unsigned char *from, *to;
@@ -351,6 +340,18 @@ struct FtTokenizer {
     int ws_split;
 
     UTable tab_L, tab_M, tab_N;
+    UTable tab_w[5];              /* Alphabetic,M,Nd,Pc,Join_Control */
+
+    /* grapheme cluster break + InCB + ExtPict (present iff charsmap) */
+    UTable tab_gcb[14];           /* Control,CR,LF,Extend,ZWJ,RI,Prepend,
+                                     SpacingMark,L,V,T,LV,LVT,ExtPict */
+    UTable tab_InCB[3];           /* Consonant,Linker,Extend */
+
+    /* NFC */
+    uint32_t *nfc_dec_cp, *nfc_dec_off, *nfc_dec_len; uint32_t n_nfc_dec;
+    uint32_t *nfc_dec_pool; uint32_t n_nfc_pool;
+    uint32_t *nfc_ccc_cp, *nfc_ccc_val; uint32_t n_nfc_ccc;
+    uint32_t *nfc_cmp;            /* triples a,b,result */ uint32_t n_nfc_cmp;
 
     Charsmap cmap;
     unsigned char *cmap_units;      /* aligned copy, freed */
@@ -416,6 +417,12 @@ static int read_u32s(Reader *r, uint32_t **out, uint32_t n) {
     *out = b; return 0;
 }
 
+static int read_ranges(Reader *r, UTable *t) {
+    t->n = r_u32(r);
+    if (r->err || t->n > (1u << 22)) return -1;
+    return read_u32s(r, (uint32_t **)&t->ranges, t->n * 2);
+}
+
 static int load_header(FtTokenizer *tk, Reader *r) {
     tk->model_type = r_u32(r);
     tk->flags = r_u32(r);
@@ -423,11 +430,60 @@ static int load_header(FtTokenizer *tk, Reader *r) {
     tk->ws_split = (int)r_u32(r);
     if (r->err || tk->model_type > MODEL_UNIGRAM) return -1;
     UTable *tabs[3] = { &tk->tab_L, &tk->tab_M, &tk->tab_N };
-    for (int i = 0; i < 3; i++) {
-        tabs[i]->n = r_u32(r);
-        if (r->err || tabs[i]->n > (1u << 22)) return -1;
-        if (read_u32s(r, (uint32_t **)&tabs[i]->ranges, tabs[i]->n * 2))
-            return -1;
+    for (int i = 0; i < 3; i++)
+        if (read_ranges(r, tabs[i])) return -1;
+    /* word-char tables (\w for single_word added tokens) */
+    for (int i = 0; i < 5; i++)
+        if (read_ranges(r, &tk->tab_w[i])) return -1;
+    /* NFC tables */
+    tk->n_nfc_dec = r_u32(r);
+    if (r->err || tk->n_nfc_dec > (1u << 20)) return -1;
+    if (tk->n_nfc_dec) {
+        tk->nfc_dec_cp = malloc(tk->n_nfc_dec * 4);
+        tk->nfc_dec_off = malloc(tk->n_nfc_dec * 4);
+        tk->nfc_dec_len = malloc(tk->n_nfc_dec * 4);
+        uint32_t pool_n = 0;
+        /* first pass would need two reads; entries are cp,len,cps...
+           we must buffer: read all into temp then split */
+        /* entries: [cp][len][cps x len] repeated; pool total unknown.
+           Read cp+len pairs first is impossible (stream). Instead read
+           into a staging buffer. */
+        /* Simpler: file layout is sequential; we read cp, len, then len
+           cps appending to a growable pool. */
+        uint32_t pcap = 1 << 16, pn = 0;
+        tk->nfc_dec_pool = malloc(pcap * 4);
+        for (uint32_t i = 0; i < tk->n_nfc_dec; i++) {
+            if (r->end - r->cur < 8) { r->err = 1; return -1; }
+            tk->nfc_dec_cp[i] = r_u32(r);
+            tk->nfc_dec_len[i] = r_u32(r);
+            uint32_t L = tk->nfc_dec_len[i];
+            if (L > 64 || r->end - r->cur < (ptrdiff_t)(L * 4)) { r->err = 1; return -1; }
+            if (pn + L > pcap) {
+                while (pn + L > pcap) pcap *= 2;
+                tk->nfc_dec_pool = realloc(tk->nfc_dec_pool, pcap * 4);
+            }
+            tk->nfc_dec_off[i] = pn;
+            for (uint32_t j = 0; j < L; j++) tk->nfc_dec_pool[pn++] = r_u32(r);
+        }
+        tk->n_nfc_pool = pn;
+        pool_n = pn; (void)pool_n;
+    }
+    tk->n_nfc_ccc = r_u32(r);
+    if (r->err || tk->n_nfc_ccc > (1u << 20)) return -1;
+    if (tk->n_nfc_ccc) {
+        tk->nfc_ccc_cp = malloc(tk->n_nfc_ccc * 4);
+        tk->nfc_ccc_val = malloc(tk->n_nfc_ccc * 4);
+        for (uint32_t i = 0; i < tk->n_nfc_ccc; i++) {
+            tk->nfc_ccc_cp[i] = r_u32(r);
+            tk->nfc_ccc_val[i] = r_u32(r);
+        }
+        if (r->err) return -1;
+    }
+    tk->n_nfc_cmp = r_u32(r);
+    if (r->err || tk->n_nfc_cmp > (1u << 22)) return -1;
+    if (tk->n_nfc_cmp) {
+        tk->nfc_cmp = malloc(tk->n_nfc_cmp * 12);
+        if (read_u32s(r, &tk->nfc_cmp, tk->n_nfc_cmp * 3)) return -1;
     }
     /* charsmap */
     uint32_t cn = r_u32(r);
@@ -444,6 +500,17 @@ static int load_header(FtTokenizer *tk, Reader *r) {
         tk->cmap.units = (const uint32_t *)(const void *)tk->cmap_units;
         tk->cmap.norm = cb + 4 + tsize;
         tk->cmap.norm_len = cn - 4 - tsize;
+        /* 14 GCB tables + 3 InCB tables follow the charsmap blob */
+        UTable *gt[17] = {
+            &tk->tab_gcb[0], &tk->tab_gcb[1], &tk->tab_gcb[2],
+            &tk->tab_gcb[3], &tk->tab_gcb[4], &tk->tab_gcb[5],
+            &tk->tab_gcb[6], &tk->tab_gcb[7], &tk->tab_gcb[8],
+            &tk->tab_gcb[9], &tk->tab_gcb[10], &tk->tab_gcb[11],
+            &tk->tab_gcb[12], &tk->tab_gcb[13],
+            &tk->tab_InCB[0], &tk->tab_InCB[1], &tk->tab_InCB[2],
+        };
+        for (int i = 0; i < 17; i++)
+            if (read_ranges(r, gt[i])) return -1;
     }
     /* prepend */
     uint32_t n; const unsigned char *p = r_str(r, &n);
@@ -479,7 +546,7 @@ static int load_header(FtTokenizer *tk, Reader *r) {
         if (r->err) return -1;
         tk->added[i].bytes = ab; /* into file buffer */
         tk->added[i].len = al;
-        tk->added[i].special = sp;
+        tk->added[i].flags = sp;
     }
     /* sort added tokens by descending length (simple insertion; n small) */
     for (uint32_t i = 1; i < tk->n_added; i++) {
@@ -632,6 +699,10 @@ static int load_unigram(FtTokenizer *tk, Reader *r) {
 }
 
 /* ================= top-level load ================= */
+static unsigned char *normalize_seg(const FtTokenizer *tk,
+                                    const unsigned char *in, size_t n,
+                                    size_t *out_n);
+
 FtTokenizer *ft_load_mem(const void *data, size_t len) {
     const unsigned char *buf = (const unsigned char *)data;
     if (len < 32 || rd32(buf) != FT_MAGIC || rd32(buf + 4) != FT_VERSION)
@@ -656,6 +727,13 @@ FtTokenizer *ft_load_mem(const void *data, size_t len) {
         if (load_unigram(tk, &r)) goto fail;
     }
     if (r.err) goto fail;
+    /* normalized=true added tokens: pattern = normalize(content) */
+    for (uint32_t i = 0; i < tk->n_added; i++) {
+        AddedTok *a = &tk->added[i];
+        if (!(a->flags & AF_NORMALIZED)) continue;
+        { size_t nl; a->norm = normalize_seg(tk, a->bytes, a->len, &nl); a->norm_len = (uint32_t)nl; }
+        if (!a->norm) goto fail;
+    }
     return tk;
 fail:
     ft_free(tk);
@@ -683,6 +761,13 @@ void ft_free(FtTokenizer *tk) {
     free((void *)tk->tab_L.ranges);
     free((void *)tk->tab_M.ranges);
     free((void *)tk->tab_N.ranges);
+    for (int i = 0; i < 5; i++) free((void *)tk->tab_w[i].ranges);
+    for (int i = 0; i < 14; i++) free((void *)tk->tab_gcb[i].ranges);
+    for (int i = 0; i < 3; i++) free((void *)tk->tab_InCB[i].ranges);
+    free(tk->nfc_dec_cp); free(tk->nfc_dec_off); free(tk->nfc_dec_len);
+    free(tk->nfc_dec_pool);
+    free(tk->nfc_ccc_cp); free(tk->nfc_ccc_val);
+    free(tk->nfc_cmp);
     free(tk->cmap_units);
     free(tk->prepend);
     if (tk->replaces) {
@@ -691,7 +776,10 @@ void ft_free(FtTokenizer *tk) {
         }
         free(tk->replaces);
     }
-    free(tk->added);
+    if (tk->added) {
+        for (uint32_t i = 0; i < tk->n_added; i++) free(tk->added[i].norm);
+        free(tk->added);
+    }
     if (tk->model_type == MODEL_BPE) {
         sm_free(&tk->syms);
         um_free(&tk->merges);
@@ -714,49 +802,367 @@ void ft_set_threads(int n) { g_threads = n; }
 int ft_threads(void) { return g_threads; }
 
 /* ================= normalization ================= */
+typedef struct { uint32_t cp; uint32_t off; } CpEnt;
+static uint32_t decode_cps(const unsigned char *s, size_t n, CpEnt *out);
+/* grapheme cluster break classes */
+enum {
+    GCB_OTHER, GCB_CONTROL, GCB_CR, GCB_LF, GCB_EXTEND, GCB_ZWJ,
+    GCB_RI, GCB_PREPEND, GCB_SPACINGMARK, GCB_L, GCB_V, GCB_T,
+    GCB_LV, GCB_LVT
+};
+static int gcb_of(const FtTokenizer *tk, uint32_t cp) {
+    static const int idx[11] = {0,1,2,3,4,5,6,7,8,9,10};
+    /* tab_gcb order: Control,CR,LF,Extend,ZWJ,RI,Prepend,SpacingMark,L,V,T */
+    /* LV/LVT handled via Hangul formula; ExtPict is tab_gcb[13] */
+    (void)idx;
+    if (cp >= 0xAC00 && cp <= 0xD7A3) {
+        uint32_t s = cp - 0xAC00, t = s % 28;
+        return t ? GCB_LVT : GCB_LV;
+    }
+    static const struct { int cls; int slot; } map[] = {
+        {GCB_CONTROL,0},{GCB_CR,1},{GCB_LF,2},{GCB_EXTEND,3},{GCB_ZWJ,4},
+        {GCB_RI,5},{GCB_PREPEND,6},{GCB_SPACINGMARK,7},{GCB_L,8},
+        {GCB_V,9},{GCB_T,10},
+    };
+    for (uint32_t i = 0; i < sizeof(map)/sizeof(map[0]); i++)
+        if (in_table(&tk->tab_gcb[map[i].slot], cp)) return map[i].cls;
+    return GCB_OTHER;
+}
+static int incb_of(const FtTokenizer *tk, uint32_t cp) {
+    if (in_table(&tk->tab_InCB[0], cp)) return 1; /* Consonant */
+    if (in_table(&tk->tab_InCB[1], cp)) return 2; /* Linker */
+    if (in_table(&tk->tab_InCB[2], cp)) return 3; /* Extend */
+    return 0;
+}
+static int extpict(const FtTokenizer *tk, uint32_t cp) {
+    return in_table(&tk->tab_gcb[13], cp);
+}
+
+/* Does a grapheme break occur BEFORE cps[j] (j>=1)? UAX #29 subset:
+   GB3-GB13, GB999. prev = cps[j-1]. */
+static int gcb_break(const FtTokenizer *tk, const uint32_t *cps,
+                     const uint32_t *offs, uint32_t j, uint32_t n,
+                     const int *cls, const int *incb) {
+    (void)offs; (void)n;
+    uint32_t b = cps[j];
+    int ca = cls[j-1], cb = cls[j];
+    /* GB3: CR x LF */
+    if (ca == GCB_CR && cb == GCB_LF) return 0;
+    /* GB4/GB5: break after/before Control, CR, LF */
+    if (ca == GCB_CONTROL || ca == GCB_CR || ca == GCB_LF) return 1;
+    if (cb == GCB_CONTROL || cb == GCB_CR || cb == GCB_LF) return 1;
+    /* GB6: L x (L|V|LV|LVT) */
+    if (ca == GCB_L && (cb==GCB_L||cb==GCB_V||cb==GCB_LV||cb==GCB_LVT)) return 0;
+    /* GB7: (LV|V) x (V|T) */
+    if ((ca==GCB_LV||ca==GCB_V) && (cb==GCB_V||cb==GCB_T)) return 0;
+    /* GB8: (LVT|T) x T */
+    if ((ca==GCB_LVT||ca==GCB_T) && cb==GCB_T) return 0;
+    /* GB9: x (Extend|ZWJ) */
+    if (cb == GCB_EXTEND || cb == GCB_ZWJ) return 0;
+    /* GB9a: x SpacingMark */
+    if (cb == GCB_SPACINGMARK) return 0;
+    /* GB9b: Prepend x */
+    if (ca == GCB_PREPEND) return 0;
+    /* GB9c: Consonant [Linker Extend]* Linker [Linker Extend]* x Consonant */
+    if (incb[j] == 1 && incb[j-1] != 0) {
+        /* scan back over InCB Extend/Linker */
+        int k = (int)j - 1, saw_linker = 0;
+        while (k >= 0 && (incb[k] == 2 || incb[k] == 3)) {
+            if (incb[k] == 2) saw_linker = 1;
+            k--;
+        }
+        if (k >= 0 && incb[k] == 1 && saw_linker) return 0;
+    }
+    /* GB11: ExtPict Extend* ZWJ x ExtPict */
+    if (extpict(tk, b) && cls[j-1] == GCB_ZWJ) {
+        int k = (int)j - 2;
+        while (k >= 0 && (cls[k] == GCB_EXTEND || cls[k] == GCB_ZWJ)) {
+            if (cls[k] == GCB_ZWJ) break;
+            k--;
+        }
+        if (k >= 0 && cls[k] == GCB_ZWJ) {
+            int m = k - 1;
+            while (m >= 0 && cls[m] == GCB_EXTEND) m--;
+            if (m >= 0 && extpict(tk, cps[m])) return 0;
+        }
+    }
+    /* GB12/13: RI x RI (even number of RI before) */
+    if (ca == GCB_RI && cb == GCB_RI) {
+        int k = (int)j - 2, cnt = 0;
+        while (k >= 0 && cls[k] == GCB_RI) { cnt++; k -= 2; }
+        /* count consecutive RI ending at j-1 */
+        int run = 0; k = (int)j - 1;
+        while (k >= 0 && cls[k] == GCB_RI) { run++; k--; }
+        (void)cnt;
+        if (run % 2 == 1) return 0;
+    }
+    return 1;
+}
+
+/* shortest-match charsmap lookup (HF Precompiled takes first/shortest) */
+static size_t cm_match_first(const Charsmap *cm, const unsigned char *key,
+                             size_t klen, const unsigned char **repl) {
+    if (!cm->units) return 0;
+    size_t pos = 0;
+    uint32_t unit = cm->units[pos];
+    pos ^= du_offset(unit);
+    for (size_t i = 0; i < klen; i++) {
+        pos ^= (uint32_t)key[i];
+        if (pos >= cm->n_units) break;
+        unit = cm->units[pos];
+        if (du_label(unit) != (uint32_t)key[i]) break;
+        pos ^= du_offset(unit);
+        if (du_has_leaf(unit) && pos < cm->n_units) {
+            uint32_t v = du_value(cm->units[pos]);
+            if (v < cm->norm_len) { *repl = cm->norm + v; return i + 1; }
+        }
+    }
+    return 0;
+}
+
+/* NFC helpers */
+static int hangul_decomp(uint32_t cp, uint32_t out[3]) {
+    if (cp < 0xAC00 || cp > 0xD7A3) return 0;
+    uint32_t s = cp - 0xAC00;
+    out[0] = 0x1100 + s / 588;
+    out[1] = 0x1161 + (s % 588) / 28;
+    if (s % 28) { out[2] = 0x11A7 + s % 28; return 3; }
+    return 2;
+}
+static int hangul_compose(uint32_t a, uint32_t b) {
+    /* L x V or (LV) x T or LVT x T */
+    if (a >= 0x1100 && a <= 0x1112 && b >= 0x1161 && b <= 0x1175) {
+        uint32_t l = a - 0x1100, v = b - 0x1161;
+        return (int)(0xAC00 + l * 588 + v * 28);
+    }
+    if (a >= 0xAC00 && a <= 0xD7A3 && (a - 0xAC00) % 28 == 0 &&
+        b >= 0x11A8 && b <= 0x11C2) {
+        return (int)(a + (b - 0x11A7));
+    }
+    return -1;
+}
+static int32_t nfc_dec(const FtTokenizer *tk, uint32_t cp) {
+    /* binary search nfc_dec_cp */
+    uint32_t lo = 0, hi = tk->n_nfc_dec;
+    while (lo < hi) {
+        uint32_t m = (lo + hi) / 2;
+        if (tk->nfc_dec_cp[m] < cp) lo = m + 1; else hi = m;
+    }
+    if (lo < tk->n_nfc_dec && tk->nfc_dec_cp[lo] == cp) return (int32_t)lo;
+    return -1;
+}
+static uint32_t nfc_ccc(const FtTokenizer *tk, uint32_t cp) {
+    uint32_t lo = 0, hi = tk->n_nfc_ccc;
+    while (lo < hi) {
+        uint32_t m = (lo + hi) / 2;
+        if (tk->nfc_ccc_cp[m] < cp) lo = m + 1; else hi = m;
+    }
+    if (lo < tk->n_nfc_ccc && tk->nfc_ccc_cp[lo] == cp) return tk->nfc_ccc_val[lo];
+    return 0;
+}
+static int32_t nfc_compose(const FtTokenizer *tk, uint32_t a, uint32_t b) {
+    int32_t r = hangul_compose((int)a, (int)b);
+    if (r >= 0) return r;
+    /* binary search pair (a,b) in nfc_cmp triples */
+    uint32_t lo = 0, hi = tk->n_nfc_cmp;
+    while (lo < hi) {
+        uint32_t m = (lo + hi) / 2;
+        uint32_t ma = tk->nfc_cmp[m*3], mb = tk->nfc_cmp[m*3+1];
+        if (ma < a || (ma == a && mb < b)) lo = m + 1; else hi = m;
+    }
+    if (lo < tk->n_nfc_cmp && tk->nfc_cmp[lo*3] == a &&
+        tk->nfc_cmp[lo*3+1] == b)
+        return (int32_t)tk->nfc_cmp[lo*3+2];
+    return -1;
+}
+
+/* canonical-order + compose over a cp array (in place). returns count. */
+static uint32_t nfc_reorder_compose(const FtTokenizer *tk,
+                                    uint32_t *cps, uint32_t n) {
+    /* canonical ordering: stable insertion sort by ccc within each
+       segment after a ccc==0 starter (combining marks reorder). */
+    for (uint32_t i = 1; i < n; i++) {
+        uint32_t c = cps[i];
+        uint32_t cc = nfc_ccc(tk, c);
+        if (!cc) continue;
+        /* find start of this combining segment */
+        uint32_t j = i;
+        while (j > 0 && nfc_ccc(tk, cps[j-1]) != 0 &&
+               nfc_ccc(tk, cps[j-1]) > cc) {
+            cps[j] = cps[j-1]; j--;
+        }
+        cps[j] = c;
+        (void)c;
+    }
+    /* composition */
+    if (n == 0) return 0;
+    uint32_t w = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t c = cps[i];
+        if (w == 0) { cps[w++] = c; continue; }
+        /* starter = cps[w-1] if ccc(starter)==0 else none */
+        uint32_t cc = nfc_ccc(tk, c);
+        /* find last starter index */
+        int32_t s = -1;
+        for (int32_t k = (int32_t)w - 1; k >= 0; k--) {
+            if (nfc_ccc(tk, cps[k]) == 0) { s = k; break; }
+        }
+        if (s >= 0) {
+            /* blocking: c blocked if any char between s and end has
+               ccc==0 or ccc >= cc(c) (for cc(c)!=0) */
+            int blocked = 0;
+            if (cc) {
+                for (uint32_t k = (uint32_t)s + 1; k < w; k++) {
+                    uint32_t b = nfc_ccc(tk, cps[k]);
+                    if (b == 0 || b >= cc) { blocked = 1; break; }
+                }
+            }
+            if (!blocked) {
+                int32_t comp = nfc_compose(tk, cps[s], c);
+                if (comp >= 0) {
+                    cps[s] = (uint32_t)comp;
+                    /* marks between s and w that are still "active" stay;
+                       composed char consumed */
+                    continue;
+                }
+            }
+        }
+        cps[w++] = c;
+    }
+    return w;
+}
+
+/* full NFC on a UTF-8 buffer -> new malloc'd buffer */
+static unsigned char *nfc_normalize(const FtTokenizer *tk,
+                                    const unsigned char *in, size_t n,
+                                    size_t *out_n) {
+    /* decode to cps (with byte offsets not needed) */
+    uint32_t *cps = malloc((n + 1) * 4);
+    CpEnt *ents = malloc((n + 1) * sizeof(CpEnt));
+    uint32_t m = decode_cps(in, n, ents);
+    for (uint32_t i = 0; i < m; i++) cps[i] = ents[i].cp;
+    /* decompose */
+    uint32_t cap = m * 4 + 64, w = 0;
+    uint32_t *buf = malloc(cap * 4);
+    for (uint32_t i = 0; i < m; i++) {
+        uint32_t hd[3];
+        int hn = hangul_decomp(cps[i], hd);
+        if (hn) {
+            for (int k = 0; k < hn; k++) {
+                if (w == cap) { cap *= 2; buf = realloc(buf, cap*4); }
+                buf[w++] = hd[k];
+            }
+            continue;
+        }
+        int32_t di = nfc_dec(tk, cps[i]);
+        if (di >= 0) {
+            uint32_t off = tk->nfc_dec_off[di], L = tk->nfc_dec_len[di];
+            for (uint32_t k = 0; k < L; k++) {
+                if (w == cap) { cap *= 2; buf = realloc(buf, cap*4); }
+                buf[w++] = tk->nfc_dec_pool[off + k];
+            }
+        } else {
+            if (w == cap) { cap *= 2; buf = realloc(buf, cap*4); }
+            buf[w++] = cps[i];
+        }
+    }
+    free(cps); free(ents);
+    uint32_t nw = nfc_reorder_compose(tk, buf, w);
+    /* encode */
+    size_t ocap = nw * 4 + 8, on = 0;
+    unsigned char *out = malloc(ocap);
+    for (uint32_t i = 0; i < nw; i++) {
+        unsigned char enc[4];
+        size_t el = utf8_encode(buf[i], enc);
+        if (on + el > ocap) { ocap *= 2; out = realloc(out, ocap); }
+        memcpy(out + on, enc, el); on += el;
+    }
+    free(buf);
+    *out_n = on;
+    return out;
+}
+
 /* charsmap -> prepend -> replaces, producing a new buffer. */
 static unsigned char *normalize_seg(const FtTokenizer *tk,
                                     const unsigned char *in, size_t n,
                                     size_t *out_n) {
-    /* stage 1: charsmap (or identity) */
+    /* stage 0: NFC */
+    unsigned char *cur0 = NULL;
+    const unsigned char *inb = in;
+    size_t nb = n;
+    if (tk->flags & FLAG_NFC) {
+        cur0 = nfc_normalize(tk, in, n, &nb);
+        inb = cur0;
+    }
+    /* stage 1: charsmap (or identity) — grapheme-aware, shortest match */
     unsigned char *tmp = NULL;
     size_t tn = 0, tcap = 0;
     if (tk->cmap.units) {
-        tcap = n * 2 + 64;
+        tcap = nb * 2 + 64;
         tmp = malloc(tcap);
-        size_t i = 0;
-        while (i < n) {
-            const unsigned char *repl = NULL;
-            size_t ml = cm_match(&tk->cmap, in + i, n - i, &repl);
-            if (ml) {
-                size_t rl = strlen((const char *)repl);
-                if (tn + rl > tcap) { tcap *= 2; tmp = realloc(tmp, tcap); }
-                memcpy(tmp + tn, repl, rl); tn += rl;
-                i += ml;
-            } else {
-                /* consume one utf8 char; invalid -> U+FFFD, 1 byte */
-                size_t cl;
-                uint32_t cp = utf8_decode(in + i, n - i, &cl);
-                if (cl == 0) cl = 1;
-                unsigned char enc[4];
-                size_t el;
-                if (cp == 0xFFFD && cl == 1 && !(n - i >= 1 && in[i] < 0x80)) {
-                    /* invalid byte: emit replacement char, consume 1 */
-                    el = utf8_encode(0xFFFD, enc);
-                } else {
-                    el = utf8_encode(cp == 0xFFFFFFFFu ? 0xFFFD : cp, enc);
-                }
-                if (tn + el > tcap) { tcap *= 2; tmp = realloc(tmp, tcap); }
-                memcpy(tmp + tn, enc, el); tn += el;
-                i += cl;
-            }
+        /* decode whole input to cps once */
+        CpEnt *ents = malloc((nb + 1) * sizeof(CpEnt));
+        uint32_t m = decode_cps(inb, nb, ents);
+        uint32_t *cps = malloc(m * 4);
+        int *cls = malloc(m * sizeof(int));
+        int *incb = malloc(m * sizeof(int));
+        for (uint32_t i = 0; i < m; i++) {
+            cps[i] = ents[i].cp;
+            cls[i] = gcb_of(tk, cps[i]);
+            incb[i] = incb_of(tk, cps[i]);
         }
+        size_t gi = 0; /* grapheme start cp index */
+        for (uint32_t i = 1; i <= m; i++) {
+            if (i < m && !gcb_break(tk, cps, NULL, i, m, cls, incb))
+                continue;
+            /* grapheme = cps[gi..i); byte range [ents[gi].off, next-off) */
+            size_t goff = ents[gi].off;
+            size_t gend = (i < m) ? ents[i].off : nb;
+            size_t glen = gend - goff;
+            const unsigned char *g = inb + goff;
+            const unsigned char *repl = NULL;
+            int whole_hit = 0;
+            if (glen < 6) {
+                size_t ml = cm_match_first(&tk->cmap, g, glen, &repl);
+                if (ml) {
+                    whole_hit = 1;
+                    size_t rl = strlen((const char *)repl);
+                    if (tn + rl > tcap) { tcap *= 2; tmp = realloc(tmp, tcap); }
+                    memcpy(tmp + tn, repl, rl); tn += rl;
+                }
+            }
+            if (whole_hit) { gi = i; continue; }
+            /* no whole-grapheme match (or len>=6): per-char transform,
+               exactly like spm_precompiled normalize_string */
+            for (uint32_t k = gi; k < i; k++) {
+                size_t coff = ents[k].off;
+                size_t cend = (k + 1 < i) ? ents[k+1].off : gend;
+                size_t cl;
+                utf8_decode(inb + coff, cend - coff, &cl);
+                if (!cl) cl = cend - coff;
+                const unsigned char *cr = NULL;
+                size_t ml = cm_match_first(&tk->cmap, inb + coff, cl, &cr);
+                if (ml) {
+                    size_t rl = strlen((const char *)cr);
+                    if (tn + rl > tcap) { tcap *= 2; tmp = realloc(tmp, tcap); }
+                    memcpy(tmp + tn, cr, rl); tn += rl;
+                } else {
+                    size_t el = cend - coff;
+                    if (tn + el > tcap) { tcap *= 2; tmp = realloc(tmp, tcap); }
+                    memcpy(tmp + tn, inb + coff, el); tn += el;
+                }
+            }
+            gi = i;
+        }
+        free(ents); free(cps); free(cls); free(incb);
+        free(cur0); cur0 = NULL;
     } else {
-        tmp = malloc(n ? n : 1);
-        memcpy(tmp, in, n); tn = n;
+        tmp = malloc(nb ? nb : 1);
+        memcpy(tmp, inb, nb); tn = nb;
     }
-
-    /* stage 2: prepend */
+    free(cur0);
+    in = tmp; n = tn;
+    /* re-point: cur/tmp now holds stage-1 output */
     unsigned char *cur = tmp; size_t cn = tn;
     if (tk->prepend_len) {
         unsigned char *nb = malloc(tk->prepend_len + cn + 1);
@@ -793,7 +1199,6 @@ static unsigned char *normalize_seg(const FtTokenizer *tk,
 }
 
 /* ================= codepoint view ================= */
-typedef struct { uint32_t cp; uint32_t off; } CpEnt;
 /* decode bytes -> cp array; returns count, fills cps (malloc'd by caller
  * with capacity n+1) and offs parallel (byte offset of each cp) */
 static uint32_t decode_cps(const unsigned char *s, size_t n,
@@ -1275,16 +1680,82 @@ static void work_free(Work *w) {
     free(w->segs);
 }
 
-/* longest-match added token at position pos; returns length or 0 */
-static uint32_t added_match(const FtTokenizer *tk, const unsigned char *s,
-                            size_t n, size_t pos, uint32_t *id_out) {
+/* \w for single_word: Alphabetic|M|Nd|Pc|Join_Control */
+static int is_word_cp(const FtTokenizer *tk, uint32_t cp) {
+    for (int i = 0; i < 5; i++)
+        if (in_table(&tk->tab_w[i], cp)) return 1;
+    return 0;
+}
+/* cp ending just before byte pos (pos>0); returns 0 at boundary */
+static int prev_cp(const unsigned char *s, size_t pos, uint32_t *cp) {
+    if (!pos) return 0;
+    size_t st = pos;
+    while (st > 0 && (s[st - 1] & 0xC0) == 0x80) st--;
+    size_t cl;
+    *cp = utf8_decode(s + st, pos - st, &cl);
+    return 1;
+}
+/* cp starting at byte pos; returns byte len via *cl */
+static int next_cp(const unsigned char *s, size_t pos, size_t n,
+                   uint32_t *cp, size_t *cl) {
+    if (pos >= n) return 0;
+    *cp = utf8_decode(s + pos, n - pos, cl);
+    if (!*cl) *cl = 1;
+    return 1;
+}
+
+/* longest added-token match at pos.
+   phase 0: normalized=false tokens, pattern = raw content, text = raw.
+   phase 1: normalized=true tokens, pattern = normalized content,
+            text = normalized segment.
+   Applies lstrip/rstrip extension and single_word boundaries.
+   Returns match length (incl. strip extension) or 0. */
+static int added_match(const FtTokenizer *tk, const unsigned char *s,
+                       size_t n, size_t pos, int phase,
+                       uint32_t *id_out, size_t *mstart, size_t *mend) {
+    size_t best_len = 0, bst = 0, ben = 0;
+    uint32_t bid = 0;
     for (uint32_t i = 0; i < tk->n_added; i++) {
         const AddedTok *a = &tk->added[i];
-        if (a->len && pos + a->len <= n &&
-            memcmp(s + pos, a->bytes, a->len) == 0) {
-            *id_out = a->id;
-            return a->len;
+        int want_norm = (a->flags & AF_NORMALIZED) != 0;
+        if (want_norm != phase) continue;
+        const unsigned char *pat = want_norm ? a->norm : a->bytes;
+        uint32_t plen = want_norm ? a->norm_len : a->len;
+        if (!plen || pos + plen > n) continue;
+        if (memcmp(s + pos, pat, plen) != 0) continue;
+        /* single_word: neighbors of the match must not be \w */
+        if (a->flags & AF_SINGLE_WORD) {
+            uint32_t pc;
+            if (prev_cp(s, pos, &pc) && is_word_cp(tk, pc)) continue;
+            uint32_t nc; size_t ncl;
+            if (next_cp(s, pos + plen, n, &nc, &ncl) &&
+                is_word_cp(tk, nc)) continue;
         }
+        /* lstrip/rstrip extend the consumed span over whitespace */
+        size_t st = pos, en = pos + plen;
+        if (a->flags & AF_LSTRIP) {
+            for (;;) {
+                uint32_t pc;
+                if (!prev_cp(s, st, &pc) || !is_ws_cp(pc)) break;
+                size_t p = st - 1;
+                while (p > 0 && (s[p] & 0xC0) == 0x80) p--;
+                st = p;
+            }
+        }
+        if (a->flags & AF_RSTRIP) {
+            while (en < n) {
+                uint32_t nc; size_t ncl;
+                if (!next_cp(s, en, n, &nc, &ncl) || !is_ws_cp(nc)) break;
+                en += ncl;
+            }
+        }
+        if (en - st > best_len) {
+            best_len = en - st; bst = st; ben = en; bid = a->id;
+        }
+    }
+    if (best_len) {
+        *id_out = bid; *mstart = bst; *mend = ben;
+        return 1;
     }
     return 0;
 }
@@ -1365,36 +1836,73 @@ static void pretok_uni(const FtTokenizer *tk, Work *w,
     free(cps);
 }
 
-/* process one raw text segment through normalize+pretok */
+/* emit pretok jobs for a gap inside an already-normalized segment */
+static void emit_norm_gap(const FtTokenizer *tk, Work *w,
+                          const unsigned char *seg, size_t b0, size_t b1) {
+    if (b1 <= b0) return;
+    if (tk->model_type == MODEL_BPE) pretok_bpe(tk, w, seg + b0, b1 - b0);
+    else pretok_uni(tk, w, seg + b0, b1 - b0);
+}
+
+/* phase-1 extraction on a normalized segment: normalized=true added
+   tokens match here; gaps go to the model pretok. */
+static void extract_norm_phase(const FtTokenizer *tk, Work *w,
+                               const unsigned char *seg, size_t n) {
+    size_t pos = 0;
+    while (pos < n) {
+        /* leftmost match at/after pos */
+        size_t k = pos, ms = 0, me = 0;
+        uint32_t aid = 0;
+        int found = 0;
+        while (k < n) {
+            if (added_match(tk, seg, n, k, 1, &aid, &ms, &me)) {
+                found = 1; break;
+            }
+            k++;
+        }
+        if (!found) { emit_norm_gap(tk, w, seg, pos, n); break; }
+        if (ms < pos) ms = pos;      /* don't cross previous unit */
+        emit_norm_gap(tk, w, seg, pos, ms);
+        unit_push(w, (Unit){1, aid, 0});
+        pos = me;
+    }
+}
+
+/* process one raw text segment: normalize, then phase-1 extract */
 static void process_segment(const FtTokenizer *tk, Work *w,
                             const unsigned char *raw, size_t rawlen) {
     size_t nlen;
     unsigned char *nb = normalize_seg(tk, raw, rawlen, &nlen);
     seg_track(w, nb);
-    if (tk->model_type == MODEL_BPE) pretok_bpe(tk, w, nb, nlen);
-    else pretok_uni(tk, w, nb, nlen);
+    if (!nlen) return;
+    /* fast path: no normalized=true tokens -> whole segment is one gap */
+    extract_norm_phase(tk, w, nb, nlen);
 }
 
-/* build work for one input text */
+/* build work for one input text: phase-0 extraction on raw bytes
+   (normalized=false added tokens), gaps normalized + phase-1. */
 static void build_work(const FtTokenizer *tk, Work *w,
                        const unsigned char *text, size_t len) {
     size_t pos = 0;
     while (pos < len) {
-        uint32_t aid;
-        uint32_t al = added_match(tk, text, len, pos, &aid);
-        if (al) {
-            unit_push(w, (Unit){1, aid, 0});
-            pos += al;
-        } else {
-            /* find next added-token occurrence or end */
-            size_t next = len, k;
-            for (k = pos + 1; k < len; k++) {
-                uint32_t dummy;
-                if (added_match(tk, text, len, k, &dummy)) { next = k; break; }
+        size_t k = pos, ms = 0, me = 0;
+        uint32_t aid = 0;
+        int found = 0;
+        while (k < len) {
+            if (added_match(tk, text, len, k, 0, &aid, &ms, &me)) {
+                found = 1; break;
             }
-            process_segment(tk, w, text + pos, next - pos);
-            pos = next;
+            k++;
         }
+        if (!found) {
+            process_segment(tk, w, text + pos, len - pos);
+            break;
+        }
+        if (ms < pos) ms = pos;
+        if (ms > pos)
+            process_segment(tk, w, text + pos, ms - pos);
+        unit_push(w, (Unit){1, aid, 0});
+        pos = me;
     }
 }
 

@@ -83,18 +83,35 @@ def _ftok_batch(ftok_bin, ftok_model, texts):
     return out
 
 
-def run_model(name, tok_json, ftok_bin, ftok_model, n_random=200):
+def run_model(name, tok_json, ftok_bin, ftok_model, n_random=4000):
     from tokenizers import Tokenizer
     tok = Tokenizer.from_file(tok_json)
     tests = list(TESTS)
     import random
     import string
     rng = random.Random(42)
+    # ASCII-ish pool plus a Unicode-heavy pool: combining marks, rare
+    # scripts, Hangul jamo/syllables, emoji ZWJ sequences, RI flags,
+    # special-token literals and whitespace runs.
     alpha = (string.ascii_letters + string.digits +
              " \n\t.,!?'-()[]{}<>@#$%^&*é日😀\r\n_+=;:'\"/\\|`~")
+    uni_pool = (
+        list(alpha) +
+        ["\u0301", "\u0300", "\u20d0", "\uFE0F", "\u200d", "\u00ad",
+         "\u2028", "\u0085", "\U0001f1fa", "\U0001f1f8",
+         "\u1100", "\u1161", "\u11a8", "\uac00", "\uac01",
+         "\u4e2d", "\u6587", "\u05d0", "\u0644", "\u0e01",
+         "\U00010400", "\U0001d400", "\U000e0001",
+         "</s>", "<unk>", "<s>", "<|im_end|>", "<|im_start|>",
+         "<pad>", "<extra_id_0>", "<0x41>", "  ", "\n\n",
+         "\u0301\u0300", "e\u0301", "\u00e9", "\u2126", "\u212b"])
     for _ in range(n_random):
-        tests.append("".join(rng.choice(alpha)
-                             for _ in range(rng.randint(1, 120))))
+        if rng.random() < 0.5:
+            tests.append("".join(rng.choice(alpha)
+                                 for _ in range(rng.randint(1, 120))))
+        else:
+            tests.append("".join(rng.choice(uni_pool)
+                                 for _ in range(rng.randint(1, 60))))
     fts = _ftok_batch(ftok_bin, ftok_model, tests)
     if fts is None or len(fts) != len(tests):
         print(f"{name}: FATAL ftok batch failed")

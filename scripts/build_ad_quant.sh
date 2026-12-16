@@ -64,16 +64,28 @@ import json, sys, urllib.request
 api = "https://huggingface.co/api/datasets/AtomicChat/calib-corpora/tree/main/pool/multilingual"
 raw = "https://huggingface.co/datasets/AtomicChat/calib-corpora/resolve/main/"
 listing = json.load(urllib.request.urlopen(api))
-cap, got = 10 * 1024 * 1024, 0
+cap, got, junk = 10 * 1024 * 1024, 0, 0
 with open(sys.argv[1], "wb") as out:
     for item in listing:
-        if got >= cap or not item["path"].endswith(".txt"):
+        if got >= cap or not item["path"].endswith((".txt", ".jsonl")):
             continue
         data = urllib.request.urlopen(raw + item["path"]).read()
+        if item["path"].endswith(".jsonl"):
+            # pool jsonl: one record per line, prose lives in the text field
+            lines = []
+            for line in data.decode("utf-8", "replace").splitlines():
+                try:
+                    text = json.loads(line).get("text", "")
+                except json.JSONDecodeError:
+                    junk += 1
+                    continue
+                if text:
+                    lines.append(text)
+            data = ("\n".join(lines) + "\n").encode("utf-8")
         out.write(data if data.endswith(b"\n") else data + b"\n")
         got += len(data)
         print(f"  + {item['path']} ({len(data)} B)")
-print(f"calib corpus: {got} bytes")
+print(f"calib corpus: {got} bytes ({junk} unparsable lines skipped)")
 PY
   fi
 }

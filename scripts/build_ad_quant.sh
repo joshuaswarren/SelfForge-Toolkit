@@ -61,15 +61,15 @@ fetch_corpora() {
     log "assembling calibration corpus from the multilingual pool"
     python3 - "$CALIB_CORPUS" <<'PY'
 import json, sys, urllib.request
-base = "https://huggingface.co/datasets/AtomicChat/calib-corpora/resolve/main/"
-listing = json.load(urllib.request.urlopen(base.rsplit("/", 2)[0] +
-    "/api/datasets/AtomicChat/calib-corpora/tree/main/pool/multilingual"))
+api = "https://huggingface.co/api/datasets/AtomicChat/calib-corpora/tree/main/pool/multilingual"
+raw = "https://huggingface.co/datasets/AtomicChat/calib-corpora/resolve/main/"
+listing = json.load(urllib.request.urlopen(api))
 cap, got = 10 * 1024 * 1024, 0
 with open(sys.argv[1], "wb") as out:
     for item in listing:
         if got >= cap or not item["path"].endswith(".txt"):
             continue
-        data = urllib.request.urlopen(base + item["path"]).read()
+        data = urllib.request.urlopen(raw + item["path"]).read()
         out.write(data if data.endswith(b"\n") else data + b"\n")
         got += len(data)
         print(f"  + {item['path']} ({len(data)} B)")

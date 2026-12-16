@@ -88,7 +88,11 @@ policy-gradient term through `w = σ(χ/η)`: rare successes
 (breakthroughs) keep their full gradient, rare failures (blunders)
 are suppressed toward zero, familiar actions gate near ½. `η → 0`
 hard-gates on positive delight; `η → ∞` recovers standard PG.
-`scripts/delight.py` exposes the same math for the Gen-3.6 RL loop.
+`scripts/delight.py` exposes the same math (`dg_pg_loss`, `pg_loss`,
+`group_advantages`, `delight_diagnostics`) for the Gen-5 RL loop; see
+[docs/dpg-ab-eval-receipt.md](docs/dpg-ab-eval-receipt.md) for the
+5-seed offline A/B evaluation against standard PG on 960 recorded
+OptBench-v4 rollouts.
 
 **32 GB Mac — mlx-lm LoRA:**
 
@@ -136,9 +140,21 @@ SelfForge-35B ships under.
 - `scripts/merge_adapter.py` — CPU adapter merge (no GPU needed); casts
   floating-point tensors only, integer buffers pass through bit-exact
 - `scripts/verify_export.py` — pre-upload integer-tensor integrity gate
-- `scripts/delight.py` — Delightful Policy Gradient gate + trainer
+- `scripts/delight.py` — Delightful Policy Gradient gate, GRPO
+  `group_advantages`, `pg_loss`, diagnostics, and trainer
+- `scripts/quantize_gsq_rco.py` — ISTA-DASLab GSQ-RCO non-uniform GGUF
+  packer (`Q3_K` ~16.61 GB / `IQ2_S` ~13.39 GB for 24 GB GPUs & 32 GB
+  Macs, Strata-ready); see `docs/gsq-rco-quantization.md`
+- `scripts/speedup_coverage_reward.py` — whole-program ABBA wall-clock
+  speedup-coverage reward (Dragstrip) with strict bit-exact / 0-ULP gate
+  and process-group isolation
+- `scripts/artrl_rewriter.py` — ArtRL trace-guided task rewriter for
+  zero-variance OptBench groups + decoupled blind RSI-Audit verifier +
+  frozen held-out isolation
+- `scripts/eval_dpg_ab.py` — reproducible offline DPG vs Standard PG A/B
+  evaluator; measured receipt in `docs/dpg-ab-eval-receipt.md`
 - `scripts/export_gguf.sh` — merged → Q4_K_M GGUF (gates included)
-- `tests/test_delight.py` — DG unit tests (torch only)
-- `tests/test_train_gguf_unsloth.py` — GGUF trainer wiring tests (fakes,
-  torch only)
+- `tests/` — pytest suite covering DPG, GSQ-RCO quantization, whole-program
+  speedup-coverage grading, ArtRL + RSI-Audit, DPG A/B eval, and GGUF
+  LoRA training
 - `configs/` — pinned run configs

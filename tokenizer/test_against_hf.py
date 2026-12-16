@@ -72,6 +72,15 @@ TESTS = [
     "a" + ("̧̇" * 20000),
     "x" + "̃" * 80000,
     "̧̣̂" * 20000,
+    # starter + mark + starter: a ccc==0 char composes only with an
+    # ADJACENT starter; intervening marks block it (w71 NFC differential)
+    "き" + "́" + "゙",          # composed char + marks (reorder/compose check)
+    "가" + "́" + "ᆨ",          # Hangul LV + mark + T jamo: blocked, stays split
+    "가" + "ᆨ",               # same pair adjacent: composes to 각
+    "ଅ" + "́" + "ଡ଼",          # Oriya letter + mark + letter
+    "ଅଡ଼",                   # Oriya adjacent sequence check
+    "ᄀ" + "́" + "ᅡ",          # Hangul L + mark + V jamo: blocked
+    "ᄀ" + "ᅡ",               # adjacent: composes to 가
 ]
 
 

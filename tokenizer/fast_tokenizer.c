@@ -1035,7 +1035,10 @@ static uint32_t nfc_reorder_compose(const FtTokenizer *tk,
         uint32_t c = cps[i];
         uint32_t cc = nfc_ccc(tk, c);
         int composed = 0;
-        if (w != 0 && starter >= 0 && (!cc || max_ccc < cc)) {
+        /* cc==0: a starter composes only with an adjacent starter — any
+           intervening char blocks it (ccc(B) >= 0 always). */
+        if (w != 0 && starter >= 0 && (cc ? max_ccc < cc
+                                      : starter == (int32_t)w - 1)) {
             int32_t comp = nfc_compose(tk, cps[starter], c);
             if (comp >= 0) {
                 cps[starter] = (uint32_t)comp;

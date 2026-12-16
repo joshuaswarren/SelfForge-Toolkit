@@ -94,6 +94,24 @@ hard-gates on positive delight; `η → ∞` recovers standard PG.
 5-seed offline A/B evaluation against standard PG on 960 recorded
 OptBench-v4 rollouts.
 
+**Full-Vocab Blockwise OPD** (Brandon Amos, Dec 2026) — exact full-vocabulary
+on-policy distillation without materializing `[N, V]` logits (essential for
+Qwen4's `V = 248,320` vocabulary on 24–128 GB GPUs):
+
+```bash
+python3 scripts/train_qlora.py ... --opd --opd-divergence reverse_kl \
+    --opd-token-chunk 128 --opd-vocab-tile 32768 \
+    --opd-teacher-head teacher_lm_head.safetensors \
+    --opd-teacher-packets packets_dir \
+    --delight-gate --delight-eta 1.0   # optional: fuse DPG + Full-Vocab OPD
+```
+
+Teachers transmit compact pre-LM-head hidden states `[N, d_T]` (`60–121x`
+smaller than `[N, 248320]` logits) with SHA-256 LM-head verification; the
+trainer computes exact `reverse_kl`, `forward_kl`, or generalized `jsd` in
+`O(C * V)` (or `O(C * B)` with `--opd-tile-projection`) memory with analytic
+recomputed backward. See [docs/full-vocab-opd.md](docs/full-vocab-opd.md).
+
 **32 GB Mac — mlx-lm LoRA:**
 
 ```bash
@@ -142,6 +160,10 @@ SelfForge-35B ships under.
 - `scripts/verify_export.py` — pre-upload integer-tensor integrity gate
 - `scripts/delight.py` — Delightful Policy Gradient gate, GRPO
   `group_advantages`, `pg_loss`, diagnostics, and trainer
+- `scripts/full_vocab_opd.py` — Full-Vocab Blockwise OPD (hidden-state
+  transport, exact chunked/tiled reverse KL / forward KL / JSD with
+  recomputed backward, and zero-logit-materialization DPG + OPD fusion);
+  see `docs/full-vocab-opd.md`
 - `scripts/quantize_gsq_rco.py` — ISTA-DASLab GSQ-RCO non-uniform GGUF
   packer (`Q3_K` ~16.61 GB / `IQ2_S` ~13.39 GB for 24 GB GPUs & 32 GB
   Macs, Strata-ready); see `docs/gsq-rco-quantization.md`

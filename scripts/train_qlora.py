@@ -90,8 +90,12 @@ def main() -> int:
                     help="also write a merged BF16 checkpoint under OUT/merged")
     ap.add_argument("--seed", type=int, default=10815)
     from delight import add_delight_args
+    from full_vocab_opd import add_opd_args
     add_delight_args(ap)
+    add_opd_args(ap)
     args = ap.parse_args()
+    if args.opd and not args.opd_teacher_packets:
+        ap.error("--opd requires --opd-teacher-packets (pre-transported .sfopd hidden states)")
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -138,19 +142,43 @@ def main() -> int:
     model.enable_input_require_grads()
 
     rows = load_rows(Path(args.corpus))
-    if args.delight_gate:
+    teacher_head = None
+    if args.delight_gate or args.opd:
         # Contrastive rows become paired rollouts: chosen adv=+1,
-        # rejected adv=-1. Surprisal is mean -logp over the full
-        # rendered sequence (the shared prompt part is identical
-        # within a pair, so the asymmetry rides on the completion).
+        # rejected adv=-1. When --opd is enabled with --opd-teacher-packets,
+        # pair tokenized rows with lazy .sfopd packets (keeping bf16 compact).
+        rendered = to_sft(rows, tok, delight=args.delight_gate)
         feats = []
-        for r in to_sft(rows, tok, delight=True):
+        for r in rendered:
             enc = tok(r["text"], truncation=True, max_length=args.seq_len)
-            feats.append({"input_ids": enc["input_ids"],
-                          "attention_mask": enc["attention_mask"],
-                          "labels": list(enc["input_ids"]),
-                          "adv": r["adv"]})
-        data = Dataset.from_list(feats)
+            feats.append({
+                "input_ids": enc["input_ids"],
+                "attention_mask": enc["attention_mask"],
+                "labels": list(enc["input_ids"]),
+                "adv": r["adv"],
+            })
+
+        if args.opd:
+            from full_vocab_opd import (
+                OPDPacketDataset,
+                load_frozen_teacher_head,
+            )
+
+            teacher_head_ref = None
+            if args.opd_teacher_head:
+                w_t, b_t, teacher_head_ref = load_frozen_teacher_head(
+                    Path(args.opd_teacher_head)
+                )
+                teacher_head = (w_t, b_t)
+            pkt_path = Path(args.opd_teacher_packets)
+            packet_files = (
+                [pkt_path] if pkt_path.is_file() else sorted(pkt_path.glob("*.sfopd"))
+            )
+            data = OPDPacketDataset(
+                feats, packet_files, expected_head_ref=teacher_head_ref
+            )
+        else:
+            data = Dataset.from_list(feats)
     else:
         data = Dataset.from_list(to_sft(rows, tok))
     if not len(data):
@@ -175,7 +203,40 @@ def main() -> int:
         gradient_checkpointing=True,
         optim="paged_adamw_8bit",
     )
-    if args.delight_gate:
+    if args.opd:
+        from delight import config_from_args
+        from full_vocab_opd import (
+            OPDPadCollator,
+            extract_lm_head,
+            full_vocab_opd_trainer_cls,
+            opd_config_from_args,
+        )
+        cfg.remove_unused_columns = False
+        if teacher_head is None:
+            w_base, b_base = extract_lm_head(model)
+            teacher_head = (
+                w_base.detach().clone(),
+                b_base.detach().clone() if b_base is not None else None,
+            )
+        opd_cfg = opd_config_from_args(args)
+        dg_cfg = config_from_args(args) if args.delight_gate else None
+        FullVocabOPDTrainer = full_vocab_opd_trainer_cls()
+        trainer = FullVocabOPDTrainer(
+            opd=opd_cfg,
+            teacher_lm_head=teacher_head,
+            delight=dg_cfg,
+            model=model,
+            args=cfg,
+            train_dataset=data,
+            data_collator=OPDPadCollator(tok.pad_token_id),
+            processing_class=tok,
+        )
+        log(
+            f"full-vocab OPD ON: div={opd_cfg.divergence} C={opd_cfg.token_chunk_size} "
+            f"B={opd_cfg.vocab_tile_size} tile_proj={opd_cfg.tile_projection} "
+            f"delight_gate={args.delight_gate}"
+        )
+    elif args.delight_gate:
         from delight import (PadCollator, config_from_args,
                              delight_trainer_cls)
         cfg.remove_unused_columns = False   # `adv` must reach the collator

@@ -65,6 +65,13 @@ TESTS = [
     "\n\n\nonly newlines\n\n\n",
     "numbers 0123456789",
     "special <0x41> literal",
+    # long combining-mark runs: regression for the quadratic NFC
+    # reorder/compose path (was ~6s/45s/60s at these sizes, now ~0.5s)
+    "e" + "́" * 20000,
+    "a" + ("̣̂" * 20000),
+    "a" + ("̧̇" * 20000),
+    "x" + "̃" * 80000,
+    "̧̣̂" * 20000,
 ]
 
 

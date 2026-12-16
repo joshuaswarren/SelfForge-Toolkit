@@ -976,58 +976,77 @@ static int32_t nfc_compose(const FtTokenizer *tk, uint32_t a, uint32_t b) {
     return -1;
 }
 
-/* canonical-order + compose over a cp array (in place). returns count. */
+/* canonical-order + compose over a cp array (in place). returns count.
+   Linear, not quadratic: marks reorder per starter-delimited run (counting
+   sort for long runs, insertion for short), and composition tracks the last
+   starter index plus the max ccc since it instead of rescanning. */
 static uint32_t nfc_reorder_compose(const FtTokenizer *tk,
                                     uint32_t *cps, uint32_t n) {
-    /* canonical ordering: stable insertion sort by ccc within each
-       segment after a ccc==0 starter (combining marks reorder). */
-    for (uint32_t i = 1; i < n; i++) {
-        uint32_t c = cps[i];
-        uint32_t cc = nfc_ccc(tk, c);
-        if (!cc) continue;
-        /* find start of this combining segment */
-        uint32_t j = i;
-        while (j > 0 && nfc_ccc(tk, cps[j-1]) != 0 &&
-               nfc_ccc(tk, cps[j-1]) > cc) {
-            cps[j] = cps[j-1]; j--;
+    /* canonical ordering: stable sort by ccc inside each maximal run of
+       nonzero-ccc chars (ccc==0 starters delimit runs and never move). */
+    uint32_t *tmp = NULL;
+    uint32_t i = 0;
+    while (i < n) {
+        if (!nfc_ccc(tk, cps[i])) { i++; continue; }
+        uint32_t a = i;
+        while (i < n && nfc_ccc(tk, cps[i])) i++;
+        uint32_t len = i - a;
+        if (len < 2) continue;
+        if (len <= 48) {
+            for (uint32_t p = a + 1; p < i; p++) {
+                uint32_t c = cps[p];
+                uint32_t cc = nfc_ccc(tk, c);
+                uint32_t j = p;
+                while (j > a && nfc_ccc(tk, cps[j-1]) > cc) {
+                    cps[j] = cps[j-1]; j--;
+                }
+                cps[j] = c;
+            }
+        } else {
+            /* ccc <= 240 always; counting sort is stable like the insertion
+               path and O(len) instead of O(len^2) on mark-heavy runs. */
+            if (!tmp) tmp = malloc(n * sizeof(uint32_t));
+            if (!tmp) return 0;
+            uint32_t cnt[256] = {0};
+            for (uint32_t p = a; p < i; p++) cnt[nfc_ccc(tk, cps[p])]++;
+            uint32_t sum = 0;
+            for (int b = 0; b < 256; b++) {
+                uint32_t t = cnt[b]; cnt[b] = sum; sum += t;
+            }
+            for (uint32_t p = a; p < i; p++) {
+                uint32_t cc = nfc_ccc(tk, cps[p]);
+                tmp[cnt[cc]++] = cps[p];
+            }
+            memcpy(cps + a, tmp, len * sizeof(uint32_t));
         }
-        cps[j] = c;
-        (void)c;
     }
-    /* composition */
+    free(tmp);
+    /* composition: starter = last appended ccc==0 char; a char is blocked
+       iff the max ccc of the marks since that starter is >= its own ccc
+       (ccc==0 chars are never blocked, matching the reference scan which
+       only tests b==0 || b>=cc over chars after the last starter — and no
+       ccc==0 char can sit there by definition). Composed chars are consumed
+       before append, so they never enter max_ccc. */
     if (n == 0) return 0;
     uint32_t w = 0;
+    int32_t starter = -1;
+    uint32_t max_ccc = 0;
     for (uint32_t i = 0; i < n; i++) {
         uint32_t c = cps[i];
-        if (w == 0) { cps[w++] = c; continue; }
-        /* starter = cps[w-1] if ccc(starter)==0 else none */
         uint32_t cc = nfc_ccc(tk, c);
-        /* find last starter index */
-        int32_t s = -1;
-        for (int32_t k = (int32_t)w - 1; k >= 0; k--) {
-            if (nfc_ccc(tk, cps[k]) == 0) { s = k; break; }
-        }
-        if (s >= 0) {
-            /* blocking: c blocked if any char between s and end has
-               ccc==0 or ccc >= cc(c) (for cc(c)!=0) */
-            int blocked = 0;
-            if (cc) {
-                for (uint32_t k = (uint32_t)s + 1; k < w; k++) {
-                    uint32_t b = nfc_ccc(tk, cps[k]);
-                    if (b == 0 || b >= cc) { blocked = 1; break; }
-                }
-            }
-            if (!blocked) {
-                int32_t comp = nfc_compose(tk, cps[s], c);
-                if (comp >= 0) {
-                    cps[s] = (uint32_t)comp;
-                    /* marks between s and w that are still "active" stay;
-                       composed char consumed */
-                    continue;
-                }
+        int composed = 0;
+        if (w != 0 && starter >= 0 && (!cc || max_ccc < cc)) {
+            int32_t comp = nfc_compose(tk, cps[starter], c);
+            if (comp >= 0) {
+                cps[starter] = (uint32_t)comp;
+                composed = 1;
             }
         }
-        cps[w++] = c;
+        if (composed) continue;
+        cps[w] = c;
+        if (!cc) { starter = (int32_t)w; max_ccc = 0; }
+        else if (cc > max_ccc) max_ccc = cc;
+        w++;
     }
     return w;
 }

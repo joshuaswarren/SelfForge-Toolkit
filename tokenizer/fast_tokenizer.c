@@ -476,6 +476,9 @@ static int load_header(FtTokenizer *tk, Reader *r) {
         for (uint32_t i = 0; i < tk->n_nfc_ccc; i++) {
             tk->nfc_ccc_cp[i] = r_u32(r);
             tk->nfc_ccc_val[i] = r_u32(r);
+            /* ccc indexes a 256-bucket counting sort in NFC reorder; a
+               corrupt .ftok value must not reach it. */
+            if (tk->nfc_ccc_val[i] > 255) return -1;
         }
         if (r->err) return -1;
     }

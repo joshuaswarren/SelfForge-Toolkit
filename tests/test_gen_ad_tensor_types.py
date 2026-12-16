@@ -125,9 +125,28 @@ def test_protections_win_over_default(tmp_path):
     assert got["output.weight"] == "Q5_0"
 
 
-def test_int64_ple_buffer_is_never_in_the_map(tmp_path):
+def test_ple_buffer_stays_protected_at_bf16(tmp_path):
     got = as_dict(run_assign(tmp_path, src_tensors()))
+    assert got["per_layer_token_embd.weight"] == "BF16", (
+        "the PLE buffer must stay at native BF16 (protection directive); "
+        "the donor's custom PLE quant is the documented size lever")
+
+
+def test_declared_integer_keep_is_excluded_and_enforced(tmp_path):
+    # a source that ships the buffer as a native integer type (the donor's
+    # type 42): with the tensor declared keep-integer it drops out of the
+    # map and a float source with the same declaration is fatal
+    recipe = dict(RECIPE)
+    recipe["target"] = dict(RECIPE["target"],
+                            keep_integer_tensors=["per_layer_token_embd.weight"])
+    ts = [t for t in src_tensors() if t[0] != "per_layer_token_embd.weight"]
+    ts.append(("per_layer_token_embd.weight", 42, (128, 4096)))
+    got = as_dict(run_assign(tmp_path, ts, recipe))
     assert "per_layer_token_embd.weight" not in got
+    ts_float = [t for t in src_tensors() if t[0] != "per_layer_token_embd.weight"]
+    ts_float.append(("per_layer_token_embd.weight", "F16", (128, 4096)))
+    with pytest.raises(SystemExit, match="integer-keep"):
+        run_assign(tmp_path, ts_float, recipe)
 
 
 def test_expert_bands_follow_the_donor_exactly(tmp_path):
@@ -150,13 +169,6 @@ def test_unmatched_tensor_falls_back_to_donor_floor(tmp_path):
     assert got["weird_new_tensor.weight"] == RECIPE["target"]["default_type"]
 
 
-def test_float_tensor_declared_integer_keep_is_fatal(tmp_path):
-    ts = [t for t in src_tensors() if t[0] != "per_layer_token_embd.weight"]
-    ts.append(("per_layer_token_embd.weight", "F16", (128, 4096)))
-    with pytest.raises(SystemExit, match="integer-keep"):
-        run_assign(tmp_path, ts)
-
-
 def test_wrong_arch_is_fatal(tmp_path):
     p = tmp_path / "src.gguf"
     p.write_bytes(pack_header(src_tensors(), arch="llama"))
@@ -167,5 +179,4 @@ def test_wrong_arch_is_fatal(tmp_path):
 def test_every_tensor_is_covered(tmp_path):
     assignments = run_assign(tmp_path, src_tensors())
     assigned = {n for n, _, _ in assignments}
-    src = {n for n, _, _ in src_tensors()} - {"per_layer_token_embd.weight"}
-    assert assigned == src
+    assert assigned == {n for n, _, _ in src_tensors()}

@@ -21,11 +21,11 @@
     "  attention (x10)   attn_q/k/v/output + q/k_norm            -> Q5_0/F32",
     "  GDN/SSM (x30)     ssm_out/beta_alpha Q5_0; ssm_a/conv1d/",
     "                    dt.bias/norm F32",
-    "  PLE               per_layer_token_embd stays its native",
-    "                    integer type (never listed in the map;",
-    "                    llama-quantize leaves non-float tensors",
-    "                    untouched; verify_export.py gates integrity)",
-    "                    ple_conv1d/key/value BF16; ple_norm_* F32",
+    "  PLE               per_layer_token_embd -> BF16 (protected; the",
+    "                    donor squeezed it to a custom PLE quant, type 42",
+    "                    - flipping to that class is the documented size",
+    "                    lever, default OFF); ple_conv1d/key/value BF16;",
+    "                    ple_norm_* F32",
     "  hyper-connections hc_* Q5_0; hc/ple/output_hc norms F32",
     "  indexer (x10)     q_proj/k_proj BF16; norms F32"
   ],
@@ -43,7 +43,7 @@
     "layers": 40,
     "default_type": "Q5_0",
     "imatrix_required_types": ["IQ2_XS", "IQ4_NL", "Q3_K_XXS", "IQ1_M", "IQ1_S", "IQ2_XXS", "IQ2_S", "IQ3_XXS", "IQ3_S"],
-    "keep_integer_tensors": ["per_layer_token_embd.weight"]
+    "keep_integer_tensors": []
   },
   "fixed_rules": [
     {"match": "ffn_gate_inp", "type": "F32", "why": "router"},
@@ -77,6 +77,7 @@
     {"match": "ple_key", "type": "BF16", "why": "PLE"},
     {"match": "ple_value", "type": "BF16", "why": "PLE"},
     {"match": "ple_norm", "type": "F32", "why": "PLE norm"},
+    {"match": "per_layer_token_embd", "type": "BF16", "why": "PLE buffer stays protected at native BF16 (protection directive #13381); the donor squeezed it to a custom PLE quant (type 42, Q2_0/IQ4_NL class per their README) - flipping this to that class is the documented size lever, default OFF"},
     {"match": "token_embd.weight", "type": "IQ2_XS", "why": "donor squeezed the embedding"},
     {"match": "output.weight", "type": "Q5_0", "why": "donor Q5_0 output head"},
     {"match": "output_hc_up", "type": "Q5_0", "why": "output hc"},

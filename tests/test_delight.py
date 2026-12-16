@@ -9,8 +9,9 @@ import pytest
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
-from delight import (DelightConfig, delight, dg_gate, dg_pg_loss, dg_weights,
-                     per_example_logp, rollout_keep_mask, surprisal)
+from delight import (DelightConfig, delight, delight_diagnostics, dg_gate,
+                     dg_pg_loss, dg_weights, per_example_logp, pg_loss,
+                     rollout_keep_mask, surprisal)
 
 torch.manual_seed(0)
 
@@ -139,6 +140,24 @@ class TestLossAndFilter:
         assert g[1].item() == pytest.approx(0.0)   # chi=0.2 filtered out
         assert g[2].item() == pytest.approx(0.0)   # chi=-8 filtered out
         assert g[0].item() < 0                      # chi=8 survives
+
+    def test_pg_loss_matches_hedonic_limit_times_two(self):
+        lp_a = lp(-2.0, -6.0)
+        lp_b = lp(-2.0, -6.0)
+        a = adv(1.0, -1.0)
+        g_pg = torch.autograd.grad(pg_loss(lp_a, a), lp_a)[0]
+        g_dg = torch.autograd.grad(
+            dg_pg_loss(lp_b, a, DelightConfig(eta=1e6)), lp_b)[0]
+        assert torch.allclose(g_pg, 2.0 * g_dg, atol=1e-4)
+
+    def test_delight_diagnostics_reports_asymmetry(self):
+        d = delight_diagnostics(lp(-8.0, -8.0), adv(1.0, -1.0),
+                                DelightConfig(eta=1.0))
+        assert d["n"] == 2
+        assert d["w_pos_mean"] > 0.99
+        assert d["w_neg_mean"] < 0.01
+        assert d["pos_grad_mass_share"] > 0.99
+        assert d["neg_grad_mass_share"] < 0.01
 
 
 class TestPerExampleLogp:

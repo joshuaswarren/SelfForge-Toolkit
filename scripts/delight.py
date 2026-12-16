@@ -72,6 +72,62 @@ def dg_pg_loss(log_probs, advantages, config: DelightConfig = DelightConfig(),
     return -terms.mean()
 
 
+def pg_loss(log_probs, advantages, keep_mask=None):
+    """Standard policy-gradient loss: -mean(U * log pi).
+
+    Baseline paired with dg_pg_loss for matched A/B comparisons.
+    """
+    terms = advantages.detach() * log_probs
+    if keep_mask is not None:
+        n = keep_mask.sum().clamp(min=1)
+        return -(terms * keep_mask).sum() / n
+    return -terms.mean()
+
+
+def delight_diagnostics(log_probs, advantages,
+                        config: DelightConfig = DelightConfig()) -> dict:
+    """Detached gate telemetry for a batch of (log_probs, advantages)."""
+    import torch
+    lp = log_probs.detach().float()
+    adv = advantages.detach().float()
+    w, chi = dg_weights(lp, adv, config)
+    pos = adv > 0
+    neg = adv < 0
+    eff = (w * adv).abs()
+    eff_sum = float(eff.sum().item())
+    w_sum = float(w.sum().item())
+    w_sq_sum = float((w * w).sum().item())
+    ess = (w_sum * w_sum / w_sq_sum) if w_sq_sum > 0 else 0.0
+    n = int(lp.numel())
+    return {
+        "n": n,
+        "chi_mean": float(chi.mean().item()) if n else 0.0,
+        "w_mean": float(w.mean().item()) if n else 0.0,
+        "w_pos_mean": float(w[pos].mean().item()) if pos.any() else None,
+        "w_neg_mean": float(w[neg].mean().item()) if neg.any() else None,
+        "ess_ratio": (ess / n) if n else 0.0,
+        "pos_grad_mass_share": (float(eff[pos].sum().item()) / eff_sum
+                                if eff_sum > 0 else 0.0),
+        "neg_grad_mass_share": (float(eff[neg].sum().item()) / eff_sum
+                                if eff_sum > 0 else 0.0),
+    }
+
+
+def group_advantages(rewards, eps: float = 1e-6):
+    """GRPO advantages U = (r - mean) / (std + eps) per row of a
+    [..., rollouts] reward tensor, plus a [...] mask of zero-variance
+    groups. Zero-variance groups carry U = 0 (no gradient, gate or not):
+    route them to scripts/artrl_rewriter.py instead of spending a step
+    on them."""
+    import torch
+    r = torch.as_tensor(rewards, dtype=torch.float32)
+    std = r.std(dim=-1, unbiased=False, keepdim=True)
+    flat = std.squeeze(-1) <= eps
+    adv = (r - r.mean(dim=-1, keepdim=True)) / (std + eps)
+    adv = torch.where(flat.unsqueeze(-1), torch.zeros_like(adv), adv)
+    return adv, flat
+
+
 def rollout_keep_mask(chi, threshold: float):
     """Configurable low-delight rollout filter: keep chi >= threshold."""
     return chi >= threshold

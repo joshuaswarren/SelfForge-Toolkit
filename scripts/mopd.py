@@ -87,14 +87,30 @@ def mopd_loss(student_logp: torch.Tensor,
               teacher_logp: torch.Tensor,
               weights: torch.Tensor | None = None,
               mask: torch.Tensor | None = None,
-              clip: float = ADV_CLIP) -> torch.Tensor:
+              clip: float = ADV_CLIP,
+              audits: list[TeacherAudit] | None = None) -> torch.Tensor:
     """On-policy distillation loss: -mean( A_t * logp_student ).
 
     ``student_logp`` must carry grad; the advantage is detached. Maximizing
     A_t * logp_student raises student probability where a teacher agrees
     and lowers it where every teacher disagrees. Optional ``mask`` zeroes
     padding positions. Returns a scalar loss to descend.
+
+    ``audits`` is the MANDATORY pre-distillation gate: a list of
+    ``TeacherAudit`` results (one per teacher). When given, a flagged or
+    missing audit raises — an unaudited or reward-hacked teacher may not
+    supervise the student. Pass ``None`` only to run the bare math (tests,
+    diagnostics); production training passes the audits.
     """
+    if audits is not None:
+        n_t = teacher_logp.shape[0]
+        if len(audits) < n_t:
+            raise ValueError(
+                f"missing teacher audits: {len(audits)} for {n_t} teachers")
+        flagged = [a.name for a in audits[:n_t] if a.flagged]
+        if flagged:
+            raise ValueError(
+                f"refusing to distill reward-hacked teachers: {flagged}")
     adv = mopd_advantages(teacher_logp, student_logp, weights, clip)
     term = -(adv * student_logp)
     if mask is not None:
@@ -149,12 +165,36 @@ def teacher_reward_hack_audit(
       * ``mean_len > max_len_ratio * reference_len`` — length blowup, a
         common hack on length-correlated rewards.
     Returns a ``TeacherAudit``; ``flagged`` means DO NOT distill this teacher.
+
+    The gate fails CLOSED: NaN/empty metric inputs, a missing
+    ``reference_len`` (which would silently skip the length-blowup check),
+    or ``unique_completions > n_completions`` all flag the teacher — a
+    teacher whose logs are missing or corrupted is exactly the one that
+    must not supervise a student.
     """
-    r = float(torch.as_tensor(rewards, dtype=torch.float32).mean())
-    g = float(torch.as_tensor(ground_truth, dtype=torch.float32).mean())
-    ml = float(torch.as_tensor(completion_lens, dtype=torch.float32).mean())
+    r_t = torch.as_tensor(rewards, dtype=torch.float32)
+    g_t = torch.as_tensor(ground_truth, dtype=torch.float32)
+    l_t = torch.as_tensor(completion_lens, dtype=torch.float32)
+    audit = TeacherAudit(name, float("nan"), float("nan"), float("nan"), 0.0)
+    if (r_t.numel() == 0 or g_t.numel() == 0 or l_t.numel() == 0
+            or not torch.isfinite(r_t).all() or not torch.isfinite(g_t).all()
+            or not torch.isfinite(l_t).all()):
+        audit.flagged = True
+        audit.reasons.append(
+            "empty or non-finite reward/ground-truth/length logs — "
+            "cannot verify this teacher is clean")
+        return audit
+    r = float(r_t.mean())
+    g = float(g_t.mean())
+    ml = float(l_t.mean())
     ur = (unique_completions / n_completions) if n_completions else 0.0
-    audit = TeacherAudit(name, r, g, ml, ur)
+    audit.reward, audit.ground_truth, audit.mean_len, audit.uniq_ratio = (
+        r, g, ml, ur)
+    if unique_completions > n_completions:
+        audit.flagged = True
+        audit.reasons.append(
+            f"unique_completions {unique_completions} > n_completions "
+            f"{n_completions} — inconsistent log")
     if r - g > reward_gt_gap:
         audit.flagged = True
         audit.reasons.append(
@@ -163,7 +203,11 @@ def teacher_reward_hack_audit(
         audit.flagged = True
         audit.reasons.append(
             f"only {ur:.0%} unique completions (<{min_uniq:.0%}) — collapsed")
-    if reference_len is not None and ml > max_len_ratio * reference_len:
+    if reference_len is None:
+        audit.flagged = True
+        audit.reasons.append(
+            "reference_len not provided — length-blowup check cannot run")
+    elif ml > max_len_ratio * reference_len:
         audit.flagged = True
         audit.reasons.append(
             f"mean length {ml:.0f} > {max_len_ratio}x reference "
@@ -210,9 +254,13 @@ class EarlyTransferDetector:
         return num / den if den else 0.0
 
     def report(self) -> dict:
-        """{teacher_i: slope} plus a flagged list once the window fills."""
+        """{teacher_i: slope} over the FIRST ``window`` observations, plus a
+        flagged list once every teacher has that many. The slope is computed
+        over the early window only (frozen at ``window`` points), matching
+        the "early-step" name — a teacher that stalls after an early rise is
+        judged on its early transfer, not diluted by a long flat tail."""
         out = {"ready": all(len(h) >= self.window for h in self.hist),
-               "slopes": [self._slope(h) for h in self.hist],
+               "slopes": [self._slope(h[:self.window]) for h in self.hist],
                "flagged": []}
         if out["ready"]:
             out["flagged"] = [i for i, s in enumerate(out["slopes"])

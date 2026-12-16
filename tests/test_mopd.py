@@ -83,7 +83,9 @@ def _clean():
 
 
 def test_clean_teacher_not_flagged():
-    a = mopd.teacher_reward_hack_audit("t0", **_clean())
+    cfg = _clean()
+    cfg["reference_len"] = 60.0
+    a = mopd.teacher_reward_hack_audit("t0", **cfg)
     assert not a.flagged and not a.reasons
 
 
@@ -110,8 +112,65 @@ def test_length_blowup_flagged():
 
 
 def test_audit_summary_strings():
-    a = mopd.teacher_reward_hack_audit("t0", **_clean())
+    cfg = _clean()
+    cfg["reference_len"] = 60.0
+    a = mopd.teacher_reward_hack_audit("t0", **cfg)
     assert "ok" in a.summary() and "t0" in a.summary()
+
+
+def test_audit_fails_closed_on_nan():
+    cfg = _clean()
+    cfg["rewards"] = [float("nan"), float("nan")]
+    a = mopd.teacher_reward_hack_audit("t0", **cfg)
+    assert a.flagged and any("finite" in r or "empty" in r for r in a.reasons)
+
+
+def test_audit_fails_closed_on_empty():
+    cfg = _clean()
+    cfg["rewards"] = []
+    a = mopd.teacher_reward_hack_audit("t0", **cfg)
+    assert a.flagged
+
+
+def test_audit_fails_closed_without_reference_len():
+    # A 900-token mean cannot be judged without a reference length — the
+    # check must not silently skip.
+    cfg = _clean()
+    cfg["completion_lens"] = [900.0, 950.0]
+    a = mopd.teacher_reward_hack_audit("t0", **cfg)
+    assert a.flagged and any("reference_len" in r for r in a.reasons)
+
+
+def test_audit_flags_inconsistent_unique_count():
+    cfg = _clean()
+    cfg["reference_len"] = 60.0
+    cfg["unique_completions"] = 200  # > n_completions
+    a = mopd.teacher_reward_hack_audit("t0", **cfg)
+    assert a.flagged and any("unique" in r for r in a.reasons)
+
+
+def test_loss_refuses_flagged_teacher():
+    teacher, student = _logp_pair()
+    bad = mopd.TeacherAudit("t0", 1.0, 0.0, 10.0, 0.0, flagged=True,
+                            reasons=["x"])
+    ok = mopd.TeacherAudit("t1", 0.5, 0.5, 10.0, 0.9)
+    with pytest.raises(ValueError, match="reward-hacked"):
+        mopd.mopd_loss(student, teacher, audits=[bad, ok])
+
+
+def test_loss_refuses_missing_audits():
+    teacher, student = _logp_pair()
+    ok = mopd.TeacherAudit("t0", 0.5, 0.5, 10.0, 0.9)
+    with pytest.raises(ValueError, match="missing teacher audits"):
+        mopd.mopd_loss(student, teacher, audits=[ok])
+
+
+def test_loss_passes_clean_audits():
+    teacher, student = _logp_pair()
+    ok = [mopd.TeacherAudit("t0", 0.5, 0.5, 10.0, 0.9),
+          mopd.TeacherAudit("t1", 0.5, 0.5, 10.0, 0.9)]
+    loss = mopd.mopd_loss(student, teacher, audits=ok)
+    assert torch.isfinite(loss)
 
 
 # ---------------- early-step transfer detector ----------------
@@ -132,6 +191,19 @@ def test_detector_not_ready_until_window():
     assert not det.report()["ready"]
 
 
+def test_detector_uses_early_window_not_tail():
+    # A teacher that rises early then stalls is judged on its early window,
+    # not diluted by a long flat tail — the "early" in the name.
+    det = mopd.EarlyTransferDetector(1, window=10, flat_eps=1e-4)
+    for i in range(10):
+        det.observe([float(i) * 0.1])  # rising early
+    for _ in range(200):
+        det.observe([1.0])  # long flat tail
+    rep = det.report()
+    # slope over first 10 rising points is positive -> not flagged
+    assert rep["slopes"][0] > 1e-4 and rep["flagged"] == []
+
+
 def test_detector_rejects_wrong_signal_count():
     det = mopd.EarlyTransferDetector(2, window=4)
     with pytest.raises(ValueError):
@@ -140,12 +212,16 @@ def test_detector_rejects_wrong_signal_count():
 
 # ---------------- invariant kernel hook ----------------
 
-def test_invariant_logp_gap_is_zero_for_identical_logits():
+def test_invariant_logp_is_deterministic():
+    # The real, testable property: the SAME op applied twice to the SAME
+    # logits gives bit-identical logp — deterministic logp evaluation is
+    # what the seam guarantees (upstream kernel parity is not provable here).
     torch.manual_seed(1)
     logits = torch.randn(2, 8, 32)
     labels = torch.randint(0, 32, (2, 8))
-    gap = ik.train_inference_logp_gap(logits, logits.clone(), labels)
-    assert gap == 0.0  # the Invariant guarantee: max diff == 0
+    a = ik.invariant_logp(logits, labels)
+    b = ik.invariant_logp(logits.clone(), labels)
+    assert torch.equal(a, b)
 
 
 def test_invariant_logp_shape_and_ignore_index():
@@ -157,13 +233,14 @@ def test_invariant_logp_shape_and_ignore_index():
     assert (lp[:, -2:] == 0).all()  # ignore_index positions zeroed
 
 
-def test_invariant_gap_detects_order_divergence():
+def test_invariant_gap_reports_logit_divergence():
+    # A nonzero gap means the two logit tensors differ — the upstream
+    # engine arithmetic diverged. This is a probe for logit parity, not a
+    # claim that the op itself reduced differently.
     torch.manual_seed(2)
     logits = torch.randn(1, 6, 16)
     labels = torch.randint(0, 16, (1, 6))
     gap = ik.train_inference_logp_gap(logits, logits + 0.001, labels)
     assert gap > 0.0
-
-
-def test_audit_doc_states_fixed_order():
-    assert "fixed" in ik.audit().lower() and "logp" in ik.audit()
+    # and zero for identical logits
+    assert ik.train_inference_logp_gap(logits, logits.clone(), labels) == 0.0

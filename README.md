@@ -10,7 +10,7 @@ and ship it.
 | Model | Base | Params | Trains on | Runs on | Format |
 |---|---|---|---|---|---|
 | **SelfForge-9B** | `xtools-at/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic` (Apache-2.0, abliterated) | 9.2 B dense (Qwen3.5 hybrid) | **24 GB RTX 3090** (NF4 QLoRA) or **32 GB Mac** (mlx-lm LoRA) | 8 GB+ (Q4_K_M) | adapter + GGUF |
-| SelfForge-35B | `Qwen/Qwen4-35B-A3B` (Apache-2.0) | 35 B-A3B MoE | 64–128 GB workstation (DGX Spark / Mac Studio) | 32 GB+ (Q4_K_M) | adapter + GGUF |
+| SelfForge-35B | `Qwen/Qwen4-35B-A3B` (Apache-2.0) | 35 B-A3B MoE | 64–128 GB workstation (DGX Spark / Mac Studio), or an 8 GB+ NVIDIA GPU with Unsloth GGUF LoRA ([guide](docs/gguf-training.md), not yet run on our hardware) | 32 GB+ (Q4_K_M) | adapter + GGUF |
 
 Everything below targets **SelfForge-9B**: the sibling that both *runs*
 and *trains* on a 24 GB RTX 3090 or a 32 GB Mac.
@@ -127,6 +127,8 @@ SelfForge-35B ships under.
 ## Layout
 
 - `scripts/train_qlora.py` — NF4 QLoRA SFT (CUDA)
+- `scripts/train_gguf_unsloth.py` — Unsloth LoRA on a Qwen4 GGUF (8 GB+
+  NVIDIA); see `docs/gguf-training.md`
 - `scripts/train_mac.sh` — mlx-lm LoRA (Apple Silicon)
 - `scripts/prepare_corpus.py` — corpus → train files + provenance
 - `scripts/verify_model.py` — generation + 0/10 refusal gate
@@ -137,4 +139,6 @@ SelfForge-35B ships under.
 - `scripts/delight.py` — Delightful Policy Gradient gate + trainer
 - `scripts/export_gguf.sh` — merged → Q4_K_M GGUF (gates included)
 - `tests/test_delight.py` — DG unit tests (torch only)
+- `tests/test_train_gguf_unsloth.py` — GGUF trainer wiring tests (fakes,
+  torch only)
 - `configs/` — pinned run configs

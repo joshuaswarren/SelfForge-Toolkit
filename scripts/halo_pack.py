@@ -1,4 +1,4 @@
-"""Packed-quantized frozen-expert MoE + FP8 backward + fused norm/residual +
+"""Packed-quantized frozen-expert MoE + FP8 backward + norm/residual helper +
 bucketed CUDA-graph wrapper — Halo-10x techniques (Joshua #13230) as a
 reusable torch module.
 
@@ -309,7 +309,10 @@ def fp8_linear(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
 
 def rmsnorm_residual(x: torch.Tensor, residual: torch.Tensor,
                      weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-    """rmsnorm(x + residual) * weight in one fused expression."""
+    """Reference rmsnorm(x + residual) * weight. This is the plain torch
+    expression (several temporaries, a fp32 copy) — a correctness
+    reference, not a fused kernel, so it claims no single-pass or
+    zero-buffer property."""
     z = x + residual
     rms = z.float().pow(2).mean(-1, keepdim=True).add(eps).sqrt()
     return (z.float() / rms).to(x.dtype) * weight
@@ -336,11 +339,15 @@ class GraphBucket(nn.Module):
 
     On CUDA it allocates a static input buffer per bucket, captures a
     real `torch.cuda.CUDAGraph` around `fn(static_in)`, and replays by
-    copying the padded input into the static buffer. Row-independent
-    functions ONLY: padding adds rows, so a function that mixes across
-    the batch axis (attention, batch norms) must mask pad rows or not be
-    wrapped — `row_independent=False` raises. On CPU or when capture
-    fails it runs eager; `graphs_captured` reports how many graphs exist.
+    copying the padded input into the static buffer. `fn` takes a single
+    tensor — a captured graph replays it verbatim, so any extra argument
+    would be frozen at capture and silently reused (a stale mask or
+    position); callers close over constants inside `fn` instead.
+    Row-independent functions ONLY: padding adds rows, so a function that
+    mixes across the batch axis (attention, batch norms) must mask pad
+    rows or not be wrapped — `row_independent=False` raises. On CPU or
+    when capture fails it runs eager; `graphs_captured` reports how many
+    graphs exist.
     """
     def __init__(self, fn, buckets=(1, 4, 8, 16), device="cpu",
                  row_independent: bool = True):
@@ -365,23 +372,27 @@ class GraphBucket(nn.Module):
                 return b
         return n
 
-    def _capture(self, b: int, x: torch.Tensor, args, kwargs):
+    def _capture(self, b: int, x: torch.Tensor):
         """Real CUDA graph capture for bucket b (CUDA only)."""
         sin = torch.zeros(b, *x.shape[1:], dtype=x.dtype, device=x.device)
         s = torch.cuda.Stream()
         s.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(s):
-            self.fn(sin, *args, **kwargs)  # warmup
+            self.fn(sin)  # warmup
         torch.cuda.current_stream().wait_stream(s)
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):
-            sout = self.fn(sin, *args, **kwargs)
+            sout = self.fn(sin)
         self._graphs[b] = g
         self._static_in[b] = sin
         self._static_out[b] = sout
         self.graphs_captured += 1
 
-    def forward(self, x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # Single-tensor contract: a captured graph replays fn on the static
+        # buffer verbatim. Extra positional/keyword args would be frozen at
+        # capture time and silently reused on replay (a stale mask/position),
+        # so forward takes x only — callers close over constants in fn.
         n = x.shape[0]
         b = self._bucket_for(n)
         if b != n:
@@ -390,11 +401,11 @@ class GraphBucket(nn.Module):
         if self._enabled:
             if b not in self._graphs:
                 try:
-                    self._capture(b, x, args, kwargs)
+                    self._capture(b, x)
                 except RuntimeError:  # CUDA capture unavailable -> eager
                     self._enabled = False
             if b in self._graphs:
                 self._static_in[b].copy_(x)
                 self._graphs[b].replay()
                 return self._static_out[b][:n].clone()
-        return self.fn(x, *args, **kwargs)[:n]
+        return self.fn(x)[:n]

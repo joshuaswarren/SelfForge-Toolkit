@@ -119,9 +119,13 @@ def assign(tensors, recipe):
         qt = None
         m = exp_re.search(name)
         if m:
-            qt = band_type(bands[m.group(2)], int(m.group(1)))
-            if int(m.group(1)) >= layers:
-                raise SystemExit(f"{name} exceeds recipe layer count {layers}")
+            layer = int(m.group(1))
+            if layer >= layers:
+                # beyond the trunk = MTP/head layers the donor's NoMTP build
+                # lacks: take the protective default instead of a band
+                qt = default
+            else:
+                qt = band_type(bands[m.group(2)], layer)
         else:
             for r in rules:
                 if r["match"] in name:

@@ -19,7 +19,7 @@
 # Env:
 #   SF_MODEL        base model (default Qwen/Qwen4-35B-A3B)
 #   SF_REF          git ref the VM clones (default main; pull/16/head works)
-#   SF_STAGES       comma subset of dataset,train,eval,upload
+#   SF_STAGES       comma subset of dataset,train,rl,eval,upload
 #   SF_HF_REPO      HF repo for the upload stage (needs HF_TOKEN)
 #   HF_TOKEN        HF write token, upload stage only
 #   SF_EXTRA_CMD    optional command run on the VM after train, before
@@ -34,7 +34,7 @@ VTYPE=auto
 IMAGE=${SF_VM_IMAGE:-}
 REF=${SF_REF:-main}
 MODEL=${SF_MODEL:-Qwen/Qwen4-35B-A3B}
-STAGES=${SF_STAGES:-dataset,train,eval,upload}
+STAGES=${SF_STAGES:-dataset,train,rl,eval,upload}
 HF_REPO=${SF_HF_REPO:-}
 PUBKEY=${SF_SSH_PUBKEY:-}
 MAX_HOURS=${SF_MAX_HOURS:-8}

@@ -6,10 +6,12 @@
 #
 #   SF_MODEL        base model HF id (e.g. Qwen/Qwen4-35B-A3B)
 #   SF_REF          git ref cloned into /root/SelfForge-Toolkit
-#   SF_STAGES       comma list: dataset,train,eval,upload (default all)
+#   SF_STAGES       comma list: dataset,train,rl,eval,upload (default all)
 #   SF_HF_REPO      HF destination repo (upload stage only)
 #   HF_TOKEN        HF token (upload stage only; never logged)
-#   SF_EXTRA_CMD    optional command run after train, before eval
+#   SF_EXTRA_CMD    optional RL command run after train, before eval.
+#                   Contract: write the RL product to $RUN/g5/rl-merged
+#                   and the eval stage serves it instead of g5/merged.
 #   SF_VERIFY_MIN   held-out score gate (default 0.8)
 #   SF_RUN_NAME     run label for receipts
 #
@@ -21,7 +23,7 @@ CLONE=/root/SelfForge-Toolkit
 RUN=${SF_RUN_DIR:-/root/gen5-run}
 SF_MODEL=${SF_MODEL:?SF_MODEL required}
 SF_REF=${SF_REF:-main}
-SF_STAGES=${SF_STAGES:-dataset,train,eval,upload}
+SF_STAGES=${SF_STAGES:-dataset,train,rl,eval,upload}
 SF_VERIFY_MIN=${SF_VERIFY_MIN:-0.8}
 SF_RUN_NAME=${SF_RUN_NAME:-gen5}
 VENV=/root/venv
@@ -82,17 +84,32 @@ if stage_on train; then
   log "adapter + merged under $RUN/g5"
 fi
 
-# --- 3b. optional extra stage (e.g. post-#16 RL wiring) ---------------------
-if [ -n "${SF_EXTRA_CMD:-}" ]; then
-  log "stage extra: $SF_EXTRA_CMD"
-  ( eval "$SF_EXTRA_CMD" )
+# --- 3b. RL stage ------------------------------------------------------------
+# Explicit command wins (SF_EXTRA_CMD); otherwise auto-detect the RL entry
+# point on the cloned ref so the CHORUS-GRAD + Nibbling + ICVL wiring runs
+# as a first-class stage the moment it lands on main.
+RL_CMD=${SF_EXTRA_CMD:-}
+if [ -z "$RL_CMD" ]; then
+  if [ -f scripts/gen5_rl.sh ]; then
+    RL_CMD="bash scripts/gen5_rl.sh"
+  elif [ -f scripts/gen5_rl.py ]; then
+    RL_CMD="\"$VENV/bin/python\" scripts/gen5_rl.py"
+  fi
+fi
+if [ -n "$RL_CMD" ] && stage_on rl; then
+  log "stage rl: $RL_CMD"
+  ( eval "$RL_CMD" )
 fi
 
 # --- 4. eval: serve merged, held-out verify ---------------------------------
 if stage_on eval; then
   log "stage eval: vllm serve + gen5_verify held-out"
+  SERVE=$RUN/g5/rl-merged
+  [ -d "$SERVE" ] || SERVE=$RUN/g5/merged
+  [ -d "$SERVE" ] || die "eval: no merged model at $SERVE (train/rl stage first)"
+  log "serving $SERVE"
   "$VENV/bin/pip" install -q "vllm>=0.9"
-  "$VENV/bin/vllm" serve "$RUN/g5/merged" \
+  "$VENV/bin/vllm" serve "$SERVE" \
     --tensor-parallel-size "$NGPU" --port 8100 \
     --max-model-len 4096 >"$RUN/vllm.log" 2>&1 &
   VLLM_PID=$!
@@ -104,7 +121,7 @@ if stage_on eval; then
   done
   "$VENV/bin/python" scripts/gen5_verify.py \
     --tasks data/fineenvs/tasks.jsonl \
-    --endpoint http://127.0.0.1:8100/v1 --model "$RUN/g5/merged" \
+    --endpoint http://127.0.0.1:8100/v1 --model "$SERVE" \
     --audit data/corpus/train.jsonl \
     --audit data/gen5/rl_prompts.jsonl \
     --audit data/fineenvs/trajectories.jsonl \

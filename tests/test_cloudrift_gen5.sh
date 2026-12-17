@@ -134,5 +134,27 @@ SF_MODEL= bash scripts/cloudrift_vm_run.sh >/dev/null 2>&1
 [ $? -ne 0 ]
 check "vm_run refuses without SF_MODEL" $?
 
+# 11. RL stage is wired: default stages include rl, auto-detect looks for
+# scripts/gen5_rl.{sh,py}, and eval prefers the g5/rl-merged product dir
+grep -q 'SF_STAGES:-dataset,train,rl,eval,upload' scripts/cloudrift_vm_run.sh \
+  && grep -q 'gen5_rl\.sh' scripts/cloudrift_vm_run.sh \
+  && grep -q 'gen5_rl\.py' scripts/cloudrift_vm_run.sh
+check "rl stage default-on with auto-detect" $?
+grep -q 'rl-merged' scripts/cloudrift_vm_run.sh
+check "eval serves rl-merged product when present" $?
+
+# 12. RL detection logic: gen5_rl.sh wins over gen5_rl.py; SF_EXTRA_CMD wins
+# over both. Exercise the real block, extracted verbatim.
+sed -n '/^RL_CMD=/,/^fi$/p' scripts/cloudrift_vm_run.sh > "$T/det.sh"
+mkdir -p "$T/repo/scripts" && cd "$T/repo"
+touch scripts/gen5_rl.sh scripts/gen5_rl.py
+( VENV=/v . "$T/det.sh"; echo "RL_CMD=$RL_CMD" ) > "$T/det1" 2>&1
+grep -q 'bash scripts/gen5_rl.sh' "$T/det1"
+check "auto-detect picks gen5_rl.sh" $?
+( VENV=/v SF_EXTRA_CMD='echo hi' . "$T/det.sh"; echo "RL_CMD=$RL_CMD" ) > "$T/det2" 2>&1
+grep -q 'RL_CMD=echo hi' "$T/det2"
+check "SF_EXTRA_CMD overrides auto-detect" $?
+cd - >/dev/null
+
 if [ "$fails" -gt 0 ]; then echo "$fails FAILURES"; exit 1; fi
 echo "all checks passed"

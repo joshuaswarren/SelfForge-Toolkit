@@ -166,7 +166,8 @@ HF_TOKEN=... scripts/cloudrift_gen5.sh \
     --image <VM_IMAGE_URL> --hf-repo joshuaswarren/SelfForge-35B-Gen5
 # launch against an unmerged PR head once it lands:
 scripts/cloudrift_gen5.sh --ref pull/16/head --dry-run
-# extra VM-side command between train and eval (RL wiring):
+# extra VM-side command between train and eval (RL wiring); if unset the
+# launcher auto-runs scripts/gen5_rl.sh|py when the cloned ref provides it:
 SF_EXTRA_CMD='bash scripts/gen5_rl.sh' scripts/cloudrift_gen5.sh ...
 ```
 

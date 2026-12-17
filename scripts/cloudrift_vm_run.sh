@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# Gen-5 CloudRift VM-side pipeline. NOT run locally: cloudrift_gen5.sh
+# pushes this file to the rented VM and executes it there. Reads its
+# configuration from the environment (see cloudrift_gen5.sh for what is
+# exported):
+#
+#   SF_MODEL        base model HF id (e.g. Qwen/Qwen4-35B-A3B)
+#   SF_REF          git ref cloned into /root/SelfForge-Toolkit
+#   SF_STAGES       comma list: dataset,train,eval,upload (default all)
+#   SF_HF_REPO      HF destination repo (upload stage only)
+#   HF_TOKEN        HF token (upload stage only; never logged)
+#   SF_EXTRA_CMD    optional command run after train, before eval
+#   SF_VERIFY_MIN   held-out score gate (default 0.8)
+#   SF_RUN_NAME     run label for receipts
+#
+# Stages write under $RUN (default /root/gen5-run). A stage that fails
+# aborts the run; the launcher terminates the VM either way.
+set -euo pipefail
+
+CLONE=/root/SelfForge-Toolkit
+RUN=${SF_RUN_DIR:-/root/gen5-run}
+SF_MODEL=${SF_MODEL:?SF_MODEL required}
+SF_REF=${SF_REF:-main}
+SF_STAGES=${SF_STAGES:-dataset,train,eval,upload}
+SF_VERIFY_MIN=${SF_VERIFY_MIN:-0.8}
+SF_RUN_NAME=${SF_RUN_NAME:-gen5}
+VENV=/root/venv
+
+log() { echo "[$(date -u +%H:%M:%S)] $*"; }
+die() { echo "FATAL: $*" >&2; exit 44; }
+stage_on() { case ",$SF_STAGES," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
+ts0=$(date +%s)
+
+# --- 0. sanity -------------------------------------------------------------
+nvidia-smi -L || die "no NVIDIA GPU on this instance -- refusing to train"
+NGPU=$(nvidia-smi -L | wc -l)
+log "GPUs: $NGPU"; nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
+
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq git python3-venv python3-pip jq curl >/dev/null
+
+# --- 1. clone at ref -------------------------------------------------------
+if [ ! -d "$CLONE/.git" ]; then
+  git clone --quiet https://github.com/joshuaswarren/SelfForge-Toolkit "$CLONE"
+fi
+cd "$CLONE"
+git fetch --quiet --depth 1 origin "$SF_REF" && git checkout --quiet FETCH_HEAD
+GIT_SHA=$(git rev-parse HEAD)
+log "repo @ $GIT_SHA (ref $SF_REF)"
+
+python3 -m venv "$VENV"
+"$VENV/bin/pip" install -q --upgrade pip
+"$VENV/bin/pip" install -q -r requirements.txt huggingface_hub
+
+mkdir -p "$RUN"
+RECEIPT=$RUN/receipt.json
+printf '{"run":"%s","git_sha":"%s","model":"%s","gpus":%s,"stages":"%s","started":"%s"}\n' \
+  "$SF_RUN_NAME" "$GIT_SHA" "$SF_MODEL" "$NGPU" "$SF_STAGES" \
+  "$(date -u +%FT%TZ)" > "$RECEIPT"
+
+# --- 2. dataset ------------------------------------------------------------
+if stage_on dataset; then
+  log "stage dataset: FineEnvs 4-harness fetch"
+  "$VENV/bin/python" scripts/fineenvs.py \
+    --root /root/fineenvs-src --out data/fineenvs
+  "$VENV/bin/python" scripts/gen5_dataset.py \
+    --fineenvs data/fineenvs --out data/gen5 --base "$SF_MODEL"
+  "$VENV/bin/python" scripts/prepare_corpus.py \
+    --corpus data/gen5/train.jsonl --out data/corpus
+  wc -l data/corpus/train.jsonl data/fineenvs/tasks.jsonl | tee "$RUN/dataset.counts"
+fi
+
+# --- 3. train --------------------------------------------------------------
+if stage_on train; then
+  log "stage train: NF4 QLoRA on $SF_MODEL"
+  bash scripts/gen5_train.sh --backend cuda \
+    --model "$SF_MODEL" --corpus data/corpus --out "$RUN/g5" \
+    ${SF_TRAIN_ARGS:-}
+  "$VENV/bin/python" scripts/merge_adapter.py \
+    --adapter "$RUN/g5/adapter" --out "$RUN/g5/merged"
+  log "adapter + merged under $RUN/g5"
+fi
+
+# --- 3b. optional extra stage (e.g. post-#16 RL wiring) ---------------------
+if [ -n "${SF_EXTRA_CMD:-}" ]; then
+  log "stage extra: $SF_EXTRA_CMD"
+  ( eval "$SF_EXTRA_CMD" )
+fi
+
+# --- 4. eval: serve merged, held-out verify ---------------------------------
+if stage_on eval; then
+  log "stage eval: vllm serve + gen5_verify held-out"
+  "$VENV/bin/pip" install -q "vllm>=0.9"
+  "$VENV/bin/vllm" serve "$RUN/g5/merged" \
+    --tensor-parallel-size "$NGPU" --port 8100 \
+    --max-model-len 4096 >"$RUN/vllm.log" 2>&1 &
+  VLLM_PID=$!
+  for i in $(seq 1 120); do
+    curl -fsS http://127.0.0.1:8100/health >/dev/null 2>&1 && break
+    kill -0 $VLLM_PID 2>/dev/null || { tail -20 "$RUN/vllm.log"; die "vllm serve died"; }
+    sleep 10
+    [ "$i" = 120 ] && die "vllm never became healthy"
+  done
+  "$VENV/bin/python" scripts/gen5_verify.py \
+    --tasks data/fineenvs/tasks.jsonl \
+    --endpoint http://127.0.0.1:8100/v1 --model "$RUN/g5/merged" \
+    --audit data/corpus/train.jsonl \
+    --audit data/gen5/rl_prompts.jsonl \
+    --audit data/fineenvs/trajectories.jsonl \
+    --min-score "$SF_VERIFY_MIN" --out "$RUN/verify.json"
+  kill $VLLM_PID 2>/dev/null || true
+  log "held-out verdict: $(jq -r '.verdict // .score // "?"' "$RUN/verify.json" 2>/dev/null)"
+fi
+
+# --- 5. upload --------------------------------------------------------------
+if stage_on upload; then
+  [ -n "${SF_HF_REPO:-}" ] || die "upload stage needs SF_HF_REPO"
+  [ -n "${HF_TOKEN:-}" ] || die "upload stage needs HF_TOKEN"
+  log "stage upload: $RUN/g5 -> $SF_HF_REPO"
+  HF=$VENV/bin/hf; [ -x "$HF" ] || HF="$VENV/bin/huggingface-cli"
+  "$HF" upload "$SF_HF_REPO" "$RUN/g5" "$SF_RUN_NAME"
+fi
+
+elapsed=$(( $(date +%s) - ts0 ))
+printf '{"run":"%s","git_sha":"%s","model":"%s","elapsed_s":%s,"finished":"%s"}\n' \
+  "$SF_RUN_NAME" "$GIT_SHA" "$SF_MODEL" "$elapsed" \
+  "$(date -u +%FT%TZ)" >> "$RECEIPT"
+log "DONE in ${elapsed}s -- artifacts under $RUN"

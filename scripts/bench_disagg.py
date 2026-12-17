@@ -8,9 +8,10 @@ the coordinator exists:
   1. adapter-sync  -- a random payload streamed to each worker host over
      one ssh connection and pulled back (an ssh-stream floor, not rsync:
      no delta, no compression)
-  2. record-tput   -- rollout-shaped JSONL written over one ssh
-     connection for a fixed duration, minus a measured `ssh true`
-     baseline -> bytes/s and records/s
+  2. record-tput   -- rollout-shaped JSONL streamed over one ssh
+     connection for a fixed duration (`cat | wc -c` remote side: no
+     remote disk), minus a measured `ssh true` baseline -> bytes/s and
+     records/s
   3. verify-leg    -- local JSON parse + normalize rate on this node
      (a CPU proxy for the verify pool's scoring shape)
   4. serve-floor   -- presence probe for a serving stack only; it never
@@ -66,10 +67,16 @@ def mktemp_remote(host, pattern):
 def leg_adapter_sync(host, mb):
     """Stream `mb` MB of random bytes to a mktemp'd file on the host and
     pull it back over the same kind of connection. Random data defeats
-    cipher-side zero/compression shortcuts -- honest bytes."""
+    cipher-side zero/compression shortcuts -- honest bytes. The payload
+    lands on the remote /tmp, so the leg first checks free space there
+    and SKIPs rather than fill a small tmpfs."""
     rc, out, err = ssh(host, "echo ok", timeout=15)
     if rc != 0 or b"ok" not in out:
         return {"verdict": "SKIP", "reason": f"ssh unreachable: {err[:200].decode(errors='replace')}"}
+    rc, out, _ = ssh(host, "df -Pk /tmp | awk 'NR==2{print $4}'", timeout=15)
+    free_mb = int(out.strip()) // 1024 if rc == 0 and out.strip().isdigit() else None
+    if free_mb is not None and free_mb < mb * 2:
+        return {"verdict": "SKIP", "reason": f"remote /tmp has {free_mb} MB free < {mb * 2} MB needed"}
     path = mktemp_remote(host, "/tmp/sf-bench-payload.XXXXXX")
     if not path:
         return {"verdict": "SKIP", "reason": "remote mktemp failed"}
@@ -99,56 +106,51 @@ def leg_adapter_sync(host, mb):
 
 def leg_record_tput(host, seconds):
     """Stream rollout-shaped JSONL lines over one ssh connection for
-    `seconds` of wall time, then subtract a measured `ssh true` baseline
-    so connection setup is not reported as throughput. Bytes landed are
-    verified with a remote `wc -c` before the file is removed."""
+    `seconds` of wall time. The remote side is `cat | wc -c`: nothing is
+    written to remote disk (no tmpfs fill at link rate), and the remote
+    returns the byte count on the same connection. A measured
+    `ssh true` baseline is subtracted so connection setup is not
+    reported as throughput."""
     t0 = time.monotonic()
     rc, _, err = ssh(host, "true", timeout=15)
     base_s = time.monotonic() - t0
     if rc != 0:
         return {"verdict": "SKIP", "reason": f"ssh unreachable: {err[:200].decode(errors='replace')}"}
-    path = mktemp_remote(host, "/tmp/sf-bench-records.XXXXXX")
-    if not path:
-        return {"verdict": "SKIP", "reason": "remote mktemp failed"}
     line = (json.dumps({"task_id": "t", "policy_version": 0,
                         "tokens": 512, "logp": -1.2, "reward": 1.0}) + "\n").encode()
     chunk = line * 1024
+    p = subprocess.Popen(["ssh", *SSH_OPTS, host, "cat | wc -c"],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    written = 0
+    t0 = time.monotonic()
     try:
-        p = subprocess.Popen(["ssh", *SSH_OPTS, host, f"cat > {path}"],
-                             stdin=subprocess.PIPE)
-        written = 0
-        t0 = time.monotonic()
-        try:
-            while time.monotonic() - t0 < seconds:
-                p.stdin.write(chunk)
-                p.stdin.flush()
-                written += len(chunk)
-        except BrokenPipeError:
-            pass
-        try:
-            p.stdin.close()
-        except BrokenPipeError:
-            pass
-        try:
-            rc = p.wait(timeout=60)
-        except subprocess.TimeoutExpired:
-            p.kill()
-            rc = -9
-        s = time.monotonic() - t0
-        if rc != 0 or written == 0:
-            return {"verdict": "SKIP", "reason": f"write failed (rc={rc})"}
-        # confirm the bytes actually landed, then clean up
-        rc, out, _ = ssh(host, f"wc -c < {path}", timeout=15)
-        landed = int(out.strip()) if rc == 0 and out.strip().isdigit() else 0
-        transfer_s = max(s - base_s, 1e-3)
-        records = landed // len(line)
-        return {"verdict": "OK", "seconds": round(s, 2),
-                "baseline_s": round(base_s, 2),
-                "bytes": landed, "records": records,
-                "bytes_per_s": round(landed / transfer_s) if landed else None,
-                "records_per_s": round(records / transfer_s) if records else None}
-    finally:
-        ssh(host, f"rm -f {path}", timeout=15)
+        while time.monotonic() - t0 < seconds:
+            p.stdin.write(chunk)
+            p.stdin.flush()
+            written += len(chunk)
+    except BrokenPipeError:
+        pass
+    try:
+        p.stdin.close()
+    except BrokenPipeError:
+        pass
+    try:
+        out = p.stdout.read()
+        rc = p.wait(timeout=60)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        out, rc = b"", -9
+    s = time.monotonic() - t0
+    landed = int(out.strip()) if rc == 0 and out.strip().isdigit() else 0
+    if rc != 0 or landed == 0:
+        return {"verdict": "SKIP", "reason": f"write failed (rc={rc})"}
+    transfer_s = max(s - base_s, 1e-3)
+    records = landed // len(line)
+    return {"verdict": "OK", "seconds": round(s, 2),
+            "baseline_s": round(base_s, 2),
+            "bytes": landed, "records": records,
+            "bytes_per_s": round(landed / transfer_s) if landed else None,
+            "records_per_s": round(records / transfer_s) if records else None}
 
 
 def leg_verify(records):

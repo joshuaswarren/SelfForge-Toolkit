@@ -98,14 +98,17 @@ ledger before any coordinator is built. Each leg reports exactly what
 it ran:
 
 - **Adapter-sync floor**: streams a fixed random payload (default
-  300 MB) to a mktemp'd file on each worker and pulls it back over ssh.
-  This is an ssh-stream floor for the sync path — it does not exercise
-  rsync deltas or compression, so real adapter sync should be faster.
-- **Record throughput**: writes rollout-shaped JSONL over one ssh
-  connection for a fixed duration (default 5s), subtracts a measured
-  `ssh host true` baseline, and reports bytes/s + records/s over the
-  transfer window. Bytes landed are confirmed with `wc -c` before the
-  remote file is removed.
+  300 MB) to a mktemp'd file on each worker and pulls it back over ssh,
+  cleaning up on every path. It first checks remote `/tmp` free space
+  and SKIPs rather than fill a small tmpfs. This is an ssh-stream floor
+  for the sync path — it does not exercise rsync deltas or compression,
+  so real adapter sync should be faster.
+- **Record throughput**: streams rollout-shaped JSONL over one ssh
+  connection for a fixed duration (default 5s) to `cat | wc -c` —
+  nothing lands on remote disk, and the remote returns the byte count
+  on the same connection. A measured `ssh host true` baseline is
+  subtracted; the leg reports bytes/s + records/s over the transfer
+  window.
 - **Serve-floor probe**: reports whether `mlx_lm`/`vllm` exist on each
   node. It is always `SKIP` — it produces **no decode number**. The
   rollout-parallelism multiplier this design assumes stays unmeasured

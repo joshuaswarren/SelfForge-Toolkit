@@ -108,7 +108,14 @@ def main() -> int:
                               BitsAndBytesConfig)
     from trl import SFTConfig, SFTTrainer
 
-    tok = AutoTokenizer.from_pretrained(args.model)
+    # Models whose root tokenizer config points at custom code (e.g.
+    # Qwen4-35B-A3B's Qwen4Tokenizer auto_map, which needs
+    # trust_remote_code) ship a stock TokenizersBackend config under
+    # tokenizer-compat/ -- fall back to it rather than executing remote code.
+    try:
+        tok = AutoTokenizer.from_pretrained(args.model)
+    except (ValueError, OSError):
+        tok = AutoTokenizer.from_pretrained(args.model, subfolder="tokenizer-compat")
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
 

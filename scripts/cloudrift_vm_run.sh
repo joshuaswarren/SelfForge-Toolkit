@@ -60,8 +60,15 @@ export PATH="$VENV/bin:$PATH"
 "$VENV/bin/python" -c 'import torch; assert torch.cuda.is_available(), "torch has no CUDA"' \
   || die "venv torch/CUDA preflight failed"
 # Catch missing tokenizer backends here (seconds) instead of at step 0.
-"$VENV/bin/python" -c 'import os,sys; from transformers import AutoTokenizer; AutoTokenizer.from_pretrained(os.environ["SF_MODEL"])' \
-  || die "tokenizer preflight failed for $SF_MODEL"
+"$VENV/bin/python" -c '
+import os
+from transformers import AutoTokenizer
+m = os.environ["SF_MODEL"]
+try:
+    AutoTokenizer.from_pretrained(m)
+except (ValueError, OSError):
+    AutoTokenizer.from_pretrained(m, subfolder="tokenizer-compat")
+print("tokenizer preflight ok:", m)' || die "tokenizer preflight failed for $SF_MODEL"
 
 mkdir -p "$RUN"
 RECEIPT=$RUN/receipt.json

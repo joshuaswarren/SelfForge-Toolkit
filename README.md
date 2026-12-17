@@ -183,6 +183,11 @@ SelfForge-35B ships under.
   The published rollouts are success-only (one per task per harness), so
   their GRPO groups are flat: use them for MOPD and sample GRPO groups from
   the task records
+- `scripts/team_rl.py` — multi-agent RL credit and reward shaping: CoMO
+  counterfactual message advantages (Caltech) and Hydra's group-relative
+  cost/latency penalties, modeled call latency, turn-level credit
+  redistribution, groundedness reward and CISPO loss (Perplexity); see
+  `docs/multi-agent-rl.md` for what is ported and what is not
 - `scripts/export_gguf.sh` — merged → Q4_K_M GGUF (gates included)
 - `tests/` — pytest suite covering DPG, GSQ-RCO quantization, whole-program
   speedup-coverage grading, ArtRL + RSI-Audit, DPG A/B eval, and GGUF

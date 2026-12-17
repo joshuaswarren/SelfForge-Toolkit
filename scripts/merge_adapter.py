@@ -46,7 +46,12 @@ def main() -> int:
 
     out = Path(args.out)
     merged.save_pretrained(out)
-    AutoTokenizer.from_pretrained(base).save_pretrained(out)
+    try:
+        AutoTokenizer.from_pretrained(base).save_pretrained(out)
+    except (ValueError, OSError):
+        # root config needs remote code (Qwen4Tokenizer auto_map);
+        # the stock TokenizersBackend config lives in tokenizer-compat/
+        AutoTokenizer.from_pretrained(base, subfolder="tokenizer-compat").save_pretrained(out)
     print(f"merged -> {out}")
     return 0
 

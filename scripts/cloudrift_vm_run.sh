@@ -54,6 +54,21 @@ log "repo @ $GIT_SHA (ref $SF_REF)"
 python3 -m venv "$VENV"
 "$VENV/bin/pip" install -q --upgrade pip
 "$VENV/bin/pip" install -q -r requirements.txt huggingface_hub
+# Training stages shell out to `python3` (gen5_train.sh), which must
+# resolve to this venv -- the system python has no torch.
+export PATH="$VENV/bin:$PATH"
+"$VENV/bin/python" -c 'import torch; assert torch.cuda.is_available(), "torch has no CUDA"' \
+  || die "venv torch/CUDA preflight failed"
+# Catch missing tokenizer backends here (seconds) instead of at step 0.
+"$VENV/bin/python" -c '
+import os
+from transformers import AutoTokenizer
+m = os.environ["SF_MODEL"]
+try:
+    AutoTokenizer.from_pretrained(m)
+except (ValueError, OSError):
+    AutoTokenizer.from_pretrained(m, subfolder="tokenizer-compat")
+print("tokenizer preflight ok:", m)' || die "tokenizer preflight failed for $SF_MODEL"
 
 mkdir -p "$RUN"
 RECEIPT=$RUN/receipt.json
@@ -111,7 +126,7 @@ if stage_on eval; then
   "$VENV/bin/pip" install -q "vllm>=0.9"
   "$VENV/bin/vllm" serve "$SERVE" \
     --tensor-parallel-size "$NGPU" --port 8100 \
-    --max-model-len 4096 >"$RUN/vllm.log" 2>&1 &
+    --max-model-len "${SF_EVAL_MAX_LEN:-8192}" >"$RUN/vllm.log" 2>&1 &
   VLLM_PID=$!
   for i in $(seq 1 120); do
     curl -fsS http://127.0.0.1:8100/health >/dev/null 2>&1 && break

@@ -36,6 +36,7 @@ CLI:
     ttsp.py ppl   --model DIR --heldout OUT/heldout.jsonl --out ppl.json [--max-len 2048]
     ttsp.py gate  --base base.json --tuned tuned.json --manifest OUT/manifest.json \\
                   [--base-replay b.json --tuned-replay t.json | --no-replay-guard] --out gate.json
+    ttsp.py check-gate gate.json     # exit 0 iff a self-consistent PASS (used by gen5_train.sh)
 """
 from __future__ import annotations
 
@@ -601,6 +602,21 @@ def _cmd_gate(a) -> int:
     return 0 if g["verdict"] == "PASS" else 1
 
 
+def _cmd_check_gate(a) -> int:
+    """Exit 0 only for a readable, self-consistent PASS receipt; the reason goes to stderr otherwise."""
+    try:
+        gate = json.loads(Path(a.gate).read_text())
+    except (OSError, ValueError) as e:
+        print(f"ttsp: cannot read gate receipt {a.gate}: {e}", file=sys.stderr)
+        return 1
+    ok, why = check_gate_receipt(gate)
+    if not ok:
+        print(f"ttsp: gate not passed: {why}", file=sys.stderr)
+        return 1
+    print(f"TTSP gate PASS: held-out ppl {gate['base_ppl']:.4f} -> {gate['tuned_ppl']:.4f}")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -630,9 +646,12 @@ def main(argv=None) -> int:
     g.add_argument("--min-heldout-docs", type=int, default=16)
     g.add_argument("--min-heldout-tokens", type=int, default=50_000)
     g.add_argument("--out", required=True)
+    c = sub.add_parser("check-gate")
+    c.add_argument("gate")
     a = ap.parse_args(argv)
     try:
-        return {"build": _cmd_build, "ppl": _cmd_ppl, "gate": _cmd_gate}[a.cmd](a)
+        return {"build": _cmd_build, "ppl": _cmd_ppl, "gate": _cmd_gate,
+                "check-gate": _cmd_check_gate}[a.cmd](a)
     except TtspError as e:
         print(f"ttsp: {e}", file=sys.stderr)
         return 2

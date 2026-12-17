@@ -154,5 +154,67 @@ check "GGUF path states it may page to system RAM and SSD" $?
 run_g5 --backend cuda --model "$tmp/models" --corpus "$corpus" --out "$tmp/o"
 ! grep -q "may page" "$tmp/err"; check "QLoRA path does not claim paging" $?
 
+# 12. --ttsp-gate: the Stage-0 pre-RL gate is checked before anything launches. The recording
+# python3 above would answer "ok" to check-gate, so these runs use a shim that sends ttsp.py to the
+# real interpreter and records everything else (the backend launch).
+realpy=$(command -v python3)
+gfake="$tmp/gbin"; mkdir -p "$gfake"
+cp "$fake/nvidia-smi" "$gfake/"
+cat > "$gfake/python3" <<GSHIM
+#!/bin/sh
+case "\$1" in *ttsp.py) exec "$realpy" "\$@";; esac
+printf '%s\n' "\$@" > "\$G5_REC"
+GSHIM
+chmod +x "$gfake/python3"
+run_gate() { rm -f "$tmp/rec"; G5_REC="$tmp/rec" PATH="$gfake:$PATH" bash scripts/gen5_train.sh "$@" 2>"$tmp/err"; }
+python3 - "$tmp" <<'EOF'
+import json, math, sys
+sys.path.insert(0, "scripts")
+import ttsp
+tmp = sys.argv[1]
+held = [ttsp.Doc(f"h{i}", "tok " * 40) for i in range(20)]
+rep = [ttsp.Doc(f"t{i}", "call " * 30) for i in range(5)]
+def ppl(docs, x):
+    return ttsp.heldout_perplexity(docs, lambda t: [math.log(x)] * len(t.split()), model_id="m")
+man = {"schema": ttsp.CORPUS_SCHEMA, "split_disjoint": True, "n_task_leak_dropped": 0,
+       "n_task_ids_audited": 3, "train_tokens": 12_000_000, "token_count_method": "chars/4",
+       "beta": 0.1, "replay_token_frac": 0.15, "heldout_doc_set_hash": ttsp.doc_set_hash(held)}
+kw = {"base_replay": ppl(rep, 3.0), "tuned_replay": ppl(rep, 3.1),
+      "min_heldout_docs": 16, "min_heldout_tokens": 500}
+good = ttsp.ttsp_gate(ppl(held, 5.0), ppl(held, 2.0), man, **kw)
+bad = ttsp.ttsp_gate(ppl(held, 5.0), ppl(held, 5.0), man, **kw)
+tamper = json.loads(json.dumps(bad))
+tamper["verdict"] = "PASS"
+assert good["verdict"] == "PASS" and bad["verdict"] == "FAIL"
+for name, g in (("pass", good), ("fail", bad), ("tamper", tamper)):
+    with open(f"{tmp}/gate_{name}.json", "w") as fh:
+        fh.write(json.dumps(g))
+with open(f"{tmp}/gate_junk.json", "w") as fh:
+    fh.write("not json")
+EOF
+check "gate receipts built (PASS / FAIL / tampered PASS)" $?
+
+bash scripts/gen5_train.sh --dryrun --ttsp-gate "$tmp/gate_pass.json" >"$tmp/out" 2>&1
+[ $? -eq 0 ] && grep -q "TTSP gate PASS" "$tmp/out" && grep -q "rl_step ran behind the TTSP gate" "$tmp/out"
+check "dry-run behind a PASS gate runs rl_step with require_ttsp_gate" $?
+for r in fail tamper junk; do
+    bash scripts/gen5_train.sh --dryrun --ttsp-gate "$tmp/gate_$r.json" >"$tmp/out" 2>&1
+    [ $? -eq 44 ] && grep -q "TTSP pre-RL gate not passed" "$tmp/out" && ! grep -q "dryrun" "$tmp/out"
+    check "dry-run refused (44) before running anything: $r gate" $?
+done
+bash scripts/gen5_train.sh --dryrun --ttsp-gate "$tmp/missing.json" >/dev/null 2>&1
+[ $? -eq 44 ]; check "missing gate file refused (44)" $?
+bash scripts/gen5_train.sh --dryrun --ttsp-gate "" >/dev/null 2>&1
+[ $? -eq 44 ]; check "empty --ttsp-gate value refused (44), not read as 'no gate'" $?
+
+run_gate --backend cuda --model "$tmp/models" --corpus "$corpus" --out "$tmp/o" --ttsp-gate "$tmp/gate_fail.json"
+[ $? -eq 44 ] && [ ! -e "$tmp/rec" ]; check "backend not launched behind a FAIL gate" $?
+run_gate --backend cuda --model "$tmp/models" --corpus /nonexistent --out "$tmp/o" --ttsp-gate "$tmp/gate_fail.json"
+[ $? -eq 44 ] && grep -q "TTSP pre-RL gate not passed" "$tmp/err"; check "gate refusal comes before the corpus/VRAM preflights" $?
+run_gate --backend cuda --model "$tmp/models" --corpus "$corpus" --out "$tmp/o" --ttsp-gate "$tmp/gate_pass.json"
+[ $? -eq 0 ] && [ "$(arg_after --corpus)" = "$corpus/train.jsonl" ]; check "backend launches behind a PASS gate with unchanged args" $?
+run_gate --backend cuda --model "$tmp/models" --corpus "$corpus" --out "$tmp/o"
+[ $? -eq 0 ] && [ -e "$tmp/rec" ]; check "no --ttsp-gate: behaviour unchanged" $?
+
 if [ "$fails" -gt 0 ]; then echo "$fails failure(s)"; exit 1; fi
 echo "all Gen-5 runner checks pass"

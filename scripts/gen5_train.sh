@@ -23,11 +23,18 @@
 #   backend takes its own input from it: <corpus>/mlx (train.jsonl +
 #   valid.jsonl) for MLX, <corpus>/train.jsonl for CUDA.
 #
+#   --ttsp-gate FILE: Stage-0 test-time self-pretraining pre-RL gate
+#             (ttsp.py gate -> ttsp-gate/1). Checked before ANYTHING else
+#             launches (dry-run or backend): the run is refused with 44 unless
+#             FILE is a readable, self-consistent PASS receipt. With --dryrun it
+#             also drives gen5_recipe.rl_step with require_ttsp_gate on.
+#
 #   --dryrun: run the Gen-5 multi-harness RL smoke (gen5_rl_dryrun.py) on
 #             CPU instead -- no GPU, no downloads. Run this first.
 #
 # Usage:
 #   gen5_train.sh --dryrun
+#   gen5_train.sh --dryrun --ttsp-gate gate.json
 #   gen5_train.sh --backend auto --model /path/to/base --corpus data/run --out runs/g5
 #   gen5_train.sh --backend cuda --gguf /path/to/base.gguf --corpus data/run --out runs/g5 --max-steps 30
 #
@@ -47,6 +54,8 @@ OUT=""
 MAX_STEPS=""
 SEQ_LEN=""
 DRYRUN=0
+TTSP_GATE=""
+TTSP_GATE_SET=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -58,14 +67,25 @@ while [ $# -gt 0 ]; do
     --max-steps) MAX_STEPS=$2; shift 2 ;;
     --seq-len) SEQ_LEN=$2; shift 2 ;;
     --dryrun) DRYRUN=1; shift ;;
+    --ttsp-gate) TTSP_GATE=$2; TTSP_GATE_SET=1; shift 2 ;;
     *) echo "gen5_train: unknown arg $1" >&2; exit 44 ;;
   esac
 done
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 
+# Stage-0 TTSP pre-RL gate: refuse before any launch, same exit code as every
+# other preflight here. (--ttsp-gate with an empty value is a typo, not "off".)
+if [ "$TTSP_GATE_SET" = 1 ]; then
+  python3 "$HERE/ttsp.py" check-gate "$TTSP_GATE" >&2 \
+    || { echo "gen5_train: refusing - TTSP pre-RL gate not passed ($TTSP_GATE)" >&2; exit 44; }
+fi
+
 if [ "$DRYRUN" -eq 1 ]; then
-  exec python3 "$HERE/gen5_rl_dryrun.py"
+  DRY_ARGS=()
+  [ "$TTSP_GATE_SET" = 1 ] && DRY_ARGS=(--ttsp-gate "$TTSP_GATE")
+  # ${arr[@]+...}: an empty array is an unbound variable under set -u on bash 3.2 (macOS).
+  exec python3 "$HERE/gen5_rl_dryrun.py" ${DRY_ARGS[@]+"${DRY_ARGS[@]}"}
 fi
 
 [ -n "$CORPUS" ] || { echo "gen5_train: --corpus is required" >&2; exit 44; }

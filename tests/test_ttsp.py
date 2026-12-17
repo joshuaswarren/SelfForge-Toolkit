@@ -502,3 +502,18 @@ def test_cli_build_refuses_raw_documents(tmp_path, capsys):
     docs.write_text(json.dumps({"doc_id": "a", "text": "x", "kind": "raw_document"}) + "\n")
     assert ttsp.main(["build", "--docs", str(docs), "--out", str(tmp_path / "o")]) == 2
     assert "raw environment text" in capsys.readouterr().err
+
+
+def test_cli_check_gate_exits_zero_only_for_a_consistent_pass(tmp_path, capsys):
+    b, t, m, kw = _good()
+    good = ttsp.ttsp_gate(b, t, m, **kw)
+    bad = ttsp.ttsp_gate(b, _ppl(HELD, math.log(5.0)), m, **kw)
+    tampered = dict(bad, verdict="PASS")
+    for name, g, rc in (("good", good, 0), ("bad", bad, 1), ("tampered", tampered, 1)):
+        p = tmp_path / f"{name}.json"
+        p.write_text(json.dumps(g))
+        assert ttsp.main(["check-gate", str(p)]) == rc, name
+    assert "held-out ppl 5.0000 -> 2.0000" in capsys.readouterr().out
+    (tmp_path / "junk.json").write_text("not json")
+    assert ttsp.main(["check-gate", str(tmp_path / "junk.json")]) == 1
+    assert ttsp.main(["check-gate", str(tmp_path / "absent.json")]) == 1

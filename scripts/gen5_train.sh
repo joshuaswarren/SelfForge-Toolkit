@@ -45,6 +45,7 @@ GGUF=""
 CORPUS=""
 OUT=""
 MAX_STEPS=""
+SEQ_LEN=""
 DRYRUN=0
 
 while [ $# -gt 0 ]; do
@@ -55,6 +56,7 @@ while [ $# -gt 0 ]; do
     --corpus) CORPUS=$2; shift 2 ;;
     --out) OUT=$2; shift 2 ;;
     --max-steps) MAX_STEPS=$2; shift 2 ;;
+    --seq-len) SEQ_LEN=$2; shift 2 ;;
     --dryrun) DRYRUN=1; shift ;;
     *) echo "gen5_train: unknown arg $1" >&2; exit 44 ;;
   esac
@@ -140,6 +142,9 @@ run_cuda() {
   local input
   if [ -n "$GGUF" ]; then
     [ -f "$GGUF" ] || { echo "gen5_train: --gguf is not a file: $GGUF" >&2; exit 44; }
+    [ -z "$SEQ_LEN" ] || {
+      echo "gen5_train: --seq-len is only supported on the NF4 QLoRA path (train_gguf_unsloth.py fixes its own)" >&2
+      exit 44; }
     input=$(corpus_input train)
     cuda_vram_preflight 16000
     echo "gen5_train: note: the GGUF path uses offload_layers=auto and may page to system RAM and then the SSD" >&2
@@ -154,13 +159,17 @@ run_cuda() {
       exit 44; }
     input=$(corpus_input train)
     cuda_vram_preflight 16000
-    python3 "$HERE/train_qlora.py" --model "$MODEL" --corpus "$input" --out "$OUT"
+    python3 "$HERE/train_qlora.py" --model "$MODEL" --corpus "$input" --out "$OUT" \
+      ${SEQ_LEN:+--seq-len "$SEQ_LEN"}
   fi
 }
 
 case "$BACKEND" in
   mlx)
     [ -f "$HERE/train_mac.sh" ] || { echo "gen5_train: train_mac.sh missing" >&2; exit 44; }
+    [ -z "$SEQ_LEN" ] || {
+      echo "gen5_train: --seq-len is only supported on the NF4 QLoRA path (train_mac.sh fixes its own)" >&2
+      exit 44; }
     DATA=$(corpus_input mlx)
     # train_mac.sh reads ITERS from the environment (optimizer steps at batch 1).
     [ -z "$MAX_STEPS" ] || export ITERS="$MAX_STEPS"

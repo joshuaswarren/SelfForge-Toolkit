@@ -111,7 +111,7 @@ if stage_on eval; then
   "$VENV/bin/pip" install -q "vllm>=0.9"
   "$VENV/bin/vllm" serve "$SERVE" \
     --tensor-parallel-size "$NGPU" --port 8100 \
-    --max-model-len 4096 >"$RUN/vllm.log" 2>&1 &
+    --max-model-len "${SF_EVAL_MAX_LEN:-8192}" >"$RUN/vllm.log" 2>&1 &
   VLLM_PID=$!
   for i in $(seq 1 120); do
     curl -fsS http://127.0.0.1:8100/health >/dev/null 2>&1 && break

@@ -368,6 +368,7 @@ def rl_step(task: dict, rollouts: list[PolicyRollout], config: RecipeConfig,
     # The differentiable loss for the caller to backward() + optimizer.step().
     # "losses.total" is its detached float for receipts; this tensor is the
     # update. None when no leg produced a loss (e.g. text-only rollouts).
+    # NOTE: a torch.Tensor — pop it before json.dumps(receipt).
     receipt["loss"] = total
 
     if config.artrl and bool(flat.any().item()) and artrl_ctx is not None:

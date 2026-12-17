@@ -36,8 +36,10 @@ combined loss — the caller runs `loss.backward()` and the optimizer step.
 `invariant_check` on (the default), the audit is strict: a rollout that
 carries logits but no `train_logits`, or a step with zero audited
 rollouts, fails the receipt rather than passing vacuously. The PG/DPG
-gradient flows through `train_logits` only — the rollout-engine logits
-are audit inputs, never the gradient path.
+gradient flows through `train_logits` when it exists; with
+`invariant_check` off a rollout may fall back to its engine logits (no
+gradient guarantee — that is what the check is for). `receipt["loss"]`
+is a tensor: drop it before serializing the receipt to JSON.
 
 ```python
 cfg = RecipeConfig(opd_weight=0.5, invariant_check=True,

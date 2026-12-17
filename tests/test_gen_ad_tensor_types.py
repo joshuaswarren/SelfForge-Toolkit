@@ -247,12 +247,7 @@ def test_assign_matches_the_real_donor_header():
 
 
 def run_assign_tmp(donor_tensors):
-    import tempfile
-
-    with tempfile.NamedTemporaryFile(
-            "wb", suffix=".gguf", delete=False) as handle:
-        handle.write(pack_header([]))  # header shape unused: assign() is pure
-        path = Path(handle.name)
+    # assign() is pure over the parsed tensors - no header file needed
     recipe = json.loads(RECIPE_PATH.read_text(encoding="utf-8"))
     return g.assign(donor_tensors, recipe)
 

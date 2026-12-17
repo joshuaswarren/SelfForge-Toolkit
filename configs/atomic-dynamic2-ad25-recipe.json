@@ -52,7 +52,8 @@
     "layers": 40,
     "default_type": "Q8_0",
     "imatrix_required_types": ["IQ4_NL", "IQ4_XS", "IQ3_S", "IQ1_M", "IQ1_S", "IQ2_XXS", "IQ2_S", "IQ3_XXS"],
-    "keep_integer_tensors": []
+    "keep_integer_tensors": [],
+    "$comment_keep": "per_layer_token_embd is covered by the typed BF16 rule above; keep-integer is reserved for sources that ship native integer buffers"
   },
   "fixed_rules": [
     {"match": "ffn_gate_inp", "type": "F32", "why": "router"},
@@ -91,8 +92,7 @@
     {"match": "output.weight", "type": "Q8_0", "why": "donor keeps the output head in the protection class"},
     {"match": "output_hc_up", "type": "Q8_0", "why": "output hc"},
     {"match": "output_hc_down", "type": "Q8_0", "why": "output hc"},
-    {"match": "output_hc_norm", "type": "F32", "why": "output hc norm"},
-    {"match": "per_layer_token_embd", "keep": true, "why": "int64 PLE buffer - never requantized"}
+    {"match": "output_hc_norm", "type": "F32", "why": "output hc norm"}
   ],
   "expert_bands": {
     "$comment": "exact donor allocation per layer index, [start, end] inclusive",

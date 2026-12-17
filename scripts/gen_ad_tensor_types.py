@@ -98,6 +98,22 @@ def load_source(path, arch):
     return ver, kv, tensors
 
 
+def rule_matches(name, pattern):
+    """Fixed rules anchor on the tensor basename at '.' boundaries, so
+    'token_embd.weight' cannot swallow 'per_layer_token_embd.weight' if the
+    PLE rule is ever moved or renamed (w71 review)."""
+    base = re.sub(r"^blk\.\d+\.", "", name)
+    idx = base.find(pattern)
+    while idx != -1:
+        before = idx == 0 or base[idx - 1] == "."
+        end = idx + len(pattern)
+        after = end == len(base) or base[end] == "."
+        if before and after:
+            return True
+        idx = base.find(pattern, idx + 1)
+    return False
+
+
 def band_type(bands, layer):
     for lo, hi, qt in bands:
         if lo <= layer <= hi:
@@ -136,7 +152,7 @@ def assign(tensors, recipe):
                 qt = band_type(bands[m.group(2)], layer)
         else:
             for r in rules:
-                if r["match"] in name:
+                if rule_matches(name, r["match"]):
                     if "keep" in r:
                         raise SystemExit(f"{name}: keep rule reached but "
                                          f"{name} is float ({src_qt})")
@@ -145,10 +161,9 @@ def assign(tensors, recipe):
                     break
         if qt is None:
             qt = default
-        if qt in FLOAT_TYPES and src_qt in FLOAT_TYPES and src_qt != "F32":
-            # requantizing BF16 -> F32 doubles size for nothing; the donor's
-            # float tensors were born float, ours must already be too
-            pass
+        if qt not in QT.values():
+            raise SystemExit(f"{name}: resolved type {qt!r} is not a "
+                             "ggml tensor type the quantizer can emit")
         out.append((name, qt, False))
         seen.add(name)
     for r, n in hits.items():
@@ -177,7 +192,13 @@ def main():
     if args.dump_types:
         counts = {}
         for _, qt, _ in tensors:
-            counts[QT.get(qt, f"type-{qt}")] = counts.get(QT.get(qt, f"type-{qt}"), 0) + 1
+            if isinstance(qt, int):
+                label = QT.get(qt, f"type-{qt}")
+            elif qt.isdigit():
+                label = f"type-{qt}"  # parser's stand-in for an unmapped id
+            else:
+                label = qt
+            counts[label] = counts.get(label, 0) + 1
         for name in sorted(counts):
             print(f"{counts[name]:5d}  {name}")
         return 0

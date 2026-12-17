@@ -6,13 +6,16 @@ tests run headless in milliseconds."""
 import importlib.util
 import json
 import struct
+import sys
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+GEN = ROOT / "scripts" / "gen_ad_tensor_types.py"
+RECIPE_PATH = ROOT / "configs" / "atomic-dynamic2-ad25-recipe.json"
 spec = importlib.util.spec_from_file_location(
-    "gen_ad_tensor_types", ROOT / "scripts" / "gen_ad_tensor_types.py")
+    "gen_ad_tensor_types", GEN)
 g = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(g)
 
@@ -180,3 +183,59 @@ def test_every_tensor_is_covered(tmp_path):
     assignments = run_assign(tmp_path, src_tensors())
     assigned = {n for n, _, _ in assignments}
     assert assigned == {n for n, _, _ in src_tensors()}
+
+
+def test_qt_table_pins_the_real_ids():
+    # w71 review: the v1 table was a stale 2023-era enum and mislabeled the
+    # whole donor allocation. Pin the load-bearing ids against ggml.h.
+    assert g.QT[6] == "Q5_0"
+    assert g.QT[8] == "Q8_0"
+    assert g.QT[11] == "Q3_K"
+    assert g.QT[12] == "Q4_K"
+    assert g.QT[13] == "Q5_K"
+    assert g.QT[20] == "IQ4_NL"
+    assert g.QT[21] == "IQ3_S"
+    assert g.QT[23] == "IQ4_XS"
+    assert g.QT[27] == "I64"
+    assert g.QT[30] == "BF16"
+
+
+def test_qt_table_matches_installed_gguf_package():
+    gguf = pytest.importorskip("gguf")
+    real = {m.value: m.name for m in gguf.GGMLQuantizationType}
+    for value, name in g.QT.items():
+        assert real.get(value) == name, (
+            f"QT[{value}]={name!r} disagrees with the installed gguf "
+            f"package ({real.get(value)!r}) - re-derive the table")
+
+
+def test_fixed_rules_anchor_on_basename(tmp_path):
+    # minimal recipe: only the two competing rules, so the "matched nothing"
+    # guard stays silent and the anchoring itself is what is under test
+    recipe = json.loads(json.dumps(RECIPE))
+    recipe["fixed_rules"] = [
+        {"match": "per_layer_token_embd", "type": "BF16", "why": "PLE"},
+        {"match": "token_embd.weight", "type": "IQ4_NL", "why": "embedding"},
+    ]
+    ts = [("token_embd.weight", "F16", (128, 4096)),
+          ("per_layer_token_embd.weight", "BF16", (128, 4096))]
+    got = as_dict(run_assign(tmp_path, ts, recipe))
+    assert got["token_embd.weight"] == "IQ4_NL"
+    assert got["per_layer_token_embd.weight"] == "BF16"
+
+
+def test_dump_types_reports_true_names(tmp_path):
+    ts = [("token_embd.weight", 20, (128, 4096)),
+          ("blk.0.attn_q.weight", 8, (4096, 4096)),
+          ("blk.0.ffn_gate_exps.weight", 12, (8, 4096, 512)),
+          ("per_layer_token_embd.weight", 42, (128, 4096))]
+    p = tmp_path / "src.gguf"
+    p.write_bytes(pack_header(ts))
+    import subprocess
+    out = subprocess.run(
+        [sys.executable, str(GEN), "--gguf", str(p), "--recipe",
+         str(RECIPE_PATH), "--dump-types"], capture_output=True, text=True)
+    assert "1  IQ4_NL" in out.stdout
+    assert "1  Q8_0" in out.stdout
+    assert "1  Q4_K" in out.stdout
+    assert "1  type-42" in out.stdout

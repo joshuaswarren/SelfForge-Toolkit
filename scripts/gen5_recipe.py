@@ -34,6 +34,10 @@ whole Gen-5 update on CPU-testable tensors:
                 task ids are never rewritten (the rewriter itself
                 refuses them, and the recipe audits the same set).
 
+Stage 0 (``ttsp.py``, test-time self-pretraining) sits before all of this: with
+``RecipeConfig(require_ttsp_gate=True, ttsp_gate=...)`` ``rl_step`` refuses to run unless the
+held-out-perplexity gate receipt is PASS.
+
 Held-out isolation is enforced twice: trajectories whose task is held
 out are dropped at group time with a count, and ``assert_training_ids``
 refuses any training input that names a held-out task.
@@ -60,6 +64,7 @@ import invariant_kernel as ik  # noqa: E402
 import invariant_parity as ip  # noqa: E402
 import mopd  # noqa: E402
 import team_rl as tr  # noqa: E402
+import ttsp  # noqa: E402
 
 SCHEMA = "gen5-recipe/1"
 REWARD_EPS = 1e-6
@@ -81,6 +86,11 @@ class RecipeConfig:
     # the step instead of passing unaudited.
     parity_check: bool = False
     parity_engine: object = None
+    # Stage-0 TTSP pre-RL gate (scripts/ttsp.py): a ttsp-gate/1 receipt comparing held-out
+    # document perplexity before/after self-pretraining. With require_ttsp_gate on, a missing or
+    # non-PASS receipt fails the step; with it off a supplied receipt is only recorded.
+    ttsp_gate: dict | None = None
+    require_ttsp_gate: bool = False
     artrl: bool = True             # rewrite zero-variance OptBench groups
     held_out_ids: frozenset = frozenset()
     seed: int = 10815
@@ -360,6 +370,18 @@ def rl_step(task: dict, rollouts: list[PolicyRollout], config: RecipeConfig,
                "rewards": rewards,
                "zero_variance": bool(flat.any().item()),
                "held_out": tid in config.held_out_ids}
+
+    if config.require_ttsp_gate or config.ttsp_gate is not None:
+        gate_ok, gate_why = ttsp.check_gate_receipt(config.ttsp_gate)
+        receipt["ttsp_gate"] = {
+            "ok": gate_ok, "reason": gate_why,
+            "tuned_ppl": (config.ttsp_gate or {}).get("tuned_ppl"),
+            "base_ppl": (config.ttsp_gate or {}).get("base_ppl"),
+            "heldout_doc_set_hash": (config.ttsp_gate or {}).get("heldout_doc_set_hash")}
+        if config.require_ttsp_gate and not gate_ok:
+            receipt["ok"] = False
+            receipt["error"] = f"TTSP pre-RL gate not passed: {gate_why}"
+            return receipt
 
     inv = _invariant_audit(rollouts)
     receipt["invariant_kernel"] = inv

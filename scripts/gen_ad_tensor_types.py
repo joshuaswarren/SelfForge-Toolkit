@@ -23,12 +23,20 @@ import re
 import struct
 import sys
 
-QT = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 7: "Q8_0", 8: "Q5_0", 9: "Q5_1",
-      10: "Q2_K", 11: "Q3_K_S", 12: "Q3_K_M", 13: "Q3_K_L", 14: "Q4_K_S",
-      15: "Q4_K_M", 16: "Q5_K_S", 17: "Q5_K_M", 18: "Q6_K", 19: "IQ2_XXS",
-      20: "IQ2_XS", 21: "Q3_K_XXS", 22: "IQ1_S", 23: "IQ4_NL", 24: "IQ3_S",
-      25: "IQ3_XXS", 26: "IQ1_M", 27: "IQ4_XS", 28: "IQ2_S", 30: "BF16",
-      31: "TQ1_0", 32: "TQ2_0", 33: "MXFP4"}
+# ggml_type enum values -> canonical names. Derived from the INSTALLED
+# toolchain (gguf-py GGMLQuantizationType on the build host), never hand-
+# maintained: a stale 2023-era copy here mislabeled the donor's Q8_0/Q4_K/
+# Q5_K/IQ3_S/IQ4_XS/IQ4_NL tensors and shipped a wrong recipe (w71 caught it
+# before hours of imatrix burned). Ids absent from the installed enum (31-33,
+# 36-38, 42+) are legacy or vendor-custom; the donor's PLE buffer (id 42) is
+# one of those.
+QT = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1",
+      8: "Q8_0", 9: "Q8_1", 10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K",
+      14: "Q6_K", 15: "Q8_K", 16: "IQ2_XXS", 17: "IQ2_XS", 18: "IQ3_XXS",
+      19: "IQ1_S", 20: "IQ4_NL", 21: "IQ3_S", 22: "IQ2_S", 23: "IQ4_XS",
+      24: "I8", 25: "I16", 26: "I32", 27: "I64", 28: "F64", 29: "IQ1_M",
+      30: "BF16", 34: "TQ1_0", 35: "TQ2_0", 39: "MXFP4", 40: "NVFP4",
+      41: "Q1_0"}
 FMT = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<B",
        10: "<Q", 11: "<q", 12: "<d"}
 SZ = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
@@ -159,11 +167,20 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--gguf", required=True, help="source (merged BF16) GGUF")
     ap.add_argument("--recipe", required=True, help="atomic-dynamic2 recipe json")
-    ap.add_argument("--out", required=True, help="tensor_types.txt for --tensor-type-file")
+    ap.add_argument("--out", help="tensor_types.txt for --tensor-type-file")
+    ap.add_argument("--dump-types", action="store_true",
+                    help="print the source's type histogram (correct names) and exit")
     args = ap.parse_args()
 
     recipe = json.load(open(args.recipe, encoding="utf-8"))
     ver, kv, tensors = load_source(args.gguf, recipe["target"]["arch"])
+    if args.dump_types:
+        counts = {}
+        for _, qt, _ in tensors:
+            counts[QT.get(qt, f"type-{qt}")] = counts.get(QT.get(qt, f"type-{qt}"), 0) + 1
+        for name in sorted(counts):
+            print(f"{counts[name]:5d}  {name}")
+        return 0
     out = assign(tensors, recipe)
     with open(args.out, "w", encoding="utf-8") as fh:
         for name, qt, _keep in out:

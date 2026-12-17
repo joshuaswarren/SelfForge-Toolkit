@@ -15,35 +15,35 @@ Parsed straight from the donor GGUF header (882 tensors):
 | Class | Tensors | Type |
 |---|---|---|
 | Router | `ffn_gate_inp`, `ffn_gate_inp_shexp` | **F32** |
-| Shared experts | `ffn_{gate,up,down}_shexp` | Q5_0 |
-| Attention (10 full layers) | `attn_{q,k,v,output}` | Q5_0 |
+| Shared experts | `ffn_{gate,up,down}_shexp` | Q8_0 |
+| Attention (10 full layers) | `attn_{q,k,v,output}` | Q8_0 |
 | Attention norms | `attn_{q,k}_norm` | F32 |
-| GDN out (30 SSM layers) | `ssm_out`, `ssm_beta_alpha` | Q5_0 |
+| GDN out (30 SSM layers) | `ssm_out`, `ssm_beta_alpha` | Q8_0 |
 | GDN state | `ssm_a`, `ssm_conv1d`, `ssm_dt.bias`, `ssm_norm` | F32 |
-| Hyper-connections | `hc_{attn,ffn}_{up,down_inject}` | Q5_0 |
+| Hyper-connections | `hc_{attn,ffn}_{up,down_inject}` | Q8_0 |
 | HC norms | `hc_{attn,ffn}_norm` | F32 |
 | Indexer | `indexer.{q,k}_proj` BF16; norms F32 | BF16/F32 |
 | PLE int64 buffer | `per_layer_token_embd` (type 42) | **kept native** |
 | PLE weights | `ple_{conv1d,key,value}` BF16; `ple_norm_*` F32 | BF16/F32 |
-| Embedding | `token_embd` | IQ2_XS |
-| Output head | `output.weight`, `output_hc_{up,down}` Q5_0; `output_hc_norm` F32 | Q5_0/F32 |
+| Embedding | `token_embd` | IQ4_NL |
+| Output head | `output.weight`, `output_hc_{up,down}` Q8_0; `output_hc_norm` F32 | Q8_0/F32 |
 
 Expert bands (exact donor layer ranges, 0-indexed):
 
 ```
-ffn_gate_exps  L0-15 Q3_K_M | L16-18 Q3_K_XXS | L19 Q3_K_M | L20-23 Q3_K_XXS
-               L24 Q3_K_M | L25-28 Q3_K_XXS | L29-30 IQ4_NL | L31 Q3_K_XXS
-               L32-38 IQ4_NL | L39 Q3_K_L
-ffn_up_exps    L0-14 Q3_K_M | L15-23 Q3_K_XXS | L24 Q3_K_M | L25-32 Q3_K_XXS
+ffn_gate_exps  L0-15 Q4_K | L16-18 IQ3_S | L19 Q4_K | L20-23 IQ3_S
+               L24 Q4_K | L25-28 IQ3_S | L29-30 IQ4_NL | L31 IQ3_S
+               L32-38 IQ4_NL | L39 Q5_K
+ffn_up_exps    L0-14 Q4_K | L15-23 IQ3_S | L24 Q4_K | L25-32 IQ3_S
                L33-39 IQ4_NL
-ffn_down_exps  L0-1 Q3_K_L | L2 Q3_K_M | L3-18 IQ4_NL | L19-23 Q3_K_M
-               L24-32 IQ4_NL | L33-38 Q3_K_M | L39 Q3_K_L
+ffn_down_exps  L0-1 Q5_K | L2 Q4_K | L3-18 IQ4_NL | L19-23 Q4_K
+               L24-32 IQ4_NL | L33-38 Q4_K | L39 Q5_K
 ```
 
 The banding is imatrix-sensitivity-driven and deliberately non-monotonic:
-gate takes the lowest mid-layer quants (Q3_K_XXS), down-projects stay
-higher (IQ4_NL), first-2 and last down-projects get Q3_K_L. Everything
-unmatched defaults to Q5_0 — the donor's dominant type (413 tensors) — so
+gate takes the lowest mid-layer quants (IQ3_S), down-projects stay
+higher (IQ4_NL), first-2 and last down-projects get Q5_K. Everything
+unmatched defaults to Q8_0 — the donor's dominant type (413 tensors) — so
 an unknown future tensor can never fall below the donor's floor silently.
 
 ## Artifacts
@@ -57,7 +57,7 @@ an unknown future tensor can never fall below the donor's floor silently.
   `verify_export.py` gate checks its integrity separately).
 - `scripts/build_ad_quant.sh` — the whole pipeline on Spark: corpora fetch,
   type map, fresh imatrix on SelfForge weights, quantize (recipe + stock
-  IQ2_XS + stock Q4_K_M comparators), `verify_export.py` PLE gate, then
+  IQ4_NL + stock Q4_K_M comparators), `verify_export.py` PLE gate, then
   `llama-perplexity --kl-divergence` against the BF16 reference on the
   donor's own eval corpus. Idempotent stages, RAM-gated (waits for ≥80 GB
   free before any model-resident stage — Spark shares memory with live
@@ -96,5 +96,12 @@ Atomic publishes it.
 - **Pipeline:** stages are idempotent; see `$WORK/build.log` on Spark for
   live progress and the KLD summary line (`Final estimate` per model) at
   the end of stage 6.
-- **Not yet measured:** mean KLD of our AD25 build vs stock IQ2_XS/Q4_K_M
+- **Not yet measured:** mean KLD of our AD25 build vs stock IQ4_NL/Q4_K_M
   — produced by stage 6 once imatrix + quantization finish on Spark.
+
+> **CORRECTED 2026-12-17 (w71 review):** v1 of this doc (and the recipe) carried
+> type names from a stale 2023-era ggml_type enum. The layer structure was
+> byte-exact; names are now derived from the installed toolchain (gguf-py
+> GGMLQuantizationType). Corrected donor allocation: Q8_0 413 (protections +
+> default), Q4_K 46, IQ3_S 29, IQ4_XS 41, Q5_K 4, IQ4_NL 1 (token_embd),
+> F32 324, BF16 23, PLE-buffer custom type 42 (kept BF16 here per directive).

@@ -114,15 +114,15 @@ def test_protections_win_over_default(tmp_path):
     got = as_dict(run_assign(tmp_path, src_tensors()))
     assert got["blk.0.ffn_gate_inp.weight"] == "F32"
     assert got["blk.0.ffn_gate_inp_shexp.weight"] == "F32"
-    assert got["blk.0.ffn_gate_shexp.weight"] == "Q5_0"
-    assert got["blk.0.attn_q.weight"] == "Q5_0"
+    assert got["blk.0.ffn_gate_shexp.weight"] == "Q8_0"
+    assert got["blk.0.attn_q.weight"] == "Q8_0"
     assert got["blk.0.attn_q_norm.weight"] == "F32"
     assert got["blk.0.ssm_a"] == "F32"
-    assert got["blk.0.ssm_out.weight"] == "Q5_0"
+    assert got["blk.0.ssm_out.weight"] == "Q8_0"
     assert got["blk.0.hc_attn_norm.weight"] == "F32"
     assert got["blk.0.indexer.q_proj.weight"] == "BF16"
-    assert got["token_embd.weight"] == "IQ2_XS"
-    assert got["output.weight"] == "Q5_0"
+    assert got["token_embd.weight"] == "IQ4_NL"
+    assert got["output.weight"] == "Q8_0"
 
 
 def test_ple_buffer_stays_protected_at_bf16(tmp_path):
@@ -151,16 +151,16 @@ def test_declared_integer_keep_is_excluded_and_enforced(tmp_path):
 
 def test_expert_bands_follow_the_donor_exactly(tmp_path):
     got = as_dict(run_assign(tmp_path, src_tensors(layers=40)))
-    assert got["blk.0.ffn_gate_exps.weight"] == "Q3_K_M"
-    assert got["blk.17.ffn_gate_exps.weight"] == "Q3_K_XXS"
-    assert got["blk.36.ffn_gate_exps.weight"] == "IQ4_NL"
-    assert got["blk.39.ffn_gate_exps.weight"] == "Q3_K_L"
-    assert got["blk.10.ffn_up_exps.weight"] == "Q3_K_M"
-    assert got["blk.30.ffn_up_exps.weight"] == "Q3_K_XXS"
-    assert got["blk.35.ffn_up_exps.weight"] == "IQ4_NL"
-    assert got["blk.0.ffn_down_exps.weight"] == "Q3_K_L"
-    assert got["blk.10.ffn_down_exps.weight"] == "IQ4_NL"
-    assert got["blk.39.ffn_down_exps.weight"] == "Q3_K_L"
+    assert got["blk.0.ffn_gate_exps.weight"] == "Q4_K"
+    assert got["blk.17.ffn_gate_exps.weight"] == "IQ3_S"
+    assert got["blk.36.ffn_gate_exps.weight"] == "IQ4_XS"
+    assert got["blk.39.ffn_gate_exps.weight"] == "Q5_K"
+    assert got["blk.10.ffn_up_exps.weight"] == "Q4_K"
+    assert got["blk.30.ffn_up_exps.weight"] == "IQ3_S"
+    assert got["blk.35.ffn_up_exps.weight"] == "IQ4_XS"
+    assert got["blk.0.ffn_down_exps.weight"] == "Q5_K"
+    assert got["blk.10.ffn_down_exps.weight"] == "IQ4_XS"
+    assert got["blk.39.ffn_down_exps.weight"] == "Q5_K"
 
 
 def test_unmatched_tensor_falls_back_to_donor_floor(tmp_path):

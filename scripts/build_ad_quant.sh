@@ -32,6 +32,9 @@ CALIB_CORPUS=${CALIB_CORPUS:-$WORK/corpora/calib_train_selfforge.txt}
 IMX=$WORK/selfforge-ad25.imatrix
 TTS=$WORK/tensor_types.txt
 AD_OUT=$WORK/SelfForge-35B-AD25.gguf
+# every stage must abort the run on failure (w71: a dead gen_types left the
+# pipeline waiting at the RAM gate for hours with no map to quantize from)
+set -e
 STOCK_IQ2=$WORK/SelfForge-35B-stock-IQ2_XS.gguf
 STOCK_Q4=$WORK/SelfForge-35B-stock-Q4_K_M.gguf
 REF_LOGITS=$WORK/kld-ref-bf16.gz
@@ -59,7 +62,7 @@ fetch_corpora() {
   fi
   if ! stage_done "$CALIB_CORPUS"; then
     log "assembling calibration corpus from the multilingual pool"
-    python3 - "$CALIB_CORPUS" <<'PY'
+    python3 - "$CALIB_CORPUS.part" <<'PY'
 import json, sys, urllib.request
 api = "https://huggingface.co/api/datasets/AtomicChat/calib-corpora/tree/main/pool/multilingual"
 raw = "https://huggingface.co/datasets/AtomicChat/calib-corpora/resolve/main/"
@@ -87,13 +90,14 @@ with open(sys.argv[1], "wb") as out:
         print(f"  + {item['path']} ({len(data)} B)")
 print(f"calib corpus: {got} bytes ({junk} unparsable lines skipped)")
 PY
+  mv "$CALIB_CORPUS.part" "$CALIB_CORPUS"
   fi
 }
 
 gen_types() {
   if stage_done "$TTS"; then return; fi
   log "generating tensor_types.txt from the source header"
-  python3 "$GEN" --gguf "$SRC" --recipe "$RECIPE" --out "$TTS"
+  python3 "$GEN" --gguf "$SRC" --recipe "$RECIPE" --out "$TTS.part" && mv "$TTS.part" "$TTS"
 }
 
 build_imatrix() {
@@ -109,7 +113,7 @@ quantize_one() { # out type
   wait_ram
   log "quantizing $2 -> $(basename "$1")"
   "$LLAMA_BIN/llama-quantize" --imatrix "$IMX" --tensor-type-file "$TTS" \
-      --threads "$THREADS" "$SRC" "$1" || return 1
+      --threads "$THREADS" "$SRC" "$1.part" && mv "$1.part" "$1"
 }
 
 quantize_all() {
@@ -124,7 +128,7 @@ quantize_all() {
   if ! stage_done "$STOCK_Q4"; then
     wait_ram
     "$LLAMA_BIN/llama-quantize" --imatrix "$IMX" \
-        --token-embedding-type IQ2_XS --threads "$THREADS" \
+        --threads "$THREADS" \
         "$SRC" "$STOCK_Q4.part" Q4_K_M && mv "$STOCK_Q4.part" "$STOCK_Q4"
   fi
 }

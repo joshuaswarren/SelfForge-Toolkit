@@ -49,6 +49,15 @@ wait_ram() {
     log "RAM gate: $(free_gb) GB free < $MIN_FREE_GB; sleeping 300s"
     sleep 300
   done
+  # Mandatory Spark GPU preflight (Joshua #13459): hard-refuse CPU-only
+  # (-ngl 0) launches and insufficient UMA headroom. No-op on hosts that
+  # do not ship the guard.
+  if command -v spark-gpu-preflight.sh >/dev/null 2>&1; then
+    spark-gpu-preflight.sh "$MIN_FREE_GB" || {
+      log "spark GPU preflight refused the stage (rc $?)"
+      exit $?
+    }
+  fi
 }
 
 stage_done() { [ -s "$1" ]; }

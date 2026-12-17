@@ -188,6 +188,19 @@ SelfForge-35B ships under.
   cost/latency penalties, modeled call latency, turn-level credit
   redistribution, groundedness reward and CISPO loss (Perplexity); see
   `docs/multi-agent-rl.md` for what is ported and what is not
+- `scripts/nibbling.py`: the Base Labs Nibbling recipe for fewer output
+  tokens at the same accuracy. Length-penalized teacher rewards (a linear
+  price per token, or a per-environment length budget), per-domain MOPD on
+  the sampled token with beta 0.2, and the first-48-groups batching rule
+  with a lag limit of 16
+- `scripts/icvl.py`: In-Context Value Learning (arXiv:2611.35388). Builds
+  the critic context from sibling rollouts and their rewards, the critic's
+  training loss, and per-token advantages from its values, so one late bug
+  is charged to its token. Needs a trained critic; none is included
+- `scripts/chorus_grad.py`: Generalized Sigsoftmax from CHORUS-GRAD, a
+  two-scalar LM-head normalization that starts as plain softmax and never
+  changes token ranking. llama.cpp does not apply it, so a GGUF samples
+  from plain softmax
 - `scripts/export_gguf.sh` — merged → Q4_K_M GGUF (gates included)
 - `tests/` — pytest suite covering DPG, GSQ-RCO quantization, whole-program
   speedup-coverage grading, ArtRL + RSI-Audit, DPG A/B eval, and GGUF

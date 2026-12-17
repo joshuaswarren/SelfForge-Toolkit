@@ -26,6 +26,8 @@ already exist in this repo:
    upstream of that op: each rollout's generated tokens are re-scored by
    prefill and by prefill+decode and must be bit-identical
    ([invariant-parity.md](invariant-parity.md)).
+   Before any of this, `RecipeConfig(require_ttsp_gate=True, ttsp_gate=...)` refuses the step unless the Stage-0
+   self-pretraining held-out-perplexity gate passed ([ttsp-stage0.md](ttsp-stage0.md)).
 6. **Losses** — Delightful PG on per-rollout mean logp, plus the
    Full-Vocab OPD + DPG fused loss
    (`full_vocab_opd.opd_delight_combined_loss`) when a teacher packet is

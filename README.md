@@ -193,6 +193,10 @@ SelfForge-35B ships under.
   price per token, or a per-environment length budget), per-domain MOPD on
   the sampled token with beta 0.2, and the first-48-groups batching rule
   with a lag limit of 16
+- `scripts/icvl.py`: In-Context Value Learning (arXiv:2611.35388). Builds
+  the critic context from sibling rollouts and their rewards, the critic's
+  training loss, and per-token advantages from its values, so one late bug
+  is charged to its token. Needs a trained critic; none is included
 - `scripts/chorus_grad.py`: Generalized Sigsoftmax from CHORUS-GRAD, a
   two-scalar LM-head normalization that starts as plain softmax and never
   changes token ranking. llama.cpp does not apply it, so a GGUF samples

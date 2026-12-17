@@ -43,11 +43,13 @@ def _with_heldout(tasks, trajs):
 def _rollout(task, harness="codex", seed=0, with_teacher=True):
     g = torch.Generator().manual_seed(seed)
     V, T, d = 24, 8, 12
+    logits = torch.randn(T, V, generator=g)
     r = gr.PolicyRollout(
         harness=harness,
         response=task["verifier"].get("answer", "x"),
-        logits=torch.randn(T, V, generator=g),
+        logits=logits,
         labels=torch.randint(0, V, (T,), generator=g),
+        train_logits=logits.clone(),
         hidden=torch.randn(T, d, generator=g),
         teacher_hidden=torch.randn(T, d, generator=g),
         teacher_weight=torch.randn(V, d, generator=g))
@@ -175,9 +177,67 @@ def test_zero_variance_group_flagged_and_masked():
 def test_pg_loss_none_without_logits():
     task = _train_task()
     rollouts = [gr.PolicyRollout(harness="h", response="x") for _ in range(3)]
-    rec = gr.rl_step(task, rollouts, gr.RecipeConfig(opd_weight=0.0))
+    rec = gr.rl_step(task, rollouts,
+                     gr.RecipeConfig(opd_weight=0.0, invariant_check=False))
     assert rec["ok"] is True
     assert rec["losses"]["pg"]["rollouts_with_logits"] == 0
+    assert rec["loss"] is None
+
+
+def test_invariant_check_refuses_text_only_step():
+    """checked == 0 is not bitwise: a step with nothing to audit fails the
+    invariant gate rather than passing vacuously."""
+    task = _train_task()
+    rollouts = [gr.PolicyRollout(harness="h", response="x") for _ in range(3)]
+    rec = gr.rl_step(task, rollouts, gr.RecipeConfig(opd_weight=0.0))
+    assert rec["ok"] is False
+    assert rec["invariant_kernel"]["checked"] == 0
+    assert rec["invariant_kernel"]["bitwise"] is False
+
+
+def test_invariant_check_refuses_missing_train_logits():
+    """Logits without a trainer tensor is unaudited, not bitwise."""
+    task = _train_task()
+    rollouts = _group(task)
+    for r in rollouts:
+        r.train_logits = None
+    rec = gr.rl_step(task, rollouts, gr.RecipeConfig(opd_weight=0.0))
+    assert rec["ok"] is False
+    assert rec["invariant_kernel"]["missing_train"] == 4
+    assert rec["invariant_kernel"]["bitwise"] is False
+
+
+def test_pg_gradient_flows_through_train_logits():
+    """The PG loss must differentiate the trainer-recomputed logits, not the
+    detached rollout-engine logits."""
+    task = _train_task()
+    torch.manual_seed(0)
+    V, T = 24, 8
+    answer = task["verifier"].get("answer", "x")
+    rollouts = []
+    for i in range(4):
+        logits = torch.randn(T, V)
+        tl = torch.randn(T, V, requires_grad=True)
+        tl.data = logits  # same values: audit gap stays 0, grad path live
+        rollouts.append(gr.PolicyRollout(
+            harness=f"h{i}",
+            response=answer if i < 2 else "definitely wrong",
+            logits=logits, labels=torch.randint(0, V, (T,)),
+            train_logits=tl))
+    rec = gr.rl_step(task, rollouts,
+                     gr.RecipeConfig(opd_weight=0.0, dpg_weight=1.0))
+    assert rec["ok"] is True
+    assert rec["loss"] is not None and rec["loss"].requires_grad
+    rec["loss"].backward()
+    assert all(r.train_logits.grad is not None
+               and r.train_logits.grad.abs().sum() > 0 for r in rollouts)
+
+
+def test_rl_step_refuses_task_marked_heldout_even_without_config():
+    tasks, _ = _with_heldout(*_corpus())
+    held = next(t for t in tasks if t["split"] == "heldout")
+    with pytest.raises(ValueError, match="held-out"):
+        gr.rl_step(held, _group(held), gr.RecipeConfig())
 
 
 def test_opd_disabled_by_weight():

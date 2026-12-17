@@ -17,7 +17,10 @@ whole Gen-5 update on CPU-testable tensors:
                 ``train_inference_logp_gap`` audits that the logits the
                 rollout engine produced and the logits the trainer
                 recomputes give bitwise-identical logp (gap == 0.0, IS
-                ratio == 1.0). A nonzero gap fails the step receipt;
+                ratio == 1.0). With ``invariant_check`` on, a rollout that
+                carries logits but no ``train_logits`` — or a step with
+                nothing audited at all — fails the receipt; the PG/DPG
+                gradient path differentiates ``train_logits`` only.
   4. losses  -- DPG policy gradient on the student logp, plus the
                 Full-Vocab OPD + DPG fused loss
                 (``full_vocab_opd.opd_delight_combined_loss``) when a
@@ -75,13 +78,13 @@ class RecipeConfig:
 class PolicyRollout:
     """One sampled trajectory plus whatever tensors the losses need.
 
-    ``logits``/``labels`` feed the invariant-kernel logp audit and the DPG
-    term; ``train_logits`` is what the trainer recomputes from the hidden
-    state (defaults to ``logits`` — the bitwise-exact path the recipe
-    enforces). ``hidden``/``teacher_hidden``/``teacher_weight``/
-    ``teacher_bias`` feed the Full-Vocab OPD leg when a teacher packet is
-    present. Any tensor may be None; the recipe only runs the legs whose
-    inputs exist and reports which ran.
+    ``logits``/``labels`` feed the invariant-kernel audit (rollout side);
+    ``train_logits`` is what the trainer recomputes from the hidden state —
+    the tensor the PG/DPG gradient actually flows through, and required for
+    the audit to count a rollout as checked. ``hidden``/``teacher_hidden``/
+    ``teacher_weight``/``teacher_bias`` feed the Full-Vocab OPD leg when a
+    teacher packet is present. Any tensor may be None; the recipe only runs
+    the legs whose inputs exist and reports which ran.
     """
     harness: str = "policy"
     response: str = ""
@@ -188,7 +191,7 @@ def score_responses(task: dict, responses: list[str], verify=None
 # ------------------------------------------------------------- RL step
 
 def _rollout_logp(r: PolicyRollout):
-    """Per-token logp [1, T-1] under the shared fixed-order op."""
+    """Per-token logp [1, T-1] under the shared fixed-order op, rollout side."""
     logits = r.logits
     if logits is None or r.labels is None:
         return None
@@ -198,34 +201,68 @@ def _rollout_logp(r: PolicyRollout):
     return ik.invariant_logp(logits, labels)
 
 
+def _train_logp(r: PolicyRollout):
+    """Per-token logp [1, T-1] on the trainer-recomputed logits — the tensor
+    that carries grad. Strict: returns None when no ``train_logits`` exists,
+    so the audit can never compare a rollout against itself."""
+    logits = r.train_logits
+    if logits is None or r.labels is None:
+        return None
+    if logits.dim() == 2:
+        logits = logits.unsqueeze(0)
+    labels = r.labels.view(1, -1)
+    return ik.invariant_logp(logits, labels)
+
+
+def _pg_logp(r: PolicyRollout):
+    """Logp for the gradient path: trainer logits when present (they carry
+    grad), else the rollout logits. The invariant check is what keeps the
+    fallback honest — with it on, a missing ``train_logits`` fails the step."""
+    logits = r.train_logits if r.train_logits is not None else r.logits
+    if logits is None or r.labels is None:
+        return None
+    if logits.dim() == 2:
+        logits = logits.unsqueeze(0)
+    labels = r.labels.view(1, -1)
+    return ik.invariant_logp(logits, labels)
+
+
 def _invariant_audit(rollouts: list[PolicyRollout]) -> dict:
-    """Max |logp_rollout - logp_train| across the group (bitwise target 0)."""
+    """Max |logp_rollout - logp_train| across audited rollouts.
+
+    A rollout is audited only when it carries BOTH ``logits`` and
+    ``train_logits``; one with logits but no trainer tensor is counted in
+    ``missing_train`` and fails the bitwise claim. ``checked == 0`` is not
+    bitwise — a step with nothing to audit does not get a free pass.
+    """
     worst = 0.0
     checked = 0
+    missing_train = 0
     for r in rollouts:
         lp_r = _rollout_logp(r)
-        if lp_r is None:
+        lp_t = _train_logp(r)
+        if lp_r is None and lp_t is None:
+            continue  # text-only rollout: nothing to audit
+        if lp_r is None or lp_t is None:
+            missing_train += 1
             continue
-        train_logits = r.train_logits if r.train_logits is not None else r.logits
-        logits = train_logits
-        if logits.dim() == 2:
-            logits = logits.unsqueeze(0)
-        labels = r.labels.view(1, -1)
-        lp_t = ik.invariant_logp(logits, labels)
         gap = float((lp_r - lp_t).abs().max().item())
         worst = max(worst, gap)
         checked += 1
-    return {"checked": checked, "max_gap": worst, "bitwise": worst == 0.0}
+    bitwise = checked > 0 and missing_train == 0 and worst == 0.0
+    return {"checked": checked, "missing_train": missing_train,
+            "max_gap": worst, "bitwise": bitwise}
 
 
 def _pg_loss(rollouts: list[PolicyRollout], advantages: torch.Tensor):
-    """Delightful-PG on per-rollout mean student logp. Zero-variance groups
-    carry advantage 0 from group_advantages, so their gradient is already
-    exactly zero — no separate mask needed."""
+    """Delightful-PG on per-rollout mean student logp, differentiated through
+    ``train_logits`` (the trainer forward) whenever it exists. Zero-variance
+    groups carry advantage 0 from group_advantages, so their gradient is
+    already exactly zero — no separate mask needed."""
     logps = []
     keep = []
     for i, r in enumerate(rollouts):
-        lp = _rollout_logp(r)
+        lp = _pg_logp(r)
         if lp is None:
             continue
         logps.append(lp.mean())
@@ -294,7 +331,7 @@ def rl_step(task: dict, rollouts: list[PolicyRollout], config: RecipeConfig,
     if not rollouts:
         raise ValueError("rl_step needs at least one rollout")
     tid = task["task_id"]
-    if tid in config.held_out_ids:
+    if tid in config.held_out_ids or task.get("split") == "heldout":
         raise ValueError(f"rl_step refused held-out task {tid!r}")
 
     rewards = score_responses(task, [r.response for r in rollouts], verify)
@@ -314,16 +351,24 @@ def rl_step(task: dict, rollouts: list[PolicyRollout], config: RecipeConfig,
     receipt["invariant_kernel"] = inv
     if config.invariant_check and not inv["bitwise"]:
         receipt["ok"] = False
-        receipt["error"] = ("train-inference logp gap "
-                            f"{inv['max_gap']} != 0 (IS ratio != 1)")
+        why = (f"train-inference logp gap {inv['max_gap']} != 0 (IS ratio != 1)"
+               if inv["max_gap"] != 0.0 else
+               f"{inv['missing_train']} rollout(s) lack train_logits and "
+               f"{inv['checked']} were audited")
+        receipt["error"] = why
         return receipt
 
     pg, pg_met = _pg_loss(rollouts, advantages)
     opd, opd_met = _opd_loss(rollouts, teacher, advantages, flat, config)
     losses = [l for l in (pg, opd) if l is not None]
+    total = torch.stack(losses).sum() if losses else None
     receipt["losses"] = {"pg": pg_met, "opd": opd_met,
-                         "total": float(torch.stack(losses).sum().detach().item())
-                         if losses else None}
+                         "total": float(total.detach().item())
+                         if total is not None else None}
+    # The differentiable loss for the caller to backward() + optimizer.step().
+    # "losses.total" is its detached float for receipts; this tensor is the
+    # update. None when no leg produced a loss (e.g. text-only rollouts).
+    receipt["loss"] = total
 
     if config.artrl and bool(flat.any().item()) and artrl_ctx is not None:
         receipt["artrl"] = _artrl_stage(artrl_ctx, config)
@@ -386,7 +431,7 @@ def _fixture_smoke(fixture_root: Path) -> int:
             labels = torch.randint(0, V, (T,))
             rollouts.append(PolicyRollout(
                 harness=h, response=task["verifier"].get("answer", "x"),
-                logits=logits, labels=labels,
+                logits=logits, labels=labels, train_logits=logits.clone(),
                 hidden=torch.randn(T, d),
                 teacher_hidden=torch.randn(T, d),
                 teacher_weight=torch.randn(V, d)))

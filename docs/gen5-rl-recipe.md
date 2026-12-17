@@ -30,12 +30,23 @@ already exist in this repo:
    `artrl_rewriter.route_zero_variance_groups`; the rewriter refuses
    held-out ids and the recipe audits the same set.
 
+`rl_step` returns a receipt whose `loss` field is the differentiable
+combined loss — the caller runs `loss.backward()` and the optimizer step.
+`losses.total` is the same value detached, for receipts. With
+`invariant_check` on (the default), the audit is strict: a rollout that
+carries logits but no `train_logits`, or a step with zero audited
+rollouts, fails the receipt rather than passing vacuously. The PG/DPG
+gradient flows through `train_logits` only — the rollout-engine logits
+are audit inputs, never the gradient path.
+
 ```python
 cfg = RecipeConfig(opd_weight=0.5, invariant_check=True,
                    held_out_ids=held_ids)
 rec = rl_step(task, policy_rollouts, cfg, teacher=teacher_packet,
               verify=grader, artrl_ctx=ctx)
 assert rec["ok"] and rec["invariant_kernel"]["bitwise"]
+rec["loss"].backward()
+opt.step()
 ```
 
 `scripts/gen5_recipe.py --demo` runs the CPU smoke over the committed

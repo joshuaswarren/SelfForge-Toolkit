@@ -224,6 +224,39 @@ def test_fixed_rules_anchor_on_basename(tmp_path):
     assert got["per_layer_token_embd.weight"] == "BF16"
 
 
+FIXTURE = ROOT / "tests" / "fixtures" / "atomic-donor-header.gguf.gz"
+
+
+def test_assign_matches_the_real_donor_header():
+    """Fidelity against the real bytes (w71 re-review): our recipe must
+    reproduce the donor's own per-tensor types for every tensor except the
+    one documented divergence (per_layer_token_embd kept BF16 per directive
+    #13381 where the donor squeezed it to a custom vendor quant)."""
+    import gzip
+
+    assert FIXTURE.exists(), "donor header fixture missing"
+    ver, kv, donor = g.parse_gguf_header(gzip.open(FIXTURE, "rb").read())
+    ours = as_dict(run_assign_tmp(donor))
+    diverged = [(n, qt, ours[n]) for n, qt, _ in donor if ours.get(n) != qt]
+    allowed = {"per_layer_token_embd.weight"}
+    unexpected = [(n, d, o) for n, d, o in diverged if n not in allowed]
+    assert not unexpected, f"{len(unexpected)} tensors disagree with the donor: {unexpected[:5]}"
+    assert diverged, "PLE divergence vanished - check the recipe still keeps it BF16"
+    for n, dqt, oqt in diverged:
+        assert oqt == "BF16" and dqt == "42", (n, dqt, oqt)
+
+
+def run_assign_tmp(donor_tensors):
+    import tempfile
+
+    with tempfile.NamedTemporaryFile(
+            "wb", suffix=".gguf", delete=False) as handle:
+        handle.write(pack_header([]))  # header shape unused: assign() is pure
+        path = Path(handle.name)
+    recipe = json.loads(RECIPE_PATH.read_text(encoding="utf-8"))
+    return g.assign(donor_tensors, recipe)
+
+
 def test_dump_types_reports_true_names(tmp_path):
     ts = [("token_embd.weight", 20, (128, 4096)),
           ("blk.0.attn_q.weight", 8, (4096, 4096)),

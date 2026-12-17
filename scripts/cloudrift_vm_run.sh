@@ -54,6 +54,11 @@ log "repo @ $GIT_SHA (ref $SF_REF)"
 python3 -m venv "$VENV"
 "$VENV/bin/pip" install -q --upgrade pip
 "$VENV/bin/pip" install -q -r requirements.txt huggingface_hub
+# Training stages shell out to `python3` (gen5_train.sh), which must
+# resolve to this venv -- the system python has no torch.
+export PATH="$VENV/bin:$PATH"
+"$VENV/bin/python" -c 'import torch; assert torch.cuda.is_available(), "torch has no CUDA"' \
+  || die "venv torch/CUDA preflight failed"
 
 mkdir -p "$RUN"
 RECEIPT=$RUN/receipt.json

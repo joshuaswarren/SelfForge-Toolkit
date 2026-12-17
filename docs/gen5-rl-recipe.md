@@ -22,6 +22,10 @@ already exist in this repo:
    rollout and train. `_invariant_audit` compares rollout logits vs
    trainer-recomputed logits; a nonzero gap (IS ratio != 1) fails the
    step receipt.
+   `RecipeConfig(parity_check=True, parity_engine=...)` adds the stage
+   upstream of that op: each rollout's generated tokens are re-scored by
+   prefill and by prefill+decode and must be bit-identical
+   ([invariant-parity.md](invariant-parity.md)).
 6. **Losses** — Delightful PG on per-rollout mean logp, plus the
    Full-Vocab OPD + DPG fused loss
    (`full_vocab_opd.opd_delight_combined_loss`) when a teacher packet is

@@ -21,6 +21,10 @@ whole Gen-5 update on CPU-testable tensors:
                 carries logits but no ``train_logits`` — or a step with
                 nothing audited at all — fails the receipt; the PG/DPG
                 gradient path differentiates ``train_logits`` only.
+                ``parity_check`` adds the stage upstream of that op:
+                ``invariant_parity.audit_rollouts`` re-scores each rollout
+                by prefill and by prefill+decode on ``parity_engine`` and
+                requires bit-identical rows (the Invariant-kernel claim).
   4. losses  -- DPG policy gradient on the student logp, plus the
                 Full-Vocab OPD + DPG fused loss
                 (``full_vocab_opd.opd_delight_combined_loss``) when a
@@ -53,6 +57,7 @@ import artrl_rewriter as artrl  # noqa: E402
 import delight  # noqa: E402
 import fineenvs  # noqa: E402
 import invariant_kernel as ik  # noqa: E402
+import invariant_parity as ip  # noqa: E402
 import mopd  # noqa: E402
 import team_rl as tr  # noqa: E402
 
@@ -69,6 +74,13 @@ class RecipeConfig:
     dpg_weight: float = 1.0        # Delightful-PG term inside the fused loss
     opd_weight: float = 0.5        # Full-Vocab OPD term (0 disables the teacher leg)
     invariant_check: bool = True   # hard-audit rollout-vs-train logp gap == 0
+    # Prefill==decode gate (scripts/invariant_parity.py): re-score every
+    # rollout's generated tokens by one prefill and by prefill+decode on
+    # ``parity_engine`` and require bit-identical rows. Off by default; with
+    # it on, a rollout without prompt_ids/gen_ids or a missing engine fails
+    # the step instead of passing unaudited.
+    parity_check: bool = False
+    parity_engine: object = None
     artrl: bool = True             # rewrite zero-variance OptBench groups
     held_out_ids: frozenset = frozenset()
     seed: int = 10815
@@ -96,6 +108,8 @@ class PolicyRollout:
     teacher_weight: torch.Tensor | None = None   # [V, d]
     teacher_bias: torch.Tensor | None = None
     teacher_logp: torch.Tensor | None = None     # [T] MOPD teacher logp
+    prompt_ids: list | None = None   # token ids fed to prefill (parity gate)
+    gen_ids: list | None = None      # sampled token ids (parity gate)
 
 
 def load_records(records_dir: Path) -> tuple[list[dict], list[dict]]:
@@ -357,6 +371,23 @@ def rl_step(task: dict, rollouts: list[PolicyRollout], config: RecipeConfig,
                f"{inv['checked']} were audited")
         receipt["error"] = why
         return receipt
+
+    if config.parity_check:
+        if config.parity_engine is None:
+            receipt["ok"] = False
+            receipt["error"] = "parity_check on but no parity_engine given"
+            return receipt
+        par = ip.audit_rollouts(
+            config.parity_engine, [(r.prompt_ids, r.gen_ids) for r in rollouts])
+        receipt["prefill_decode_parity"] = par
+        if not par["bitwise"]:
+            receipt["ok"] = False
+            receipt["error"] = (
+                f"prefill/decode parity failed: {par['n_mismatch']} mismatched "
+                f"element(s), max_ulp={par['max_ulp']}, "
+                f"{par['missing_ids']} rollout(s) without ids, "
+                f"{par['checked']} audited")
+            return receipt
 
     pg, pg_met = _pg_loss(rollouts, advantages)
     opd, opd_met = _opd_loss(rollouts, teacher, advantages, flat, config)

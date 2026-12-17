@@ -81,7 +81,7 @@ def grade_task(task: dict, response: str, verify=None):
 
 
 def run_heldout(tasks: list[dict], generate, verify=None,
-                min_score: float = 0.8) -> dict:
+                min_score: float = 0.8, parity_receipt=None) -> dict:
     """Grade every held-out task; return the gen5-verify/1 receipt.
 
     ``generate(task) -> str`` produces the candidate response.
@@ -89,6 +89,12 @@ def run_heldout(tasks: list[dict], generate, verify=None,
     harness cannot score itself. Tasks that error are counted in
     ``n_errors`` and excluded from the score denominator; the verdict is
     PASS only when score >= min_score AND n_errors == 0.
+
+    ``parity_receipt`` (an ``invariant-parity/1`` dict from
+    ``invariant_parity``) makes bit-identical prefill/decode logits part of
+    the verdict: a missing-schema, non-bitwise or zero-row receipt fails the
+    run, and the receipt is embedded as ``prefill_decode_parity``. ``None``
+    leaves the verdict as before.
     """
     tasks = heldout_tasks(tasks)
     if not tasks:
@@ -119,12 +125,20 @@ def run_heldout(tasks: list[dict], generate, verify=None,
 
     score = passed / graded if graded else 0.0
     n_errors = sum(1 for r in per_task if "error" in r)
-    return {"schema": SCHEMA,
-            "n_tasks": len(tasks), "n_graded": graded, "n_errors": n_errors,
-            "passed": passed, "score": score, "min_score": min_score,
-            "verdict": "PASS" if (graded and score >= min_score
-                                  and n_errors == 0) else "FAIL",
-            "per_task": per_task}
+    verdict = bool(graded and score >= min_score and n_errors == 0)
+    out = {"schema": SCHEMA,
+           "n_tasks": len(tasks), "n_graded": graded, "n_errors": n_errors,
+           "passed": passed, "score": score, "min_score": min_score,
+           "per_task": per_task}
+    if parity_receipt is not None:
+        import invariant_parity  # local, same dir
+
+        par_ok, why = invariant_parity.check_parity_receipt(parity_receipt)
+        out["prefill_decode_parity"] = {"ok": par_ok, "reason": why,
+                                        "receipt": parity_receipt}
+        verdict = verdict and par_ok
+    out["verdict"] = "PASS" if verdict else "FAIL"
+    return out
 
 
 def _endpoint_generate(endpoint: str, model: str, key: str = ""):
@@ -193,6 +207,9 @@ def main(argv=None) -> int:
     ap.add_argument("--judge-key", default="")
     ap.add_argument("--min-score", type=float, default=0.8)
     ap.add_argument("--out", type=Path)
+    ap.add_argument("--parity-receipt", type=Path,
+                    help="invariant-parity/1 JSON (scripts/invariant_parity.py "
+                         "or gen5_recipe); the run FAILS unless it is bitwise")
     ap.add_argument("--audit", type=Path, action="append", default=[],
                     help="JSONL of training inputs to isolation-audit "
                          "(repeatable); run aborts on any held-out leak")
@@ -225,8 +242,10 @@ def main(argv=None) -> int:
         verify = _endpoint_verify(args.judge_endpoint, args.judge_model,
                                   args.judge_key or args.gen_key)
 
+    parity = (json.loads(args.parity_receipt.read_text())
+              if args.parity_receipt else None)
     receipt = run_heldout(tasks, generate, verify=verify,
-                          min_score=args.min_score)
+                          min_score=args.min_score, parity_receipt=parity)
     text = json.dumps(receipt, indent=2, sort_keys=True)
     if args.out:
         args.out.write_text(text + "\n")

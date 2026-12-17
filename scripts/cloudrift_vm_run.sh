@@ -11,6 +11,9 @@
 #   HF_TOKEN        HF token (upload stage only; never logged)
 #   SF_EXTRA_CMD    optional RL command run after train, before eval.
 #                   Contract: write the RL product to $RUN/g5/rl-merged
+#                   (eval'd on the VM — $RUN/$VENV expand THERE, so callers
+#                   must single-quote them locally or they expand empty;
+#                   failures are non-fatal and never abort eval/upload)
 #                   and the eval stage serves it instead of g5/merged.
 #   SF_VERIFY_MIN   held-out score gate (default 0.8)
 #   SF_RUN_NAME     run label for receipts
@@ -94,6 +97,15 @@ if stage_on train; then
   bash scripts/gen5_train.sh --backend cuda \
     --model "$SF_MODEL" --corpus data/corpus --out "$RUN/g5" \
     ${SF_TRAIN_ARGS:-}
+  # Ship the adapter (~500MB) to HF BEFORE merge/rl/probe stages — the one
+  # artifact a crashed later stage can never lose.
+  if [ -n "${SF_HF_REPO:-}" ] && [ -n "${HF_TOKEN:-}" ]; then
+    HF=$VENV/bin/hf; [ -x "$HF" ] || HF="$VENV/bin/huggingface-cli"
+    "$HF" upload "$SF_HF_REPO" "$RUN/g5/adapter" "$SF_RUN_NAME/adapter" \
+      || log "warn: adapter upload failed (continuing)"
+  else
+    log "warn: SF_HF_REPO/HF_TOKEN unset — adapter not backed up"
+  fi
   "$VENV/bin/python" scripts/merge_adapter.py \
     --adapter "$RUN/g5/adapter" --out "$RUN/g5/merged"
   log "adapter + merged under $RUN/g5"
@@ -113,7 +125,7 @@ if [ -z "$RL_CMD" ]; then
 fi
 if [ -n "$RL_CMD" ] && stage_on rl; then
   log "stage rl: $RL_CMD"
-  ( eval "$RL_CMD" )
+  ( eval "$RL_CMD" ) || log "stage rl failed (non-fatal; eval/upload continue)"
 fi
 
 # --- 4. eval: serve merged, held-out verify ---------------------------------

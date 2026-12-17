@@ -218,7 +218,8 @@ fetch_dir=$LOCAL_OUT/$NAME
 mkdir -p "$fetch_dir"
 run_dir=${SF_RUN_DIR:-/root/gen5-run}
 "$RIFT" instance ssh "$INSTANCE_ID" -- \
-  "tar czf - -C ${run_dir%/*} ${run_dir##*/} 2>/dev/null" > "$fetch_dir/artifacts.tgz" || true
+  "tar czf - --exclude='*/merged' --exclude='*/rl-merged' --exclude='*/checkpoint-*' \
+   -C ${run_dir%/*} ${run_dir##*/} 2>/dev/null" > "$fetch_dir/artifacts.tgz" || true
 "$RIFT" instance ssh "$INSTANCE_ID" -- \
   'tar czf - -C /root SelfForge-Toolkit/data 2>/dev/null' > "$fetch_dir/dataset.tgz" || true
 log "artifacts -> $fetch_dir"

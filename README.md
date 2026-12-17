@@ -146,8 +146,38 @@ promotes only when its held-out score strictly beats the base's on the
 same split, with zero safety/format regressions — the same gate
 SelfForge-35B ships under.
 
+## CloudRift launcher (Gen-5 35B)
+
+`scripts/cloudrift_gen5.sh` rents a CloudRift GPU VM (auto-picks 2x
+H200/H100 or RTX PRO 6000 96 GB from `rift instance-type list`), clones
+the repo at `--ref` on the VM, runs the full Gen-5 pipeline — FineEnvs
+4-harness fetch -> corpus -> NF4 QLoRA -> merge -> vllm-serve held-out
+verify -> HF upload — fetches the artifacts, and terminates the
+instance on every exit path: normal end, error, Ctrl-C, and (via a
+detached watchdog) even if the launcher is killed. `--sweep` kills any
+`selfforge-gen5`-tagged zombie instances; `--dry-run` prints the plan
+without spending.
+
+```bash
+# needs: rift CLI (curl -L https://cloudrift.ai/install-rift.sh | sh),
+#        `rift configure` or CLOUDRIFT_API_KEY, an ssh public key
+scripts/cloudrift_gen5.sh --dry-run
+HF_TOKEN=... scripts/cloudrift_gen5.sh \
+    --image <VM_IMAGE_URL> --hf-repo joshuaswarren/SelfForge-35B-Gen5
+# launch against an unmerged PR head once it lands:
+scripts/cloudrift_gen5.sh --ref pull/16/head --dry-run
+# extra VM-side command between train and eval (RL wiring); if unset the
+# launcher auto-runs scripts/gen5_rl.sh|py when the cloned ref provides it:
+SF_EXTRA_CMD='bash scripts/gen5_rl.sh' scripts/cloudrift_gen5.sh ...
+```
+
+`--sweep` is idempotent and safe to run from cron as a zombie guard.
+
 ## Layout
 
+- `scripts/cloudrift_gen5.sh` — CloudRift VM launcher for Gen-5 35B
+  (auto-terminate on every exit path + detached watchdog + `--sweep`)
+- `scripts/cloudrift_vm_run.sh` — the VM-side pipeline the launcher pushes
 - `scripts/train_qlora.py` — NF4 QLoRA SFT (CUDA)
 - `scripts/train_gguf_unsloth.py` — Unsloth LoRA on a Qwen4 GGUF (8 GB+
   NVIDIA); see `docs/gguf-training.md`

@@ -175,6 +175,14 @@ SelfForge-35B ships under.
   frozen held-out isolation
 - `scripts/eval_dpg_ab.py` — reproducible offline DPG vs Standard PG A/B
   evaluator; measured receipt in `docs/dpg-ab-eval-receipt.md`
+- `scripts/fineenvs.py` — FineEnvs RL sources (SmolDataEnvs multi-harness,
+  repo2rlenv pr-runtime + equivalence-tests, openai-math Lean) and the
+  Qwen3.8-27B multi-harness teacher rollouts → Gen-5 `gen5-task/1` /
+  `gen5-traj/1` JSONL at pinned revisions, with held-out rollouts dropped:
+  `python3 scripts/fineenvs.py --root data/fineenvs-src --out data/fineenvs`.
+  The published rollouts are success-only (one per task per harness), so
+  their GRPO groups are flat: use them for MOPD and sample GRPO groups from
+  the task records
 - `scripts/export_gguf.sh` — merged → Q4_K_M GGUF (gates included)
 - `tests/` — pytest suite covering DPG, GSQ-RCO quantization, whole-program
   speedup-coverage grading, ArtRL + RSI-Audit, DPG A/B eval, and GGUF

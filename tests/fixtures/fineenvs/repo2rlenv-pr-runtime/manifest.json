@@ -1,0 +1,69 @@
+{
+ "dataset": "hub-pr_runtime",
+ "pipeline": "pr_runtime",
+ "task_count": 1,
+ "spec": "harbor-task/1.0 + metadata.repo2env",
+ "validation": {
+  "method": "harbor oracle gate (gold patch -> reward)",
+  "harbor_version": "0.6.6",
+  "agent": "oracle",
+  "env": "docker",
+  "validated_at": "2026-05-27T08:06:36.529726+00:00",
+  "dataset_commit": "6f3480c8f888f999c766d10c5b85b00f3647f491",
+  "tracked_resolved": 100,
+  "command_resolved": 88,
+  "eval_grade": 87,
+  "note": "`resolved` = SWE-bench tracked resolution (all F2P+P2P pass); the gold patch satisfies it for every task. `command_resolved` is stricter: tracked-resolved AND the selected test command had zero untracked failures AND exit code 0. `eval_grade` is `command_resolved` AND p2p_count>0 (has a regression guard) \u2014 the benchmark-grade subset. All tasks are valid for training."
+ },
+ "repo_distribution": {
+  "pallets/click": 28,
+  "urfave/cli": 25,
+  "pallets/werkzeug": 16,
+  "pallets/flask": 7,
+  "gorilla/mux": 5,
+  "python-attrs/attrs": 5,
+  "encode/httpx": 4,
+  "stretchr/testify": 3,
+  "psf/requests": 2,
+  "spf13/cobra": 2,
+  "gin-gonic/gin": 1,
+  "sirupsen/logrus": 1,
+  "tiangolo/typer": 1
+ },
+ "tasks": [
+  {
+   "task_id": "encode__httpx-3367",
+   "repo": "encode/httpx",
+   "ref": "8e36f2bc685dfbe43cd7503bc1c422a6ed6e05a5",
+   "reference": "https://github.com/encode/httpx/pull/3367",
+   "reward_kinds": [
+    "test_execution",
+    "diff_similarity"
+   ],
+   "f2p_count": 13,
+   "p2p_count": 803,
+   "loc_changed": 4,
+   "difficulty": "medium",
+   "validation": {
+    "build_status": "ok",
+    "oracle_reward": 1.0,
+    "resolved": true,
+    "command_resolved": false,
+    "exit_code": 1,
+    "parse_status": "ok",
+    "tests_parsed": 820,
+    "untracked_failed_count": 2,
+    "runtime_s": 17.6,
+    "eval_grade": false
+   },
+   "checksums": {
+    "environment/Dockerfile": "sha256:60d41fce184a118b8238180de62fa69aa89084b96fd3cca09976fd04f09f1631",
+    "tests/test.sh": "sha256:30054fb339518e01dd9e31ad7ed38af70670b605d4dbea288542134d2b3b6ddd",
+    "tests/verifier.py": "sha256:44eaf3561c859edf7f1bbdad612916790edb4141879204360f889cf312f4ca2e",
+    "tests/f2p.json": "sha256:27804902048faa6ad0e1dce4520f97fb384e9044113745694765d5188e8e0128",
+    "tests/p2p.json": "sha256:0a448f7e95c0308e18ed66c66ffd46fec34c240d8974a330514f3ea32958fc40",
+    "solution/patch.diff": "sha256:84a39fedfb70be2b44324de7c362047a6a28e3b0f4f3493fa8585760154284ef"
+   }
+  }
+ ]
+}

@@ -2,13 +2,19 @@
 """bench_disagg.py -- fleet interconnect ledger for the disaggregated
 Gen-5 trainer (docs/disaggregated-trainer.md).
 
-Measures the three traffic shapes the coordinator will actually push,
-before the coordinator exists:
+Measures the traffic shapes the coordinator will actually push, before
+the coordinator exists:
 
-  1. adapter-sync  -- rsync of a synthetic payload to each worker host
-  2. record-tput   -- JSONL append throughput worker -> shared store
-  3. verify-leg    -- episode scoring rate on this node (proxy for the
-                     24/16 GB verify pool)
+  1. adapter-sync  -- a random payload streamed to each worker host over
+     one ssh connection and pulled back (an ssh-stream floor, not rsync:
+     no delta, no compression)
+  2. record-tput   -- rollout-shaped JSONL written over one ssh
+     connection for a fixed duration, minus a measured `ssh true`
+     baseline -> bytes/s and records/s
+  3. verify-leg    -- local JSON parse + normalize rate on this node
+     (a CPU proxy for the verify pool's scoring shape)
+  4. serve-floor   -- presence probe for a serving stack only; it never
+     produces a decode number
 
 Fleet hosts come from --hosts or SF_FLEET as comma-separated
 name=ssh-target pairs, e.g.
@@ -16,6 +22,10 @@ name=ssh-target pairs, e.g.
 
 Every leg is a receipt, not a claim: SKIP entries record *why* a leg
 did not run (host unreachable, tool missing) instead of estimating.
+
+Trust note: SSH_OPTS uses StrictHostKeyChecking=accept-new, which
+trusts a first-seen host key. Acceptable on a lab fleet of known hosts;
+it does not authenticate a host it has never seen.
 """
 
 import argparse
@@ -44,54 +54,101 @@ def ssh(host, remote, timeout=30):
     return run(["ssh", *SSH_OPTS, host, remote], timeout=timeout)
 
 
+def mktemp_remote(host, pattern):
+    """One mktemp on the remote; returns the path or None."""
+    rc, out, _ = ssh(host, f"mktemp {pattern}", timeout=15)
+    if rc != 0:
+        return None
+    path = out.decode().strip().splitlines()[-1] if out.strip() else ""
+    return path or None
+
+
 def leg_adapter_sync(host, mb):
-    """Push `mb` MB of random bytes to the host's /tmp and pull it back."""
+    """Stream `mb` MB of random bytes to a mktemp'd file on the host and
+    pull it back over the same kind of connection. Random data defeats
+    cipher-side zero/compression shortcuts -- honest bytes."""
     rc, out, err = ssh(host, "echo ok", timeout=15)
     if rc != 0 or b"ok" not in out:
         return {"verdict": "SKIP", "reason": f"ssh unreachable: {err[:200].decode(errors='replace')}"}
-    with tempfile.TemporaryFile() as f:
-        # random data defeats compress/zero optimizations -- honest bytes
-        f.write(secrets.token_bytes(mb * 1024 * 1024))
-        f.flush()
-        f.seek(0)
+    path = mktemp_remote(host, "/tmp/sf-bench-payload.XXXXXX")
+    if not path:
+        return {"verdict": "SKIP", "reason": "remote mktemp failed"}
+    try:
+        with tempfile.TemporaryFile() as f:
+            f.write(secrets.token_bytes(mb * 1024 * 1024))
+            f.flush()
+            f.seek(0)
+            t0 = time.monotonic()
+            rc, _, err = run(["ssh", *SSH_OPTS, host, f"cat > {path}"],
+                             timeout=max(60, mb * 2), input_bytes=f.read())
+            up_s = time.monotonic() - t0
+        if rc != 0:
+            return {"verdict": "SKIP", "reason": f"push failed: {err[:200].decode(errors='replace')}"}
         t0 = time.monotonic()
-        rc, _, err = run(
-            ["ssh", *SSH_OPTS, host, "cat > /tmp/sf-bench-payload.bin"],
-            timeout=max(60, mb * 2), input_bytes=f.read())
-        up_s = time.monotonic() - t0
-    if rc != 0:
-        return {"verdict": "SKIP", "reason": f"push failed: {err[:200].decode(errors='replace')}"}
+        rc, out, _ = ssh(host, f"cat {path}", timeout=max(60, mb * 2))
+        down_s = time.monotonic() - t0
+        if rc != 0 or len(out) != mb * 1024 * 1024:
+            return {"verdict": "SKIP", "reason": "pull failed or size mismatch"}
+        return {"verdict": "OK", "mb": mb,
+                "up_s": round(up_s, 2), "down_s": round(down_s, 2),
+                "up_MBps": round(mb / up_s, 1) if up_s else None,
+                "down_MBps": round(mb / down_s, 1) if down_s else None}
+    finally:
+        ssh(host, f"rm -f {path}", timeout=15)
+
+
+def leg_record_tput(host, seconds):
+    """Stream rollout-shaped JSONL lines over one ssh connection for
+    `seconds` of wall time, then subtract a measured `ssh true` baseline
+    so connection setup is not reported as throughput. Bytes landed are
+    verified with a remote `wc -c` before the file is removed."""
     t0 = time.monotonic()
-    rc, out, _ = ssh(host, "cat /tmp/sf-bench-payload.bin; rm -f /tmp/sf-bench-payload.bin",
-                     timeout=max(60, mb * 2))
-    down_s = time.monotonic() - t0
-    if rc != 0 or len(out) != mb * 1024 * 1024:
-        return {"verdict": "SKIP", "reason": "pull failed or size mismatch"}
-    return {"verdict": "OK", "mb": mb,
-            "up_s": round(up_s, 2), "down_s": round(down_s, 2),
-            "up_MBps": round(mb / up_s, 1) if up_s else None,
-            "down_MBps": round(mb / down_s, 1) if down_s else None}
-
-
-def leg_record_tput(host, records):
-    """Append `records` rollout-shaped JSONL lines through ssh; the
-    shared-store path in production is NFS/ssh -- ssh is the floor."""
-    rc, out, err = ssh(host, "echo ok", timeout=15)
-    if rc != 0 or b"ok" not in out:
+    rc, _, err = ssh(host, "true", timeout=15)
+    base_s = time.monotonic() - t0
+    if rc != 0:
         return {"verdict": "SKIP", "reason": f"ssh unreachable: {err[:200].decode(errors='replace')}"}
-    line = json.dumps({"task_id": "t", "policy_version": 0,
-                       "tokens": 512, "logp": -1.2, "reward": 1.0}) + "\n"
-    payload = (line * records).encode()
-    t0 = time.monotonic()
-    rc, _, err = run(["ssh", *SSH_OPTS, host,
-                      "cat > /tmp/sf-bench-records.jsonl; rm -f /tmp/sf-bench-records.jsonl"],
-                     timeout=120, input_bytes=payload)
-    s = time.monotonic() - t0
-    if rc != 0:
-        return {"verdict": "SKIP", "reason": f"write failed: {err[:200].decode(errors='replace')}"}
-    return {"verdict": "OK", "records": records, "bytes": len(payload),
-            "seconds": round(s, 2),
-            "records_per_s": round(records / s) if s else None}
+    path = mktemp_remote(host, "/tmp/sf-bench-records.XXXXXX")
+    if not path:
+        return {"verdict": "SKIP", "reason": "remote mktemp failed"}
+    line = (json.dumps({"task_id": "t", "policy_version": 0,
+                        "tokens": 512, "logp": -1.2, "reward": 1.0}) + "\n").encode()
+    chunk = line * 1024
+    try:
+        p = subprocess.Popen(["ssh", *SSH_OPTS, host, f"cat > {path}"],
+                             stdin=subprocess.PIPE)
+        written = 0
+        t0 = time.monotonic()
+        try:
+            while time.monotonic() - t0 < seconds:
+                p.stdin.write(chunk)
+                p.stdin.flush()
+                written += len(chunk)
+        except BrokenPipeError:
+            pass
+        try:
+            p.stdin.close()
+        except BrokenPipeError:
+            pass
+        try:
+            rc = p.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            rc = -9
+        s = time.monotonic() - t0
+        if rc != 0 or written == 0:
+            return {"verdict": "SKIP", "reason": f"write failed (rc={rc})"}
+        # confirm the bytes actually landed, then clean up
+        rc, out, _ = ssh(host, f"wc -c < {path}", timeout=15)
+        landed = int(out.strip()) if rc == 0 and out.strip().isdigit() else 0
+        transfer_s = max(s - base_s, 1e-3)
+        records = landed // len(line)
+        return {"verdict": "OK", "seconds": round(s, 2),
+                "baseline_s": round(base_s, 2),
+                "bytes": landed, "records": records,
+                "bytes_per_s": round(landed / transfer_s) if landed else None,
+                "records_per_s": round(records / transfer_s) if records else None}
+    finally:
+        ssh(host, f"rm -f {path}", timeout=15)
 
 
 def leg_verify(records):
@@ -113,7 +170,9 @@ def leg_verify(records):
 
 
 def leg_serve_floor(host):
-    """Probe the node's serving stack for a decode floor number."""
+    """Probe whether a serving stack exists on the node. Always SKIP:
+    a tok/s decode floor needs a resident model, which this ledger does
+    not install -- it records that the number is not produced here."""
     rc, out, err = ssh(host, "command -v mlx_lm.server vllm 2>/dev/null | head -2",
                      timeout=15)
     if rc != 0 or not out.strip():
@@ -129,7 +188,10 @@ def main():
     ap.add_argument("--hosts", default=os.environ.get("SF_FLEET", ""),
                     help="comma-separated name=ssh-target pairs")
     ap.add_argument("--payload-mb", type=int, default=300)
-    ap.add_argument("--records", type=int, default=2000)
+    ap.add_argument("--seconds", type=float, default=5,
+                    help="write duration for the record-tput leg")
+    ap.add_argument("--records", type=int, default=200000,
+                    help="record count for the local verify-leg proxy")
     ap.add_argument("--out", default="")
     a = ap.parse_args()
 
@@ -147,8 +209,8 @@ def main():
         print(f"[bench] {name} ({target}) adapter-sync {a.payload_mb} MB ...")
         receipt["legs"][f"{name}/adapter-sync"] = leg_adapter_sync(target, a.payload_mb)
         print(f"        -> {receipt['legs'][f'{name}/adapter-sync']}")
-        print(f"[bench] {name} record-tput {a.records} records ...")
-        receipt["legs"][f"{name}/record-tput"] = leg_record_tput(target, a.records)
+        print(f"[bench] {name} record-tput {a.seconds}s write ...")
+        receipt["legs"][f"{name}/record-tput"] = leg_record_tput(target, a.seconds)
         print(f"        -> {receipt['legs'][f'{name}/record-tput']}")
         print(f"[bench] {name} serve-floor probe ...")
         receipt["legs"][f"{name}/serve-floor"] = leg_serve_floor(target)

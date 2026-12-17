@@ -63,44 +63,61 @@ as files; rollout records move as files. RDMA matters if and only if we
 later move to true weight-parallel or activation sharding, which this
 design explicitly does not do.
 
-## Why the 18-36h → 3-5h claim survives scrutiny
+## Where the 3-5h goal sits, and what would have to be true
 
 Decompose one RL step:
 
 1. **Rollout generation** — the dominant term. On one 128 GB node this
    is serial decode of the full episode batch. Three 128 GB workers
-   parallelize it ~3x; adding the M2 Max pushes toward ~3.5-4x real
-   (decode is memory-bound and these are bandwidth-similar machines).
+   parallelize it ~3x; adding the M2 Max pushes toward ~3.5-4x real.
+   That multiplier is *not* measured yet, and the machines are not
+   bandwidth-similar: Apple's published figures put the M1 Ultra at
+   ~800 GB/s and the M2 Max at ~400 GB/s of memory bandwidth, so decode
+   rates will differ roughly 2x across the rollout pool — the straggler
+   case the risk register names is structural, not incidental.
 2. **Verification** — currently serialized on the trainer node.
    Moving it to the three dGPU cards removes it from the critical path
    almost entirely.
 3. **Train step** — the trainer-only term. GB10 at NVFP4 does not
    parallelize further in this design; it is the floor of the loop.
 
-If rollout+verify dominate the single-node loop at roughly an 8:1 to
-12:1 ratio over the train step, then ~4x rollout parallelism plus
-offloaded verification lands the wall-clock at ~5-8h; 3-5h requires
-the optimistic end (rollout ~12:1, near-linear worker scaling, no
-straggler tail). The number to beat is empirical, which is why the
-benchmark harness comes before the coordinator.
+The rollout+verify-to-train ratio this arithmetic rests on (~8:1 to
+12:1) is an *assumption*, not a measurement — no profile of the
+single-node loop's split exists yet. Under it, ~4x rollout parallelism
+plus offloaded verification lands the wall-clock at ~5-8h; the 3-5h
+goal requires the optimistic end (rollout ~12:1, near-linear worker
+scaling across unlike machines, no straggler tail). The honest
+statement is "5-8h plausible, 3-5h best case" — the numbers to beat
+are empirical, which is why the benchmark harness comes before the
+coordinator.
 
-## `bench_disagg.py` — what it measures
+## `bench_disagg.py` — what it actually measures
 
-A Python script that emits the fleet's real interconnect ledger before
-any coordinator is built:
+A stdlib-only Python script that emits the fleet's real interconnect
+ledger before any coordinator is built. Each leg reports exactly what
+it ran:
 
-- **Adapter-sync latency**: time to rsync a 300 MB/1 GB payload
-  trainer → each worker node, over the actual LAN.
-- **Record throughput**: sustained JSONL write/read rate worker →
-  shared store (the rollout-record path).
-- **Per-node decode floor**: tokens/s on the *actual* serve stack each
-  worker will run (MLX on Apple Silicon, vllm on GB10/3090s), so the
-  rollout-parallelism multiplier is measured, not assumed.
-- **Verify leg throughput**: episodes/min through `gen5_verify.py`'s
-  scoring path on each 24/16 GB card, to size the verify pool.
+- **Adapter-sync floor**: streams a fixed random payload (default
+  300 MB) to a mktemp'd file on each worker and pulls it back over ssh.
+  This is an ssh-stream floor for the sync path — it does not exercise
+  rsync deltas or compression, so real adapter sync should be faster.
+- **Record throughput**: writes rollout-shaped JSONL over one ssh
+  connection for a fixed duration (default 5s), subtracts a measured
+  `ssh host true` baseline, and reports bytes/s + records/s over the
+  transfer window. Bytes landed are confirmed with `wc -c` before the
+  remote file is removed.
+- **Serve-floor probe**: reports whether `mlx_lm`/`vllm` exist on each
+  node. It is always `SKIP` — it produces **no decode number**. The
+  rollout-parallelism multiplier this design assumes stays unmeasured
+  until a coordinator smoke serves a resident model per worker.
+- **Verify-leg proxy**: a local `json.loads` + normalize loop on the
+  machine running the script — a CPU upper bound for the shape of
+  `gen5_verify.py`'s scoring work, not a per-card measurement.
 
-Output: `receipts/disagg-fleet-<ts>.json` — the honest basis for the
-coordinator's scheduling parameters.
+Output: `receipts/disagg-fleet-<ts>.json`. What it establishes: the
+interconnect floor under the sync and record paths. What it does **not**
+establish: decode floors or per-card verify rates — the two numbers the
+3-5h goal most depends on.
 
 ## What this PR does NOT do
 

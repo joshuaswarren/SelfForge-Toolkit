@@ -1,0 +1,22 @@
+{
+ "dataset": "AdithyaSK/repo2rlenv-equivalence-tests",
+ "pipeline": "equivalence_tests",
+ "task_count": 1,
+ "spec": "harbor task + [metadata.repo2env]",
+ "note": "Per-task composition record. oracle/build status is a validation-time artifact and is not included here.",
+ "tasks": [
+  {
+   "task_id": "Suor__funcy-eqv-1697f88e",
+   "repo": "Suor/funcy",
+   "ref": "HEAD",
+   "reference": "https://github.com/Suor/funcy/blob/HEAD/funcy/flow.py#L19-L30",
+   "reward_kinds": [
+    "test_execution"
+   ],
+   "f2p_count": null,
+   "p2p_count": null,
+   "loc_changed": null,
+   "difficulty": null
+  }
+ ]
+}

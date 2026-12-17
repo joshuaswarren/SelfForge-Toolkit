@@ -109,6 +109,69 @@ def test_malformed_episodes_are_dropped_and_counted(tmp_path, bad):
     assert rep["sft"]["kept"] == len(_corpus()[1])
 
 
+def _tool_episode(name, args='{"cmd": "ls"}', reasoning="thinking out loud"):
+    """The shape every real harness emits: an assistant turn with null content and tool_calls, a tool result."""
+    return [{"role": "system", "content": "be brief"},
+            {"role": "user", "content": f"solve {name}"},
+            {"role": "assistant", "content": None, "refusal": None, "audio": None, "reasoning_content": reasoning,
+             "provider_specific_fields": {"x": 1},
+             "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": args}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "file.txt"},
+            {"role": "assistant", "content": "done", "refusal": None}]
+
+
+def _tool_assistant(tmp_path, **kw):
+    tasks, trajs = _corpus(n_tasks=3, harnesses=("codex",))
+    trajs[0] = _traj("t0", "codex", messages=_tool_episode("t0", **kw))
+    return _build(tmp_path, tasks, trajs), _rows(tmp_path / "out" / "train.jsonl") + _rows(tmp_path / "out" / "mlx" / "valid.jsonl")
+
+
+def test_tool_call_turns_with_null_content_are_kept_not_malformed(tmp_path):
+    """Regression from the live build: every codex and claude-code episode has a content-null tool-call turn, and
+    calling them malformed dropped two of the four harnesses entirely."""
+    rep, rows = _tool_assistant(tmp_path)
+    assert rep["sft"]["dropped"]["malformed"] == 0
+    assistant = next(m for r in rows for m in r["messages"] if m.get("tool_calls"))
+    assert assistant["content"] == ""  # a null would render as the text "None" in a chat template
+    assert set(assistant) == {"role", "content", "tool_calls"}  # null extras and vendor fields are gone
+
+
+def test_tool_call_arguments_become_mappings_so_templates_do_not_double_encode(tmp_path):
+    rep, rows = _tool_assistant(tmp_path)
+    call = next(m for r in rows for m in r["messages"] if m.get("tool_calls"))["tool_calls"][0]
+    assert call["function"]["arguments"] == {"cmd": "ls"}
+    assert rep["sft"]["notes"]["tool_call_args_parsed"] == 1
+
+
+def test_unparseable_tool_call_arguments_are_kept_as_text_and_counted(tmp_path):
+    rep, rows = _tool_assistant(tmp_path, args="{not json")
+    call = next(m for r in rows for m in r["messages"] if m.get("tool_calls"))["tool_calls"][0]
+    assert call["function"]["arguments"] == "{not json"
+    assert rep["sft"]["notes"]["tool_call_args_kept_as_string"] == 1
+
+
+def test_teacher_reasoning_is_dropped_by_default_and_kept_on_request(tmp_path):
+    _, rows = _tool_assistant(tmp_path)
+    assert not any("reasoning_content" in m for r in rows for m in r["messages"])
+    ds.build(tmp_path / "fe", tmp_path / "out-kr", keep_reasoning=True)  # same records, reasoning retained
+    kept = _rows(tmp_path / "out-kr" / "train.jsonl") + _rows(tmp_path / "out-kr" / "mlx" / "valid.jsonl")
+    assert any(m.get("reasoning_content") == "thinking out loud" for r in kept for m in r["messages"])
+
+
+def test_null_content_without_tool_calls_is_still_malformed(tmp_path):
+    tasks, trajs = _corpus()
+    trajs.append(_traj("t0", "opencode", messages=[{"role": "user", "content": "q"},
+                                                    {"role": "assistant", "content": None}]))
+    assert _build(tmp_path, tasks, trajs)["sft"]["dropped"]["malformed"] == 1
+
+
+def test_an_episode_ending_on_a_tool_call_turn_is_malformed_not_a_crash(tmp_path):
+    tasks, trajs = _corpus()
+    ends_on_call = _tool_episode("t0")[:3]  # system, user, assistant(tool_calls): the run never produced an answer
+    trajs.append(_traj("t0", "opencode", messages=ends_on_call))
+    assert _build(tmp_path, tasks, trajs)["sft"]["dropped"]["malformed"] == 1
+
+
 def test_identical_episodes_are_deduplicated(tmp_path):
     tasks, trajs = _corpus()
     trajs.append(_traj("t0", "codex"))  # same messages as the existing t0/codex rollout

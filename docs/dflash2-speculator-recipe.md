@@ -1,0 +1,50 @@
+# DFlash2 3-layer speculator recipe (Workbook #76)
+
+`scripts/dflash2_speculator_recipe.py` packages the RedHatAI DFlash2 training
+recipe from Apache-2.0 [`vllm-project/speculators`](https://github.com/vllm-project/speculators)
+for SelfForge-35B / Gen-6 verifiers:
+
+| Knob | SelfForge default |
+|------|-------------------|
+| Draft depth | **3** layers (~385M params budget) |
+| Optimizer | **Muon** @ **3e-3** (+ AdamW group @ **6e-4**) |
+| Unary loss | **CE** + **D-PACE** per-position weights |
+| Draft quant | **FP8_BLOCK** with BF16 keep-list for `conv.kernel_projection`, selector, norms |
+| Verifier taps | configurable `tap_layer_ids` (+ optional final layer) |
+
+## Usage
+
+```bash
+# Receipt + speculators-oriented YAML
+python3 scripts/dflash2_speculator_recipe.py --preset selfforge-35b \
+  --emit-json /tmp/recipe.json \
+  --emit-yaml /tmp/run.yaml
+
+# CPU D-PACE smoke
+python3 scripts/dflash2_speculator_recipe.py --demo-loss
+```
+
+Wire into online training (after `speculators prepare-data` + `launch_vllm.py` with the **same** `--target-layer-ids`):
+
+```bash
+python -m speculators.train $(python3 -c "
+import subprocess, sys
+from pathlib import Path
+sys.path.insert(0, 'scripts')
+import dflash2_speculator_recipe as d2
+r = d2._recipe_for_target('selfforge-35b')
+print(' '.join(r.speculators_cli_argv(data_path='./output', save_path='./ckpt')))
+")
+```
+
+Static card: `configs/dflash2-selfforge-35b-3l.yaml`.
+
+## FP8_BLOCK BF16 ignore list
+
+Regex patterns in `fp8_block_bf16_ignore_patterns()` keep dynamic conv
+`kernel_projection`, the candidate selector bilinear head, and RMSNorm paths in
+BF16 while block-quantizing the remaining draft weights.
+
+## Tests
+
+`pytest tests/test_dflash2_speculator_recipe.py`

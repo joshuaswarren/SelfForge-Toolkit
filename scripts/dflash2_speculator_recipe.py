@@ -1,0 +1,389 @@
+#!/usr/bin/env python3
+"""RedHatAI-style 3-layer DFlash2 speculator training recipe (Workbook #76).
+
+Portable recipe + loss/optimizer helpers distilled from the Apache-2.0
+``vllm-project/speculators`` trainer defaults (DFlash2 + D-PACE + Muon).
+No checkpoint downloads; intended to drive ``speculators train`` for tiny
+~385M draft models on SelfForge-35B and Gen-6 verifiers.
+
+Reference: https://github.com/vllm-project/speculators
+  - ``src/speculators/losses/utils.py`` (``dpace_loss_decay``)
+  - ``docs/cli/train.md`` (CLI knobs)
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import re
+import sys
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Iterable, Mapping, Sequence
+
+import torch
+import torch.nn.functional as F
+
+SCHEMA = "dflash2-speculator-recipe/1"
+
+DEFAULT_SPECULATOR_TYPE = "dflash2"
+DEFAULT_DRAFT_NUM_LAYERS = 3
+DEFAULT_BLOCK_SIZE = 8
+DEFAULT_MUON_LR = 3e-3
+DEFAULT_ADAMW_LR = 6e-4
+DEFAULT_DPACE_ALPHA = 0.5
+DEFAULT_DRAFT_PARAM_BUDGET = 385_000_000
+
+FP8_BLOCK_BF16_IGNORE_PATTERNS: tuple[str, ...] = (
+    r"(^|\.)(attention_conv|mlp_conv)\.kernel_projection(\.|$)",
+    r"(^|\.)(selector|candidate_selector)(\.|$)",
+    r"(^|\.)(predecessor_codebook|successor_codebook|hidden_projection)(\.|$)",
+    r"(^|\.)(input_layernorm|post_attention_layernorm|hidden_norm|norm)(\.|$)",
+    r"(^|\.)(embed_tokens|lm_head)(\.|$)",
+)
+
+_COMPILED_IGNORE = tuple(re.compile(p) for p in FP8_BLOCK_BF16_IGNORE_PATTERNS)
+
+
+def dpace_position_weights(
+    elementwise_ce: torch.Tensor,
+    loss_mask: torch.Tensor,
+    *,
+    block_size: int,
+    dpace_alpha: float = DEFAULT_DPACE_ALPHA,
+) -> torch.Tensor:
+    """D-PACE per-position loss multipliers (CE / NLL per token)."""
+    if block_size < 1:
+        raise ValueError("block_size must be positive")
+    if elementwise_ce.ndim != 2:
+        raise ValueError("elementwise_ce must be [batch, seq]")
+    b, seq = elementwise_ce.shape
+    if seq % block_size != 0:
+        raise ValueError(
+            f"seq_len ({seq}) must be divisible by block_size ({block_size})"
+        )
+    with torch.no_grad():
+        q = torch.exp(-elementwise_ce.float())
+        num_anchors = seq // block_size
+        q = q.reshape(b, num_anchors, block_size)
+        mask = loss_mask.reshape(b, num_anchors, block_size).to(q.dtype)
+        smooth = (1.0 - dpace_alpha) * q + dpace_alpha
+        smooth = torch.where(mask > 0, smooth, torch.ones_like(smooth))
+        prefix = torch.cumprod(smooth, dim=-1)
+        weight = torch.flip(
+            torch.cumsum(torch.flip(prefix * mask, dims=[-1]), dim=-1),
+            dims=[-1],
+        )
+        weight = weight * mask
+    return weight.reshape(b, seq)
+
+
+def ce_per_position(
+    logits: torch.Tensor,
+    target_ids: torch.Tensor,
+    *,
+    ignore_index: int = -100,
+) -> torch.Tensor:
+    """Hard-label CE with shape ``[batch, seq]``."""
+    if logits.ndim != 3:
+        raise ValueError("logits must be [batch, seq, vocab]")
+    b, seq, vocab = logits.shape
+    return F.cross_entropy(
+        logits.reshape(b * seq, vocab),
+        target_ids.reshape(b * seq),
+        reduction="none",
+        ignore_index=ignore_index,
+    ).reshape(b, seq)
+
+
+def dflash2_dpace_ce_loss(
+    logits: torch.Tensor,
+    target_ids: torch.Tensor,
+    loss_mask: torch.Tensor,
+    pos_idx: torch.Tensor,
+    *,
+    block_size: int = DEFAULT_BLOCK_SIZE,
+    dpace_alpha: float = DEFAULT_DPACE_ALPHA,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Scalar DFlash2 unary CE with D-PACE position weights."""
+    del pos_idx
+    mask = loss_mask.to(logits.dtype)
+    safe_targets = target_ids.masked_fill(loss_mask == 0, -100)
+    ce = ce_per_position(logits, safe_targets)
+    ce = ce * mask
+    weights = dpace_position_weights(
+        ce,
+        loss_mask,
+        block_size=block_size,
+        dpace_alpha=dpace_alpha,
+    )
+    weighted = ce * weights.to(ce.dtype)
+    denom = loss_mask.sum().clamp_min(1).to(weighted.dtype)
+    loss = weighted.sum() / denom
+    stats = {
+        "token_count": float(loss_mask.sum()),
+        "ce_mean": float((ce.sum() / denom).item()),
+        "weight_sum": float((weights * mask).sum().item()),
+    }
+    return loss, stats
+
+
+def resolve_tap_layer_ids(
+    tap_layer_ids: Sequence[int] | None,
+    verifier_num_layers: int,
+    *,
+    include_last_layer: bool = True,
+) -> list[int]:
+    """Resolve verifier hidden-state tap layers (``launch_vllm`` semantics)."""
+    if verifier_num_layers < 1:
+        raise ValueError("verifier_num_layers must be positive")
+    if tap_layer_ids is None:
+        ids = [2, verifier_num_layers // 2, verifier_num_layers - 3]
+        if include_last_layer and verifier_num_layers not in ids:
+            ids = sorted(set(ids) | {verifier_num_layers})
+    else:
+        # Explicit taps match speculators training CLI; launch_vllm adds the final
+        # layer at serve time — do not append here (SelfForge-Toolkit#49 / w71).
+        ids = sorted(tap_layer_ids)
+    if not ids or len(set(ids)) != len(ids):
+        raise ValueError("tap_layer_ids must be non-empty and unique")
+    lo, hi = min(ids), max(ids)
+    if lo < 0 or hi > verifier_num_layers:
+        raise ValueError(
+            f"tap layers must lie in [0, {verifier_num_layers}], got {ids}"
+        )
+    return ids
+
+
+def module_keeps_bf16(
+    param_name: str, patterns: Sequence[re.Pattern] | None = None
+) -> bool:
+    """True when a parameter should stay BF16 under FP8_BLOCK draft training."""
+    pats = patterns or _COMPILED_IGNORE
+    return any(pat.search(param_name) for pat in pats)
+
+
+def fp8_block_bf16_ignore_patterns() -> list[str]:
+    """Regex patterns for compressed-tensors ignore lists."""
+    return list(FP8_BLOCK_BF16_IGNORE_PATTERNS)
+
+
+def muon_param_groups(
+    named_parameters: Iterable[tuple[str, torch.nn.Parameter]],
+    *,
+    muon_lr: float = DEFAULT_MUON_LR,
+    adamw_lr: float = DEFAULT_ADAMW_LR,
+    muon_weight_decay: float = 0.1,
+    adamw_weight_decay: float = 0.01,
+) -> list[dict[str, Any]]:
+    """Muon (2D) vs AdamW split matching speculators defaults."""
+    muon_params: list[torch.nn.Parameter] = []
+    adam_params: list[torch.nn.Parameter] = []
+    for name, param in named_parameters:
+        if not param.requires_grad:
+            continue
+        if param.ndim >= 2 and "embed" not in name and "lm_head" not in name:
+            muon_params.append(param)
+        else:
+            adam_params.append(param)
+    groups: list[dict[str, Any]] = []
+    if muon_params:
+        groups.append(
+            {
+                "name": "muon",
+                "params": muon_params,
+                "lr": muon_lr,
+                "weight_decay": muon_weight_decay,
+                "algorithm": "muon",
+            }
+        )
+    if adam_params:
+        groups.append(
+            {
+                "name": "adamw",
+                "params": adam_params,
+                "lr": adamw_lr,
+                "weight_decay": adamw_weight_decay,
+                "algorithm": "adamw",
+            }
+        )
+    return groups
+
+
+@dataclass
+class DFlash2TrainRecipe:
+    """SelfForge-facing DFlash2 trainer recipe card."""
+
+    verifier: str = "joshuaswarren/SelfForge-35B-Gen6-Stage1"
+    verifier_num_hidden_layers: int = 48
+    speculator_type: str = DEFAULT_SPECULATOR_TYPE
+    draft_num_layers: int = DEFAULT_DRAFT_NUM_LAYERS
+    draft_param_budget: int = DEFAULT_DRAFT_PARAM_BUDGET
+    block_size: int = DEFAULT_BLOCK_SIZE
+    max_anchors: int = 1024
+    total_seq_len: int = 8192
+    tap_layer_ids: list[int] | None = None
+    include_last_layer: bool = True
+    loss_fn: str = "ce"
+    per_position_loss_weight: str = "dpace"
+    dpace_alpha: float = DEFAULT_DPACE_ALPHA
+    selector_miss_policy: str = "strict"
+    selector_loss_alpha: float = 1.0
+    optimizer: str = "muon"
+    muon_lr: float = DEFAULT_MUON_LR
+    lr: float = DEFAULT_ADAMW_LR
+    draft_quantization: str = "FP8_BLOCK"
+    fp8_bf16_ignore: list[str] = field(default_factory=fp8_block_bf16_ignore_patterns)
+    hidden_states_dtype: str = "bfloat16"
+    seed: int = 42
+    schema: str = SCHEMA
+
+    def resolved_tap_layers(self) -> list[int]:
+        return resolve_tap_layer_ids(
+            self.tap_layer_ids,
+            self.verifier_num_hidden_layers,
+            include_last_layer=self.include_last_layer,
+        )
+
+    def validate(self) -> None:
+        if self.speculator_type != "dflash2":
+            raise ValueError("recipe is only defined for speculator_type dflash2")
+        if self.draft_num_layers < 1:
+            raise ValueError("draft_num_layers must be >= 1")
+        if self.per_position_loss_weight != "dpace":
+            raise ValueError("recipe requires per_position_loss_weight dpace")
+        if self.loss_fn != "ce":
+            raise ValueError("D-PACE requires loss_fn ce")
+        if self.optimizer != "muon":
+            raise ValueError("recipe expects optimizer muon")
+        if not (self.muon_lr > 0 and self.lr > 0):
+            raise ValueError("learning rates must be positive")
+        if self.draft_quantization != "FP8_BLOCK":
+            raise ValueError("draft_quantization must be FP8_BLOCK")
+        self.resolved_tap_layers()
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        d["resolved_tap_layer_ids"] = self.resolved_tap_layers()
+        return d
+
+    def to_speculators_yaml_dict(self) -> dict[str, Any]:
+        self.validate()
+        taps = [str(i) for i in self.resolved_tap_layers()]
+        return {
+            "speculator_type": self.speculator_type,
+            "verifier": {"verifier_name_or_path": self.verifier},
+            "draft": {"num_layers": self.draft_num_layers, "target_layer_ids": taps},
+            "data": {
+                "total_seq_len": self.total_seq_len,
+                "max_anchors": self.max_anchors,
+                "hidden_states_dtype": self.hidden_states_dtype,
+            },
+            "loss": {
+                "loss_fn": self.loss_fn,
+                "per_position_loss_weight": self.per_position_loss_weight,
+                "dpace_alpha": self.dpace_alpha,
+            },
+            "optimizer": {"optimizer": self.optimizer, "lr": self.lr, "muon_lr": self.muon_lr},
+            "dflash": {"block_size": self.block_size, "sample_from_anchor": False},
+            "dflash2": {
+                "selector_miss_policy": self.selector_miss_policy,
+                "selector_loss_alpha": self.selector_loss_alpha,
+            },
+            "selfforge_extensions": {
+                "draft_quantization": self.draft_quantization,
+                "fp8_block_bf16_ignore": self.fp8_bf16_ignore,
+                "draft_param_budget": self.draft_param_budget,
+            },
+        }
+
+    def speculators_cli_argv(self, *, data_path: str, save_path: str) -> list[str]:
+        self.validate()
+        taps = self.resolved_tap_layers()
+        return [
+            "--verifier-name-or-path", self.verifier,
+            "--data-path", data_path,
+            "--save-path", save_path,
+            "--speculator-type", self.speculator_type,
+            "--num-layers", str(self.draft_num_layers),
+            "--block-size", str(self.block_size),
+            "--max-anchors", str(self.max_anchors),
+            "--total-seq-len", str(self.total_seq_len),
+            "--loss-fn", self.loss_fn,
+            "--per-position-loss-weight", self.per_position_loss_weight,
+            "--dpace-alpha", str(self.dpace_alpha),
+            "--optimizer", self.optimizer,
+            "--lr", str(self.lr),
+            "--muon-lr", str(self.muon_lr),
+            "--selector-miss-policy", self.selector_miss_policy,
+            "--selector-loss-alpha", str(self.selector_loss_alpha),
+            "--target-layer-ids", *[str(i) for i in taps],
+            "--seed", str(self.seed),
+        ]
+
+
+def _recipe_for_target(name: str) -> DFlash2TrainRecipe:
+    base = DFlash2TrainRecipe()
+    if name in ("selfforge-35b", "35b", "sf35b"):
+        base.verifier = "joshuaswarren/SelfForge-35B-Gen6-Stage1"
+        base.verifier_num_hidden_layers = 48
+        base.tap_layer_ids = [4, 24, 44]
+    elif name in ("gen6", "gen-6"):
+        base.verifier = "joshuaswarren/SelfForge-35B-Gen6-Stage1"
+        base.verifier_num_hidden_layers = 48
+        base.tap_layer_ids = [4, 24, 44]
+    elif name in ("qwen3-8b", "8b"):
+        base.verifier = "Qwen/Qwen3-8B"
+        base.verifier_num_hidden_layers = 36
+        base.tap_layer_ids = [2, 18, 33]
+        base.draft_num_layers = 5
+        base.draft_param_budget = 560_000_000
+    else:
+        raise ValueError(f"unknown preset {name!r}")
+    return base
+
+
+def _write_yaml(path: Path, payload: Mapping[str, Any]) -> None:
+    try:
+        import yaml  # noqa: PLC0415
+    except ImportError as err:
+        raise RuntimeError("PyYAML required to emit YAML") from err
+    path.write_text(yaml.safe_dump(dict(payload), sort_keys=False))
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--preset", choices=("selfforge-35b", "gen6", "qwen3-8b"), default="selfforge-35b")
+    ap.add_argument("--emit-json", type=Path)
+    ap.add_argument("--emit-yaml", type=Path)
+    ap.add_argument("--demo-loss", action="store_true")
+    args = ap.parse_args(argv)
+
+    recipe = _recipe_for_target(args.preset)
+    recipe.validate()
+    receipt = recipe.to_dict()
+    print(json.dumps({k: receipt[k] for k in sorted(receipt) if k != "fp8_bf16_ignore"}, indent=2))
+
+    if args.emit_json:
+        args.emit_json.write_text(json.dumps(receipt, indent=2) + "\n")
+    if args.emit_yaml:
+        _write_yaml(args.emit_yaml, recipe.to_speculators_yaml_dict())
+
+    if args.demo_loss:
+        torch.manual_seed(0)
+        b, seq, vocab = 1, 16, 32
+        logits = torch.randn(b, seq, vocab)
+        tgt = torch.randint(0, vocab, (b, seq))
+        mask = torch.ones(b, seq)
+        mask[:, 0] = 0
+        loss, stats = dflash2_dpace_ce_loss(
+            logits, tgt, mask, torch.arange(seq).expand(b, -1) % 8, block_size=8
+        )
+        assert math.isfinite(loss.item())
+        print("demo_loss", float(loss), stats)
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

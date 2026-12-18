@@ -1,0 +1,24 @@
+# RedHatAI-style 3-layer DFlash2 drafter recipe (Workbook #76)
+# Emitted for speculators train; verifier hidden taps must match launch_vllm.
+schema: dflash2-speculator-recipe/1
+verifier: joshuaswarren/SelfForge-35B-Gen6-Stage1
+verifier_num_hidden_layers: 48
+speculator_type: dflash2
+draft_num_layers: 3
+draft_param_budget: 385000000
+block_size: 8
+max_anchors: 1024
+total_seq_len: 8192
+tap_layer_ids: [4, 24, 44]
+include_last_layer: true
+loss_fn: ce
+per_position_loss_weight: dpace
+dpace_alpha: 0.5
+selector_miss_policy: strict
+selector_loss_alpha: 1.0
+optimizer: muon
+muon_lr: 0.003
+lr: 0.0006
+draft_quantization: FP8_BLOCK
+hidden_states_dtype: bfloat16
+seed: 42

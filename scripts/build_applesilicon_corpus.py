@@ -111,12 +111,16 @@ def main(argv=None) -> int:
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args(argv)
 
-    repos = dict(DEFAULT_REPOS)
+    # --repo replaces the default set entirely; merging would quietly walk
+    # every real repo on top of the caller's picks.
+    repos = {}
     for spec in a.repo:
         name, _, root = spec.partition("=")
         if not root:
             ap.error(f"--repo {spec}: expected name=root")
         repos[name] = Path(root).expanduser()
+    if not repos:
+        repos = DEFAULT_REPOS
 
     bad = [n for n, r in repos.items()
            if not (r / ".git").exists() and not (r / ".git").is_dir()]

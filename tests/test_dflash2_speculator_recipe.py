@@ -1,0 +1,77 @@
+"""Unit tests for scripts/dflash2_speculator_recipe.py (Workbook #76)."""
+import re
+import sys
+from pathlib import Path
+
+import pytest
+import torch
+import torch.nn as nn
+
+sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
+import dflash2_speculator_recipe as d2
+
+
+def test_dpace_divisibility():
+    ce = torch.zeros(1, 7)
+    mask = torch.ones(1, 7)
+    with pytest.raises(ValueError, match="divisible"):
+        d2.dpace_position_weights(ce, mask, block_size=8)
+
+
+def test_dpace_monotone_under_high_confidence():
+    ce = torch.tensor([[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]])
+    mask = torch.ones(1, 8)
+    w = d2.dpace_position_weights(ce, mask, block_size=8, dpace_alpha=0.5)
+    assert w.shape == ce.shape
+    assert (w[:, 0] > w[:, -1]).all()
+
+
+def test_tap_layers_include_last():
+    ids = d2.resolve_tap_layer_ids([4, 24, 44], 48, include_last_layer=True)
+    assert 48 in ids
+    assert ids == sorted(ids)
+
+
+def test_fp8_ignore_covers_dflash2_modules():
+    names = [
+        "model.layers.0.attention_conv.kernel_projection.weight",
+        "model.layers.1.mlp_conv.kernel_projection.weight",
+        "selector.hidden_projection.weight",
+        "selector.predecessor_codebook",
+        "model.norm.weight",
+        "model.layers.0.self_attn.q_proj.weight",
+    ]
+    keep = {n: d2.module_keeps_bf16(n) for n in names}
+    assert keep[names[0]] and keep[names[1]] and keep[names[2]]
+    assert keep[names[3]] and keep[names[4]]
+    assert not keep[names[5]]
+
+
+def test_muon_groups_split_dim():
+    mod = nn.Sequential(nn.Linear(4, 4), nn.LayerNorm(4))
+    groups = d2.muon_param_groups(mod.named_parameters())
+    algos = {g["algorithm"] for g in groups}
+    assert algos == {"muon", "adamw"}
+    assert groups[0]["lr"] == pytest.approx(d2.DEFAULT_MUON_LR)
+
+
+def test_recipe_validate_and_cli():
+    r = d2.DFlash2TrainRecipe(tap_layer_ids=[2, 18, 33], verifier_num_hidden_layers=36)
+    r.validate()
+    argv = r.speculators_cli_argv(data_path="/data", save_path="/out")
+    assert "--muon-lr" in argv and argv[argv.index("--muon-lr") + 1] == str(d2.DEFAULT_MUON_LR)
+    assert "--per-position-loss-weight" in argv
+
+
+def test_recipe_rejects_kl_with_dpace():
+    r = d2.DFlash2TrainRecipe(loss_fn="kl_div")
+    with pytest.raises(ValueError, match="ce"):
+        r.validate()
+
+
+def test_preset_selfforge_3_layers():
+    r = d2._recipe_for_target("selfforge-35b")
+    assert r.draft_num_layers == 3
+    assert r.muon_lr == 3e-3
+    assert r.draft_param_budget == 385_000_000
+    r.validate()

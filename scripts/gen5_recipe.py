@@ -50,7 +50,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 import torch
@@ -62,8 +62,6 @@ import delight  # noqa: E402
 import fineenvs  # noqa: E402
 import invariant_kernel as ik  # noqa: E402
 import invariant_parity as ip  # noqa: E402
-import mopd  # noqa: E402
-import team_rl as tr  # noqa: E402
 import ttsp  # noqa: E402
 
 SCHEMA = "gen5-recipe/1"
@@ -125,11 +123,11 @@ class PolicyRollout:
 def load_records(records_dir: Path) -> tuple[list[dict], list[dict]]:
     """gen5-task/1 + gen5-traj/1 JSONL, schema-gated by the FineEnvs loader."""
     records_dir = Path(records_dir)
-    tasks = [json.loads(l) for l in
-             (records_dir / "tasks.jsonl").read_text().splitlines() if l.strip()]
-    trajs = [json.loads(l) for l in
+    tasks = [json.loads(line) for line in
+             (records_dir / "tasks.jsonl").read_text().splitlines() if line.strip()]
+    trajs = [json.loads(line) for line in
              (records_dir / "trajectories.jsonl").read_text().splitlines()
-             if l.strip()]
+             if line.strip()]
     for t in tasks:
         fineenvs.check_task(t)
     for t in trajs:
@@ -413,7 +411,7 @@ def rl_step(task: dict, rollouts: list[PolicyRollout], config: RecipeConfig,
 
     pg, pg_met = _pg_loss(rollouts, advantages)
     opd, opd_met = _opd_loss(rollouts, teacher, advantages, flat, config)
-    losses = [l for l in (pg, opd) if l is not None]
+    losses = [loss for loss in (pg, opd) if loss is not None]
     total = torch.stack(losses).sum() if losses else None
     receipt["losses"] = {"pg": pg_met, "opd": opd_met,
                          "total": float(total.detach().item())

@@ -275,11 +275,11 @@ def test_rl_step_joint_loss_matches_direct():
     r = torch.tensor(rec["rewards"], dtype=torch.float32)
     a_lat, a_txt, _, _ = nfcot.ladi_advantages(r)
     lat_loss = nfcot.ladi_latent_loss(
-        torch.stack([l.logp_new for l in lats]),
-        torch.stack([l.logp_old for l in lats]), a_lat)
+        torch.stack([lat.logp_new for lat in lats]),
+        torch.stack([lat.logp_old for lat in lats]), a_lat)
     txt_loss = nfcot.ladi_text_loss(
-        torch.stack([torch.stack([t.logp_new for t in l.texts]) for l in lats]),
-        torch.stack([torch.stack([t.logp_old for t in l.texts]) for l in lats]),
+        torch.stack([torch.stack([t.logp_new for t in lat.texts]) for lat in lats]),
+        torch.stack([torch.stack([t.logp_old for t in lat.texts]) for lat in lats]),
         a_txt)
     total = nfcot.ladi_joint_loss(lat_loss, txt_loss)
     assert rec["ok"]

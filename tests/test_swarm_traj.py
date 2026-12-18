@@ -216,7 +216,7 @@ def test_build_writes_kept_rows_and_counts_drops(tmp_path):
     assert report["sessions"] == 2 and report["kept"] == 2
     assert report["member_trajectories"] == 4
     assert report["drop_reasons"]["answer never shared on board"] == 2
-    rows = [json.loads(l) for l in (tmp_path / "out" / "swarm_train.jsonl").read_text().splitlines()]
+    rows = [json.loads(line) for line in (tmp_path / "out" / "swarm_train.jsonl").read_text().splitlines()]
     assert {r["member"] for r in rows} == {"a", "b"}
 
 

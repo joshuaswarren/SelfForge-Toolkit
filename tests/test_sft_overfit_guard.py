@@ -179,7 +179,7 @@ def test_prepare_corpus_tags_and_reports_replay(tmp_path):
     pc.main()
     report = json.loads((out / "report.json").read_text())
     assert report["replay_rows"] == 2 and abs(report["replay_frac"] - 0.1) < 1e-9
-    emitted = [json.loads(l) for l in
-               (out / "train.jsonl").read_text().splitlines() if l.strip()]
+    emitted = [json.loads(line) for line in
+               (out / "train.jsonl").read_text().splitlines() if line.strip()]
     tagged = [r for r in emitted if r.get("replay") is True]
     assert len(tagged) >= 1 and all("messages" in r for r in tagged)

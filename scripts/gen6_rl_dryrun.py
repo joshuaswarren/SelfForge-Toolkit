@@ -166,6 +166,15 @@ def main(argv=None) -> int:
                          "becomes the Stage-1 corpus receipt")
     ap.add_argument("--ttsp-gate", type=Path,
                     help="ttsp-gate/1 receipt from lab-w7Z's Stage-0 run")
+    ap.add_argument("--grader", choices=["stub", "harbor"], default="stub",
+                    help="harbor: real test-execution grades via "
+                         "harbor_exec (needs --harbor-root)")
+    ap.add_argument("--harbor-root", type=Path,
+                    help="task-bundle snapshot root for --grader harbor")
+    ap.add_argument("--harbor-timeout", type=int,
+                    help="per-task verifier seconds for --grader harbor")
+    ap.add_argument("--harbor-docker", action="store_true",
+                    help="grade inside docker instead of the userns sandbox")
     a = ap.parse_args(argv)
 
     fails = []
@@ -205,12 +214,33 @@ def main(argv=None) -> int:
         cfg.ttsp_gate = json.loads(a.ttsp_gate.read_text())
         cfg.require_ttsp_gate = True
 
+    # Grader: deterministic stub by default; --grader harbor wires the real
+    # test-execution plug-in. Ungradable tasks (missing bundle / no sandbox)
+    # are counted AND fail the smoke -- a real-grader run must prove every
+    # grade was real.
+    he, grades, verify_fn = None, [], stub_verify
+    if a.grader == "harbor":
+        if not a.harbor_root:
+            ap.error("--grader harbor requires --harbor-root")
+        import harbor_exec as he
+        verify_fn = he.make_verify(a.harbor_root, timeout=a.harbor_timeout,
+                                   docker=a.harbor_docker, record=grades)
+        print(f"[dryrun] grader: harbor_exec test-execution "
+              f"(root={a.harbor_root}, docker={a.harbor_docker})")
+
     gen = torch.Generator().manual_seed(Gen6Config().seed)
-    stepped, refused = 0, 0
+    stepped, refused, ungradable = 0, 0, 0
     per_family = Counter()
     for task in tasks:
-        rec = rl_step(task, make_latent_group(task, gen), cfg,
-                      verify=stub_verify)
+        try:
+            rec = rl_step(task, make_latent_group(task, gen), cfg,
+                          verify=verify_fn)
+        except Exception as e:
+            if he is not None and isinstance(e, he.UngradableTask):
+                ungradable += 1
+                fails.append(f"{task['task_id']}: ungradable: {e}")
+                continue
+            raise
         if not rec["ok"]:
             refused += 1
             fails.append(f"rl_step refused {task['task_id']}: "
@@ -221,7 +251,12 @@ def main(argv=None) -> int:
         stepped += 1
         per_family[task["family"]] += 1
     print(f"[dryrun] rl_step: {stepped} steps ok / {refused} refused "
-          f"across {dict(per_family)}")
+          f"/ {ungradable} ungradable across {dict(per_family)}")
+    if he is not None and grades:
+        graded = [g["reward"] for g in grades]
+        print(f"[dryrun] harbor grades: n={len(grades)} "
+              f"mean_reward={sum(graded)/len(graded):.3f} "
+              f"passed={sum(1 for r in graded if r >= 1.0)}")
 
     # Held-out refusal on a real record shape.
     held = dict(tasks[0], split="heldout",
@@ -298,6 +333,8 @@ def main(argv=None) -> int:
               "families": dict(fams), "zero_variance_prompts": zv,
               "verifier_kinds": [json.loads(k) for k in vkinds],
               "rl_steps_ok": stepped, "rl_steps_refused": refused,
+              "grader": a.grader,
+              "harbor_graded": len(grades), "ungradable": ungradable,
               "fails": fails, "ok": not fails}
     print("[dryrun] " + ("PASS: Gen-6 Stage-2 RL smoke clean"
                          if not fails else

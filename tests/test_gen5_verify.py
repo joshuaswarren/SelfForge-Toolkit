@@ -63,7 +63,8 @@ def test_grade_task_external_verifier_needs_callable():
 def test_run_heldout_scores_and_verdict():
     tasks = [_task("h/1", answer="yes"), _task("h/2", answer="no"),
              _task("t/1", split="train", answer="x")]
-    gen = lambda t: {"h/1": "yes!", "h/2": "maybe", "t/1": "x"}[t["task_id"]]
+    def gen(t):
+        return {"h/1": "yes!", "h/2": "maybe", "t/1": "x"}[t["task_id"]]
     rec = gv.run_heldout(tasks, gen, min_score=0.4)
     assert rec["schema"] == "gen5-verify/1"
     assert rec["n_tasks"] == 2          # held-out only

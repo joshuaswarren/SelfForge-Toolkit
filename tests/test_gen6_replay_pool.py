@@ -113,8 +113,8 @@ class TestBuildPool:
         out = tmp_path / "pool.jsonl"
         rep = pool.build_pool([src], out, max_rows_per_session=3)
         assert rep["rows"] == 3
-        contents = [json.loads(l)["messages"][-1]["content"]
-                    for l in out.read_text().splitlines()]
+        contents = [json.loads(line)["messages"][-1]["content"]
+                    for line in out.read_text().splitlines()]
         assert contents == ["a0", "a14", "a29"]  # evenly spread
 
     def test_pool_rows_pass_dataset_gate(self, tmp_path):

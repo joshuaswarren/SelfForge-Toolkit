@@ -178,7 +178,8 @@ def _write_jsonl(path: Path, rows: list[dict]) -> None:
 def _lengths(rows: list[dict]) -> dict:
     sizes = sorted(sum(len(m["content"]) + (len(json.dumps(m["tool_calls"])) if "tool_calls" in m else 0)
                        for m in r["messages"]) for r in rows)
-    pick = lambda q: sizes[min(len(sizes) - 1, int(q * len(sizes)))]
+    def pick(q):
+        return sizes[min(len(sizes) - 1, int(q * len(sizes)))]
     return {"chars": {"p50": pick(0.5), "p90": pick(0.9), "max": sizes[-1]},
             "rows_within_chars": {str(b): sum(s <= b for s in sizes) for b in LENGTH_BUCKETS}}
 
@@ -199,7 +200,8 @@ def build(fineenvs_dir: Path, out: Path, *, min_reward: float = 1.0, valid_frac:
     train, valid = split_by_task(rows, valid_frac, seed)
     prompts, rl_dropped = rl_prompts(tasks, trajs)
 
-    plain = lambda rs: [{"messages": r["messages"]} for r in rs]
+    def plain(rs):
+        return [{"messages": r["messages"]} for r in rs]
     _write_jsonl(out / "train.jsonl", plain(train))
     _write_jsonl(out / "mlx" / "train.jsonl", plain(train))
     _write_jsonl(out / "mlx" / "valid.jsonl", plain(valid))

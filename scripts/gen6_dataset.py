@@ -88,7 +88,7 @@ def parse_effort_mix(spec: str) -> dict:
             raise SystemExit(f"gen6_dataset: bad --effort-mix fraction in {part!r}")
     total = sum(mix.values())
     if total <= 0 or not all(v >= 0 for v in mix.values()):
-        raise SystemExit(f"gen6_dataset: --effort-mix fractions must be >= 0 and sum > 0")
+        raise SystemExit("gen6_dataset: --effort-mix fractions must be >= 0 and sum > 0")
     return {k: v / total for k, v in mix.items()}
 
 

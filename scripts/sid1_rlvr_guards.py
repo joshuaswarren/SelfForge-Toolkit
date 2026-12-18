@@ -106,6 +106,14 @@ def _pearson_corr(x: torch.Tensor, y: torch.Tensor) -> float:
     return float((x * y).mean() / denom)
 
 
+def rollout_logits_tensor(rollout) -> torch.Tensor | None:
+    """Trainer logits if present, else rollout-engine logits (never ``or`` on tensors)."""
+    lg = getattr(rollout, "train_logits", None)
+    if lg is not None:
+        return lg
+    return getattr(rollout, "logits", None)
+
+
 def oov_logit_mass(logits: torch.Tensor, *, valid_vocab_size: int) -> torch.Tensor:
     if logits.shape[-1] <= valid_vocab_size:
         return torch.zeros(logits.shape[:-1], dtype=torch.float32)
@@ -179,9 +187,13 @@ def stack_rollout_last_logits(rollouts, valid_vocab_size: int) -> torch.Tensor |
             rows.append(lg[0, -1])
         else:
             return None
-        if lg.shape[-1] < valid_vocab_size + 1:
-            pad = valid_vocab_size + 1 - lg.shape[-1]
-            rows[-1] = torch.nn.functional.pad(rows[-1], (0, pad))
+        if rows[-1].shape[-1] < valid_vocab_size + 1:
+            pad = valid_vocab_size + 1 - rows[-1].shape[-1]
+            rows[-1] = torch.nn.functional.pad(
+                rows[-1],
+                (0, pad),
+                value=float("-inf"),
+            )
     return torch.stack(rows)
 
 
@@ -193,22 +205,25 @@ class HybridSwaConfig:
 
 
 def attention_modes_for_stack(n_layers: int, cfg: HybridSwaConfig) -> list[str]:
+    """Map layers to ``swa`` / ``global`` for hybrid pattern ``3L2G``.
+
+    One period is five layers: three SWA (local) then two global. Cycles repeat
+    for stacks deeper than five. The terminal layer may be forced to global when
+    ``pin_terminal_global_layer`` is set.
+    """
     if n_layers < 1:
         raise ValueError("n_layers must be >= 1")
     if cfg.pattern != "3L2G":
         raise ValueError(f"unsupported hybrid pattern {cfg.pattern!r}")
-    modes = []
-    block = 0
+    modes: list[str] = []
     for i in range(n_layers):
         if cfg.pin_terminal_global_layer and i == n_layers - 1:
             modes.append("global")
             continue
-        if block < 3:
+        if (i % 5) < 3:
             modes.append("swa")
-            block += 1
         else:
             modes.append("global")
-            block = 0
     return modes
 
 

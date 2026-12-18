@@ -16,6 +16,7 @@ class _Rollout:
     gen_ids: list[int] | None = None
     labels: torch.Tensor | None = None
     train_logits: torch.Tensor | None = None
+    logits: torch.Tensor | None = None
 
 
 class TestTito:
@@ -93,3 +94,42 @@ class TestHybridSwa:
         modes = sid1.attention_modes_for_stack(8, cfg)
         assert modes[-1] == "global"
         assert modes.count("global") >= 2
+
+    def test_3l2g_repeats_sssgg_period(self):
+        cfg = sid1.HybridSwaConfig(pin_terminal_global_layer=True)
+        assert sid1.attention_modes_for_stack(5, cfg) == [
+            "swa",
+            "swa",
+            "swa",
+            "global",
+            "global",
+        ]
+        assert sid1.attention_modes_for_stack(10, cfg) == [
+            "swa",
+            "swa",
+            "swa",
+            "global",
+            "global",
+            "swa",
+            "swa",
+            "swa",
+            "global",
+            "global",
+        ]
+
+    def test_rollout_logits_tensor_no_or_truthiness(self):
+        r = _Rollout(train_logits=torch.zeros(2, 4))
+        assert sid1.rollout_logits_tensor(r) is r.train_logits
+        r2 = _Rollout(train_logits=torch.zeros(2, 4), logits=torch.ones(2, 4))
+        assert sid1.rollout_logits_tensor(r2) is r2.train_logits
+
+    def test_stack_rollout_pads_oov_with_neg_inf(self):
+        lg = torch.randn(3, 500)
+        rollouts = [_Rollout(train_logits=lg)]
+        stacked = sid1.stack_rollout_last_logits(rollouts, valid_vocab_size=1000)
+        assert stacked is not None
+        assert stacked.shape == (1, 1001)
+        tail = stacked[0, 500:]
+        assert (tail == float("-inf")).all()
+        oov = sid1.oov_logit_mass(stacked, valid_vocab_size=1000).item()
+        assert oov < 1e-6

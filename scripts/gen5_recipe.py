@@ -390,7 +390,7 @@ def rl_step(task: dict, rollouts: list[PolicyRollout], config: RecipeConfig,
             [len(ro.gen_ids or []) for ro in rollouts], dtype=torch.float32)
         vsize = config.valid_vocab_size
         if vsize <= 0:
-            lg0 = rollouts[0].train_logits or rollouts[0].logits
+            lg0 = sid1.rollout_logits_tensor(rollouts[0])
             if lg0 is not None:
                 vsize = int(lg0.shape[-1]) - 1
             else:

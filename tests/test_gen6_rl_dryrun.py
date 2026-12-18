@@ -184,3 +184,94 @@ def test_main_accepts_real_corpus_report(tmp_path):
         {"ok": True,
          "guard": {"ok": True, "replay_frac": 0.45, "banned_frac": 0.0}}))
     assert dr.main(["--prompts", str(p), "--corpus-report", str(rep)]) == 0
+
+
+# ---------------- ICLR-2027 module legs ----------------
+
+def _module_report(tmp_path, extra, n_tasks=2):
+    recs = [_rec(f"t/{i}") for i in range(n_tasks)]
+    p = _write_prompts(tmp_path, recs)
+    rp = tmp_path / "dr_report.json"
+    argv = ["--prompts", str(p), "--report", str(rp)] + extra
+    rc = dr.main(argv)
+    return rc, json.loads(rp.read_text())
+
+
+def test_lt2_student_produces_rollout_logits_in_rl_step(tmp_path):
+    # --lt2 swaps randn logits for real LoopedTransformerHybrid forward
+    # passes: the looped core executes inside the live rl_step group and
+    # the bitwise invariant audit still holds on its output.
+    rc, rep = _module_report(tmp_path, ["--lt2"])
+    assert rc == 0
+    assert rep["modules"]["lt2"]["enabled"] is True
+    assert rep["modules"]["lt2"]["rollouts"] == 2 * dr.N_LAT * dr.M_TXT
+
+
+def test_lt2_rollout_logits_are_model_output_not_noise():
+    import lt2
+    torch.manual_seed(7)
+    student = lt2.LoopedTransformerHybrid(
+        vocab_size=dr.V_VOC, d_model=16, n_heads=4, n_loops=2,
+        max_len=dr.T_SEQ).eval()
+    gen = torch.Generator().manual_seed(0)
+    group = dr.make_latent_group(_rec("t/1"), gen, student=student)
+    tr = group[0].texts[0]
+    # the logits equal an actual LT2 forward over the sampled labels
+    with torch.no_grad():
+        expected = student(tr.labels.unsqueeze(0)).squeeze(0)
+    assert torch.equal(tr.logits, expected)
+    assert torch.equal(tr.logits, tr.train_logits)
+
+
+def test_maple_ladir_leg_executes_per_group(tmp_path):
+    # --maple runs extract_dag -> sample_reveal_order -> maple_ladir_elbo
+    # on each group's latent chain inside the live rl_step loop.
+    rc, rep = _module_report(tmp_path, ["--maple"])
+    assert rc == 0
+    assert rep["modules"]["maple"]["enabled"] is True
+    assert rep["modules"]["maple"]["groups"] == 2
+
+
+def test_crossdlm_drafter_leg_executes_per_group(tmp_path):
+    # --crossdlm runs gen6_recipe.drafter_step over on-policy denoising
+    # states collected with the LT2 student -- the merged module's full
+    # flag family lands via crossdlm.add_crossdlm_args.
+    rc, rep = _module_report(tmp_path, ["--crossdlm"])
+    assert rc == 0
+    assert rep["modules"]["crossdlm"]["enabled"] is True
+    assert rep["modules"]["crossdlm"]["drafter_steps"] == 2
+
+
+def test_crossdlm_config_flags_reach_config(tmp_path):
+    import argparse
+    ap = argparse.ArgumentParser()
+    import crossdlm
+    crossdlm.add_crossdlm_args(ap)
+    a = ap.parse_args(["--crossdlm-block-size", "8",
+                       "--crossdlm-gamma", "0.3"])
+    cfg = crossdlm.config_from_args(a)
+    assert cfg.block_size == 8 and cfg.gamma == 0.3
+
+
+def test_ladi_knobs_land_on_gen6config(tmp_path):
+    rc, rep = _module_report(
+        tmp_path, ["--ladi-alpha", "0.7", "--ladi-eps-z", "0.15",
+                   "--gamma-max", "0.05"])
+    assert rc == 0
+    nf = rep["modules"]["nfcot"]
+    assert nf["ladi_alpha"] == 0.7
+    assert nf["ladi_eps_z"] == 0.15
+    assert nf["gamma_max"] == 0.05
+
+
+def test_all_module_legs_together(tmp_path):
+    rc, rep = _module_report(
+        tmp_path, ["--lt2", "--maple", "--crossdlm",
+                   "--ladi-alpha", "0.6"])
+    assert rc == 0
+    m = rep["modules"]
+    assert m["lt2"]["rollouts"] == 2 * dr.N_LAT * dr.M_TXT
+    assert m["maple"]["groups"] == 2
+    assert m["crossdlm"]["drafter_steps"] == 2
+    assert m["nfcot"]["ladi_alpha"] == 0.6
+    assert rep["ok"] is True

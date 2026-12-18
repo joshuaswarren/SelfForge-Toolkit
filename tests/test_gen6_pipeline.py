@@ -34,7 +34,8 @@ def _args(tmp_path, **kw):
         skip_stage1=False, gguf=False,
         llama_bin=tmp_path / "llama", mlx=False, mlx_cmd="",
         eval_cmds=[], serve_port=8100, upload=False, upload_cmd="",
-        stage1_cmd="", stage2_cmd="", step_timeout=60,
+        stage1_cmd="", stage2_cmd="", stage2_lt2=True,
+        stage2_maple=True, stage2_crossdlm=True, step_timeout=60,
         force=False, dryrun=False)
     for k, v in kw.items():
         setattr(a, k, v)
@@ -237,7 +238,8 @@ def _full_stub_args(tmp_path, **kw):
     return base
 
 
-BOOL_NEG = {"gguf", "upload"}  # BooleanOptionalAction flags
+BOOL_NEG = {"gguf", "upload", "stage2_lt2", "stage2_maple",
+            "stage2_crossdlm"}  # BooleanOptionalAction flags
 FLAG_NAME = {"eval_cmds": "eval-cmd"}
 
 
@@ -330,6 +332,30 @@ def test_dryrun_prints_plan_and_preflight(tmp_path, capsys):
     assert "[preflight]" in out
     assert "stage1_sft" in out and "stage2_rl" in out
     assert "echo" in out
+
+
+def test_default_stage2_cmd_carries_iclr_module_flags(tmp_path):
+    # the live Stage-2 runner must invoke the merged ICLR-2027 module
+    # legs, not sit beside them
+    steps = gp.build_plan(_args(tmp_path))
+    s2 = next(s for s in steps if s["name"] == "stage2_rl")
+    for flag in ("--lt2", "--maple", "--crossdlm"):
+        assert flag in s2["cmd"]
+
+
+def test_stage2_module_flags_can_be_disabled(tmp_path):
+    steps = gp.build_plan(_args(tmp_path, stage2_lt2=False,
+                                stage2_maple=False,
+                                stage2_crossdlm=False))
+    s2 = next(s for s in steps if s["name"] == "stage2_rl")
+    for flag in ("--lt2", "--maple", "--crossdlm"):
+        assert flag not in s2["cmd"]
+
+
+def test_custom_stage2_cmd_ignores_module_flags(tmp_path):
+    steps = gp.build_plan(_args(tmp_path, stage2_cmd="echo custom"))
+    s2 = next(s for s in steps if s["name"] == "stage2_rl")
+    assert s2["cmd"] == "echo custom"
 
 
 def test_dryrun_reports_failing_checks_without_refusing(tmp_path, capsys,

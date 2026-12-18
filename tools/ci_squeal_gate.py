@@ -29,11 +29,9 @@ def main() -> int:
         print("squeal gate: run report is not a JSON object", file=sys.stderr)
         return 3
     selected = report.get("selected")
-    if selected is None:
-        # No --wait verdict block (whole-group or early exit): only a clean
-        # code 0 proves anything; anything else falls back.
-        return 0 if report.get("code") == 0 else 3
     if not isinstance(selected, list) or not selected:
+        # A report without a non-empty selected list proves nothing — even a
+        # clean code 0 (early exit, missing baseline) must run the full suite.
         return 3
     verdicts = []
     for entry in selected:

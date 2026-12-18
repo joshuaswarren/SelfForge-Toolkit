@@ -13,7 +13,7 @@ Complements ``scripts/team_rl.py`` (CoMO + baseline Hydra shaping).
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Iterable, Sequence
 
 import torch
@@ -27,11 +27,21 @@ HYDRA_SCORE_TOP_K = 32
 
 # ---------------- MoE routing replay ----------------
 
+def _validate_expert_ids(ids: tuple[int, ...]) -> None:
+    if any(x < 0 for x in ids):
+        raise ValueError("expert id must be non-negative")
+    if len(ids) != len(set(ids)):
+        raise ValueError("duplicate expert id in routing record")
+
+
 @dataclass(frozen=True)
 class MoERoutingEvent:
     layer: int
     token_index: int
     expert_ids: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        _validate_expert_ids(self.expert_ids)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -51,6 +61,18 @@ class MoERoutingTape:
 
     events: tuple[MoERoutingEvent, ...]
     schema: str = SCHEMA_MOE
+    _by_position: dict[tuple[int, int], MoERoutingEvent] = field(
+        default_factory=dict, repr=False, compare=False,
+    )
+
+    def __post_init__(self) -> None:
+        index: dict[tuple[int, int], MoERoutingEvent] = {}
+        for ev in self.events:
+            key = (ev.layer, ev.token_index)
+            if key in index:
+                raise ValueError(f"duplicate routing key {key!r}")
+            index[key] = ev
+        self._by_position = index
 
     def to_dict(self) -> dict[str, Any]:
         return {"schema": self.schema, "events": [e.to_dict() for e in self.events]}
@@ -62,17 +84,23 @@ class MoERoutingTape:
     def from_dict(cls, d: dict[str, Any]) -> MoERoutingTape:
         if d.get("schema") != SCHEMA_MOE:
             raise ValueError(f"schema must be {SCHEMA_MOE!r}")
-        return cls(tuple(MoERoutingEvent.from_dict(x) for x in d["events"]))
+        events: list[MoERoutingEvent] = []
+        seen: set[tuple[int, int]] = set()
+        for raw in d["events"]:
+            ev = MoERoutingEvent.from_dict(raw)
+            key = (ev.layer, ev.token_index)
+            if key in seen:
+                raise ValueError(f"duplicate routing key {key!r}")
+            seen.add(key)
+            events.append(ev)
+        return cls(tuple(events))
 
     @classmethod
     def from_json(cls, raw: str) -> MoERoutingTape:
         return cls.from_dict(json.loads(raw))
 
     def lookup(self, layer: int, token_index: int) -> MoERoutingEvent | None:
-        for e in self.events:
-            if e.layer == layer and e.token_index == token_index:
-                return e
-        return None
+        return self._by_position.get((layer, token_index))
 
 
 def record_moe_routing(
@@ -85,8 +113,7 @@ def record_moe_routing(
     ids = tuple(int(x) for x in expert_ids)
     if top_k is not None and len(ids) != top_k:
         raise ValueError(f"expected {top_k} experts, got {len(ids)}")
-    if len(ids) != len(set(ids)):
-        raise ValueError("duplicate expert id in routing record")
+    _validate_expert_ids(ids)
     return MoERoutingEvent(layer, token_index, ids)
 
 
@@ -112,9 +139,10 @@ def apply_moe_routing_replay(
     expert_ids: torch.Tensor | Sequence[int],
 ) -> torch.Tensor:
     """Mask router logits to the replayed expert set (-inf elsewhere)."""
-    logits = router_logits.float()
-    mask = replay_expert_mask(logits.shape[-1], expert_ids, device=logits.device)
-    return torch.where(mask, logits, torch.full_like(logits, float("-inf")))
+    dtype = router_logits.dtype
+    mask = replay_expert_mask(router_logits.shape[-1], expert_ids, device=router_logits.device)
+    neg_inf = torch.full((), float("-inf"), device=router_logits.device, dtype=dtype)
+    return torch.where(mask, router_logits, neg_inf)
 
 
 def routing_replay_matches(
@@ -148,6 +176,72 @@ def hydra_topk_score_centering_loss(
 
 # ---------------- Turn credit + anti-cheat verifier ----------------
 
+BALANCED_REDISTRIBUTION_DOC = (
+    "Balanced (Hydra Eq. 6): marked turns surrender credit to unmarked turns; "
+    "total rollout credit is conserved and keeps the rollout sign; no marked "
+    "turn may finish above the mean credit of unmarked turns."
+)
+
+
+def cheat_signal_issues(
+    marks: Sequence[int],
+    *,
+    repetition: Sequence[bool] | None = None,
+    tool_error: Sequence[bool] | None = None,
+    language_drift: Sequence[bool] | None = None,
+) -> list[str]:
+    """Require a positive mark wherever an automated cheat detector fired."""
+    issues: list[str] = []
+    n = len(marks)
+
+    def _check_flags(name: str, flags: Sequence[bool] | None) -> None:
+        if flags is None:
+            return
+        if len(flags) != n:
+            issues.append(f"{name} length mismatch")
+            return
+        for i, hit in enumerate(flags):
+            if hit and marks[i] <= 0:
+                issues.append(f"{name} at turn {i} without mark")
+
+    _check_flags("repetition", repetition)
+    _check_flags("tool_error", tool_error)
+    _check_flags("language_drift", language_drift)
+    return issues
+
+
+def redistribution_consistency_issues(
+    turn_advantages: torch.Tensor,
+    rollout_advantage: float,
+    turn_marks: Sequence[int],
+) -> list[str]:
+    """Eq. 6 consistency checks on an advantage vector (not cheat detection)."""
+    issues: list[str] = []
+    n = len(turn_marks)
+    if turn_advantages.numel() != n:
+        issues.append("turn_advantages length mismatch")
+        return issues
+
+    total_in = rollout_advantage * n
+    total_out = turn_advantages.sum().item()
+    if abs(total_out - total_in) > 1e-4 * max(1.0, abs(total_in)):
+        issues.append("credit not conserved")
+
+    if rollout_advantage > 0 and bool((turn_advantages < 0).any()):
+        issues.append("positive rollout has negative turn credit")
+    if rollout_advantage < 0 and bool((turn_advantages > 0).any()):
+        issues.append("negative rollout has positive turn credit")
+
+    m = torch.tensor(turn_marks, dtype=torch.float32)
+    marked = m > 0
+    if bool(marked.any()) and bool((~marked).any()):
+        unmarked_mean = turn_advantages[~marked].mean().item()
+        if bool((turn_advantages[marked] > unmarked_mean + 1e-6).any()):
+            issues.append("unbalanced: marked turn above unmarked mean")
+
+    return issues
+
+
 def turn_level_credit_redistribute(
     rollout_advantage: float,
     turn_marks: Sequence[int] | torch.Tensor,
@@ -167,56 +261,51 @@ def balanced_anticheat_verifier(
     tool_error: Sequence[bool] | None = None,
     language_drift: Sequence[bool] | None = None,
 ) -> dict[str, Any]:
-    """Fail-closed checks before applying redistributed turn credit in RL.
+    """Fail-closed gate before applying redistributed turn credit in RL.
 
-    * Flagged cheat signals require a positive mark on that turn.
-    * Redistribution conserves total credit and sign.
-    * Marked turns cannot keep more credit than unmarked turns gain on average.
+    Combines cheat-signal coverage (detectors reflected in marks) with
+    redistribution consistency (see ``BALANCED_REDISTRIBUTION_DOC``).
     """
     marks = [int(m) for m in turn_marks]
-    n = len(marks)
-    issues: list[str] = []
-
-    def _check_flags(name: str, flags: Sequence[bool] | None) -> None:
-        if flags is None:
-            return
-        if len(flags) != n:
-            issues.append(f"{name} length mismatch")
-            return
-        for i, hit in enumerate(flags):
-            if hit and marks[i] <= 0:
-                issues.append(f"{name} at turn {i} without mark")
-
-    _check_flags("repetition", repetition)
-    _check_flags("tool_error", tool_error)
-    _check_flags("language_drift", language_drift)
-
+    cheat_issues = cheat_signal_issues(
+        marks,
+        repetition=repetition,
+        tool_error=tool_error,
+        language_drift=language_drift,
+    )
     adv = turn_level_credit_redistribute(rollout_advantage, marks, strength=strength)
-    total_in = rollout_advantage * n
-    total_out = adv.sum().item()
-    if abs(total_out - total_in) > 1e-4 * max(1.0, abs(total_in)):
-        issues.append("credit not conserved")
-    if rollout_advantage > 0 and bool((adv < 0).any()):
-        issues.append("positive rollout produced negative turn credit")
-    if rollout_advantage < 0 and bool((adv > 0).any()):
-        issues.append("negative rollout produced positive turn credit")
-
-    m = torch.tensor(marks, dtype=torch.float32)
-    marked = m > 0
-    if bool(marked.any()) and bool((~marked).any()):
-        unmarked_mean = adv[~marked].mean().item()
-        if bool((adv[marked] > unmarked_mean).any()):
-            issues.append("marked turn kept excess credit vs unmarked mean")
+    consistency_issues = redistribution_consistency_issues(adv, rollout_advantage, marks)
+    issues = cheat_issues + consistency_issues
 
     return {
         "ok": not issues,
         "issues": issues,
+        "cheat_signal_ok": not cheat_issues,
+        "redistribution_consistency_ok": not consistency_issues,
+        "balanced_definition": BALANCED_REDISTRIBUTION_DOC,
         "turn_advantages": adv.tolist(),
         "strength": strength,
     }
 
 
 # ---------------- Critical-path latency shaping ----------------
+
+def _guarded_shaped_rewards(
+    rewards: torch.Tensor,
+    penalties: Sequence[tuple[float, torch.Tensor]],
+) -> torch.Tensor:
+    """``shaped_rewards`` wrapper that refuses empty or non-finite groups."""
+    if rewards.numel() == 0:
+        return rewards.clone()
+    if not torch.isfinite(rewards).all():
+        raise ValueError("rewards must be finite")
+    for _weight, values in penalties:
+        if values.numel() == 0:
+            raise ValueError("penalty values must not be empty")
+        if not torch.isfinite(values).all():
+            raise ValueError("penalty values must be finite")
+    return shaped_rewards(rewards, penalties)
+
 
 def critical_path_seconds(
     node_duration: dict[str, float],
@@ -263,5 +352,9 @@ def critical_path_latency_shaping(
     weight: float | None = None,
 ) -> torch.Tensor:
     """Group-relative critical-path latency penalty (Hydra team RL extension)."""
+    r = torch.as_tensor(rewards, dtype=torch.float32)
+    lat = torch.as_tensor(critical_path_latencies, dtype=torch.float32)
+    if r.numel() != lat.numel():
+        raise ValueError("rewards and critical_path_latencies must match length")
     w = TEAM_LATENCY[effort] if weight is None else float(weight)
-    return shaped_rewards(rewards, [(w, critical_path_latencies)])
+    return _guarded_shaped_rewards(r, [(w, lat)])

@@ -29,6 +29,44 @@ def test_replay_mask_only_selected_experts():
     assert not torch.isinf(masked[mask]).any()
 
 
+def test_apply_moe_routing_replay_preserves_bf16():
+    logits = torch.randn(8, dtype=torch.bfloat16)
+    masked = hf.apply_moe_routing_replay(logits, [1, 3])
+    assert masked.dtype == torch.bfloat16
+
+
+def test_moe_from_dict_rejects_duplicate_position_key():
+    payload = {
+        "schema": hf.SCHEMA_MOE,
+        "events": [
+            {"layer": 0, "token_index": 1, "expert_ids": [1, 2]},
+            {"layer": 0, "token_index": 1, "expert_ids": [3, 4]},
+        ],
+    }
+    with pytest.raises(ValueError, match="duplicate routing key"):
+        hf.MoERoutingTape.from_dict(payload)
+
+
+def test_moe_from_dict_rejects_negative_and_duplicate_experts():
+    base = {"schema": hf.SCHEMA_MOE, "events": [{"layer": 0, "token_index": 0, "expert_ids": [1]}]}
+    bad_neg = {**base, "events": [{"layer": 0, "token_index": 0, "expert_ids": [-1, 1]}]}
+    with pytest.raises(ValueError, match="non-negative"):
+        hf.MoERoutingTape.from_dict(bad_neg)
+    bad_dup = {**base, "events": [{"layer": 0, "token_index": 0, "expert_ids": [1, 1]}]}
+    with pytest.raises(ValueError, match="duplicate expert"):
+        hf.MoERoutingTape.from_dict(bad_dup)
+
+
+def test_moe_lookup_uses_index_not_scan():
+    events = tuple(
+        hf.record_moe_routing(layer=i, token_index=0, expert_ids=(i % 4, (i + 1) % 4), top_k=2)
+        for i in range(32)
+    )
+    tape = hf.MoERoutingTape(events)
+    assert tape.lookup(31, 0) is tape._by_position[(31, 0)]
+    assert tape.lookup(99, 99) is None
+
+
 def test_routing_replay_detects_mismatch():
     a = hf.MoERoutingTape((hf.record_moe_routing(0, 0, (1, 2), top_k=2),))
     b = hf.MoERoutingTape((hf.record_moe_routing(0, 0, (1, 3), top_k=2),))
@@ -82,6 +120,9 @@ def test_anticheat_verifier_passes_honest_marks():
         language_drift=[False, False, False, False],
     )
     assert rep["ok"] is True
+    assert rep["cheat_signal_ok"] is True
+    assert rep["redistribution_consistency_ok"] is True
+    assert rep["balanced_definition"] == hf.BALANCED_REDISTRIBUTION_DOC
     assert len(rep["turn_advantages"]) == 4
 
 
@@ -91,7 +132,20 @@ def test_anticheat_verifier_flags_unmarked_cheat():
         tool_error=[False, True, False],
     )
     assert rep["ok"] is False
+    assert rep["cheat_signal_ok"] is False
     assert any("tool_error" in x for x in rep["issues"])
+
+
+def test_redistribution_consistency_flags_non_conserved_credit():
+    adv = torch.tensor([1.0, 1.0, 2.0])
+    issues = hf.redistribution_consistency_issues(adv, rollout_advantage=1.0, turn_marks=[0, 0, 0])
+    assert any("not conserved" in x for x in issues)
+
+
+def test_redistribution_consistency_flags_unbalanced_marked_credit():
+    adv = torch.tensor([2.0, 0.5, 0.5])
+    issues = hf.redistribution_consistency_issues(adv, rollout_advantage=1.0, turn_marks=[1, 0, 0])
+    assert any("unbalanced" in x for x in issues)
 
 
 # ----- Critical path latency -----
@@ -114,3 +168,15 @@ def test_critical_path_shaping_is_group_relative():
     shaped = hf.critical_path_latency_shaping(r, lat, effort="low", weight=0.02)
     assert shaped[0] > shaped[1]  # higher critical-path latency pays more penalty
     assert torch.isclose((r - shaped).mean(), torch.tensor(0.02))
+
+
+def test_critical_path_shaping_empty_rewards_is_noop():
+    r = torch.tensor([])
+    lat = torch.tensor([])
+    shaped = hf.critical_path_latency_shaping(r, lat)
+    assert shaped.numel() == 0
+
+
+def test_guarded_shaped_rewards_rejects_nan():
+    with pytest.raises(ValueError, match="finite"):
+        hf._guarded_shaped_rewards(torch.tensor([float("nan")]), [(0.02, torch.tensor([1.0]))])

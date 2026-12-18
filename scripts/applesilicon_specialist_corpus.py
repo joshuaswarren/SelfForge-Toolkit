@@ -151,26 +151,32 @@ def build(
 
     replay_rows = load_replay(replay_path) if replay_path else []
     n_spec = len(records)
+
+    rng = random.Random(seed)
+    domain = list(records)
+    rng.shuffle(domain)
+    n_valid = max(1, int(len(domain) * valid_frac)) if domain else 0
+    valid = domain[:n_valid]
+    train_domain = domain[n_valid:]
+
     needed = (
-        math.ceil(min_replay_frac * n_spec / (1 - min_replay_frac))
-        if min_replay_frac > 0 and n_spec else 0
+        math.ceil(min_replay_frac * len(train_domain) / (1 - min_replay_frac))
+        if min_replay_frac > 0 and train_domain else 0
     )
     if needed and not replay_rows and strict_replay:
         raise SystemExit(
-            f"REFUSE: {n_spec} specialist rows need >= {min_replay_frac:.0%} "
-            f"replay ({needed} rows) — pass --replay pool.jsonl")
+            f"REFUSE: {len(train_domain)} train specialist rows need >= "
+            f"{min_replay_frac:.0%} replay ({needed} rows) — pass --replay pool.jsonl")
     if needed > len(replay_rows):
         raise SystemExit(
             f"REFUSE: replay pool has {len(replay_rows)} < {needed} needed")
+
+    train = list(train_domain)
     if needed:
         pool = random.Random(seed).sample(replay_rows, needed)
         for r in pool:
-            records.append((r["messages"], True, {"replay": True}))
-
-    rng = random.Random(seed)
-    rng.shuffle(records)
-    n_valid = max(1, int(len(records) * valid_frac))
-    valid, train = records[:n_valid], records[n_valid:]
+            train.append((r["messages"], True, {"replay": True}))
+    random.Random(seed + 1).shuffle(train)
 
     out.mkdir(parents=True, exist_ok=True)
     (out / "mlx").mkdir(parents=True, exist_ok=True)
@@ -199,7 +205,7 @@ def build(
         "curated_pairs": len(curated),
         "distilled_pairs": len(distilled),
         "specialist_rows": n_spec,
-        "replay_rows": sum(1 for _, r, _ in records if r),
+        "replay_rows": sum(1 for _, r, _ in train if r),
         "train_rows": len(train),
         "valid_rows": len(valid),
         "replay_frac": verdict["replay_frac"],

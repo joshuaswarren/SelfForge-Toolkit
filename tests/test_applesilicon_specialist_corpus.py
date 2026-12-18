@@ -86,3 +86,22 @@ def test_cli_smoke(tmp_path):
         cwd=ROOT, capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
     assert (out / "report.json").is_file()
+
+
+def test_train_replay_floor_all_seeds(tmp_path):
+    """Replay mixed into train only after domain train/valid split (w71 #45)."""
+    replay = _replay_fixture(tmp_path, 40)
+    failures = []
+    for seed in range(60):
+        out = tmp_path / f"corpus-{seed}"
+        report = asc.build(
+            pairs_path=PAIRS, out=out, replay_path=replay,
+            min_replay_frac=0.30, seed=seed, strict_replay=True)
+        train = [
+            json.loads(line) for line in (out / "train.jsonl").read_text().splitlines()
+            if line.strip()
+        ]
+        rf = sum(1 for row in train if row.get("replay")) / len(train)
+        if rf < 0.30 - 1e-9 or not report["ok"]:
+            failures.append((seed, round(rf, 4), report["ok"]))
+    assert not failures, f"replay floor miss: {failures[:5]}"

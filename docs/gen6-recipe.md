@@ -150,6 +150,31 @@ python3 scripts/gen6_recipe.py --corpus-gate gen6_corpus.jsonl
 #    under the launcher with invariant_check on.
 ```
 
+## Zero-delay handoff
+
+`scripts/gen6_pipeline.py` chains the whole run behind one fail-closed
+command — Stage-0 gate wait -> corpus gate -> Stage-1 -> Stage-2 ->
+merged-weights check -> GGUF (+ optional MLX) quant -> endpoint evals ->
+HF upload — with a per-step receipt in `<work-root>/handoff/`:
+
+```sh
+python3 scripts/gen6_pipeline.py --wait-gate \
+    --ttsp-gate gate.json \
+    --corpus /mnt/offload/selfforge-gen6-stage1/corpus \
+    --work-root /mnt/offload/gen6-run \
+    --model <gen6-base> --hf-repo <org/Gen6> \
+    --harbor-root <task-bundles> --llama-bin <llama.cpp/build/bin>
+```
+
+Preflight refuses BEFORE anything launches (exit 44): no GPU / VRAM
+floor, work-root on the root filesystem (the CT-bloat rule — bulk goes
+to offload storage), missing HF auth, missing tools, malformed corpus.
+`merged/` is verified (weights + processor configs) and the remote-code
+tokenizer map repaired before the quant leg — fail-closed when the run
+never merged. `ok` receipts skip on re-run (`--force` overrides);
+`--stage1-cmd`/`--stage2-cmd`/`--eval-cmd` override the default step
+commands; `--dryrun` prints the plan + live preflight verdicts.
+
 ## Smoke
 
 `python3 scripts/gen6_recipe.py --demo` runs the whole chain on synthetic

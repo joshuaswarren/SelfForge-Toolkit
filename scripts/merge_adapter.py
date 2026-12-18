@@ -38,6 +38,44 @@ def _is_support(rel: Path) -> bool:
                for pat in SUPPORT_PATTERNS)
 
 
+def remap_adapter_keys(sd, have):
+    """Remap adapter checkpoint keys against the injected model's real
+    param names. Stage-0's adapter was trained under AutoModelForCausalLM,
+    whose tree is model.model.layers.* — while AutoModelForImageTextToText
+    (needed for the full composite save + processor files) puts the text
+    stack at model.model.language_model.*, and the checkpoint stores
+    lora_A.weight where injected params are lora_A.<adapter_name>.weight.
+    A plain PeftModel.from_pretrained then reports every trained key as
+    "missing"/unexpected and silently merges the base unchanged. Remap by
+    lookup over both segments and report leftovers so the
+    caller can hard-fail instead of producing a no-op merge. (w7Z 2026-12-18)
+    """
+    new_sd, unmapped = {}, []
+    for k, v in sd.items():
+        # CausalLM-trained adapter vs composite-class injection differs in
+        # two segments: model.model.X -> model.model.language_model.X, and
+        # the checkpoint stores lora_A.weight while injected params are
+        # lora_A.<adapter_name>.weight. Try every combination, keyed on
+        # what actually exists in the model.
+        base = k.replace("base_model.model.model.",
+                         "base_model.model.model.language_model.", 1)
+        hit = None
+        for c in (k, base):
+            for cand in (c,
+                         c.replace(".lora_A.", ".lora_A.default.")
+                          .replace(".lora_B.", ".lora_B.default.")):
+                if cand in have:
+                    hit = cand
+                    break
+            if hit:
+                break
+        if hit:
+            new_sd[hit] = v
+        else:
+            unmapped.append(k)
+    return new_sd, unmapped
+
+
 def copy_base_support_files(base: str, out: Path) -> int:
     """Copy non-weight support files from `base` (HF repo id or local
     dir) into `out`, never overwriting files already present."""
@@ -73,7 +111,9 @@ def main() -> int:
     args = ap.parse_args()
 
     import torch
-    from peft import PeftModel
+    from peft import PeftConfig, get_peft_model
+    from peft.utils.save_and_load import (
+        load_peft_weights, set_peft_model_state_dict)
     from transformers import AutoModelForImageTextToText, AutoTokenizer
 
     cfg = json.loads(
@@ -84,8 +124,24 @@ def main() -> int:
     # primes) to bf16 — Joshua #12673. Stored dtypes load as-is.
     model = AutoModelForImageTextToText.from_pretrained(
         base, device_map="cpu", low_cpu_mem_usage=True)
-    model = PeftModel.from_pretrained(model, args.adapter)
-    merged = model.merge_and_unload()
+
+    # Inject the peft wrapper on the composite class, then load checkpoint
+    # weights by key remap — PeftModel.from_pretrained drops every key whose
+    # prefix doesn't match the composite tree (CausalLM-trained adapters sit
+    # one "model." shallower) and merges the base unchanged, silently.
+    peft_cfg = PeftConfig.from_pretrained(args.adapter)
+    pm = get_peft_model(model, peft_cfg)
+    sd = load_peft_weights(args.adapter)
+    have = {n for n, _ in pm.named_parameters()}
+    have |= {n for n, _ in pm.named_buffers()}
+    new_sd, unmapped = remap_adapter_keys(sd, have)
+    print(f"adapter keys: {len(sd)}, mapped: {len(new_sd)}, "
+          f"unmapped: {len(unmapped)}")
+    if unmapped:
+        print("UNMAPPED:", unmapped[:20])
+        return 1
+    set_peft_model_state_dict(pm, new_sd)
+    merged = pm.merge_and_unload()
 
     # Normalize float weights to bf16 without ever touching ints.
     cast_floats_only(merged, torch.bfloat16)

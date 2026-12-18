@@ -34,6 +34,8 @@ DEFAULT_PAIRS = (
     / "data" / "applesilicon_m5m6_specialist_pairs.jsonl"
 )
 REQUIRED_PAIR_KEYS = ("id", "topic", "prompt", "response")
+MIN_PROMPT_CHARS = 24
+MIN_RESPONSE_CHARS = 48
 
 
 def sha256_file(p: Path) -> str:
@@ -51,6 +53,46 @@ def validate_pair(row: dict, line_no: int = 0) -> None:
         raise ValueError(f"pair {row.get('id')}: tags must be a list")
     if not isinstance(row.get("sources", []), list):
         raise ValueError(f"pair {row.get('id')}: sources must be a list")
+    kws = row.get("recall_keywords")
+    if kws is not None and (
+        not isinstance(kws, list) or not all(isinstance(x, str) and x for x in kws)
+    ):
+        raise ValueError(f"pair {row.get('id')}: recall_keywords must be a list of strings")
+
+
+def content_fingerprint(pair: dict) -> str:
+    blob = f"{pair['prompt'].strip()}\n{pair['response'].strip()}".lower()
+    return hashlib.sha256(blob.encode()).hexdigest()
+
+
+def validate_pairs_quality(pairs: list[dict]) -> dict:
+    """JSONL hygiene: lengths, content dedup, topic coverage hooks for Gen-7 eval."""
+    fps: dict[str, str] = {}
+    topics: set[str] = set()
+    with_keywords = 0
+    for p in pairs:
+        if len(p["prompt"]) < MIN_PROMPT_CHARS:
+            raise ValueError(f"pair {p['id']}: prompt shorter than {MIN_PROMPT_CHARS}")
+        if len(p["response"]) < MIN_RESPONSE_CHARS:
+            raise ValueError(f"pair {p['id']}: response shorter than {MIN_RESPONSE_CHARS}")
+        fp = content_fingerprint(p)
+        if fp in fps:
+            raise ValueError(
+                f"duplicate content: {p['id']} matches {fps[fp]} (sha256 {fp[:12]})")
+        fps[fp] = p["id"]
+        topics.add(p["topic"])
+        if p.get("recall_keywords"):
+            with_keywords += 1
+    required_topics = {"m5-g17c-agx", "h18-dual-ane", "coreglass-spill-cliff"}
+    missing = required_topics - topics
+    if missing:
+        raise ValueError(f"corpus missing specialist topics: {sorted(missing)}")
+    return {
+        "pair_count": len(pairs),
+        "unique_fingerprints": len(fps),
+        "topics": sorted(topics),
+        "pairs_with_recall_keywords": with_keywords,
+    }
 
 
 def load_pairs(path: Path) -> list[dict]:
@@ -66,6 +108,7 @@ def load_pairs(path: Path) -> list[dict]:
     ids = [p["id"] for p in pairs]
     if len(ids) != len(set(ids)):
         raise ValueError("duplicate pair id in curated file")
+    validate_pairs_quality(pairs)
     return pairs
 
 

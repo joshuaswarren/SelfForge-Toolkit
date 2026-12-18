@@ -1,6 +1,6 @@
 # Apple Silicon specialist LoRA (M5/M6, Gen-6 Stage-1)
 
-Goal #14006: a curated hardware specialist adapter on top of
+Goal #14006 / Gen-7 gate #14189: a curated hardware specialist adapter on top of
 `joshuaswarren/SelfForge-35B-Gen6-Stage1`.
 
 ## What ships here
@@ -11,6 +11,7 @@ Goal #14006: a curated hardware specialist adapter on top of
 | `scripts/applesilicon_specialist_corpus.py` | Renders pairs to `train.jsonl` / `mlx/*.jsonl`, optional `--raw` from `build_applesilicon_corpus.py`, `--replay` for the Gen-6 30% floor |
 | `configs/selfforge-35b-gen6-m5m6-specialist-lora.yaml` | Training knobs for the second pass |
 | `scripts/build_applesilicon_corpus.py` | Commit/receipt harvest at a pinned git `--ref` (default `origin/main`) |
+| `scripts/applesilicon_gen7_eval.py` | Gen-7 keyword-recall fixture + validate/score/check for LoRA smoke |
 
 Curated pair `sources` cite public repos (`omarchy-mlx`, `omarchy-ane`, `mesa-1`,
 SelfForge-Toolkit) only — no private fleet paths or lane identifiers in training
@@ -33,6 +34,18 @@ python3 scripts/applesilicon_specialist_corpus.py \
 ```
 
 `report.json` carries `guard` from `sft_overfit_guard.check_corpus`.
+
+## Gen-7 eval harness
+
+```bash
+python3 scripts/applesilicon_gen7_eval.py validate
+python3 scripts/applesilicon_gen7_eval.py fixture --out /tmp/gen7-fixture.json
+# After base/adapter generations (pair_id + answer JSONL):
+python3 scripts/applesilicon_gen7_eval.py score-answers \
+  --fixture /tmp/gen7-fixture.json --answers /tmp/base.jsonl --out /tmp/base-score.json
+python3 scripts/applesilicon_gen7_eval.py check \
+  --baseline /tmp/base-score.json --candidate /tmp/lora-score.json
+```
 
 ## Train
 

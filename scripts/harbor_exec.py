@@ -245,8 +245,25 @@ def _run_namespaced(app: Path, tests: Path, logs: Path, cmd: list[str],
                 f"mount -o bind,ro {shlex.quote(pkg_dir)} "
                 f"{shlex.quote(str(root))}{dest}")
             extra_py.append(dest)
+    # Bundle verifier scripts call bare `python` -- expose the caller's
+    # interpreter dir (venv bin) so `python`/`pytest` resolve to the env
+    # that owns the bound site-packages.
+    # NOTE: do NOT resolve() -- a venv's python symlinks to the base
+    # interpreter, so resolving lands on /usr/bin (no bare `python`).
+    exe_dir = str(Path(sys.executable).parent)
+    if Path(exe_dir).is_dir():
+        binds.append(
+            f"mkdir -p {shlex.quote(str(root))}/venv-bin && "
+            f"mount -o bind,ro {shlex.quote(exe_dir)} "
+            f"{shlex.quote(str(root))}/venv-bin")
     binds += [
         f"mount --bind {shlex.quote(str(app))} {shlex.quote(str(root))}/app",
+        # Harbor bundles' test.sh/verifier cmds cd to the literal
+        # /workspace -- bind the same seeded app there or grading never
+        # sees the artifact (mount-at-/app-only silent-fail bug).
+        f"mkdir -p {shlex.quote(str(root))}/workspace && "
+        f"mount --bind {shlex.quote(str(app))} "
+        f"{shlex.quote(str(root))}/workspace",
         f"mount -o bind,ro {shlex.quote(str(tests))} "
         f"{shlex.quote(str(root))}/tests",
         f"mount --bind {shlex.quote(str(logs))} {shlex.quote(str(root))}/logs",
@@ -258,8 +275,8 @@ def _run_namespaced(app: Path, tests: Path, logs: Path, cmd: list[str],
         f"ulimit -t {timeout + 30} -v {mem_kb} -n 1024 2>/dev/null || true",
         "exec " + shlex.quote(CHROOT) + " " + shlex.quote(str(root))
         + " env -i "
-        "PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp "
-        + "PYTHONPATH=/app" + "".join(":" + d for d in extra_py) + " "
+        "PATH=/venv-bin:/usr/local/bin:/usr/bin:/bin HOME=/tmp "
+        + "PYTHONPATH=/workspace:/app" + "".join(":" + d for d in extra_py) + " "
         + "PYTHONDONTWRITEBYTECODE=1 "
         + "/bin/sh -c " + shlex.quote(
             "cd /app && exec " + " ".join(shlex.quote(c) for c in cmd)),
@@ -375,7 +392,30 @@ def harbor_verify(root, task: dict, response: str, *,
         (logs / "verifier").mkdir(parents=True)
 
         artifacts = extract_artifacts(response)
-        applied = apply_artifacts(app, artifacts, response)
+        stage = None
+        app_empty = not any(app.iterdir())
+        if docker and app_empty:
+            # No host-side workspace seed: the real workspace is the
+            # image's /workspace (Dockerfile clone at the pinned SHA).
+            # Defer artifact application to inside the container.
+            stage = work / "harbor_in"
+            stage.mkdir()
+            if artifacts["patch"]:
+                (stage / "patch.diff").write_text(artifacts["patch"])
+            for rel, code in artifacts["files"].items():
+                dest = stage / "files" / _safe_rel(rel)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(code if code.endswith("\n") else code + "\n")
+            (stage / "apply_and_run.sh").write_text(_APPLY_AND_RUN)
+            applied = {"applied": True, "mode": "defer-container"}
+        elif app_empty:
+            # No host seed AND no docker: the workspace lives inside an
+            # image we cannot run. A reward here would be fabricated.
+            raise UngradableTask(
+                "bundle has no environment/app seed and docker=False -- "
+                "nothing to apply artifacts against (run with docker)")
+        else:
+            applied = apply_artifacts(app, artifacts, response)
         if not applied["applied"]:
             # real harness outcome: artifact never materialized -> 0
             d = {"bundle": str(bundle), "kinds": kinds, "applied": applied}
@@ -389,13 +429,19 @@ def harbor_verify(root, task: dict, response: str, *,
 
         cmd, shape = _verifier_cmd(tests)
         if docker:
-            res = _run_docker(bundle, app, tests, logs, cmd, limits, timeout)
+            res = _run_docker(bundle, app, tests, logs, cmd, limits, timeout,
+                              stage=stage)
         else:
             if not namespaces_available():
                 raise UngradableTask(
                     "unshare -rm unavailable; run with docker=True or on a "
                     "host with user+mount namespaces")
             res = _run_namespaced(app, tests, logs, cmd, limits, timeout)
+
+        flag = logs / "verifier" / "applied.flag"
+        if flag.exists() and flag.read_text().strip() == "0":
+            applied = {"applied": False, "mode": "defer-container",
+                       "reason": "in-container apply failed"}
 
         reward_txt = _parse_reward_txt(logs)
         if shape == "pytest":
@@ -429,8 +475,36 @@ def harbor_verify(root, task: dict, response: str, *,
         shutil.rmtree(work, ignore_errors=True)
 
 
+_APPLY_AND_RUN = """#!/bin/bash
+# Apply staged artifacts into the image's /workspace, then run the verifier.
+cd /workspace || { echo 0.0 > /logs/verifier/reward.txt; exit 0; }
+applied=0
+if [ -f /harbor_in/patch.diff ]; then
+  # git first: candidate patches are git-diff format and slim images
+  # lack `patch`; git is guaranteed (the Dockerfile clones the repo).
+  if git apply --check /harbor_in/patch.diff >/dev/null 2>&1 \\
+     && git apply /harbor_in/patch.diff >/dev/null 2>&1; then applied=1
+  elif command -v patch >/dev/null 2>&1 \\
+     && patch -p1 -N --dry-run </harbor_in/patch.diff >/dev/null 2>&1 \\
+     && patch -p1 -N </harbor_in/patch.diff >/dev/null 2>&1; then applied=1
+  elif command -v patch >/dev/null 2>&1 \\
+     && patch -p0 -N </harbor_in/patch.diff >/dev/null 2>&1; then applied=1; fi
+fi
+if [ -d /harbor_in/files ] && [ -n "$(ls -A /harbor_in/files)" ]; then
+  cp -a /harbor_in/files/. /workspace/ && applied=1
+fi
+echo "$applied" > /logs/verifier/applied.flag
+if [ "$applied" != 1 ]; then
+  echo 0.0 > /logs/verifier/reward.txt
+  exit 0
+fi
+exec "$@"
+"""
+
+
 def _run_docker(bundle: Path, app: Path, tests: Path, logs: Path,
-                cmd: list[str], limits: dict, timeout: int) -> dict:
+                cmd: list[str], limits: dict, timeout: int,
+                stage: Path | None = None) -> dict:
     """Container run: build the bundle image once, run with --network none."""
     img = f"harbor-exec-{abs(hash(str(bundle))):x}"
     dockerfile = bundle / "environment" / "Dockerfile"
@@ -446,8 +520,21 @@ def _run_docker(bundle: Path, app: Path, tests: Path, logs: Path,
     run = ["docker", "run", "--rm", "--network", "none",
            "--memory", f"{limits['memory_mb']}m",
            *(["--cpus", str(limits["cpus"])] if limits.get("cpus") else []),
-           "-v", f"{app}:/app:rw", "-v", f"{tests}:/tests:ro",
-           "-v", f"{logs}:/logs:rw", "-w", "/app", img] + cmd
+           "-v", f"{tests}:/tests:ro",
+           "-v", f"{logs}:/logs:rw"]
+    if stage is not None:
+        # workspace lives in the image at /workspace; artifacts staged
+        # read-only, applied by apply_and_run.sh before the verifier.
+        run += ["-v", f"{stage}:/harbor_in:ro", "-w", "/workspace"]
+        cmd = ["/bin/bash", "/harbor_in/apply_and_run.sh", *cmd]
+    elif any(app.iterdir()):
+        # host-seeded workspace: bind at /workspace (bundle contract) AND
+        # /app (legacy cmds that hardcode it).
+        run += ["-v", f"{app}:/workspace:rw", "-v", f"{app}:/app:rw",
+                "-w", "/workspace"]
+    else:
+        run += ["-v", f"{app}:/app:rw", "-w", "/app"]
+    run += [img] + cmd
     try:
         r = subprocess.run(run, capture_output=True, text=True,
                            timeout=timeout + 60)

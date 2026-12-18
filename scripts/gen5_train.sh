@@ -45,6 +45,9 @@
 # in-train early-stop probes (token-acc cap + replay-drift canary). The
 # guard is on by default; Gen-5 run 5 without it scored canary 13/50 and
 # 0/240 OptBench wins on a zero-replay corpus.
+#
+# --min-replay-frac F: forwards F to the corpus gate's replay floor
+# (default 0.10). Gen-6 Stage-1 launches pass 0.30 (docs/gen6-recipe.md).
 set -euo pipefail
 
 # The CPU-fallback scan below reads what the caller typed; the parser shifts
@@ -64,6 +67,7 @@ TTSP_GATE_SET=0
 OVERFIT_GUARD=1
 TOKEN_ACC_CAP=""
 ACC_WINDOW=""
+MIN_REPLAY=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -79,6 +83,7 @@ while [ $# -gt 0 ]; do
     --no-overfit-guard) OVERFIT_GUARD=0; shift ;;
     --token-acc-cap) TOKEN_ACC_CAP=$2; shift 2 ;;
     --acc-cap-window) ACC_WINDOW=$2; shift 2 ;;
+    --min-replay-frac) MIN_REPLAY=$2; shift 2 ;;
     *) echo "gen5_train: unknown arg $1" >&2; exit 44 ;;
   esac
 done
@@ -121,7 +126,8 @@ detect_backend() {
 # in-process early-stop probes run inside train_qlora.py on the QLoRA path.
 NQG=""
 if [ "$OVERFIT_GUARD" = 1 ]; then
-  python3 "$HERE/sft_overfit_guard.py" check-corpus "$CORPUS" >&2 || {
+  python3 "$HERE/sft_overfit_guard.py" check-corpus "$CORPUS" \
+    ${MIN_REPLAY:+--min-replay-frac "$MIN_REPLAY"} >&2 || {
     echo "gen5_train: refusing - overfit guard rejected corpus $CORPUS" >&2
     exit 44; }
 else

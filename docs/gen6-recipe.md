@@ -31,6 +31,25 @@ receipt; `Gen6Config(require_ttsp_gate=True, ttsp_gate=...)` makes
 
 ## Stage 1 — replay-mixed SFT
 
+0. **Corpus build** — `scripts/gen6_dataset.py` assembles the corpus:
+
+   ```sh
+   python3 scripts/gen6_dataset.py --fineenvs fe_out/ \
+       --replay replay_pool.jsonl --out gen6_corpus/
+   ```
+
+   It reads the FineEnvs multi-harness records (same layout as
+   `gen5_dataset.py`), mixes `{"replay": true}`-tagged rows from the
+   coding/canary pool to `--replay-frac` (default 0.30, sized against the
+   whole corpus the guard scans — train + rl_prompts), and tags every row
+   with a `reasoning_effort` in the Matilda Quokka 1 convention
+   (`xhigh`/`low` merge that level's steering text into the leading
+   system block; `medium` emits none). Fresh rows default to `xhigh`,
+   replay rows to `medium`; `--effort-mix xhigh=0.5,medium=0.3,low=0.2`
+   spreads the fresh rows so all levels are taught. The build self-gates
+   with `sft_overfit_guard.check_corpus` (strict) and refuses with 44 on
+   a fail — a corpus on disk is a gated corpus.
+
 1. **Corpus gate** — before launch, the corpus must produce a PASS
    `corpus_gate` receipt:
 
@@ -113,11 +132,16 @@ top-16 targets). Independent of `rl_step` — same receipt discipline.
 # Stage-0 gate receipt must already exist (lab-w7Z TTSP pilot)
 python3 scripts/ttsp.py check-gate gate.json
 
+# 0. corpus build — replay-mixed, effort-tagged, self-gated (refuses 44 on fail)
+python3 scripts/gen6_dataset.py --fineenvs fe_out/ \
+    --replay replay_pool.jsonl --out gen6_corpus/
+
 # 1. corpus gate (refuses < 30% replay or banned-op rows)
 python3 scripts/gen6_recipe.py --corpus-gate gen6_corpus.jsonl
 
 # 2. Stage-1 SFT — guard flags pin the anti-forgetting posture
-./scripts/gen5_train.sh --corpus gen6_corpus.jsonl --token-acc-cap 0.95 ...
+./scripts/gen5_train.sh --corpus gen6_corpus/ --min-replay-frac 0.30 \
+    --token-acc-cap 0.95 ...
 #    (train_qlora.py --token-acc-cap 0.95 --replay-drift 0.25 in-process;
 #     sft_overfit_guard.py watch as the sidecar early-stop)
 

@@ -1,0 +1,135 @@
+"""Tests for scripts/loopres_recall_gate.py (Multi-Needle NTK-4k gate)."""
+import json
+import random
+import subprocess
+import sys
+from pathlib import Path
+
+
+sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
+import pytest
+
+torch = pytest.importorskip("torch")
+
+import loopres_recall_gate as lrg
+
+ROOT = Path(__file__).parent.parent
+
+
+def test_fixture_four_keys_ntk4k():
+    fix = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(1))
+    assert fix.ctx_len == lrg.NTK_4K_CTX
+    assert len(fix.needles) == 4
+    assert len(set(n.position for n in fix.needles)) == 4
+
+
+def test_perfect_lookup_scores_four_of_four():
+    fix = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(2))
+    scores = lrg.eval_fixture_with_lookup(
+        fix, lrg.perfect_table_from_fixture(fix), seed=2)
+    assert scores["hits"] == 4
+    assert scores["hit_rate"] == 1.0
+
+
+def test_regression_gate_passes_when_equal():
+    fix = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(9))
+    base = lrg.eval_fixture_with_lookup(
+        fix, lrg.perfect_table_from_fixture(fix), seed=9)
+    rec = lrg.recall_regression_gate(base, dict(base))
+    assert rec["ok"] is True
+
+
+
+
+def test_regression_gate_passes_identical_partial_hits():
+    fix = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(12))
+    lookup = lrg.perfect_table_from_fixture(fix)
+    labels = [n.label for n in fix.needles]
+    lookup[labels[-1]] = (lookup[labels[-1]] + 1) % 300
+    base = lrg.eval_fixture_with_lookup(fix, lookup, seed=12)
+    assert base["hits"] == 3
+    rec = lrg.recall_regression_gate(base, dict(base))
+    assert rec["ok"] is True
+    assert rec["regressions"] == []
+
+def test_regression_gate_fails_on_key_regression():
+    fix = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(10))
+    base = lrg.eval_fixture_with_lookup(
+        fix, lrg.perfect_table_from_fixture(fix), seed=10)
+    cand = dict(base)
+    cand["hits"] = 4
+    cand["hit_rate"] = 1.0
+    cand["per_key"] = {**{f"k{i}": True for i in range(3)}, "k3": False}
+    rec = lrg.recall_regression_gate(base, cand)
+    assert rec["ok"] is False
+    assert rec["candidate_hits"] == 3
+    assert rec["regressions"]
+
+
+def test_regression_gate_ignores_stale_hits_fields():
+    fix = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(13))
+    base = lrg.eval_fixture_with_lookup(
+        fix, lrg.perfect_table_from_fixture(fix), seed=13)
+    cand = dict(base)
+    cand["hits"] = 0
+    cand["hit_rate"] = 0.0
+    rec = lrg.recall_regression_gate(base, cand)
+    assert rec["ok"] is True
+    assert rec["candidate_hits"] == rec["baseline_hits"] == 4
+
+
+def test_regression_gate_rejects_per_key_set_mismatch():
+    fix = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(14))
+    base = lrg.eval_fixture_with_lookup(
+        fix, lrg.perfect_table_from_fixture(fix), seed=14)
+    cand = dict(base)
+    cand["per_key"] = {k: v for k, v in base["per_key"].items() if k != "k3"}
+    rec = lrg.recall_regression_gate(base, cand)
+    assert rec["ok"] is False
+    assert rec["key_sets_match"] is False
+    assert rec["regressions"][0]["reason"] == "key_set_mismatch"
+
+
+def test_cli_demo_json():
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "loopres_recall_gate.py"), "demo"],
+        cwd=ROOT, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(proc.stdout)
+    assert payload["perfect"]["hits"] == 4
+
+def test_regression_gate_rejects_mismatched_fixtures():
+    bfix = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(1))
+    cfix = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(2))
+    baseline = lrg.eval_fixture_with_lookup(
+        bfix, lrg.perfect_table_from_fixture(bfix), seed=1)
+    candidate = lrg.eval_fixture_with_lookup(
+        cfix, lrg.perfect_table_from_fixture(cfix), seed=2)
+    rec = lrg.recall_regression_gate(baseline, candidate)
+    assert rec["ok"] is False
+    assert rec["fixture_match"] is False
+    assert rec["fixture_mismatch"] is not None
+
+
+def test_score_payload_includes_fixture_identity():
+    fix = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(3))
+    s = lrg.eval_fixture_with_lookup(
+        fix, lrg.perfect_table_from_fixture(fix), seed=3)
+    assert s["schema"] == lrg.SCHEMA
+    assert s["ctx_len"] == lrg.NTK_4K_CTX
+    assert s["seed"] == 3
+    assert isinstance(s["fixture_hash"], str) and len(s["fixture_hash"]) == 64
+
+
+
+def test_probe_lt2_model_passes_seed_for_fixture_identity():
+    fix = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(11))
+
+    class Tiny(torch.nn.Module):
+        def forward(self, toks):
+            b, seq = toks.shape
+            return torch.zeros(b, seq, 300)
+
+    scores = lrg.probe_lt2_model(Tiny(), fix, seed=11)
+    assert scores["seed"] == 11
+    assert scores["fixture_hash"] == lrg.fixture_content_hash(fix, seed=11)

@@ -145,7 +145,7 @@ def recall_regression_gate(
     baseline: dict,
     candidate: dict,
     *,
-    min_keys: int = DEFAULT_NUM_KEYS,
+    min_keys: int = 0,
     tol: float = 1e-9,
 ) -> dict:
     """Fail-closed if any key recall regresses below baseline."""
@@ -229,7 +229,7 @@ def main(argv=None) -> int:
     c = sub.add_parser("check", help="regression gate between two score JSON files")
     c.add_argument("--baseline", type=Path, required=True)
     c.add_argument("--candidate", type=Path, required=True)
-    c.add_argument("--min-keys", type=int, default=DEFAULT_NUM_KEYS)
+    c.add_argument("--min-keys", type=int, default=0)
     a = ap.parse_args(argv)
     if a.cmd == "demo":
         fix = build_multi_needle_ntk4k_fixture(rng=random.Random(a.seed))

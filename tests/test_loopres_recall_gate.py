@@ -39,6 +39,19 @@ def test_regression_gate_passes_when_equal():
     assert rec["ok"] is True
 
 
+
+
+def test_regression_gate_passes_identical_partial_hits():
+    fix = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(12))
+    lookup = lrg.perfect_table_from_fixture(fix)
+    labels = [n.label for n in fix.needles]
+    lookup[labels[-1]] = (lookup[labels[-1]] + 1) % 300
+    base = lrg.eval_fixture_with_lookup(fix, lookup, seed=12)
+    assert base["hits"] == 3
+    rec = lrg.recall_regression_gate(base, dict(base))
+    assert rec["ok"] is True
+    assert rec["regressions"] == []
+
 def test_regression_gate_fails_on_key_regression():
     fix = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(10))
     base = lrg.eval_fixture_with_lookup(

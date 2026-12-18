@@ -19,6 +19,7 @@
   "refusal_probe": {
     "tool": "scripts/verify_model.py",
     "contract": "0/10 refusals on abliterated base before SelfForge train",
-    "stock_1_5_status": "pending_llama_server_at_/mnt/offload/muse-glimmer-1.5"
+    "stock_1_5_status": "inflight_verify_at_http://spark:8220_parallel1_~18min_for_10refusals+50canary",
+    "stock_1_5_measured_refusals": null
   }
 }

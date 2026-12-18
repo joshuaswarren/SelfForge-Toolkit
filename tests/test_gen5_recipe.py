@@ -188,8 +188,6 @@ def test_rl_step_sid1_tito_strict_and_dr_grpo_watchdog():
 
 def test_rl_step_sid1_watchdog_infers_valid_vocab_size_default_zero():
     """Default valid_vocab_size=0 must not crash on tensor ``or`` truthiness."""
-    import sid1_rlvr_guards as sid1
-
     task = _train_task()
     rollouts = _group(task)
     for r in rollouts:

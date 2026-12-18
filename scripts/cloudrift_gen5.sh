@@ -122,6 +122,23 @@ fi
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 [ -f "$HERE/cloudrift_vm_run.sh" ] || die "scripts/cloudrift_vm_run.sh missing"
+# The VM-side runner must come from the pinned ref — pushing the sibling file
+# means a stale local checkout silently runs an old orchestrator (Gen-5 run5
+# lost the adapter-early-upload safeguard this way). Fall back loudly.
+VM_RUN_FILE=$(mktemp /tmp/sf-vmrun.XXXXXX.sh)
+VM_RUN_SRC=""
+# Refresh the tracking ref when REF names a branch — local branches and local
+# `main` are routinely stale (a bare `main` here resolved 30 lines behind).
+git -C "$HERE/.." fetch -q origin \
+  "+refs/heads/$REF:refs/remotes/origin/$REF" 2>/dev/null || true
+for r in "origin/$REF" "$REF"; do
+  if git -C "$HERE/.." show "$r:scripts/cloudrift_vm_run.sh" >"$VM_RUN_FILE" 2>/dev/null \
+     && [ -s "$VM_RUN_FILE" ]; then VM_RUN_SRC="ref $r"; break; fi
+done
+if [ -z "$VM_RUN_SRC" ]; then
+  cp "$HERE/cloudrift_vm_run.sh" "$VM_RUN_FILE"
+  VM_RUN_SRC="LOCAL $HERE (ref $REF not resolvable — possible skew!)"
+fi
 NAME=${NAME:-$TAG-$(date -u +%m%d-%H%M)}
 
 # --- pick instance type ------------------------------------------------------
@@ -201,8 +218,10 @@ ENV_FILE=$(mktemp)
 } > "$ENV_FILE"
 "$RIFT" instance ssh "$INSTANCE_ID" -- 'cat > /tmp/sf-env.sh' < "$ENV_FILE"
 rm -f "$ENV_FILE"
+log "vm_run.sh source: $VM_RUN_SRC sha256=$(sha256sum "$VM_RUN_FILE" | cut -c1-16)"
 "$RIFT" instance ssh "$INSTANCE_ID" -- 'cat > /tmp/sf-run.sh && chmod +x /tmp/sf-run.sh' \
-  < "$HERE/cloudrift_vm_run.sh"
+  < "$VM_RUN_FILE"
+rm -f "$VM_RUN_FILE"
 
 # --- run ------------------------------------------------------------------------
 mkdir -p "$LOCAL_OUT"

@@ -42,7 +42,7 @@ import invariant_parity as ip         # noqa: E402
 import lt2                            # noqa: E402
 import maple_ladir as ml              # noqa: E402
 from gen6_recipe import (Gen6Config, LatentRollout, TextRollout,  # noqa: E402
-                         rl_step)
+                         drafter_step, rl_step)
 from speedup_coverage_reward import Grade  # noqa: E402
 
 SCHEMA = "gen6-rl-dryrun/1"
@@ -338,7 +338,7 @@ def main(argv=None) -> int:
                 scores = torch.rand(N_LAT, K_POS, K_POS, generator=gen)
                 dag = ml.extract_dag(scores)
                 order = ml.sample_reveal_order(dag, generator=gen)
-                x0 = torch.stack([l.logp_new for l in group]
+                x0 = torch.stack([rollout.logp_new for rollout in group]
                                  ).unsqueeze(-1).expand(-1, -1, maple_dim)
                 ctx = torch.ones(N_LAT, K_POS)
                 loss = ml.maple_ladir_elbo(
@@ -359,8 +359,7 @@ def main(argv=None) -> int:
                     _student_logits, prefix, cfg.crossdlm_cfg.block_size,
                     cfg.crossdlm_cfg.reveal_threshold)
                 s_logits = [_student_logits(s) for s in states]
-                d = g6.drafter_step(states, s_logits, cdlm_teacher, cfg,
-                                    gen)
+                d = drafter_step(states, s_logits, cdlm_teacher, cfg, gen)
                 if not d["ok"] or not (
                         d["losses"]["total"] ==
                         d["losses"]["total"]):

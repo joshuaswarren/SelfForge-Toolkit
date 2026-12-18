@@ -1,0 +1,51 @@
+"""LT2 benchmark harness: forward+backward latency vs loop count.
+
+Parameters stay constant across loop counts (weight tying); only compute scales.
+Usage: python scripts/lt2_bench.py [--device cpu] [--loops 1,2,4,8,16] [--iters 20]
+"""
+import argparse
+import statistics
+import time
+
+import torch
+
+from lt2 import LoopedTransformerHybrid
+
+
+def bench_loop_count(n_loops, device, iters, warmup,
+                     batch=8, seq_len=128, vocab=1000, d_model=256, n_heads=4):
+    torch.manual_seed(0)
+    model = LoopedTransformerHybrid(vocab, d_model, n_heads, n_loops).to(device)
+    tokens = torch.randint(0, vocab, (batch, seq_len), device=device)
+    params = sum(p.numel() for p in model.parameters())
+    times = []
+    for i in range(warmup + iters):
+        if device.startswith("cuda"):
+            torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        logits = model(tokens)
+        logits.float().pow(2).mean().backward()
+        model.zero_grad(set_to_none=True)
+        if device.startswith("cuda"):
+            torch.cuda.synchronize()
+        if i >= warmup:
+            times.append((time.perf_counter() - t0) * 1000)
+    return params, statistics.median(times)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="LT2 latency vs loop count")
+    ap.add_argument("--device", default="cpu")
+    ap.add_argument("--loops", default="1,2,4,8,16")
+    ap.add_argument("--iters", type=int, default=20)
+    ap.add_argument("--warmup", type=int, default=3)
+    args = ap.parse_args()
+
+    print(f"{'loops':>5} {'params':>12} {'fwd+bwd ms (median)':>20}")
+    for n_loops in (int(s) for s in args.loops.split(",")):
+        params, ms = bench_loop_count(n_loops, args.device, args.iters, args.warmup)
+        print(f"{n_loops:>5} {params:>12,} {ms:>20.1f}")
+
+
+if __name__ == "__main__":
+    main()

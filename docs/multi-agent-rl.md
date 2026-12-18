@@ -28,14 +28,21 @@ Two notes on CoMO:
 - The paper's default is ω = δ = 1. Here `delta` defaults to 0 ("zero-decode CoMO"), because δ > 0 needs an extra board-free answer per agent, which the paper measured at 1.56× decoded training tokens. Zero-decode kept most of the gain in the paper's Table 2.
 - Training CoMO needs tasks split into disjoint partial inputs, one per agent. None of the FineEnvs sources loaded by `scripts/fineenvs.py` are split that way. A Gen-5 CoMO run needs a partitioned task family, such as the paper's word counting, LongMemEval or GraphWalks shards.
 
+
+## Hydra Flash extensions (#14082)
+
+``scripts/hydra_flash.py`` adds MoE routing replay (tape + replay mask), top-k score
+centering at *k=32* via ``hydra_topk_score_centering_loss`` (rollouts must still
+record sampler top-k logprobs), turn-level credit with a balanced anti-cheat
+verifier, and critical-path latency shaping. Unit tests in
+``tests/test_hydra_flash.py``; operator notes in ``docs/hydra-flash-training.md``.
+
 ## Not ported, and why
 
 | Pattern | Why it is not here |
 |---|---|
-| Top-k score centering (k = 32) | Needs the sampler's top-k distribution at every position. Our samplers, and the FineEnvs rollouts, record only the sampled token's log-prob. |
 | Async sampler/learner, G + S spare attempts, straggler cancellation, scheduler simulator | Infrastructure for a streaming learner. The toolkit trains from recorded groups. |
 | Staleness mask (drop tokens more than 4 updates old) | A one-line mask once a trainer records the policy version per token. No trainer here does yet. |
-| MoE routing replay | An inference-engine feature (record and replay chosen experts), not a loss term. |
 | Code Mode harness, message board (`send_message` / `wait_messages`), virtual compaction | Use the Apache-2.0 harness as is: `cargo install --locked --git https://github.com/perplexityai/hydra.git hydra-harness`. One lesson applies to any harness that compacts: return the summary as the result of a virtual `compact_conversation` tool call, not as text after the task. Hydra measured about +4 points on WANDR from that change. |
 | Agentic citation grader (live web or offline sandbox) | Needs an LLM grader and web access. Only the cell-scoring rule is a pure function (`groundedness_reward`). |
 | Exclude the whole team attempt when any peer hits an infrastructure failure | A filter in the trainer's rollout collection: drop the team row before grouping. |

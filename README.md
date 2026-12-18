@@ -235,6 +235,12 @@ SF_EXTRA_CMD='bash scripts/gen5_rl.sh' scripts/cloudrift_gen5.sh ...
   two-scalar LM-head normalization that starts as plain softmax and never
   changes token ranking. llama.cpp does not apply it, so a GGUF samples
   from plain softmax
+- `scripts/moe_soup.py`, `scripts/moe_combine.py`, `scripts/moe_topk_ablate.py`:
+  three PreTrainBench-derived MoE helpers. A `0.80 HQ + 0.20 Broad` WSD
+  checkpoint soup with a strict held-out BPB gate; a stable-argsort +
+  scatter + fixed-axis-sum combine so a token's bits do not depend on its
+  batch; and a train-k=3 / infer-k=4 `top_k` ablation. CPU tests only, no
+  GPU measurement; see `docs/moe-souping-determinism.md` for the limits
 - `scripts/export_gguf.sh` — merged → Q4_K_M GGUF (gates included)
 - `tests/` — pytest suite covering DPG, GSQ-RCO quantization, whole-program
   speedup-coverage grading, ArtRL + RSI-Audit, DPG A/B eval, and GGUF

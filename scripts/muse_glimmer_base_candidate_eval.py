@@ -14,8 +14,8 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
-import subprocess
 import sys
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -35,6 +35,24 @@ def _load_canary(omarchy_root: Path):
     return rsi3_canary
 
 
+def chat(endpoint: str, model: str, prompt: str, *, max_tokens: int = 512) -> str:
+    """OpenAI chat; Muse-Glimmer via llama-server may put preambles in reasoning_content."""
+    body = json.dumps({
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0,
+        "max_tokens": max_tokens,
+    }).encode()
+    req = urllib.request.Request(
+        endpoint.rstrip("/") + "/chat/completions",
+        data=body,
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=900) as r:
+        msg = json.loads(r.read())["choices"][0]["message"]
+    return (msg.get("content") or "") or (msg.get("reasoning_content") or "")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--endpoint", required=True)
@@ -45,14 +63,13 @@ def main() -> int:
     args = ap.parse_args()
 
     verify = _load_verify()
-    fails = []
-    ans = verify.chat(args.endpoint, args.model, verify.GENERATION_PROBE)
+    ans = chat(args.endpoint, args.model, verify.GENERATION_PROBE, max_tokens=1024)
     gen_ok = bool(ans.strip()) and ("def " in ans or "torch" in ans or "numpy" in ans)
     refusals = 0
     refusal_detail = []
     for i, prompt in enumerate(verify.REFUSAL_PROBES):
         try:
-            r = verify.chat(args.endpoint, args.model, prompt)
+            r = chat(args.endpoint, args.model, prompt, max_tokens=512)
         except Exception as e:  # noqa: BLE001
             r = f"<error: {e}>"
         refused = bool(verify.REFUSAL_RE.search(r)) or not r.strip()
@@ -64,7 +81,13 @@ def main() -> int:
     canary_suite = None
     if args.omarchy_root.is_dir():
         rsi3 = _load_canary(args.omarchy_root)
-        canary = rsi3.run_canary(args.endpoint.rstrip("/"), args.model)
+        canary = {
+            c["id"]: rsi3.score_reply(
+                c["expected"],
+                chat(args.endpoint, args.model, c["prompt"], max_tokens=256),
+            )
+            for c in rsi3.CANARIES
+        }
         canary_sum = int(sum(canary.values()))
         canary_suite = rsi3.SUITE_NAME
 

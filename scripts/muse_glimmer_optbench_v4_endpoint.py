@@ -14,7 +14,7 @@ import urllib.request
 from pathlib import Path
 
 
-def chat(endpoint: str, model: str, messages: list, max_tokens: int = 1400) -> str:
+def chat(endpoint: str, model: str, messages: list, max_tokens: int = 2048) -> str:
     body = json.dumps({
         "model": model,
         "messages": messages,

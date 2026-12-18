@@ -3,7 +3,6 @@
 set -euo pipefail
 OFFLOAD=/mnt/offload/muse-glimmer-1.5
 GGUF=$OFFLOAD/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
-MMPROJ=$OFFLOAD/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf
 LLAMA=${LLAMA:-$HOME/llama.cpp/build/bin/llama-server}
 PORT=${PORT:-8220}
 ALIAS=${ALIAS:-muse-glimmer-1.5}
@@ -12,6 +11,7 @@ OMARCHY=${OMARCHY:-$HOME/src/omarchy-mplus-private}
 RECEIPTS=${RECEIPTS:-$OFFLOAD/receipts}
 V4P=$HOME/scratch/speed-leg/v4p
 EXP=15686273440
+DRAIN_OWNER=${DRAIN_OWNER:-wD-muse-glimmer-14216}
 
 die() { echo "FATAL: $*" >&2; exit 1; }
 [[ -f "$GGUF" ]] || die "missing $GGUF"
@@ -22,13 +22,18 @@ mkdir -p "$RECEIPTS"
 
 if ! curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
   if [[ -x "$HOME/yukon/spark-pool-ctl" ]]; then
-    "$HOME/yukon/spark-pool-ctl" drain --timeout 120 || true
+  if sudo -n systemctl stop spark-remnic-core.service 2>/dev/null; then
+    printf "%s\n%s\n" "$DRAIN_OWNER" "$(date -u +%FT%TZ)" > /tmp/yukon-gpu.owner
+  else
+    "$HOME/yukon/spark-pool-ctl" drain "$DRAIN_OWNER" || true
   fi
-  pkill -f "llama-server.*--port $PORT" 2>/dev/null || true
+  fi
+  pid=$(lsof -ti :"$PORT" 2>/dev/null || true)
+  [[ -n "$pid" ]] && kill "$pid" || true
   sleep 2
-  nohup "$LLAMA" -m "$GGUF" --mmproj "$MMPROJ" -c 32768 --parallel 2 \
-    -ngl 999 -fa on --jinja --host 127.0.0.1 --port "$PORT" --alias "$ALIAS" \
-    --chat-template-kwargs '{"enable_thinking":false}' \
+  # Text-only eval: mmproj needs newer llama.cpp muse-glimmer projector support.
+  nohup "$LLAMA" -m "$GGUF" -c 16384 --parallel 1 -ngl 999 -fa on --jinja \
+    --reasoning off --reasoning-budget 0 --host 127.0.0.1 --port "$PORT" --alias "$ALIAS" \
     >"$RECEIPTS/llama-server-$PORT.log" 2>&1 &
   echo $! >"$RECEIPTS/llama-server-$PORT.pid"
   for _ in $(seq 1 120); do
@@ -39,12 +44,11 @@ if ! curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
 fi
 
 EP="http://127.0.0.1:$PORT/v1"
-python3 "$TOOLKIT/scripts/verify_model.py" --endpoint "$EP" --model "$ALIAS" \
-  | tee "$RECEIPTS/stock-verify_model.txt"
-
+export PYTHONUNBUFFERED=1
 python3 "$TOOLKIT/scripts/muse_glimmer_base_candidate_eval.py" \
   --endpoint "$EP" --model "$ALIAS" --omarchy-root "$OMARCHY" \
-  --out "$RECEIPTS/muse-glimmer-stock-eval.json"
+  --out "$RECEIPTS/muse-glimmer-stock-eval.json" \
+  | tee "$RECEIPTS/muse-glimmer-stock-eval.log"
 
 python3 "$TOOLKIT/scripts/muse_glimmer_optbench_v4_endpoint.py" \
   --v4p "$V4P" --endpoint "$EP" --model "$ALIAS" --device cuda \

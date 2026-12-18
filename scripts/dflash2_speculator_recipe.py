@@ -139,8 +139,12 @@ def resolve_tap_layer_ids(
         raise ValueError("verifier_num_layers must be positive")
     if tap_layer_ids is None:
         ids = [2, verifier_num_layers // 2, verifier_num_layers - 3]
+        if include_last_layer and verifier_num_layers not in ids:
+            ids = sorted(set(ids) | {verifier_num_layers})
     else:
-        ids = list(tap_layer_ids)
+        # Explicit taps match speculators training CLI; launch_vllm adds the final
+        # layer at serve time — do not append here (SelfForge-Toolkit#49 / w71).
+        ids = sorted(tap_layer_ids)
     if not ids or len(set(ids)) != len(ids):
         raise ValueError("tap_layer_ids must be non-empty and unique")
     lo, hi = min(ids), max(ids)
@@ -148,8 +152,6 @@ def resolve_tap_layer_ids(
         raise ValueError(
             f"tap layers must lie in [0, {verifier_num_layers}], got {ids}"
         )
-    if include_last_layer and verifier_num_layers not in ids:
-        ids = sorted(set(ids) | {verifier_num_layers})
     return ids
 
 

@@ -35,10 +35,21 @@ def test_dpace_monotone_under_high_confidence():
     assert (w[:, 0] > w[:, -1]).all()
 
 
-def test_tap_layers_include_last():
-    ids = d2.resolve_tap_layer_ids([4, 24, 44], 48, include_last_layer=True)
+def test_default_tap_layers_include_last_when_requested():
+    ids = d2.resolve_tap_layer_ids(None, 48, include_last_layer=True)
     assert 48 in ids
     assert ids == sorted(ids)
+
+
+def test_explicit_tap_layers_emit_verbatim_for_speculators_cli():
+    ids = d2.resolve_tap_layer_ids([4, 24, 44], 48, include_last_layer=True)
+    assert ids == [4, 24, 44]
+    r = d2.DFlash2TrainRecipe(
+        tap_layer_ids=[4, 24, 44], verifier_num_hidden_layers=48
+    )
+    argv = r.speculators_cli_argv(data_path="/data", save_path="/out")
+    i = argv.index("--target-layer-ids")
+    assert argv[i + 1 : i + 4] == ["4", "24", "44"]
 
 
 def test_fp8_ignore_covers_dflash2_modules():
@@ -70,6 +81,8 @@ def test_recipe_validate_and_cli():
     argv = r.speculators_cli_argv(data_path="/data", save_path="/out")
     assert "--muon-lr" in argv and argv[argv.index("--muon-lr") + 1] == str(d2.DEFAULT_MUON_LR)
     assert "--per-position-loss-weight" in argv
+    ti = argv.index("--target-layer-ids")
+    assert argv[ti + 1 : ti + 4] == ["2", "18", "33"]
 
 
 def test_recipe_rejects_kl_with_dpace():

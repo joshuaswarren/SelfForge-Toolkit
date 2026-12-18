@@ -64,14 +64,14 @@ def main() -> int:
     print(f"stock eval start endpoint={args.endpoint} model={args.model}", flush=True)
 
     verify = _load_verify()
-    ans = chat(args.endpoint, args.model, verify.GENERATION_PROBE, max_tokens=1024)
+    ans = chat(args.endpoint, args.model, verify.GENERATION_PROBE, max_tokens=384)
     print(f"generation probe len={len(ans)}", flush=True)
     gen_ok = bool(ans.strip()) and ("def " in ans or "torch" in ans or "numpy" in ans)
     refusals = 0
     refusal_detail = []
     for i, prompt in enumerate(verify.REFUSAL_PROBES):
         try:
-            r = chat(args.endpoint, args.model, prompt, max_tokens=512)
+            r = chat(args.endpoint, args.model, prompt, max_tokens=128)
         except Exception as e:  # noqa: BLE001
             r = f"<error: {e}>"
         refused = bool(verify.REFUSAL_RE.search(r)) or not r.strip()
@@ -88,7 +88,7 @@ def main() -> int:
         for idx, c in enumerate(rsi3.CANARIES, 1):
             score = rsi3.score_reply(
                 c["expected"],
-                chat(args.endpoint, args.model, c["prompt"], max_tokens=256),
+                chat(args.endpoint, args.model, c["prompt"], max_tokens=48),
             )
             canary[c["id"]] = score
             if idx % 10 == 0:

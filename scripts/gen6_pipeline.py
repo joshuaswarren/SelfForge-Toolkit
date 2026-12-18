@@ -282,6 +282,12 @@ def build_plan(a) -> list[dict]:
               f"{ctx['corpus']}/rl_prompts.jsonl --ttsp-gate {ctx['gate']}")
         if a.harbor_root:
             s2 += f" --grader harbor --harbor-root {ctx['harbor_root']}"
+        if a.stage2_lt2:
+            s2 += " --lt2"
+        if a.stage2_maple:
+            s2 += " --maple"
+        if a.stage2_crossdlm:
+            s2 += " --crossdlm"
     steps.append({"name": "stage2_rl", "kind": "exec", "cmd": s2})
 
     steps.append({"name": "merged_check", "kind": "check",
@@ -421,6 +427,17 @@ def main(argv=None) -> int:
     # step overrides
     ap.add_argument("--stage1-cmd", default="")
     ap.add_argument("--stage2-cmd", default="")
+    ap.add_argument("--stage2-lt2", action=argparse.BooleanOptionalAction,
+                    default=True,
+                    help="default stage2: LT2 looped student rollout "
+                         "logits (--stage2-cmd ignores these)")
+    ap.add_argument("--stage2-maple",
+                    action=argparse.BooleanOptionalAction, default=True,
+                    help="default stage2: MAPLE+Uni-LaDiR reveal-order "
+                         "ELBO leg")
+    ap.add_argument("--stage2-crossdlm",
+                    action=argparse.BooleanOptionalAction, default=True,
+                    help="default stage2: CrossDLM drafter leg")
     ap.add_argument("--step-timeout", type=int, default=48 * 3600)
     ap.add_argument("--force", action="store_true",
                     help="re-run steps with ok receipts")

@@ -36,10 +36,13 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import artrl_rewriter as artrl        # noqa: E402
+import crossdlm                       # noqa: E402
 import gen5_rl_dryrun as g5dr         # noqa: E402  launch guard
 import invariant_parity as ip         # noqa: E402
+import lt2                            # noqa: E402
+import maple_ladir as ml              # noqa: E402
 from gen6_recipe import (Gen6Config, LatentRollout, TextRollout,  # noqa: E402
-                         rl_step)
+                         drafter_step, rl_step)
 from speedup_coverage_reward import Grade  # noqa: E402
 
 SCHEMA = "gen6-rl-dryrun/1"
@@ -108,20 +111,30 @@ def stub_verify(task: dict, response: str) -> float:
 
 
 def make_latent_group(task: dict, gen: torch.Generator,
-                      *, bitwise: bool = True) -> list[LatentRollout]:
+                      *, bitwise: bool = True,
+                      student: torch.nn.Module | None = None
+                      ) -> list[LatentRollout]:
     """Synthetic N x M group: invariant audit sees rollout logits ==
-    train_logits exactly (bitwise), logp pairs non-degenerate."""
+    train_logits exactly (bitwise), logp pairs non-degenerate. When
+    ``student`` (the LT2 hybrid) is given, rollout logits are its real
+    forward pass over the sampled labels instead of noise -- the looped
+    core executes inside the live rl_step + invariant-audit path."""
     latents = []
     for _ in range(N_LAT):
         texts = []
         for _ in range(M_TXT):
-            logits = torch.randn(T_SEQ, V_VOC, generator=gen)
+            labels = torch.randint(0, V_VOC, (T_SEQ,), generator=gen)
+            if student is not None:
+                with torch.no_grad():
+                    logits = student(labels.unsqueeze(0)).squeeze(0)
+            else:
+                logits = torch.randn(T_SEQ, V_VOC, generator=gen)
             texts.append(TextRollout(
                 response="ans",
                 logp_new=torch.randn(L_TOK, generator=gen),
                 logp_old=torch.randn(L_TOK, generator=gen),
                 logits=logits,
-                labels=torch.randint(0, V_VOC, (T_SEQ,), generator=gen),
+                labels=labels,
                 train_logits=logits.clone() if bitwise else
                 logits + 1e-6))
         latents.append(LatentRollout(
@@ -174,6 +187,31 @@ def main(argv=None) -> int:
                     help="per-task verifier seconds for --grader harbor")
     ap.add_argument("--harbor-docker", action="store_true",
                     help="grade inside docker instead of the userns sandbox")
+    # ICLR-2027 module legs wired into the live Stage-2 path. nfcot knobs
+    # land on Gen6Config and execute inside rl_step; --lt2 swaps rollout
+    # logits for real LoopedTransformerHybrid forward passes; --maple runs
+    # the reveal-order + Uni-LaDiR ELBO per group; --crossdlm runs
+    # gen6_recipe.drafter_step on on-policy denoising states (LT2 is the
+    # student_fn when enabled).
+    ap.add_argument("--ladi-alpha", type=float,
+                    help="nfcot.ladi_joint_loss text-leg weight")
+    ap.add_argument("--ladi-eps-z", type=float,
+                    help="nfcot latent-leg PPO clip")
+    ap.add_argument("--ladi-eps-x-low", type=float,
+                    help="nfcot text-leg clip floor")
+    ap.add_argument("--ladi-eps-x-high", type=float,
+                    help="nfcot text-leg clip ceiling")
+    ap.add_argument("--gamma-max", type=float,
+                    help="repulsive-KDE rollout guidance cap")
+    ap.add_argument("--lt2", action="store_true",
+                    help="LT2 looped transformer produces rollout logits")
+    ap.add_argument("--lt2-loops", type=int, default=4)
+    ap.add_argument("--lt2-d-model", type=int, default=32)
+    ap.add_argument("--maple", action="store_true",
+                    help="MAPLE+Uni-LaDiR reveal-order/ELBO leg per group")
+    crossdlm.add_crossdlm_args(ap)
+    ap.add_argument("--report", type=Path,
+                    help="write the JSON report to this path as well")
     a = ap.parse_args(argv)
 
     fails = []
@@ -195,6 +233,12 @@ def main(argv=None) -> int:
     # Stage-1 gate receipts: the real corpus verdict when supplied, else a
     # synthetic PASS so the wiring is exercised standalone.
     cfg = Gen6Config()
+    for k in ("ladi_alpha", "ladi_eps_z", "ladi_eps_x_low",
+              "ladi_eps_x_high", "gamma_max"):
+        v = getattr(a, k, None)
+        if v is not None:
+            setattr(cfg, k, v)
+    cfg.crossdlm_cfg = crossdlm.config_from_args(a)
     if a.corpus_report:
         rep = json.loads(a.corpus_report.read_text())
         cfg.corpus_receipt = rep.get("guard") or {
@@ -228,12 +272,52 @@ def main(argv=None) -> int:
               f"(root={a.harbor_root}, docker={a.harbor_docker})")
 
     gen = torch.Generator().manual_seed(Gen6Config().seed)
+
+    # LT2 student: one shared looped hybrid. --lt2 routes its forward pass
+    # into every rollout group (rl_step + the bitwise audit see its real
+    # logits); --crossdlm uses it as the on-policy denoising student.
+    lt2_student = None
+    if a.lt2 or a.crossdlm:
+        torch.manual_seed(Gen6Config().seed + 1)
+        lt2_student = lt2.LoopedTransformerHybrid(
+            vocab_size=V_VOC, d_model=a.lt2_d_model, n_heads=4,
+            n_loops=a.lt2_loops, max_len=T_SEQ).eval()
+        print(f"[dryrun] LT2 student: d={a.lt2_d_model} "
+              f"loops={a.lt2_loops} "
+              f"({'rollout logits' if a.lt2 else 'drafter only'})")
+
+    # CrossDLM teacher: frozen toy causal teacher (same shape the
+    # crossdlm demo uses); the leg is a config+execution smoke of
+    # gen6_recipe.drafter_step, not a quality grade.
+    cdlm_teacher = (crossdlm._ToyTeacher(V_VOC, a.lt2_d_model, seed=2).eval()
+                    if a.crossdlm else None)
+
+    # MAPLE leg model: Uni-LaDiR denoiser over K_POS-length latent chains
+    # (dim 16 keeps the 4-head attention shape the module defaults to).
+    maple_dim = 16
+    maple_model = None
+    if a.maple:
+        torch.manual_seed(Gen6Config().seed + 2)
+        maple_model = ml.MapleLaDiR({"latent": maple_dim}, dim=maple_dim,
+                                    ctx_dim=K_POS).eval()
+
+    def _student_logits(state: crossdlm.BlockState) -> torch.Tensor:
+        """LT2's logits over the state: prefix + block tokens -> last L
+        rows. Runs inside collect_denoising_states, so the LT2 core
+        drives the on-policy reveal path the drafter distils."""
+        ids = torch.cat([state.prefix_ids, state.visible_tokens])
+        with torch.no_grad():
+            out = lt2_student(ids.unsqueeze(0)).squeeze(0)
+        return out[state.prefix_ids.numel():]
+
     stepped, refused, ungradable = 0, 0, 0
     per_family = Counter()
+    mod = {"lt2_rollouts": 0, "maple": [], "crossdlm": []}
     for task in tasks:
         try:
-            rec = rl_step(task, make_latent_group(task, gen), cfg,
-                          verify=verify_fn)
+            group = make_latent_group(
+                task, gen, student=lt2_student if a.lt2 else None)
+            rec = rl_step(task, group, cfg, verify=verify_fn)
         except Exception as e:
             if he is not None and isinstance(e, he.UngradableTask):
                 ungradable += 1
@@ -247,10 +331,64 @@ def main(argv=None) -> int:
             continue
         if not rec["invariant_kernel"]["bitwise"]:
             fails.append(f"{task['task_id']}: invariant audit not bitwise")
+        if a.lt2:
+            mod["lt2_rollouts"] += N_LAT * M_TXT
+        if maple_model is not None:
+            try:
+                scores = torch.rand(N_LAT, K_POS, K_POS, generator=gen)
+                dag = ml.extract_dag(scores)
+                order = ml.sample_reveal_order(dag, generator=gen)
+                x0 = torch.stack([rollout.logp_new for rollout in group]
+                                 ).unsqueeze(-1).expand(-1, -1, maple_dim)
+                ctx = torch.ones(N_LAT, K_POS)
+                loss = ml.maple_ladir_elbo(
+                    maple_model, dag, order, x0, ctx)
+                viol = int(ml.dag_violations(dag, order).sum())
+                if not torch.isfinite(loss).all():
+                    fails.append(f"{task['task_id']}: maple elbo "
+                                 f"non-finite")
+                mod["maple"].append(
+                    {"task": task["task_id"], "elbo": loss.tolist(),
+                     "violations": viol})
+            except Exception as e:
+                fails.append(f"{task['task_id']}: maple leg: {e}")
+        if cdlm_teacher is not None:
+            try:
+                prefix = torch.randint(0, V_VOC, (3,), generator=gen)
+                states = crossdlm.collect_denoising_states(
+                    _student_logits, prefix, cfg.crossdlm_cfg.block_size,
+                    cfg.crossdlm_cfg.reveal_threshold)
+                s_logits = [_student_logits(s) for s in states]
+                d = drafter_step(states, s_logits, cdlm_teacher, cfg, gen)
+                if not d["ok"] or not (
+                        d["losses"]["total"] ==
+                        d["losses"]["total"]):
+                    fails.append(f"{task['task_id']}: crossdlm "
+                                 f"drafter not ok")
+                mod["crossdlm"].append(
+                    {"task": task["task_id"],
+                     "states": d["n_states"],
+                     "loss": d["losses"]["total"],
+                     "ess": d["stats"].get("mean_ess")})
+            except Exception as e:
+                fails.append(f"{task['task_id']}: crossdlm leg: {e}")
         stepped += 1
         per_family[task["family"]] += 1
     print(f"[dryrun] rl_step: {stepped} steps ok / {refused} refused "
           f"/ {ungradable} ungradable across {dict(per_family)}")
+    if a.lt2:
+        print(f"[dryrun] LT2: {mod['lt2_rollouts']} student forward "
+              f"rollouts inside rl_step")
+    if mod["maple"]:
+        el = [m["elbo"][0] for m in mod["maple"]]
+        print(f"[dryrun] MAPLE+Uni-LaDiR: {len(el)} groups, mean elbo "
+              f"{sum(el)/len(el):.4f}, violations "
+              f"{sum(m['violations'] for m in mod['maple'])}")
+    if mod["crossdlm"]:
+        ls = [m["loss"] for m in mod["crossdlm"]]
+        print(f"[dryrun] CrossDLM: {len(ls)} drafter steps, "
+              f"{sum(m['states'] for m in mod['crossdlm'])} states, "
+              f"mean loss {sum(ls)/len(ls):.4f}")
     if he is not None and grades:
         graded = [g["reward"] for g in grades]
         print(f"[dryrun] harbor grades: n={len(grades)} "
@@ -334,6 +472,17 @@ def main(argv=None) -> int:
               "rl_steps_ok": stepped, "rl_steps_refused": refused,
               "grader": a.grader,
               "harbor_graded": len(grades), "ungradable": ungradable,
+              "modules": {
+                  "nfcot": {"ladi_alpha": cfg.ladi_alpha,
+                            "ladi_eps_z": cfg.ladi_eps_z,
+                            "gamma_max": cfg.gamma_max},
+                  "lt2": {"enabled": a.lt2,
+                          "rollouts": mod["lt2_rollouts"],
+                          "n_loops": a.lt2_loops},
+                  "maple": {"enabled": a.maple,
+                            "groups": len(mod["maple"])},
+                  "crossdlm": {"enabled": a.crossdlm,
+                               "drafter_steps": len(mod["crossdlm"])}},
               "fails": fails, "ok": not fails}
     print("[dryrun] " + ("PASS: Gen-6 Stage-2 RL smoke clean"
                          if not fails else
@@ -341,7 +490,10 @@ def main(argv=None) -> int:
     if fails:
         for f in fails[:10]:
             print(f"  - {f}", file=sys.stderr)
-    print(json.dumps(report, indent=2, sort_keys=True))
+    out = json.dumps(report, indent=2, sort_keys=True)
+    print(out)
+    if a.report:
+        a.report.write_text(out + "\n")
     return 0 if not fails else 1
 
 

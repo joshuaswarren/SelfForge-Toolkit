@@ -31,6 +31,19 @@ def rows_from(path: Path):
                 yield json.loads(line)
 
 
+def is_replay(row: dict) -> bool:
+    """Replay rows carry {"replay": true} or {"source": "replay"} (or the
+    same under "meta") and mark general-domain data mixed into a narrow
+    target corpus. sft_overfit_guard.check-corpus enforces a replay floor
+    on the emitted files — Gen-5 run 5 had zero replay and forgot general
+    coding (canary 13/50 vs incumbent 50/50)."""
+    if row.get("replay") is True or row.get("source") == "replay":
+        return True
+    meta = row.get("meta")
+    return isinstance(meta, dict) and (
+        meta.get("replay") is True or meta.get("source") == "replay")
+
+
 def note_to_pair(row: dict):
     """agent-note row -> (prompt, response). The note text narrates the
     failure and its fix; the response acknowledges the event kind and
@@ -88,32 +101,40 @@ def main() -> int:
         if msgs is None or len(msgs) < 2:
             skipped += 1
             continue
-        records.append(msgs)
+        records.append((msgs, is_replay(row)))
 
     rng = random.Random(args.seed)
     rng.shuffle(records)
     n_valid = max(1, int(len(records) * args.valid_frac))
     valid, train = records[:n_valid], records[n_valid:]
 
+    def emit(f, pairs):
+        for m, replay in pairs:
+            row = {"messages": m}
+            if replay:
+                row["replay"] = True
+            f.write(json.dumps(row, sort_keys=True) + "\n")
+
     # HF/TRL file: pre-rendered ChatML text is not possible without the
     # tokenizer, so emit the messages and let train_qlora.py render them.
     train_p = out / "train.jsonl"
     with open(train_p, "w") as f:
-        for m in train:
-            f.write(json.dumps({"messages": m}, sort_keys=True) + "\n")
+        emit(f, train)
     valid_p = out / "mlx" / "valid.jsonl"
     mtrain_p = out / "mlx" / "train.jsonl"
     for p, rows in ((valid_p, valid), (mtrain_p, train)):
         with open(p, "w") as f:
-            for m in rows:
-                f.write(json.dumps({"messages": m}, sort_keys=True) + "\n")
+            emit(f, rows)
 
+    n_replay = sum(1 for _, r in train + valid if r)
     report = {
         "source": str(args.corpus),
         "rows_in": sum(1 for _ in rows_from(Path(args.corpus))),
         "skipped": skipped,
         "train_rows": len(train),
         "valid_rows": len(valid),
+        "replay_rows": n_replay,
+        "replay_frac": n_replay / len(records) if records else 0.0,
         "files": {str(p.relative_to(out)): sha256_file(p)
                   for p in (train_p, valid_p, mtrain_p)},
     }

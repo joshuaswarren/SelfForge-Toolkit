@@ -136,6 +136,41 @@ def test_anticheat_verifier_flags_unmarked_cheat():
     assert any("tool_error" in x for x in rep["issues"])
 
 
+def test_anticheat_verifier_rejects_empty_marks():
+    rep = hf.balanced_anticheat_verifier([], rollout_advantage=1.0, strength=0.5)
+    assert rep["ok"] is False
+    assert rep["input_ok"] is False
+
+
+def test_anticheat_verifier_rejects_non_finite_rollout_advantage():
+    rep = hf.balanced_anticheat_verifier([0], rollout_advantage=float("nan"), strength=0.5)
+    assert rep["ok"] is False
+    assert any("rollout_advantage" in x for x in rep["issues"])
+
+
+def test_anticheat_verifier_rejects_invalid_strength():
+    rep = hf.balanced_anticheat_verifier([0], rollout_advantage=1.0, strength=float("nan"))
+    assert rep["ok"] is False
+    assert any("strength" in x for x in rep["issues"])
+
+
+def test_anticheat_verifier_rejects_negative_marks():
+    rep = hf.balanced_anticheat_verifier([-1, 0], rollout_advantage=1.0, strength=0.5)
+    assert rep["ok"] is False
+    assert any("non-negative" in x for x in rep["issues"])
+
+
+def test_anticheat_verifier_flags_non_finite_turn_advantages(monkeypatch):
+    monkeypatch.setattr(
+        hf,
+        "turn_level_credit_redistribute",
+        lambda *_a, **_k: torch.tensor([float("inf"), 1.0]),
+    )
+    rep = hf.balanced_anticheat_verifier([0, 0], rollout_advantage=1.0, strength=0.5)
+    assert rep["ok"] is False
+    assert any("non-finite turn advantage" in x for x in rep["issues"])
+
+
 def test_redistribution_consistency_flags_non_conserved_credit():
     adv = torch.tensor([1.0, 1.0, 2.0])
     issues = hf.redistribution_consistency_issues(adv, rollout_advantage=1.0, turn_marks=[0, 0, 0])
@@ -160,6 +195,16 @@ def test_critical_path_rejects_cycle():
     dur = {"a": 1.0, "b": 1.0}
     with pytest.raises(ValueError, match="cycle"):
         hf.critical_path_seconds(dur, [("a", "b"), ("b", "a")])
+
+
+def test_critical_path_seconds_rejects_nan_duration():
+    with pytest.raises(ValueError, match="invalid duration"):
+        hf.critical_path_seconds({"a": float("nan")}, [])
+
+
+def test_critical_path_seconds_rejects_negative_duration():
+    with pytest.raises(ValueError, match="invalid duration"):
+        hf.critical_path_seconds({"a": -1.0}, [])
 
 
 def test_critical_path_shaping_is_group_relative():

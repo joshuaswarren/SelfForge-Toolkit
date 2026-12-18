@@ -13,7 +13,9 @@ Complements ``scripts/team_rl.py`` (CoMO + baseline Hydra shaping).
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field
+from numbers import Integral
 from typing import Any, Iterable, Sequence
 
 import torch
@@ -210,6 +212,27 @@ def cheat_signal_issues(
     return issues
 
 
+def verifier_input_issues(
+    turn_marks: Sequence[int],
+    rollout_advantage: float,
+    strength: float,
+) -> list[str]:
+    """Validate marks and scalar knobs before redistribution or cheat checks."""
+    issues: list[str] = []
+    if len(turn_marks) < 1:
+        issues.append("at least one turn required")
+    if not math.isfinite(rollout_advantage):
+        issues.append("rollout_advantage must be finite")
+    if not math.isfinite(strength) or strength < 0.0 or strength > 1.0:
+        issues.append("strength must be finite and in [0, 1]")
+    for i, mark in enumerate(turn_marks):
+        if isinstance(mark, bool) or not isinstance(mark, Integral):
+            issues.append(f"turn mark {i} must be a non-negative integer")
+        elif int(mark) < 0:
+            issues.append(f"turn mark {i} must be non-negative")
+    return issues
+
+
 def redistribution_consistency_issues(
     turn_advantages: torch.Tensor,
     rollout_advantage: float,
@@ -221,6 +244,9 @@ def redistribution_consistency_issues(
     if turn_advantages.numel() != n:
         issues.append("turn_advantages length mismatch")
         return issues
+
+    if not torch.isfinite(turn_advantages).all():
+        issues.append("non-finite turn advantage")
 
     total_in = rollout_advantage * n
     total_out = turn_advantages.sum().item()
@@ -266,6 +292,19 @@ def balanced_anticheat_verifier(
     Combines cheat-signal coverage (detectors reflected in marks) with
     redistribution consistency (see ``BALANCED_REDISTRIBUTION_DOC``).
     """
+    input_issues = verifier_input_issues(turn_marks, rollout_advantage, strength)
+    if input_issues:
+        return {
+            "ok": False,
+            "issues": input_issues,
+            "input_ok": False,
+            "cheat_signal_ok": False,
+            "redistribution_consistency_ok": False,
+            "balanced_definition": BALANCED_REDISTRIBUTION_DOC,
+            "turn_advantages": [],
+            "strength": strength,
+        }
+
     marks = [int(m) for m in turn_marks]
     cheat_issues = cheat_signal_issues(
         marks,
@@ -280,6 +319,7 @@ def balanced_anticheat_verifier(
     return {
         "ok": not issues,
         "issues": issues,
+        "input_ok": True,
         "cheat_signal_ok": not cheat_issues,
         "redistribution_consistency_ok": not consistency_issues,
         "balanced_definition": BALANCED_REDISTRIBUTION_DOC,
@@ -307,6 +347,13 @@ def _guarded_shaped_rewards(
     return shaped_rewards(rewards, penalties)
 
 
+def _validate_node_durations(node_duration: dict[str, float]) -> None:
+    for node, duration in node_duration.items():
+        value = float(duration)
+        if not math.isfinite(value) or value < 0.0:
+            raise ValueError(f"invalid duration for node {node!r}")
+
+
 def critical_path_seconds(
     node_duration: dict[str, float],
     edges: Sequence[tuple[str, str]],
@@ -316,6 +363,7 @@ def critical_path_seconds(
     """Longest-path length over a team dependency DAG (seconds)."""
     if not node_duration:
         return 0.0
+    _validate_node_durations(node_duration)
     preds: dict[str, list[str]] = {k: [] for k in node_duration}
     succs: dict[str, list[str]] = {k: [] for k in node_duration}
     for u, v in edges:

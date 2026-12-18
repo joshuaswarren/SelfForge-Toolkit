@@ -17,6 +17,16 @@ def test_dpace_divisibility():
         d2.dpace_position_weights(ce, mask, block_size=8)
 
 
+def test_dpace_ce_loss_masks_out_of_range_targets_before_ce():
+    """Masked slots may carry -1 padding; CE must not index them (w71 #49)."""
+    logits = torch.randn(1, 8, 10)
+    target_ids = torch.full((1, 8), -1, dtype=torch.long)
+    loss_mask = torch.zeros(1, 8, dtype=torch.float32)
+    pos_idx = torch.arange(8).unsqueeze(0)
+    loss, _stats = d2.dflash2_dpace_ce_loss(logits, target_ids, loss_mask, pos_idx)
+    assert torch.isfinite(loss).item()
+
+
 def test_dpace_monotone_under_high_confidence():
     ce = torch.tensor([[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]])
     mask = torch.ones(1, 8)

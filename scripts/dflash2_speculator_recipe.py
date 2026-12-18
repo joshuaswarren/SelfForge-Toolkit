@@ -108,7 +108,8 @@ def dflash2_dpace_ce_loss(
     """Scalar DFlash2 unary CE with D-PACE position weights."""
     del pos_idx
     mask = loss_mask.to(logits.dtype)
-    ce = ce_per_position(logits, target_ids)
+    safe_targets = target_ids.masked_fill(loss_mask == 0, -100)
+    ce = ce_per_position(logits, safe_targets)
     ce = ce * mask
     weights = dpace_position_weights(
         ce,

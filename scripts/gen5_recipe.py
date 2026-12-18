@@ -62,6 +62,7 @@ import delight  # noqa: E402
 import fineenvs  # noqa: E402
 import invariant_kernel as ik  # noqa: E402
 import invariant_parity as ip  # noqa: E402
+import rollout_parity_gate as rpg  # noqa: E402
 import ttsp  # noqa: E402
 
 SCHEMA = "gen5-recipe/1"
@@ -250,30 +251,16 @@ def _pg_logp(r: PolicyRollout):
 
 
 def _invariant_audit(rollouts: list[PolicyRollout]) -> dict:
-    """Max |logp_rollout - logp_train| across audited rollouts.
+    """Rollout-vs-trainer logp audit (``rollout_parity_gate``): bit-identical
+    or the step fails.
 
     A rollout is audited only when it carries BOTH ``logits`` and
     ``train_logits``; one with logits but no trainer tensor is counted in
-    ``missing_train`` and fails the bitwise claim. ``checked == 0`` is not
-    bitwise — a step with nothing to audit does not get a free pass.
+    ``missing_train`` and fails the claim. ``checked == 0`` is not a pass, a
+    non-finite or differently shaped/typed pair fails, and equality is by bit
+    pattern (see ``rollout_parity_gate``).
     """
-    worst = 0.0
-    checked = 0
-    missing_train = 0
-    for r in rollouts:
-        lp_r = _rollout_logp(r)
-        lp_t = _train_logp(r)
-        if lp_r is None and lp_t is None:
-            continue  # text-only rollout: nothing to audit
-        if lp_r is None or lp_t is None:
-            missing_train += 1
-            continue
-        gap = float((lp_r - lp_t).abs().max().item())
-        worst = max(worst, gap)
-        checked += 1
-    bitwise = checked > 0 and missing_train == 0 and worst == 0.0
-    return {"checked": checked, "missing_train": missing_train,
-            "max_gap": worst, "bitwise": bitwise}
+    return rpg.audit((_rollout_logp(r), _train_logp(r)) for r in rollouts)
 
 
 def _pg_loss(rollouts: list[PolicyRollout], advantages: torch.Tensor):
@@ -385,11 +372,7 @@ def rl_step(task: dict, rollouts: list[PolicyRollout], config: RecipeConfig,
     receipt["invariant_kernel"] = inv
     if config.invariant_check and not inv["bitwise"]:
         receipt["ok"] = False
-        why = (f"train-inference logp gap {inv['max_gap']} != 0 (IS ratio != 1)"
-               if inv["max_gap"] != 0.0 else
-               f"{inv['missing_train']} rollout(s) lack train_logits and "
-               f"{inv['checked']} were audited")
-        receipt["error"] = why
+        receipt["error"] = rpg.failure_message(inv)
         return receipt
 
     if config.parity_check:

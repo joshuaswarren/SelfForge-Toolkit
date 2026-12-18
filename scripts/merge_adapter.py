@@ -52,6 +52,44 @@ def main() -> int:
         # root config needs remote code (Qwen4Tokenizer auto_map);
         # the stock TokenizersBackend config lives in tokenizer-compat/
         AutoTokenizer.from_pretrained(base, subfolder="tokenizer-compat").save_pretrained(out)
+
+    # A merged dir must be self-contained for serving: save_pretrained only
+    # writes weights + config/generation/index, and the tokenizer call only
+    # writes tokenizer files. The image/video processor configs and remote
+    # code stay behind — vllm then dies building the processor (run5's postrun
+    # hit exactly this: no preprocessor_config.json). Copy every non-weight
+    # support file from base; never overwrite what was just written.
+    import shutil
+    from huggingface_hub import snapshot_download
+    support = ["*.json", "*.py", "*.jinja", "*.model", "*.txt",
+               "tokenizer-compat/*"]
+    skip = {"config.json", "generation_config.json",
+            "model.safetensors.index.json"}
+    try:
+        base_path = Path(base) if isinstance(base, (str, Path)) else None
+        if base_path is not None and base_path.is_dir():
+            src = base_path
+        else:
+            src = Path(snapshot_download(
+                base if isinstance(base, str) else str(base),
+                allow_patterns=support))
+        copied = 0
+        for f in src.rglob("*"):
+            if not f.is_file() or f.name in skip or f.name.endswith(
+                    ".safetensors"):
+                continue
+            rel = f.relative_to(src)
+            dest = out / rel
+            if dest.exists():
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(f, dest)
+            copied += 1
+        if copied:
+            print(f"copied {copied} base support files into merged")
+    except Exception as e:
+        print(f"warn: base support-file copy failed ({e}) — merged dir may "
+              "be missing processor configs")
     print(f"merged -> {out}")
     return 0
 

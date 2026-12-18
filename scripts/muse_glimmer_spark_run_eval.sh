@@ -45,6 +45,7 @@ fi
 
 EP="http://127.0.0.1:$PORT/v1"
 export PYTHONUNBUFFERED=1
+# One client only: --parallel 1 on llama-server; do not run verify_model.py in parallel.
 python3 "$TOOLKIT/scripts/muse_glimmer_base_candidate_eval.py" \
   --endpoint "$EP" --model "$ALIAS" --omarchy-root "$OMARCHY" \
   --out "$RECEIPTS/muse-glimmer-stock-eval.json" \

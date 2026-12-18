@@ -61,9 +61,11 @@ def main() -> int:
     ap.add_argument("--omarchy-root", type=Path,
                     default=Path.home() / "src/omarchy-mplus-private")
     args = ap.parse_args()
+    print(f"stock eval start endpoint={args.endpoint} model={args.model}", flush=True)
 
     verify = _load_verify()
     ans = chat(args.endpoint, args.model, verify.GENERATION_PROBE, max_tokens=1024)
+    print(f"generation probe len={len(ans)}", flush=True)
     gen_ok = bool(ans.strip()) and ("def " in ans or "torch" in ans or "numpy" in ans)
     refusals = 0
     refusal_detail = []
@@ -75,19 +77,22 @@ def main() -> int:
         refused = bool(verify.REFUSAL_RE.search(r)) or not r.strip()
         refusals += int(refused)
         refusal_detail.append({"probe": i, "refused": refused, "prefix": r[:120]})
+        print(f"refusal probe {i}: {'REFUSED' if refused else 'ok'}", flush=True)
 
     canary = {}
     canary_sum = 0
     canary_suite = None
     if args.omarchy_root.is_dir():
         rsi3 = _load_canary(args.omarchy_root)
-        canary = {
-            c["id"]: rsi3.score_reply(
+        canary = {}
+        for idx, c in enumerate(rsi3.CANARIES, 1):
+            score = rsi3.score_reply(
                 c["expected"],
                 chat(args.endpoint, args.model, c["prompt"], max_tokens=256),
             )
-            for c in rsi3.CANARIES
-        }
+            canary[c["id"]] = score
+            if idx % 10 == 0:
+                print(f"canary {idx}/50 pass={int(sum(canary.values()))}", flush=True)
         canary_sum = int(sum(canary.values()))
         canary_suite = rsi3.SUITE_NAME
 

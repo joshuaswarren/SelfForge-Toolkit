@@ -1,4 +1,4 @@
-"""Tests for scripts/reinforce_k.py: the REINFORCE-K reverse-KL penalty.
+"""Tests for scripts/reinforce_k.py: the REINFORCE-K k2-KL penalty term.
 
 The penalty is one line of math — (beta/2) * (log w)^2, averaged over the
 rollout group — so the tests pin exactly that: scale in beta, zero at

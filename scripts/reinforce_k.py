@@ -6,10 +6,10 @@ policy and the stale engine that produced the rollout, add
 
     penalty = (beta / 2) * mean((log w)^2),  beta = 1e-3
 
-to the policy loss. (log w)^2 is the squared reverse-KL between the two
-policies' sampling distributions; damping it keeps an asynchronous rollout
-learner (heterogeneous Vulkan/MLX/vLLM engines serving stale weights)
-from drifting away from the weights it trained on.
+to the policy loss. mean((log w)^2)/2 is the k2 (forward) KL estimator
+used for the forward-KL penalty, not the square of a KL divergence.
+It discourages the live policy from drifting away from the stale policy
+that generated the rollout.
 
 Boundary note (PARALLEL SPLIT #13978): the loss integration point lives in
 nfcot.py / gen6_rl_dryrun.py -- w7R's files. This module is the standalone

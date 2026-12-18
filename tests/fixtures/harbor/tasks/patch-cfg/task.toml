@@ -1,0 +1,8 @@
+schema_version = "1.4"
+[task]
+name = "fixture/patch-cfg"
+description = "Patch config.txt so mode is fixed."
+[verifier]
+timeout_sec = 30
+[environment]
+memory_mb = 512

@@ -136,11 +136,37 @@ def gpu_launch_command(argv: list[str], req_gb: int = 38) -> list[str]:
 
 # ------------------------------------------------------------------ main
 
+def ttsp_gated_rl_step(tasks: list[dict], gate_path: Path) -> int:
+    """One real ``rl_step`` with the Stage-0 TTSP gate required; 1 if the step is refused."""
+    import json
+
+    import gen5_recipe as gr
+
+    gate = json.loads(Path(gate_path).read_text())
+    task = next(t for t in tasks if t.get("split") != "heldout")
+    logits = torch.randn(6, 24)
+    rollouts = [gr.PolicyRollout(harness="dryrun", response=f"r{i}", logits=logits,
+                                 train_logits=logits.clone(),
+                                 labels=torch.randint(0, 24, (6,))) for i in range(2)]
+    rec = gr.rl_step(task, rollouts, gr.RecipeConfig(
+        opd_weight=0.0, require_ttsp_gate=True, ttsp_gate=gate))
+    if not rec["ok"]:
+        print(f"[dryrun] FAIL: rl_step refused: {rec['error']}", file=sys.stderr)
+        return 1
+    print(f"[dryrun] rl_step ran behind the TTSP gate "
+          f"(held-out ppl {rec['ttsp_gate']['base_ppl']:.4f} -> "
+          f"{rec['ttsp_gate']['tuned_ppl']:.4f})")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fixtures", type=Path,
                         default=Path(__file__).resolve().parent.parent
                         / "tests" / "fixtures" / "fineenvs")
+    parser.add_argument("--ttsp-gate", type=Path,
+                        help="ttsp-gate/1 receipt; also drives gen5_recipe.rl_step with "
+                             "require_ttsp_gate on (refuses if it is not a PASS)")
     args = parser.parse_args()
 
     tasks = load_fixture_tasks(args.fixtures)
@@ -170,6 +196,11 @@ def main() -> int:
     loss.backward()
     assert torch.isfinite(loss)
     print(f"[dryrun] CISPO loss backward ok: {loss.item():.4f}")
+
+    if args.ttsp_gate:
+        rc = ttsp_gated_rl_step(tasks, args.ttsp_gate)
+        if rc:
+            return rc
 
     cmd = gpu_launch_command(["llama-server", "-ngl", "999", "-m", "selfforge.gguf"])
     print(f"[dryrun] guarded GPU launch shape: {cmd[:2]} ...")

@@ -44,6 +44,13 @@ replay-perplexity regression allowance) are conservative defaults chosen here, n
 - **Recipe wiring**: `RecipeConfig(require_ttsp_gate=True, ttsp_gate=<receipt>)`. `gen5_recipe.rl_step` then returns
   `ok=false` with the failed checks unless the receipt is a self-consistent PASS (`check_gate_receipt` rejects a receipt
   that says PASS while a check failed). Default is off and changes nothing; a supplied receipt is recorded either way.
+- **Runner wiring**: `gen5_train.sh --ttsp-gate gate.json [--dryrun | --backend ...]` first runs
+  `ttsp.py check-gate gate.json` and refuses with exit 44 (the runner's refusal code) unless the receipt is a readable,
+  self-consistent PASS; this happens before the corpus, VRAM and CPU-fallback preflights and before anything launches.
+  An empty value is refused, not read as "no gate". With `--dryrun` the smoke also drives a real `rl_step` with
+  `require_ttsp_gate` on. Without the flag the runner behaves as before. The SFT/QLoRA/MLX backends are post-training
+  launches, so the flag is what a caller sets when that launch is the RL stage downstream of Stage 0; the runner does not
+  infer the stage.
 - `rank_checkpoints`: passing gates ordered by tuned held-out perplexity; refuses to compare gates over different
   held-out sets.
 
@@ -56,6 +63,7 @@ python3 scripts/ttsp.py ppl --model BASE_MODEL  --heldout ttsp/heldout.jsonl --o
 python3 scripts/ttsp.py ppl --model TUNED_MODEL --heldout ttsp/heldout.jsonl --out ppl-tuned.json
 python3 scripts/ttsp.py gate --base ppl-base.json --tuned ppl-tuned.json --manifest ttsp/manifest.json \
     --base-replay rb.json --tuned-replay rt.json --out gate.json
+scripts/gen5_train.sh --backend auto --model RL_START_MODEL --corpus data/rl --out runs/g6 --ttsp-gate gate.json
 ```
 
 `--docs` is a directory (one agent-written document per `.md`/`.txt`) or a JSONL of

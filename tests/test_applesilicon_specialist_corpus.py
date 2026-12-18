@@ -120,3 +120,11 @@ def test_replay_rows_needed_for_guard_scan():
     r = asc.replay_rows_needed_for_guard(n_d, n_v, f)
     total = 2 * (n_d + r) + n_v
     assert 2 * r / total >= f - 1e-9
+
+def test_system_message_omits_sources_paths():
+    pairs = asc.load_pairs(PAIRS)
+    p = next(x for x in pairs if x.get("sources"))
+    msgs = asc.pair_to_messages(p)
+    sys = next((m for m in msgs if m.get("role") == "system"), None)
+    assert sys is not None
+    assert "Sources:" not in sys["content"]

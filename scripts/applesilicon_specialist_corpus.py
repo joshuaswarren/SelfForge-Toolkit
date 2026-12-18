@@ -73,8 +73,6 @@ def pair_to_messages(pair: dict) -> list[dict]:
     sys_bits = []
     if pair.get("topic"):
         sys_bits.append(f"Apple Silicon specialist topic: {pair['topic']}.")
-    if pair.get("sources"):
-        sys_bits.append("Sources: " + "; ".join(pair["sources"]) + ".")
     msgs = []
     if sys_bits:
         msgs.append({"role": "system", "content": " ".join(sys_bits)})
@@ -165,6 +163,8 @@ def build(
     records: list[tuple[list[dict], bool, dict]] = []
     for p in specialist_pairs:
         meta = {"specialist": True, "pair_id": p["id"], "topic": p["topic"]}
+        if p.get("sources"):
+            meta["sources"] = list(p["sources"])
         if p.get("distilled"):
             meta["distilled"] = True
         records.append((pair_to_messages(p), False, meta))

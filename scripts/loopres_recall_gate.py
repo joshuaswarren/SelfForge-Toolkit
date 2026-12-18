@@ -202,6 +202,7 @@ def probe_lt2_model(
     fixture: MultiNeedleNTK4KFixture,
     *,
     device=None,
+    seed: int | None = None,
 ) -> dict:
     """Greedy next-token at query positions (smoke for looped cores)."""
     import torch
@@ -217,7 +218,7 @@ def probe_lt2_model(
             pred[n.label] = -1
             continue
         pred[n.label] = int(logits[0, qpos].argmax().item())
-    return score_needle_hits(fixture, pred)
+    return score_needle_hits(fixture, pred, seed=seed)
 
 
 def main(argv=None) -> int:

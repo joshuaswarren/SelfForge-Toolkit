@@ -7,6 +7,10 @@ from pathlib import Path
 
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
+import pytest
+
+torch = pytest.importorskip("torch")
+
 import loopres_recall_gate as lrg
 
 ROOT = Path(__file__).parent.parent
@@ -78,3 +82,16 @@ def test_score_payload_includes_fixture_identity():
     assert s["seed"] == 3
     assert isinstance(s["fixture_hash"], str) and len(s["fixture_hash"]) == 64
 
+
+
+def test_probe_lt2_model_passes_seed_for_fixture_identity():
+    fix = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(11))
+
+    class Tiny(torch.nn.Module):
+        def forward(self, toks):
+            b, seq = toks.shape
+            return torch.zeros(b, seq, 300)
+
+    scores = lrg.probe_lt2_model(Tiny(), fix, seed=11)
+    assert scores["seed"] == 11
+    assert scores["fixture_hash"] == lrg.fixture_content_hash(fix, seed=11)

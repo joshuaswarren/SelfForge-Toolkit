@@ -56,6 +56,34 @@ def test_flow_is_causal_in_the_block_dim():
     assert not torch.allclose(u_pert[:, 3:], u[:, 3:])      # dim 3 and after may move
 
 
+def test_dim0_is_conditioned_on_ctx():
+    """(a_0, b_0) = g(ctx): dim 0 has no e inputs, so it must depend on the
+    context. Regression: hidden degrees >= 0 left dim 0 constant in ctx."""
+    blk = nfcot.CausalAffineBlock(4, 8, hidden=32)
+    torch.manual_seed(5)
+    with torch.no_grad():
+        blk.ctx0.weight.normal_(0, 0.5)
+        blk.ctx0.bias.normal_(0, 0.2)
+    e, ctx = torch.randn(2, 4), torch.randn(2, 8)
+    u, _ = blk(e, ctx)
+    ctx_pert = ctx + 3.0
+    u_pert, _ = blk(e, ctx_pert)
+    assert not torch.allclose(u_pert[:, 0], u[:, 0])
+
+
+def test_inverse_is_differentiable():
+    """inverse() accumulates columns, no in-place writes into a read tensor:
+    a backward through it must not raise 'modified by an inplace operation'."""
+    flow = _stack()
+    with torch.no_grad():
+        for blk in flow.blocks:
+            blk.out.weight.normal_(0, 0.3)
+    e, ctx = torch.randn(1, 6), torch.randn(1, 8)
+    u, _ = flow(e, ctx)
+    e_back, _ = flow.inverse(u, ctx)
+    e_back.sum().backward()                             # must not raise
+
+
 def test_logdet_matches_the_numeric_jacobian():
     dim = 4
     blk = nfcot.CausalAffineBlock(dim, 8, hidden=32)
@@ -112,8 +140,10 @@ def test_head_sampling_is_stochastic_and_seeded():
     assert not torch.allclose(a, mu)    # sampling, not a deterministic read-out
 
 
-def test_likelihood_uses_only_past_positions():
-    """Scoring position i reads h_i only: future h cannot change it."""
+def test_head_reads_only_its_own_position():
+    """Scoring position i reads h_i only: future h cannot change it. (The
+    KV-cache causal contract itself lives in the backbone that produces h,
+    outside this module; this pins the head's per-position read.)"""
     head = nfcot.NFHead(4, 3)
     h = torch.randn(1, 5, 4)
     u = torch.randn(1, 5, 3)
@@ -131,7 +161,7 @@ def test_advantage_shapes_and_defaults_4x4():
     r = torch.rand(nfcot.LADI_N, nfcot.LADI_M)
     a_lat, a_txt, flat_l, flat_t = nfcot.ladi_advantages(r)
     assert a_lat.shape == (4,) and a_txt.shape == (4, 4)
-    assert flat_l.shape == (4,) == () or flat_l.dim() == 0
+    assert flat_l.dim() == 0                          # scalar: one standardizer per group
     assert flat_t.shape == (4,)
 
 

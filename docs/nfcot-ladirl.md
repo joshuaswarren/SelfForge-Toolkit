@@ -22,7 +22,7 @@ All pure tensor math, covered by `tests/test_nfcot.py`.
 
 | Pattern | Source | Function |
 |---|---|---|
-| Causal affine MetaBlock, `u_i = e_i·exp(a_i) + b_i`, `(a_i,b_i)=g(e_{<i},ctx)`, triangular Jacobian, zero-init identity map | NF-CoT Method/Architecture | `CausalAffineBlock` |
+| Causal affine MetaBlock, `u_i = e_i·exp(a_i) + b_i`, `(a_i,b_i)=g(e_{<i},ctx)` — dim 0 gets `(a_0,b_0)=g(ctx)` from a dedicated ctx head (MADE degrees ≥ 0 leave it no hidden inputs), triangular Jacobian, zero-init identity map | NF-CoT Method/Architecture | `CausalAffineBlock` |
 | Stack of blocks `u = F_θ(e; q)` | NF-CoT Architecture | `MetaFlow` |
 | Diagonal-Gaussian head on the causal hidden stream, exact `log p(u_i|q,u_{<i})`, stochastic left-to-right sampling | NF-CoT Eq. 1, Inference | `NFHead` |
 | Exact change-of-variables `log p(e|q) = log p(u|q) + log|det J|` | NF-CoT Eq. 2 | `thought_log_likelihood` |
@@ -31,7 +31,7 @@ All pure tensor math, covered by `tests/test_nfcot.py`.
 | Latent GRPO clip over positions (= diffusion steps in the fused map) | LaDi-RL Eq. (grpo) | `ladi_latent_loss` |
 | Text GRPO clip, asymmetric `ε_x^l/ε_x^h` | LaDi-RL Text Policy | `ladi_text_loss` |
 | Joint loss `α·L_latent + (1-α)·L_text` | LaDi-RL final objective | `ladi_joint_loss` |
-| Repulsive-KDE force, median bandwidth, pairwise-antisymmetric | LaDi-RL Diversity Guidance | `repulsion_force` |
+| Repulsive-KDE kernel-gradient force `F = Σ 2(1−d²/2σ²)e^{−d²/2σ²}(z_n−z_n')`: repulsive below √2·σ, sign flips beyond it; median bandwidth, pairwise-antisymmetric | LaDi-RL Diversity Guidance | `repulsion_force` |
 | Time anneal `γ_t = γ_max·t/K` | LaDi-RL Diversity Guidance | `anneal_gamma` |
 | Group sampling + annealed repulsion per position | fused mapping | `repulsive_nf_sample` |
 
@@ -54,7 +54,8 @@ which keeps both the GRPO-per-step structure and the anneal direction
   already a stochastic policy step — the fusion's point.
 - **Dual-path variant**: ablation-only in the paper; the unified single
   backbone stream is the architecture worth porting.
-- **KV-cache reuse** is a property of the design, not code here: scoring and
-  sampling read per-position hidden states, so whatever backbone supplies
-  them reuses its standard cache. `test_likelihood_uses_only_past_positions`
-  pins the causal contract the cache relies on.
+- **KV-cache reuse** is a design property, not code here: the head maps the
+  per-position hidden state to `(μ, σ)`, so any backbone that produces those
+  states causally reuses its standard decode loop and cache.
+  `test_head_reads_only_its_own_position` pins the head's per-position read;
+  the causal contract itself lives in the backbone, outside this module.

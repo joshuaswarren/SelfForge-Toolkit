@@ -65,6 +65,10 @@ class CausalAffineBlock(nn.Module):
     block dim. Output weights start at zero, so a fresh block is the
     identity map, matching NF-CoT's identity initialization. The Jacobian
     is triangular; log|det J| = sum_i a_i.
+
+    Output 0 sees no hidden unit (every unit's degree is >= 0), so its
+    ``(a_0, b_0)`` comes from a dedicated ctx head: ``(a_0, b_0) = g(ctx)``
+    as NF-CoT specifies, zero-init like the rest.
     """
 
     def __init__(self, dim: int, cond_dim: int, hidden: int = 128):
@@ -79,6 +83,9 @@ class CausalAffineBlock(nn.Module):
         self.out = nn.Linear(hidden, 2 * dim)
         nn.init.zeros_(self.out.weight)
         nn.init.zeros_(self.out.bias)
+        self.ctx0 = nn.Linear(cond_dim, 2)
+        nn.init.zeros_(self.ctx0.weight)
+        nn.init.zeros_(self.ctx0.bias)
         # mask1[l, j] = 1 iff e_j feeds hidden unit l (j <= hdeg_l).
         self.register_buffer("_m1", (torch.arange(dim)[None, :] <= hdeg[:, None]).float())
         # mask2[i, l] = 1 iff hidden unit l feeds output dim i (hdeg_l < i).
@@ -86,11 +93,13 @@ class CausalAffineBlock(nn.Module):
 
     def _ab(self, e: torch.Tensor, ctx: torch.Tensor) -> torch.Tensor:
         """(a, b) stacked, shape e.shape[:-1] + (dim, 2). Row i depends only on
-        e_{<i} and ctx, by the masks."""
+        e_{<i} and ctx, by the masks; row 0 depends only on ctx."""
         w1 = self.in_e.weight * self._m1
         h = F.relu(F.linear(e, w1, self.in_e.bias) + self.in_c(ctx))
         ab = F.linear(h, self.out.weight * self._m2.repeat_interleave(2, 0), self.out.bias)
-        return ab.unflatten(-1, (self.dim, 2))
+        ab = ab.unflatten(-1, (self.dim, 2))
+        first = ab[..., 0, :] + self.ctx0(ctx)
+        return torch.cat([first.unsqueeze(-2), ab[..., 1:, :]], dim=-2)
 
     def forward(self, e: torch.Tensor, ctx: torch.Tensor):
         """e -> (u, log|det J|), log-det summed over the block dim."""
@@ -101,15 +110,19 @@ class CausalAffineBlock(nn.Module):
 
     def inverse(self, u: torch.Tensor, ctx: torch.Tensor):
         """u -> (e, -log|det J|). Sequential: e_i needs e_{<i}, which the mask
-        guarantees is already filled once reached."""
-        e = torch.zeros_like(u)
+        guarantees is already filled once reached. Column accumulation keeps
+        it differentiable (no in-place writes into a read tensor)."""
+        e_parts = []
         logdet = torch.zeros(u.shape[:-1], dtype=u.dtype, device=u.device)
         for i in range(self.dim):
+            rest = torch.zeros_like(u[..., i:])
+            e = torch.cat(e_parts + [rest], dim=-1) if e_parts else rest
             ab = self._ab(e, ctx)
             a_i = torch.tanh(ab[..., i, 0] * 0.5) * 2.0
-            e[..., i] = (u[..., i] - ab[..., i, 1]) * torch.exp(-a_i)
+            e_parts.append((u[..., i:i + 1] - ab[..., i:i + 1, 1])
+                           * torch.exp(-a_i.unsqueeze(-1)))
             logdet = logdet - a_i
-        return e, logdet
+        return torch.cat(e_parts, dim=-1), logdet
 
 
 class MetaFlow(nn.Module):
@@ -208,7 +221,7 @@ def ladi_advantages(rewards: torch.Tensor, eps: float = 1e-6):
 
     rewards: [N, M] answer rewards; n indexes latent trajectories, m indexes
     text answers decoded from the same latent. Returns
-    (A_latent [N], A_text [N, M], flat_latent [N], flat_text [N]):
+    (A_latent [N], A_text [N, M], flat_latent [], flat_text [N]):
 
       * A_latent: standardize_N(R_bar_n), R_bar_n = mean_m rewards -- the
         decoder is marginalized out so the latent policy is graded on the
@@ -216,7 +229,9 @@ def ladi_advantages(rewards: torch.Tensor, eps: float = 1e-6):
       * A_text: within each n, standardize_M rewards -- the text policy is
         never penalized for a poor latent, only for a poor decode of it.
 
-    Zero-variance groups carry advantage 0 and are flagged in the flat masks.
+    Zero-variance groups carry advantage 0 and are flagged in the flat masks:
+    flat_latent is a scalar (the latent group shares one standardizer) and
+    flat_text is per-latent.
     """
     r = torch.as_tensor(rewards, dtype=torch.float32)
     if r.dim() != 2:
@@ -285,9 +300,11 @@ def repulsion_force(z: torch.Tensor, eps: float = 1e-8):
     z: [N, D] the group's latents at one step (for the fused sampler, the
     group's samples at one thought position). Bandwidth sigma is the median
     pairwise distance; F_n = sum_{n' != n} 2(1 - d^2/2s^2) exp(-d^2/2s^2)
-    (z_n - z_n'). Nearby trajectories are pushed apart, distant ones barely
-    interact. Degenerate (identical) groups get zero force, never NaN.
-    Returns [N, D]."""
+    (z_n - z_n'). This is the kernel-gradient force of the Gaussian KDE: a
+    pair repels while d < sqrt(2)*sigma, the weight peaks around sigma, and
+    the term flips sign beyond sqrt(2)*sigma (a far member pulls the group
+    weakly rather than pushing it). Degenerate (identical) groups get zero
+    force, never NaN. Returns [N, D]."""
     if z.dim() != 2:
         raise ValueError("z must be [N, D]")
     diff = z[:, None, :] - z[None, :, :]                    # [N, N, D]

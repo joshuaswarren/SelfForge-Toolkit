@@ -96,3 +96,85 @@ def test_remap_does_not_invent_names():
 def test_empty_adapter_maps_nothing():
     new_sd, unmapped = remap_adapter_keys({}, COMPOSITE)
     assert not new_sd and not unmapped
+
+
+def test_remap_never_produces_double_adapter_name():
+    # The feared failure: a remap that yields lora_A.default.default.weight
+    # loads nowhere and silently merges the base unchanged.
+    sd = _causallm_sd()
+    new_sd, _ = remap_adapter_keys(sd, COMPOSITE)
+    assert new_sd and not any(".default.default." in k for k in new_sd)
+
+
+def test_end_to_end_merge_changes_weights():
+    """Real peft round-trip on a tiny Qwen4-MoE composite: inject on the
+    ImageTextToText class, remap a CausalLM-shaped checkpoint, load via
+    set_peft_model_state_dict, merge, assert merged weight != base.
+
+    This is the check that failed silently in production: the remap's
+    output must survive the actual peft load path (tuner key remap +
+    transformers-v5 conversion + load_state_dict), not just name-match.
+    """
+    pytest = __import__("pytest")
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    pytest.importorskip("peft")
+    if int(transformers.__version__.split(".")[0]) < 5:
+        pytest.skip("composite-class layout is transformers v5")
+    from transformers import (AutoModelForImageTextToText, Qwen4MoeConfig,
+                              Qwen4MoeTextConfig, Qwen4MoeVisionConfig)
+    from peft import LoraConfig, get_peft_model
+    from peft.utils.save_and_load import set_peft_model_state_dict
+
+    torch.manual_seed(0)
+    tc = Qwen4MoeTextConfig(
+        hidden_size=128, intermediate_size=256, moe_intermediate_size=64,
+        shared_expert_intermediate_size=128,
+        num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2,
+        num_experts=4, num_experts_per_tok=2, decoder_sparse_step=1,
+        vocab_size=512, max_position_embeddings=256,
+        linear_num_key_heads=2, linear_num_value_heads=2,
+        linear_key_head_dim=32, linear_value_head_dim=32)
+    cfg = Qwen4MoeConfig(
+        text_config=tc,
+        vision_config=Qwen4MoeVisionConfig(
+            depth=1, hidden_size=64, out_hidden_size=128))
+    model = AutoModelForImageTextToText.from_config(cfg)
+
+    layer = model.model.language_model.layers[1]
+    base_w = layer.linear_attn.out_proj.weight.detach().clone()
+
+    pm = get_peft_model(model, LoraConfig(
+        r=4, lora_alpha=8, target_modules=["out_proj"]))
+    have = {n for n, _ in pm.named_parameters()}
+    have |= {n for n, _ in pm.named_buffers()}
+
+    tgt = ("base_model.model.model.language_model.layers.1."
+           "linear_attn.out_proj")
+    a_key, b_key = f"{tgt}.lora_A.default.weight", f"{tgt}.lora_B.default.weight"
+    assert a_key in have and b_key in have
+    params = dict(pm.named_parameters())
+    A = torch.randn_like(params[a_key])
+    B = torch.randn_like(params[b_key])
+
+    # A checkpoint as a CausalLM-trained adapter writes it: model.model.X
+    # path, lora_[AB].weight without the adapter-name segment.
+    sd = {
+        "base_model.model.model.layers.1.linear_attn.out_proj."
+        "lora_A.weight": A,
+        "base_model.model.model.layers.1.linear_attn.out_proj."
+        "lora_B.weight": B,
+    }
+    new_sd, unmapped = remap_adapter_keys(sd, have)
+    assert not unmapped and len(new_sd) == 2
+
+    res = set_peft_model_state_dict(pm, new_sd)
+    # Other injected targets legitimately have no checkpoint entry (zero-
+    # init lora_B => zero merge delta); the provided keys must not land
+    # in missing/unexpected — that is what a .default.default. mangling
+    # would produce.
+    assert a_key not in res.missing_keys and b_key not in res.missing_keys
+    assert a_key not in res.unexpected_keys and b_key not in res.unexpected_keys
+    merged = pm.merge_and_unload()
+    merged_w = merged.model.language_model.layers[1].linear_attn.out_proj.weight
+    assert not torch.equal(merged_w, base_w)

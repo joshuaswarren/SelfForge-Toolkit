@@ -1,5 +1,4 @@
 """Unit tests for scripts/dflash2_speculator_recipe.py (Workbook #76)."""
-import re
 import sys
 from pathlib import Path
 

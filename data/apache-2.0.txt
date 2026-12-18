@@ -1,0 +1,5 @@
+Apache License
+Version 2.0
+
+Upstream: meta-models/Muse-Glimmer-1.5-30B (Apache-2.0).
+Abliterated derivative under same license; retain Meta attribution.

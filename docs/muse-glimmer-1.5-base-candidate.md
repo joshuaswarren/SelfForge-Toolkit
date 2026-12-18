@@ -43,3 +43,9 @@ python3 scripts/muse_glimmer_heretic_abliterate.py heretic-cmd --run \
 ```
 
 Re-run `verify_model.py` on the abliterated weights before training.
+
+## HF publish (#14224)
+
+See `docs/muse-glimmer-1.5-abliteration-hf-publish.md` and `scripts/muse_glimmer_hf_publish.py`
+for `joshuaswarren/Muse-Glimmer-1.5-30B-Heretic-Abliterated` (Apache-2.0, model card, SHA256,
+safetensors + GGUF/INT4).

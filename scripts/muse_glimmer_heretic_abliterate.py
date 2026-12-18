@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 
 SCHEMA = "muse-glimmer-heretic-plan/1"
@@ -66,6 +67,46 @@ def heretic_argv(model_id: str, out_dir: Path, heretic_bin: str | None = None) -
     return [exe, model_id, "--output-dir", str(out_dir)]
 
 
+def record_recipe(
+    out: Path,
+    model_id: str = DEFAULT_MODEL,
+    out_dir: Path | None = None,
+    heretic_bin: str | None = None,
+) -> dict:
+    """Emit JSON for HF model card (#14224): argv, layer plan, versions."""
+    plan = layer_plan_from_config(fetch_config(model_id))
+    odir = out_dir or Path("out/muse-glimmer-heretic")
+    argv = heretic_argv(model_id, odir, heretic_bin)
+    heretic_ver = ""
+    exe = argv[0]
+    if shutil.which(exe):
+        try:
+            heretic_ver = subprocess.check_output([exe, "--version"], text=True, stderr=subprocess.STDOUT).strip()
+        except (subprocess.CalledProcessError, FileNotFoundError):
+            heretic_ver = "unknown"
+    toolkit_sha = ""
+    try:
+        toolkit_sha = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], text=True, cwd=Path(__file__).resolve().parent.parent
+        ).strip()
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        toolkit_sha = "unknown"
+    doc = {
+        "schema": "muse-glimmer-heretic-recipe/1",
+        "recorded_at": datetime.now(timezone.utc).isoformat(),
+        "upstream_model": model_id,
+        "heretic_argv": argv,
+        "heretic_version": heretic_ver,
+        "toolkit_git_sha": toolkit_sha,
+        "layer_plan": plan,
+        "output_dir": str(odir),
+        "hf_publish_repo": "joshuaswarren/Muse-Glimmer-1.5-30B-Heretic-Abliterated",
+    }
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n")
+    return doc
+
+
 def run_heretic(model_id: str, out_dir: Path, *, dry_run: bool = False) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     argv = heretic_argv(model_id, out_dir)
@@ -88,6 +129,10 @@ def main(argv=None) -> int:
     h.add_argument("model", nargs="?", default=DEFAULT_MODEL)
     h.add_argument("--out", type=Path, default=Path("out/muse-glimmer-heretic"))
     h.add_argument("--run", action="store_true")
+    rr = sub.add_parser("record-recipe", help="write heretic_recipe.json for HF model card")
+    rr.add_argument("--out", type=Path, required=True)
+    rr.add_argument("--model", default=DEFAULT_MODEL)
+    rr.add_argument("--heretic-out", type=Path, default=Path("out/muse-glimmer-heretic"))
     t = sub.add_parser("test", help="assert 39+13 layer geometry")
     args = ap.parse_args(argv)
     if args.cmd == "layer-plan":
@@ -96,6 +141,9 @@ def main(argv=None) -> int:
         return 0
     if args.cmd == "heretic-cmd":
         return run_heretic(args.model, args.out, dry_run=not args.run)
+    if args.cmd == "record-recipe":
+        print(json.dumps(record_recipe(args.out, args.model, args.heretic_out), indent=2))
+        return 0
     if args.cmd == "test":
         plan = layer_plan_from_config(fetch_config())
         assert plan["swa_layers"] == 39 and plan["full_attention_layers"] == 13

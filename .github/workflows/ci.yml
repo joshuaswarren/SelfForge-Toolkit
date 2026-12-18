@@ -73,7 +73,7 @@ jobs:
             # CUDA (~3 GB); the pytorch.org cpu index serves the ~200 MB
             # wheel the tests actually need.
             .venv/bin/pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.6"
-            .venv/bin/pip install numpy pytest ruff==0.14.10
+            .venv/bin/pip install numpy pytest pyarrow ruff==0.14.10
           else
             echo "cached .venv restored for this runner"
           fi

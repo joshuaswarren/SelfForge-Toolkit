@@ -128,3 +128,19 @@ def test_system_message_omits_sources_paths():
     sys = next((m for m in msgs if m.get("role") == "system"), None)
     assert sys is not None
     assert "Sources:" not in sys["content"]
+
+
+def test_pairs_contain_no_private_fleet_metadata():
+    blob = PAIRS.read_text().lower()
+    forbidden = (
+        "omarchy-mplus-private",
+        "w8g-",
+        "w7c",
+        "99790df2",
+        "docs/lab-macs",
+        "h18-dual-ane-boot",
+        "m5-boot-authority",
+        "/receipts/",
+    )
+    for needle in forbidden:
+        assert needle not in blob, needle

@@ -64,7 +64,7 @@ def _corpus(n_tasks=6, harnesses=("codex", "claude-code")):
 
 
 def _rows(path):
-    return [json.loads(l) for l in Path(path).read_text().splitlines() if l.strip()]
+    return [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
 
 
 # --- replay mix ----------------------------------------------------------

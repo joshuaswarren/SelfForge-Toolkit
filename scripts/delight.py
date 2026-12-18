@@ -87,7 +87,6 @@ def pg_loss(log_probs, advantages, keep_mask=None):
 def delight_diagnostics(log_probs, advantages,
                         config: DelightConfig = DelightConfig()) -> dict:
     """Detached gate telemetry for a batch of (log_probs, advantages)."""
-    import torch
     lp = log_probs.detach().float()
     adv = advantages.detach().float()
     w, chi = dg_weights(lp, adv, config)
@@ -154,7 +153,6 @@ def per_example_logp(logits, labels):
     Returns a [B] tensor — the negative is each example's surprisal.
     Autograd flows through logits.
     """
-    import torch
 
     from rl_fixes import fixed_log_softmax
     logp = fixed_log_softmax(logits[:, :-1].float())

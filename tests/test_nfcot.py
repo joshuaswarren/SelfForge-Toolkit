@@ -230,8 +230,8 @@ def test_text_loss_uses_asymmetric_clip():
 
 
 def test_joint_loss_weights_alpha():
-    l = nfcot.ladi_joint_loss(torch.tensor(2.0), torch.tensor(4.0), alpha=0.75)
-    assert torch.isclose(l, torch.tensor(0.75 * 2.0 + 0.25 * 4.0))
+    loss = nfcot.ladi_joint_loss(torch.tensor(2.0), torch.tensor(4.0), alpha=0.75)
+    assert torch.isclose(loss, torch.tensor(0.75 * 2.0 + 0.25 * 4.0))
 
 
 # ---------------- LaDi-RL: repulsive-KDE diversity ----------------
@@ -271,7 +271,8 @@ def test_guided_sample_spreads_the_group():
     guided = nfcot.repulsive_nf_sample(head, h, position=0, total_positions=10,
                                        gamma_max=1.0,
                                        generator=torch.Generator().manual_seed(5))
-    spread = lambda x: torch.pdist(x).mean()
+    def spread(x):
+        return torch.pdist(x).mean()
     assert spread(guided) > spread(plain)
 
 

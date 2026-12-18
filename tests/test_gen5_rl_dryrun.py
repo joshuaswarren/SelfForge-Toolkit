@@ -48,7 +48,7 @@ def test_reward_is_exact_short_on_fixture_answer():
 
 
 def test_group_pipeline_produces_finite_advantages():
-    tasks = dr.load_fixture_tasks(FIXTURE_ROOT)
+    dr.load_fixture_tasks(FIXTURE_ROOT)
     rewards = torch.tensor([[1.0, 0.0], [1.0, 1.0], [0.0, 0.0]])
     adv, flat = dr.group_advantages_from(rewards)
     assert adv.shape == rewards.shape

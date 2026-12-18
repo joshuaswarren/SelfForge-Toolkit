@@ -40,8 +40,8 @@ SCHEMA = "gen5-verify/1"
 
 
 def read_tasks(path: Path) -> list[dict]:
-    return [json.loads(l) for l in Path(path).read_text().splitlines()
-            if l.strip()]
+    return [json.loads(line) for line in Path(path).read_text().splitlines()
+            if line.strip()]
 
 
 def heldout_tasks(tasks: list[dict]) -> list[dict]:
@@ -168,10 +168,10 @@ def _endpoint_verify(judge_ep: str, judge_model: str, key: str = ""):
 
 def _responses_generate(path: Path):
     rows = {}
-    for l in Path(path).read_text().splitlines():
-        if not l.strip():
+    for line in Path(path).read_text().splitlines():
+        if not line.strip():
             continue
-        r = json.loads(l)
+        r = json.loads(line)
         rows[r["task_id"]] = r.get("response", r.get("answer", ""))
 
     def generate(task: dict) -> str:
@@ -184,10 +184,10 @@ def _responses_generate(path: Path):
 
 def _ids_from(path: Path, key: str) -> list[str]:
     out = []
-    for l in Path(path).read_text().splitlines():
-        if not l.strip():
+    for line in Path(path).read_text().splitlines():
+        if not line.strip():
             continue
-        r = json.loads(l)
+        r = json.loads(line)
         out.append(r.get(key) or r.get("task_id"))
     return out
 

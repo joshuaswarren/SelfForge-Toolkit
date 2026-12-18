@@ -1,0 +1,134 @@
+name: ci
+
+# Runs on our own runners only; fork pull requests never reach them (the
+# repository setting run_workflows_from_fork_pull_requests stays false).
+# PRs run only the pytest files Squeal selects for the diff; a push to
+# main, a missing squeal baseline, or an inconclusive selection runs the
+# whole suite.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}   # one group per branch or PR: a newer run supersedes an older one
+  cancel-in-progress: true
+
+env:
+  SQUEAL_PIN_SHA256: b9c87af1d8213b2f979b0847839d53dc83cef2353732d99f71b94004b51fe813
+
+jobs:
+  lint:
+    runs-on: [self-hosted]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install ruff==0.14.10
+      - run: ruff check scripts tests
+
+  python:
+    runs-on: [self-hosted]
+    timeout-minutes: 30
+    outputs:
+      fallback: ${{ steps.squeal_gate.outputs.fallback }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0   # squeal diffs the working tree against the base ref
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        if: github.event_name == 'pull_request'
+        with:
+          node-version: "24"
+      - name: unpack pinned squeal
+        if: github.event_name == 'pull_request'
+        run: bash tools/ci-squeal-install.sh
+
+      # The built venv, keyed by runner and workflow hash: a venv is not
+      # relocatable (shebangs bake in this runner's workspace path), so the
+      # key carries runner.name and there is deliberately no restore-keys.
+      - name: Cache the test venv
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .venv
+          key: venv-${{ runner.os }}-${{ runner.name }}-${{ runner.arch }}-${{ hashFiles('.github/workflows/ci.yml') }}
+      - name: build the test venv
+        run: |
+          if [ ! -x .venv/bin/python ]; then
+            python3 -m venv .venv
+            # The suite imports torch, numpy and pytest - not the
+            # requirements.txt training stack. The PyPI torch wheel bundles
+            # CUDA (~3 GB); the pytorch.org cpu index serves the ~200 MB
+            # wheel the tests actually need.
+            .venv/bin/pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.6"
+            .venv/bin/pip install numpy pytest ruff==0.14.10
+          else
+            echo "cached .venv restored for this runner"
+          fi
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: keep build dirs out of squeal's change list
+        run: |
+          { echo ".venv/"; echo "squeal-parts/"; echo "*.pyc"; echo ".pytest_cache/"; } >> .git/info/exclude
+
+      - name: impact-scoped pytest via squeal (pull_request)
+        if: github.event_name == 'pull_request'
+        id: squeal_gate
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -e
+          node "$SQUEAL_CLI" start >/dev/null || true
+          # Wait for the shared export (published on every main push by
+          # squeal-share.yml) to reach the local daemon; without one there
+          # is no baseline, so fall back to the full suite.
+          imported=0
+          for i in $(seq 1 24); do
+            imported=$(node "$SQUEAL_CLI" status --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("importedCount",0))' || echo 0)
+            [ "$imported" -gt 0 ] && break
+            sleep 5
+          done
+          if [ "$imported" -eq 0 ]; then
+            echo "fallback=true" >> "$GITHUB_OUTPUT"
+            echo "no squeal export imported; running the full suite"
+            exit 0
+          fi
+          set +e
+          node "$SQUEAL_CLI" run python --base "origin/$BASE_REF" --wait 1200000 --json > squeal-run.json
+          python3 tools/ci_squeal_gate.py squeal-run.json
+          rc=$?
+          set -e
+          if [ "$rc" -eq 0 ]; then
+            echo "squeal passed its selected files" >&2
+          elif [ "$rc" -eq 1 ]; then
+            exit 1
+          else
+            echo "fallback=true" >> "$GITHUB_OUTPUT"
+            echo "squeal inconclusive; falling back to the full suite" >&2
+          fi
+
+      - name: stop squeal daemon
+        if: always() && github.event_name == 'pull_request'
+        run: node "$SQUEAL_CLI" stop >/dev/null 2>&1 || true
+
+      - name: pytest (full suite)
+        if: github.event_name != 'pull_request' || steps.squeal_gate.outputs.fallback == 'true'
+        run: python -m pytest -q
+
+      # Host-runnable shell gates (stub rift, no GPU): squeal's python
+      # selection never sees .sh changes, so these always run.
+      - name: shell gates
+        run: |
+          bash tests/test_cloudrift_gen5.sh
+          bash tests/test_gen5_train.sh

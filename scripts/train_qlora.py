@@ -37,7 +37,7 @@ def load_rows(corpus: Path) -> list[dict]:
     rows = []
     for f in files:
         with open(f) as fh:
-            rows.extend(json.loads(l) for l in fh if l.strip())
+            rows.extend(json.loads(line) for line in fh if line.strip())
     log(f"{len(rows)} rows from {corpus}")
     return rows
 

@@ -66,7 +66,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import crossdlm  # noqa: E402
 import gen5_recipe as g5  # noqa: E402
-import invariant_kernel as ik  # noqa: E402
 import nfcot  # noqa: E402
 import sft_overfit_guard as guard  # noqa: E402
 import ttsp  # noqa: E402
@@ -430,7 +429,7 @@ def rl_step(task: dict, latents: list[LatentRollout], config: Gen6Config,
             float(latent_loss.detach().item()),
             "text": None if text_loss is None else
             float(text_loss.detach().item())}
-    losses = [l for l in (latent_loss, text_loss) if l is not None]
+    losses = [loss for loss in (latent_loss, text_loss) if loss is not None]
     total = None
     if latent_loss is not None and text_loss is not None:
         total = nfcot.ladi_joint_loss(latent_loss, text_loss,
@@ -583,8 +582,8 @@ def main(argv=None) -> int:
     if args.demo:
         return _demo()
     if args.corpus_gate:
-        rows = [json.loads(l) for l in
-                args.corpus_gate.read_text().splitlines() if l.strip()]
+        rows = [json.loads(line) for line in
+                args.corpus_gate.read_text().splitlines() if line.strip()]
         rec = corpus_gate(rows, args.min_replay_frac)
         print(json.dumps(rec, indent=2))
         return 0 if rec["ok"] else 44

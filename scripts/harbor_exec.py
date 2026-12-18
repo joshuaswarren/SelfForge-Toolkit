@@ -47,6 +47,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import tomllib
 from dataclasses import dataclass, field
@@ -230,6 +231,20 @@ def _run_namespaced(app: Path, tests: Path, logs: Path, cmd: list[str],
     work = Path(tempfile.mkdtemp(prefix="harbor-ns-"))
     root = work / "rootfs"
     binds = _bind_rootfs(root, Path.home() if Path.home().is_dir() else None)
+    # Expose the caller's site-packages read-only so the chroot's python3
+    # can import pytest & co installed in the caller's env (e.g. a venv).
+    extra_py = []
+    seen_dirs: set[str] = set()
+    for key in ("purelib", "platlib"):
+        pkg_dir = sysconfig.get_path(key)
+        if pkg_dir and pkg_dir not in seen_dirs and Path(pkg_dir).is_dir():
+            seen_dirs.add(pkg_dir)
+            dest = f"/sft-{key}"
+            binds.append(
+                f"mkdir -p {shlex.quote(str(root))}{dest} && "
+                f"mount -o bind,ro {shlex.quote(pkg_dir)} "
+                f"{shlex.quote(str(root))}{dest}")
+            extra_py.append(dest)
     binds += [
         f"mount --bind {shlex.quote(str(app))} {shlex.quote(str(root))}/app",
         f"mount -o bind,ro {shlex.quote(str(tests))} "
@@ -244,7 +259,8 @@ def _run_namespaced(app: Path, tests: Path, logs: Path, cmd: list[str],
         "exec " + shlex.quote(CHROOT) + " " + shlex.quote(str(root))
         + " env -i "
         "PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp "
-        "PYTHONPATH=/app PYTHONDONTWRITEBYTECODE=1 "
+        + "PYTHONPATH=/app" + "".join(":" + d for d in extra_py) + " "
+        + "PYTHONDONTWRITEBYTECODE=1 "
         + "/bin/sh -c " + shlex.quote(
             "cd /app && exec " + " ".join(shlex.quote(c) for c in cmd)),
     ])
@@ -323,8 +339,8 @@ def _verifier_cmd(tests: Path) -> tuple[list[str], str]:
 def diff_similarity(candidate: str, reference: str) -> float:
     """difflib ratio on normalized unified-diff text (index lines dropped)."""
     def norm(d):
-        return "\n".join(l for l in (d or "").splitlines()
-                         if l.strip() and not l.startswith("index "))
+        return "\n".join(line for line in (d or "").splitlines()
+                         if line.strip() and not line.startswith("index "))
     return difflib.SequenceMatcher(None, norm(candidate),
                                    norm(reference)).ratio()
 

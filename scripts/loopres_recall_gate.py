@@ -141,6 +141,13 @@ def score_needle_hits(
     }
 
 
+def _per_key_hit_stats(per_key: dict) -> tuple[int, float]:
+    if not per_key:
+        return 0, 0.0
+    hits = sum(1 for v in per_key.values() if bool(v))
+    return hits, hits / len(per_key)
+
+
 def recall_regression_gate(
     baseline: dict,
     candidate: dict,
@@ -160,22 +167,37 @@ def recall_regression_gate(
     }
     b_pk = baseline.get("per_key") or {}
     c_pk = candidate.get("per_key") or {}
-    regressions = []
-    for key, b_hit in b_pk.items():
-        if key not in c_pk:
-            regressions.append({"key": key, "reason": "missing"})
-            continue
-        if bool(b_hit) and not bool(c_pk[key]):
-            regressions.append({"key": key, "reason": "regressed"})
-    b_rate = float(baseline.get("hit_rate", 0.0))
-    c_rate = float(candidate.get("hit_rate", 0.0))
+    b_keys = set(b_pk.keys())
+    c_keys = set(c_pk.keys())
+    key_sets_match = b_keys == c_keys and bool(b_keys)
+
+    regressions: list[dict] = []
+    if not key_sets_match:
+        regressions.append({
+            "key": "*",
+            "reason": "key_set_mismatch",
+            "only_baseline": sorted(b_keys - c_keys),
+            "only_candidate": sorted(c_keys - b_keys),
+        })
+    else:
+        for key, b_hit in b_pk.items():
+            if bool(b_hit) and not bool(c_pk[key]):
+                regressions.append({"key": key, "reason": "regressed"})
+
+    b_hits, b_rate = _per_key_hit_stats(b_pk)
+    c_hits, c_rate = _per_key_hit_stats(c_pk)
     rate_ok = c_rate + tol >= b_rate
-    keys_ok = int(candidate.get("hits", 0)) >= min_keys if min_keys else True
-    ok = fixture_ok and rate_ok and not regressions and keys_ok
+    keys_ok = c_hits >= min_keys if min_keys else True
+    ok = fixture_ok and key_sets_match and rate_ok and keys_ok and not any(
+        r.get("reason") == "regressed" for r in regressions
+    )
     return {
         "schema": SCHEMA,
         "fixture_match": fixture_ok,
         "fixture_mismatch": fixture_mismatch,
+        "key_sets_match": key_sets_match,
+        "baseline_hits": b_hits,
+        "candidate_hits": c_hits,
         "baseline_hit_rate": b_rate,
         "candidate_hit_rate": c_rate,
         "regressions": regressions,

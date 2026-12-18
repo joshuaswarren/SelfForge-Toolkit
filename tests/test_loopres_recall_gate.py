@@ -57,12 +57,37 @@ def test_regression_gate_fails_on_key_regression():
     base = lrg.eval_fixture_with_lookup(
         fix, lrg.perfect_table_from_fixture(fix), seed=10)
     cand = dict(base)
-    cand["hits"] = 3
-    cand["hit_rate"] = 0.75
+    cand["hits"] = 4
+    cand["hit_rate"] = 1.0
     cand["per_key"] = {**{f"k{i}": True for i in range(3)}, "k3": False}
     rec = lrg.recall_regression_gate(base, cand)
     assert rec["ok"] is False
+    assert rec["candidate_hits"] == 3
     assert rec["regressions"]
+
+
+def test_regression_gate_ignores_stale_hits_fields():
+    fix = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(13))
+    base = lrg.eval_fixture_with_lookup(
+        fix, lrg.perfect_table_from_fixture(fix), seed=13)
+    cand = dict(base)
+    cand["hits"] = 0
+    cand["hit_rate"] = 0.0
+    rec = lrg.recall_regression_gate(base, cand)
+    assert rec["ok"] is True
+    assert rec["candidate_hits"] == rec["baseline_hits"] == 4
+
+
+def test_regression_gate_rejects_per_key_set_mismatch():
+    fix = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(14))
+    base = lrg.eval_fixture_with_lookup(
+        fix, lrg.perfect_table_from_fixture(fix), seed=14)
+    cand = dict(base)
+    cand["per_key"] = {k: v for k, v in base["per_key"].items() if k != "k3"}
+    rec = lrg.recall_regression_gate(base, cand)
+    assert rec["ok"] is False
+    assert rec["key_sets_match"] is False
+    assert rec["regressions"][0]["reason"] == "key_set_mismatch"
 
 
 def test_cli_demo_json():

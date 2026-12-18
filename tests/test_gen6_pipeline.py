@@ -160,6 +160,7 @@ def test_hf_token_sources(tmp_path, monkeypatch):
 def test_check_hf_auth_missing_and_present(tmp_path, monkeypatch):
     monkeypatch.delenv("HF_TOKEN", raising=False)
     monkeypatch.delenv("HF_TOKEN_FILE", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
     ok, msg = gp.check_hf_auth(token=None)
     assert ok is False and "no HF token" in msg
     ok2, _ = gp.check_hf_auth(token="hf_x")

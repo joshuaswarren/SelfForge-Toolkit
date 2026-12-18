@@ -1,0 +1,50 @@
+# SelfForge-35B Gen-7 pipeline (Workbook #14189) — DFlash2 speculator +
+# dual-branch WSD MoE soup + deterministic combine + top_k 3->4 ablation.
+# Composes merged toolkit pieces: #49 (configs/dflash2-selfforge-35b-3l.yaml,
+# scripts/dflash2_speculator_recipe.py) and #50 (scripts/moe_soup.py,
+# scripts/moe_combine.py, scripts/moe_topk_ablate.py,
+# docs/moe-souping-determinism.md). This config names stages, gates and
+# recipe knobs — infra/exec commands stay the Gen-6 trainer's. Dry-run with
+# scripts/gen7_dryrun.py before launch.
+schema: selfforge-gen7-pipeline/1
+seed: 14189
+
+# The souped verifier Gen-7 produces and the DFlash2 draft distills from.
+verifier_out: joshuaswarren/SelfForge-35B-Gen7
+
+# Dual-branch WSD: both cooldowns fork the same stable-phase checkpoint.
+wsd:
+  stable_checkpoint: stable-phase   # filled at launch: path/repo of the WSD stable ckpt
+  branches:
+    stage2a_hq:
+      mix: hq                        # high-quality cooldown mix
+      moe_combine: deterministic     # scripts/moe_combine.py argsort+scatter (no atomicAdd jitter)
+      top_k_train: 3
+    stage2b_broad:
+      mix: broad                     # broad cooldown mix
+      moe_combine: deterministic
+      top_k_train: 3
+
+# Linear soup of the two branch ends; ships only if it beats BOTH on every
+# held-out BPB domain (PreTrainBench ApexLM-5.4B-A1B recipe, clean-roomed).
+moe_soup:
+  recipe: scripts/moe_soup.py
+  w_hq: 0.80                         # 0.80 * HQ + 0.20 * Broad
+  gate: beats_all_bpb
+  min_margin: 0.0
+
+# Inference-time top_k bump: trained at 3, evaluate at 4, keep only if the
+# held-out gate prefers it (GPT-6.3 Astra knob; lift is theirs, not asserted).
+topk_ablation:
+  recipe: scripts/moe_topk_ablate.py
+  trained_k: 3
+  candidate_ks: [4]
+  gate: beats_all_bpb
+
+# Serving speculator trained against the GATED soup output — never the raw
+# branches. Emits `speculators train` yaml via dflash2_speculator_recipe.py.
+dflash2_speculator:
+  preset: selfforge-35b
+  recipe: configs/dflash2-selfforge-35b-3l.yaml
+  emit_tool: scripts/dflash2_speculator_recipe.py
+  verifier: ${verifier_out}          # resolved after the soup gate passes

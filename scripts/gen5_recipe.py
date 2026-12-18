@@ -63,6 +63,7 @@ import fineenvs  # noqa: E402
 import invariant_kernel as ik  # noqa: E402
 import invariant_parity as ip  # noqa: E402
 import rollout_parity_gate as rpg  # noqa: E402
+import sid1_rlvr_guards as sid1  # noqa: E402
 import ttsp  # noqa: E402
 
 SCHEMA = "gen5-recipe/1"
@@ -93,6 +94,13 @@ class RecipeConfig:
     artrl: bool = True             # rewrite zero-variance OptBench groups
     held_out_ids: frozenset = frozenset()
     seed: int = 10815
+    # SID-1 / workbook #81: strict TI/TO on prompt_ids+gen_ids; Dr. GRPO watchdog.
+    tito_strict: bool = False
+    advantage_norm: str = "grpo"   # grpo | dr_grpo (mean-only, no std)
+    sid1_watchdog: bool = False
+    valid_vocab_size: int = 0      # in-vocab size for OOV tail mass; 0 = infer - 1
+    dr_grpo_length_penalty_coef: float = 0.05
+    hybrid_swa: dict | None = None   # optional 3L2G + pin_terminal_global_layer (G*)
 
 
 @dataclass
@@ -345,7 +353,12 @@ def rl_step(task: dict, rollouts: list[PolicyRollout], config: RecipeConfig,
 
     rewards = score_responses(task, [r.response for r in rollouts], verify)
     r = torch.tensor(rewards, dtype=torch.float32).view(1, -1)
-    advantages, flat = delight.group_advantages(r)
+    if config.advantage_norm == "dr_grpo":
+        advantages, flat = sid1.dr_grpo_advantages(r)
+    elif config.advantage_norm == "grpo":
+        advantages, flat = delight.group_advantages(r)
+    else:
+        raise ValueError(f"unknown advantage_norm {config.advantage_norm!r}")
     advantages = advantages.reshape(-1)
     flat = flat.reshape(-1)
 
@@ -354,7 +367,49 @@ def rl_step(task: dict, rollouts: list[PolicyRollout], config: RecipeConfig,
                    {x.harness for x in rollouts}),
                "rewards": rewards,
                "zero_variance": bool(flat.any().item()),
-               "held_out": tid in config.held_out_ids}
+               "held_out": tid in config.held_out_ids,
+               "advantage_norm": config.advantage_norm}
+
+    if config.tito_strict:
+        receipt["tito"] = [
+            sid1.validate_policy_rollout_tito(ro, labels=ro.labels)
+            for ro in rollouts
+        ]
+
+    if config.hybrid_swa is not None:
+        hcfg = sid1.hybrid_swa_from_dict(config.hybrid_swa)
+        if hcfg is not None:
+            receipt["hybrid_swa"] = {
+                "pattern": hcfg.pattern,
+                "swa_window": hcfg.swa_window,
+                "pin_terminal_global_layer": hcfg.pin_terminal_global_layer,
+            }
+
+    if config.sid1_watchdog and config.advantage_norm == "dr_grpo":
+        lengths = torch.tensor(
+            [len(ro.gen_ids or []) for ro in rollouts], dtype=torch.float32)
+        vsize = config.valid_vocab_size
+        if vsize <= 0:
+            lg0 = rollouts[0].train_logits or rollouts[0].logits
+            if lg0 is not None:
+                vsize = int(lg0.shape[-1]) - 1
+            else:
+                vsize = 0
+        last_lg = sid1.stack_rollout_last_logits(rollouts, max(vsize, 1))
+        wd = sid1.dr_grpo_step_watchdog(
+            advantages,
+            lengths,
+            last_lg if vsize > 0 else None,
+            valid_vocab_size=max(vsize, 1),
+            length_penalty_coef=config.dr_grpo_length_penalty_coef,
+        )
+        receipt["sid1_watchdog"] = {
+            "corr_advantage_length": wd["corr_advantage_length"],
+            "oov_logit_mass_mean": wd["oov_logit_mass_mean"],
+            "alerts": wd["alerts"],
+        }
+        if wd["alerts"]:
+            advantages = wd["advantages_adjusted"]
 
     if config.require_ttsp_gate or config.ttsp_gate is not None:
         gate_ok, gate_why = ttsp.check_gate_receipt(config.ttsp_gate)

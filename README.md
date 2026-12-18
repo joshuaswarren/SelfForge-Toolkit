@@ -194,6 +194,10 @@ SF_EXTRA_CMD='bash scripts/gen5_rl.sh' scripts/cloudrift_gen5.sh ...
   transport, exact chunked/tiled reverse KL / forward KL / JSD with
   recomputed backward, and zero-logit-materialization DPG + OPD fusion);
   see `docs/full-vocab-opd.md`
+- `scripts/crossdlm.py` — CrossDLM suffix-gradient distillation loss for
+  block-parallel drafters (one teacher forward + one input-embedding backward
+  per completion, K importance-weighted one-step student completions, block
+  size 4..16); see `docs/crossdlm.md`
 - `scripts/quantize_gsq_rco.py` — ISTA-DASLab GSQ-RCO non-uniform GGUF
   packer (`Q3_K` ~16.61 GB / `IQ2_S` ~13.39 GB for 24 GB GPUs & 32 GB
   Macs, Strata-ready); see `docs/gsq-rco-quantization.md`

@@ -9,7 +9,6 @@ Run: python3 -m pytest tests/test_merge_adapter_support_files.py
 import sys
 from pathlib import Path
 
-import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 from merge_adapter import copy_base_support_files

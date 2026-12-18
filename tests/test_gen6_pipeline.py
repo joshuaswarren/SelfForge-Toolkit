@@ -47,10 +47,11 @@ def _corpus(tmp_path):
     zero banned assistant code blocks."""
     c = tmp_path / "corpus"
     c.mkdir(exist_ok=True)
-    row = lambda rp: json.dumps({
-        "messages": [{"role": "user", "content": "u"},
-                     {"role": "assistant", "content": "print(1)"}],
-        "replay": rp})
+    def row(rp):
+        return json.dumps({
+            "messages": [{"role": "user", "content": "u"},
+                         {"role": "assistant", "content": "print(1)"}],
+            "replay": rp})
     (c / "train.jsonl").write_text(
         "\n".join(row(i < 7) for i in range(10)) + "\n")
     (c / "rl_prompts.jsonl").write_text(row(False) + "\n")
@@ -161,6 +162,8 @@ def test_hf_token_sources(tmp_path, monkeypatch):
 def test_check_hf_auth_missing_and_present(tmp_path, monkeypatch):
     monkeypatch.delenv("HF_TOKEN", raising=False)
     monkeypatch.delenv("HF_TOKEN_FILE", raising=False)
+    # hf_token's last resort is ~/.cache/huggingface/token - isolate HOME so
+    # a dev box's real token cannot leak into the "missing" case.
     monkeypatch.setenv("HOME", str(tmp_path))
     ok, msg = gp.check_hf_auth(token=None)
     assert ok is False and "no HF token" in msg

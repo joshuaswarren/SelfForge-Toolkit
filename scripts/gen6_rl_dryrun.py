@@ -38,13 +38,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import artrl_rewriter as artrl        # noqa: E402
 import crossdlm                       # noqa: E402
 import gen5_rl_dryrun as g5dr         # noqa: E402  launch guard
-import gen6_recipe as g6              # noqa: E402
 import invariant_parity as ip         # noqa: E402
 import lt2                            # noqa: E402
 import maple_ladir as ml              # noqa: E402
 from gen6_recipe import (Gen6Config, LatentRollout, TextRollout,  # noqa: E402
                          rl_step)
-from speedup_coverage_reward import Grade, finish  # noqa: E402
+from speedup_coverage_reward import Grade  # noqa: E402
 
 SCHEMA = "gen6-rl-dryrun/1"
 REFUSE = 44

@@ -21,7 +21,6 @@ import argparse
 import json
 import re
 import struct
-import sys
 
 # ggml_type enum values -> canonical names. Derived from the INSTALLED
 # toolchain (gguf-py GGMLQuantizationType on the build host), never hand-
@@ -50,19 +49,24 @@ def parse_gguf_header(buf):
     if buf[:4] != b"GGUF":
         raise SystemExit("not a GGUF file")
     off = 4
-    ver, = struct.unpack_from("<I", buf, off); off += 4
-    n_tensors, n_kv = struct.unpack_from("<QQ", buf, off); off += 16
+    ver, = struct.unpack_from("<I", buf, off)
+    off += 4
+    n_tensors, n_kv = struct.unpack_from("<QQ", buf, off)
+    off += 16
 
     def rd_str(o):
-        n, = struct.unpack_from("<Q", buf, o); o += 8
+        n, = struct.unpack_from("<Q", buf, o)
+        o += 8
         return buf[o:o + n].decode("utf-8", "replace"), o + n
 
     def rd_val(t, o):
         if t == 8:
             return rd_str(o)
         if t == 9:
-            et, = struct.unpack_from("<I", buf, o); o += 4
-            n, = struct.unpack_from("<Q", buf, o); o += 8
+            et, = struct.unpack_from("<I", buf, o)
+            o += 4
+            n, = struct.unpack_from("<Q", buf, o)
+            o += 8
             if et == 8:
                 first, _ = rd_str(o)
                 for _ in range(n):
@@ -75,14 +79,18 @@ def parse_gguf_header(buf):
     kv = {}
     for _ in range(n_kv):
         k, off = rd_str(off)
-        t, = struct.unpack_from("<I", buf, off); off += 4
+        t, = struct.unpack_from("<I", buf, off)
+        off += 4
         kv[k], off = rd_val(t, off)
     tensors = []
     for _ in range(n_tensors):
         name, off = rd_str(off)
-        nd, = struct.unpack_from("<I", buf, off); off += 4
-        dims = struct.unpack_from("<" + "Q" * nd, buf, off); off += 8 * nd
-        t, = struct.unpack_from("<I", buf, off); off += 4
+        nd, = struct.unpack_from("<I", buf, off)
+        off += 4
+        dims = struct.unpack_from("<" + "Q" * nd, buf, off)
+        off += 8 * nd
+        t, = struct.unpack_from("<I", buf, off)
+        off += 4
         off += 8  # data offset (recomputed by readers; not needed here)
         tensors.append((name, QT.get(t, str(t)), dims))
     return ver, kv, tensors

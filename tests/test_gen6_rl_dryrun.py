@@ -11,7 +11,6 @@ import json
 import sys
 from pathlib import Path
 
-import pytest
 import torch
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
@@ -103,7 +102,7 @@ def test_latent_group_shapes_and_bitwise_audit():
     gen = torch.Generator().manual_seed(0)
     group = dr.make_latent_group(_rec("t/1"), gen)
     assert len(group) == dr.N_LAT
-    assert all(len(l.texts) == dr.M_TXT for l in group)
+    assert all(len(lat.texts) == dr.M_TXT for lat in group)
     tr = group[0].texts[0]
     assert tr.logits.shape == (dr.T_SEQ, dr.V_VOC)
     assert tr.logp_new.shape == (dr.L_TOK,)

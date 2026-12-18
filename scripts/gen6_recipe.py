@@ -67,6 +67,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import crossdlm  # noqa: E402
 import gen5_recipe as g5  # noqa: E402
 import nfcot  # noqa: E402
+import rollout_parity_gate as rpg  # noqa: E402
 import sft_overfit_guard as guard  # noqa: E402
 import ttsp  # noqa: E402
 
@@ -311,21 +312,9 @@ class LatentRollout:
 
 
 def _invariant_audit(texts: list[TextRollout]) -> dict:
-    """Same audit as gen5_recipe: rollout vs trainer logp must be bitwise."""
-    worst, checked, missing_train = 0.0, 0, 0
-    for r in texts:
-        lp_r = g5._rollout_logp(r)
-        lp_t = g5._train_logp(r)
-        if lp_r is None and lp_t is None:
-            continue
-        if lp_r is None or lp_t is None:
-            missing_train += 1
-            continue
-        worst = max(worst, float((lp_r - lp_t).abs().max().item()))
-        checked += 1
-    bitwise = checked > 0 and missing_train == 0 and worst == 0.0
-    return {"checked": checked, "missing_train": missing_train,
-            "max_gap": worst, "bitwise": bitwise}
+    """Same audit as gen5_recipe: rollout vs trainer logp must be bitwise
+    (``rollout_parity_gate``; ``rollout_probs_diff_max`` rides in the receipt)."""
+    return rpg.audit((g5._rollout_logp(r), g5._train_logp(r)) for r in texts)
 
 
 def rl_step(task: dict, latents: list[LatentRollout], config: Gen6Config,
@@ -381,11 +370,7 @@ def rl_step(task: dict, latents: list[LatentRollout], config: Gen6Config,
     receipt["invariant_kernel"] = inv
     if config.invariant_check and not inv["bitwise"]:
         receipt["ok"] = False
-        receipt["error"] = (
-            f"train-inference logp gap {inv['max_gap']} != 0 (IS ratio != 1)"
-            if inv["max_gap"] != 0.0 else
-            f"{inv['missing_train']} rollout(s) lack train_logits and "
-            f"{inv['checked']} were audited")
+        receipt["error"] = rpg.failure_message(inv)
         return receipt
 
     rewards = [[float(v) for v in g5.score_responses(

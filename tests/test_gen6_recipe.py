@@ -254,6 +254,18 @@ def test_rl_step_fails_invariant_without_train_logits():
     assert not rec["ok"] and not rec["invariant_kernel"]["bitwise"]
 
 
+def test_rl_step_fails_invariant_on_nan_trainer_logit():
+    """A NaN gap used to fold to 0.0 under max(); the gate must fail the step."""
+    lats = _latents()
+    t = lats[0].texts[0]
+    t.train_logits = t.train_logits.clone()
+    t.train_logits[0, 0] = float("nan")
+    rec = g6.rl_step(TASK, lats, _cfg())
+    assert not rec["ok"] and not rec["invariant_kernel"]["bitwise"]
+    assert "non-finite" in rec["error"]
+    assert rec["invariant_kernel"]["rollout_probs_diff_max"] == float("inf")
+
+
 # ---------------- Stage-2: LaDi-RL credit ----------------
 
 def test_rl_step_advantages_match_direct_ladi():

@@ -13,6 +13,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import random
 import sys
@@ -25,6 +26,33 @@ SCHEMA = "loopres-recall-gate/1"
 NTK_4K_CTX = 4096
 DEFAULT_NUM_KEYS = 4
 REFUSE = 44
+FIXTURE_SCHEMA = "multi-needle-ntk4k/1"
+
+
+def fixture_content_hash(fixture: "MultiNeedleNTK4KFixture", *, seed: int | None) -> str:
+    payload = {
+        "schema": FIXTURE_SCHEMA,
+        "ctx_len": fixture.ctx_len,
+        "seed": seed,
+        "tokens": fixture.tokens,
+        "needles": [
+            {"key_id": n.key_id, "value_id": n.value_id,
+             "position": n.position, "label": n.label}
+            for n in fixture.needles
+        ],
+        "query_positions": list(fixture.query_positions),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _fixture_identity(score: dict) -> tuple:
+    return (
+        score.get("schema"),
+        score.get("ctx_len"),
+        score.get("seed"),
+        score.get("fixture_hash"),
+    )
 
 
 @dataclass(frozen=True)
@@ -94,12 +122,18 @@ def build_multi_needle_ntk4k_fixture(
 def score_needle_hits(
     fixture: MultiNeedleNTK4KFixture,
     predicted_value_ids: dict[str, int],
+    *,
+    seed: int | None = None,
 ) -> dict:
     hits = []
     for n in fixture.needles:
         pred = predicted_value_ids.get(n.label)
         hits.append(pred == n.value_id)
     return {
+        "schema": SCHEMA,
+        "ctx_len": fixture.ctx_len,
+        "seed": seed,
+        "fixture_hash": fixture_content_hash(fixture, seed=seed),
         "n_keys": len(fixture.needles),
         "hits": sum(hits),
         "hit_rate": sum(hits) / len(hits) if hits else 0.0,
@@ -115,6 +149,15 @@ def recall_regression_gate(
     tol: float = 1e-9,
 ) -> dict:
     """Fail-closed if any key recall regresses below baseline."""
+    id_b = _fixture_identity(baseline)
+    id_c = _fixture_identity(candidate)
+    fixture_ok = id_b == id_c and all(v is not None for v in id_b)
+    fixture_mismatch = None if fixture_ok else {
+        "baseline": dict(zip(
+            ("schema", "ctx_len", "seed", "fixture_hash"), id_b)),
+        "candidate": dict(zip(
+            ("schema", "ctx_len", "seed", "fixture_hash"), id_c)),
+    }
     b_pk = baseline.get("per_key") or {}
     c_pk = candidate.get("per_key") or {}
     regressions = []
@@ -128,9 +171,11 @@ def recall_regression_gate(
     c_rate = float(candidate.get("hit_rate", 0.0))
     rate_ok = c_rate + tol >= b_rate
     keys_ok = int(candidate.get("hits", 0)) >= min_keys if min_keys else True
-    ok = rate_ok and not regressions and keys_ok
+    ok = fixture_ok and rate_ok and not regressions and keys_ok
     return {
         "schema": SCHEMA,
+        "fixture_match": fixture_ok,
+        "fixture_mismatch": fixture_mismatch,
         "baseline_hit_rate": b_rate,
         "candidate_hit_rate": c_rate,
         "regressions": regressions,
@@ -146,8 +191,10 @@ def perfect_table_from_fixture(fixture: MultiNeedleNTK4KFixture) -> dict[str, in
 def eval_fixture_with_lookup(
     fixture: MultiNeedleNTK4KFixture,
     lookup: dict[str, int],
+    *,
+    seed: int | None = None,
 ) -> dict:
-    return score_needle_hits(fixture, lookup)
+    return score_needle_hits(fixture, lookup, seed=seed)
 
 
 def probe_lt2_model(
@@ -185,7 +232,8 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     if a.cmd == "demo":
         fix = build_multi_needle_ntk4k_fixture(rng=random.Random(a.seed))
-        perfect = eval_fixture_with_lookup(fix, perfect_table_from_fixture(fix))
+        perfect = eval_fixture_with_lookup(
+            fix, perfect_table_from_fixture(fix), seed=a.seed)
         print(json.dumps({"fixture": fix.to_dict(), "perfect": perfect}, indent=2))
         return 0
     if a.cmd == "check":

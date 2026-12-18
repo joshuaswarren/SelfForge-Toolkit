@@ -21,20 +21,28 @@ def test_fixture_four_keys_ntk4k():
 
 def test_perfect_lookup_scores_four_of_four():
     fix = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(2))
-    scores = lrg.eval_fixture_with_lookup(fix, lrg.perfect_table_from_fixture(fix))
+    scores = lrg.eval_fixture_with_lookup(
+        fix, lrg.perfect_table_from_fixture(fix), seed=2)
     assert scores["hits"] == 4
     assert scores["hit_rate"] == 1.0
 
 
 def test_regression_gate_passes_when_equal():
-    base = {"hit_rate": 1.0, "hits": 4, "per_key": {f"k{i}": True for i in range(4)}}
+    fix = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(9))
+    base = lrg.eval_fixture_with_lookup(
+        fix, lrg.perfect_table_from_fixture(fix), seed=9)
     rec = lrg.recall_regression_gate(base, dict(base))
     assert rec["ok"] is True
 
 
 def test_regression_gate_fails_on_key_regression():
-    base = {"hit_rate": 1.0, "hits": 4, "per_key": {f"k{i}": True for i in range(4)}}
-    cand = {"hit_rate": 0.75, "hits": 3, "per_key": {**{f"k{i}": True for i in range(3)}, "k3": False}}
+    fix = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(10))
+    base = lrg.eval_fixture_with_lookup(
+        fix, lrg.perfect_table_from_fixture(fix), seed=10)
+    cand = dict(base)
+    cand["hits"] = 3
+    cand["hit_rate"] = 0.75
+    cand["per_key"] = {**{f"k{i}": True for i in range(3)}, "k3": False}
     rec = lrg.recall_regression_gate(base, cand)
     assert rec["ok"] is False
     assert rec["regressions"]
@@ -47,3 +55,26 @@ def test_cli_demo_json():
     assert proc.returncode == 0, proc.stderr
     payload = json.loads(proc.stdout)
     assert payload["perfect"]["hits"] == 4
+
+def test_regression_gate_rejects_mismatched_fixtures():
+    bfix = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(1))
+    cfix = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(2))
+    baseline = lrg.eval_fixture_with_lookup(
+        bfix, lrg.perfect_table_from_fixture(bfix), seed=1)
+    candidate = lrg.eval_fixture_with_lookup(
+        cfix, lrg.perfect_table_from_fixture(cfix), seed=2)
+    rec = lrg.recall_regression_gate(baseline, candidate)
+    assert rec["ok"] is False
+    assert rec["fixture_match"] is False
+    assert rec["fixture_mismatch"] is not None
+
+
+def test_score_payload_includes_fixture_identity():
+    fix = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(3))
+    s = lrg.eval_fixture_with_lookup(
+        fix, lrg.perfect_table_from_fixture(fix), seed=3)
+    assert s["schema"] == lrg.SCHEMA
+    assert s["ctx_len"] == lrg.NTK_4K_CTX
+    assert s["seed"] == 3
+    assert isinstance(s["fixture_hash"], str) and len(s["fixture_hash"]) == 64
+

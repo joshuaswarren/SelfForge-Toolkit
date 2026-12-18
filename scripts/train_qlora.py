@@ -89,6 +89,22 @@ def main() -> int:
     ap.add_argument("--merge", action="store_true",
                     help="also write a merged BF16 checkpoint under OUT/merged")
     ap.add_argument("--seed", type=int, default=10815)
+    # Overfit guard (scripts/sft_overfit_guard.py): Gen-5 run 5 hit 97%
+    # token accuracy on a zero-replay corpus and forgot general coding —
+    # canary 13/50, OptBench 0/240. --no-overfit-guard restores run-5
+    # behavior; the guard is on by default.
+    ap.add_argument("--token-acc-cap", type=float, default=0.95,
+                    help="early-stop when every log in the last "
+                    "--acc-cap-window shows token accuracy >= this")
+    ap.add_argument("--acc-cap-window", type=int, default=3)
+    ap.add_argument("--replay-drift", type=float, default=0.25,
+                    help="early-stop when replay-probe NLL rises more than "
+                    "this fraction over its epoch-0 baseline (forgetting "
+                    "signature); needs replay-tagged rows in the corpus")
+    ap.add_argument("--probe-rows", type=int, default=8)
+    ap.add_argument("--no-overfit-guard", action="store_true",
+                    help="disable the token-acc cap and replay-drift "
+                    "early-stop probes")
     from delight import add_delight_args
     from full_vocab_opd import add_opd_args
     add_delight_args(ap)
@@ -150,6 +166,86 @@ def main() -> int:
 
     rows = load_rows(Path(args.corpus))
     teacher_head = None
+
+    from transformers import TrainerCallback
+    from sft_overfit_guard import acc_value, is_replay
+
+    callbacks = []
+
+    if not args.no_overfit_guard and args.token_acc_cap:
+        window = args.acc_cap_window
+
+        class _AccCap(TrainerCallback):
+            """Stop when token accuracy saturates — the memorization
+            signature that preceded Gen-5's catastrophic forgetting."""
+
+            def __init__(self):
+                self.tail = []
+
+            def on_log(self, args_, state, control, logs=None, **kw):
+                acc = acc_value(logs or {})
+                if acc is None:
+                    return
+                self.tail = (self.tail + [acc])[-window:]
+                if len(self.tail) == window and min(self.tail) >= args.token_acc_cap:
+                    log(f"early-stop: token accuracy >= {args.token_acc_cap} "
+                        f"for {window} consecutive logs (last {acc:.3f})")
+                    control.should_training_stop = True
+                    control.should_save = True
+
+        callbacks.append(_AccCap())
+
+    probe_enc = []
+    if not args.no_overfit_guard:
+        replay_rows = [r for r in rows if is_replay(r)]
+        if replay_rows:
+            for r in replay_rows[:args.probe_rows]:
+                text = tok.apply_chat_template(
+                    r["messages"], tokenize=False, add_generation_prompt=False)
+                probe_enc.append(
+                    tok(text, return_tensors="pt", truncation=True,
+                        max_length=args.seq_len))
+        else:
+            log("overfit-guard: no replay rows in corpus — "
+                "replay-drift probe disabled (the check-corpus gate is "
+                "the fix; rerun prepare_corpus with replay data)")
+
+    if probe_enc:
+        drift_tol = args.replay_drift
+
+        class _ReplayDrift(TrainerCallback):
+            """Canary early-stop: NLL on held-aside replay rows. If the
+            adapter is forgetting general-domain text, replay NLL climbs
+            while train loss still falls — stop before it collapses."""
+
+            def __init__(self):
+                self.baseline = None
+
+            def on_epoch_end(self, args_, state, control, model=None, **kw):
+                dev = next(model.parameters()).device
+                was_training = model.training
+                model.eval()
+                total = 0.0
+                with torch.no_grad():
+                    for e in probe_enc:
+                        ids = e["input_ids"].to(dev)
+                        total += model(input_ids=ids, labels=ids).loss.item()
+                if was_training:
+                    model.train()
+                nll = total / len(probe_enc)
+                if self.baseline is None:
+                    self.baseline = nll
+                    log(f"replay-probe baseline NLL {nll:.3f}")
+                    return
+                drift = nll / self.baseline - 1.0
+                log(f"replay-probe NLL {nll:.3f} (drift {drift:+.1%})")
+                if drift > drift_tol:
+                    log(f"early-stop: replay drift {drift:+.1%} exceeds "
+                        f"{drift_tol:.0%} — forgetting detected")
+                    control.should_training_stop = True
+                    control.should_save = True
+
+        callbacks.append(_ReplayDrift())
     if args.delight_gate or args.opd:
         # Contrastive rows become paired rollouts: chosen adv=+1,
         # rejected adv=-1. When --opd is enabled with --opd-teacher-packets,
@@ -237,6 +333,7 @@ def main() -> int:
             train_dataset=data,
             data_collator=OPDPadCollator(tok.pad_token_id),
             processing_class=tok,
+            callbacks=callbacks,
         )
         log(
             f"full-vocab OPD ON: div={opd_cfg.divergence} C={opd_cfg.token_chunk_size} "
@@ -252,12 +349,12 @@ def main() -> int:
             delight=config_from_args(args),
             model=model, args=cfg, train_dataset=data,
             data_collator=PadCollator(tok.pad_token_id),
-            processing_class=tok)
+            processing_class=tok, callbacks=callbacks)
         log(f"delight gate ON: eta={args.delight_eta} "
             f"filter={args.delight_filter}")
     else:
         trainer = SFTTrainer(model=model, args=cfg, train_dataset=data,
-                             processing_class=tok)
+                             processing_class=tok, callbacks=callbacks)
     trainer.train()
 
     adapter_dir = out / "adapter"

@@ -111,6 +111,26 @@ def distill_raw_row(raw: dict, max_chars: int = 1200) -> dict | None:
     }
 
 
+
+def replay_rows_needed_for_guard(
+    n_train_domain: int, n_valid: int, min_replay_frac: float
+) -> int:
+    """Replay rows to add to train so sft_overfit_guard.check_corpus passes.
+
+    check_corpus rglob-scans every *.jsonl under out/ (train.jsonl, mlx/train.jsonl,
+    mlx/valid.jsonl). Train rows are duplicated in mlx/train.jsonl; valid has no replay.
+    With R replay rows in train, overall replay_frac = 2R / (2(T+R) + V).
+    """
+    if min_replay_frac <= 0 or n_train_domain <= 0:
+        return 0
+    f = min_replay_frac
+    if f >= 1:
+        raise ValueError("min_replay_frac must be < 1")
+    numer = 2 * f * n_train_domain + f * n_valid
+    denom = 2 * (1 - f)
+    return math.ceil(numer / denom)
+
+
 def load_replay(path: Path) -> list[dict]:
     rows = []
     for line in path.read_text().splitlines():
@@ -159,10 +179,9 @@ def build(
     valid = domain[:n_valid]
     train_domain = domain[n_valid:]
 
-    needed = (
-        math.ceil(min_replay_frac * len(train_domain) / (1 - min_replay_frac))
-        if min_replay_frac > 0 and train_domain else 0
-    )
+    n_valid_rows = len(valid)
+    needed = replay_rows_needed_for_guard(
+        len(train_domain), n_valid_rows, min_replay_frac) if train_domain else 0
     if needed and not replay_rows and strict_replay:
         raise SystemExit(
             f"REFUSE: {len(train_domain)} train specialist rows need >= "

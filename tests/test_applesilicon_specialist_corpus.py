@@ -102,6 +102,21 @@ def test_train_replay_floor_all_seeds(tmp_path):
             if line.strip()
         ]
         rf = sum(1 for row in train if row.get("replay")) / len(train)
-        if rf < 0.30 - 1e-9 or not report["ok"]:
-            failures.append((seed, round(rf, 4), report["ok"]))
+        verdict = guard.check_corpus(out, 0.30, 0.05, strict=True)
+        if (
+            rf < 0.30 - 1e-9
+            or not report["ok"]
+            or not verdict["ok"]
+            or verdict["replay_frac"] < 0.30 - 1e-9
+        ):
+            failures.append((
+                seed, round(rf, 4), report["ok"], verdict["replay_frac"]))
     assert not failures, f"replay floor miss: {failures[:5]}"
+
+
+def test_replay_rows_needed_for_guard_scan():
+    """Sizer matches check_corpus rglob (2x train + valid, no replay on valid)."""
+    n_d, n_v, f = 17, 1, 0.30
+    r = asc.replay_rows_needed_for_guard(n_d, n_v, f)
+    total = 2 * (n_d + r) + n_v
+    assert 2 * r / total >= f - 1e-9

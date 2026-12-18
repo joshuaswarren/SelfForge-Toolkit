@@ -1,0 +1,88 @@
+"""Tests for scripts/applesilicon_specialist_corpus.py and specialist config."""
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
+import applesilicon_specialist_corpus as asc
+import sft_overfit_guard as guard
+
+ROOT = Path(__file__).parent.parent
+PAIRS = ROOT / "data" / "applesilicon_m5m6_specialist_pairs.jsonl"
+CONFIG = ROOT / "configs" / "selfforge-35b-gen6-m5m6-specialist-lora.yaml"
+
+
+def test_curated_pairs_file_valid():
+    pairs = asc.load_pairs(PAIRS)
+    assert len(pairs) >= 12
+    topics = {p["topic"] for p in pairs}
+    assert "h18-dual-ane" in topics
+    assert "mesa-agx3-spill-cliff" in topics or "m6-g18g-vulkan" in topics
+    assert "coreglass-spill-cliff" in topics or "coreglass" in topics
+
+
+def test_pair_to_messages_has_assistant():
+    pairs = asc.load_pairs(PAIRS)
+    msgs = asc.pair_to_messages(pairs[0])
+    roles = [m["role"] for m in msgs]
+    assert "user" in roles and "assistant" in roles
+
+
+def test_distill_raw_commit():
+    raw = {"kind": "commit", "repo": "omarchy-mlx", "title": "m5 sdpa",
+           "text": "calibrate G17C caps"}
+    d = asc.distill_raw_row(raw)
+    assert d and d["distilled"] and "omarchy-mlx" in d["tags"]
+
+
+def _replay_fixture(tmp_path: Path, n: int) -> Path:
+    p = tmp_path / "replay.jsonl"
+    lines = []
+    for i in range(n):
+        row = {"messages": [
+            {"role": "user", "content": f"general coding {i}"},
+            {"role": "assistant", "content": f"ok {i}"},
+        ]}
+        lines.append(json.dumps(row))
+    p.write_text("\n".join(lines) + "\n")
+    return p
+
+
+def test_build_with_replay_passes_guard(tmp_path):
+    replay = _replay_fixture(tmp_path, 12)
+    out = tmp_path / "corpus"
+    report = asc.build(
+        pairs_path=PAIRS, out=out, replay_path=replay,
+        min_replay_frac=0.30, seed=42, strict_replay=True)
+    assert report["ok"] is True
+    assert report["replay_frac"] >= 0.30
+    assert (out / "train.jsonl").is_file()
+    verdict = guard.check_corpus(out, 0.30, 0.05, strict=True)
+    assert verdict["ok"]
+
+
+def test_build_refuses_without_replay(tmp_path):
+    out = tmp_path / "corpus"
+    with pytest.raises(SystemExit):
+        asc.build(pairs_path=PAIRS, out=out, strict_replay=True)
+
+
+def test_specialist_config_keys():
+    cfg = asc.load_yaml_config(CONFIG)
+    assert cfg["base_model"] == "joshuaswarren/SelfForge-35B-Gen6-Stage1"
+    assert cfg["lora_r"] == 32
+    assert cfg["min_replay_frac"] == 0.30
+
+
+def test_cli_smoke(tmp_path):
+    replay = _replay_fixture(tmp_path, 10)
+    out = tmp_path / "out"
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "applesilicon_specialist_corpus.py"),
+         "--replay", str(replay), "--out", str(out), "--seed", "9"],
+        cwd=ROOT, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert (out / "report.json").is_file()

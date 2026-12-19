@@ -162,6 +162,48 @@ def test_invariant_gap_fails_step_when_train_logits_diverge():
     assert "logp gap" in rec["error"]
 
 
+def test_rl_step_sid1_tito_strict_and_dr_grpo_watchdog():
+    import sid1_rlvr_guards as sid1
+
+    task = _train_task()
+    rollouts = _group(task)
+    prompt_ids, gen_ids = [1, 2, 3], [10, 11, 12, 13]
+    for r in rollouts:
+        r.prompt_ids = prompt_ids
+        r.gen_ids = gen_ids
+        r.labels = torch.tensor(
+            sid1.labels_for_continuation_training(prompt_ids, gen_ids))
+    cfg = gr.RecipeConfig(
+        tito_strict=True,
+        advantage_norm="dr_grpo",
+        sid1_watchdog=True,
+        valid_vocab_size=23,
+        opd_weight=0.0,
+    )
+    rec = gr.rl_step(task, rollouts, cfg)
+    assert rec["ok"] is True
+    assert len(rec["tito"]) == len(rollouts)
+    assert "corr_advantage_length" in rec["sid1_watchdog"]
+
+
+def test_rl_step_sid1_watchdog_infers_valid_vocab_size_default_zero():
+    """Default valid_vocab_size=0 must not crash on tensor ``or`` truthiness."""
+    task = _train_task()
+    rollouts = _group(task)
+    for r in rollouts:
+        r.gen_ids = [1, 2, 3]
+    cfg = gr.RecipeConfig(
+        advantage_norm="dr_grpo",
+        sid1_watchdog=True,
+        valid_vocab_size=0,
+        opd_weight=0.0,
+        invariant_check=False,
+    )
+    rec = gr.rl_step(task, rollouts, cfg)
+    assert rec["ok"] is True
+    assert "corr_advantage_length" in rec["sid1_watchdog"]
+
+
 def test_zero_variance_group_flagged_and_masked():
     task = _train_task()
     rollouts = _group(task)

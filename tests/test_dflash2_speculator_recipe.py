@@ -102,13 +102,23 @@ def test_preset_selfforge_3_layers():
 
 
 def test_selfforge_35b_yaml_and_gen6_preset_match_40_layer_qwen4():
-    import yaml
+    import ast
 
     cfg_path = Path(__file__).parent.parent / "configs" / "dflash2-selfforge-35b-3l.yaml"
-    cfg = yaml.safe_load(cfg_path.read_text())
+    cfg: dict[str, object] = {}
+    for raw in cfg_path.read_text().splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line or ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        try:
+            cfg[k.strip()] = ast.literal_eval(v.strip())
+        except (SyntaxError, ValueError):
+            cfg[k.strip()] = v.strip()
+
     assert cfg["verifier_num_hidden_layers"] == 40
     assert cfg["tap_layer_ids"] == [4, 20, 36]
-    assert all(0 <= t < cfg["verifier_num_hidden_layers"] for t in cfg["tap_layer_ids"])
+    assert all(0 <= t < 40 for t in cfg["tap_layer_ids"])
 
     for recipe in (d2.DFlash2TrainRecipe(), d2._recipe_for_target("selfforge-35b"), d2._recipe_for_target("gen6")):
         assert recipe.verifier_num_hidden_layers == 40

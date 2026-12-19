@@ -8,6 +8,17 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import lt2
 
+FIXED_PARAM_BUDGET = 1_434_344  # d_model=256, vocab=1000, max_len=512; loops are compute-only
+
+
+@pytest.mark.parametrize("n_heads", [4, 8])
+@pytest.mark.parametrize("n_loops", [1, 4, 16])
+def test_benchmark_param_budget_independent_of_loops_and_head_split(n_heads, n_loops):
+    model = lt2.LoopedTransformerHybrid(
+        vocab_size=1000, d_model=256, n_heads=n_heads, n_loops=n_loops, max_len=512
+    )
+    assert sum(p.numel() for p in model.parameters()) == FIXED_PARAM_BUDGET
+
 
 def test_looped_matches_manual_unroll():
     torch.manual_seed(0)

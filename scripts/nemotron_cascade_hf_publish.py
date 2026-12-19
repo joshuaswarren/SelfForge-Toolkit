@@ -12,7 +12,10 @@ from pathlib import Path
 SCHEMA = "nemotron-cascade-hf-publish/1"
 HF_REPO = "joshuaswarren/Nemotron-Labs-Cascade-3-30B-A3B-Heretic-Abliterated"
 UPSTREAM = "nvidia/Nemotron-Labs-Cascade-3-30B-A3B"
-LICENSE = "openmdw-1.1"
+LICENSE = "other"
+LICENSE_NAME = "openmdw-1.1"
+LICENSE_LINK = "https://openmdw.ai/license/1-1/"
+UPSTREAM_LICENSE = "openmdw-1.1"
 REFUSAL_MAX = 0
 REFUSAL_PROBE_COUNT = 10
 
@@ -103,6 +106,8 @@ def render_readme(baseline, abliterated, recipe, *, b_ob, a_ob, checksums) -> st
     lines = [
         "---",
         f"license: {LICENSE}",
+        f"license_name: {LICENSE_NAME}",
+        f"license_link: {LICENSE_LINK}",
         f"base_model: {UPSTREAM}",
         "tags: [nemotron_cascade, abliterated, heretic, selfforge]",
         "---",
@@ -112,7 +117,8 @@ def render_readme(baseline, abliterated, recipe, *, b_ob, a_ob, checksums) -> st
         f"Abliterated derivative of [{UPSTREAM}](https://huggingface.co/{UPSTREAM}) via Heretic. Published {now}.",
         "",
         "## License",
-        "Apache-2.0 with Meta upstream attribution retained.",
+        f"[OpenMDW License Agreement {LICENSE_NAME}]({LICENSE_LINK}) (upstream {UPSTREAM}).",
+        "NVIDIA upstream attribution retained.",
         "",
         "## Heretic recipe",
         "```bash",
@@ -183,9 +189,12 @@ def main(argv=None) -> int:
         checksums=checksums,
     )
     (args.out_dir / "README.md").write_text(readme)
-    lic = Path(__file__).resolve().parent.parent / "data" / "apache-2.0.txt"
+    lic = Path(__file__).resolve().parent.parent / "data" / "openmdw-1.1-NOTICE.txt"
     if lic.is_file():
         (args.out_dir / "LICENSE").write_text(lic.read_text())
+    else:
+        print("missing data/openmdw-1.1-NOTICE.txt for LICENSE", file=sys.stderr)
+        return 2
     (args.out_dir / "publish_manifest.json").write_text(
         json.dumps({"schema": SCHEMA, "hf_repo": HF_REPO, "gate": gate}, indent=2) + "\n"
     )

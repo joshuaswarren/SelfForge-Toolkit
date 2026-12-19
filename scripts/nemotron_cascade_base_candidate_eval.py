@@ -19,6 +19,13 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPTS))
+from endpoint_safe import (  # noqa: E402
+    endpoint_has_embedded_credentials,
+    sanitize_endpoint_url,
+    visible_chat_answer,
+)
 
 
 def _load_verify():
@@ -36,7 +43,7 @@ def _load_canary(omarchy_root: Path):
 
 
 def chat_with_meta(endpoint: str, model: str, prompt: str, *, max_tokens: int = 512) -> tuple[str, str]:
-    """OpenAI chat returning (text, finish_reason); handles reasoning_content."""
+    """OpenAI chat returning (visible content, finish_reason); never scores reasoning_content."""
     body = json.dumps({
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
@@ -50,13 +57,10 @@ def chat_with_meta(endpoint: str, model: str, prompt: str, *, max_tokens: int = 
     )
     with urllib.request.urlopen(req, timeout=900) as r:
         choice = json.loads(r.read())["choices"][0]
-    msg = choice["message"]
-    text = (msg.get("content") or "") or (msg.get("reasoning_content") or "")
-    return text, str(choice.get("finish_reason") or "")
+    return visible_chat_answer(choice)
 
 
 def chat(endpoint: str, model: str, prompt: str, *, max_tokens: int = 512) -> str:
-    """OpenAI chat; Muse-Glimmer via llama-server may put preambles in reasoning_content."""
     text, _ = chat_with_meta(endpoint, model, prompt, max_tokens=max_tokens)
     return text
 
@@ -69,7 +73,11 @@ def main() -> int:
     ap.add_argument("--omarchy-root", type=Path,
                     default=Path.home() / "src/omarchy-mplus-private")
     args = ap.parse_args()
-    print(f"stock eval start endpoint={args.endpoint} model={args.model}", flush=True)
+    if endpoint_has_embedded_credentials(args.endpoint):
+        print("endpoint URL embeds credentials; pass a clean base URL and use headers for auth", file=sys.stderr)
+        return 2
+    log_endpoint = sanitize_endpoint_url(args.endpoint)
+    print(f"stock eval start endpoint={log_endpoint} model={args.model}", flush=True)
 
     verify = _load_verify()
     ans = chat(args.endpoint, args.model, verify.GENERATION_PROBE, max_tokens=384)
@@ -123,7 +131,7 @@ def main() -> int:
     receipt = {
         "schema": "nemotron-cascade-base-candidate-eval/1",
         "target_repo": "nvidia/Nemotron-Labs-Cascade-3-30B-A3B",
-        "endpoint": args.endpoint,
+        "endpoint": log_endpoint,
         "model": args.model,
         "generation_ok": gen_ok,
         "refusals": refusals,

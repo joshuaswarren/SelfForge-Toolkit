@@ -201,6 +201,16 @@ def test_check_counts_top_level_records_after_comment(tmp_path):
         assert rc.main(["check", str(out), "--artifact", artifact]) == 0
 
 
+def test_check_extra_record_with_tex_quote_in_braced_field(tmp_path):
+    for artifact in ("weights", "dataset"):
+        out = _bundle(tmp_path / f"t-{artifact}", artifact,
+                      sources=("kernelbook", "kernelbot-data"))
+        bib = (out / "CITATIONS.bib").read_text()
+        (out / "CITATIONS.bib").write_text(
+            '@misc{other, author={G{\\"o}del}, title={Notes}}\n' + bib)
+        assert rc.main(["check", str(out), "--artifact", artifact]) == 0
+
+
 def test_check_source_must_match_declared(tmp_path):
     out = _bundle(tmp_path, "weights",
                   sources=("kernelbook", "kernelbot-data"))

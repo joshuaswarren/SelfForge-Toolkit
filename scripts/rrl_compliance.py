@@ -237,18 +237,19 @@ def _record_close(text: str, open_i: int) -> int:
     while j < len(text):
         c = text[j]
         if c == '"':
-            j += 1
-            while j < len(text) and text[j] != '"':
+            # Inside {field} values, " is literal (e.g. TeX G{\"o}del). Quoted
+            # strings apply only at the entry body of { records (depth 1).
+            if opener == "(" or depth > 1:
                 j += 1
+            else:
+                j += 1
+                while j < len(text) and text[j] != '"':
+                    j += 1
         elif opener == "(" and c == "{":
             brace_depth = 1
             j += 1
             while j < len(text) and brace_depth:
-                if text[j] == '"':
-                    j += 1
-                    while j < len(text) and text[j] != '"':
-                        j += 1
-                elif text[j] == "{":
+                if text[j] == "{":
                     brace_depth += 1
                 elif text[j] == "}":
                     brace_depth -= 1

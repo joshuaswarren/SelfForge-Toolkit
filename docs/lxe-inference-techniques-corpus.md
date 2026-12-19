@@ -9,7 +9,8 @@ into the Gen-7 training corpus.
 |---|---|
 | `data/lxe_inference_techniques_pairs.jsonl` | 798 harvested pairs — one per technique across all 20 categories (attention-kernels, gemm-gemv, low-level-gpu, methodology, quant-weights, …) |
 | `scripts/build_lxe_pairs.py` | Deterministic harvester: `techniques/<cat>/<id>.md` frontmatter + section extraction → flat pairs |
-| `tests/test_lxe_pairs.py` | Schema/coverage/determinism + committed-file-matches-builder staleness gate |
+| `tests/test_lxe_pairs.py` | Schema/coverage checks on the committed file, plus determinism and regeneration tests against a pinned fixture (no external checkout, no skips) |
+| `tests/fixtures/lxe_techniques/` | Synthetic `techniques/` tree and its pinned `expected_pairs.jsonl` (sha256 pinned in the test) |
 
 Extraction only, never generation: each response is the entry's own
 `summary` + `## What it does` / `## How it works` opening prose + real
@@ -42,4 +43,6 @@ python3 scripts/prepare_corpus.py --corpus /tmp/gen7-corpus \
 
 Upstream technique updates land by refreshing `~/src/inference-optimization`
 (`git pull` in that checkout) and re-running the builder —
-`test_committed_file_matches_builder` fails if the committed file drifts.
+`python3 scripts/build_lxe_pairs.py --check` exits 1 if the committed file
+no longer matches a rebuild from that checkout; run it after refreshing. It is
+not a CI test, because it needs the upstream checkout.

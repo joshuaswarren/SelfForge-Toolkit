@@ -16,6 +16,7 @@ stable sha256 for a fixed input tree.
 Usage:
     python3 scripts/build_lxe_pairs.py                      # writes data file
     python3 scripts/build_lxe_pairs.py --dry-run            # report only
+    python3 scripts/build_lxe_pairs.py --check              # exit 1 if the data file is stale
     python3 scripts/build_lxe_pairs.py --src ~/src/inference-optimization
 """
 from __future__ import annotations
@@ -167,6 +168,10 @@ def load_pairs(src: Path) -> tuple[list[dict], list[str]]:
     return pairs, skipped
 
 
+def render(pairs: list[dict]) -> str:
+    return "".join(json.dumps(p, ensure_ascii=False) + "\n" for p in pairs)
+
+
 def report(pairs: list[dict], skipped: list[str], out: Path | None) -> dict:
     by_topic: dict[str, int] = {}
     for p in pairs:
@@ -188,14 +193,19 @@ def main() -> int:
     ap.add_argument("--src", type=Path, default=DEFAULT_SRC)
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--check", action="store_true",
+                    help="compare a rebuild against --out; write nothing, exit 1 on drift")
     args = ap.parse_args()
 
     pairs, skipped = load_pairs(args.src)
+    if args.check:
+        stale = (not args.out.exists()
+                 or args.out.read_text(encoding="utf-8") != render(pairs))
+        print(f"{args.out}: {'STALE - re-run without --check' if stale else 'up to date'}")
+        return 1 if stale or skipped else 0
     if not args.dry_run:
         args.out.parent.mkdir(parents=True, exist_ok=True)
-        with args.out.open("w") as fh:
-            for p in pairs:
-                fh.write(json.dumps(p, ensure_ascii=False) + "\n")
+        args.out.write_text(render(pairs), encoding="utf-8")
     print(json.dumps(report(pairs, skipped, args.out), indent=2))
     return 0 if pairs else 1
 

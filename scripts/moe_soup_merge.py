@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""w*hq + (1-w)*broad linear soup of two same-architecture HF model dirs.
+
+Shard-wise: loads one hq safetensors shard at a time and pulls matching
+broad tensors via safe_open mmap, so peak RAM is ~one shard, not the model.
+Implements the Toolkit moe_soup.py recipe (strict same-keys/shapes/dtypes,
+float32 accumulation cast back once, non-float buffers must be identical).
+
+  moe_soup_merge.py --hq DIR --broad DIR --w 0.80 --out DIR
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+
+import torch
+from safetensors import safe_open
+from safetensors.torch import save_file
+
+
+def key_map(model_dir: str) -> dict[str, str]:
+    idx = os.path.join(model_dir, "model.safetensors.index.json")
+    if os.path.exists(idx):
+        return dict(json.load(open(idx))["weight_map"])
+    m = {}
+    for f in sorted(os.listdir(model_dir)):
+        if f.endswith(".safetensors"):
+            with safe_open(os.path.join(model_dir, f), framework="pt") as sf:
+                for k in sf.keys():
+                    m[k] = f
+    return m
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--hq", required=True)
+    ap.add_argument("--broad", required=True)
+    ap.add_argument("--w", type=float, required=True)
+    ap.add_argument("--out", required=True)
+    a = ap.parse_args()
+    if not (0.0 <= a.w <= 1.0):
+        raise SystemExit("--w must be in [0,1]")
+
+    bmap = key_map(a.broad)
+    amap = key_map(a.hq)
+    only_a = sorted(set(amap) - set(bmap))
+    only_b = sorted(set(bmap) - set(amap))
+    if only_a or only_b:
+        raise SystemExit(f"key sets differ: only-hq {only_a[:5]} only-broad {only_b[:5]}")
+
+    os.makedirs(a.out, exist_ok=False)
+    bhandles: dict[str, safe_open] = {}
+
+    def broad_tensor(k: str) -> torch.Tensor:
+        f = bmap[k]
+        h = bhandles.get(f)
+        if h is None:
+            h = safe_open(os.path.join(a.broad, f), framework="pt")
+            bhandles[f] = h
+        return h.get_tensor(k)
+
+    n_files = 0
+    n_tensors = 0
+    for f in sorted(set(amap.values())):
+        out_sd: dict[str, torch.Tensor] = {}
+        with safe_open(os.path.join(a.hq, f), framework="pt") as sa:
+            for k in sa.keys():
+                x = sa.get_tensor(k)
+                y = broad_tensor(k)
+                if x.shape != y.shape:
+                    raise SystemExit(f"{k}: shape {tuple(x.shape)} vs {tuple(y.shape)}")
+                if x.dtype != y.dtype:
+                    raise SystemExit(f"{k}: dtype {x.dtype} vs {y.dtype}")
+                if not x.is_floating_point():
+                    if not torch.equal(x, y):
+                        raise SystemExit(f"{k}: non-float tensor differs between branches")
+                    out_sd[k] = x
+                    continue
+                if not (torch.isfinite(x).all() and torch.isfinite(y).all()):
+                    raise SystemExit(f"{k}: non-finite values in a branch")
+                wide = torch.promote_types(x.dtype, torch.float32)
+                out_sd[k] = (x.to(wide) * a.w + y.to(wide) * (1.0 - a.w)).to(x.dtype)
+                n_tensors += 1
+        save_file(out_sd, os.path.join(a.out, f), metadata={"format": "pt"})
+        n_files += 1
+        print(f"[soup] {f}: {len(out_sd)} tensors", flush=True)
+
+    for f in os.listdir(a.hq):
+        src = os.path.join(a.hq, f)
+        if f.endswith(".safetensors"):
+            continue
+        if os.path.isdir(src):
+            shutil.copytree(src, os.path.join(a.out, f))
+        else:
+            shutil.copy2(src, os.path.join(a.out, f))
+    receipt = {"hq": a.hq, "broad": a.broad, "w_hq": a.w, "shards": n_files,
+               "souped_tensors": n_tensors, "schema": "moe-soup-merge/1"}
+    with open(os.path.join(a.out, "soup_receipt.json"), "w") as fh:
+        json.dump(receipt, fh, indent=2)
+    print(f"[soup] done: {n_files} shards, {n_tensors} tensors -> {a.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

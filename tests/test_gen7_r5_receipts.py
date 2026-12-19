@@ -1,4 +1,5 @@
 """CPU verification tests for Gen-7 Colab Run 5 scripts and receipts."""
+
 from __future__ import annotations
 
 import ast
@@ -81,10 +82,100 @@ def test_muse_glimmer_r5_receipt_invariants() -> None:
 
 
 def test_sha256_manifest_format() -> None:
-    lines = [ln for ln in (RECEIPTS / "gen7_r5_sha256sums.txt").read_text().splitlines() if ln.strip()]
+    lines = [
+        ln
+        for ln in (RECEIPTS / "gen7_r5_sha256sums.txt").read_text().splitlines()
+        if ln.strip()
+    ]
     assert len(lines) == 16
     for ln in lines:
         digest, path = ln.split(None, 1)
         assert len(digest) == 64
         assert all(c in "0123456789abcdef" for c in digest)
         assert path.startswith("./")
+
+
+def _dflash_resume_api() -> dict:
+    src = (SCRIPTS / "colab_r5_dflash2_train.py").read_text()
+    start = src.index("RUN_IDENTITY_SCHEMA")
+    end = src.index("def build_corpus")
+    ns: dict = {}
+    exec(src[start:end], ns)  # noqa: S102
+    return ns
+
+
+def _dflash_run_identity(epochs: int = 3):
+    api = _dflash_resume_api()
+    corpus = {
+        "sources": ["wikitext-2:tr+1,va+1"],
+        "seq_len": 256,
+        "train_unique_seqs": 3200,
+        "val_unique_seqs": 256,
+        "exact_overlap_seqs": 0,
+    }
+    return api["dflash_run_identity"](
+        verifier_id="Qwen/Qwen3-8B",
+        tap_layers=[2, 18, 33],
+        corpus_meta=corpus,
+        seq_len=256,
+        n_train=3200,
+        n_val=256,
+        batch=4,
+        epochs=epochs,
+        mlp_dim=6144,
+        ckpt_every=400,
+        eval_every=400,
+        block_size=8,
+        draft_dim=2048,
+    )
+
+
+def test_dflash_resume_refuses_epoch_3_to_4_progress_mismatch() -> None:
+    api = _dflash_resume_api()
+    stored = {"run_identity": _dflash_run_identity(3), "verifier": "Qwen/Qwen3-8B"}
+    ok, reason = api["progress_compatible_with_run"](stored, _dflash_run_identity(4))
+    assert not ok
+    assert "mismatch" in reason
+
+
+def test_dflash_completed_arm_requires_matching_total_steps() -> None:
+    api = _dflash_resume_api()
+    assert not api["can_resume_completed_variant"](
+        resume_progress_ok=True,
+        completed={"steps": 2400},
+        total_steps=3200,
+    )
+    assert api["can_resume_completed_variant"](
+        resume_progress_ok=True,
+        completed={"steps": 2400},
+        total_steps=2400,
+    )
+
+
+def test_dflash_mid_arm_bundle_requires_accepted_progress(tmp_path: Path) -> None:
+    api = _dflash_resume_api()
+    assert not api["can_resume_mid_arm_checkpoint"](
+        resume_progress_ok=False, resume_bundle_exists=True
+    )
+    progress_path = tmp_path / "dflash2_progress_r5.json"
+    # legacy verifier-only progress must not enable resume
+    progress_path.write_text(
+        json.dumps(
+            {
+                "verifier": "Qwen/Qwen3-8B",
+                "tap_layers": [2, 18, 33],
+                "corpus": _dflash_run_identity(3)["corpus"],
+            }
+        )
+    )
+    stored = json.loads(progress_path.read_text())
+    ok, reason = api["progress_compatible_with_run"](stored, _dflash_run_identity(3))
+    assert not ok
+    assert "run_identity" in reason
+
+
+def test_dflash_colab_wires_run_identity_resume_guards() -> None:
+    src = (SCRIPTS / "colab_r5_dflash2_train.py").read_text()
+    assert "run_identity" in src and "resume_progress_ok" in src
+    assert "can_resume_completed_variant" in src
+    assert "can_resume_mid_arm_checkpoint" in src

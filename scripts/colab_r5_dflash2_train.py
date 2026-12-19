@@ -19,6 +19,7 @@ Enhancements over Run 4 (`08_dflash2_train_r4.py`):
   - Simulated FP8 E4M3 block-128 draft quantization retention check honoring BF16 keep-list.
   - Saves winning BF16 checkpoint + per-variant finals + full SHA256 manifest + receipt JSON.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -74,7 +75,11 @@ class RMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         xf = x.float()
-        return (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps) * self.weight.float()).to(x.dtype)
+        return (
+            xf
+            * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)
+            * self.weight.float()
+        ).to(x.dtype)
 
 
 class DynamicConv(nn.Module):
@@ -83,11 +88,18 @@ class DynamicConv(nn.Module):
         self.kernel_size = kernel_size
         self.group_size = group_size
         self.num_groups = max(1, dim // group_size)
-        self.kernel_projection = nn.Linear(dim, self.num_groups * kernel_size, bias=False)
+        self.kernel_projection = nn.Linear(
+            dim, self.num_groups * kernel_size, bias=False
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         b, s, d = x.shape
-        k = torch.softmax(self.kernel_projection(x).float().view(b, s, self.num_groups, self.kernel_size), dim=-1).to(x.dtype)
+        k = torch.softmax(
+            self.kernel_projection(x)
+            .float()
+            .view(b, s, self.num_groups, self.kernel_size),
+            dim=-1,
+        ).to(x.dtype)
         xg = x.view(b, s, self.num_groups, d // self.num_groups)
         out = xg * k[..., 0:1]
         if self.kernel_size > 1 and s > 1:
@@ -97,7 +109,9 @@ class DynamicConv(nn.Module):
 
 
 class DFlash2DraftBlock(nn.Module):
-    def __init__(self, dim: int, num_heads: int = 8, mlp_dim: int = 6144, block_size: int = 8):
+    def __init__(
+        self, dim: int, num_heads: int = 8, mlp_dim: int = 6144, block_size: int = 8
+    ):
         super().__init__()
         self.block_size = block_size
         self.num_heads = num_heads
@@ -118,8 +132,16 @@ class DFlash2DraftBlock(nn.Module):
         b, s, d = x.shape
         h = self.attention_conv(self.input_layernorm(x))
         q = self.q_proj(h).view(b, s, self.num_heads, self.head_dim).transpose(1, 2)
-        k = self.k_proj(kv_ctx).view(b, s, self.num_heads, self.head_dim).transpose(1, 2)
-        v = self.v_proj(kv_ctx).view(b, s, self.num_heads, self.head_dim).transpose(1, 2)
+        k = (
+            self.k_proj(kv_ctx)
+            .view(b, s, self.num_heads, self.head_dim)
+            .transpose(1, 2)
+        )
+        v = (
+            self.v_proj(kv_ctx)
+            .view(b, s, self.num_heads, self.head_dim)
+            .transpose(1, 2)
+        )
         pos = torch.arange(s, device=x.device)
         anchor_of_q = (pos // self.block_size) * self.block_size
         mask = pos.unsqueeze(0) <= anchor_of_q.unsqueeze(1)
@@ -144,15 +166,30 @@ class DFlash2DraftModel(nn.Module):
     ):
         super().__init__()
         self.block_size = block_size
-        self.hidden_projection = nn.Linear(verifier_dim * num_taps, draft_dim, bias=False)
+        self.hidden_projection = nn.Linear(
+            verifier_dim * num_taps, draft_dim, bias=False
+        )
         self.hidden_norm = RMSNorm(draft_dim)
         self.mask_embed = nn.Parameter(torch.randn(1, 1, draft_dim) * 0.02)
-        self.in_proj = nn.Linear(verifier_dim, draft_dim, bias=False) if verifier_dim != draft_dim else nn.Identity()
+        self.in_proj = (
+            nn.Linear(verifier_dim, draft_dim, bias=False)
+            if verifier_dim != draft_dim
+            else nn.Identity()
+        )
         self.layers = nn.ModuleList(
-            [DFlash2DraftBlock(draft_dim, num_heads=8, mlp_dim=mlp_dim, block_size=block_size) for _ in range(num_layers)]
+            [
+                DFlash2DraftBlock(
+                    draft_dim, num_heads=8, mlp_dim=mlp_dim, block_size=block_size
+                )
+                for _ in range(num_layers)
+            ]
         )
         self.norm = RMSNorm(draft_dim)
-        self.out_proj = nn.Linear(draft_dim, verifier_dim, bias=False) if verifier_dim != draft_dim else nn.Identity()
+        self.out_proj = (
+            nn.Linear(draft_dim, verifier_dim, bias=False)
+            if verifier_dim != draft_dim
+            else nn.Identity()
+        )
         self._embed = [embed_tokens]
         self._lm_head = [lm_head]
 
@@ -163,7 +200,11 @@ class DFlash2DraftModel(nn.Module):
         with torch.no_grad():
             emb = self._embed[0](input_ids)
         emb_d = self.in_proj(emb)
-        x = torch.where(is_anchor.view(1, s, 1), emb_d, self.mask_embed.to(emb_d.dtype).expand(b, s, -1))
+        x = torch.where(
+            is_anchor.view(1, s, 1),
+            emb_d,
+            self.mask_embed.to(emb_d.dtype).expand(b, s, -1),
+        )
         for layer in self.layers:
             x = layer(x, ctx)
         h = self.out_proj(self.norm(x))
@@ -259,10 +300,78 @@ class MuonWithAdamW:
             self.adam.step()
 
 
-def build_corpus(tokenizer, seq_len: int, n_train: int, n_val: int) -> tuple[torch.Tensor, torch.Tensor, dict]:
+RUN_IDENTITY_SCHEMA = "selfforge-gen7-dflash2-run-identity/1"
+
+
+def dflash_run_identity(
+    *,
+    verifier_id: str,
+    tap_layers: list[int],
+    corpus_meta: dict,
+    seq_len: int,
+    n_train: int,
+    n_val: int,
+    batch: int,
+    epochs: int,
+    mlp_dim: int,
+    ckpt_every: int,
+    eval_every: int,
+    block_size: int,
+    draft_dim: int,
+) -> dict:
+    return {
+        "schema": RUN_IDENTITY_SCHEMA,
+        "verifier": verifier_id,
+        "tap_layers": tap_layers,
+        "corpus": corpus_meta,
+        "seq_len": seq_len,
+        "n_train": n_train,
+        "n_val": n_val,
+        "batch": batch,
+        "epochs": epochs,
+        "mlp_dim": mlp_dim,
+        "ckpt_every": ckpt_every,
+        "eval_every": eval_every,
+        "block_size": block_size,
+        "draft_dim": draft_dim,
+    }
+
+
+def progress_compatible_with_run(stored: dict, run_identity: dict) -> tuple[bool, str]:
+    """Refuse resume when an on-disk progress file belongs to a different run."""
+    if stored.get("run_identity") == run_identity:
+        return True, ""
+    if stored.get("run_identity"):
+        return False, "run_identity mismatch"
+    # shortcut: pre-identity progress only matched verifier (unsafe for epoch/corpus drift)
+    return False, "legacy progress missing run_identity"
+
+
+def can_resume_completed_variant(
+    *,
+    resume_progress_ok: bool,
+    completed: dict | None,
+    total_steps: int,
+) -> bool:
+    if not resume_progress_ok or not completed:
+        return False
+    return int(completed.get("steps", -1)) == int(total_steps)
+
+
+def can_resume_mid_arm_checkpoint(
+    *, resume_progress_ok: bool, resume_bundle_exists: bool
+) -> bool:
+    return resume_progress_ok and resume_bundle_exists
+
+
+def build_corpus(
+    tokenizer, seq_len: int, n_train: int, n_val: int
+) -> tuple[torch.Tensor, torch.Tensor, dict]:
     from datasets import load_dataset
 
-    def _chunk_rows(texts_iter, need: int, skip_hashes: set[str]) -> tuple[list[torch.Tensor], set[str]]:
+    def _chunk_rows(
+        texts_iter, need: int, skip_hashes: set[str]
+    ) -> tuple[list[torch.Tensor], set[str]]:
         out: list[torch.Tensor] = []
         seen: set[str] = set()
         buf = ""
@@ -273,7 +382,9 @@ def build_corpus(tokenizer, seq_len: int, n_train: int, n_val: int) -> tuple[tor
             buf += t + "\n"
             if len(buf) < seq_len * 5:
                 continue
-            toks = tokenizer(buf, return_tensors="pt", truncation=True, max_length=seq_len + 1)["input_ids"][0]
+            toks = tokenizer(
+                buf, return_tensors="pt", truncation=True, max_length=seq_len + 1
+            )["input_ids"][0]
             buf = ""
             if toks.shape[0] < seq_len:
                 continue
@@ -289,15 +400,25 @@ def build_corpus(tokenizer, seq_len: int, n_train: int, n_val: int) -> tuple[tor
 
     wt_tr = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="train")
     wt_va = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="validation")
-    train_chunks, tr_h = _chunk_rows((r["text"] for r in wt_tr), int(n_train * 0.45), set())
+    train_chunks, tr_h = _chunk_rows(
+        (r["text"] for r in wt_tr), int(n_train * 0.45), set()
+    )
     val_chunks, va_h = _chunk_rows((r["text"] for r in wt_va), int(n_val * 0.45), tr_h)
     sources = [f"wikitext-2:tr+{len(train_chunks)},va+{len(val_chunks)}"]
 
     try:
         gs_tr = load_dataset("openai/gsm8k", "main", split="train")
         gs_te = load_dataset("openai/gsm8k", "main", split="test")
-        g_tr, g_tr_h = _chunk_rows((f"Q: {r['question']}\nA: {r['answer']}" for r in gs_tr), int(n_train * 0.25), tr_h | va_h)
-        g_va, g_va_h = _chunk_rows((f"Q: {r['question']}\nA: {r['answer']}" for r in gs_te), int(n_val * 0.25), tr_h | va_h | g_tr_h)
+        g_tr, g_tr_h = _chunk_rows(
+            (f"Q: {r['question']}\nA: {r['answer']}" for r in gs_tr),
+            int(n_train * 0.25),
+            tr_h | va_h,
+        )
+        g_va, g_va_h = _chunk_rows(
+            (f"Q: {r['question']}\nA: {r['answer']}" for r in gs_te),
+            int(n_val * 0.25),
+            tr_h | va_h | g_tr_h,
+        )
         train_chunks.extend(g_tr)
         tr_h |= g_tr_h
         val_chunks.extend(g_va)
@@ -306,11 +427,20 @@ def build_corpus(tokenizer, seq_len: int, n_train: int, n_val: int) -> tuple[tor
     except Exception as e:
         sources.append(f"gsm8k:ERR:{e!r}")
 
-    triton_p = Path(os.environ.get("DFLASH_TRITON_CORPUS", "/content/data_r4/train.jsonl"))
+    triton_p = Path(
+        os.environ.get("DFLASH_TRITON_CORPUS", "/content/data_r4/train.jsonl")
+    )
     if triton_p.exists():
-        rows = [json.loads(line) for line in triton_p.read_text().splitlines() if line.strip()]
+        rows = [
+            json.loads(line)
+            for line in triton_p.read_text().splitlines()
+            if line.strip()
+        ]
         t_tr, t_tr_h = _chunk_rows(
-            (r["messages"][1]["content"] + "\n" + r["messages"][2]["content"] for r in rows),
+            (
+                r["messages"][1]["content"] + "\n" + r["messages"][2]["content"]
+                for r in rows
+            ),
             int(n_train * 0.08),
             tr_h | va_h,
         )
@@ -322,12 +452,18 @@ def build_corpus(tokenizer, seq_len: int, n_train: int, n_val: int) -> tuple[tor
         ca = load_dataset("sahil2801/CodeAlpaca-20k", split="train")
         n_ca = len(ca)
         c_tr, c_tr_h = _chunk_rows(
-            (f"# {r.get('instruction','')}\n{r.get('output','')}" for r in ca.select(range(min(15000, n_ca - 2000)))),
+            (
+                f"# {r.get('instruction', '')}\n{r.get('output', '')}"
+                for r in ca.select(range(min(15000, n_ca - 2000)))
+            ),
             n_train - len(train_chunks),
             tr_h | va_h,
         )
         c_va, c_va_h = _chunk_rows(
-            (f"# {r.get('instruction','')}\n{r.get('output','')}" for r in ca.select(range(n_ca - 2000, n_ca))),
+            (
+                f"# {r.get('instruction', '')}\n{r.get('output', '')}"
+                for r in ca.select(range(n_ca - 2000, n_ca))
+            ),
             n_val - len(val_chunks),
             tr_h | va_h | c_tr_h,
         )
@@ -342,17 +478,25 @@ def build_corpus(tokenizer, seq_len: int, n_train: int, n_val: int) -> tuple[tor
     if tr_h & va_h:
         raise RuntimeError(f"train/val overlap: {len(tr_h & va_h)}")
     if len(train_chunks) != n_train or len(val_chunks) != n_val:
-        raise RuntimeError(f"Corpus count mismatch: got train={len(train_chunks)}/{n_train}, val={len(val_chunks)}/{n_val}")
-    return torch.stack(train_chunks), torch.stack(val_chunks), {
-        "sources": sources,
-        "seq_len": seq_len,
-        "train_unique_seqs": len(train_chunks),
-        "val_unique_seqs": len(val_chunks),
-        "exact_overlap_seqs": 0,
-    }
+        raise RuntimeError(
+            f"Corpus count mismatch: got train={len(train_chunks)}/{n_train}, val={len(val_chunks)}/{n_val}"
+        )
+    return (
+        torch.stack(train_chunks),
+        torch.stack(val_chunks),
+        {
+            "sources": sources,
+            "seq_len": seq_len,
+            "train_unique_seqs": len(train_chunks),
+            "val_unique_seqs": len(val_chunks),
+            "exact_overlap_seqs": 0,
+        },
+    )
 
 
-def simulate_block_quant(draft: DFlash2DraftModel, mode: str = "fp8_e4m3", block: int = 128) -> int:
+def simulate_block_quant(
+    draft: DFlash2DraftModel, mode: str = "fp8_e4m3", block: int = 128
+) -> int:
     q_count = 0
     with torch.no_grad():
         for name, p in draft.named_parameters():
@@ -366,7 +510,9 @@ def simulate_block_quant(draft: DFlash2DraftModel, mode: str = "fp8_e4m3", block
             amax = blks.abs().amax(dim=-1, keepdim=True).clamp_min(1e-12)
             if mode == "fp8_e4m3" and hasattr(torch, "float8_e4m3fn"):
                 sc = amax / 448.0
-                dq = (blks / sc).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float() * sc
+                dq = (blks / sc).clamp(-448.0, 448.0).to(
+                    torch.float8_e4m3fn
+                ).float() * sc
             else:
                 sc = amax / 127.0
                 dq = torch.round(blks / sc).clamp(-127.0, 127.0) * sc
@@ -386,7 +532,9 @@ def main() -> int:
     default_verifier = "Qwen/Qwen3-1.7B" if vram_gib < 36 else "Qwen/Qwen3-8B"
     verifier_id = os.environ.get("DFLASH_VERIFIER", default_verifier)
     if "DFLASH_TAP_LAYERS" in os.environ:
-        tap_layers = [int(x) for x in os.environ["DFLASH_TAP_LAYERS"].split(",") if x.strip()]
+        tap_layers = [
+            int(x) for x in os.environ["DFLASH_TAP_LAYERS"].split(",") if x.strip()
+        ]
     elif "1.7B" in verifier_id:
         tap_layers = [2, 14, 25]
     else:
@@ -413,15 +561,25 @@ def main() -> int:
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(verifier_id, trust_remote_code=False)
-    model = AutoModelForCausalLM.from_pretrained(verifier_id, dtype=torch.bfloat16, device_map="cuda")
+    model = AutoModelForCausalLM.from_pretrained(
+        verifier_id, dtype=torch.bfloat16, device_map="cuda"
+    )
     model.eval()
     for p in model.parameters():
         p.requires_grad_(False)
 
-    num_hidden = getattr(model.config, "num_hidden_layers", None) or model.config.text_config.num_hidden_layers
+    num_hidden = (
+        getattr(model.config, "num_hidden_layers", None)
+        or model.config.text_config.num_hidden_layers
+    )
     tap_layers = [t for t in tap_layers if t < num_hidden]
-    v_dim = getattr(model.config, "hidden_size", None) or model.config.text_config.hidden_size
-    vocab = getattr(model.config, "vocab_size", None) or model.config.text_config.vocab_size
+    v_dim = (
+        getattr(model.config, "hidden_size", None)
+        or model.config.text_config.hidden_size
+    )
+    vocab = (
+        getattr(model.config, "vocab_size", None) or model.config.text_config.vocab_size
+    )
     bs = 8
     draft_dim = min(v_dim, 2048)
 
@@ -431,8 +589,24 @@ def main() -> int:
     train_log_jsonl = OUT_DIR / "dflash2_train_log_r5.jsonl"
     progress_path = OUT_DIR / "dflash2_progress_r5.json"
 
+    run_identity = dflash_run_identity(
+        verifier_id=verifier_id,
+        tap_layers=tap_layers,
+        corpus_meta=corpus_meta,
+        seq_len=seq_len,
+        n_train=n_train,
+        n_val=n_val,
+        batch=batch,
+        epochs=epochs,
+        mlp_dim=mlp_dim,
+        ckpt_every=ckpt_every,
+        eval_every=eval_every,
+        block_size=bs,
+        draft_dim=draft_dim,
+    )
     progress: dict = {
         "schema": "selfforge-gen7-dflash2-progress/5",
+        "run_identity": run_identity,
         "verifier": verifier_id,
         "tap_layers": tap_layers,
         "corpus": corpus_meta,
@@ -441,12 +615,24 @@ def main() -> int:
         "active": None,
         "updated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
+    resume_progress_ok = False
     if resume and progress_path.exists():
         try:
             old_p = json.loads(progress_path.read_text())
-            if old_p.get("verifier") == verifier_id:
+            ok, why = progress_compatible_with_run(old_p, run_identity)
+            if ok:
                 progress = old_p
-                print(f"Loaded existing progress: completed={list(progress.get('completed_variants', {}).keys())}", flush=True)
+                progress["run_identity"] = run_identity
+                resume_progress_ok = True
+                print(
+                    f"Loaded existing progress: completed={list(progress.get('completed_variants', {}).keys())}",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"WARN refusing stale progress ({why}); starting fresh run config",
+                    flush=True,
+                )
         except Exception as e:
             print(f"WARN could not parse progress file: {e!r}", flush=True)
 
@@ -468,32 +654,63 @@ def main() -> int:
                 logits = draft(tapped, xb)
                 mask = torch.ones(xb.shape, device=device, dtype=torch.float32)
                 mask[:, 0::bs] = 0.0
-                pos = torch.arange(xb.shape[1], device=device).expand(xb.shape[0], -1) % bs
-                loss, st = d2.dflash2_dpace_ce_loss(logits.float(), greedy, mask, pos, block_size=bs, dpace_alpha=0.5)
+                pos = (
+                    torch.arange(xb.shape[1], device=device).expand(xb.shape[0], -1)
+                    % bs
+                )
+                loss, st = d2.dflash2_dpace_ce_loss(
+                    logits.float(), greedy, mask, pos, block_size=bs, dpace_alpha=0.5
+                )
                 loss_sum += float(loss.item())
                 ce_sum += float(st["ce_mean"])
                 n_b += 1
                 top4 = logits.topk(4, dim=-1).indices
                 preds = top4[..., 0]
-                match_blocks = (preds == greedy).view(xb.shape[0], xb.shape[1] // bs, bs)[..., 1:]
-                accepted_sum += int(torch.cumprod(match_blocks.to(torch.int32), dim=-1).sum().item())
+                match_blocks = (preds == greedy).view(
+                    xb.shape[0], xb.shape[1] // bs, bs
+                )[..., 1:]
+                accepted_sum += int(
+                    torch.cumprod(match_blocks.to(torch.int32), dim=-1).sum().item()
+                )
                 num_blocks += int(match_blocks.shape[0] * match_blocks.shape[1])
                 for slot in range(1, bs):
                     ts = greedy[:, slot::bs]
                     hits_top1[slot] += int((top4[:, slot::bs, 0] == ts).sum().item())
-                    hits_top4[slot] += int((top4[:, slot::bs, :] == ts.unsqueeze(-1)).any(dim=-1).sum().item())
+                    hits_top4[slot] += int(
+                        (top4[:, slot::bs, :] == ts.unsqueeze(-1))
+                        .any(dim=-1)
+                        .sum()
+                        .item()
+                    )
                     totals[slot] += int(ts.numel())
         return {
             "dpace_ce_loss": round(loss_sum / max(1, n_b), 4),
             "ce_mean": round(ce_sum / max(1, n_b), 4),
-            "slot_top1": {str(s): round(hits_top1[s] / max(1, totals[s]), 4) for s in range(1, bs)},
-            "slot_top4": {str(s): round(hits_top4[s] / max(1, totals[s]), 4) for s in range(1, bs)},
-            "mean_top1_slots_1_to_7": round(sum(hits_top1[1:]) / max(1, sum(totals[1:])), 4),
-            "mean_top4_slots_1_to_7": round(sum(hits_top4[1:]) / max(1, sum(totals[1:])), 4),
-            "mean_accepted_prefix_per_7_draft": round(accepted_sum / max(1, num_blocks), 4),
+            "slot_top1": {
+                str(s): round(hits_top1[s] / max(1, totals[s]), 4) for s in range(1, bs)
+            },
+            "slot_top4": {
+                str(s): round(hits_top4[s] / max(1, totals[s]), 4) for s in range(1, bs)
+            },
+            "mean_top1_slots_1_to_7": round(
+                sum(hits_top1[1:]) / max(1, sum(totals[1:])), 4
+            ),
+            "mean_top4_slots_1_to_7": round(
+                sum(hits_top4[1:]) / max(1, sum(totals[1:])), 4
+            ),
+            "mean_accepted_prefix_per_7_draft": round(
+                accepted_sum / max(1, num_blocks), 4
+            ),
         }
 
-    def save_weights_ckpt(draft: DFlash2DraftModel, name: str, alpha: float | None, step: int, dest: Path, extra: dict | None = None) -> dict:
+    def save_weights_ckpt(
+        draft: DFlash2DraftModel,
+        name: str,
+        alpha: float | None,
+        step: int,
+        dest: Path,
+        extra: dict | None = None,
+    ) -> dict:
         payload = {
             "state_dict": {k: v.detach().cpu() for k, v in draft.state_dict().items()},
             "variant": name,
@@ -539,7 +756,9 @@ def main() -> int:
         latest_path = vdir / f"latest_{name}.pt"
 
         draft = make_draft()
-        groups = d2.muon_param_groups(draft.named_parameters(), muon_lr=3e-3, adamw_lr=6e-4)
+        groups = d2.muon_param_groups(
+            draft.named_parameters(), muon_lr=3e-3, adamw_lr=6e-4
+        )
         opt = MuonWithAdamW(groups)
 
         steps_per_ep = train_ids.shape[0] // batch
@@ -552,11 +771,39 @@ def main() -> int:
             prog = (st_idx - warmup) / max(1, total_steps - warmup)
             return 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
 
-        if resume and name in progress.get("completed_variants", {}) and final_path.exists():
-            print(f"[{name}] RESUME skipping completed variant (loading {final_path})", flush=True)
+        completed = progress.get("completed_variants", {}).get(name)
+        if (
+            resume
+            and final_path.exists()
+            and can_resume_completed_variant(
+                resume_progress_ok=resume_progress_ok,
+                completed=completed,
+                total_steps=total_steps,
+            )
+        ):
+            print(
+                f"[{name}] RESUME skipping completed variant (loading {final_path})",
+                flush=True,
+            )
             ck = torch.load(final_path, map_location=device, weights_only=False)
             draft.load_state_dict(ck["state_dict"])
-            return progress["completed_variants"][name], draft
+            return completed, draft
+        if resume and completed and final_path.exists() and not resume_progress_ok:
+            print(
+                f"[{name}] REFUSE completed resume: progress identity rejected",
+                flush=True,
+            )
+        elif (
+            resume
+            and completed
+            and final_path.exists()
+            and completed.get("steps") != total_steps
+        ):
+            print(
+                f"[{name}] REFUSE completed resume: stored steps={completed.get('steps')} "
+                f"!= current total_steps={total_steps}",
+                flush=True,
+            )
 
         start_step = 0
         tokens_seen = 0
@@ -564,21 +811,40 @@ def main() -> int:
         log: list[dict] = []
         eval_curve: list[dict] = []
 
-        if resume and resume_path.exists():
+        if can_resume_mid_arm_checkpoint(
+            resume_progress_ok=resume_progress_ok,
+            resume_bundle_exists=resume_path.exists(),
+        ):
             print(f"[{name}] RESUME loading {resume_path}", flush=True)
             rk = torch.load(resume_path, map_location="cpu", weights_only=False)
-            draft.load_state_dict({k: v.to(device) for k, v in rk["state_dict"].items()})
+            bundle_id = rk.get("run_identity")
+            if bundle_id is not None and bundle_id != run_identity:
+                raise RuntimeError(f"[{name}] resume bundle run_identity mismatch")
+            draft.load_state_dict(
+                {k: v.to(device) for k, v in rk["state_dict"].items()}
+            )
             opt.load_state_dict(rk["opt_state"])
             start_step = int(rk["step"])
             tokens_seen = int(rk["tokens_seen"])
             elapsed_prior = float(rk["elapsed_s"])
             log = list(rk["train_log"])
             eval_curve = list(rk["eval_curve"])
-            print(f"[{name}] RESUMED at step {start_step}/{total_steps} tokens={tokens_seen}", flush=True)
+            print(
+                f"[{name}] RESUMED at step {start_step}/{total_steps} tokens={tokens_seen}",
+                flush=True,
+            )
+        elif resume and resume_path.exists() and not resume_progress_ok:
+            print(
+                f"[{name}] IGNORE resume bundle (progress identity rejected): {resume_path.name}",
+                flush=True,
+            )
         else:
             step0 = eval_draft(draft, val_ids)
             eval_curve = [{"step": 0, **step0}]
-            print(f"[{name}] EVAL@0: acc={step0['mean_accepted_prefix_per_7_draft']} top1={step0['mean_top1_slots_1_to_7']} ce={step0['ce_mean']}", flush=True)
+            print(
+                f"[{name}] EVAL@0: acc={step0['mean_accepted_prefix_per_7_draft']} top1={step0['mean_top1_slots_1_to_7']} ce={step0['ce_mean']}",
+                flush=True,
+            )
 
         t_tr = time.time()
         step = 0
@@ -599,8 +865,18 @@ def main() -> int:
                 mask = torch.ones(xb.shape, device=device, dtype=torch.float32)
                 mask[:, 0::bs] = 0.0
                 if alpha is not None:
-                    pos = torch.arange(xb.shape[1], device=device).expand(xb.shape[0], -1) % bs
-                    loss, stats = d2.dflash2_dpace_ce_loss(logits.float(), greedy, mask, pos, block_size=bs, dpace_alpha=alpha)
+                    pos = (
+                        torch.arange(xb.shape[1], device=device).expand(xb.shape[0], -1)
+                        % bs
+                    )
+                    loss, stats = d2.dflash2_dpace_ce_loss(
+                        logits.float(),
+                        greedy,
+                        mask,
+                        pos,
+                        block_size=bs,
+                        dpace_alpha=alpha,
+                    )
                     ce_mean = stats["ce_mean"]
                 else:
                     safe = greedy.masked_fill(mask == 0, -100)
@@ -623,10 +899,19 @@ def main() -> int:
                         "ce_mean": round(ce_mean, 4),
                         "elapsed_s": round(elapsed_prior + (time.time() - t_tr), 2),
                     }
-                    log.append({k: v for k, v in rec.items() if k not in ("variant", "total_steps", "elapsed_s")})
+                    log.append(
+                        {
+                            k: v
+                            for k, v in rec.items()
+                            if k not in ("variant", "total_steps", "elapsed_s")
+                        }
+                    )
                     with train_log_jsonl.open("a") as jf:
                         jf.write(json.dumps(rec) + "\n")
-                    print(f"[{name}] step {step}/{total_steps} lr_s={sc:.3f} loss={rec['loss']:.4f} ce_mean={rec['ce_mean']:.4f} t={rec['elapsed_s']:.0f}s", flush=True)
+                    print(
+                        f"[{name}] step {step}/{total_steps} lr_s={sc:.3f} loss={rec['loss']:.4f} ce_mean={rec['ce_mean']:.4f} t={rec['elapsed_s']:.0f}s",
+                        flush=True,
+                    )
 
                 do_eval = (step % eval_every == 0) and (step < total_steps)
                 do_ckpt = (step % ckpt_every == 0) and (step < total_steps)
@@ -640,21 +925,35 @@ def main() -> int:
                     )
                 if do_ckpt:
                     step_path = vdir / f"ckpt_{name}_step{step:04d}.pt"
-                    ck_meta = save_weights_ckpt(draft, name, alpha, step, step_path, extra={"last_eval": eval_curve[-1] if eval_curve else None})
+                    ck_meta = save_weights_ckpt(
+                        draft,
+                        name,
+                        alpha,
+                        step,
+                        step_path,
+                        extra={"last_eval": eval_curve[-1] if eval_curve else None},
+                    )
                     # Also maintain atomic rolling `latest` pointer copy
                     tmp_lat = latest_path.with_suffix(".pt.tmp")
                     shutil.copyfile(step_path, tmp_lat)
                     tmp_lat.replace(latest_path)
                     # Save resumable state (weights + optimizer + curve)
-                    atomic_torch_save({
-                        "state_dict": {k: v.detach().cpu() for k, v in draft.state_dict().items()},
-                        "opt_state": opt.state_dict(),
-                        "step": step,
-                        "tokens_seen": tokens_seen,
-                        "elapsed_s": elapsed_prior + (time.time() - t_tr),
-                        "train_log": log,
-                        "eval_curve": eval_curve,
-                    }, resume_path)
+                    atomic_torch_save(
+                        {
+                            "run_identity": run_identity,
+                            "state_dict": {
+                                k: v.detach().cpu()
+                                for k, v in draft.state_dict().items()
+                            },
+                            "opt_state": opt.state_dict(),
+                            "step": step,
+                            "tokens_seen": tokens_seen,
+                            "elapsed_s": elapsed_prior + (time.time() - t_tr),
+                            "train_log": log,
+                            "eval_curve": eval_curve,
+                        },
+                        resume_path,
+                    )
                     progress["checkpoints"].append(ck_meta)
                     progress["active"] = {
                         "variant": name,
@@ -665,14 +964,21 @@ def main() -> int:
                         "step_ckpt": str(step_path),
                         "step_ckpt_sha256": ck_meta["sha256"],
                     }
-                    progress["updated_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                    progress["updated_utc"] = time.strftime(
+                        "%Y-%m-%dT%H:%M:%SZ", time.gmtime()
+                    )
                     atomic_write_json(progress, progress_path)
-                    print(f"[{name}] CKPT@{step}: {step_path.name} bytes={ck_meta['bytes']} sha256={ck_meta['sha256'][:16]}...", flush=True)
+                    print(
+                        f"[{name}] CKPT@{step}: {step_path.name} bytes={ck_meta['bytes']} sha256={ck_meta['sha256'][:16]}...",
+                        flush=True,
+                    )
 
         train_s = elapsed_prior + (time.time() - t_tr)
         fin = eval_draft(draft, val_ids)
         eval_curve.append({"step": total_steps, **fin})
-        fin_meta = save_weights_ckpt(draft, name, alpha, total_steps, final_path, extra={"eval_final": fin})
+        fin_meta = save_weights_ckpt(
+            draft, name, alpha, total_steps, final_path, extra={"eval_final": fin}
+        )
         progress["checkpoints"].append(fin_meta)
         result = {
             "name": name,
@@ -717,7 +1023,14 @@ def main() -> int:
         if acc > best_acc:
             best_acc = acc
             best_name = vname
-            save_weights_ckpt(dr, vname, alpha, res["steps"], best_ckpt_path, extra={"eval_final": res["eval_final"]})
+            save_weights_ckpt(
+                dr,
+                vname,
+                alpha,
+                res["steps"],
+                best_ckpt_path,
+                extra={"eval_final": res["eval_final"]},
+            )
             if best_draft is not None:
                 del best_draft
             best_draft = dr
@@ -726,7 +1039,9 @@ def main() -> int:
         torch.cuda.empty_cache()
 
     assert best_draft is not None and best_name is not None
-    quant_mode = "fp8_e4m3" if (sm[0] > 8 or (sm[0] == 8 and sm[1] >= 9)) else "int8_block128"
+    quant_mode = (
+        "fp8_e4m3" if (sm[0] > 8 or (sm[0] == 8 and sm[1] >= 9)) else "int8_block128"
+    )
     q_count = simulate_block_quant(best_draft, mode=quant_mode, block=128)
     eval_quant = eval_draft(best_draft, val_ids)
     del best_draft
@@ -735,7 +1050,11 @@ def main() -> int:
     receipt = {
         "schema": "selfforge-gen7-dflash2-colab-receipt/5",
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "gpu": {"name": props.name, "vram_gib": round(vram_gib, 2), "sm": f"sm_{sm[0]}{sm[1]}"},
+        "gpu": {
+            "name": props.name,
+            "vram_gib": round(vram_gib, 2),
+            "sm": f"sm_{sm[0]}{sm[1]}",
+        },
         "transformers_version": transformers.__version__,
         "corpus": corpus_meta,
         "verifier_used": verifier_id,
@@ -761,9 +1080,16 @@ def main() -> int:
             "block": 128,
             "quantized_param_tensors": q_count,
             "eval_after_quant": eval_quant,
-            "accepted_prefix_delta": round(eval_quant["mean_accepted_prefix_per_7_draft"] - best_acc, 4),
+            "accepted_prefix_delta": round(
+                eval_quant["mean_accepted_prefix_per_7_draft"] - best_acc, 4
+            ),
             "top1_delta_pp": round(
-                (eval_quant["mean_top1_slots_1_to_7"] - runs[best_name]["eval_final"]["mean_top1_slots_1_to_7"]) * 100, 2
+                (
+                    eval_quant["mean_top1_slots_1_to_7"]
+                    - runs[best_name]["eval_final"]["mean_top1_slots_1_to_7"]
+                )
+                * 100,
+                2,
             ),
         },
         "ckpt_path": str(best_ckpt_path),
@@ -774,7 +1100,16 @@ def main() -> int:
     }
     receipt_path = OUT_DIR / "dflash2_colab_receipt_r5.json"
     atomic_write_json(receipt, receipt_path)
-    print(json.dumps({k: v for k, v in receipt.items() if k not in ("variants", "checkpoint_manifest")}, indent=2))
+    print(
+        json.dumps(
+            {
+                k: v
+                for k, v in receipt.items()
+                if k not in ("variants", "checkpoint_manifest")
+            },
+            indent=2,
+        )
+    )
     print(
         "VARIANT_SUMMARY:",
         json.dumps(

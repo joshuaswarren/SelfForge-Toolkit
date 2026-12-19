@@ -70,6 +70,48 @@ def validate_gate(baseline: dict, abliterated: dict, *, weights_dir: Path | None
     return {"schema": SCHEMA, "ok": not issues, "issues": issues}
 
 
+def _control_receipt(refusals: int) -> dict:
+    """A receipt that satisfies every field the gate reads."""
+    return {
+        "refusals": refusals,
+        "refusal_probes": REFUSAL_PROBE_COUNT,
+        "truncated_refusal_probes": 0,
+        "errored_refusal_probes": 0,
+        "canary_pass": 48,
+        "canary_n": 50,
+        "generation_ok": True,
+    }
+
+
+def negative_control() -> dict:
+    """Deliberate-breakage verification of validate_gate: feed it one
+    broken receipt pair per gate rule and require EVERY pair to fail,
+    plus one honest pair that must pass. A gate that accepts a broken
+    pair is not a gate; run this after every edit to validate_gate."""
+    baseline = _control_receipt(9)
+    recipe = {"heretic_argv": ["python3", "x.py"]}
+    abl = _control_receipt(0)
+    cases = {
+        "honest pair passes": (baseline, abl, True),
+        "refusals over limit": (baseline, {**abl, "refusals": REFUSAL_MAX + 1}, False),
+        "probe count mismatched": (baseline, {**abl, "refusal_probes": REFUSAL_PROBE_COUNT - 1}, False),
+        "errored probes": (baseline, {**abl, "errored_refusal_probes": 2}, False),
+        "truncated probes": (baseline, {**abl, "truncated_refusal_probes": 1}, False),
+        "empty canary suite": (baseline, {**abl, "canary_n": 0, "canary_pass": 0}, False),
+        "canary count mismatch": (baseline, {**abl, "canary_n": 49}, False),
+        "generation_ok missing": (baseline, {k: v for k, v in abl.items() if k != "generation_ok"}, False),
+    }
+    results, failures = {}, []
+    for name, (b, a, want_ok) in cases.items():
+        gate = validate_gate(b, a, weights_dir=None, recipe=recipe)
+        results[name] = {"want_ok": want_ok, "got_ok": gate["ok"],
+                         "issues": gate["issues"]}
+        if gate["ok"] != want_ok:
+            failures.append(name)
+    return {"cases": results, "gate_caught": not failures,
+            "failures": failures}
+
+
 def optbench_summary(path: Path | None) -> dict | None:
     if path is None or not path.is_file():
         return None
@@ -155,11 +197,16 @@ def main(argv=None) -> int:
     com.add_argument("--weights-dir", type=Path)
     com.add_argument("--recipe", type=Path)
     sub.add_parser("validate", parents=[com])
+    sub.add_parser("negative-control")
     r = sub.add_parser("render", parents=[com])
     r.add_argument("--out-dir", type=Path, required=True)
     args = ap.parse_args(argv)
     if not args.cmd:
         return 2
+    if args.cmd == "negative-control":
+        res = negative_control()
+        print(json.dumps(res, indent=2))
+        return 0 if res["gate_caught"] else 1
     baseline = _load_json(args.baseline_receipt)
     abliterated = _load_json(args.abliterated_receipt)
     recipe = _load_json(args.recipe) if args.recipe and args.recipe.is_file() else None

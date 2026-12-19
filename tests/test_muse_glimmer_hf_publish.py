@@ -99,3 +99,15 @@ def test_render_requires_weights_and_writes_checksums(tmp_path):
     assert "model.safetensors" in sums
     assert "39 SWA + 13 full-attention" in (out / "README.md").read_text()
     assert json.loads((out / "publish_manifest.json").read_text())["gate"]["ok"] is True
+
+
+def test_negative_control_catches_every_broken_case():
+    res = pub.negative_control()
+    assert res["gate_caught"] is True
+    assert res["failures"] == []
+    assert len(res["cases"]) >= 8
+    assert res["cases"]["honest pair passes"]["got_ok"] is True
+
+
+def test_negative_control_cli_exits_zero():
+    assert pub.main(["negative-control"]) == 0

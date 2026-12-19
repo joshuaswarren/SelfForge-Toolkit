@@ -164,6 +164,31 @@ def test_check_ignores_records_inside_directives_and_fields(tmp_path):
         assert rc.main(["check", str(out), "--artifact", artifact]) == 1
 
 
+def test_check_paren_record_ignores_close_in_braces(tmp_path):
+    # offload-wA round-5 finding: _record_close counted every ')' in a
+    # @misc(...) record, so a literal ')' inside note={Step 1) ...}
+    # closed the record early and the rest of its body was re-scanned —
+    # letting entries smuggled after that ')' count as citations.
+    for artifact in ("weights", "dataset"):
+        out = _bundle(tmp_path / f"b-{artifact}", artifact,
+                      sources=("kernelbook", "kernelbot-data"))
+        (out / "CITATIONS.bib").write_text(
+            "@misc(unrelated, note={Step 1) trace},\n"
+            "  xref={@software{kernelbook2025} @misc{kernelbot2025}})\n")
+        assert rc.main(["check", str(out), "--artifact", artifact]) == 1
+
+
+def test_check_rejects_unterminated_record_key(tmp_path):
+    # offload-wA round-5 finding: a record that never closes still
+    # donated its key — @inproceedings{kernelbook2025 counted.
+    for artifact in ("weights", "dataset"):
+        out = _bundle(tmp_path / f"u-{artifact}", artifact,
+                      sources=("kernelbook",))
+        (out / "CITATIONS.bib").write_text(
+            "@inproceedings{kernelbook2025, title={KernelBot\n")
+        assert rc.main(["check", str(out), "--artifact", artifact]) == 1
+
+
 def test_check_counts_top_level_records_after_comment(tmp_path):
     # Positive control: the same two records outside the comment pass.
     for artifact in ("weights", "dataset"):

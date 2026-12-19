@@ -228,19 +228,40 @@ _BIB_DIRECTIVES = frozenset(("comment", "preamble", "string"))
 
 def _record_close(text: str, open_i: int) -> int:
     """Index of the bracket that closes the record whose opener sits at
-    ``open_i``. Only the opener's own bracket pair nests — a literal ``)``
-    inside a ``{``-opened record is text, not a close. An unbalanced
-    record consumes to the end of the text."""
+    ``open_i``, or -1 when the record never closes. ``"..."`` strings are
+    always opaque, and inside a ``(``-opened record so are ``{...}``
+    field values — a ``)`` there is text, not a close."""
     opener, close = text[open_i], _BIB_CLOSE[text[open_i]]
     depth = 0
-    for j in range(open_i, len(text)):
-        if text[j] == opener:
+    j = open_i
+    while j < len(text):
+        c = text[j]
+        if c == '"':
+            j += 1
+            while j < len(text) and text[j] != '"':
+                j += 1
+        elif opener == "(" and c == "{":
+            brace_depth = 1
+            j += 1
+            while j < len(text) and brace_depth:
+                if text[j] == '"':
+                    j += 1
+                    while j < len(text) and text[j] != '"':
+                        j += 1
+                elif text[j] == "{":
+                    brace_depth += 1
+                elif text[j] == "}":
+                    brace_depth -= 1
+                j += 1
+            continue
+        elif c == opener:
             depth += 1
-        elif text[j] == close:
+        elif c == close:
             depth -= 1
             if depth == 0:
                 return j
-    return len(text)
+        j += 1
+    return -1
 
 
 def _bib_entry_keys(text: str) -> set[str]:
@@ -253,6 +274,10 @@ def _bib_entry_keys(text: str) -> set[str]:
         entry_type = m.group(1)
         open_i = m.end() - 1
         end = _record_close(text, open_i)
+        if end < 0:
+            # An unterminated record consumes to the end of the text and
+            # donates nothing — not even its key.
+            return keys
         if entry_type.lower() not in _BIB_DIRECTIVES:
             k = _BIB_KEY.match(text, open_i + 1, end)
             if k:

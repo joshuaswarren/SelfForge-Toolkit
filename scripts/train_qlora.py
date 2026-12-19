@@ -364,7 +364,15 @@ def main() -> int:
 
     if args.merge:
         log("merging adapter into BF16 weights (uses host RAM, not VRAM)")
-        merged = model.merge_and_unload()
+        from muse_fro import is_muse_30b, merge_lora
+
+        if is_muse_30b(model.config):
+            from peft import PeftModel
+
+            # The NF4 storage cannot hold the projected matrix. Merge on its original dense CPU base.
+            dense = AutoModelForImageTextToText.from_pretrained(args.model, device_map="cpu", dtype="auto")
+            model = PeftModel.from_pretrained(dense, adapter_dir)
+        merged = merge_lora(model)
         # The bf16 dtype cast on load also rounded any integer buffers
         # (PLE hash primes) — restore them bit-exact from the source.
         from int_tensors import cast_floats_only, restore_integer_tensors

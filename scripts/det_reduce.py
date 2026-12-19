@@ -78,10 +78,8 @@ if triton is not None:
             idx = start + offs
             vals = tl.load(x_ptr + row * stride_row + idx, mask=idx < cols,
                            other=0.0)
-            for _ in tl.static_range(LEVELS):
-                half = vals.shape[0] // 2
-                pair = tl.reshape(vals, (half, 2))
-                vals = tl.sum(pair, axis=1)
+            for lvl in tl.static_range(LEVELS):
+                vals = tl.sum(tl.reshape(vals, (TILE >> (lvl + 1), 2)), axis=1)
             acc = acc + tl.sum(vals, axis=0)
         tl.store(out_ptr + row, acc)
 

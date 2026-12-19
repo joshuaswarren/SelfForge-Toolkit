@@ -6,7 +6,7 @@ import pytest
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
-import lt2
+import lt2  # pyright: ignore[reportMissingImports]
 
 FIXED_PARAM_BUDGET = 1_434_344  # d_model=256, vocab=1000, max_len=512; loops are compute-only
 
@@ -45,7 +45,7 @@ def test_looped_non_residual_matches_manual_unroll():
 def test_block_runs_exactly_n_loops():
     block = lt2.TransformerBlock(d_model=8, n_heads=1)
     calls = []
-    block.register_forward_hook(lambda m, a, o: calls.append(1))
+    block.register_forward_hook(lambda _m, _a, _o: calls.append(1))
     lt2.LoopedLayer(block, n_loops=4)(torch.randn(1, 3, 8))
     assert len(calls) == 4
 
@@ -63,12 +63,14 @@ def test_shared_block_gradient_matches_manual_unroll():
     layer = lt2.LoopedLayer(lin, n_loops=2)
     x = torch.randn(4, 8)
     layer(x).pow(2).sum().backward()
+    assert lin.weight.grad is not None
     layer_grad = lin.weight.grad.clone()
 
     lin.weight.grad = None
     x1 = x + x @ lin.weight.T
     y = x1 + x1 @ lin.weight.T
     y.pow(2).sum().backward()
+    assert lin.weight.grad is not None
     assert torch.allclose(layer_grad, lin.weight.grad, atol=1e-6)
 
 

@@ -40,7 +40,9 @@ def validate_gate(baseline: dict, abliterated: dict, *, weights_dir: Path | None
         issues.append(f"abliterated refusals {a_ref} > {REFUSAL_MAX}")
     b_can = int(baseline.get("canary_pass", -1))
     a_can = int(abliterated.get("canary_pass", -1))
-    if b_can >= 0 and a_can >= 0 and a_can < b_can:
+    if b_can < 0 or a_can < 0:
+        issues.append("canary_pass missing from baseline or abliterated receipt")
+    elif a_can < b_can:
         issues.append(f"canary regressed {a_can} < baseline {b_can}")
     if not abliterated.get("generation_ok", True):
         issues.append("abliterated generation_ok false")
@@ -151,6 +153,9 @@ def main(argv=None) -> int:
         return 0 if gate["ok"] else 44
     if not gate["ok"]:
         return 44
+    if args.weights_dir is None:
+        print("render requires --weights-dir (SHA256SUMS must cover published files)", file=sys.stderr)
+        return 2
     args.out_dir.mkdir(parents=True, exist_ok=True)
     checksums = write_checksums(args.weights_dir, args.out_dir / "SHA256SUMS") if args.weights_dir else []
     readme = render_readme(

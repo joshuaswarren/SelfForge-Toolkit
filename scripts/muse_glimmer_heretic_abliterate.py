@@ -133,7 +133,7 @@ def main(argv=None) -> int:
     rr.add_argument("--out", type=Path, required=True)
     rr.add_argument("--model", default=DEFAULT_MODEL)
     rr.add_argument("--heretic-out", type=Path, default=Path("out/muse-glimmer-heretic"))
-    t = sub.add_parser("test", help="assert 39+13 layer geometry")
+    sub.add_parser("test", help="assert 39+13 layer geometry")
     args = ap.parse_args(argv)
     if args.cmd == "layer-plan":
         cfg = json.loads(args.config.read_text()) if args.config else fetch_config(args.model)

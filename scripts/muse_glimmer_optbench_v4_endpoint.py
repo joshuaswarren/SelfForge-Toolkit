@@ -35,7 +35,7 @@ def extract(body: str) -> str:
     m = re.findall(r"```(?:python)?\s*(.*?)```", body, re.S)
     src = m[-1] if m else (body[body.index("def forward"):] if "def forward" in body else body)
     src = re.sub(r"<\|[^|]*\|>", "", src)
-    keep = [l for l in src.splitlines() if not l.lstrip().startswith(("import ", "from "))]
+    keep = [ln for ln in src.splitlines() if not ln.lstrip().startswith(("import ", "from "))]
     import ast
     while keep:
         try:

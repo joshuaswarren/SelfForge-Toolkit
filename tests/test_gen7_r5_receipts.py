@@ -5,7 +5,10 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 ROOT = Path(__file__).resolve().parent.parent
 RECEIPTS = ROOT / "data" / "receipts"
@@ -197,6 +200,19 @@ def test_nemotron_cascade_hf_inventory_arm3() -> None:
     )
     assert data["target"] == "nvidia/Nemotron-Labs-Cascade-3-30B-A3B"
     assert data["gen7_shootout_baselines"]["nemotron_cascade_3_30b_a3b"]["rsi3_print_50_canary"] == "pending"
+    assert data["heretic_run6"]["winner_template"]["name"] == "od_bi_all52@1.0"
+
+
+def test_nemotron_heretic_layer_plan_cpu() -> None:
+    import nemotron_cascade_heretic_abliterate as nc
+
+    plan = nc.layer_plan_from_config(
+        {
+            "num_hidden_layers": 4,
+            "hybrid_override_pattern": "MEM*",
+        }
+    )
+    assert plan["full_attention_indices"] == [3]
 
 
 def test_dflash_colab_wires_run_identity_resume_guards() -> None:

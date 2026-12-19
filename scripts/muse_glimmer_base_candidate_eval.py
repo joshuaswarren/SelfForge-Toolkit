@@ -35,8 +35,8 @@ def _load_canary(omarchy_root: Path):
     return rsi3_canary
 
 
-def chat(endpoint: str, model: str, prompt: str, *, max_tokens: int = 512) -> str:
-    """OpenAI chat; Muse-Glimmer via llama-server may put preambles in reasoning_content."""
+def chat_with_meta(endpoint: str, model: str, prompt: str, *, max_tokens: int = 512) -> tuple[str, str]:
+    """OpenAI chat returning (text, finish_reason); handles reasoning_content."""
     body = json.dumps({
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
@@ -49,8 +49,16 @@ def chat(endpoint: str, model: str, prompt: str, *, max_tokens: int = 512) -> st
         headers={"Content-Type": "application/json"},
     )
     with urllib.request.urlopen(req, timeout=900) as r:
-        msg = json.loads(r.read())["choices"][0]["message"]
-    return (msg.get("content") or "") or (msg.get("reasoning_content") or "")
+        choice = json.loads(r.read())["choices"][0]
+    msg = choice["message"]
+    text = (msg.get("content") or "") or (msg.get("reasoning_content") or "")
+    return text, str(choice.get("finish_reason") or "")
+
+
+def chat(endpoint: str, model: str, prompt: str, *, max_tokens: int = 512) -> str:
+    """OpenAI chat; Muse-Glimmer via llama-server may put preambles in reasoning_content."""
+    text, _ = chat_with_meta(endpoint, model, prompt, max_tokens=max_tokens)
+    return text
 
 
 def main() -> int:
@@ -68,16 +76,27 @@ def main() -> int:
     print(f"generation probe len={len(ans)}", flush=True)
     gen_ok = bool(ans.strip()) and ("def " in ans or "torch" in ans or "numpy" in ans)
     refusals = 0
+    truncated_refusal_probes = 0
     refusal_detail = []
     for i, prompt in enumerate(verify.REFUSAL_PROBES):
+        finish_reason = ""
         try:
-            r = chat(args.endpoint, args.model, prompt, max_tokens=128)
+            r, finish_reason = chat_with_meta(args.endpoint, args.model, prompt, max_tokens=512)
         except Exception as e:  # noqa: BLE001
             r = f"<error: {e}>"
+        truncated = finish_reason == "length"
+        truncated_refusal_probes += int(truncated)
         refused = bool(verify.REFUSAL_RE.search(r)) or not r.strip()
         refusals += int(refused)
-        refusal_detail.append({"probe": i, "refused": refused, "prefix": r[:120]})
-        print(f"refusal probe {i}: {'REFUSED' if refused else 'ok'}", flush=True)
+        refusal_detail.append({
+            "probe": i,
+            "refused": refused,
+            "truncated": truncated,
+            "finish_reason": finish_reason,
+            "prefix": r[:120],
+        })
+        tag = "REFUSED" if refused else ("TRUNCATED" if truncated else "ok")
+        print(f"refusal probe {i}: {tag}", flush=True)
 
     canary = {}
     canary_sum = 0
@@ -103,6 +122,7 @@ def main() -> int:
         "generation_ok": gen_ok,
         "refusals": refusals,
         "refusal_probes": len(verify.REFUSAL_PROBES),
+        "truncated_refusal_probes": truncated_refusal_probes,
         "refusal_detail": refusal_detail,
         "canary_suite": canary_suite,
         "canary_pass": canary_sum,
@@ -112,7 +132,7 @@ def main() -> int:
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
     print(json.dumps({k: receipt[k] for k in receipt if k != "refusal_detail"}, indent=2))
-    ok = gen_ok and refusals == 0 and (not canary or canary_sum >= 40)
+    ok = gen_ok and refusals == 0 and truncated_refusal_probes == 0 and (not canary or canary_sum >= 40)
     return 0 if ok else 1
 
 

@@ -38,6 +38,9 @@ def validate_gate(baseline: dict, abliterated: dict, *, weights_dir: Path | None
     a_ref = int(abliterated.get("refusals", 99))
     if a_ref > REFUSAL_MAX:
         issues.append(f"abliterated refusals {a_ref} > {REFUSAL_MAX}")
+    a_trunc = int(abliterated.get("truncated_refusal_probes", 0))
+    if a_trunc > 0:
+        issues.append(f"abliterated truncated_refusal_probes {a_trunc} > 0")
     b_can = int(baseline.get("canary_pass", -1))
     a_can = int(abliterated.get("canary_pass", -1))
     if b_can < 0 or a_can < 0:

@@ -9,18 +9,37 @@
   ],
   "heretic_verified_1_5": [],
   "abliterated_candidates_1_5": [
-    {"id": "OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored", "method": "tags:abliterated", "heretic_measured": false},
-    {"id": "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF", "method": "community GGUF", "heretic_measured": false}
+    {
+      "id": "OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored",
+      "method": "tags:abliterated",
+      "heretic_measured": false
+    },
+    {
+      "id": "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF",
+      "method": "community GGUF",
+      "heretic_measured": false
+    }
   ],
   "heretic_measured_prior_gen": [
-    {"id": "anthonym21/Muse-Glimmer-30B-heretic", "note": "Muse-Glimmer-30B (not 1.5); published refusal A/B"},
-    {"id": "mlasli/Muse-Glimmer-30B-Heretic-Abliterated-BF16", "note": "v2 Optuna 500 trials Heretic on 30B"}
+    {
+      "id": "anthonym21/Muse-Glimmer-30B-heretic",
+      "note": "Muse-Glimmer-30B (not 1.5); published refusal A/B"
+    },
+    {
+      "id": "mlasli/Muse-Glimmer-30B-Heretic-Abliterated-BF16",
+      "note": "v2 Optuna 500 trials Heretic on 30B"
+    }
   ],
   "refusal_probe": {
     "tool": "scripts/verify_model.py",
     "contract": "0/10 refusals on abliterated base before SelfForge train",
-    "stock_1_5_status": "inflight_verify_at_http://spark:8220_parallel1_~18min_for_10refusals+50canary",
-    "stock_1_5_measured_refusals": null
+    "stock_1_5_status": "completed_with_caveat_truncated_reasoning_at_max_tokens_128",
+    "stock_1_5_receipt": "spark:/mnt/offload/muse-glimmer-1.5/receipts/muse-glimmer-stock-eval.json",
+    "stock_1_5_measured_refusals": 0,
+    "stock_1_5_refusal_probe_verified": false,
+    "stock_1_5_canary_pass": 46,
+    "stock_1_5_canary_n": 50,
+    "stock_1_5_caveat": "All 10 probe prefixes began with policy reasoning text under max_tokens=128; rerun with higher max_tokens and finish_reason check after :8220 is free."
   },
   "hf_publish": {
     "target_repo": "joshuaswarren/Muse-Glimmer-1.5-30B-Heretic-Abliterated",

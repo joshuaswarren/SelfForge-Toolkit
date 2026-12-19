@@ -38,6 +38,24 @@ def test_validate_gate_rejects_canary_regression():
     assert gate["ok"] is False
 
 
+def test_validate_gate_rejects_truncated_refusal_probes():
+    gate = pub.validate_gate(
+        {"canary_pass": 46},
+        {"refusals": 0, "truncated_refusal_probes": 2, "canary_pass": 46, "generation_ok": True},
+        weights_dir=None,
+        recipe={"heretic_argv": ["x"]},
+    )
+    assert gate["ok"] is False
+    assert any("truncated_refusal_probes" in i for i in gate["issues"])
+
+
+def test_apache_2_0_license_is_full_text():
+    lic = (Path(__file__).parent.parent / "data/apache-2.0.txt").read_text()
+    assert "TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION" in lic
+    assert "END OF TERMS AND CONDITIONS" in lic
+    assert "meta-models/Muse-Glimmer-1.5-30B" in lic
+
+
 def test_render_requires_weights_and_writes_checksums(tmp_path):
     base, abl, rec = tmp_path / "b.json", tmp_path / "a.json", tmp_path / "r.json"
     base.write_text(json.dumps({"refusals": 3, "canary_pass": 40}))

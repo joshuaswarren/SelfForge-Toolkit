@@ -17,11 +17,17 @@ CONFIG = ROOT / "configs" / "selfforge-35b-gen6-m5m6-specialist-lora.yaml"
 
 def test_curated_pairs_file_valid():
     pairs = asc.load_pairs(PAIRS)
-    assert len(pairs) >= 12
+    assert len(pairs) >= 20
     topics = {p["topic"] for p in pairs}
     assert "h18-dual-ane" in topics
     assert "mesa-agx3-spill-cliff" in topics or "m6-g18g-vulkan" in topics
     assert "coreglass-spill-cliff" in topics or "coreglass" in topics
+    assert "m5-g17c-agx" in topics
+
+
+def test_validate_pairs_quality_report():
+    report = asc.validate_pairs_quality(asc.load_pairs(PAIRS))
+    assert report["unique_fingerprints"] == report["pair_count"]
 
 
 def test_pair_to_messages_has_assistant():
@@ -78,7 +84,7 @@ def test_specialist_config_keys():
 
 
 def test_cli_smoke(tmp_path):
-    replay = _replay_fixture(tmp_path, 10)
+    replay = _replay_fixture(tmp_path, 12)
     out = tmp_path / "out"
     proc = subprocess.run(
         [sys.executable, str(ROOT / "scripts" / "applesilicon_specialist_corpus.py"),

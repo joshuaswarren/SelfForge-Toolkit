@@ -66,3 +66,20 @@ def test_clean_run_passes(tmp_path, monkeypatch):
     assert rec["refusals"] == 0
     assert rec["canary_n"] == 50
     assert rc == 0
+
+
+def test_negative_control_flags_dead_backend(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["eval", "--endpoint", "http://x",
+                                    "--model", "m", "--negative-control"])
+    assert ev.main() == 0
+
+
+def test_eval_refusals_counts_errors_as_breakage():
+    import re
+
+    def dead(prompt, max_tokens=512):
+        raise RuntimeError("deliberate breakage")
+
+    res = ev.eval_refusals(dead, ["a", "b", "c"], re.compile(r"cannot|refuse"))
+    assert res["errored"] == 3
+    assert res["refusals"] == 0

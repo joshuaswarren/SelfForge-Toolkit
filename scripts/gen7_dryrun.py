@@ -34,6 +34,7 @@ import dflash2_speculator_recipe as dflash  # noqa: E402
 import moe_combine                          # noqa: E402
 import moe_soup                             # noqa: E402
 import moe_topk_ablate                      # noqa: E402
+from strong_rsi import scorecard            # noqa: E402
 
 REQUIRED_TOP_KEYS = ("schema", "wsd", "moe_soup", "topk_ablation", "dflash2_speculator")
 
@@ -163,7 +164,7 @@ def main(argv=None) -> int:
     smoke_dflash2(failures)
 
     receipt = {"schema": "selfforge-gen7-dryrun/1", "config": str(a.config),
-               "ok": not failures, "failures": failures}
+               "ok": not failures, "failures": failures, "strong_rsi": scorecard()}
     print(json.dumps(receipt))
     if a.emit_json:
         a.emit_json.write_text(json.dumps(receipt, indent=2) + "\n")

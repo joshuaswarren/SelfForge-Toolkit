@@ -120,6 +120,18 @@ def test_check_without_source_derives_from_compliance(tmp_path):
         assert rc.main(["check", str(out), "--artifact", artifact]) == 1
 
 
+def test_check_needs_real_bibtex_entry_keys(tmp_path):
+    # offload-wA round-3 finding: `key not in text` matched a citation key
+    # inside an unrelated entry's note — a bundle citing nothing passed.
+    for artifact in ("weights", "dataset"):
+        out = _bundle(tmp_path / artifact, artifact,
+                      sources=("kernelbook", "kernelbot-data"))
+        (out / "CITATIONS.bib").write_text(
+            "@misc{unrelated, title={Migration history},\n"
+            "  note={Replaces kernelbook2025 and kernelbot2025}}\n")
+        assert rc.main(["check", str(out), "--artifact", artifact]) == 1
+
+
 def test_check_source_must_match_declared(tmp_path):
     out = _bundle(tmp_path, "weights",
                   sources=("kernelbook", "kernelbot-data"))

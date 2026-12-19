@@ -216,6 +216,10 @@ _REQUIRED = [
 _CITE_KEYS = {"kernelbook": "kernelbook2025",
               "kernelbot-data": "kernelbot2025"}
 
+# A citation only counts when the key opens an entry (@type{key,); a key
+# named inside another entry's note or title is not a citation.
+_BIB_ENTRY = re.compile(r"@\s*\w+\s*{\s*([^\s,{}]+)")
+
 
 def _declared_sources(d: Path) -> list[str] | None:
     """The source list the bundle itself declares in COMPLIANCE.md, or
@@ -269,11 +273,12 @@ def check(args) -> int:
     else:
         cites = d / "CITATIONS.bib"
         text = cites.read_text() if cites.is_file() else ""
+        keys = set(_BIB_ENTRY.findall(text))
         for s in sources:
             key = _CITE_KEYS.get(s)
             if key is None:
                 failures.append(f"unknown declared source {s!r}")
-            elif key not in text:
+            elif key not in keys:
                 failures.append(f"CITATIONS.bib: no citation for {s}")
     if failures:
         for f in failures:

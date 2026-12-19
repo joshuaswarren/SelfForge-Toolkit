@@ -37,6 +37,15 @@ def test_sanitize_endpoint_strips_userinfo_and_api_key():
     assert "trace=1" in safe
 
 
+def test_sanitize_endpoint_strips_credential_fragment():
+    raw = "http://127.0.0.1:8221/v1#access_token=supersecret"
+    assert es.endpoint_has_embedded_credentials(raw)
+    safe = es.sanitize_endpoint_url(raw)
+    assert "#" not in safe
+    assert "access_token" not in safe
+    assert "supersecret" not in safe
+
+
 def test_eval_main_rejects_credential_bearing_endpoint():
     proc = subprocess.run(
         [

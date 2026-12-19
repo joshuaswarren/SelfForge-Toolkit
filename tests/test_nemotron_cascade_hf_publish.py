@@ -47,5 +47,7 @@ def test_openmdw_license_notice_not_apache(tmp_path):
     assert "license_name: openmdw-1.1" in readme
     assert "openmdw.ai/license/1-1" in readme
     assert "Apache License" not in lic
-    assert "OpenMDW" in lic
+    assert "OpenMDW License Agreement, version 1.1" in lic
+    assert "Model Materials" in lic
+    assert "Derivative weights:" in lic
     assert "nvidia/Nemotron-Labs-Cascade-3-30B-A3B" in lic

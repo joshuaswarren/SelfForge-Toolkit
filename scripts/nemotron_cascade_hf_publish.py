@@ -24,6 +24,15 @@ def _load_json(path: Path) -> dict:
     return json.loads(path.read_text())
 
 
+def license_bundle_text(data_dir: Path | None = None) -> str:
+    root = data_dir or (Path(__file__).resolve().parent.parent / "data")
+    agreement = root / "openmdw-1.1.txt"
+    notice = root / "openmdw-1.1-NOTICE.txt"
+    if not agreement.is_file() or not notice.is_file():
+        raise FileNotFoundError(f"missing OpenMDW bundle inputs under {root}")
+    return f"{agreement.read_text().rstrip()}\n\n{'=' * 72}\n\n{notice.read_text().rstrip()}\n"
+
+
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -189,11 +198,10 @@ def main(argv=None) -> int:
         checksums=checksums,
     )
     (args.out_dir / "README.md").write_text(readme)
-    lic = Path(__file__).resolve().parent.parent / "data" / "openmdw-1.1-NOTICE.txt"
-    if lic.is_file():
-        (args.out_dir / "LICENSE").write_text(lic.read_text())
-    else:
-        print("missing data/openmdw-1.1-NOTICE.txt for LICENSE", file=sys.stderr)
+    try:
+        (args.out_dir / "LICENSE").write_text(license_bundle_text())
+    except FileNotFoundError as err:
+        print(err, file=sys.stderr)
         return 2
     (args.out_dir / "publish_manifest.json").write_text(
         json.dumps({"schema": SCHEMA, "hf_repo": HF_REPO, "gate": gate}, indent=2) + "\n"

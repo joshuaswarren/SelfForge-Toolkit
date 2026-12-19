@@ -2,9 +2,10 @@ name: Squeal CI share
 
 # Publish Squeal test results to refs/squeal/<commit> so PR jobs (and
 # worktree daemons) import a baseline (squeal.config.json sets
-# shared.ref: refs/squeal). `ci record` wraps the suite unchanged and
-# exits with its code; `squeal run --base` selections come from the
-# daemon's own store plus static import analysis.
+# shared.ref: refs/squeal). `squeal run python` records each test file's
+# result through the daemon; `squeal export` writes the passing set for
+# `ci select`/`ci proof` and the daemons that import refs/squeal on pull
+# requests.
 on:
   push:
     branches: [main]
@@ -38,11 +39,16 @@ jobs:
           path: .venv
           key: venv-${{ runner.os }}-${{ runner.name }}-${{ runner.arch }}-${{ hashFiles('.github/workflows/ci.yml') }}
       - name: build the test venv
+        # pyarrow as ci.yml's leg: the gen5/gen7 recipe tests import it. The
+        # shared venv- cache key can already hold a pyarrow-less env saved by
+        # this workflow, so existence alone is not enough.
         run: |
           if [ ! -x .venv/bin/python ]; then
             python3 -m venv .venv
-            .venv/bin/pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.6"
-            .venv/bin/pip install numpy pytest ruff==0.14.10
+          fi
+          if ! .venv/bin/python -c 'import torch, pyarrow, yaml, torchvision, peft, transformers' 2>/dev/null; then
+            .venv/bin/pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.6" torchvision
+            .venv/bin/pip install numpy pytest pyarrow pyyaml ruff==0.14.10 "transformers>=5.27.1" "peft>=0.22"
           fi
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - name: keep build dirs out of squeal's change list

@@ -1,0 +1,38 @@
+{
+  "schema": "selfforge-rsi3-trace-summary/6-merged",
+  "target_arch": "sm_89",
+  "gpu": "NVIDIA L4",
+  "verified_total": 56,
+  "unique_task_ids": 56,
+  "all_zero_spill": true,
+  "all_parity_ok": true,
+  "by_family": {
+    "moe_routing": 16,
+    "gdn_recurrence": 16,
+    "rmsnorm_rope": 8,
+    "quant_gemv_attn": 16
+  },
+  "by_op": {
+    "moe_topk_sigmoid_bias_router": 6,
+    "moe_topk_temp_zloss_router": 5,
+    "moe_topk_group_limited_router": 4,
+    "moe_shared_gate_combine_res": 1,
+    "gdn_gated_delta_recurrence": 7,
+    "gdn_decode_step_fused": 5,
+    "gdn_causal_conv1d_silu": 4,
+    "fused_qk_rmsnorm_rope_interleaved": 2,
+    "fused_qk_rmsnorm_partial_rope": 3,
+    "fused_qk_rmsnorm_rope_mt": 2,
+    "fused_rmsnorm_rope_kv_fp8_quant": 1,
+    "fp8_e4m3_block128_dequant_gemv": 2,
+    "int4_g128_dequant_gemv_asym": 2,
+    "flash_gqa_nope_softcap": 2,
+    "flash_decode_gqa_fp8_kv": 4,
+    "flash_swa_gqa_softcap_d128": 6
+  },
+  "min_speedup_vs_compile": 1.0085,
+  "median_speedup_vs_compile": 2.6905,
+  "max_speedup_vs_compile": 48.6139,
+  "median_abba_speedup_vs_compile": 5.3542,
+  "max_abba_speedup_vs_compile": 40.666
+}

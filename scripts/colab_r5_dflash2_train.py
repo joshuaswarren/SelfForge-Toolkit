@@ -372,12 +372,27 @@ def ordered_token_splits_sha256(chunks: list[torch.Tensor]) -> str:
     return h.hexdigest()
 
 
-def resume_bundle_compatible(bundle: dict, run_identity: dict) -> tuple[bool, str]:
+def purge_variant_checkpoint_manifest(progress: dict, variant: str) -> None:
+    """Drop stale per-arm manifest rows before a fresh re-run (e.g. bad final digest)."""
+    progress["checkpoints"] = [
+        e for e in progress.get("checkpoints", []) if e.get("variant") != variant
+    ]
+    progress.get("completed_variants", {}).pop(variant, None)
+
+
+def resume_bundle_compatible(
+    bundle: dict, run_identity: dict, arm_name: str
+) -> tuple[bool, str]:
     stored = bundle.get("run_identity")
     if stored is None:
         return False, "resume bundle missing run_identity"
     if stored != run_identity:
         return False, "run_identity mismatch"
+    bundle_arm = bundle.get("variant")
+    if bundle_arm is None:
+        return False, "resume bundle missing variant"
+    if bundle_arm != arm_name:
+        return False, "variant mismatch"
     return True, ""
 
 
@@ -827,6 +842,7 @@ def main() -> int:
                 draft.load_state_dict(ck["state_dict"])
                 return completed, draft
             print(f"[{name}] REFUSE completed resume: {ck_why}", flush=True)
+            purge_variant_checkpoint_manifest(progress, name)
         if resume and completed and final_path.exists() and not resume_progress_ok:
             print(
                 f"[{name}] REFUSE completed resume: progress identity rejected",
@@ -856,7 +872,7 @@ def main() -> int:
             resume_bundle_exists=resume_path.exists(),
         ):
             rk = torch.load(resume_path, map_location="cpu", weights_only=False)
-            bundle_ok, bundle_why = resume_bundle_compatible(rk, run_identity)
+            bundle_ok, bundle_why = resume_bundle_compatible(rk, run_identity, name)
             if bundle_ok:
                 print(f"[{name}] RESUME loading {resume_path}", flush=True)
                 draft.load_state_dict(
@@ -986,6 +1002,7 @@ def main() -> int:
                     # Save resumable state (weights + optimizer + curve)
                     atomic_torch_save(
                         {
+                            "variant": name,
                             "run_identity": run_identity,
                             "state_dict": {
                                 k: v.detach().cpu()

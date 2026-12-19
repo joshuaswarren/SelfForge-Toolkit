@@ -196,6 +196,7 @@ def test_dflash_colab_wires_run_identity_resume_guards() -> None:
     assert "run_identity" in src and "resume_progress_ok" in src
     assert "can_resume_completed_variant" in src
     assert "can_resume_mid_arm_checkpoint" in src
+    assert "purge_variant_checkpoint_manifest" in src
     assert "needs_fresh_step0_eval" in src
     assert "train_ordered_splits_sha256" in src
 
@@ -221,11 +222,17 @@ def test_ordered_splits_digest_same_count_different_content() -> None:
 def test_resume_bundle_requires_exact_run_identity() -> None:
     api = _dflash_resume_api()
     rid = _dflash_run_identity(3)
-    ok, why = api["resume_bundle_compatible"]({}, rid)
+    ok, why = api["resume_bundle_compatible"]({}, rid, "dpace_a05")
     assert not ok and "missing run_identity" in why
-    ok, why = api["resume_bundle_compatible"]({"run_identity": _dflash_run_identity(4)}, rid)
+    ok, why = api["resume_bundle_compatible"](
+        {"run_identity": _dflash_run_identity(4), "variant": "dpace_a05"}, rid, "dpace_a05"
+    )
     assert not ok and "mismatch" in why
-    ok, _ = api["resume_bundle_compatible"]({"run_identity": rid}, rid)
+    ok, why = api["resume_bundle_compatible"]({"run_identity": rid}, rid, "dpace_a05")
+    assert not ok and "missing variant" in why
+    ok, _ = api["resume_bundle_compatible"](
+        {"run_identity": rid, "variant": "dpace_a05"}, rid, "dpace_a05"
+    )
     assert ok
 
 
@@ -242,6 +249,33 @@ def test_completed_final_ckpt_sha256_gate(tmp_path: Path) -> None:
         final_path, {"final_ckpt": {"sha256": "f" * 64}}
     )
     assert not bad and "mismatch" in why
+
+
+def test_purge_variant_checkpoint_manifest_drops_only_that_arm() -> None:
+    api = _dflash_resume_api()
+    purge = api["purge_variant_checkpoint_manifest"]
+    progress = {
+        "checkpoints": [
+            {"variant": "dpace_a05", "step": 400, "path": "/a.pt"},
+            {"variant": "uniform_ce", "step": 400, "path": "/b.pt"},
+            {"variant": "dpace_a05", "step": 2400, "path": "/a-final.pt"},
+        ],
+        "completed_variants": {"dpace_a05": {"steps": 2400}},
+    }
+    purge(progress, "dpace_a05")
+    assert progress["checkpoints"] == [
+        {"variant": "uniform_ce", "step": 400, "path": "/b.pt"}
+    ]
+    assert "dpace_a05" not in progress["completed_variants"]
+
+
+def test_resume_bundle_rejects_other_arm_same_run_identity() -> None:
+    api = _dflash_resume_api()
+    rid = _dflash_run_identity(3)
+    ok, why = api["resume_bundle_compatible"](
+        {"run_identity": rid, "variant": "uniform_ce"}, rid, "dpace_a05"
+    )
+    assert not ok and "variant" in why
 
 
 def test_rejected_resume_bundle_runs_step0_eval_path() -> None:

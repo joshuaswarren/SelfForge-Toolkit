@@ -130,6 +130,21 @@ def test_masked_tokens_contribute_nothing():
 
 # ---------- numerical stability under stale-policy lag ----------
 
+
+def test_fp16_masked_padding_does_not_nan():
+    # Padding slots must not run exp() on stale-lag values before masking.
+    logp = torch.tensor([[0.0, 0.0]], dtype=torch.float16, requires_grad=True)
+    logp_old = torch.tensor([[0.0, -12.0]], dtype=torch.float16)
+    adv = torch.ones(1, 2, dtype=torch.float16)
+    mask = torch.tensor([[True, False]])
+    loss = rk.reinforce_k_loss(logp, logp_old, adv, mask)
+    assert torch.isfinite(loss)
+    assert loss.item() == pytest.approx(-1.0)
+    loss.backward()
+    assert torch.isfinite(logp.grad).all()
+    assert logp.grad[0, 1].item() == 0.0
+
+
 def test_extreme_stale_lag_keeps_loss_and_gradient_finite():
     # The engine rolled out under a policy that has since drifted: tokens
     # now score logp ~= -0.5 where the engine recorded -40 (w ~ e^39) and
@@ -183,7 +198,7 @@ def test_fresh_policy_negative_control_updates_like_plain_pg():
     b = logp.clone().requires_grad_()
     rk.reinforce_k_loss(a, logp, adv, mask).backward()
     delight.pg_loss(b, adv, keep_mask=mask).backward()
-    assert torch.equal(a.grad, b.grad)
+    assert torch.allclose(a.grad, b.grad)
 
 
 def test_zero_beta_negative_control_leaves_the_bare_is_objective():

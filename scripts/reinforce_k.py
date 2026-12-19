@@ -37,11 +37,8 @@ import torch
 
 BETA = 1e-3
 
-# w can be trusted unclipped only while it is representable: past
-# exp(-log(1e-12)) the ratio would overflow the rollout's advantage anyway,
-# so the ratio is capped there -- the same bound log_importance_weight
-# implies. The penalty still sees the raw log w, so past the cap the only
-# gradient is the one pulling logp back toward logp_old.
+# Algorithmic IS cap: past |log w| > LOGW_MAX the weight is pinned and only
+# the k2 penalty contributes gradient (not a float overflow representability bound).
 LOGW_MAX = -math.log(1e-12)
 
 
@@ -65,14 +62,20 @@ def reinforce_k_loss(logp: torch.Tensor, logp_old: torch.Tensor,
 
     ``logp`` and ``logp_old`` are per-token log-probs of the taken tokens
     under the live policy and the stale rollout engine; both must be
-    finite. The IS weight is unclipped up to ``exp(LOGW_MAX)`` and bounded
-    there, so extreme rollout lag yields a large-but-finite loss whose only
-    gradient is the penalty pulling ``logp`` back toward ``logp_old``.
+    finite. Past ``LOGW_MAX`` the IS weight is capped algorithmically; the k2
+    term still provides a stabilizing gradient toward ``logp_old``.
     """
-    logw = logp - logp_old
-    terms = (-logw.clamp(-LOGW_MAX, LOGW_MAX).exp() * advantages.detach()
-             + (beta / 2) * logw ** 2)
+    acc = torch.float32
+    logw = (logp - logp_old).to(dtype=acc)
+    adv = advantages.detach().to(dtype=acc)
     if keep_mask is not None:
-        n = keep_mask.sum().clamp(min=1)
-        return (terms * keep_mask).sum() / n
+        mask = keep_mask.to(dtype=acc)
+        logw = logw * mask
+        adv = adv * mask
+        logw_c = logw.clamp(-LOGW_MAX, LOGW_MAX)
+        terms = -logw_c.exp() * adv + (beta / 2) * logw ** 2
+        n = mask.sum().clamp(min=1)
+        return terms.sum() / n
+    logw_c = logw.clamp(-LOGW_MAX, LOGW_MAX)
+    terms = -logw_c.exp() * adv + (beta / 2) * logw ** 2
     return terms.mean()

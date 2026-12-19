@@ -364,6 +364,39 @@ def can_resume_mid_arm_checkpoint(
     return resume_progress_ok and resume_bundle_exists
 
 
+def ordered_token_splits_sha256(chunks: list[torch.Tensor]) -> str:
+    """SHA-256 over ordered per-chunk digests (content-sensitive, count-only blind)."""
+    h = hashlib.sha256()
+    for chunk in chunks:
+        h.update(hashlib.sha256(chunk.numpy().tobytes()).digest())
+    return h.hexdigest()
+
+
+def resume_bundle_compatible(bundle: dict, run_identity: dict) -> tuple[bool, str]:
+    stored = bundle.get("run_identity")
+    if stored is None:
+        return False, "resume bundle missing run_identity"
+    if stored != run_identity:
+        return False, "run_identity mismatch"
+    return True, ""
+
+
+def completed_final_ckpt_matches(final_path: Path, completed: dict) -> tuple[bool, str]:
+    meta = completed.get("final_ckpt") or {}
+    expect = meta.get("sha256")
+    if not expect:
+        return False, "completed missing final_ckpt.sha256"
+    if not final_path.exists():
+        return False, "final checkpoint missing"
+    if sha256_file(final_path) != expect:
+        return False, "final_ckpt sha256 mismatch"
+    return True, ""
+
+
+def needs_fresh_step0_eval(*, loaded_resume: bool, eval_curve: list) -> bool:
+    return not loaded_resume and not eval_curve
+
+
 def build_corpus(
     tokenizer, seq_len: int, n_train: int, n_val: int
 ) -> tuple[torch.Tensor, torch.Tensor, dict]:
@@ -490,6 +523,8 @@ def build_corpus(
             "train_unique_seqs": len(train_chunks),
             "val_unique_seqs": len(val_chunks),
             "exact_overlap_seqs": 0,
+            "train_ordered_splits_sha256": ordered_token_splits_sha256(train_chunks),
+            "val_ordered_splits_sha256": ordered_token_splits_sha256(val_chunks),
         },
     )
 
@@ -775,19 +810,23 @@ def main() -> int:
         if (
             resume
             and final_path.exists()
+            and completed
             and can_resume_completed_variant(
                 resume_progress_ok=resume_progress_ok,
                 completed=completed,
                 total_steps=total_steps,
             )
         ):
-            print(
-                f"[{name}] RESUME skipping completed variant (loading {final_path})",
-                flush=True,
-            )
-            ck = torch.load(final_path, map_location=device, weights_only=False)
-            draft.load_state_dict(ck["state_dict"])
-            return completed, draft
+            ck_ok, ck_why = completed_final_ckpt_matches(final_path, completed)
+            if ck_ok:
+                print(
+                    f"[{name}] RESUME skipping completed variant (loading {final_path})",
+                    flush=True,
+                )
+                ck = torch.load(final_path, map_location=device, weights_only=False)
+                draft.load_state_dict(ck["state_dict"])
+                return completed, draft
+            print(f"[{name}] REFUSE completed resume: {ck_why}", flush=True)
         if resume and completed and final_path.exists() and not resume_progress_ok:
             print(
                 f"[{name}] REFUSE completed resume: progress identity rejected",
@@ -810,35 +849,42 @@ def main() -> int:
         elapsed_prior = 0.0
         log: list[dict] = []
         eval_curve: list[dict] = []
+        loaded_resume = False
 
         if can_resume_mid_arm_checkpoint(
             resume_progress_ok=resume_progress_ok,
             resume_bundle_exists=resume_path.exists(),
         ):
-            print(f"[{name}] RESUME loading {resume_path}", flush=True)
             rk = torch.load(resume_path, map_location="cpu", weights_only=False)
-            bundle_id = rk.get("run_identity")
-            if bundle_id is not None and bundle_id != run_identity:
-                raise RuntimeError(f"[{name}] resume bundle run_identity mismatch")
-            draft.load_state_dict(
-                {k: v.to(device) for k, v in rk["state_dict"].items()}
-            )
-            opt.load_state_dict(rk["opt_state"])
-            start_step = int(rk["step"])
-            tokens_seen = int(rk["tokens_seen"])
-            elapsed_prior = float(rk["elapsed_s"])
-            log = list(rk["train_log"])
-            eval_curve = list(rk["eval_curve"])
-            print(
-                f"[{name}] RESUMED at step {start_step}/{total_steps} tokens={tokens_seen}",
-                flush=True,
-            )
+            bundle_ok, bundle_why = resume_bundle_compatible(rk, run_identity)
+            if bundle_ok:
+                print(f"[{name}] RESUME loading {resume_path}", flush=True)
+                draft.load_state_dict(
+                    {k: v.to(device) for k, v in rk["state_dict"].items()}
+                )
+                opt.load_state_dict(rk["opt_state"])
+                start_step = int(rk["step"])
+                tokens_seen = int(rk["tokens_seen"])
+                elapsed_prior = float(rk["elapsed_s"])
+                log = list(rk["train_log"])
+                eval_curve = list(rk["eval_curve"])
+                loaded_resume = True
+                print(
+                    f"[{name}] RESUMED at step {start_step}/{total_steps} tokens={tokens_seen}",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[{name}] IGNORE resume bundle ({bundle_why}): {resume_path.name}",
+                    flush=True,
+                )
         elif resume and resume_path.exists() and not resume_progress_ok:
             print(
                 f"[{name}] IGNORE resume bundle (progress identity rejected): {resume_path.name}",
                 flush=True,
             )
-        else:
+
+        if needs_fresh_step0_eval(loaded_resume=loaded_resume, eval_curve=eval_curve):
             step0 = eval_draft(draft, val_ids)
             eval_curve = [{"step": 0, **step0}]
             print(

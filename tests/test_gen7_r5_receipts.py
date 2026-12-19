@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 from pathlib import Path
 
@@ -96,10 +97,26 @@ def test_sha256_manifest_format() -> None:
 
 
 def _dflash_resume_api() -> dict:
+    from array import array
+
+    class _FakeTensor:
+        def __init__(self, data: list[int]) -> None:
+            self._data = data
+
+        def numpy(self):
+            return array("q", self._data)
+
     src = (SCRIPTS / "colab_r5_dflash2_train.py").read_text()
+    sha_ns: dict = {"hashlib": hashlib, "Path": Path}
+    sha_start = src.index("def sha256_file")
+    sha_end = src.index("def atomic_torch_save")
+    exec(src[sha_start:sha_end], sha_ns)  # noqa: S102
     start = src.index("RUN_IDENTITY_SCHEMA")
     end = src.index("def build_corpus")
-    ns: dict = {}
+    class _Torch:
+        Tensor = _FakeTensor
+
+    ns: dict = {**sha_ns, "torch": _Torch}
     exec(src[start:end], ns)  # noqa: S102
     return ns
 
@@ -179,3 +196,57 @@ def test_dflash_colab_wires_run_identity_resume_guards() -> None:
     assert "run_identity" in src and "resume_progress_ok" in src
     assert "can_resume_completed_variant" in src
     assert "can_resume_mid_arm_checkpoint" in src
+    assert "needs_fresh_step0_eval" in src
+    assert "train_ordered_splits_sha256" in src
+
+
+def test_ordered_splits_digest_same_count_different_content() -> None:
+    from array import array
+
+    class _FakeTensor:
+        def __init__(self, data: list[int]) -> None:
+            self._data = data
+
+        def numpy(self):
+            return array("q", self._data)
+
+    api = _dflash_resume_api()
+    digest = api["ordered_token_splits_sha256"]
+    first = [_FakeTensor([1, 2, 3]), _FakeTensor([4, 5, 6])]
+    tweaked = [_FakeTensor([1, 2, 3]), _FakeTensor([9, 9, 9])]
+    assert digest(first) == digest(first)
+    assert digest(first) != digest(tweaked)
+
+
+def test_resume_bundle_requires_exact_run_identity() -> None:
+    api = _dflash_resume_api()
+    rid = _dflash_run_identity(3)
+    ok, why = api["resume_bundle_compatible"]({}, rid)
+    assert not ok and "missing run_identity" in why
+    ok, why = api["resume_bundle_compatible"]({"run_identity": _dflash_run_identity(4)}, rid)
+    assert not ok and "mismatch" in why
+    ok, _ = api["resume_bundle_compatible"]({"run_identity": rid}, rid)
+    assert ok
+
+
+def test_completed_final_ckpt_sha256_gate(tmp_path: Path) -> None:
+    api = _dflash_resume_api()
+    final_path = tmp_path / "final.pt"
+    final_path.write_bytes(b"weights-v1")
+    expect = hashlib.sha256(b"weights-v1").hexdigest()
+    ok, _ = api["completed_final_ckpt_matches"](
+        final_path, {"final_ckpt": {"sha256": expect}}
+    )
+    assert ok
+    bad, why = api["completed_final_ckpt_matches"](
+        final_path, {"final_ckpt": {"sha256": "f" * 64}}
+    )
+    assert not bad and "mismatch" in why
+
+
+def test_rejected_resume_bundle_runs_step0_eval_path() -> None:
+    api = _dflash_resume_api()
+    need = api["needs_fresh_step0_eval"]
+    assert need(loaded_resume=False, eval_curve=[])
+    assert not need(loaded_resume=True, eval_curve=[])
+    assert not need(loaded_resume=False, eval_curve=[{"step": 0, "ce_mean": 1.0}])

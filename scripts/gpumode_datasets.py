@@ -31,7 +31,9 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import json
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -263,14 +265,46 @@ def _cmd_validate(cfg: dict, args):
     return 0 if not (stats["errors"] and args.strict) else 1
 
 
+def _refuse_alias(src: str, dst: str) -> None:
+    """Refuse an output that is the input file under any name (same path,
+    symlink or hardlink), before either file is opened."""
+    s, d = Path(src), Path(dst)
+    same = s.resolve() == d.resolve()
+    if not same and d.exists() and s.exists():
+        same = os.path.samestat(s.stat(), d.stat())
+    if same:
+        raise SchemaError(f"--out {dst} is the same file as --input {src}")
+
+
+def _scan_to_file(cfg: dict, args, dst: str) -> dict:
+    """Scan into a temp file beside `dst`; os.replace only on success, so a
+    schema failure or crash never truncates an existing output."""
+    d = Path(dst)
+    fd, tmp = tempfile.mkstemp(dir=d.parent, prefix=f".{d.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as out:
+            stats = _scan(cfg, args, out=out)
+        if d.exists():
+            os.chmod(tmp, d.stat().st_mode & 0o7777)
+        else:
+            umask = os.umask(0)
+            os.umask(umask)
+            os.chmod(tmp, 0o666 & ~umask)
+        os.replace(tmp, d)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+    return stats
+
+
 def _cmd_pairs(cfg: dict, args):
     conf = config_cfg(cfg, args.dataset, args.config)
     if not conf.get("pair"):
         raise SchemaError(
             f"{args.dataset}/{args.config} has no pair projection; "
             "it is a stats/validate-only config")
-    with open(args.out, "w") as out:
-        stats = _scan(cfg, args, out=out)
+    _refuse_alias(args.input, args.out)
+    stats = _scan_to_file(cfg, args, args.out)
     print(f"wrote {stats['kept']:,} pairs to {args.out} "
           f"(passed: {stats['passed']:,}, failed/unknown: {stats['failed']:,}, "
           f"errors skipped: {stats['errors']})")

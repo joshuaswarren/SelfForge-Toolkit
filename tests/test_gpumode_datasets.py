@@ -227,3 +227,47 @@ def test_configs_cli_lists_all(capsys):
     assert gd.main(["configs"]) == 0
     out = capsys.readouterr().out
     assert "amd_1_1m_competition" in out and "leaderboards" in out
+
+
+def test_pairs_refuses_same_path_output(tmp_path, capsys):
+    f = _write(tmp_path / "subs.jsonl", [_flat_sub(1), _flat_sub(2)])
+    before = f.read_text()
+    rc = gd.main(["pairs", "kernelbot", "amd_1_1m_competition",
+                  "--input", str(f), "--out", str(f)])
+    assert rc == 2
+    assert f.read_text() == before
+    assert "same file" in capsys.readouterr().err
+    # aliases by another name: symlink and hardlink
+    link = tmp_path / "sym.jsonl"
+    link.symlink_to(f)
+    hard = tmp_path / "hard.jsonl"
+    hard.hardlink_to(f)
+    for alias in (link, hard, tmp_path / "." / "subs.jsonl"):
+        rc = gd.main(["pairs", "kernelbot", "amd_1_1m_competition",
+                      "--input", str(f), "--out", str(alias)])
+        assert rc == 2
+        assert f.read_text() == before
+
+
+def test_pairs_strict_failure_keeps_existing_output(tmp_path):
+    bad = _flat_sub(2)
+    del bad["code"]
+    f = _write(tmp_path / "subs.jsonl", [_flat_sub(1), bad])
+    out = tmp_path / "pairs.jsonl"
+    out.write_text("previous\n")
+    rc = gd.main(["pairs", "kernelbot", "amd_1_1m_competition",
+                  "--input", str(f), "--out", str(out)])
+    assert rc == 2
+    assert out.read_text() == "previous\n"
+    assert [p.name for p in tmp_path.iterdir()
+            if p.name.endswith(".tmp")] == []  # staging file cleaned up
+    # no pre-existing output: a failed run must not leave one behind
+    new = tmp_path / "new.jsonl"
+    rc = gd.main(["pairs", "kernelbot", "amd_1_1m_competition",
+                  "--input", str(f), "--out", str(new)])
+    assert rc == 2 and not new.exists()
+    # success still replaces atomically
+    ok = _write(tmp_path / "ok.jsonl", [_flat_sub(1)])
+    assert gd.main(["pairs", "kernelbot", "amd_1_1m_competition",
+                    "--input", str(ok), "--out", str(out)]) == 0
+    assert len(out.read_text().splitlines()) == 1

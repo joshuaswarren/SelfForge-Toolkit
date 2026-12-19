@@ -189,6 +189,21 @@ def test_check_rejects_unterminated_record_key(tmp_path):
         assert rc.main(["check", str(out), "--artifact", artifact]) == 1
 
 
+def test_check_comment_quote_is_prose_not_field(tmp_path):
+    # offload-wA round-7 finding: '"' inside @comment prose opened a
+    # field string that consumed the real records after it — comments
+    # have no fields, so their quotes are literal.
+    for artifact in ("weights", "dataset"):
+        for open_c, close_c in (("{", "}"), ("(", ")")):
+            out = _bundle(tmp_path / f"q{open_c}-{artifact}", artifact,
+                          sources=("kernelbook", "kernelbot-data"))
+            (out / "CITATIONS.bib").write_text(
+                f'@comment{open_c}Catalog for a 15" display{close_c}\n'
+                "@software{kernelbook2025, title={KernelBook}}\n"
+                "@misc{kernelbot2025, title={KernelBot data}}\n")
+            assert rc.main(["check", str(out), "--artifact", artifact]) == 0
+
+
 def test_check_counts_top_level_records_after_comment(tmp_path):
     # Positive control: the same two records outside the comment pass.
     for artifact in ("weights", "dataset"):

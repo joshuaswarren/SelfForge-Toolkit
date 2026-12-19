@@ -226,17 +226,19 @@ _BIB_KEY = re.compile(r"\s*([^\s,)}]+)")
 _BIB_DIRECTIVES = frozenset(("comment", "preamble", "string"))
 
 
-def _record_close(text: str, open_i: int) -> int:
+def _record_close(text: str, open_i: int, field_strings: bool = True) -> int:
     """Index of the bracket that closes the record whose opener sits at
     ``open_i``, or -1 when the record never closes. ``{...}`` groups and
     ``"..."`` field strings are opaque: brackets inside them are text, and
-    a ``"`` inside braces is a TeX accent, never a string boundary."""
+    a ``"`` inside braces is a TeX accent, never a string boundary.
+    ``field_strings`` is False for comment records — a comment body is
+    prose, so its quotes are literal."""
     opener, close = text[open_i], _BIB_CLOSE[text[open_i]]
     depth = 1
     j = open_i + 1
     while j < len(text):
         c = text[j]
-        if c == '"' and depth == 1:
+        if field_strings and c == '"' and depth == 1:
             # A field-string opener. Inside it braces may nest and a "
             # wrapped in them is literal (TeX accent); the string ends at
             # the next " outside braces.
@@ -283,7 +285,8 @@ def _bib_entry_keys(text: str) -> set[str]:
             return keys
         entry_type = m.group(1)
         open_i = m.end() - 1
-        end = _record_close(text, open_i)
+        end = _record_close(
+            text, open_i, field_strings=entry_type.lower() != "comment")
         if end < 0:
             # An unterminated record consumes to the end of the text and
             # donates nothing — not even its key.

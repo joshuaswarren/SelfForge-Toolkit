@@ -191,6 +191,14 @@ def test_dflash_mid_arm_bundle_requires_accepted_progress(tmp_path: Path) -> Non
     assert "run_identity" in reason
 
 
+def test_nemotron_cascade_hf_inventory_arm3() -> None:
+    data = json.loads(
+        (ROOT / "data" / "nemotron_cascade_hf_inventory.json").read_text()
+    )
+    assert data["target"] == "nvidia/Nemotron-Labs-Cascade-3-30B-A3B"
+    assert data["gen7_shootout_baselines"]["nemotron_cascade_3_30b_a3b"]["rsi3_print_50_canary"] == "pending"
+
+
 def test_dflash_colab_wires_run_identity_resume_guards() -> None:
     src = (SCRIPTS / "colab_r5_dflash2_train.py").read_text()
     assert "run_identity" in src and "resume_progress_ok" in src

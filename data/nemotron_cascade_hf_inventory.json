@@ -1,0 +1,56 @@
+{
+  "schema": "nemotron-cascade-hf-inventory/1",
+  "queried": "2026-12-19",
+  "target": "nvidia/Nemotron-Labs-Cascade-3-30B-A3B",
+  "architecture": {
+    "class": "NemotronHForCausalLM",
+    "license": "openmdw-1.1",
+    "custom_code": ["configuration_nemotron_h.py", "modeling_nemotron_h.py"]
+  },
+  "official_weights": {
+    "id": "nvidia/Nemotron-Labs-Cascade-3-30B-A3B",
+    "formats": ["safetensors BF16"],
+    "shards": 13,
+    "gguf_on_card": false,
+    "mlx_on_card": false
+  },
+  "community_mlx": [
+    "r44vTriple/Nemotron-Labs-Cascade-3-30B-A3B-MLX-4bit",
+    "philipg11/Nemotron-Labs-Cascade-3-30B-A3B-mlx-8Bit",
+    "dsif2012/Nemotron-Labs-Cascade-3-30B-A3B-MLX-4bit"
+  ],
+  "community_gguf": [
+    {
+      "id": "Jpluethe/Nemotron-Labs-Cascade-3-30B-A3B-GGUF",
+      "file": "cascade-3-Q4_K_M.gguf"
+    },
+    "0xref/Nemotron-Labs-Cascade-3-30B-A3B-FiskQ-GGUF"
+  ],
+  "abliterated_candidates": [
+    {
+      "id": "synthetic0x/Nemotron-Labs-Cascade-3-30B-A3B-Heretic",
+      "method": "Heretic",
+      "verify_model_0_10": "not_run_yet"
+    }
+  ],
+  "warm_offload_layout": {
+    "host": "spark",
+    "root": "/mnt/offload/nemotron-cascade-3/",
+    "forbidden": ["QNAP", "primary NVMe scratch"]
+  },
+  "gen7_shootout_baselines": {
+    "qwen4_35b_a3b_gen4": {
+      "rsi3_print_50_canary": "50/50",
+      "optbench_v4_gpu_wins": "34/60"
+    },
+    "muse_glimmer_1_5_stock": {
+      "rsi3_print_50_canary": "46/50",
+      "optbench_v4_gpu_wins": "not_in_receipt_yet"
+    },
+    "nemotron_cascade_3_30b_a3b": {
+      "rsi3_print_50_canary": "pending",
+      "optbench_v4_gpu_wins": "pending",
+      "refusal_probe": "pending"
+    }
+  }
+}

@@ -31,11 +31,14 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import dflash2_speculator_recipe as dflash  # noqa: E402
+import gen7_qwen4                           # noqa: E402
+import gen7_route8                          # noqa: E402
 import moe_combine                          # noqa: E402
 import moe_soup                             # noqa: E402
 import moe_topk_ablate                      # noqa: E402
 from strong_rsi import scorecard            # noqa: E402
 
+DEFAULT_CONFIG = Path(__file__).resolve().parent.parent / "configs" / "gen7-selfforge-35b.yaml"
 REQUIRED_TOP_KEYS = ("schema", "wsd", "moe_soup", "topk_ablation", "dflash2_speculator")
 
 
@@ -56,6 +59,13 @@ def validate_config(cfg: dict, failures: list[str]) -> None:
     print("[config] structural checks")
     for key in REQUIRED_TOP_KEYS:
         check(key in cfg, f"top-level key {key!r} present", failures)
+    for key, recipe in (("qwen4_lora", gen7_qwen4), ("muse_route8", gen7_route8)):
+        try:
+            recipe.validate(cfg[key])
+        except (KeyError, TypeError, ValueError) as err:
+            check(False, f"{key}: {err}", failures)
+        else:
+            check(True, f"{key} preset validates", failures)
     wsd = cfg.get("wsd") or {}
     branches = wsd.get("branches") or {}
     check(set(branches) == {"stage2a_hq", "stage2b_broad"},
@@ -150,8 +160,7 @@ def smoke_dflash2(failures: list[str]) -> None:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--config", type=Path,
-                    default=Path(__file__).resolve().parent.parent / "configs" / "gen7-selfforge-35b.yaml")
+    ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     ap.add_argument("--emit-json", type=Path)
     a = ap.parse_args(argv)
 

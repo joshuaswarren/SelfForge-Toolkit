@@ -72,12 +72,9 @@ jobs:
         run: |
           if [ ! -x .venv/bin/python ]; then
             python3 -m venv .venv
-            # The suite imports torch, numpy and pytest - not the
-            # requirements.txt training stack. The PyPI torch wheel bundles
-            # CUDA (~3 GB); the pytorch.org cpu index serves the ~200 MB
-            # wheel the tests actually need.
-            .venv/bin/pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.6"
-            .venv/bin/pip install numpy pytest pyarrow ruff==0.14.10
+            # Exercise real tiny Qwen4 and Muse adapters without CUDA wheels or pretrained weights.
+            .venv/bin/pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.6" torchvision
+            .venv/bin/pip install numpy pytest pyarrow pyyaml ruff==0.14.10 "transformers>=5.27.1" "peft>=0.22"
             # Left unpinned on purpose: tests/test_det_reduce.py runs the
             # kernel through TRITON_INTERPRET=1 on CPU, and tracking the
             # latest Triton is what catches compiler-semantics breaks like

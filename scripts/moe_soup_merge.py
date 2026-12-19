@@ -23,13 +23,17 @@ from safetensors.torch import save_file
 def key_map(model_dir: str) -> dict[str, str]:
     idx = os.path.join(model_dir, "model.safetensors.index.json")
     if os.path.exists(idx):
-        return dict(json.load(open(idx))["weight_map"])
-    m = {}
-    for f in sorted(os.listdir(model_dir)):
-        if f.endswith(".safetensors"):
-            with safe_open(os.path.join(model_dir, f), framework="pt") as sf:
-                for k in sf.keys():
-                    m[k] = f
+        m = dict(json.load(open(idx))["weight_map"])
+    else:
+        m = {}
+        for f in sorted(os.listdir(model_dir)):
+            if f.endswith(".safetensors"):
+                with safe_open(os.path.join(model_dir, f), framework="pt") as sf:
+                    for k in sf.keys():
+                        m[k] = f
+    for k, f in m.items():
+        if os.path.basename(f) != f or not f.endswith(".safetensors"):
+            raise SystemExit(f"{k}: index shard path escapes the model root: {f!r}")
     return m
 
 
@@ -59,13 +63,22 @@ def main() -> int:
         if h is None:
             h = safe_open(os.path.join(a.broad, f), framework="pt")
             bhandles[f] = h
-        return h.get_tensor(k)
+        try:
+            return h.get_tensor(k)
+        except Exception:
+            raise SystemExit(f"{k}: broad index names it in {f} but the shard does not hold it")
 
     n_files = 0
     n_tensors = 0
     for f in sorted(set(amap.values())):
+        expected = {k for k, v in amap.items() if v == f}
         out_sd: dict[str, torch.Tensor] = {}
         with safe_open(os.path.join(a.hq, f), framework="pt") as sa:
+            have = set(sa.keys())
+            if have != expected:
+                raise SystemExit(
+                    f"{f}: index names {len(expected)} tensors, shard holds {len(have)} "
+                    f"(missing {sorted(expected - have)[:5]}, unindexed {sorted(have - expected)[:5]})")
             for k in sa.keys():
                 x = sa.get_tensor(k)
                 y = broad_tensor(k)

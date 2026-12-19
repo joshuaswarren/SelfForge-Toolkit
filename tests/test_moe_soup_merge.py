@@ -86,3 +86,60 @@ def test_soup_uses_the_index_weight_map(tmp_path):
     assert _invoke(hq, broad, out, 1.0) == 0
     # index.json is copied like any other non-safetensors file
     assert (out / "model.safetensors.index.json").exists()
+
+
+def test_indexed_shard_missing_a_named_tensor_fails_cleanly(tmp_path):
+    """An index naming a tensor its shard does not hold must fail, not write
+    an output index that points into a hole plus a success receipt."""
+    hq = _model_dir(tmp_path, "hq", {"w": torch.ones(1)})
+    broad = _model_dir(tmp_path, "broad", {"w": torch.ones(1)})
+    idx = {"weight_map": {"w": "model.safetensors", "ghost": "model.safetensors"}}
+    (hq / "model.safetensors.index.json").write_text(json.dumps(idx))
+    (broad / "model.safetensors.index.json").write_text(json.dumps(idx))
+    with pytest.raises(SystemExit, match="index names .* shard holds"):
+        _invoke(hq, broad, tmp_path / "out", 0.5)
+    assert not (tmp_path / "out" / "soup_receipt.json").exists()
+    assert not (tmp_path / "out" / "model.safetensors.index.json").exists()
+
+
+def test_indexed_shard_holding_an_unindexed_tensor_fails_cleanly(tmp_path):
+    hq = _model_dir(tmp_path, "hq", {"w": torch.ones(1), "ghost": torch.ones(1)})
+    broad = _model_dir(tmp_path, "broad", {"w": torch.ones(1), "ghost": torch.ones(1)})
+    idx = {"weight_map": {"w": "model.safetensors", "ghost": "model.safetensors"}}
+    (hq / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"w": "model.safetensors"}}))
+    (broad / "model.safetensors.index.json").write_text(json.dumps(idx))
+    with pytest.raises(SystemExit, match="key sets differ|index names"):
+        _invoke(hq, broad, tmp_path / "out", 0.5)
+
+
+def test_broad_indexed_shard_missing_a_named_tensor_fails_cleanly(tmp_path):
+    hq = _model_dir(tmp_path, "hq", {"w": torch.ones(1), "ghost": torch.ones(1)})
+    broad = _model_dir(tmp_path, "broad", {"w": torch.ones(1), "ghost": torch.ones(1)})
+    idx = {"weight_map": {"w": "model.safetensors", "ghost": "model.safetensors"}}
+    (hq / "model.safetensors.index.json").write_text(json.dumps(idx))
+    # broad's index names "ghost" in its shard, but the shard does not hold it
+    save_file({"w": torch.ones(1)}, str(broad / "model.safetensors"), metadata={"format": "pt"})
+    (broad / "model.safetensors.index.json").write_text(json.dumps(idx))
+    with pytest.raises(SystemExit, match="does not hold it"):
+        _invoke(hq, broad, tmp_path / "out", 0.5)
+
+
+def test_index_shard_path_traversal_is_rejected(tmp_path):
+    hq = _model_dir(tmp_path, "hq", {"w": torch.ones(1)})
+    broad = _model_dir(tmp_path, "broad", {"w": torch.ones(1)})
+    evil = {"weight_map": {"w": "../broad/model.safetensors"}}
+    (hq / "model.safetensors.index.json").write_text(json.dumps(evil))
+    (broad / "model.safetensors.index.json").write_text(json.dumps(evil))
+    with pytest.raises(SystemExit, match="escapes the model root"):
+        _invoke(hq, broad, tmp_path / "out", 0.5)
+
+
+def test_index_shard_path_must_be_a_safetensors_basename(tmp_path):
+    hq = _model_dir(tmp_path, "hq", {"w": torch.ones(1)})
+    broad = _model_dir(tmp_path, "broad", {"w": torch.ones(1)})
+    odd = {"weight_map": {"w": "nested/model.safetensors"}}
+    (hq / "model.safetensors.index.json").write_text(json.dumps(odd))
+    (broad / "model.safetensors.index.json").write_text(json.dumps(odd))
+    with pytest.raises(SystemExit, match="escapes the model root"):
+        _invoke(hq, broad, tmp_path / "out", 0.5)

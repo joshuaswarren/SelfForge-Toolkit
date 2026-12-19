@@ -197,6 +197,7 @@ def test_dflash_colab_wires_run_identity_resume_guards() -> None:
     assert "can_resume_completed_variant" in src
     assert "can_resume_mid_arm_checkpoint" in src
     assert "purge_variant_checkpoint_manifest" in src
+    assert "must_purge_stale_completed_variant" in src
     assert "needs_fresh_step0_eval" in src
     assert "train_ordered_splits_sha256" in src
 
@@ -249,6 +250,33 @@ def test_completed_final_ckpt_sha256_gate(tmp_path: Path) -> None:
         final_path, {"final_ckpt": {"sha256": "f" * 64}}
     )
     assert not bad and "mismatch" in why
+    missing, why_missing = api["completed_final_ckpt_matches"](
+        tmp_path / "gone.pt", {"final_ckpt": {"sha256": expect}}
+    )
+    assert not missing and "missing" in why_missing
+
+
+def test_missing_final_checkpoint_restart_purges_manifest(tmp_path: Path) -> None:
+    api = _dflash_resume_api()
+    final_path = tmp_path / "dflash2_3l_draft_r5_dpace_a05_final.pt"
+    completed = {"steps": 2400, "final_ckpt": {"sha256": "a" * 64}}
+    assert api["must_purge_stale_completed_variant"](
+        resume=True,
+        completed=completed,
+        final_path=final_path,
+        resume_progress_ok=True,
+        total_steps=2400,
+    )
+    progress = {
+        "checkpoints": [
+            {"variant": "dpace_a05", "step": s, "path": f"/ckpt/{s}.pt"}
+            for s in (400, 800, 1200, 1600, 2000, 2400)
+        ],
+        "completed_variants": {"dpace_a05": completed},
+    }
+    api["purge_variant_checkpoint_manifest"](progress, "dpace_a05")
+    assert progress["checkpoints"] == []
+    assert "dpace_a05" not in progress["completed_variants"]
 
 
 def test_purge_variant_checkpoint_manifest_drops_only_that_arm() -> None:

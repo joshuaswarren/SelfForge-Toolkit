@@ -408,6 +408,29 @@ def completed_final_ckpt_matches(final_path: Path, completed: dict) -> tuple[boo
     return True, ""
 
 
+def must_purge_stale_completed_variant(
+    *,
+    resume: bool,
+    completed: dict | None,
+    final_path: Path,
+    resume_progress_ok: bool,
+    total_steps: int,
+) -> bool:
+    """Completed-arm resume refused (missing/mismatched final) → drop stale manifest rows."""
+    if not resume or not completed:
+        return False
+    if not can_resume_completed_variant(
+        resume_progress_ok=resume_progress_ok,
+        completed=completed,
+        total_steps=total_steps,
+    ):
+        return False
+    if not final_path.exists():
+        return True
+    ck_ok, _ = completed_final_ckpt_matches(final_path, completed)
+    return not ck_ok
+
+
 def needs_fresh_step0_eval(*, loaded_resume: bool, eval_curve: list) -> bool:
     return not loaded_resume and not eval_curve
 
@@ -824,7 +847,6 @@ def main() -> int:
         completed = progress.get("completed_variants", {}).get(name)
         if (
             resume
-            and final_path.exists()
             and completed
             and can_resume_completed_variant(
                 resume_progress_ok=resume_progress_ok,

@@ -45,7 +45,7 @@ def test_looped_non_residual_matches_manual_unroll():
 def test_block_runs_exactly_n_loops():
     block = lt2.TransformerBlock(d_model=8, n_heads=1)
     calls = []
-    block.register_forward_hook(lambda _m, _a, _o: calls.append(1))
+    block.register_forward_hook(lambda *_: calls.append(1))
     lt2.LoopedLayer(block, n_loops=4)(torch.randn(1, 3, 8))
     assert len(calls) == 4
 

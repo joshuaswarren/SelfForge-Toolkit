@@ -35,6 +35,31 @@ jobs:
       - run: pip install ruff==0.14.10
       - run: ruff check scripts tests
 
+  # Byte-compare the committed lxe corpus against a regeneration from the
+  # pinned upstream rev. Always runs: squeal's python selection never sees
+  # data/*.jsonl edits, so without this job a shipped response could be
+  # edited without regenerating the corpus.
+  lxe-corpus:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pyyaml
+      - name: regenerate from pinned upstream and byte-compare
+        run: |
+          set -e
+          repo=$(python3 -c 'import sys; sys.path.insert(0, "scripts"); import build_lxe_pairs as m; print(m.UPSTREAM_REPO)')
+          rev=$(python3 -c 'import sys; sys.path.insert(0, "scripts"); import build_lxe_pairs as m; print(m.UPSTREAM_REV)')
+          curl -fsSL "https://github.com/${repo}/archive/${rev}.tar.gz" -o /tmp/lxe-upstream.tar.gz
+          mkdir -p /tmp/lxe-upstream
+          tar -xzf /tmp/lxe-upstream.tar.gz -C /tmp/lxe-upstream --strip-components=1
+          python3 scripts/build_lxe_pairs.py --src /tmp/lxe-upstream --check
+
   python:
     runs-on: ubuntu-latest
     timeout-minutes: 30

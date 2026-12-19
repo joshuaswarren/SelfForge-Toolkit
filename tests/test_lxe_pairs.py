@@ -45,6 +45,14 @@ def test_pairs_feed_prepare_corpus_shape():
         assert isinstance(p["prompt"], str) and isinstance(p["response"], str)
 
 
+def test_committed_pairs_sha_pinned():
+    # One-character edits of a shipped response fail here with no network.
+    # The full regeneration gate is the lxe-corpus job in ci.yml, which
+    # rebuilds from lxe/inference-optimization@lxe.UPSTREAM_REV and runs
+    # the same byte comparison.
+    assert lxe.sha256_file(PAIRS) == lxe.COMMITTED_SHA256
+
+
 def test_committed_pairs_sorted_and_unique():
     # Hermetic part of the old live-checkout staleness gate. Whether the committed
     # file still matches upstream is `python3 scripts/build_lxe_pairs.py --check`.

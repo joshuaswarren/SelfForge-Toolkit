@@ -39,6 +39,14 @@ REQUIRED_FM = ("id", "name", "category", "summary")
 RESPONSE_CAP = 2400
 MIN_RESPONSE_CHARS = 48
 
+# Pinned upstream input and the digest of the committed output. The
+# lxe-corpus CI job fetches UPSTREAM_REPO@UPSTREAM_REV and runs `--check`,
+# and the test suite asserts COMMITTED_SHA256, so a shipped response
+# cannot be edited without regenerating here and bumping both pins.
+UPSTREAM_REPO = "lxe/inference-optimization"
+UPSTREAM_REV = "2a7b6faac1f216c32977a21b7e036f0f755e7aa0"
+COMMITTED_SHA256 = "20f18298277c8e7dd49d4a4d0ecc26f635ae8ee9466d1003c586c0ed5140e736"
+
 # Section headers to draw response body from, in order. Extraction stops
 # at the next `## ` header; missing sections are skipped, not invented.
 BODY_SECTIONS = ("What it does", "How it works")

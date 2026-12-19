@@ -42,15 +42,23 @@ def main():
     ap = argparse.ArgumentParser(description="LT2 latency vs loop count")
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--loops", default="1,2,4,8,16")
+    ap.add_argument("--n-heads", type=int, default=4,
+                    help="head split (4 or 8 keep the 1.43M param budget at d_model=256)")
     ap.add_argument("--iters", type=int, default=20)
     ap.add_argument("--warmup", type=int, default=3)
     args = ap.parse_args()
 
-    print(f"fixed params={FIXED_PARAM_BUDGET:,} (d_model=256, vocab=1000, tied core)")
+    n_heads = args.n_heads
+    print(
+        f"fixed params={FIXED_PARAM_BUDGET:,} "
+        f"(d_model=256, n_heads={n_heads}, vocab=1000, tied core)"
+    )
     print(f"{'loops':>5} {'params':>12} {'fwd+bwd ms':>12} {'ms/loop':>10} {'vs x1':>8}")
     baseline_ms = None
     for n_loops in (int(s) for s in args.loops.split(",")):
-        params, ms = bench_loop_count(n_loops, args.device, args.iters, args.warmup)
+        params, ms = bench_loop_count(
+            n_loops, args.device, args.iters, args.warmup, n_heads=n_heads
+        )
         if baseline_ms is None:
             baseline_ms = ms
         per_loop = ms / n_loops

@@ -216,19 +216,48 @@ _REQUIRED = [
 _CITE_KEYS = {"kernelbook": "kernelbook2025",
               "kernelbot-data": "kernelbot2025"}
 
-# Bibliographic entry keys only: @type{key or @type(key, not @comment{…} etc.
-_BIB_RECORD = re.compile(r"@\s*([A-Za-z]+)\s*([{(])\s*([^\s,)}]+)")
+# Bibliographic record headers: @type{ or @type(. Every complete record —
+# header through its matching close bracket — is consumed before the next
+# header is scanned, so text inside directive bodies (@comment{…}) and
+# field values (note={see @x{key}}) can never contribute entry keys.
+_BIB_HEADER = re.compile(r"@\s*([A-Za-z]+)\s*([{(])")
+_BIB_CLOSE = {"{": "}", "(": ")"}
+_BIB_KEY = re.compile(r"\s*([^\s,)}]+)")
 _BIB_DIRECTIVES = frozenset(("comment", "preamble", "string"))
+
+
+def _record_close(text: str, open_i: int) -> int:
+    """Index of the bracket that closes the record whose opener sits at
+    ``open_i``. Only the opener's own bracket pair nests — a literal ``)``
+    inside a ``{``-opened record is text, not a close. An unbalanced
+    record consumes to the end of the text."""
+    opener, close = text[open_i], _BIB_CLOSE[text[open_i]]
+    depth = 0
+    for j in range(open_i, len(text)):
+        if text[j] == opener:
+            depth += 1
+        elif text[j] == close:
+            depth -= 1
+            if depth == 0:
+                return j
+    return len(text)
 
 
 def _bib_entry_keys(text: str) -> set[str]:
     keys: set[str] = set()
-    for m in _BIB_RECORD.finditer(text):
-        entry_type, _, key = m.groups()
-        if entry_type.lower() in _BIB_DIRECTIVES:
-            continue
-        keys.add(key)
-    return keys
+    pos = 0
+    while True:
+        m = _BIB_HEADER.search(text, pos)
+        if m is None:
+            return keys
+        entry_type = m.group(1)
+        open_i = m.end() - 1
+        end = _record_close(text, open_i)
+        if entry_type.lower() not in _BIB_DIRECTIVES:
+            k = _BIB_KEY.match(text, open_i + 1, end)
+            if k:
+                keys.add(k.group(1))
+        pos = end + 1
 
 
 def _declared_sources(d: Path) -> list[str] | None:

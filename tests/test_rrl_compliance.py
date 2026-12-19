@@ -150,6 +150,32 @@ def test_check_needs_real_bibtex_entry_keys(tmp_path):
         assert rc.main(["check", str(out), "--artifact", artifact]) == 1
 
 
+def test_check_ignores_records_inside_directives_and_fields(tmp_path):
+    # offload-wA round-4 finding: finditer skipped the @comment{…} header
+    # match but not its body, so records nested inside a directive — or
+    # literal entry text inside a note field — still counted as citations.
+    for artifact in ("weights", "dataset"):
+        out = _bundle(tmp_path / f"n-{artifact}", artifact,
+                      sources=("kernelbook", "kernelbot-data"))
+        (out / "CITATIONS.bib").write_text(
+            "@comment{Archived entries: @software{kernelbook2025,\n"
+            "  title={KernelBook}} and @misc{kernelbot2025}}\n"
+            "@misc{unrelated, note={example: @software{kernelbook2025}}}\n")
+        assert rc.main(["check", str(out), "--artifact", artifact]) == 1
+
+
+def test_check_counts_top_level_records_after_comment(tmp_path):
+    # Positive control: the same two records outside the comment pass.
+    for artifact in ("weights", "dataset"):
+        out = _bundle(tmp_path / f"ok-{artifact}", artifact,
+                      sources=("kernelbook", "kernelbot-data"))
+        (out / "CITATIONS.bib").write_text(
+            "@comment{previously held kernelbook2025 and kernelbot2025}\n"
+            "@software{kernelbook2025, title={Kernel {Book}}}\n"
+            "@misc{kernelbot2025, title={KernelBot data}}\n")
+        assert rc.main(["check", str(out), "--artifact", artifact]) == 0
+
+
 def test_check_source_must_match_declared(tmp_path):
     out = _bundle(tmp_path, "weights",
                   sources=("kernelbook", "kernelbot-data"))

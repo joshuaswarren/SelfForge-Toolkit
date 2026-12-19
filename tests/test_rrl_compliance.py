@@ -110,6 +110,31 @@ def test_check_flags_missing_source_citation(tmp_path):
                     "--source", "kernelbot-data"]) == 1
 
 
+def test_check_without_source_derives_from_compliance(tmp_path):
+    # offload-wA finding: check without --source used to pass vacuously.
+    # Now it validates citations against the bundle's declared Sources.
+    for artifact in ("weights", "dataset"):
+        out = _bundle(tmp_path / artifact, artifact)
+        assert rc.main(["check", str(out), "--artifact", artifact]) == 0
+        (out / "CITATIONS.bib").write_text("@misc{unrelated2026, title={x}}\n")
+        assert rc.main(["check", str(out), "--artifact", artifact]) == 1
+
+
+def test_check_source_must_match_declared(tmp_path):
+    out = _bundle(tmp_path, "weights",
+                  sources=("kernelbook", "kernelbot-data"))
+    assert rc.main(["check", str(out), "--artifact", "weights",
+                    "--source", "kernelbook"]) == 1
+
+
+def test_check_without_source_or_declaration_fails_closed(tmp_path):
+    out = _bundle(tmp_path, "dataset")
+    md = (out / "COMPLIANCE.md").read_text()
+    (out / "COMPLIANCE.md").write_text(
+        md.replace("Sources: kernelbook", "See the bundle."))
+    assert rc.main(["check", str(out), "--artifact", "dataset"]) == 1
+
+
 def test_check_fails_missing_file(tmp_path):
     out = _bundle(tmp_path, "weights")
     (out / "ATTACHMENT-A.txt").unlink()

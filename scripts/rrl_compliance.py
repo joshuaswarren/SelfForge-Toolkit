@@ -216,9 +216,19 @@ _REQUIRED = [
 _CITE_KEYS = {"kernelbook": "kernelbook2025",
               "kernelbot-data": "kernelbot2025"}
 
-# A citation only counts when the key opens an entry (@type{key,); a key
-# named inside another entry's note or title is not a citation.
-_BIB_ENTRY = re.compile(r"@\s*\w+\s*{\s*([^\s,{}]+)")
+# Bibliographic entry keys only: @type{key or @type(key, not @comment{…} etc.
+_BIB_RECORD = re.compile(r"@\s*([A-Za-z]+)\s*([{(])\s*([^\s,)}]+)")
+_BIB_DIRECTIVES = frozenset(("comment", "preamble", "string"))
+
+
+def _bib_entry_keys(text: str) -> set[str]:
+    keys: set[str] = set()
+    for m in _BIB_RECORD.finditer(text):
+        entry_type, _, key = m.groups()
+        if entry_type.lower() in _BIB_DIRECTIVES:
+            continue
+        keys.add(key)
+    return keys
 
 
 def _declared_sources(d: Path) -> list[str] | None:
@@ -273,7 +283,7 @@ def check(args) -> int:
     else:
         cites = d / "CITATIONS.bib"
         text = cites.read_text() if cites.is_file() else ""
-        keys = set(_BIB_ENTRY.findall(text))
+        keys = _bib_entry_keys(text)
         for s in sources:
             key = _CITE_KEYS.get(s)
             if key is None:

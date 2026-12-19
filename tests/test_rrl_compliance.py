@@ -47,10 +47,16 @@ def test_weights_license_is_apache_plus_flowdown(tmp_path):
 def test_attachment_a_is_verbatim_flowdown(tmp_path):
     out = _bundle(tmp_path, "weights")
     a = (out / "ATTACHMENT-A.txt").read_text()
+    # The Attachment A section must be the upstream text verbatim —
+    # extract it from the repo's LICENSE-RRL copy and compare exactly.
+    verbatim = rc.attachment_a_verbatim()
+    assert verbatim in a
+    assert verbatim.startswith("Attachment A\n")
+    assert "Training Use" in verbatim
     for needle in ("Authorized Researchers", "Ordinary Users",
                    "generating outputs", "evaluating, auditing, red-teaming",
                    "materially equal terms"):
-        assert needle in a
+        assert needle in verbatim
     rrl = (out / "LICENSE-RRL.txt").read_text()
     assert "June 9 Researcher Reciprocity License" in rrl
     assert "Attachment A" in rrl
@@ -85,6 +91,23 @@ def test_check_passes_own_bundle(tmp_path):
                             "--source", "kernelbook",
                             "--source", "kernelbot-data"])
         assert rc_check == 0, artifact
+
+
+def test_single_source_round_trips(tmp_path):
+    # bundle --source X then check --source X must pass for each source
+    # alone (finding: check used to require both citation keys always).
+    for artifact in ("weights", "dataset"):
+        for src in ("kernelbook", "kernelbot-data"):
+            out = _bundle(tmp_path / src, artifact, sources=(src,))
+            rc_check = rc.main(["check", str(out), "--artifact", artifact,
+                                "--source", src])
+            assert rc_check == 0, (artifact, src)
+
+
+def test_check_flags_missing_source_citation(tmp_path):
+    out = _bundle(tmp_path, "weights", sources=("kernelbook",))
+    assert rc.main(["check", str(out), "--artifact", "weights",
+                    "--source", "kernelbot-data"]) == 1
 
 
 def test_check_fails_missing_file(tmp_path):

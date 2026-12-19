@@ -65,46 +65,37 @@ SOURCES = {
     },
 }
 
-ATTACHMENT_A_NOTICE = """\
-Attachment A — Use Restriction: Researcher Reciprocity for Training Use
-(June 9 Researcher Reciprocity License v1.0, verbatim flow-down)
+def attachment_a_verbatim() -> str:
+    """The actual Attachment A section, verbatim from the bundled license
+    text (data/researcher-reciprocity-license-1.0.txt) — it runs to the end
+    of the document."""
+    text = RRL_TEXT.read_text()
+    marker = "\nAttachment A\n"
+    if marker not in text:
+        raise RuntimeError("LICENSE-RRL text has no 'Attachment A' section")
+    return "Attachment A\n" + text.rsplit(marker, 1)[1].strip() + "\n"
 
-This artifact is a Covered Model (or a Derivative of a Covered Model) under
-the June 9 Researcher Reciprocity License v1.0 because it was trained or
+
+ATTACHMENT_A_PREAMBLE = """\
+This file carries the Attachment A use restriction of the June 9 Researcher
+Reciprocity License v1.0 as an enforceable provision (§5 flow-down): the
+artifact this bundle ships with is a Covered Model (or a Derivative of a
+Covered Model), or a Derivative of the Dataset, because it was trained or
 improved using Dataset material licensed under that License.
 
-You agree not to use this artifact if it is made available under terms,
-policies, technical measures, access rules, account restrictions,
-acceptable-use rules, or other conditions that prohibit, penalize, or
-materially burden Authorized Researchers (GPU Mode, the dataset maintainers,
-dataset contributors, and any researchers or organizations that GPU Mode
-designates in writing) from:
+The verbatim Attachment A text follows the rule line. Explanatory note:
+"Authorized Researchers" are GPU Mode, the dataset maintainers, dataset
+contributors, and any researchers or organizations GPU Mode designates in
+writing; they must be able to generate, evaluate, benchmark, compare, and
+publish about this artifact on materially equal terms to Ordinary Users.
 
-1. generating outputs from this artifact;
+""" + "-" * 72 + "\n\n"
 
-2. evaluating, auditing, red-teaming, or benchmarking this artifact;
 
-3. comparing this artifact to other systems;
-
-4. publishing research, criticism, measurements, benchmark results, or
-   analysis concerning this artifact; or
-
-5. using this artifact to explore, test, or develop their own research
-   ideas.
-
-This access must be available on materially equal terms to those offered to
-Ordinary Users, subject only to neutral limits that apply equally to
-Ordinary Users, such as generally applicable rate limits, payment terms,
-safety rules, security rules, and laws.
-
-You may not suspend, ban, throttle, sue, threaten, or otherwise retaliate
-against Authorized Researchers solely because they engage in the activities
-listed above, provided that their activity complies with generally
-applicable law and neutral safety or security rules that are also applied
-to Ordinary Users.
-
-Full license text: see LICENSE-RRL.txt in this bundle, or
-""" + RRL_LINK + "\n"
+def attachment_a_notice() -> str:
+    return (ATTACHMENT_A_PREAMBLE + attachment_a_verbatim()
+            + "\nFull license text: see LICENSE-RRL.txt in this bundle, or\n"
+            + RRL_LINK + "\n")
 
 
 def _notice(args) -> str:
@@ -186,7 +177,7 @@ def bundle(args) -> int:
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     (out / "NOTICE").write_text(_notice(args))
-    (out / "ATTACHMENT-A.txt").write_text(ATTACHMENT_A_NOTICE)
+    (out / "ATTACHMENT-A.txt").write_text(attachment_a_notice())
     (out / "CITATIONS.bib").write_text(
         "\n\n".join(SOURCES[s]["cite"] for s in args.source) + "\n")
     (out / "COMPLIANCE.md").write_text(_compliance_md(args))
@@ -210,7 +201,7 @@ _REQUIRED = [
                 "huggingface.co/datasets/GPUMODE"]),
     ("ATTACHMENT-A.txt", ["Authorized Researchers", "Ordinary Users",
                           "generating outputs", "benchmark"]),
-    ("CITATIONS.bib", ["kernelbook2025", "kernelbot2025"]),
+    ("CITATIONS.bib", ["@"]),
     ("LICENSE-RRL.txt", ["June 9 Researcher Reciprocity License",
                          "Attachment A"]),
     ("COMPLIANCE.md", ["§4.3", "§5"]),
@@ -242,7 +233,7 @@ def check(args) -> int:
     if cites.is_file() and args.source:
         text = cites.read_text()
         for s in args.source:
-            key = "kernelbook" if s == "kernelbook" else "kernelbot"
+            key = "kernelbook2025" if s == "kernelbook" else "kernelbot2025"
             if key not in text:
                 failures.append(f"CITATIONS.bib: no citation for {s}")
     if failures:

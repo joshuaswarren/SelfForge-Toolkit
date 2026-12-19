@@ -140,8 +140,10 @@ def main() -> int:
     if unmapped:
         print("UNMAPPED:", unmapped[:20])
         return 1
+    from muse_fro import merge_lora
+
     set_peft_model_state_dict(pm, new_sd)
-    merged = pm.merge_and_unload()
+    merged = merge_lora(pm)
 
     # Normalize float weights to bf16 without ever touching ints.
     cast_floats_only(merged, torch.bfloat16)

@@ -31,8 +31,10 @@ import math
 
 import torch
 
+from policy_optimizer import PolicyOptimizer
 
-class PionOptimizer(torch.optim.Optimizer):
+
+class PionOptimizer(PolicyOptimizer):
     def __init__(self, params, lr: float = 1e-6, momentum: float = 0.9):
         if not math.isfinite(lr) or lr < 0 or not 0 <= momentum < 1:
             raise ValueError("need a finite nonnegative lr and momentum in [0, 1)")
@@ -73,18 +75,3 @@ class PionOptimizer(torch.optim.Optimizer):
         first = tangent.mul_(scale)
         second = first @ skew if right else skew @ first
         p.add_(first.addcmul_(second, scale, value=0.5))
-
-    def step_from_receipt(self, receipt: dict) -> None:
-        """Consume a successful Gen-5/7 receipt once, with no stale gradients."""
-        if receipt.get("ok") is not True:
-            raise ValueError(f"failed RLVR receipt: {receipt.get('error')}")
-        loss = receipt.get("loss")
-        if not isinstance(loss, torch.Tensor) or loss.ndim or not loss.requires_grad or not torch.isfinite(loss):
-            raise ValueError("expected a finite differentiable scalar loss")
-        self.zero_grad(set_to_none=True)
-        loss.backward()
-        receipt["loss"] = None
-        grads = [p.grad for group in self.param_groups for p in group["params"] if p.grad is not None]
-        if not grads or not all(torch.isfinite(g).all() for g in grads):
-            raise ValueError("missing or nonfinite policy gradient")
-        self.step()

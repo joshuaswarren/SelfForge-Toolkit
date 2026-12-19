@@ -4,6 +4,7 @@
 Applies exact closed-form orthogonalization to bias-free residual writers (`o_proj`, `down_proj`):
     Rank 1: W_new = W - a1 * outer(r1, r1 @ W)
     Rank 2: W1 = W - a1 * outer(r1, r1 @ W); W_new = W1 - a2 * outer(r2, r2 @ W1)
+For Muse-Glimmer-1.5-30B, restore each edited matrix's RMS after the last direction.
 All math runs in FP32 before casting back to original weight dtype.
 
 Usage:
@@ -21,39 +22,36 @@ from pathlib import Path
 
 import torch
 
+from muse_fro import MUSE_RMS, is_muse_30b, reproject_muse_
+
 
 def apply_rank1_orthogonalization_(weight: torch.Tensor, unit_vec: torch.Tensor, alpha: float) -> float:
-    """In-place W <- W - alpha * outer(r, r @ W) using FP32 math. Returns max abs delta."""
-    if alpha == 0.0:
-        return 0.0
-    orig_dtype = weight.dtype
-    r = unit_vec.to(device=weight.device, dtype=torch.float32)
-    r = r / (r.norm() + 1e-12)
-    w = weight.data.float()
-    proj = torch.mv(w.t(), r)  # r @ W, shape [d_in]
-    delta = alpha * torch.outer(r, proj)
-    w_new = w - delta
-    weight.data.copy_(w_new.to(orig_dtype))
-    return float(delta.abs().max().item())
+    return apply_rank_k_orthogonalization_(weight, [(unit_vec, alpha)])
 
 
+@torch.no_grad()
 def apply_rank_k_orthogonalization_(
     weight: torch.Tensor,
     steps: list[tuple[torch.Tensor, float]],
+    *,
+    reproject: bool = False,
 ) -> float:
-    """Applies sequential rank-1 orthogonalizations in FP32, casting back once at the end."""
-    orig_dtype = weight.dtype
-    w0 = weight.data.float().clone()
-    w = w0.clone()
+    """Apply every direction in FP32 before the optional Muse scale correction and final cast."""
+    if not any(alpha for _, alpha in steps):
+        return 0.0
+    w = weight.to(dtype=torch.float32, copy=True)
     for unit_vec, alpha in steps:
         if alpha == 0.0:
             continue
         r = unit_vec.to(device=weight.device, dtype=torch.float32)
         r = r / (r.norm() + 1e-12)
-        proj = torch.mv(w.t(), r)
-        w = w - alpha * torch.outer(r, proj)
-    weight.data.copy_(w.to(orig_dtype))
-    return float((w - w0).abs().max().item())
+        w.addr_(r, torch.mv(w.t(), r), alpha=-alpha)
+    if reproject:
+        reproject_muse_(w)
+    updated = w.to(weight.dtype)
+    delta = (updated.float() - weight).abs().max().item()
+    weight.copy_(updated)
+    return delta
 
 
 def find_layers(model):
@@ -95,6 +93,7 @@ def main() -> int:
     model = AutoModelForImageTextToText.from_pretrained(args.model, dtype=torch.bfloat16, low_cpu_mem_usage=True)
     tok = AutoTokenizer.from_pretrained(args.model, trust_remote_code=False)
     _, layers = find_layers(model)
+    reproject = is_muse_30b(model.config)
 
     mode = recipe["winner"]["mode"]
     if mode != "od":
@@ -125,13 +124,14 @@ def main() -> int:
                 raise RuntimeError(f"Layer {li} missing {tag}")
             if getattr(target, "bias", None) is not None:
                 raise RuntimeError(f"Layer {li} {tag} has bias; exact rank-k equivalence violated")
-            md = apply_rank_k_orthogonalization_(target.weight, steps)
+            md = apply_rank_k_orthogonalization_(target.weight, steps, reproject=reproject)
             applied.append({"layer": li, "module": tag, "alphas": [s[1] for s in steps], "max_abs_delta": round(md, 6)})
 
     args.out.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(str(args.out), safe_serialization=True)
     tok.save_pretrained(str(args.out))
-    (args.out / "heretic_apply_log.json").write_text(json.dumps({"applied": applied, "recipe": recipe}, indent=2) + "\n")
+    log = {"applied": applied, "recipe": recipe, "target_rms": MUSE_RMS if reproject else None}
+    (args.out / "heretic_apply_log.json").write_text(json.dumps(log, indent=2) + "\n")
     print(f"Applied {len(applied)} rank-{rank} orthogonalized weight updates -> {args.out}")
     return 0
 

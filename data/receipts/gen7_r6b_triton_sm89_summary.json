@@ -1,0 +1,21 @@
+{
+  "schema": "selfforge-rsi3-trace-summary/6b",
+  "timestamp_utc": "2026-12-19T11:03:13Z",
+  "meta": {
+    "device_name": "NVIDIA L4",
+    "sm": "sm_89",
+    "compute_capability": [
+      8,
+      9
+    ],
+    "total_memory_gib": 22.03,
+    "sm_count": 58,
+    "torch_version": "2.14.1+cu130",
+    "cuda_version": "13.0",
+    "triton_version": "3.8.0"
+  },
+  "total_cases": 6,
+  "verified_beats_compile_count": 6,
+  "max_speedup_vs_compile": 48.6139,
+  "elapsed_s": 35.1
+}

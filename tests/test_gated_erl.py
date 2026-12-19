@@ -6,7 +6,7 @@ import pytest
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
-import gated_erl as erl
+import gated_erl as erl  # noqa: E402  # pyright: ignore[reportMissingImports]
 
 
 def test_gate_strict_below_one_only():

@@ -5,9 +5,9 @@ from pathlib import Path
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
-import fineenvs
-import gen5_recipe as g5
-import gen7_recipe as g7
+import fineenvs  # noqa: E402  # pyright: ignore[reportMissingImports]
+import gen5_recipe as g5  # noqa: E402  # pyright: ignore[reportMissingImports]
+import gen7_recipe as g7  # noqa: E402  # pyright: ignore[reportMissingImports]
 
 FIXTURE_ROOT = Path(__file__).parent / "fixtures" / "fineenvs"
 
@@ -25,6 +25,7 @@ def test_rlvr_reflect_only_on_failures():
     calls = []
 
     def reflect(x, y1, stderr):
+        assert isinstance(x, str) and isinstance(stderr, str)
         calls.append(y1)
         return ("d", answer)
 
@@ -56,7 +57,8 @@ def test_rlvr_distill_leg_when_y2_passes():
     task = _train_task()
     answer = task["verifier"]["answer"]
 
-    def reflect(_x, _y1, _stderr):
+    def reflect(x, y1, stderr):
+        assert isinstance(x, str) and isinstance(y1, str) and isinstance(stderr, str)
         return ("fix", answer)
 
     V, T = 24, 8

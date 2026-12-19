@@ -20,6 +20,13 @@ sys.path.insert(0, str(SCRIPTS))
 import det_reduce as dr  # noqa: E402
 
 HAS_TRITON = importlib.util.find_spec("triton") is not None
+# CI sets DET_REDUCE_REQUIRE_TRITON=1 so a missing triton install fails
+# the kernel tests instead of silently skipping them (see ci.yml).
+REQUIRE_TRITON = os.environ.get("DET_REDUCE_REQUIRE_TRITON") == "1"
+
+needs_triton = pytest.mark.skipif(
+    not HAS_TRITON and not REQUIRE_TRITON, reason="triton is not installed"
+)
 
 
 def _f32(*vals):
@@ -117,7 +124,7 @@ _TRITON_CHILD = textwrap.dedent("""
 """)
 
 
-@pytest.mark.skipif(not HAS_TRITON, reason="triton is not installed")
+@needs_triton
 def test_triton_kernel_matches_the_reference_bit_for_bit_in_the_interpreter():
     env = dict(os.environ, TRITON_INTERPRET="1")
     proc = subprocess.run(
@@ -129,7 +136,7 @@ def test_triton_kernel_matches_the_reference_bit_for_bit_in_the_interpreter():
     assert res["batch_invariant"] == {"bitwise": True, "mismatched": 0}
 
 
-@pytest.mark.skipif(not HAS_TRITON, reason="triton is not installed")
+@needs_triton
 def test_triton_wrapper_rejects_non_float32_and_bad_tile():
     with pytest.raises(ValueError, match="float32"):
         dr.triton_fixed_tree_sum(torch.ones(2, 8, dtype=torch.float64))

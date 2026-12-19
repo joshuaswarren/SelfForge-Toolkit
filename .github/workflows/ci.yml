@@ -38,6 +38,10 @@ jobs:
   python:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      # tests/test_det_reduce.py fails instead of skipping when triton is
+      # absent, so a lost venv package cannot silently ungate the kernel.
+      DET_REDUCE_REQUIRE_TRITON: "1"
     outputs:
       fallback: ${{ steps.squeal_gate.outputs.fallback }}
     steps:
@@ -74,6 +78,11 @@ jobs:
             # wheel the tests actually need.
             .venv/bin/pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.6"
             .venv/bin/pip install numpy pytest pyarrow ruff==0.14.10
+            # Left unpinned on purpose: tests/test_det_reduce.py runs the
+            # kernel through TRITON_INTERPRET=1 on CPU, and tracking the
+            # latest Triton is what catches compiler-semantics breaks like
+            # the 3.8 loop-carried reshape regression.
+            .venv/bin/pip install triton
           else
             echo "cached .venv restored for this runner"
           fi

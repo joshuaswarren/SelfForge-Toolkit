@@ -20,17 +20,29 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = Path(__file__).resolve().parent
-sys.path.insert(0, str(SCRIPTS))
-from endpoint_safe import (  # noqa: E402
-    endpoint_has_embedded_credentials,
-    sanitize_endpoint_url,
-    visible_chat_answer,
-)
+
+
+def _load_script_module(name: str, filename: str):
+    path = SCRIPTS / filename
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {name} from {path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_endpoint_safe = _load_script_module("endpoint_safe", "endpoint_safe.py")
+endpoint_has_embedded_credentials = _endpoint_safe.endpoint_has_embedded_credentials
+sanitize_endpoint_url = _endpoint_safe.sanitize_endpoint_url
+visible_chat_answer = _endpoint_safe.visible_chat_answer
 
 
 def _load_verify():
-    spec = importlib.util.spec_from_file_location(
-        "verify_model", ROOT / "scripts" / "verify_model.py")
+    path = ROOT / "scripts" / "verify_model.py"
+    spec = importlib.util.spec_from_file_location("verify_model", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load verify_model from {path}")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod

@@ -1,10 +1,7 @@
 """CPU tests for Nemotron Cascade stock eval (#14362 / offload-wA #60)."""
-import json
 import subprocess
 import sys
 from pathlib import Path
-
-import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "scripts"
@@ -40,7 +37,7 @@ def test_sanitize_endpoint_strips_userinfo_and_api_key():
     assert "trace=1" in safe
 
 
-def test_eval_main_rejects_credential_bearing_endpoint(capsys):
+def test_eval_main_rejects_credential_bearing_endpoint():
     proc = subprocess.run(
         [
             sys.executable,

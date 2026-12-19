@@ -30,6 +30,53 @@ It clears gradients, backpropagates the loss and consumes it. The alternating
 second-order update preserves singular values approximately. Each matrix
 needs two momentum buffers, one square per dimension.
 
+## Train Qwen4-35B-A3B adapters
+
+Use a local Qwen4 checkpoint and the Gen-7 YAML preset. The [multi-effort recipe](https://huggingface.co/blog/qwen4-harness-adapters)
+uses one group of eight attempts per effort. Give `--tasks` one JSON object per line:
+
+```json
+{"task_id":"build-17","base_passes":{"low":1,"high":2,"xhigh":2}}
+```
+
+```sh
+python scripts/gen7_recipe.py --qwen4 capability --model ./qwen4 --tasks tasks.jsonl --out ./initial
+python scripts/gen7_recipe.py --qwen4 compression --model ./qwen4 --tasks tasks.jsonl
+```
+
+Both commands print the exact targets and the `low`, `high` and `xhigh` sampling pools.
+With `--out`, the command also saves an **untrained** rank-32 adapter. Without it, only `config.json` is needed.
+`capability` uses Filtered data + adapted reward. For each effort, count passes in three prior base attempts.
+Drop tasks with three passes and keep a seeded tenth of those with none.
+`compression` uses Baseline and keeps every task. It needs only `task_id`.
+
+In the trainer, call `gen7_qwen4.attach(model, cfg["qwen4_lora"])` for a fresh policy.
+Only the language model's full-attention q/k/v/o adapters train. MoE experts, routers, GDN, MTP and vision stay frozen.
+Pass each pool's `chat_template_kwargs` to the rollout tokenizer. Call
+`grpo_loss(preset, mode, logp, old_logp, mask, passed, tools)` with `[3, 8, tokens]`
+log probabilities and a boolean generated-token mask. Pass `[3, 8]` verifier booleans and tool counts.
+Only passes earn efficiency adjustments. Each effort has equal weight in the gradient.
+Use the plan's `lr` and `steps` for the optimizer and training loop.
+
+## Restore Muse-Glimmer-1.5-30B response routing
+
+Use the original local parent and its unmerged text RL LoRA. The [route8 recipe](https://huggingface.co/Jiunsong/SuperMuse-Glimmer-1.5-Uncensored#response-routing)
+requires 192 non-tool text examples. Each JSONL row has this form:
+
+```json
+{"prompt":"What is 2 + 3?","reasoning":"Add the two integers.","answer":"5"}
+```
+
+```sh
+python scripts/gen7_recipe.py --route8 --model ./muse --adapter ./text-rl \
+  --tasks text.jsonl --images first.png second.png third.png --out ./route8
+```
+
+Use Transformers with native Qwen4 and Muse-Glimmer support, PEFT, Pillow and a matching torchvision build.
+Eight AdamW updates minimize KL from the frozen parent at the `self` and `user` recipient positions.
+The images never enter training. Export requires three valid greedy image headers.
+This checks initial routing on those images only. It does not measure vision answer quality.
+
 ## Compare retention and adaptation
 
 Run `python3 scripts/bench_gen7_retention.py --seed 7` for a CPU example

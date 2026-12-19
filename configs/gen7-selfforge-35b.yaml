@@ -12,6 +12,26 @@ seed: 14189
 # The souped verifier Gen-7 produces and the DFlash2 draft distills from.
 verifier_out: joshuaswarren/SelfForge-35B-Gen7
 
+# Independent post-training recipes. Never apply the Muse pass to Qwen4.
+qwen4_lora:
+  rank: 32
+  alpha: 64
+  group_size: 8
+  lr: 2.0e-5
+  # [tokens, tool calls] at which each efficiency adjustment saturates.
+  capability:  # Filtered data + adapted reward
+    steps: 150
+    budgets: {low: [8192, 14], high: [12288, 15], xhigh: [24576, 21]}
+  compression:  # Baseline
+    steps: 140
+    budgets: {low: [8192, 30], high: [16384, 30], xhigh: [32768, 30]}
+
+muse_route8:
+  steps: 8
+  examples: 192
+  lr: 1.5e-5
+  seed: 4408
+
 # Dual-branch WSD: both cooldowns fork the same stable-phase checkpoint.
 wsd:
   stable_checkpoint: stable-phase   # filled at launch: path/repo of the WSD stable ckpt

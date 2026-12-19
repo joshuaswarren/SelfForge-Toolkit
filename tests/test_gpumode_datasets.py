@@ -202,6 +202,20 @@ def test_pairs_cli(tmp_path):
     assert len(rows) == 2
 
 
+def test_pairs_refuses_pairless_config(tmp_path, capsys):
+    # leaderboards is stats/validate-only (no pair projection); pairs must
+    # refuse cleanly instead of crashing on conf["pair"], and must not
+    # clobber the output file.
+    f = _write(tmp_path / "lb.jsonl", [{"id": 1, "name": "x"}])
+    out = tmp_path / "lb_pairs.jsonl"
+    out.write_text("sentinel\n")
+    rc = gd.main(["pairs", "kernelbot", "leaderboards",
+                  "--input", str(f), "--out", str(out)])
+    assert rc == 2
+    assert out.read_text() == "sentinel\n"
+    assert "no pair projection" in capsys.readouterr().err
+
+
 def test_unknown_dataset_and_config():
     with pytest.raises(gd.SchemaError):
         gd.dataset_cfg(CFG, "nope")

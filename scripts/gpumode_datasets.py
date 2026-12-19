@@ -264,6 +264,11 @@ def _cmd_validate(cfg: dict, args):
 
 
 def _cmd_pairs(cfg: dict, args):
+    conf = config_cfg(cfg, args.dataset, args.config)
+    if not conf.get("pair"):
+        raise SchemaError(
+            f"{args.dataset}/{args.config} has no pair projection; "
+            "it is a stats/validate-only config")
     with open(args.out, "w") as out:
         stats = _scan(cfg, args, out=out)
     print(f"wrote {stats['kept']:,} pairs to {args.out} "

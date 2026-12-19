@@ -47,10 +47,15 @@ def main():
     args = ap.parse_args()
 
     print(f"fixed params={FIXED_PARAM_BUDGET:,} (d_model=256, vocab=1000, tied core)")
-    print(f"{'loops':>5} {'params':>12} {'fwd+bwd ms (median)':>20}")
+    print(f"{'loops':>5} {'params':>12} {'fwd+bwd ms':>12} {'ms/loop':>10} {'vs x1':>8}")
+    baseline_ms = None
     for n_loops in (int(s) for s in args.loops.split(",")):
         params, ms = bench_loop_count(n_loops, args.device, args.iters, args.warmup)
-        print(f"{n_loops:>5} {params:>12,} {ms:>20.1f}")
+        if baseline_ms is None:
+            baseline_ms = ms
+        per_loop = ms / n_loops
+        vs1 = ms / baseline_ms if baseline_ms else 1.0
+        print(f"{n_loops:>5} {params:>12,} {ms:>12.1f} {per_loop:>10.2f} {vs1:>8.2f}x")
 
 
 if __name__ == "__main__":

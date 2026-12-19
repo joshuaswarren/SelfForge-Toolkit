@@ -228,24 +228,33 @@ _BIB_DIRECTIVES = frozenset(("comment", "preamble", "string"))
 
 def _record_close(text: str, open_i: int) -> int:
     """Index of the bracket that closes the record whose opener sits at
-    ``open_i``, or -1 when the record never closes. ``"..."`` strings are
-    always opaque, and inside a ``(``-opened record so are ``{...}``
-    field values — a ``)`` there is text, not a close."""
+    ``open_i``, or -1 when the record never closes. ``{...}`` groups and
+    ``"..."`` field strings are opaque: brackets inside them are text, and
+    a ``"`` inside braces is a TeX accent, never a string boundary."""
     opener, close = text[open_i], _BIB_CLOSE[text[open_i]]
-    depth = 0
-    j = open_i
+    depth = 1
+    j = open_i + 1
     while j < len(text):
         c = text[j]
-        if c == '"':
-            # Inside {field} values, " is literal (e.g. TeX G{\"o}del). Quoted
-            # strings apply only at the entry body of { records (depth 1).
-            if opener == "(" or depth > 1:
+        if c == '"' and depth == 1:
+            # A field-string opener. Inside it braces may nest and a "
+            # wrapped in them is literal (TeX accent); the string ends at
+            # the next " outside braces.
+            j += 1
+            inner = 0
+            while j < len(text):
+                k = text[j]
                 j += 1
-            else:
-                j += 1
-                while j < len(text) and text[j] != '"':
-                    j += 1
-        elif opener == "(" and c == "{":
+                if k == '"' and inner == 0:
+                    break
+                elif k == "{":
+                    inner += 1
+                elif k == "}":
+                    inner = max(inner - 1, 0)
+            continue
+        elif c == "{":
+            # Opaque braced group (field value): brackets and quotes
+            # inside are all text.
             brace_depth = 1
             j += 1
             while j < len(text) and brace_depth:

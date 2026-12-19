@@ -211,6 +211,15 @@ def test_check_extra_record_with_tex_quote_in_braced_field(tmp_path):
         assert rc.main(["check", str(out), "--artifact", artifact]) == 0
 
 
+def test_quoted_paren_and_brace_values_donate_no_phantom_keys():
+    keys = rc._bib_entry_keys(
+        '@misc(tricky, title="close ) early then @misc{phantom} key", '
+        'year={2026})\n'
+        '@misc{tricky2, title="accent {\\"a} inside string"}\n'
+        '@misc{real, title={last}}')
+    assert keys == {"tricky", "tricky2", "real"}
+
+
 def test_check_source_must_match_declared(tmp_path):
     out = _bundle(tmp_path, "weights",
                   sources=("kernelbook", "kernelbot-data"))

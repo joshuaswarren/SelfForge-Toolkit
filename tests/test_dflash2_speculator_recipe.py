@@ -96,4 +96,22 @@ def test_preset_selfforge_3_layers():
     assert r.draft_num_layers == 3
     assert r.muon_lr == 3e-3
     assert r.draft_param_budget == 385_000_000
+    assert r.verifier_num_hidden_layers == 40
+    assert r.resolved_tap_layers() == [4, 20, 36]
     r.validate()
+
+
+def test_selfforge_35b_yaml_and_gen6_preset_match_40_layer_qwen4():
+    import yaml
+
+    cfg_path = Path(__file__).parent.parent / "configs" / "dflash2-selfforge-35b-3l.yaml"
+    cfg = yaml.safe_load(cfg_path.read_text())
+    assert cfg["verifier_num_hidden_layers"] == 40
+    assert cfg["tap_layer_ids"] == [4, 20, 36]
+    assert all(0 <= t < cfg["verifier_num_hidden_layers"] for t in cfg["tap_layer_ids"])
+
+    for recipe in (d2.DFlash2TrainRecipe(), d2._recipe_for_target("selfforge-35b"), d2._recipe_for_target("gen6")):
+        assert recipe.verifier_num_hidden_layers == 40
+        if recipe.tap_layer_ids is not None:
+            assert recipe.resolved_tap_layers() == [4, 20, 36]
+            assert all(0 <= t < 40 for t in recipe.resolved_tap_layers())

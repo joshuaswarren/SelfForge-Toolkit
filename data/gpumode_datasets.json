@@ -1,0 +1,123 @@
+{
+  "schema": "gpumode-datasets/1",
+  "license": {
+    "id": "researcher-reciprocity-license-1.0",
+    "name": "June 9 Researcher Reciprocity License v1.0",
+    "text_file": "data/researcher-reciprocity-license-1.0.txt",
+    "upstream_urls": [
+      "https://huggingface.co/datasets/GPUMODE/KernelBook/resolve/main/LICENSE",
+      "https://huggingface.co/datasets/GPUMODE/kernelbot-data/resolve/main/LICENSE"
+    ],
+    "attachment_a": "Training Use restriction: covered models may not be offered under terms that bar GPU Mode, contributors, or designated Authorized Researchers from generating outputs, evaluating, benchmarking, comparing, publishing research, or exploring their own ideas on materially equal terms to ordinary users."
+  },
+  "datasets": {
+    "kernelbook": {
+      "hf_id": "GPUMODE/KernelBook",
+      "url": "https://huggingface.co/datasets/GPUMODE/KernelBook",
+      "expected_rows": 18162,
+      "citation": "@software{kernelbook2025,\n    title={KernelBook},\n    author={Paliskara, Sahan and Saroufim, Mark},\n    year={2025},\n    month={5},\n    url={https://huggingface.co/datasets/GPUMODE/KernelBook},\n}",
+      "configs": {
+        "dataset_permissive": {
+          "file": "dataset_permissive.parquet",
+          "alt_file": "dataset_permissive.json",
+          "expected_rows": 18162,
+          "pair": {"prompt_field": "python_code", "response_field": "triton_code", "id_field": "uuid"},
+          "fields": {
+            "entry_point": "string",
+            "original_triton_code": "string",
+            "python_code": "string",
+            "triton_code": "string",
+            "repo_name": "string",
+            "module_name": "string",
+            "synthetic": "bool",
+            "uuid": "int",
+            "licenses": "list[string]",
+            "stars": "int",
+            "sha": "string",
+            "repo_link": "string"
+          },
+          "required": ["python_code", "triton_code", "uuid"]
+        }
+      }
+    },
+    "kernelbot": {
+      "hf_id": "GPUMODE/kernelbot-data",
+      "url": "https://huggingface.co/datasets/GPUMODE/kernelbot-data",
+      "expected_rows": 641728,
+      "citation": "@inproceedings{\n  kernelbot2025,\n  title={KernelBot: A Competition Platform for Writing Heterogeneous {GPU} Code},\n  author={Alex L Zhang and Matej Sirovatka and Erik Schultheis and Benjamin Horowitz and Mark Saroufim},\n  booktitle={Championing Open-source DEvelopment in ML Workshop @ ICML25},\n  year={2025},\n  url={https://openreview.net/forum?id=bq9U4dmuyJ}\n}",
+      "configs": {
+        "amd_1_1m_competition": {
+          "file": "amd_1_1m_competition_submissions.parquet",
+          "expected_rows": 125241,
+          "family": "flat",
+          "pair": {"prompt_field": "problem_name", "response_field": "code", "id_field": "submission_id", "passed_field": "passed"},
+          "fields": {"submission_id": "int", "leaderboard_id": "int", "problem_name": "string", "user_id": "any", "user_name": "string", "code_id": "int", "file_name": "string", "submission_time": "timestamp", "status": "string", "score": "float", "passed": "bool", "mode": "string", "runner": "string", "code": "string"},
+          "required": ["submission_id", "problem_name", "code", "passed"]
+        },
+        "amd_submissions": {
+          "file": "submissions.parquet",
+          "expected_rows": 109709,
+          "family": "amd_runs",
+          "pair": {"response_field": "code", "id_field": "submission_id", "passed_field": "run_passed"},
+          "fields": {"submission_id": "int", "leaderboard_id": "int", "user_id": "int", "submission_time": "timestamp", "file_name": "string", "code": "binary", "code_id": "int", "run_id": "int", "run_start_time": "timestamp", "run_end_time": "timestamp", "run_mode": "string", "run_score": "float", "run_passed": "bool", "run_result": "struct", "run_compilation": "struct", "run_meta": "struct", "run_system_info": "struct"},
+          "required": ["submission_id", "code", "run_passed"]
+        },
+        "amd_successful_submissions": {
+          "file": "successful_submissions.parquet",
+          "expected_rows": 60357,
+          "family": "amd_runs",
+          "pair": {"response_field": "code", "id_field": "submission_id", "passed_field": "run_passed"},
+          "fields": {"submission_id": "int", "leaderboard_id": "int", "user_id": "int", "submission_time": "timestamp", "file_name": "string", "code": "binary", "code_id": "int", "run_id": "int", "run_start_time": "timestamp", "run_end_time": "timestamp", "run_mode": "string", "run_score": "float", "run_passed": "bool", "run_result": "struct", "run_compilation": "struct", "run_meta": "struct", "run_system_info": "struct"},
+          "required": ["submission_id", "code", "run_passed"]
+        },
+        "helion_b200_nebius": {
+          "file": "helion_b200_nebius_submissions.parquet",
+          "expected_rows": 590,
+          "family": "flat",
+          "pair": {"prompt_field": "problem_name", "response_field": "code", "id_field": "submission_id", "passed_field": "passed"},
+          "fields": {"submission_id": "int", "leaderboard_id": "int", "problem_name": "string", "user_id": "any", "user_name": "string", "code_id": "int", "file_name": "string", "submission_time": "timestamp", "status": "string", "score": "float", "passed": "bool", "mode": "string", "runner": "string", "code": "string"},
+          "required": ["submission_id", "problem_name", "code", "passed"]
+        },
+        "linalg_submissions": {
+          "file": "linalg_submissions.parquet",
+          "expected_rows": 75306,
+          "family": "flat",
+          "pair": {"prompt_field": "problem_name", "response_field": "code", "id_field": "submission_id", "passed_field": "passed"},
+          "fields": {"submission_id": "int", "leaderboard_id": "int", "problem_name": "string", "user_id": "any", "user_name": "string", "code_id": "int", "file_name": "string", "submission_time": "timestamp", "status": "string", "score": "float", "passed": "bool", "mode": "string", "runner": "string", "code": "string"},
+          "required": ["submission_id", "problem_name", "code", "passed"]
+        },
+        "nvidia_nvfp4_submissions": {
+          "file": "nvidia_nvfp4_submissions.parquet",
+          "expected_rows": 231307,
+          "family": "flat",
+          "pair": {"prompt_field": "problem_name", "response_field": "code", "id_field": "submission_id", "passed_field": "passed"},
+          "fields": {"submission_id": "int", "leaderboard_id": "int", "problem_name": "string", "user_id": "any", "user_name": "string", "code_id": "int", "file_name": "string", "submission_time": "timestamp", "status": "string", "score": "float", "passed": "bool", "mode": "string", "runner": "string", "code": "string"},
+          "required": ["submission_id", "problem_name", "code", "passed"]
+        },
+        "pmpp_v2_submissions": {
+          "file": "pmpp_v2_submissions.parquet",
+          "expected_rows": 29509,
+          "family": "pmpp_v2",
+          "pair": {"prompt_field": "problem_name", "response_field": "code", "id_field": "submission_id", "passed_field": "passed"},
+          "fields": {"submission_id": "int", "leaderboard_id": "int", "problem_name": "string", "leaderboard_deadline": "timestamp", "leaderboard_visibility": "string", "gpu_types": "list[string]", "user_id": "any", "user_name": "string", "code_id": "int", "file_name": "string", "submission_time": "timestamp", "done": "bool", "submission_status": "string", "job_status": "string", "status": "string", "job_error": "string", "mode_category": "string", "leaderboard_run_count": "int", "run_id": "float", "run_start_time": "timestamp", "run_end_time": "timestamp", "mode": "string", "secret": "bool", "runner": "string", "score": "float", "passed": "bool", "code_hash": "string", "code": "string"},
+          "required": ["submission_id", "problem_name", "code", "passed"]
+        },
+        "trimul_submissions": {
+          "file": "trimul_submissions.parquet",
+          "expected_rows": 9670,
+          "family": "flat",
+          "pair": {"prompt_field": "problem_name", "response_field": "code", "id_field": "submission_id", "passed_field": "passed"},
+          "fields": {"submission_id": "int", "leaderboard_id": "int", "problem_name": "string", "user_id": "any", "user_name": "string", "code_id": "int", "file_name": "string", "submission_time": "timestamp", "status": "string", "score": "float", "passed": "bool", "mode": "string", "runner": "string", "code": "string"},
+          "required": ["submission_id", "problem_name", "code", "passed"]
+        },
+        "leaderboards": {
+          "file": "leaderboards.parquet",
+          "expected_rows": 39,
+          "family": "leaderboards",
+          "fields": {"id": "int", "name": "string", "deadline": "timestamp", "description": "string", "gpu_types": "list[string]"},
+          "required": ["id", "name"]
+        }
+      }
+    }
+  }
+}

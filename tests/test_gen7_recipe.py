@@ -2,6 +2,7 @@
 import sys
 from pathlib import Path
 
+import pytest
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
@@ -14,7 +15,7 @@ FIXTURE_ROOT = Path(__file__).parent / "fixtures" / "fineenvs"
 
 def _train_task():
     tasks = fineenvs.load_tasks(
-        "FineEnvs/SmolDataEnvs-harbor-train", FIXTURE_ROOT / "SmolDataEnvs-harbor-test",
+        "FineEnvs/SmolDataEnvs-harbor-train", FIXTURE_ROOT / "SmolDataEnvs-harbor-train",
     )
     return next(t for t in tasks if t.get("split") != "heldout")
 
@@ -26,6 +27,7 @@ def test_rlvr_reflect_only_on_failures():
 
     def reflect(x, y1, stderr):
         assert isinstance(x, str) and isinstance(stderr, str)
+        assert answer not in x and answer not in stderr
         calls.append(y1)
         return ("d", answer)
 
@@ -45,10 +47,13 @@ def test_rlvr_reflect_only_on_failures():
                 gen_ids=[4, 5],
             ),
         )
-    cfg = g7.Gen7Config(g5=g5.RecipeConfig(opd_weight=0.0, invariant_check=False))
+    cfg = g7.Gen7Config(g5=g5.RecipeConfig(opd_weight=0.0, invariant_check=False), distill_weight=0)
     rec = g7.rlvr_erl_step(task, rollouts, cfg, reflect=reflect)
     assert rec["ok"]
+    assert rec["rewards"] == [1.0, 0.0, 0.0]
     assert rec["erl"]["reflection_count"] == 2
+    assert not rec["strong_rsi"]["ok"]
+    assert rec["strong_rsi"]["factors"]["broad_accuracy"] is None
     assert len(calls) == 2
     assert all(c == "nope" for c in calls)
 
@@ -75,9 +80,23 @@ def test_rlvr_distill_leg_when_y2_passes():
         ),
     ]
     cfg = g7.Gen7Config(g5=g5.RecipeConfig(opd_weight=0.0, invariant_check=False))
-    rec = g7.rlvr_erl_step(task, rollouts, cfg, reflect=reflect)
+    with pytest.raises(ValueError, match="replay"):
+        g7.rlvr_erl_step(task, rollouts, cfg, reflect=reflect)
+
+    policy = torch.nn.Embedding(256, 256)
+
+    def replay(prompt, text):
+        assert text == answer and prompt == [1, 2, 3]
+        ids = list(text.encode())
+        return ids, policy(torch.tensor(prompt + ids))
+
+    rec = g7.rlvr_erl_step(task, rollouts, cfg, reflect=reflect, replay=replay)
     assert rec["ok"]
     assert rec["erl"]["n_experiences"] == 1
     assert rec["losses"]["distill"]["n"] == 1
     assert rec["loss"] is not None
     rec["loss"].backward()
+    grad = policy.weight.grad
+    assert grad is not None and torch.isfinite(grad).all()
+    assert grad[3, ord(answer[0])] < 0
+    assert torch.count_nonzero(grad[:3]) == 0

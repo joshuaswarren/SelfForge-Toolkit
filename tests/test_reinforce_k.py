@@ -198,7 +198,7 @@ def test_fresh_policy_negative_control_updates_like_plain_pg():
     b = logp.clone().requires_grad_()
     rk.reinforce_k_loss(a, logp, adv, mask).backward()
     delight.pg_loss(b, adv, keep_mask=mask).backward()
-    assert torch.allclose(a.grad, b.grad)
+    assert torch.equal(a.grad, b.grad)
 
 
 def test_zero_beta_negative_control_leaves_the_bare_is_objective():

@@ -65,7 +65,12 @@ def reinforce_k_loss(logp: torch.Tensor, logp_old: torch.Tensor,
     finite. Past ``LOGW_MAX`` the IS weight is capped algorithmically; the k2
     term still provides a stabilizing gradient toward ``logp_old``.
     """
-    acc = torch.float32
+    # fp16/bf16 inputs accumulate in fp32 (the overflow class the mask-and-
+    # cast ordering cannot fix); fp64 inputs keep fp64 so fresh-policy
+    # parity with pg_loss stays bit-identical.
+    acc = (torch.float64 if torch.float64 in
+           (logp.dtype, logp_old.dtype, advantages.dtype)
+           else torch.float32)
     logw = (logp - logp_old).to(dtype=acc)
     adv = advantages.detach().to(dtype=acc)
     if keep_mask is not None:

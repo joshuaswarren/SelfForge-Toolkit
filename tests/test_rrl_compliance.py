@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
-import rrl_compliance as rc
+import rrl_compliance as rc  # noqa: E402  # pyright: ignore[reportMissingImports]
 
 
 def _bundle(tmp_path, artifact="weights", sources=("kernelbook",)):

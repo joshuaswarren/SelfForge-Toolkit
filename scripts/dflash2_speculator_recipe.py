@@ -215,7 +215,7 @@ class DFlash2TrainRecipe:
     """SelfForge-facing DFlash2 trainer recipe card."""
 
     verifier: str = "joshuaswarren/SelfForge-35B-Gen6-Stage1"
-    verifier_num_hidden_layers: int = 48
+    verifier_num_hidden_layers: int = 40
     speculator_type: str = DEFAULT_SPECULATOR_TYPE
     draft_num_layers: int = DEFAULT_DRAFT_NUM_LAYERS
     draft_param_budget: int = DEFAULT_DRAFT_PARAM_BUDGET
@@ -326,12 +326,12 @@ def _recipe_for_target(name: str) -> DFlash2TrainRecipe:
     base = DFlash2TrainRecipe()
     if name in ("selfforge-35b", "35b", "sf35b"):
         base.verifier = "joshuaswarren/SelfForge-35B-Gen6-Stage1"
-        base.verifier_num_hidden_layers = 48
-        base.tap_layer_ids = [4, 24, 44]
+        base.verifier_num_hidden_layers = 40
+        base.tap_layer_ids = [4, 20, 36]
     elif name in ("gen6", "gen-6"):
         base.verifier = "joshuaswarren/SelfForge-35B-Gen6-Stage1"
-        base.verifier_num_hidden_layers = 48
-        base.tap_layer_ids = [4, 24, 44]
+        base.verifier_num_hidden_layers = 40
+        base.tap_layer_ids = [4, 20, 36]
     elif name in ("qwen3-8b", "8b"):
         base.verifier = "Qwen/Qwen3-8B"
         base.verifier_num_hidden_layers = 36

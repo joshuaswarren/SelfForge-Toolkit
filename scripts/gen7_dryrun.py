@@ -141,7 +141,7 @@ def smoke_dflash2(failures: list[str]) -> None:
     d = recipe.to_dict()
     check(d["draft_num_layers"] == 3 and d["draft_param_budget"] == 385_000_000,
           "3-layer ~385M draft", failures)
-    check(d["resolved_tap_layer_ids"] == [4, 24, 44],
+    check(d["resolved_tap_layer_ids"] == [4, 20, 36],
           f"tap layers resolved -> {d['resolved_tap_layer_ids']}", failures)
     yd = recipe.to_speculators_yaml_dict()
     check(yd.get("speculator_type") == "dflash2", "yaml dict emits speculator_type dflash2", failures)

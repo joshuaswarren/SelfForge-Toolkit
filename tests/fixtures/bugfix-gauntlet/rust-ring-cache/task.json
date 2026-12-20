@@ -1,0 +1,11 @@
+{
+  "id": "rust-ring-cache",
+  "lang": "rust",
+  "title": "Ring cache evicts an entry one push too early",
+  "symptom": "The ring cache only ever holds capacity-1 entries: pushing the capacity-th element evicts the oldest entry even though a slot is still free. `cargo test` fails in fills_to_capacity (len() is 3 not 4 after 4 pushes into a cap-4 ring) and evicts_oldest_only_when_full.",
+  "repro": "cd . && cargo test",
+  "grade": "cargo test",
+  "protected": ["tests/"],
+  "requires": ["cargo"],
+  "timeout_s": 300
+}

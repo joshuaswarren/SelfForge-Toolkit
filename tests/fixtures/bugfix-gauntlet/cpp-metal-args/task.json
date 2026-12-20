@@ -1,0 +1,11 @@
+{
+  "id": "cpp-metal-args",
+  "lang": "cpp",
+  "title": "Metal kernel buffer-table validator rejects contiguous kernels",
+  "symptom": "The buffer-table validator rejects well-formed Metal kernels whose [[buffer(n)]] indices are contiguous from 0 — reduce.metal and tile.metal both carry buffers {0,1,2} yet the check reports a gap. `g++ -std=c++17 -Isrc src/parse.cpp src/check.cpp test/main.cpp -o run_tests && ./run_tests` exits 1.",
+  "repro": "cd . && g++ -std=c++17 -Isrc src/parse.cpp src/check.cpp test/main.cpp -o run_tests && ./run_tests",
+  "grade": "g++ -std=c++17 -Isrc src/parse.cpp src/check.cpp test/main.cpp -o run_tests && ./run_tests",
+  "protected": ["test/", "kernels/"],
+  "requires": ["g++"],
+  "timeout_s": 120
+}

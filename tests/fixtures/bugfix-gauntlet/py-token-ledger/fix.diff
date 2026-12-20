@@ -1,0 +1,11 @@
+--- a/src/window.py
++++ b/src/window.py
+@@ -17,7 +17,7 @@
+ 
+     def _prune(self, now: float) -> None:
+         cutoff = now - self.span
+-        self._times = [t for t in self._times if t >= cutoff]
++        self._times = [t for t in self._times if t > cutoff]
+ 
+     def count(self, now: float) -> int:
+         self._prune(now)

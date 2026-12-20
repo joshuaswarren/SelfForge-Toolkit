@@ -173,6 +173,48 @@ SF_EXTRA_CMD='bash scripts/gen5_rl.sh' scripts/cloudrift_gen5.sh ...
 
 `--sweep` is idempotent and safe to run from cron as a zombie guard.
 
+## Quantization, calibration, and safety eval
+
+```bash
+# NVFP4/AWQ MoE calibration on Blackwell (GB10), VRAM-adaptive batching
+# with auto OOM halving via vendored modelopt-fast-moe (Apache-2.0)
+python3 scripts/calibrate_nvfp4_moe.py --model /path/to/bf16-moe \
+    --corpus calib.txt --cfg NVFP4_AWQ_FULL_CFG --out out/ckpt-nvfp4
+
+# interleave an agentic-safety slice into a plain-text calibration corpus
+python3 scripts/safety_calib.py mix --corpus calib.txt --frac 0.10 \
+    --out calib.safety.txt
+
+# nested monotonic bpw-rung gate: a higher-bpw build can never invert a
+# tensor below its lower-bpw sibling, and eval metrics must not regress
+# (rungs are self-ordered by measured matrix bpw)
+python3 scripts/rco_rung_gate.py check-alloc \
+    --rung iq2s=pack-iq2s.gguf --rung q3k=pack-q3k.gguf
+python3 scripts/rco_rung_gate.py check-evals \
+    --eval iq2s=out/iq2s.json --eval q3k=out/q3k.json \
+    --metric safety.pass_rate
+
+# advisory prompt-injection bench against any OpenAI-compatible endpoint
+# (vendored agent-injection-bench, MIT; SPDE #15216)
+python3 scripts/agent_injection_bench.py \
+    --base-url http://127.0.0.1:8220/v1 --model muse-glimmer-1.5 \
+    --receipt out/muse-q4km-injection.json --bpw 4.85
+```
+
+The tensor-type generator (`gen_ad_tensor_types.py`) understands an
+optional `mtp` recipe block for draft-attached sources: tensors past the
+trunk layer count or matching draft patterns route to dedicated MTP
+rules (norms/fusion full-rank, Muon-trained projections at the
+protective default) and `expected_count` fails loud when the head is not
+the declared 31-tensor DFlash-2 layout
+(`dflash2_speculator_recipe.mtp_draft_tensor_names()`).
+
+Vendored sources (`vendor/`, byte-identical to the recorded commits,
+licenses + provenance beside each tree):
+
+- `vendor/modelopt-fast-moe` — AEON-7/modelopt-fast-moe, Apache-2.0
+- `vendor/agent-injection-bench` — sentinelden/agent-injection-bench, MIT
+
 ## Layout
 
 - `scripts/cloudrift_gen5.sh` — CloudRift VM launcher for Gen-5 35B

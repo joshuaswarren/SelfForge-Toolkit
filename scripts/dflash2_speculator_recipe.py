@@ -322,6 +322,48 @@ class DFlash2TrainRecipe:
         ]
 
 
+# GGUF-export module list for one draft block, plus the head-level modules.
+# A 3-layer draft ships 3*9 + 4 = 31 tensors ("31-tensor MTP head"); the
+# tensor-type recipe (configs/atomic-dynamic2-ad25-recipe.json -> "mtp")
+# validates exactly this count when a draft-attached source is packed.
+MTP_DRAFT_LAYER_MODULES: tuple[str, ...] = (
+    "attn_norm.weight",
+    "attn_q.weight",
+    "attn_k.weight",
+    "attn_v.weight",
+    "attn_output.weight",
+    "ffn_norm.weight",
+    "ffn_gate.weight",
+    "ffn_up.weight",
+    "ffn_down.weight",
+)
+MTP_DRAFT_HEAD_MODULES: tuple[str, ...] = (
+    "hidden_norm.weight",
+    "hidden_projection.weight",
+    "token_embd.weight",
+    "output.weight",
+)
+MTP_DRAFT_TENSOR_COUNT = (
+    DEFAULT_DRAFT_NUM_LAYERS * len(MTP_DRAFT_LAYER_MODULES)
+    + len(MTP_DRAFT_HEAD_MODULES)
+)
+
+
+def mtp_draft_tensor_names(
+    draft_num_layers: int = DEFAULT_DRAFT_NUM_LAYERS,
+    *,
+    prefix: str = "mtp",
+) -> list[str]:
+    """GGUF names for the Muon-trained draft head, per layer then head."""
+    names = [
+        f"{prefix}.{i}.{mod}"
+        for i in range(draft_num_layers)
+        for mod in MTP_DRAFT_LAYER_MODULES
+    ]
+    names.extend(f"{prefix}.{mod}" for mod in MTP_DRAFT_HEAD_MODULES)
+    return names
+
+
 def _recipe_for_target(name: str) -> DFlash2TrainRecipe:
     base = DFlash2TrainRecipe()
     if name in ("selfforge-35b", "35b", "sf35b"):

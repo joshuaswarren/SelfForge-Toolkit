@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """bpe_dropout.py -- #14864 BPE-Dropout (Provilkov et al. 2020).
 
-Stochastic subword segmentation: at each encoding step the lowest-rank
-available merge is applied with probability 1-p; on a drop that merge is
-banned for the rest of the word and the next-best merge is tried. This is
-the semantics of HF ``tokenizers.models.BPE(dropout=p)`` — the same model
-family export_tokenizer.py/ftok consumes — so a dropout encode here
-matches what a dropout-enabled HF encode produces for the same merges.
+Stochastic subword segmentation: candidate merges are popped from a
+min-heap in (rank, position) order; each pop is applied with
+probability 1-p. A dropped candidate is postponed to a skip list and
+re-queued on the next non-dropped pop, so the dropout die is rolled
+once per queued occurrence and a merge that later recreates a dropped
+pair can still apply. This is the semantics of HF
+``tokenizers.models.BPE(dropout=p)`` (``Word::merge_all``) — the same
+model family export_tokenizer.py/ftok consumes — so a dropout encode
+here matches what a dropout-enabled HF encode produces for the same
+merges.
 
 p=0 reproduces the deterministic BPE segmentation; p=1 bans every merge
 and returns characters. Used to regularize SFT corpora at token level and
@@ -25,6 +29,7 @@ instead.
 from __future__ import annotations
 
 import argparse
+import heapq
 import json
 import random
 import sys
@@ -69,38 +74,77 @@ def load_vocab(path: Path) -> dict[str, int]:
 
 def encode_symbols(symbols: list[str], merges: list[tuple[str, str]],
                    dropout: float, rng: random.Random) -> list[str]:
-    """Greedy min-rank merge loop. The best available pair is applied to
-    all its occurrences with probability 1-dropout; a dropped pair is
-    banned for the rest of this word (HF tokenizers semantics)."""
+    """Per-occurrence merge loop matching HF ``Word::merge_all``.
+
+    A candidate is a (rank, pos, new_id) heap entry for one adjacent
+    pair occurrence. Each pop rolls the dropout die; a drop postpones
+    the entry to ``skip``, and the first non-dropped pop drains ``skip``
+    back into the queue before validity checks — so a dropped pair is
+    retried (with a fresh die roll) whenever a later merge re-queues it.
+    Stale entries (tombstoned left symbol, last symbol, or a pair that
+    no longer maps to the queued ``new_id``) are discarded, matching
+    the Rust implementation."""
     if not 0.0 <= dropout <= 1.0:
         raise ValueError(f"dropout {dropout} outside [0, 1]")
-    ranks = {pair: i for i, pair in enumerate(merges)}
-    banned: set[tuple[str, str]] = set()
-    while len(symbols) >= 2:
-        best: tuple[str, str] | None = None
-        best_rank = len(merges)
-        for i in range(len(symbols) - 1):
-            pair = (symbols[i], symbols[i + 1])
-            r = ranks.get(pair)
-            if r is not None and r < best_rank and pair not in banned:
-                best, best_rank = pair, r
-        if best is None:
-            break
+    rank_of: dict[tuple[str, str], int] = {}
+    new_id_of: dict[tuple[str, str], str] = {}
+    for i, (a, b) in enumerate(merges):
+        rank_of[(a, b)] = i
+        new_id_of[(a, b)] = a + b
+
+    # Linked-list symbols: c = current string, prev/next = live-neighbor
+    # indices (-1 at the ends), dead = tombstoned as a merge's right side.
+    n = len(symbols)
+    sym = [{"c": s,
+            "prev": i - 1 if i > 0 else -1,
+            "next": i + 1 if i + 1 < n else -1,
+            "dead": False} for i, s in enumerate(symbols)]
+
+    queue: list[tuple[int, int, str]] = []
+    for i in range(n - 1):
+        pair = (symbols[i], symbols[i + 1])
+        if pair in rank_of:
+            queue.append((rank_of[pair], i, new_id_of[pair]))
+    heapq.heapify(queue)
+    skip: list[tuple[int, int, str]] = []
+
+    while queue:
+        rank, pos, new_id = heapq.heappop(queue)
         if rng.random() < dropout:
-            banned.add(best)
+            skip.append((rank, pos, new_id))
             continue
-        merged = []
-        i = 0
-        while i < len(symbols):
-            if (i + 1 < len(symbols)
-                    and (symbols[i], symbols[i + 1]) == best):
-                merged.append(best[0] + best[1])
-                i += 2
-            else:
-                merged.append(symbols[i])
-                i += 1
-        symbols = merged
-    return symbols
+        # First non-dropped pop re-queues every postponed candidate.
+        if skip:
+            queue.extend(skip)
+            skip.clear()
+            heapq.heapify(queue)
+        s = sym[pos]
+        if s["dead"]:
+            continue
+        nxt = s["next"]
+        if nxt == -1:
+            continue
+        right = sym[nxt]
+        pair = (s["c"], right["c"])
+        if pair not in rank_of or new_id_of[pair] != new_id:
+            continue
+        # Merge: left absorbs right, right is tombstoned.
+        s["c"] = new_id
+        s["next"] = right["next"]
+        right["dead"] = True
+        if right["next"] > -1:
+            sym[right["next"]]["prev"] = pos
+        prev = s["prev"]
+        if prev >= 0:
+            pp = (sym[prev]["c"], s["c"])
+            if pp in rank_of:
+                heapq.heappush(queue, (rank_of[pp], prev, new_id_of[pp]))
+        if s["next"] != -1:
+            np_ = (s["c"], sym[s["next"]]["c"])
+            if np_ in rank_of:
+                heapq.heappush(queue, (rank_of[np_], pos, new_id_of[np_]))
+
+    return [s["c"] for s in sym if not s["dead"]]
 
 
 def encode_word(word: str, merges: list[tuple[str, str]],

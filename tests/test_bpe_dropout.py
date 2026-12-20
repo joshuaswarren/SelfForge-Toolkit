@@ -52,9 +52,13 @@ def test_seeded_dropout_is_reproducible_and_varies():
         assert "".join(o) == word
 
 
-def test_dropped_merge_is_banned_and_lower_ranks_still_apply():
-    # Force the rank-0 ("a","a") merge to drop: monkeypatching rng so the
-    # first draw is < p (drop) and later draws never drop.
+def test_dropped_merge_is_postponed_and_requeued():
+    # HF Word::merge_all semantics: a dropped candidate goes to a skip
+    # list and is re-queued on the next non-dropped pop, rolling the die
+    # per occurrence — it is NOT banned for the rest of the word.
+    # Force only the first die to drop: the first ("a","a") occurrence
+    # is postponed, the second applies, the first is re-queued and then
+    # applies too -> same segmentation as p=0.
     class DropFirst:
         def __init__(self):
             self.calls = 0
@@ -64,8 +68,36 @@ def test_dropped_merge_is_banned_and_lower_ranks_still_apply():
             return 0.0 if self.calls == 1 else 1.0
 
     out = bd.encode_word("aaloaa", MERGES, 0.5, DropFirst())
-    # ("a","a") banned entirely for this word, but ("l","o") still merges.
-    assert out == ["a", "a", "lo", "a", "a"]
+    assert out == ["aa", "lo", "aa"]
+    # The postponed merge was retried, not banned: both "aa" tokens exist.
+    assert out.count("aa") == 2
+
+
+def test_dropped_merge_can_be_dropped_again_on_requeue():
+    # Drop the first two pops: both ("a","a") occurrences are postponed,
+    # ("l","o") applies and drains the skip list; the re-queued ("a","a")
+    # entries then roll fresh dice and apply.
+    class DropFirstTwo:
+        def __init__(self):
+            self.calls = 0
+
+        def random(self):
+            self.calls += 1
+            return 0.0 if self.calls <= 2 else 1.0
+
+    out = bd.encode_word("aaloaa", MERGES, 0.5, DropFirstTwo())
+    # ("l","o") merged while both ("a","a") candidates waited; on
+    # re-queue both applied -> still the deterministic segmentation.
+    assert out == ["aa", "lo", "aa"]
+
+
+def test_perpetual_dropout_never_merges():
+    # p=1 drops every pop: the queue drains into skip and nothing merges.
+    class AlwaysDrop:
+        def random(self):
+            return 0.0
+
+    assert bd.encode_word("aaaa", MERGES, 1.0, AlwaysDrop()) == list("aaaa")
 
 
 def test_no_merge_pairs_returns_chars():

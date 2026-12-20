@@ -7,7 +7,7 @@ into the Gen-7 training corpus.
 
 | Artifact | Role |
 |---|---|
-| `data/lxe_inference_techniques_pairs.jsonl` | 798 harvested pairs — one per technique across all 20 categories (attention-kernels, gemm-gemv, low-level-gpu, methodology, quant-weights, …) |
+| `data/lxe_inference_techniques_pairs.jsonl` | 894 harvested pairs — one per technique across all 20 categories (attention-kernels, gemm-gemv, low-level-gpu, methodology, quant-weights, …) |
 | `scripts/build_lxe_pairs.py` | Deterministic harvester: `techniques/<cat>/<id>.md` frontmatter + section extraction → flat pairs |
 | `tests/test_lxe_pairs.py` | Schema/coverage checks on the committed file, plus determinism and regeneration tests against a pinned fixture (no external checkout, no skips) |
 | `tests/fixtures/lxe_techniques/` | Synthetic `techniques/` tree and its pinned `expected_pairs.jsonl` (sha256 pinned in the test) |

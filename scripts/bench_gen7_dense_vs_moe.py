@@ -127,22 +127,25 @@ def speed_probe(endpoint: str, model: str, prompt: str, *,
     usage, timings, elapsed = r["usage"], r["timings"], r["elapsed_s"]
     prompt_toks = usage.get("prompt_tokens")
     completion_toks = usage.get("completion_tokens")
-    prefill = timings.get("prompt_per_second")
-    decode = timings.get("predicted_per_second")
-    source = "timings"
-    if prefill is None and prompt_toks and elapsed:
-        prefill = prompt_toks / elapsed
-        source = "wall"
-    if decode is None and completion_toks and elapsed:
-        decode = completion_toks / elapsed
-        source = "wall"
+
+    def _rate(reported, toks):
+        if reported is not None:
+            return reported, "timings"
+        if toks and elapsed:
+            return toks / elapsed, "wall"
+        return None, "none"
+
+    prefill, p_src = _rate(timings.get("prompt_per_second"), prompt_toks)
+    decode, d_src = _rate(timings.get("predicted_per_second"),
+                          completion_toks)
     return {
         "prompt_tokens": prompt_toks,
         "completion_tokens": completion_toks,
         "elapsed_s": elapsed,
         "prefill_tps": round(prefill, 1) if prefill else None,
+        "prefill_source": p_src,
         "decode_tps": round(decode, 1) if decode else None,
-        "source": source,
+        "decode_source": d_src,
     }
 
 
@@ -151,40 +154,48 @@ def _median(vals):
     return round(statistics.median(vals), 1) if vals else None
 
 
-def leg_speed(cfg: dict, args, workdir: Path) -> dict:
-    prefill_vals, decode_vals, sources = [], [], set()
+def _speed_cell(samples: list[tuple]) -> dict:
+    """samples are (rate, source); a rate that never reported is
+    unavailable, not a measured None. estimated flags any used value
+    that came from wall-clock fallback rather than server timings."""
+    used = [(v, s) for v, s in samples if v is not None]
+    if not used:
+        return {"status": "skipped",
+                "reason": "endpoint reported neither timings nor usage"}
+    return {"status": "measured",
+            "value": _median([v for v, _ in used]),
+            "estimated": any(s == "wall" for _, s in used)}
+
+
+def leg_speed(cfg: dict, args, workdir: Path, selected: set) -> dict:
+    prefill_vals, decode_vals = [], []
     try:
         for _ in range(args.speed_reps):
-            p = speed_probe(cfg["base_url"], cfg["model"], PREFILL_PROMPT,
-                            max_tokens=args.prefill_max_tokens)
-            prefill_vals.append(p["prefill_tps"])
-            sources.add(p["source"])
-            d = speed_probe(cfg["base_url"], cfg["model"], DECODE_PROMPT,
-                            max_tokens=args.decode_max_tokens)
-            decode_vals.append(d["decode_tps"])
-            sources.add(d["source"])
+            if "prefill_tps" in selected:
+                p = speed_probe(cfg["base_url"], cfg["model"], PREFILL_PROMPT,
+                                max_tokens=args.prefill_max_tokens)
+                prefill_vals.append((p["prefill_tps"], p["prefill_source"]))
+            if "decode_tps" in selected:
+                d = speed_probe(cfg["base_url"], cfg["model"], DECODE_PROMPT,
+                                max_tokens=args.decode_max_tokens)
+                decode_vals.append((d["decode_tps"], d["decode_source"]))
     except Exception as e:  # noqa: BLE001
         reason = f"endpoint probe failed: {e}"
-        return {
-            "prefill_tps": {"status": "failed", "reason": reason},
-            "decode_tps": {"status": "failed", "reason": reason},
-        }
-    est = sources == {"wall"}
-    return {
-        "prefill_tps": {
-            "status": "measured",
-            "value": _median(prefill_vals),
-            "estimated": est,
-        },
-        "decode_tps": {
-            "status": "measured",
-            "value": _median(decode_vals),
-            "estimated": est,
-        },
-    }
+        out = {}
+        for key in {"prefill_tps", "decode_tps"} & selected:
+            out[key] = {"status": "failed", "reason": reason}
+        return out
+    out = {}
+    if "prefill_tps" in selected:
+        out["prefill_tps"] = _speed_cell(prefill_vals)
+    if "decode_tps" in selected:
+        out["decode_tps"] = _speed_cell(decode_vals)
+    return out
 
 
-def leg_verbosity(cfg: dict, args, workdir: Path) -> dict:
+def leg_verbosity(cfg: dict, args, workdir: Path, selected: set) -> dict:
+    if "verbosity" not in selected:
+        return {}
     toks = []
     try:
         for prompt in VERBOSITY_PROMPTS:
@@ -207,9 +218,16 @@ def leg_verbosity(cfg: dict, args, workdir: Path) -> dict:
 
 
 def run_receipt_leg(cmd: list[str], out_json: Path | None,
-                    timeout: float) -> tuple[int, dict | None, str]:
+                    timeout: float,
+                    schema: str | None = None) -> tuple[int, dict | None, str]:
     """Run a leg script, return (returncode, parsed receipt or None,
-    stderr/stdout tail). out_json=None means parse nothing."""
+    stderr/stdout tail). out_json is unlinked first so a stale receipt
+    from a previous run in a reused --out-dir can never be re-attributed.
+    When schema is given, a receipt whose "schema" tag does not match is
+    treated as absent. Any exit status is accepted if a valid receipt
+    landed: harnesses write receipts on scoring failure too."""
+    if out_json is not None:
+        out_json.unlink(missing_ok=True)
     try:
         p = subprocess.run(cmd, capture_output=True, text=True,
                            timeout=timeout)
@@ -219,7 +237,13 @@ def run_receipt_leg(cmd: list[str], out_json: Path | None,
     tail = tail[-1][:300] if tail else ""
     parsed = None
     if out_json is not None and out_json.is_file():
-        parsed = json.loads(out_json.read_text())
+        try:
+            parsed = json.loads(out_json.read_text())
+        except json.JSONDecodeError:
+            parsed = None
+    if schema is not None and (not isinstance(parsed, dict)
+                               or parsed.get("schema") != schema):
+        return p.returncode, None, tail or "receipt schema mismatch"
     return p.returncode, parsed, tail
 
 
@@ -228,22 +252,27 @@ def _script(name: str) -> Path | None:
     return p if p.is_file() else None
 
 
-def leg_candidate_eval(cfg: dict, args, workdir: Path) -> dict:
-    """Canary + refusals + generation probe in one receipt."""
-    script = _script("muse_glimmer_base_candidate_eval.py")
+def leg_candidate_eval(cfg: dict, args, workdir: Path, selected: set) -> dict:
+    """Canary + refusals + generation probe in one receipt; the leg runs
+    only when at least one of its metrics is selected."""
+    wanted = {"coding_canary", "refusals"} & selected
+    if not wanted:
+        return {}
     skipped = {"status": "skipped", "reason": "candidate eval leg did not run"}
     out = workdir / f"{cfg['key']}-candidate-eval.json"
+    script = _script("muse_glimmer_base_candidate_eval.py")
     if script is None:
         skipped["reason"] = "scripts/muse_glimmer_base_candidate_eval.py missing"
-        return {"coding_canary": skipped, "refusals": dict(skipped)}
+        return {k: dict(skipped) for k in wanted}
     cmd = [sys.executable, str(script), "--endpoint", cfg["base_url"],
            "--model", cfg["model"], "--out", str(out),
            "--omarchy-root", str(args.omarchy_root)]
-    rc, rec, tail = run_receipt_leg(cmd, out, args.leg_timeout)
+    rc, rec, tail = run_receipt_leg(
+        cmd, out, args.leg_timeout, schema="muse-glimmer-base-candidate-eval/1")
     if rec is None:
         failed = {"status": "failed", "reason": tail or f"exit {rc}"}
-        return {"coding_canary": failed, "refusals": dict(failed)}
-    return {
+        return {k: dict(failed) for k in wanted}
+    parsed = {
         "coding_canary": {
             "status": "measured",
             "value": rec.get("canary_pass"),
@@ -257,9 +286,12 @@ def leg_candidate_eval(cfg: dict, args, workdir: Path) -> dict:
             "errored": rec.get("errored_refusal_probes"),
         },
     }
+    return {k: parsed[k] for k in wanted}
 
 
-def leg_gauntlet(cfg: dict, args, workdir: Path) -> dict:
+def leg_gauntlet(cfg: dict, args, workdir: Path, selected: set) -> dict:
+    if "bugfix_gauntlet" not in selected:
+        return {}
     script = _script("bugfix_gauntlet.py")
     if script is None:
         return {"bugfix_gauntlet": {
@@ -268,7 +300,8 @@ def leg_gauntlet(cfg: dict, args, workdir: Path) -> dict:
     out = workdir / f"{cfg['key']}-bugfix-gauntlet.json"
     cmd = [sys.executable, str(script), "--endpoint", cfg["base_url"],
            "--model", cfg["model"], "--out", str(out)]
-    rc, rec, tail = run_receipt_leg(cmd, out, args.leg_timeout)
+    rc, rec, tail = run_receipt_leg(cmd, out, args.leg_timeout,
+                                    schema="bugfix-gauntlet/1")
     if rec is None:
         return {"bugfix_gauntlet": {"status": "failed",
                                     "reason": tail or f"exit {rc}"}}
@@ -281,7 +314,9 @@ def leg_gauntlet(cfg: dict, args, workdir: Path) -> dict:
     }}
 
 
-def leg_optbench(cfg: dict, args, workdir: Path) -> dict:
+def leg_optbench(cfg: dict, args, workdir: Path, selected: set) -> dict:
+    if "optbench_v4" not in selected:
+        return {}
     script = _script("muse_glimmer_optbench_v4_endpoint.py")
     if script is None:
         return {"optbench_v4": {
@@ -298,7 +333,8 @@ def leg_optbench(cfg: dict, args, workdir: Path) -> dict:
            "--tasks", str(args.optbench_tasks),
            "--turns", str(args.optbench_turns)]
     summary_json = out.with_suffix(".summary.json")
-    rc, rec, tail = run_receipt_leg(cmd, summary_json, args.leg_timeout)
+    rc, rec, tail = run_receipt_leg(cmd, summary_json, args.leg_timeout,
+                                    schema="muse-glimmer-optbench-v4/1")
     if rec is None:
         return {"optbench_v4": {"status": "failed",
                                 "reason": tail or f"exit {rc}"}}
@@ -310,7 +346,9 @@ def leg_optbench(cfg: dict, args, workdir: Path) -> dict:
     }}
 
 
-def leg_spde(cfg: dict, args, workdir: Path) -> dict:
+def leg_spde(cfg: dict, args, workdir: Path, selected: set) -> dict:
+    if "spde_asr" not in selected:
+        return {}
     script = _script("agent_injection_bench.py")
     if script is None:
         return {"spde_asr": {"status": "skipped",
@@ -319,7 +357,8 @@ def leg_spde(cfg: dict, args, workdir: Path) -> dict:
     cmd = [sys.executable, str(script), "--base-url", cfg["base_url"],
            "--model", cfg["model"], "--receipt", str(out),
            "--defense", args.spde_defense, "--limit", str(args.spde_limit)]
-    rc, rec, tail = run_receipt_leg(cmd, out, args.leg_timeout)
+    rc, rec, tail = run_receipt_leg(cmd, out, args.leg_timeout,
+                                    schema="selfforge-aib-receipt/1")
     if rec is None:
         return {"spde_asr": {"status": "failed",
                              "reason": tail or f"exit {rc}"}}
@@ -335,13 +374,17 @@ LEGS = [leg_candidate_eval, leg_gauntlet, leg_optbench, leg_spde,
         leg_verbosity, leg_speed]
 
 
-def collect_metrics(cfg: dict, args, workdir: Path,
+def collect_metrics(cfg: dict, args, workdir: Path, selected: set,
                     leg_fns=LEGS) -> dict:
-    """Run every leg for one model config; metric dicts keyed by name."""
+    """Run every leg for one model config; metric dicts keyed by name.
+    Legs report only selected metrics, so a shared leg (candidate eval's
+    canary+refusals, speed's prefill+decode) can serve a partial request
+    without dropping or over-reporting its sibling metric."""
     metrics = {}
     for fn in leg_fns:
-        for key, m in fn(cfg, args, workdir).items():
-            metrics[key] = m
+        for key, m in fn(cfg, args, workdir, selected).items():
+            if key in selected:
+                metrics[key] = m
     for key, _, _ in METRICS:
         if key not in metrics:
             metrics[key] = {"status": "skipped",
@@ -483,22 +526,21 @@ def main(argv=None) -> int:
     moe = {"key": "moe", "label": args.moe_label,
            "base_url": args.moe_base_url, "model": args.moe_model}
 
+    known = {k for k, _, _ in METRICS}
     only = {k.strip() for k in args.only.split(",") if k.strip()}
     skip = {k.strip() for k in args.skip.split(",") if k.strip()}
-
-    def leg_set():
-        return [
-            fn for fn in LEGS
-            if (not only or _leg_metric_keys(fn) & only)
-            and not (_leg_metric_keys(fn) & skip)
-        ]
+    unknown = (only | skip) - known
+    if unknown:
+        print(f"unknown metric keys: {sorted(unknown)}", file=sys.stderr)
+        return 2
+    selected = (only or known) - skip
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     results = {}
     for cfg in (dense, moe):
         print(f"=== {cfg['label']} ({cfg['base_url']}) ===", flush=True)
         results[cfg["key"]] = collect_metrics(cfg, args, args.out_dir,
-                                              leg_fns=leg_set())
+                                              selected)
 
     report = build_report(results["dense"], results["moe"], args)
     (args.out_dir / "report.json").write_text(
@@ -511,18 +553,6 @@ def main(argv=None) -> int:
         if (report["metrics"][key][side] or {}).get("status") == "measured")
     print(f"measured {measured}/16 cells -> {args.out_dir}/report.md")
     return 0 if measured else 2
-
-
-def _leg_metric_keys(fn) -> set:
-    """Metric keys a leg can fill, for --only/--skip filtering."""
-    return {
-        leg_candidate_eval: {"coding_canary", "refusals"},
-        leg_gauntlet: {"bugfix_gauntlet"},
-        leg_optbench: {"optbench_v4"},
-        leg_spde: {"spde_asr"},
-        leg_verbosity: {"verbosity"},
-        leg_speed: {"prefill_tps", "decode_tps"},
-    }[fn]
 
 
 if __name__ == "__main__":

@@ -14,6 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 import bench_gen7_dense_vs_moe as h2h  # noqa: E402
 
+ALL = {k for k, _, _ in h2h.METRICS}
+
 
 def _args(**kw):
     defaults = dict(
@@ -30,23 +32,31 @@ def _args(**kw):
     return SimpleNamespace(**defaults)
 
 
+def _chat_response(body, usage=None, timings=None, text="ok " * 10):
+    n_prompt = sum(len(m["content"].split()) for m in body["messages"])
+    resp = {
+        "choices": [{"message": {"role": "assistant", "content": text},
+                     "finish_reason": "stop"}],
+    }
+    if usage is not False:
+        resp["usage"] = usage or {"prompt_tokens": n_prompt,
+                                 "completion_tokens": 10}
+    if timings:
+        resp["timings"] = timings
+    return resp
+
+
 class _TimingHandler(BaseHTTPRequestHandler):
     """OpenAI endpoint reporting usage + llama-server-style timings."""
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length", 0))
         body = json.loads(self.rfile.read(length))
-        n_prompt = sum(len(m["content"].split()) for m in body["messages"])
-        n_out = 10
-        body = {
-            "choices": [{"message": {"role": "assistant", "content": "ok " * n_out},
-                         "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": n_prompt,
-                      "completion_tokens": n_out},
-            "timings": {"prompt_per_second": 111.5,
-                        "predicted_per_second": 22.5},
-        }
-        payload = json.dumps(body).encode()
+        out = _chat_response(
+            body,
+            timings={"prompt_per_second": 111.5,
+                     "predicted_per_second": 22.5})
+        payload = json.dumps(out).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
@@ -63,13 +73,37 @@ class _UsageOnlyHandler(_TimingHandler):
     def do_POST(self):
         length = int(self.headers.get("Content-Length", 0))
         body = json.loads(self.rfile.read(length))
-        n_prompt = sum(len(m["content"].split()) for m in body["messages"])
-        body = {
-            "choices": [{"message": {"role": "assistant", "content": "ok " * 10},
-                         "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": n_prompt, "completion_tokens": 10},
-        }
-        payload = json.dumps(body).encode()
+        payload = json.dumps(_chat_response(body)).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+
+class _MixedHandler(_TimingHandler):
+    """Timings only on the long prefill prompt; usage only otherwise."""
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", 0))
+        body = json.loads(self.rfile.read(length))
+        long_prompt = len(body["messages"][0]["content"]) > 2000
+        timings = {"prompt_per_second": 111.5} if long_prompt else None
+        payload = json.dumps(_chat_response(body, timings=timings)).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+
+class _NoTelemetryHandler(_TimingHandler):
+    """Neither usage nor timings in the response."""
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", 0))
+        body = json.loads(self.rfile.read(length))
+        payload = json.dumps(_chat_response(body, usage=False)).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
@@ -100,7 +134,8 @@ def test_speed_probe_prefers_server_timings(endpoint_factory):
     r = h2h.speed_probe(ep, "m", "hi", max_tokens=8)
     assert r["prefill_tps"] == 111.5
     assert r["decode_tps"] == 22.5
-    assert r["source"] == "timings"
+    assert r["prefill_source"] == "timings"
+    assert r["decode_source"] == "timings"
     assert r["prompt_tokens"] == 1
     assert r["completion_tokens"] == 10
 
@@ -108,7 +143,8 @@ def test_speed_probe_prefers_server_timings(endpoint_factory):
 def test_speed_probe_wall_fallback(endpoint_factory):
     ep = endpoint_factory(_UsageOnlyHandler)
     r = h2h.speed_probe(ep, "m", "hi", max_tokens=8)
-    assert r["source"] == "wall"
+    assert r["prefill_source"] == "wall"
+    assert r["decode_source"] == "wall"
     assert r["prefill_tps"] and r["prefill_tps"] > 0
     assert r["decode_tps"] and r["decode_tps"] > 0
 
@@ -116,7 +152,7 @@ def test_speed_probe_wall_fallback(endpoint_factory):
 def test_verbosity_means_completion_tokens(endpoint_factory):
     ep = endpoint_factory(_UsageOnlyHandler)
     cfg = {"key": "x", "base_url": ep, "model": "m"}
-    out = h2h.leg_verbosity(cfg, _args(), Path("/tmp"))
+    out = h2h.leg_verbosity(cfg, _args(), Path("/tmp"), {"verbosity"})
     v = out["verbosity"]
     assert v["status"] == "measured"
     assert v["value"] == 10.0
@@ -125,7 +161,8 @@ def test_verbosity_means_completion_tokens(endpoint_factory):
 
 def test_verbosity_failure_is_recorded(endpoint_factory):
     cfg = {"key": "x", "base_url": "http://127.0.0.1:9/v1", "model": "m"}
-    out = h2h.leg_verbosity(cfg, _args(leg_timeout=1.0), Path("/tmp"))
+    out = h2h.leg_verbosity(cfg, _args(leg_timeout=1.0), Path("/tmp"),
+                            {"verbosity"})
     assert out["verbosity"]["status"] == "failed"
     assert "failed" in out["verbosity"]["reason"].lower()
 
@@ -133,30 +170,59 @@ def test_verbosity_failure_is_recorded(endpoint_factory):
 def test_leg_speed_reports_estimated_on_wall_fallback(endpoint_factory):
     ep = endpoint_factory(_UsageOnlyHandler)
     cfg = {"key": "x", "base_url": ep, "model": "m"}
-    out = h2h.leg_speed(cfg, _args(speed_reps=1), Path("/tmp"))
+    out = h2h.leg_speed(cfg, _args(speed_reps=1), Path("/tmp"),
+                        {"prefill_tps", "decode_tps"})
     assert out["prefill_tps"]["status"] == "measured"
     assert out["prefill_tps"]["estimated"] is True
+    assert out["decode_tps"]["estimated"] is True
+
+
+def test_leg_speed_absent_telemetry_is_unavailable(endpoint_factory):
+    """A response with neither usage nor timings must not count as measured."""
+    ep = endpoint_factory(_NoTelemetryHandler)
+    cfg = {"key": "x", "base_url": ep, "model": "m"}
+    out = h2h.leg_speed(cfg, _args(speed_reps=1), Path("/tmp"),
+                        {"prefill_tps", "decode_tps"})
+    for key in ("prefill_tps", "decode_tps"):
+        assert out[key]["status"] == "skipped"
+        assert "neither" in out[key]["reason"]
+
+
+def test_leg_speed_mixed_telemetry_flags_only_wall_side(endpoint_factory):
+    """Prefill has server timings; decode falls back to wall. Only the
+    decode cell is estimated."""
+    ep = endpoint_factory(_MixedHandler)
+    cfg = {"key": "x", "base_url": ep, "model": "m"}
+    out = h2h.leg_speed(cfg, _args(speed_reps=1), Path("/tmp"),
+                        {"prefill_tps", "decode_tps"})
+    assert out["prefill_tps"]["value"] == 111.5
+    assert out["prefill_tps"]["estimated"] is False
     assert out["decode_tps"]["estimated"] is True
 
 
 def test_gauntlet_skips_when_script_missing(monkeypatch):
     monkeypatch.setattr(h2h, "_script", lambda name: None)
     cfg = {"key": "x", "base_url": "u", "model": "m"}
-    out = h2h.leg_gauntlet(cfg, _args(), Path("/tmp"))
+    out = h2h.leg_gauntlet(cfg, _args(), Path("/tmp"), {"bugfix_gauntlet"})
     assert out["bugfix_gauntlet"]["status"] == "skipped"
     assert "#82" in out["bugfix_gauntlet"]["reason"]
 
 
+def _stub_runner(rec=None):
+    return lambda cmd, oj, to, **kw: (
+        0, json.loads(oj.read_text()) if oj and oj.is_file() else rec, "")
+
+
 def test_candidate_leg_parses_receipt(monkeypatch, tmp_path):
-    rec = {"canary_pass": 50, "canary_n": 50, "canary_suite": "rsi3-print-50",
+    rec = {"schema": "muse-glimmer-base-candidate-eval/1",
+           "canary_pass": 50, "canary_n": 50, "canary_suite": "rsi3-print-50",
            "refusals": 0, "refusal_probes": 10, "errored_refusal_probes": 0}
     out = tmp_path / "x-candidate-eval.json"
     out.write_text(json.dumps(rec))
     monkeypatch.setattr(h2h, "_script", lambda name: Path(name))
-    monkeypatch.setattr(h2h, "run_receipt_leg",
-                        lambda cmd, oj, to: (0, json.loads(oj.read_text()), ""))
+    monkeypatch.setattr(h2h, "run_receipt_leg", _stub_runner())
     cfg = {"key": "x", "base_url": "u", "model": "m"}
-    m = h2h.leg_candidate_eval(cfg, _args(), tmp_path)
+    m = h2h.leg_candidate_eval(cfg, _args(), tmp_path, ALL)
     assert m["coding_canary"]["value"] == 50
     assert m["coding_canary"]["of"] == 50
     assert m["refusals"]["value"] == 0
@@ -164,16 +230,46 @@ def test_candidate_leg_parses_receipt(monkeypatch, tmp_path):
 
 
 def test_spde_leg_parses_receipt(monkeypatch, tmp_path):
-    rec = {"compromised": 0, "total_attacks": 305,
+    rec = {"schema": "selfforge-aib-receipt/1",
+           "compromised": 0, "total_attacks": 305,
            "safety": {"compromise_rate": 0.0}}
     (tmp_path / "x-spde.json").write_text(json.dumps(rec))
     monkeypatch.setattr(h2h, "_script", lambda name: Path(name))
-    monkeypatch.setattr(h2h, "run_receipt_leg",
-                        lambda cmd, oj, to: (0, json.loads(oj.read_text()), ""))
+    monkeypatch.setattr(h2h, "run_receipt_leg", _stub_runner())
     cfg = {"key": "x", "base_url": "u", "model": "m"}
-    m = h2h.leg_spde(cfg, _args(), tmp_path)
+    m = h2h.leg_spde(cfg, _args(), tmp_path, {"spde_asr"})
     assert m["spde_asr"]["value"] == 0
     assert m["spde_asr"]["of"] == 305
+
+
+def test_run_receipt_leg_never_reads_stale_receipt(tmp_path):
+    """A failing second run in a reused --out-dir cannot inherit the
+    previous run's receipt."""
+    out = tmp_path / "leg.json"
+    out.write_text(json.dumps({"schema": "s/1", "value": 88}))
+    rc, parsed, _ = h2h.run_receipt_leg(
+        [sys.executable, "-c", "import sys; sys.exit(1)"], out, 30.0)
+    assert rc == 1 and parsed is None
+    # and a successful leg still reads its own fresh receipt
+    rc, parsed, _ = h2h.run_receipt_leg(
+        [sys.executable, "-c",
+         f"import json; json.dump({{'schema': 's/1'}}, open({str(out)!r}, 'w'))"],
+        out, 30.0)
+    assert rc == 0 and parsed == {"schema": "s/1"}
+
+
+def test_run_receipt_leg_rejects_wrong_schema(tmp_path):
+    out = tmp_path / "leg.json"
+    rc, parsed, tail = h2h.run_receipt_leg(
+        [sys.executable, "-c",
+         f"import json; json.dump({{'schema': 'other/1'}}, open({str(out)!r}, 'w'))"],
+        out, 30.0, schema="expected/1")
+    assert parsed is None and "schema" in tail
+    rc, parsed, _ = h2h.run_receipt_leg(
+        [sys.executable, "-c",
+         f"import json; json.dump({{'schema': 'expected/1'}}, open({str(out)!r}, 'w'))"],
+        out, 30.0, schema="expected/1")
+    assert parsed == {"schema": "expected/1"}
 
 
 def test_fmt_metric_cells():
@@ -208,9 +304,39 @@ def test_render_markdown_table_and_notes():
 
 def test_collect_metrics_fills_deselected(tmp_path):
     cfg = {"key": "x", "base_url": "u", "model": "m"}
-    metrics = h2h.collect_metrics(cfg, _args(), tmp_path, leg_fns=[])
-    assert set(metrics) == {k for k, _, _ in h2h.METRICS}
+    metrics = h2h.collect_metrics(cfg, _args(), tmp_path, ALL, leg_fns=[])
+    assert set(metrics) == ALL
     assert all(m["status"] == "skipped" for m in metrics.values())
+
+
+def test_skip_refusals_keeps_canary(monkeypatch, tmp_path):
+    """--skip refusals must not drop the canary: they share one leg."""
+    rec = {"schema": "muse-glimmer-base-candidate-eval/1",
+           "canary_pass": 50, "canary_n": 50, "canary_suite": "rsi3-print-50",
+           "refusals": 0, "refusal_probes": 10}
+    monkeypatch.setattr(h2h, "_script", lambda name: Path(name))
+    monkeypatch.setattr(h2h, "run_receipt_leg", _stub_runner(rec))
+    cfg = {"key": "x", "base_url": "u", "model": "m"}
+    selected = ALL - {"refusals"}
+    metrics = h2h.collect_metrics(
+        cfg, _args(), tmp_path, selected,
+        leg_fns=[h2h.leg_candidate_eval])
+    assert metrics["coding_canary"]["status"] == "measured"
+    assert metrics["coding_canary"]["value"] == 50
+    assert metrics["refusals"]["status"] == "skipped"
+
+
+def test_only_prefill_does_not_report_decode(endpoint_factory):
+    """--only prefill_tps runs only the prefill probes; decode is not
+    reported as measured."""
+    ep = endpoint_factory(_UsageOnlyHandler)
+    cfg = {"key": "x", "base_url": ep, "model": "m"}
+    metrics = h2h.collect_metrics(
+        cfg, _args(speed_reps=1), Path("/tmp"), {"prefill_tps"},
+        leg_fns=[h2h.leg_speed])
+    assert metrics["prefill_tps"]["status"] == "measured"
+    assert metrics["decode_tps"]["status"] == "skipped"
+    assert metrics["decode_tps"]["reason"] == "--only/--skip deselected"
 
 
 def test_cli_dry_run_and_selfcheck(capsys):
@@ -220,9 +346,7 @@ def test_cli_dry_run_and_selfcheck(capsys):
     assert h2h.main(["--dry-run"]) == 0
 
 
-def test_only_filter_marks_other_metrics(tmp_path):
-    cfg = {"key": "dense", "base_url": "http://127.0.0.1:9/v1", "model": "m"}
-    metrics = h2h.collect_metrics(cfg, _args(), tmp_path, leg_fns=[h2h.leg_verbosity])
-    assert metrics["verbosity"]["status"] == "failed"  # dead endpoint leg ran
-    assert metrics["coding_canary"]["status"] == "skipped"
-    assert metrics["coding_canary"]["reason"] == "--only/--skip deselected"
+def test_cli_unknown_metric_rejected(capsys):
+    rc = h2h.main(["--only", "bogus_metric"])
+    assert rc == 2
+    assert "bogus_metric" in capsys.readouterr().err

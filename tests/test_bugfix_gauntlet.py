@@ -203,10 +203,12 @@ def test_sandbox_grade_isolates_filesystem(tasks, tmp_path):
     assert "home-scrubbed" in out     # HOME points at the workdir only
 
 
-def test_sandbox_grade_scrubs_environment(tasks, tmp_path):
-    """Host env vars (secrets) never reach the grading process."""
+def test_sandbox_grade_scrubs_environment(tasks, tmp_path, monkeypatch):
+    """Host env vars (secrets) never reach the grading process. Toolchain
+    dirs bound under the real host path legitimately appear in PATH."""
     if not g.sandbox_available():
         pytest.skip("unshare sandbox unavailable on this host")
+    monkeypatch.setenv("H2H_LEAK_SENTINEL", "should-never-appear")
     t = tasks["py-token-ledger"]
     wd = tmp_path / t.id
     g.materialize(t, wd)
@@ -217,9 +219,10 @@ def test_sandbox_grade_scrubs_environment(tasks, tmp_path):
     ok, out = g.grade(probe, wd, tmp_path)
     assert ok, out
     assert "PATH=" in out and "HOME=/work" in out
-    host_home = str(Path.home())
-    assert host_home not in out
-    for leaked in ("AWS_", "TOKEN", "SECRET", "SSH_", "GH_TOKEN"):
+    assert "H2H_LEAK_SENTINEL" not in out
+    assert "should-never-appear" not in out
+    for leaked in ("AWS_", "TOKEN", "SECRET", "SSH_", "GH_TOKEN",
+                   "HOME=/home"):
         assert leaked not in out
 
 
@@ -255,9 +258,12 @@ def test_sandbox_argv_shape(tasks, tmp_path):
     assert "chroot" in script
     # Child processes expect real device files (cargo -> rustc spawns
     # redirect stderr through /dev/null; python reads /dev/urandom at
-    # init), and cc/gcc resolve via /etc/alternatives symlinks.
-    assert "for d in null zero urandom" in script
-    assert 'mount --bind "/dev/$d" "dev/$d"' in script
+    # init), and cc/gcc resolve via /etc/alternatives symlinks. A denied
+    # device bind degrades to the touched regular file instead of
+    # aborting under set -eu.
+    assert "for d in null zero full random urandom" in script
+    assert '[ -e "/dev/$d" ] && { touch "dev/$d";' in script
+    assert 'mount --bind "/dev/$d" "dev/$d"; } || true;' in script
     assert "mount --bind -o ro /etc/alternatives" in script
 
 
@@ -291,3 +297,52 @@ def test_sandbox_path_covers_bound_tool_dirs(tasks, tmp_path, monkeypatch):
                                 tmp_path / "wd", tmp_path / "root")
     dirs = _sandbox_path_dirs(argv)
     assert dirs.index("/usr/local/cargo/bin") < dirs.index("/usr/bin")
+
+
+def test_sandbox_path_covered_dir_skips_extra_bind(tasks, tmp_path,
+                                                   monkeypatch):
+    # A covered-but-unlisted dir gets a PATH entry only — the /usr mount
+    # already carries its files, so emitting a second bind would be wrong.
+    monkeypatch.setattr(shutil, "which",
+                        lambda name: "/usr/local/cargo/bin/cargo"
+                        if name == "cargo" else None)
+    argv = g.sandbox_grade_argv(tasks["rust-ring-cache"],
+                                tmp_path / "wd", tmp_path / "root")
+    script = argv[argv.index("-c") + 1]
+    assert 'mount --bind -o ro "/usr/local/cargo/bin"' not in script
+    dirs = _sandbox_path_dirs(argv)
+    assert "/usr/local/cargo/bin" in dirs
+
+
+def test_sandbox_binds_whole_install_root(tasks, tmp_path, monkeypatch):
+    # An interpreted runtime outside /usr needs its install root (bin +
+    # lib), not just the bin dir, or the sandboxed interpreter loses its
+    # stdlib.
+    root = (tmp_path / "fake-py").resolve()
+    (root / "bin").mkdir(parents=True)
+    (root / "lib").mkdir()
+    (root / "bin" / "python3").touch()
+    monkeypatch.setattr(shutil, "which",
+                        lambda name: str(root / "bin" / "python3")
+                        if name == "python3" else None)
+    argv = g.sandbox_grade_argv(tasks["py-token-ledger"],
+                                tmp_path / "wd", tmp_path / "root")
+    dirs = _sandbox_path_dirs(argv)
+    assert str(root / "bin") in dirs
+    script = argv[argv.index("-c") + 1]
+    assert f'mount --bind -o ro "{root}"' in script
+
+
+def test_sandbox_binds_bin_dir_without_lib(tasks, tmp_path, monkeypatch):
+    # With no lib/lib64 sibling the bind is the tool's bin dir alone.
+    bindir = (tmp_path / "tools" / "bin").resolve()
+    bindir.mkdir(parents=True)
+    (bindir / "python3").touch()
+    monkeypatch.setattr(shutil, "which",
+                        lambda name: str(bindir / "python3")
+                        if name == "python3" else None)
+    argv = g.sandbox_grade_argv(tasks["py-token-ledger"],
+                                tmp_path / "wd", tmp_path / "root")
+    script = argv[argv.index("-c") + 1]
+    assert f'mount --bind -o ro "{bindir}"' in script
+    assert f'mount --bind -o ro "{bindir.parent}"' not in script

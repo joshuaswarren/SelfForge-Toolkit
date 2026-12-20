@@ -176,3 +176,74 @@ def test_cli_requires_endpoint(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["g"])
     with pytest.raises(SystemExit):
         g.main()
+
+
+def test_sandbox_grade_isolates_filesystem(tasks, tmp_path):
+    """A grading command cannot see host files outside the workdir."""
+    if not g.sandbox_available():
+        pytest.skip("unshare sandbox unavailable on this host")
+    t = tasks["py-token-ledger"]
+    wd = tmp_path / t.id
+    g.materialize(t, wd)
+    probe = g.Task(
+        id="probe", lang="python", title="", symptom="", repro="",
+        grade=("test -f /etc/hostname && echo LEAKED || echo sealed; "
+               "test \"$HOME\" = /work && echo home-scrubbed"),
+        protected=[], requires=["python3"], timeout_s=60,
+        root=t.root)
+    ok, out = g.grade(probe, wd, tmp_path)
+    assert ok, out
+    assert "sealed" in out            # no host /etc
+    assert "home-scrubbed" in out     # HOME points at the workdir only
+
+
+def test_sandbox_grade_scrubs_environment(tasks, tmp_path):
+    """Host env vars (secrets) never reach the grading process."""
+    if not g.sandbox_available():
+        pytest.skip("unshare sandbox unavailable on this host")
+    t = tasks["py-token-ledger"]
+    wd = tmp_path / t.id
+    g.materialize(t, wd)
+    probe = g.Task(
+        id="probe", lang="python", title="", symptom="", repro="",
+        grade="env", protected=[], requires=["python3"], timeout_s=60,
+        root=t.root)
+    ok, out = g.grade(probe, wd, tmp_path)
+    assert ok, out
+    assert "PATH=" in out and "HOME=/work" in out
+    host_home = str(Path.home())
+    assert host_home not in out
+    for leaked in ("AWS_", "TOKEN", "SECRET", "SSH_", "GH_TOKEN"):
+        assert leaked not in out
+
+
+def test_grade_fails_closed_without_sandbox(tasks, tmp_path, monkeypatch):
+    monkeypatch.setattr(g, "sandbox_available", lambda: False)
+    t = tasks["py-token-ledger"]
+    wd = tmp_path / t.id
+    g.materialize(t, wd)
+    ok, msg = g.grade(t, wd, tmp_path)
+    assert not ok and "failing closed" in msg
+    ok2, _ = g.grade(t, wd, tmp_path, allow_unsafe=True)
+    assert not ok2                     # buggy fixture still fails, but ran
+
+
+def test_run_task_skips_without_sandbox(tasks, tmp_path, monkeypatch):
+    monkeypatch.setattr(g, "sandbox_available", lambda: False)
+    t = tasks["py-token-ledger"]
+    r = g.run_task(t, lambda p, max_tokens: (t.fix.read_text(), None),
+                   tmp_path, 8192)
+    assert r.skipped and "sandbox" in r.skip_reason and not r.passed
+
+
+def test_sandbox_argv_shape(tasks, tmp_path):
+    t = tasks["py-token-ledger"]
+    argv = g.sandbox_grade_argv(t, tmp_path / "wd", tmp_path / "root")
+    assert argv[0] == "unshare"
+    for flag in ("--net", "--mount", "--pid", "--user", "--ipc", "--uts"):
+        assert flag in argv
+    script = argv[argv.index("-c") + 1]
+    assert "--bind -o ro /usr" in script
+    assert 'mount --bind "$work" work' in script
+    assert "env -i" in script and "prlimit" in script
+    assert "chroot" in script

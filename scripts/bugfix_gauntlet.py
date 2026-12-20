@@ -210,16 +210,20 @@ def sandbox_available() -> bool:
 def _toolchain_binds(task: Task) -> tuple[list[Path], list[Path], dict]:
     """(extra ro-bind dirs, extra PATH entries, extra env) so tools living
     outside /usr — e.g. rustup shims under ~/.cargo/bin — stay reachable
-    inside the sandbox at their real paths."""
+    inside the sandbox at their real paths. A tool's resolved parent is
+    always added to paths, even when the /usr or /opt bind already covers
+    it — covered-but-not-on-PATH dirs (e.g. /usr/local/cargo/bin) would
+    otherwise stay invisible inside the sandbox."""
     binds, paths, env = [], [], {}
     for tool in task.requires:
         which = shutil.which(tool)
         if which is None:
             continue
         parent = Path(which).resolve().parent
+        if parent not in paths:
+            paths.append(parent)
         if not str(parent).startswith(("/usr/", "/opt/", "/bin", "/sbin")):
             binds.append(parent)
-            paths.append(parent)
     if {"cargo", "rustc"} & set(task.requires):
         rustup = Path.home() / ".rustup"
         if rustup.is_dir():
@@ -237,8 +241,10 @@ def sandbox_grade_argv(task: Task, workdir: Path, root: Path) -> list[str]:
     prlimit bounds on cpu/mem/procs/fds/filesize.
     """
     extra_binds, extra_paths, extra_env = _toolchain_binds(task)
-    path = ":".join(["/usr/local/bin", "/usr/bin", "/bin"]
-                    + [str(p) for p in extra_paths])
+    # Selected toolchains go first: a stale /usr/bin copy must never
+    # shadow the toolchain shutil.which picked on the host.
+    path = ":".join([str(p) for p in extra_paths]
+                    + ["/usr/local/bin", "/usr/bin", "/bin"])
     env = (f"PATH={path} HOME=/work TMPDIR=/tmp LANG=C.UTF-8"
            f" CARGO_HOME=/work/.cargo-home PYTHONPYCACHEPREFIX=/tmp/pycache"
            + "".join(f" {k}={v}" for k, v in extra_env.items()))
@@ -251,11 +257,17 @@ def sandbox_grade_argv(task: Task, workdir: Path, root: Path) -> list[str]:
         'set -eu; root="$1"; work="$2"; cmd="$3";'
         ' mount -t tmpfs -o nosuid,nodev tmpfs "$root";'
         ' cd "$root";'
-        ' mkdir -p usr work tmp proc;'
+        ' mkdir -p usr work tmp proc dev;'
+        ' for d in null zero urandom; do'
+        '   [ -e "/dev/$d" ] && { touch "dev/$d"; mount --bind "/dev/$d" "dev/$d"; } || true;'
+        ' done;'
         ' ln -s usr/bin bin; ln -s usr/sbin sbin;'
         ' ln -s usr/lib lib; ln -s usr/lib64 lib64 2>/dev/null || true;'
         ' mount --bind -o ro /usr usr;'
         ' if [ -d /opt ]; then mkdir -p opt; mount --bind -o ro /opt opt; fi;'
+        ' if [ -d /etc/alternatives ]; then'
+        '   mkdir -p etc/alternatives; mount --bind -o ro /etc/alternatives etc/alternatives;'
+        ' fi;'
         + bind_setup +
         ' mount --bind "$work" work;'
         ' mount -t tmpfs -o nosuid,nodev tmpfs tmp;'

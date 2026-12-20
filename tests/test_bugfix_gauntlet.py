@@ -253,3 +253,41 @@ def test_sandbox_argv_shape(tasks, tmp_path):
     assert 'mount --bind "$work" work' in script
     assert "env -i" in script and "prlimit" in script
     assert "chroot" in script
+    # Child processes expect real device files (cargo -> rustc spawns
+    # redirect stderr through /dev/null; python reads /dev/urandom at
+    # init), and cc/gcc resolve via /etc/alternatives symlinks.
+    assert "for d in null zero urandom" in script
+    assert 'mount --bind "/dev/$d" "dev/$d"' in script
+    assert "mount --bind -o ro /etc/alternatives" in script
+
+
+def _sandbox_path_dirs(argv):
+    script = argv[argv.index("-c") + 1]
+    env = script.split("env -i ", 1)[1]
+    return env.split("PATH=", 1)[1].split(" ", 1)[0].split(":")
+
+
+def test_sandbox_path_pins_selected_toolchain(tasks, tmp_path, monkeypatch):
+    # A required tool resolved outside /usr must shadow the system dirs
+    # in the sandbox PATH — a stale /usr/bin copy must not win.
+    monkeypatch.setattr(shutil, "which",
+                        lambda name: "/home/u/.toolchains/bin/cargo"
+                        if name == "cargo" else None)
+    argv = g.sandbox_grade_argv(tasks["rust-ring-cache"],
+                                tmp_path / "wd", tmp_path / "root")
+    dirs = _sandbox_path_dirs(argv)
+    assert dirs.index("/home/u/.toolchains/bin") < dirs.index("/usr/bin")
+    script = argv[argv.index("-c") + 1]
+    assert 'mount --bind -o ro "/home/u/.toolchains/bin"' in script
+
+
+def test_sandbox_path_covers_bound_tool_dirs(tasks, tmp_path, monkeypatch):
+    # A tool under the /usr or /opt bind (e.g. /usr/local/cargo/bin) is
+    # mounted into the sandbox but was previously left off PATH.
+    monkeypatch.setattr(shutil, "which",
+                        lambda name: "/usr/local/cargo/bin/cargo"
+                        if name == "cargo" else None)
+    argv = g.sandbox_grade_argv(tasks["rust-ring-cache"],
+                                tmp_path / "wd", tmp_path / "root")
+    dirs = _sandbox_path_dirs(argv)
+    assert dirs.index("/usr/local/cargo/bin") < dirs.index("/usr/bin")

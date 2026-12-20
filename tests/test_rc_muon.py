@@ -209,6 +209,40 @@ def test_companion_bias_correction_tracks_the_running_beta_product():
     torch.testing.assert_close(n, expected, atol=1e-9, rtol=1e-9)
 
 
+def test_companion_bias_correction_skips_steps_the_param_missed():
+    """A param whose grad is None on a step never had that step's beta
+    applied to its EMA, so its correction product must not count it."""
+    w = torch.nn.Parameter(torch.eye(2, dtype=torch.float64))
+    n1 = torch.nn.Parameter(torch.zeros(2, dtype=torch.float64))
+    n2 = torch.nn.Parameter(torch.zeros(2, dtype=torch.float64))
+    opt = rc.RCMuon([("w", w), ("a", n1), ("b", n2)], m_ref=100, lr=0.0,
+                    wd=0.0, companion_lr=0.01, companion_wd=0.0)
+    g = torch.tensor([1.0, -1.0], dtype=torch.float64)
+    w.grad = torch.zeros_like(w)
+    n1.grad = g.clone()                     # n2.grad stays None: skipped
+    opt.step({"w": 100})                    # dtau 1 -> kappa 1
+    w.grad = torch.zeros_like(w)
+    n1.grad = g.clone()
+    n2.grad = g.clone()                     # n2's first update, kappa = 2
+    opt.step({"w": 300})
+    # n1 stepped twice: -0.01 * (sqrt(1) + sqrt(2)) * sign(g)
+    lr1 = 0.01 * (1.0 + math.sqrt(2.0))
+    torch.testing.assert_close(n1, -lr1 * g / (g.abs() + 1e-8),
+                               atol=1e-9, rtol=1e-9)
+    # n2 stepped once at kappa=2: bc = 1 - beta**2, m_hat = g exactly.
+    # A shared accumulator would include the skipped step's beta**1 and
+    # shrink its correction to 1 - beta**3.
+    torch.testing.assert_close(n2, -0.01 * math.sqrt(2.0) * g / (g.abs() + 1e-8),
+                               atol=1e-9, rtol=1e-9)
+
+
+def test_rejects_parameters_with_ndim_above_two():
+    """A 3D+ tensor would hit the 2D row-RMS path in _matrix_step; refuse it
+    at classification time, before any optimizer state exists."""
+    with pytest.raises(ValueError, match="ndim"):
+        rc.RCMuon([("w", torch.nn.Parameter(torch.randn(2, 3, 4)))], m_ref=1)
+
+
 def test_polar_update_rows_are_rms_normalized():
     torch.manual_seed(2)
     p = torch.nn.Parameter(torch.randn(6, 5))

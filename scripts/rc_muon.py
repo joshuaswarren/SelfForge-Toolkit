@@ -115,6 +115,10 @@ class RCMuon:
             if not p.requires_grad:
                 continue
             key = name.lower()
+            if p.ndim > 2:
+                raise ValueError(
+                    f"RC-Muon supports ndim <= 2 parameters only: "
+                    f"{name} has shape {tuple(p.shape)}")
             if p.ndim >= 2 and not any(k in key for k in _EMBED_KEYS):
                 self.matrices.append((name, p))
             else:  # 1D, or embed_tokens / lm_head: step-clocked companion
@@ -123,7 +127,6 @@ class RCMuon:
         self.state: dict[int, dict] = {}
         self.frozen = 0          # matrices skipped idle: 0 FLOPs, 0 weight decay
         self._tau_1d, self._t_1d = 0.0, 0
-        self._kappa_1d = 0.0     # sum of per-step kappa_s: prod_s beta**kappa_s = beta**_kappa_1d
 
     @torch.no_grad()
     def step(self, active_tokens=None) -> None:
@@ -194,10 +197,9 @@ class RCMuon:
         # bias correction is the product of the betas actually applied,
         # prod_s beta**kappa_s = beta ** sum(kappa_s) — correcting by
         # beta**(kappa_t * t) would retroactively apply today's beta to
-        # every past step.
-        self._kappa_1d += kappa
-        bc1 = 1.0 - BETA_1D[0] ** self._kappa_1d
-        bc2 = 1.0 - BETA_1D[1] ** self._kappa_1d
+        # every past step. The product is per-parameter: a param whose grad
+        # was None on a step never had that step's beta applied to it, so
+        # its sum counts only the steps it actually took.
         lr = self.companion_lr * math.sqrt(kappa)
         wd = self.companion_wd * kappa
         for _, p in self.companion:
@@ -208,6 +210,10 @@ class RCMuon:
             if "m" not in st:
                 st["m"] = torch.zeros_like(p)
                 st["v"] = torch.zeros_like(p)
+                st["kappa_sum"] = 0.0
+            st["kappa_sum"] += kappa
+            bc1 = 1.0 - BETA_1D[0] ** st["kappa_sum"]
+            bc2 = 1.0 - BETA_1D[1] ** st["kappa_sum"]
             m, v = st["m"], st["v"]
             m.mul_(b1).add_(g, alpha=1.0 - b1)
             v.mul_(b2).addcmul_(g, g, value=1.0 - b2)

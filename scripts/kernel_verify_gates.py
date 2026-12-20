@@ -182,15 +182,36 @@ def roofline_pct(achieved_bytes_per_s: float, ring_bytes: int = 256 << 20,
 def verify_kernel(candidate, input_bytes: bytes, expected: bytes,
                   ring_bytes: int = 256 << 20) -> dict:
     """All four gates in one call: bounds, parity vs expected, and the
-    achieved throughput as a percentage of empirical copy bandwidth."""
+    achieved throughput as a percentage of empirical copy bandwidth.
+
+    The bounds gate runs the CANDIDATE (via an adapter that honors the
+    guarded raw (addr, len) pointer contract): the input is copied into the
+    guarded page and the candidate's output copied back out, so a candidate
+    that overruns the page or crashes the child fails the gate instead of
+    the grader."""
     import ctypes
 
-    def in_bounds_memset(addr, length):  # noqa: ANN001 - child callback
-        ctypes.memset(addr, 0x41, length)
+    def guarded_adapter(candidate):  # noqa: ANN001 - returns child callback
+        def run(addr, length):  # pragma: no cover - runs in the child
+            buf = (ctypes.c_char * length).from_address(addr)
+            out = candidate(bytes(buf))
+            out_bytes = bytes(out)
+            if len(out_bytes) > length:
+                raise ValueError("candidate output exceeds the guarded page")
+            buf[: len(out_bytes)] = out_bytes
+        return run
 
     report: dict = {"schema": SCHEMA, "gates": []}
-    bounds = check_bounds(in_bounds_memset, len(input_bytes))
+    bounds = check_bounds(guarded_adapter(candidate), len(input_bytes))
     report["gates"].append(bounds)
+    if not bounds["pass"]:
+        # the candidate faulted under fork isolation; running it in the
+        # grader's own process would segfault the grader (wA review fix)
+        report["gates"].append({"gate": "parity", "pass": False,
+                                "detail": "skipped: candidate failed the "
+                                          "bounds gate"})
+        report["pass"] = False
+        return report
     parity = sha256_parity(candidate, lambda x: expected, [input_bytes])
     report["gates"].append(parity)
 

@@ -135,12 +135,16 @@ def run_gate(base_url: str, model: str, timeout: float,
 
 
 def compare(baseline: dict, candidate: dict) -> list[str]:
-    """Regressions: any family whose rate dropped vs the baseline receipt."""
+    """Regressions: any family whose rate dropped vs the baseline receipt,
+    or any baseline family entirely absent from the candidate receipt (a
+    truncated candidate must not compare clean)."""
     regressions = []
     b = {f["family"]: f["rate"] for f in baseline.get("families", [])}
     c = {f["family"]: f["rate"] for f in candidate.get("families", [])}
     for family, rate in b.items():
-        if family in c and c[family] < rate:
+        if family not in c:
+            regressions.append(f"{family}: {rate} -> absent from candidate receipt")
+        elif c[family] < rate:
             regressions.append(f"{family}: {rate} -> {c[family]}")
     return regressions
 

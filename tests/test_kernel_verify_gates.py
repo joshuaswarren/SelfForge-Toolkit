@@ -82,3 +82,22 @@ def test_verify_kernel_end_to_end():
     assert rep["pass"] is True
     assert rep["roofline_pct"] is not None and 0 < rep["roofline_pct"] < 200
     assert {g["gate"] for g in rep["gates"]} >= {"bounds", "parity"}
+
+
+def test_verify_kernel_bounds_gate_catches_faulting_candidate():
+    """wA regression: the bounds gate must run the CANDIDATE, not an
+    internal safe helper. A candidate that memsets far past its own small
+    buffer segfaults inside the forked child; verify_kernel must report the
+    bounds gate failed and the overall pass as False."""
+
+    def crasher(x: bytes) -> bytes:  # pragma: no cover - child body
+        import ctypes
+
+        buf = ctypes.create_string_buffer(4)
+        ctypes.memset(buf, 0x41, 65536)  # guaranteed overrun -> SIGSEGV
+        return x.upper()
+
+    rep = verify_kernel(crasher, b"boom", b"BOOM")
+    bounds = [g for g in rep["gates"] if g["gate"] == "bounds"][0]
+    assert bounds["pass"] is False
+    assert rep["pass"] is False

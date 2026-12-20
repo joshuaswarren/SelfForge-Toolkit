@@ -101,6 +101,17 @@ def test_compare_reports_regressions_only():
     assert regressions == ["ife: 1.0 -> 0.9"]
 
 
+def test_compare_flags_truncated_candidate():
+    """wA regression: a candidate receipt missing a baseline family must
+    count as a regression, not silently compare clean."""
+    baseline = {"families": [{"family": "ife", "rate": 1.0},
+                             {"family": "teb", "rate": 0.8}]}
+    truncated = {"pass": True,
+                 "families": [{"family": "ife", "rate": 1.0}]}  # teb missing
+    regressions = compare(baseline, truncated)
+    assert regressions == ["teb: 0.8 -> absent from candidate receipt"]
+
+
 def test_transport_error_counts_as_failure(monkeypatch):
     import quant_release_smoke as q
 

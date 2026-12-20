@@ -29,6 +29,10 @@ qwen4_lora:
     steps: 140
     budgets: {low: [8192, 30], high: [16384, 30], xhigh: [32768, 30]}
 
+# Independent short-horizon kernel LoRA run, not the Qwen4 GRPO schedule.
+kernel_gspo:
+  steps: 10  # 8–12; each step pairs four bare with four KB rollouts.
+
 muse_route8:
   steps: 8
   examples: 192

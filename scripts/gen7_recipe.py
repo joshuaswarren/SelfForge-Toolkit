@@ -157,17 +157,35 @@ def generation_receipt(history: list[dict]) -> dict:
             "history": history, "strong_rsi": card, "ok": card["ok"]}
 
 
+def _read_tasks(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
 def _post_training(args) -> dict:
     from gen7_dryrun import DEFAULT_CONFIG, load_config
 
     cfg = load_config(args.config or DEFAULT_CONFIG)
-    if not args.model or not args.tasks:
+    if not args.tasks:
+        raise ValueError("post-training requires --tasks")
+    rows = _read_tasks(args.tasks)
+    if args.kernel_gspo:
+        from kernel_gspo import rollout_plan
+
+        if any((args.model, args.out, args.adapter, args.images)):
+            raise ValueError("--kernel-gspo only plans rollouts; omit model and adapter arguments")
+        plan = rollout_plan(rows, _read_tasks(args.kernel_gspo),
+                            steps=cfg["kernel_gspo"]["steps"], seed=cfg["seed"])
+        return {"ok": True, "mode": "kernel_gspo", "steps": len(plan), "rollouts": plan}
+    if not args.model:
         raise ValueError("post-training requires --model and --tasks")
-    rows = [json.loads(line) for line in args.tasks.read_text().splitlines() if line.strip()]
     if args.route8:
-        if not args.adapter or not args.images or not args.out:
+        if not all((args.adapter, args.images, args.out)):
             raise ValueError("--route8 requires --adapter, --images and --out")
         return route8.run(cfg["muse_route8"], args.model, args.adapter, rows, args.images, args.out)
+    return _qwen_plan(args, cfg, rows)
+
+
+def _qwen_plan(args, cfg, rows):
     if args.adapter or args.images:
         raise ValueError("--adapter and --images are for --route8 only")
     preset = cfg["qwen4_lora"]
@@ -194,9 +212,11 @@ def main(argv=None) -> int:
     mode.add_argument("--generation-history", type=Path, help="JSON array of completed runs, oldest first")
     mode.add_argument("--qwen4", choices=qwen.MODES, help="plan three effort pools and optionally initialize LoRA")
     mode.add_argument("--route8", action="store_true", help="calibrate Muse LoRA and verify image routing")
+    mode.add_argument("--kernel-gspo", type=Path, metavar="HELDOUT.jsonl",
+                      help="preflight kernel task splits and plan bare/+KB LoRA updates")
     p.add_argument("--config", type=Path, help="Gen-7 YAML pipeline")
     p.add_argument("--model", type=Path, help="local original checkpoint")
-    p.add_argument("--tasks", type=Path, help="Qwen task records or Muse non-tool text JSONL")
+    p.add_argument("--tasks", type=Path, help="training JSONL (kernel: task_id, name, baseline_code, license, kb)")
     p.add_argument("--adapter", type=Path, help="local text RL LoRA for Muse")
     p.add_argument("--images", type=Path, nargs=3, help="held-out image paths")
     p.add_argument("--out", type=Path, help="new adapter directory")

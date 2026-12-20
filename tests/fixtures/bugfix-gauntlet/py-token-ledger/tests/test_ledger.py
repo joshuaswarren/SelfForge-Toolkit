@@ -31,13 +31,13 @@ class WindowTests(unittest.TestCase):
 
 class LedgerTests(unittest.TestCase):
     def test_ledger_debits_only_live(self):
-        ledger = TokenLedger(1.0)
-        ledger.grant(0.0)
-        ledger.grant(0.5)
+        l = TokenLedger(1.0)
+        l.grant(0.0)
+        l.grant(0.5)
         # At t=1.0 the t=0 token expired: only 1 live, so a 2-token
         # debit takes 1.
-        self.assertEqual(ledger.debit(1.0, 2), 1)
-        self.assertEqual(ledger.live(1.0), 0)
+        self.assertEqual(l.debit(1.0, 2), 1)
+        self.assertEqual(l.live(1.0), 0)
 
     def test_summarize(self):
         self.assertIn("1 live / 2 debited", summarize(1, 2, 1.0))

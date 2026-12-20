@@ -8,6 +8,7 @@ the reflect path (avoids off-policy collapse).
 ## Modules
 
 - `scripts/gated_erl.py` — gate, experience record, `L_distill` on `x → y2`
+  (Gen-8 state-guided repair additions: [gated-erl-gen8.md](gated-erl-gen8.md))
 - `scripts/gen7_recipe.py` — `rlvr_erl_step` on top of `gen5_recipe.rl_step`
 
 ## Experience tuple

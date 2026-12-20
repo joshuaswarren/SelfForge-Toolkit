@@ -391,3 +391,15 @@ def test_upload_requires_repo(tmp_path):
                         upload_cmd=None)
     with pytest.raises(SystemExit):
         gp.main(_argv(d))
+
+
+def test_plan_promotes_winning_gguf_and_mlx_to_flagship_repo(tmp_path):
+    steps = gp.build_plan(
+        _args(tmp_path, upload=True, gguf=True, mlx=True,
+              promote_flagship=True, flagship_repo=gp.DEFAULT_FLAGSHIP_REPO)
+    )
+    promo = next(s for s in steps if s["name"] == "promote_flagship")
+    assert "promote_flagship.py" in promo["cmd"]
+    assert "joshuaswarren/SelfForge-35B" in promo["cmd"]
+    assert "--local-file" in promo["cmd"]
+    assert "--local-mlx-dir" in promo["cmd"]

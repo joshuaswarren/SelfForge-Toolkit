@@ -84,6 +84,8 @@ def validate_config(cfg: dict, failures: list[str]) -> None:
     spec = cfg.get("dflash2_speculator") or {}
     check(spec.get("verifier") == "${verifier_out}" or spec.get("verifier") == cfg.get("verifier_out"),
           "dflash2 verifier resolves to the gated soup output", failures)
+    check(cfg.get("flagship_repo") == "joshuaswarren/SelfForge-35B",
+          "flagship_repo targets joshuaswarren/SelfForge-35B", failures)
 
 
 def smoke_moe_combine(failures: list[str]) -> None:

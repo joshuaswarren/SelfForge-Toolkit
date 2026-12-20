@@ -9,8 +9,11 @@
 schema: selfforge-gen7-pipeline/1
 seed: 14189
 
-# The souped verifier Gen-7 produces and the DFlash2 draft distills from.
+# The souped BF16 verifier Gen-7 produces and the DFlash2 draft distills from.
 verifier_out: joshuaswarren/SelfForge-35B-Gen7
+# Flagship HF repo where winning Gen-7+ GGUF, LoRA GGUF, and MLX release weights
+# MUST be promoted (preserving all prior generation files alongside new weights).
+flagship_repo: joshuaswarren/SelfForge-35B
 
 # Independent post-training recipes. Never apply the Muse pass to Qwen4.
 qwen4_lora:

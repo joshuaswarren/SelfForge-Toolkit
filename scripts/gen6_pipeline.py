@@ -55,6 +55,7 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+DEFAULT_FLAGSHIP_REPO = "joshuaswarren/SelfForge-35B"
 REFUSE = 44
 
 # ------------------------------------------------------------- preflight
@@ -312,6 +313,20 @@ def build_plan(a) -> list[dict]:
                       "cmd": a.upload_cmd or
                              f"hf upload {ctx['repo']} {ctx['work']}/handoff "
                              f"postrun/handoff"})
+        flagship_repo = getattr(a, "flagship_repo", DEFAULT_FLAGSHIP_REPO)
+        promote_flagship = getattr(a, "promote_flagship", False)
+        if promote_flagship and (a.gguf or a.mlx):
+            promo = (f"python3 {HERE}/promote_flagship.py "
+                     f"--flagship-repo {shlex.quote(str(flagship_repo))}")
+            run_name = Path(ctx["run"]).name
+            if a.gguf:
+                promo += (f" --local-file "
+                          f"{shlex.quote(str(ctx['run']))}/{shlex.quote(run_name)}-Q4_K_M.gguf")
+            if a.mlx:
+                promo += (f" --local-mlx-dir {shlex.quote(str(ctx['run']))}/mlx-4bit "
+                          f"--mlx-subdir {shlex.quote(run_name)}-MLX-4bit")
+            steps.append({"name": "promote_flagship", "kind": "exec",
+                          "cmd": promo})
     return steps
 
 
@@ -424,6 +439,13 @@ def main(argv=None) -> int:
     ap.add_argument("--upload", action=argparse.BooleanOptionalAction,
                     default=True)
     ap.add_argument("--upload-cmd", default="")
+    ap.add_argument("--flagship-repo", default=DEFAULT_FLAGSHIP_REPO,
+                    help="flagship HF repo for winning GGUF/LoRA/MLX artifacts "
+                         f"(default: {DEFAULT_FLAGSHIP_REPO})")
+    ap.add_argument("--promote-flagship", action=argparse.BooleanOptionalAction,
+                    default=True,
+                    help="promote winning GGUF/MLX artifacts into --flagship-repo "
+                         "after eval + upload")
     # step overrides
     ap.add_argument("--stage1-cmd", default="")
     ap.add_argument("--stage2-cmd", default="")

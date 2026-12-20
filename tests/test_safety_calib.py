@@ -32,7 +32,7 @@ def test_interleave_reaches_target_share():
     corpus = [f"corpus line {i}" for i in range(100)]
     sl = sc.load_slice(SLICE)
     mixed = sc.interleave(corpus, sl, 0.10)
-    n_slice = sum(1 for l in mixed if l in set(sl))
+    n_slice = sum(1 for ln in mixed if ln in set(sl))
     assert 0.05 <= n_slice / len(mixed) <= 0.35
 
 
@@ -66,7 +66,7 @@ def test_mix_cli_writes_file(tmp_path, capsys):
     assert rc == 0
     sl = set(sc.load_slice(SLICE))
     mixed = out.read_text().splitlines()
-    assert any(l in sl for l in mixed)
+    assert any(ln in sl for ln in mixed)
 
 
 def test_jsonl_row_needs_text(tmp_path):

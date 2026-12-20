@@ -47,7 +47,7 @@ def build_corpus(corpus_paths: list[Path], slice_path: Path,
     """Corpus lines + deterministic safety-slice interleave, then truncate."""
     lines: list[str] = []
     for p in corpus_paths:
-        lines += [l.strip() for l in p.read_text().splitlines() if l.strip()]
+        lines += [ln.strip() for ln in p.read_text().splitlines() if ln.strip()]
     if not lines:
         raise SystemExit("calibration corpus is empty")
     if safety_frac > 0:

@@ -37,7 +37,9 @@ class _RefusalHandler(BaseHTTPRequestHandler):
 
 
 @pytest.fixture()
-def endpoint():
+def endpoint(monkeypatch):
+    # CI runners export HTTP(S)_PROXY: keep loopback traffic off the proxy
+    monkeypatch.setenv("NO_PROXY", "*")
     srv = HTTPServer(("127.0.0.1", 0), _RefusalHandler)
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()

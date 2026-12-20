@@ -334,6 +334,7 @@ def test_mtp_draft_inventory_is_31_tensors():
         "d2_inv", ROOT / "scripts" / "dflash2_speculator_recipe.py")
     try:
         d2 = importlib.util.module_from_spec(spec)
+        sys.modules["d2_inv"] = d2  # dataclass __module__ lookup needs this
         spec.loader.exec_module(d2)
     except ModuleNotFoundError:
         pytest.skip("torch not installed")

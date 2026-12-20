@@ -127,8 +127,8 @@ def check_alloc(rungs: list[tuple[str, dict]], eps: float = EPS) -> dict:
                                "error": "tensor absent from higher-bpw rung"})
     return {"gate": "rco-rung-alloc",
             "rungs": rung_rows,
-            "shared_compared": sum(len(set(l[1]) & set(h[1]))
-                                   for l, h in zip(ordered, ordered[1:])),
+            "shared_compared": sum(len(set(a_[1]) & set(b_[1]))
+                                   for a_, b_ in zip(ordered, ordered[1:])),
             "violations": violations,
             "pass": not violations}
 

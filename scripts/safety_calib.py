@@ -55,7 +55,7 @@ def load_slice(path: Path | str) -> list[str]:
                 raise SystemExit(f"{p}:{ln}: row has no non-empty 'text'")
             out.append(text.strip())
     else:
-        out = [l.strip() for l in p.read_text().splitlines() if l.strip()]
+        out = [ln.strip() for ln in p.read_text().splitlines() if ln.strip()]
     if not out:
         raise SystemExit(f"{p}: slice is empty")
     return out
@@ -108,15 +108,15 @@ def main(argv=None) -> int:
         return 0
     if a.corpus is None or a.out is None:
         ap.error("mix needs --corpus and --out")
-    corpus = [l for l in a.corpus.read_text().splitlines() if l.strip()]
+    corpus = [ln for ln in a.corpus.read_text().splitlines() if ln.strip()]
     mixed = interleave(corpus, load_slice(a.slice), a.frac, a.seed)
     a.out.write_text("\n".join(mixed) + "\n")
     print(json.dumps({"corpus_lines": len(corpus),
                       "slice_entries": len(load_slice(a.slice)),
                       "out_lines": len(mixed),
                       "slice_share": round(
-                          sum(1 for l in mixed
-                              if l in set(load_slice(a.slice))) / len(mixed), 4)}))
+                          sum(1 for ln in mixed
+                              if ln in set(load_slice(a.slice))) / len(mixed), 4)}))
     return 0
 
 

@@ -30,8 +30,14 @@ ODD = {"name": "blk.0.short.weight", "numel": 100, "shape": [10, 10]}
 def test_menu_costs_are_unique_sixteenth_bits():
     for menu in (r.TIER_2, r.TIER_3):
         assert len(set(menu.values())) == len(menu)
-    assert all(32 < b <= 44 for b in r.TIER_2.values())
-    assert all(48 < b <= 72 for b in r.TIER_3.values())
+    # Exact table — every key a real ggml block type llama-quantize parses
+    # (gen_ad_tensor_types.QT is id->ggml_type_name). File-level ftypes like
+    # Q3_K_M are NOT block types and must never reach the menu.
+    from gen_ad_tensor_types import QT
+    ggml_names = set(QT.values())
+    assert r.TIER_2 == {"IQ2_XXS": 33, "IQ2_XS": 37, "IQ2_S": 41, "Q2_K": 42}
+    assert r.TIER_3 == {"IQ3_XXS": 49, "Q3_K": 55}
+    assert all(t in ggml_names for t in r.MENUS[0])
     assert set(r.MENUS[0]) == set(r.TIER_2) | set(r.TIER_3)
 
 
@@ -87,7 +93,7 @@ def test_plan_prefers_sensitive_tensors_at_tight_budgets():
     pytest.importorskip("torch")
     # Just enough budget for the high-sensitivity attention tensor to reach 3-bit
     # while the expert floor-sits — the prior's whole point.
-    plan = r.make_plan([ATTN, EXPERT], 2.2)
+    plan = r.make_plan([ATTN, EXPERT], 2.4)
     att = r.MENUS[0][plan["assignment"][ATTN["name"]]]
     exp = r.MENUS[0][plan["assignment"][EXPERT["name"]]]
     assert att > exp
@@ -97,10 +103,10 @@ def test_plan_tier_restriction_and_scores_override():
     pytest.importorskip("torch")
     plan2 = r.make_plan([ATTN, EXPERT, DOWN], 2.5, tier=2)
     assert set(plan2["assignment"].values()) <= set(r.TIER_2)
-    plan3 = r.make_plan([ATTN, EXPERT, DOWN], 3.5, tier=3)
+    plan3 = r.make_plan([ATTN, EXPERT, DOWN], 3.28, tier=3)
     assert set(plan3["assignment"].values()) <= set(r.TIER_3)
     # A measured score beats the prior: push the expert to the priciest 2-bit type.
-    scored = r.make_plan([ATTN, EXPERT], 2.5,
+    scored = r.make_plan([ATTN, EXPERT], 2.52,
                          scores={EXPERT["name"]: {t: 100.0 * b for t, b in r.TIER_2.items()},
                                  ATTN["name"]: {t: 0.0 for t in r.TIER_2}})
     assert r.MENUS[0][scored["assignment"][EXPERT["name"]]] >= \
@@ -119,18 +125,21 @@ def test_plan_rejects_impossible_budgets():
 
 def test_imatrix_required_flags_iq_types():
     pytest.importorskip("torch")
-    plan = r.make_plan([ATTN, EXPERT, DOWN], 2.2)
+    plan = r.make_plan([ATTN, EXPERT, DOWN], 2.3)
     iq = {n for n, t in plan["assignment"].items() if t in r.IMATRIX_TYPES}
     assert set(plan["imatrix_required"]) == iq
 
 
 def test_tensor_type_lines_match_llama_quantize_format():
     pytest.importorskip("torch")
-    plan = r.make_plan([ATTN, ODD], 2.5)
+    plan = r.make_plan([ATTN, ODD], 2.56)
     lines = r.tensor_type_lines(plan)
     assert f"^{re.escape(ATTN['name'])}$={plan['assignment'][ATTN['name']].lower()}" in lines
     assert f"^{re.escape(ODD['name'])}$=f16" in lines
     assert all(line.startswith("^") and "$=" in line for line in lines)
+    # every emitted type token is a ggml block type llama-quantize accepts
+    from gen_ad_tensor_types import QT
+    assert all(line.split("=")[-1].upper() in set(QT.values()) for line in lines)
 
 
 def test_cli_plan_writes_plan_and_type_file(tmp_path):
@@ -138,7 +147,7 @@ def test_cli_plan_writes_plan_and_type_file(tmp_path):
     m = manifest(tmp_path, [ATTN, EXPERT, NORM])
     plan_json = tmp_path / "plan.json"
     tt = tmp_path / "tt.txt"
-    rc = r.main(["plan", "--manifest", str(m), "--bpw", "2.5",
+    rc = r.main(["plan", "--manifest", str(m), "--bpw", "2.52",
                  "--plan-json", str(plan_json), "--tensor-type-file", str(tt)])
     assert rc == 0
     plan = json.loads(plan_json.read_text())
@@ -149,4 +158,4 @@ def test_cli_plan_writes_plan_and_type_file(tmp_path):
 def test_determinism():
     pytest.importorskip("torch")
     rows = [ATTN, EXPERT, DOWN]
-    assert r.make_plan(rows, 2.8)["assignment"] == r.make_plan(rows, 2.8)["assignment"]
+    assert r.make_plan(rows, 2.9)["assignment"] == r.make_plan(rows, 2.9)["assignment"]

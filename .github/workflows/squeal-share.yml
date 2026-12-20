@@ -48,7 +48,7 @@ jobs:
           fi
           if ! .venv/bin/python -c 'import torch, pyarrow, yaml, torchvision, peft, transformers' 2>/dev/null; then
             .venv/bin/pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.6" torchvision
-            .venv/bin/pip install numpy pytest pyarrow pyyaml ruff==0.14.10 "transformers>=5.27.1" "peft>=0.22"
+            .venv/bin/pip install numpy pytest pyarrow pyyaml ruff==0.14.10 "transformers>=5.27.1" "peft>=0.22" gguf
           fi
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - name: keep build dirs out of squeal's change list

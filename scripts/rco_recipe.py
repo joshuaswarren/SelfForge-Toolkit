@@ -36,8 +36,11 @@ SCHEMA = "selfforge-rco-recipe/1"
 # GGUF destination types and their exact cost in sixteenth-bits per weight
 # (llama.cpp type_size * 128 / block_size). The menu keeps unique costs —
 # the knapsack keys on cost, so two types at one cost is unreachable code.
-TIER_2 = {"IQ2_XXS": 33, "IQ2_XS": 37, "IQ2_S": 40, "Q2_K": 42}
-TIER_3 = {"IQ3_XXS": 49, "IQ3_XS": 53, "IQ3_S": 55, "Q3_K_M": 63, "Q3_K_L": 70}
+TIER_2 = {"IQ2_XXS": 33, "IQ2_XS": 37, "IQ2_S": 41, "Q2_K": 42}
+# Real 3-bit block types only: IQ3_S shares Q3_K's 55 sixteenth-bits and the
+# menu keeps unique costs — Q3_K wins the slot since a static IQ3_S (no
+# imatrix) measures worse than Q3_K.
+TIER_3 = {"IQ3_XXS": 49, "Q3_K": 55}
 MENUS = {2: TIER_2, 3: TIER_3, 0: {**TIER_2, **TIER_3}}   # 0 = both tiers
 
 BLOCK = 256

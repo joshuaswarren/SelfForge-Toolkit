@@ -99,7 +99,7 @@ jobs:
             python3 -m venv .venv
             # Exercise real tiny Qwen4 and Muse adapters without CUDA wheels or pretrained weights.
             .venv/bin/pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.6" torchvision
-            .venv/bin/pip install numpy pytest pyarrow pyyaml ruff==0.14.10 "transformers>=5.27.1" "peft>=0.22"
+            .venv/bin/pip install numpy pytest pyarrow pyyaml ruff==0.14.10 "transformers>=5.27.1" "peft>=0.22" gguf
             # Left unpinned on purpose: tests/test_det_reduce.py runs the
             # kernel through TRITON_INTERPRET=1 on CPU, and tracking the
             # latest Triton is what catches compiler-semantics breaks like

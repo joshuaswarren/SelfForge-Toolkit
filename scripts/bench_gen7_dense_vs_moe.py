@@ -112,7 +112,7 @@ def chat_full(endpoint: str, model: str, prompt: str, *,
         "finish_reason": str(choice.get("finish_reason") or ""),
         "usage": resp.get("usage") or {},
         "timings": resp.get("timings") or {},
-        "elapsed_s": round(elapsed, 3),
+        "elapsed_s": elapsed,
     }
 
 

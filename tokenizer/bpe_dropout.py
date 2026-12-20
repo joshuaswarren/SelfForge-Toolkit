@@ -39,10 +39,18 @@ from pathlib import Path
 def load_merges(path: Path) -> list[tuple[str, str]]:
     """GPT-2 style merges.txt in rank order."""
     merges = []
+    at_start = True
     for ln in path.read_text(encoding="utf-8").splitlines():
         ln = ln.rstrip("\n")
-        if not ln or ln.startswith("#"):
+        if not ln:
             continue
+        # GPT-2 merges.txt opens with a single "#version: ..." header line;
+        # only that line is a comment. Other lines starting with '#' are
+        # real merge pairs (e.g. "# #"), so they must not be skipped.
+        if at_start and ln.startswith("#version:"):
+            at_start = False
+            continue
+        at_start = False
         parts = ln.split(" ")
         if len(parts) != 2:
             raise ValueError(f"{path}: bad merge line {ln!r}")

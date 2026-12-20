@@ -118,6 +118,23 @@ def test_load_merges_roundtrip(tmp_path):
     assert bd.load_merges(f) == [("a", "b"), ("ab", "c")]
 
 
+def test_load_merges_keeps_hash_pairs_and_matches_tokenizer_json(tmp_path):
+    f = tmp_path / "merges.txt"
+    f.write_text("#version: 0.2\n# #\n# ##\na b\n", encoding="utf-8")
+    j = tmp_path / "tok.json"
+    j.write_text(json.dumps({"model": {"type": "BPE", "merges": [
+        ["#", "#"], ["#", "##"], "a b"]}}), encoding="utf-8")
+    want = [("#", "#"), ("#", "##"), ("a", "b")]
+    assert bd.load_merges(f) == want
+    assert bd.load_merges(f) == bd.load_merges_from_tokenizer_json(j)
+    # Only a leading "#version:" line is skipped: a later '#'-led non-pair
+    # line is rejected as malformed instead of silently dropped.
+    f.write_text("# #\n# not a merge\n", encoding="utf-8")
+    import pytest
+    with pytest.raises(ValueError):
+        bd.load_merges(f)
+
+
 def test_load_merges_from_tokenizer_json(tmp_path):
     f = tmp_path / "tok.json"
     f.write_text(json.dumps({"model": {"type": "BPE", "merges": [

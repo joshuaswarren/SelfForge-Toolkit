@@ -25,12 +25,15 @@ Expands SelfForge Gen-7 Stage-1/Stage-2 training data with +30-50+ NEW verified
    16. flash_gqa_nope_softcap            (Muse-Glimmer global NoPE + softcap=20.0)
    17. flash_decode_gqa_fp8_kv           (fused decode T_q=1 GQA over FP8 E4M3 KV cache)
 
-Strict verification gate per task:
+Strict verification gate per task (workbook #203: the bare `speedup > 1.0`
+cut is gone — the matched ABBA speedup must clear an A/A identical-seed
+null jitter floor measured from ref-vs-ref races on the same shapes):
   - parity_ok == True (vs FP32-promoted eager ref)
   - n_spills == 0
   - speedup_vs_ref_impl > 1.0 (strictly beats torch.compile(mode='default'))
   - Full standalone @triton.jit source + compile_stats + do_bench + ABBA timings saved.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -38,9 +41,13 @@ import inspect
 import json
 import math
 import os
+import sys
 import time
 import traceback
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import winners_curse as wc
 
 import torch
 import torch.nn.functional as F
@@ -69,8 +76,33 @@ def gpu_meta() -> dict:
     }
 
 
+AA_NULL_REPS = 6  # identical-config ref-vs-ref races for sigma_null
+AA_NULL_K = 2.0  # floor = 1 + k * sigma_null
+
+
 def bench_ms(fn, warmup: int = 15, rep: int = 60) -> float:
     return float(triton.testing.do_bench(fn, warmup=warmup, rep=rep))
+
+
+def aa_null_floor(fn, seed: int = 0) -> dict:
+    """A/A identical-seed null: race `fn` against ITSELF, ABBA, AA_NULL_REPS times.
+
+    The ratios scatter around 1.0 with no real effect; their spread is the
+    timing noise this host/shape produces by pure chance, and the promotion
+    floor is 1 + k * sigma_null. A candidate only "wins" if its matched ABBA
+    speedup beats what ref-vs-ref noise alone produces.
+    """
+    torch.manual_seed(seed)
+    pairs = [abba_ms(fn, fn) for _ in range(AA_NULL_REPS)]
+    ratios = wc.aa_jitter_ratios(pairs)
+    sigma = wc.sigma_null(ratios)
+    return {
+        "ratios": [round(r, 6) for r in ratios],
+        "sigma_null": round(sigma, 6),
+        "floor": round(1.0 + wc.aa_noise_floor(sigma, AA_NULL_K), 6),
+        "reps": AA_NULL_REPS,
+        "seed": seed,
+    }
 
 
 def abba_ms(fn_ref, fn_opt, warmup: int = 8, reps: int = 21) -> tuple[float, float]:
@@ -114,7 +146,9 @@ def compile_stats(compiled) -> dict:
     }
 
 
-def parity_check(out: torch.Tensor, ref: torch.Tensor, atol: float, rtol: float = 1e-2) -> dict:
+def parity_check(
+    out: torch.Tensor, ref: torch.Tensor, atol: float, rtol: float = 1e-2
+) -> dict:
     out_f, ref_f = out.float(), ref.float()
     diff = (out_f - ref_f).abs()
     finite = bool(torch.isfinite(out_f).all().item())
@@ -131,7 +165,9 @@ def parity_check(out: torch.Tensor, ref: torch.Tensor, atol: float, rtol: float 
 def safe_compile(fn):
     try:
         torch._dynamo.reset()
-        return torch.compile(fn, mode="default", dynamic=False), "torch.compile(mode='default')"
+        return torch.compile(
+            fn, mode="default", dynamic=False
+        ), "torch.compile(mode='default')"
     except Exception as err:  # noqa: BLE001
         return fn, f"compile_failed_fallback_eager:{err!r}"
 
@@ -170,13 +206,15 @@ def record_autotuned(
                 cs = comp_fn() or {}
                 spills = cs.get("n_spills")
                 ms = bench_ms(run_fn, warmup=8, rep=40)
-                sweep_log.append({
-                    "cfg": cfg,
-                    "ms": round(ms, 5),
-                    "parity_ok": bool(par.get("ok")),
-                    "n_spills": spills,
-                    "n_regs": cs.get("n_regs"),
-                })
+                sweep_log.append(
+                    {
+                        "cfg": cfg,
+                        "ms": round(ms, 5),
+                        "parity_ok": bool(par.get("ok")),
+                        "n_spills": spills,
+                        "n_regs": cs.get("n_regs"),
+                    }
+                )
                 if par.get("ok") and (spills is None or spills == 0):
                     if best is None or ms < best[0]:
                         best = (ms, cfg, run_fn, par, cs)
@@ -184,19 +222,21 @@ def record_autotuned(
                 sweep_log.append({"cfg": cfg, "error": repr(err)})
 
         if best is None:
-            results.append({
-                "schema": "selfforge-rsi3-verified-trace/6",
-                "task_id": task_id,
-                "family": family,
-                "op": op,
-                "shape": shape,
-                "dtype": dtype,
-                "target_arch": meta["sm"],
-                "gpu": meta["device_name"],
-                "verified": False,
-                "error": "no_parity_ok_zero_spill_candidate",
-                "sweep": sweep_log,
-            })
+            results.append(
+                {
+                    "schema": "selfforge-rsi3-verified-trace/6",
+                    "task_id": task_id,
+                    "family": family,
+                    "op": op,
+                    "shape": shape,
+                    "dtype": dtype,
+                    "target_arch": meta["sm"],
+                    "gpu": meta["device_name"],
+                    "verified": False,
+                    "error": "no_parity_ok_zero_spill_candidate",
+                    "sweep": sweep_log,
+                }
+            )
             print(f"SKIP {task_id} (no valid 0-spill candidate)", flush=True)
             return
 
@@ -206,14 +246,20 @@ def record_autotuned(
         sp_ref = ref_ms / max(opt_ms, 1e-9)
         sp_abba = abba_ref_ms / max(abba_opt_ms, 1e-9)
         sp_eager = eager_ms / max(opt_ms, 1e-9)
+        # Winner's-curse gate (#203): the matched ABBA speedup must clear the
+        # A/A null jitter floor measured from ref-vs-ref races, not just 1.0.
+        null = aa_null_floor(compiled_ref)
+        aa_floor = null["floor"]
         verified = (
             bool(win_par.get("ok"))
             and (win_cs.get("n_spills") == 0)
-            and sp_ref > 1.0
+            and sp_abba > aa_floor
         )
         rec = {
             "schema": "selfforge-rsi3-verified-trace/6",
-            "trace_id": hashlib.sha256(f"{task_id}:{meta['sm']}:r6".encode()).hexdigest()[:16],
+            "trace_id": hashlib.sha256(
+                f"{task_id}:{meta['sm']}:r6".encode()
+            ).hexdigest()[:16],
             "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "task_id": task_id,
             "family": family,
@@ -238,7 +284,10 @@ def record_autotuned(
                 "abba_ref_impl_ms": round(abba_ref_ms, 6),
                 "abba_opt_ms": round(abba_opt_ms, 6),
                 "abba_speedup_vs_ref_impl": round(sp_abba, 4),
+                "aa_null": null,
+                "aa_floor_clearance": round(sp_abba - aa_floor, 6),
             },
+            "trial_count_n": len(results) + 1,
             "speedup_vs_ref_impl": round(sp_ref, 4),
             "speedup_vs_eager": round(sp_eager, 4),
             "parity": win_par,
@@ -248,24 +297,27 @@ def record_autotuned(
         results.append(rec)
         print(
             f"{'PASS' if verified else 'MISS'} [{family}] {task_id}: vs_compile={sp_ref:.3f}x "
-            f"(abba={sp_abba:.3f}x) vs_eager={sp_eager:.3f}x regs={win_cs.get('n_regs')} "
-            f"spills={win_cs.get('n_spills')} cfg={win_cfg}",
+            f"(abba={sp_abba:.3f}x > aa_floor={aa_floor:.3f}) vs_eager={sp_eager:.3f}x "
+            f"regs={win_cs.get('n_regs')} spills={win_cs.get('n_spills')} cfg={win_cfg} "
+            f"n={len(results) + 1}",
             flush=True,
         )
     except Exception as err:  # noqa: BLE001
-        results.append({
-            "schema": "selfforge-rsi3-verified-trace/6",
-            "task_id": task_id,
-            "family": family,
-            "op": op,
-            "shape": shape,
-            "dtype": dtype,
-            "target_arch": meta["sm"],
-            "gpu": meta["device_name"],
-            "verified": False,
-            "error": repr(err),
-            "trace": traceback.format_exc()[-900:],
-        })
+        results.append(
+            {
+                "schema": "selfforge-rsi3-verified-trace/6",
+                "task_id": task_id,
+                "family": family,
+                "op": op,
+                "shape": shape,
+                "dtype": dtype,
+                "target_arch": meta["sm"],
+                "gpu": meta["device_name"],
+                "verified": False,
+                "error": repr(err),
+                "trace": traceback.format_exc()[-900:],
+            }
+        )
         print(f"ERR  [{family}] {task_id}: {err!r}", flush=True)
 
 
@@ -273,11 +325,17 @@ def record_autotuned(
 # FAMILY A: MoE Routing & Token Dispatch
 # ==============================================================================
 
+
 @triton.jit
 def _moe_topk_sigmoid_bias_k(
-    LOGITS, BIAS, WEIGHTS, INDICES,
+    LOGITS,
+    BIAS,
+    WEIGHTS,
+    INDICES,
     stride_n,
-    E: tl.constexpr, K: tl.constexpr, BLOCK_E: tl.constexpr,
+    E: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK_E: tl.constexpr,
     ROUTE_SCALE,
 ):
     row = tl.program_id(0)
@@ -303,8 +361,12 @@ def _moe_topk_sigmoid_bias_k(
 
 def run_moe_sigmoid_bias(results, meta):
     for N, E, K in [
-        (256, 64, 4), (512, 64, 8), (512, 128, 4),
-        (1024, 128, 8), (1024, 256, 8), (2048, 256, 8),
+        (256, 64, 4),
+        (512, 64, 8),
+        (512, 128, 4),
+        (1024, 128, 8),
+        (1024, 256, 8),
+        (2048, 256, 8),
     ]:
         logits = torch.randn(N, E, device="cuda", dtype=torch.bfloat16)
         bias = torch.randn(E, device="cuda", dtype=torch.float32) * 0.2
@@ -322,39 +384,104 @@ def run_moe_sigmoid_bias(results, meta):
         be = triton.next_power_of_2(E)
         cands = []
         for nw in [2, 4, 8]:
-            def _mk(w_=nw, n_=N, e_=E, k_=K, b_=be, lg=logits, bi=bias, wo=w_out, io=i_out, rs=rscale):
+
+            def _mk(
+                w_=nw,
+                n_=N,
+                e_=E,
+                k_=K,
+                b_=be,
+                lg=logits,
+                bi=bias,
+                wo=w_out,
+                io=i_out,
+                rs=rscale,
+            ):
                 def run():
-                    _moe_topk_sigmoid_bias_k[(n_,)](lg, bi, wo, io, e_, E=e_, K=k_, BLOCK_E=b_, ROUTE_SCALE=rs, num_warps=w_)
+                    _moe_topk_sigmoid_bias_k[(n_,)](
+                        lg,
+                        bi,
+                        wo,
+                        io,
+                        e_,
+                        E=e_,
+                        K=k_,
+                        BLOCK_E=b_,
+                        ROUTE_SCALE=rs,
+                        num_warps=w_,
+                    )
                     return wo, io
+
                 def comp():
-                    return compile_stats(_moe_topk_sigmoid_bias_k[(n_,)](lg, bi, wo, io, e_, E=e_, K=k_, BLOCK_E=b_, ROUTE_SCALE=rs, num_warps=w_))
+                    return compile_stats(
+                        _moe_topk_sigmoid_bias_k[(n_,)](
+                            lg,
+                            bi,
+                            wo,
+                            io,
+                            e_,
+                            E=e_,
+                            K=k_,
+                            BLOCK_E=b_,
+                            ROUTE_SCALE=rs,
+                            num_warps=w_,
+                        )
+                    )
+
                 return {"BLOCK_E": b_, "num_warps": w_}, run, comp
+
             cands.append(_mk())
 
         def verify_fn(o, r):
             # Tie-free continuous floats: verify weights match closely and index sets match
             pw = parity_check(o[0], r[0], atol=1e-3, rtol=1e-3)
-            idx_match = float((o[1].sort(dim=-1).values == r[1].sort(dim=-1).values).float().mean().item())
-            return {"ok": pw["ok"] and idx_match > 0.999, "w_max_err": pw["max_abs_err"], "idx_set_match": round(idx_match, 6)}
+            idx_match = float(
+                (o[1].sort(dim=-1).values == r[1].sort(dim=-1).values)
+                .float()
+                .mean()
+                .item()
+            )
+            return {
+                "ok": pw["ok"] and idx_match > 0.999,
+                "w_max_err": pw["max_abs_err"],
+                "idx_set_match": round(idx_match, 6),
+            }
 
         record_autotuned(
-            results, meta, f"r6_moe_sigmoid_bias_n{N}_e{E}_k{K}", "moe_routing",
-            "moe_topk_sigmoid_bias_router", {"N": N, "E": E, "K": K}, "bfloat16->fp32",
-            ref_fn, cands, verify_fn, get_src(ref_fn), get_src(_moe_topk_sigmoid_bias_k),
+            results,
+            meta,
+            f"r6_moe_sigmoid_bias_n{N}_e{E}_k{K}",
+            "moe_routing",
+            "moe_topk_sigmoid_bias_router",
+            {"N": N, "E": E, "K": K},
+            "bfloat16->fp32",
+            ref_fn,
+            cands,
+            verify_fn,
+            get_src(ref_fn),
+            get_src(_moe_topk_sigmoid_bias_k),
         )
 
 
 @triton.jit
 def _moe_topk_temp_zloss_k(
-    LOGITS, WEIGHTS, INDICES, ZLOSS,
+    LOGITS,
+    WEIGHTS,
+    INDICES,
+    ZLOSS,
     stride_n,
-    E: tl.constexpr, K: tl.constexpr, BLOCK_E: tl.constexpr,
+    E: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK_E: tl.constexpr,
     INV_TEMP,
 ):
     row = tl.program_id(0)
     offs = tl.arange(0, BLOCK_E)
     mask = offs < E
-    x = tl.load(LOGITS + row * stride_n + offs, mask=mask, other=-1e9).to(tl.float32) * INV_TEMP
+    x = (
+        tl.load(LOGITS + row * stride_n + offs, mask=mask, other=-1e9).to(tl.float32)
+        * INV_TEMP
+    )
     m = tl.max(x, axis=0)
     ex = tl.where(mask, tl.exp(x - m), 0.0)
     s = tl.sum(ex, axis=0)
@@ -377,8 +504,11 @@ def _moe_topk_temp_zloss_k(
 
 def run_moe_temp_zloss(results, meta):
     for N, E, K in [
-        (512, 64, 4), (1024, 64, 8), (1024, 128, 8),
-        (2048, 128, 8), (1024, 256, 4),
+        (512, 64, 4),
+        (1024, 64, 8),
+        (1024, 128, 8),
+        (2048, 128, 8),
+        (1024, 256, 4),
     ]:
         logits = torch.randn(N, E, device="cuda", dtype=torch.bfloat16)
         w_out = torch.empty(N, K, device="cuda", dtype=torch.float32)
@@ -397,34 +527,97 @@ def run_moe_temp_zloss(results, meta):
         be = triton.next_power_of_2(E)
         cands = []
         for nw in [2, 4, 8]:
-            def _mk(w_=nw, n_=N, e_=E, k_=K, b_=be, lg=logits, wo=w_out, io=i_out, zo=z_out, it=inv_t):
+
+            def _mk(
+                w_=nw,
+                n_=N,
+                e_=E,
+                k_=K,
+                b_=be,
+                lg=logits,
+                wo=w_out,
+                io=i_out,
+                zo=z_out,
+                it=inv_t,
+            ):
                 def run():
-                    _moe_topk_temp_zloss_k[(n_,)](lg, wo, io, zo, e_, E=e_, K=k_, BLOCK_E=b_, INV_TEMP=it, num_warps=w_)
+                    _moe_topk_temp_zloss_k[(n_,)](
+                        lg,
+                        wo,
+                        io,
+                        zo,
+                        e_,
+                        E=e_,
+                        K=k_,
+                        BLOCK_E=b_,
+                        INV_TEMP=it,
+                        num_warps=w_,
+                    )
                     return wo, io, zo
+
                 def comp():
-                    return compile_stats(_moe_topk_temp_zloss_k[(n_,)](lg, wo, io, zo, e_, E=e_, K=k_, BLOCK_E=b_, INV_TEMP=it, num_warps=w_))
+                    return compile_stats(
+                        _moe_topk_temp_zloss_k[(n_,)](
+                            lg,
+                            wo,
+                            io,
+                            zo,
+                            e_,
+                            E=e_,
+                            K=k_,
+                            BLOCK_E=b_,
+                            INV_TEMP=it,
+                            num_warps=w_,
+                        )
+                    )
+
                 return {"BLOCK_E": b_, "num_warps": w_}, run, comp
+
             cands.append(_mk())
 
         def verify_fn(o, r):
             pw = parity_check(o[0], r[0], atol=1e-3, rtol=1e-3)
             pz = parity_check(o[2], r[2], atol=2e-3, rtol=1e-3)
-            idx_match = float((o[1].sort(dim=-1).values == r[1].sort(dim=-1).values).float().mean().item())
-            return {"ok": pw["ok"] and pz["ok"] and idx_match > 0.999, "w_max_err": pw["max_abs_err"], "z_max_err": pz["max_abs_err"], "idx_set_match": round(idx_match, 6)}
+            idx_match = float(
+                (o[1].sort(dim=-1).values == r[1].sort(dim=-1).values)
+                .float()
+                .mean()
+                .item()
+            )
+            return {
+                "ok": pw["ok"] and pz["ok"] and idx_match > 0.999,
+                "w_max_err": pw["max_abs_err"],
+                "z_max_err": pz["max_abs_err"],
+                "idx_set_match": round(idx_match, 6),
+            }
 
         record_autotuned(
-            results, meta, f"r6_moe_temp_zloss_n{N}_e{E}_k{K}", "moe_routing",
-            "moe_topk_temp_zloss_router", {"N": N, "E": E, "K": K, "temp": 0.85}, "bfloat16->fp32",
-            ref_fn, cands, verify_fn, get_src(ref_fn), get_src(_moe_topk_temp_zloss_k),
+            results,
+            meta,
+            f"r6_moe_temp_zloss_n{N}_e{E}_k{K}",
+            "moe_routing",
+            "moe_topk_temp_zloss_router",
+            {"N": N, "E": E, "K": K, "temp": 0.85},
+            "bfloat16->fp32",
+            ref_fn,
+            cands,
+            verify_fn,
+            get_src(ref_fn),
+            get_src(_moe_topk_temp_zloss_k),
         )
 
 
 @triton.jit
 def _moe_group_limited_k(
-    LOGITS, WEIGHTS, INDICES,
+    LOGITS,
+    WEIGHTS,
+    INDICES,
     stride_n,
-    E: tl.constexpr, G: tl.constexpr, EG: tl.constexpr,
-    G_SEL: tl.constexpr, K: tl.constexpr,
+    E: tl.constexpr,
+    G: tl.constexpr,
+    EG: tl.constexpr,
+    G_SEL: tl.constexpr,
+    K: tl.constexpr,
 ):
     row = tl.program_id(0)
     offs = tl.arange(0, E)
@@ -448,7 +641,10 @@ def _moe_group_limited_k(
         gw = tl.where(g_offs == g_idx, -1e9, gw)
 
     e_gid = offs // EG
-    in_sel = tl.sum(tl.where(e_gid[:, None] == g_offs[None, :], g_mask[None, :], 0), axis=1) > 0
+    in_sel = (
+        tl.sum(tl.where(e_gid[:, None] == g_offs[None, :], g_mask[None, :], 0), axis=1)
+        > 0
+    )
     work = tl.where(in_sel, scores, -1.0)
     raw_w = tl.zeros([K], dtype=tl.float32)
     w_sum = 0.0
@@ -477,42 +673,102 @@ def run_moe_group_limited(results, meta):
 
         def ref_fn(lg=logits, g_=G, eg_=eg, gs=G_SEL, k_=K):
             sc = torch.sigmoid(lg.float())
-            g_top2 = torch.topk(sc.view(lg.shape[0], g_, eg_), 2, dim=-1).values.sum(dim=-1)
+            g_top2 = torch.topk(sc.view(lg.shape[0], g_, eg_), 2, dim=-1).values.sum(
+                dim=-1
+            )
             g_idx = torch.topk(g_top2, gs, dim=-1).indices
             g_mask = torch.zeros_like(g_top2, dtype=torch.bool).scatter_(1, g_idx, True)
             e_mask = g_mask.unsqueeze(-1).expand(-1, -1, eg_).reshape(lg.shape[0], -1)
             masked = sc.masked_fill(~e_mask, -1.0)
             _, idx = torch.topk(masked, k_, dim=-1)
             gw = torch.gather(sc, 1, idx)
-            return gw / gw.sum(dim=-1, keepdim=True).clamp_min(1e-20), idx.to(torch.int32)
+            return gw / gw.sum(dim=-1, keepdim=True).clamp_min(1e-20), idx.to(
+                torch.int32
+            )
 
         cands = []
         for nw in [2, 4, 8]:
-            def _mk(w_=nw, n_=N, e_=E, g_=G, eg_=eg, gs=G_SEL, k_=K, lg=logits, wo=w_out, io=i_out):
+
+            def _mk(
+                w_=nw,
+                n_=N,
+                e_=E,
+                g_=G,
+                eg_=eg,
+                gs=G_SEL,
+                k_=K,
+                lg=logits,
+                wo=w_out,
+                io=i_out,
+            ):
                 def run():
-                    _moe_group_limited_k[(n_,)](lg, wo, io, e_, E=e_, G=g_, EG=eg_, G_SEL=gs, K=k_, num_warps=w_)
+                    _moe_group_limited_k[(n_,)](
+                        lg, wo, io, e_, E=e_, G=g_, EG=eg_, G_SEL=gs, K=k_, num_warps=w_
+                    )
                     return wo, io
+
                 def comp():
-                    return compile_stats(_moe_group_limited_k[(n_,)](lg, wo, io, e_, E=e_, G=g_, EG=eg_, G_SEL=gs, K=k_, num_warps=w_))
+                    return compile_stats(
+                        _moe_group_limited_k[(n_,)](
+                            lg,
+                            wo,
+                            io,
+                            e_,
+                            E=e_,
+                            G=g_,
+                            EG=eg_,
+                            G_SEL=gs,
+                            K=k_,
+                            num_warps=w_,
+                        )
+                    )
+
                 return {"num_warps": w_}, run, comp
+
             cands.append(_mk())
 
         def verify_fn(o, r):
             pw = parity_check(o[0], r[0], atol=1e-3, rtol=1e-3)
-            idx_match = float((o[1].sort(dim=-1).values == r[1].sort(dim=-1).values).float().mean().item())
-            return {"ok": pw["ok"] and idx_match > 0.999, "w_max_err": pw["max_abs_err"], "idx_set_match": round(idx_match, 6)}
+            idx_match = float(
+                (o[1].sort(dim=-1).values == r[1].sort(dim=-1).values)
+                .float()
+                .mean()
+                .item()
+            )
+            return {
+                "ok": pw["ok"] and idx_match > 0.999,
+                "w_max_err": pw["max_abs_err"],
+                "idx_set_match": round(idx_match, 6),
+            }
 
         record_autotuned(
-            results, meta, f"r6_moe_group_limited_n{N}_e{E}_g{G}_k{K}", "moe_routing",
-            "moe_topk_group_limited_router", {"N": N, "E": E, "G": G, "G_SEL": G_SEL, "K": K}, "bfloat16->fp32",
-            ref_fn, cands, verify_fn, get_src(ref_fn), get_src(_moe_group_limited_k),
+            results,
+            meta,
+            f"r6_moe_group_limited_n{N}_e{E}_g{G}_k{K}",
+            "moe_routing",
+            "moe_topk_group_limited_router",
+            {"N": N, "E": E, "G": G, "G_SEL": G_SEL, "K": K},
+            "bfloat16->fp32",
+            ref_fn,
+            cands,
+            verify_fn,
+            get_src(ref_fn),
+            get_src(_moe_group_limited_k),
         )
 
 
 @triton.jit
 def _moe_shared_gate_combine_res_k(
-    EXPERT_OUT, WEIGHTS, SHARED_OUT, GATE_LOGIT, RES, OUT,
-    M, K: tl.constexpr, D: tl.constexpr, BLOCK_D: tl.constexpr,
+    EXPERT_OUT,
+    WEIGHTS,
+    SHARED_OUT,
+    GATE_LOGIT,
+    RES,
+    OUT,
+    M,
+    K: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK_D: tl.constexpr,
 ):
     pid_m = tl.program_id(0)
     pid_d = tl.program_id(1)
@@ -523,7 +779,9 @@ def _moe_shared_gate_combine_res_k(
     e_base = EXPERT_OUT + pid_m * K * D
     for k in tl.static_range(K):
         wk = tl.load(w_base + k).to(tl.float32)
-        ek = tl.load(e_base + k * D + offs_d, mask=dm, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        ek = tl.load(
+            e_base + k * D + offs_d, mask=dm, other=0.0, eviction_policy="evict_first"
+        ).to(tl.float32)
         acc += wk * ek
     gl = tl.load(GATE_LOGIT + pid_m).to(tl.float32)
     sg = tl.sigmoid(gl)
@@ -544,24 +802,66 @@ def run_moe_shared_combine(results, meta):
 
         def ref_fn(eo=e_out, ww=w, s_=sh, g_=gl, r_=res):
             comb = (eo.float() * ww[:, :, None]).sum(dim=1)
-            return (comb + torch.sigmoid(g_.float())[:, None] * s_.float() + r_.float()).to(torch.bfloat16)
+            return (
+                comb + torch.sigmoid(g_.float())[:, None] * s_.float() + r_.float()
+            ).to(torch.bfloat16)
 
         cands = []
         for bd, nw in [(256, 4), (512, 4), (512, 8), (1024, 8)]:
-            def _mk(b=bd, w_=nw, m_=M, k_=K, d_=D, eo=e_out, ww=w, s_=sh, g_=gl, r_=res, o_=out):
+
+            def _mk(
+                b=bd,
+                w_=nw,
+                m_=M,
+                k_=K,
+                d_=D,
+                eo=e_out,
+                ww=w,
+                s_=sh,
+                g_=gl,
+                r_=res,
+                o_=out,
+            ):
                 def run():
-                    _moe_shared_gate_combine_res_k[(m_, triton.cdiv(d_, b))](eo, ww, s_, g_, r_, o_, m_, K=k_, D=d_, BLOCK_D=b, num_warps=w_)
+                    _moe_shared_gate_combine_res_k[(m_, triton.cdiv(d_, b))](
+                        eo, ww, s_, g_, r_, o_, m_, K=k_, D=d_, BLOCK_D=b, num_warps=w_
+                    )
                     return o_
+
                 def comp():
-                    return compile_stats(_moe_shared_gate_combine_res_k[(m_, triton.cdiv(d_, b))](eo, ww, s_, g_, r_, o_, m_, K=k_, D=d_, BLOCK_D=b, num_warps=w_))
+                    return compile_stats(
+                        _moe_shared_gate_combine_res_k[(m_, triton.cdiv(d_, b))](
+                            eo,
+                            ww,
+                            s_,
+                            g_,
+                            r_,
+                            o_,
+                            m_,
+                            K=k_,
+                            D=d_,
+                            BLOCK_D=b,
+                            num_warps=w_,
+                        )
+                    )
+
                 return {"BLOCK_D": b, "num_warps": w_}, run, comp
+
             cands.append(_mk())
 
         record_autotuned(
-            results, meta, f"r6_moe_shared_combine_m{M}_k{K}_d{D}", "moe_routing",
-            "moe_shared_gate_combine_res", {"M": M, "K": K, "D": D}, "bfloat16",
-            ref_fn, cands, lambda o, r: parity_check(o, r, atol=0.05, rtol=0.03),
-            get_src(ref_fn), get_src(_moe_shared_gate_combine_res_k),
+            results,
+            meta,
+            f"r6_moe_shared_combine_m{M}_k{K}_d{D}",
+            "moe_routing",
+            "moe_shared_gate_combine_res",
+            {"M": M, "K": K, "D": D},
+            "bfloat16",
+            ref_fn,
+            cands,
+            lambda o, r: parity_check(o, r, atol=0.05, rtol=0.03),
+            get_src(ref_fn),
+            get_src(_moe_shared_gate_combine_res_k),
         )
 
 
@@ -569,16 +869,35 @@ def run_moe_shared_combine(results, meta):
 # FAMILY B: Gated DeltaNet (GDN) Recurrence & SSM Ops
 # ==============================================================================
 
+
 @triton.jit
 def _gdn_recurrence_dv_tiled_k(
-    Q, K, V, G, BETA, OUT,
-    B, H, T,
-    DK: tl.constexpr, DV: tl.constexpr, BLOCK_DV: tl.constexpr,
-    stride_qb, stride_qh, stride_qt,
-    stride_kb, stride_kh, stride_kt,
-    stride_vb, stride_vh, stride_vt,
-    stride_gb, stride_gh,
-    stride_ob, stride_oh, stride_ot,
+    Q,
+    K,
+    V,
+    G,
+    BETA,
+    OUT,
+    B,
+    H,
+    T,
+    DK: tl.constexpr,
+    DV: tl.constexpr,
+    BLOCK_DV: tl.constexpr,
+    stride_qb,
+    stride_qh,
+    stride_qt,
+    stride_kb,
+    stride_kh,
+    stride_kt,
+    stride_vb,
+    stride_vh,
+    stride_vt,
+    stride_gb,
+    stride_gh,
+    stride_ob,
+    stride_oh,
+    stride_ot,
 ):
     pid_bh = tl.program_id(0)
     pid_dv = tl.program_id(1)
@@ -599,7 +918,9 @@ def _gdn_recurrence_dv_tiled_k(
     for t in range(T):
         qt = tl.load(q_base + t * stride_qt + offs_dk).to(tl.float32)
         kt = tl.load(k_base + t * stride_kt + offs_dk).to(tl.float32)
-        vt = tl.load(v_base + t * stride_vt + offs_dv, mask=dm, other=0.0).to(tl.float32)
+        vt = tl.load(v_base + t * stride_vt + offs_dv, mask=dm, other=0.0).to(
+            tl.float32
+        )
         gt = tl.exp(tl.load(g_base + t).to(tl.float32))
         bt = tl.load(bt_base + t).to(tl.float32)
 
@@ -613,12 +934,20 @@ def _gdn_recurrence_dv_tiled_k(
 
 def run_gdn_recurrence(results, meta):
     for B, H, T, D in [
-        (2, 8, 32, 32), (2, 8, 64, 32), (4, 8, 64, 32),
-        (1, 16, 64, 64), (2, 8, 64, 64), (2, 16, 128, 32),
+        (2, 8, 32, 32),
+        (2, 8, 64, 32),
+        (4, 8, 64, 32),
+        (1, 16, 64, 64),
+        (2, 8, 64, 64),
+        (2, 16, 128, 32),
         (4, 16, 64, 64),
     ]:
-        q = F.normalize(torch.randn(B, H, T, D, device="cuda", dtype=torch.bfloat16).float(), dim=-1).to(torch.bfloat16)
-        k = F.normalize(torch.randn(B, H, T, D, device="cuda", dtype=torch.bfloat16).float(), dim=-1).to(torch.bfloat16)
+        q = F.normalize(
+            torch.randn(B, H, T, D, device="cuda", dtype=torch.bfloat16).float(), dim=-1
+        ).to(torch.bfloat16)
+        k = F.normalize(
+            torch.randn(B, H, T, D, device="cuda", dtype=torch.bfloat16).float(), dim=-1
+        ).to(torch.bfloat16)
         v = torch.randn(B, H, T, D, device="cuda", dtype=torch.bfloat16)
         g = -F.softplus(torch.randn(B, H, T, device="cuda", dtype=torch.float32)) * 0.25
         beta = torch.sigmoid(torch.randn(B, H, T, device="cuda", dtype=torch.float32))
@@ -626,7 +955,9 @@ def run_gdn_recurrence(results, meta):
 
         def ref_fn(q_=q, k_=k, v_=v, g_=g, b_=beta, t_len=T, d_=D):
             qf, kf, vf = q_.float(), k_.float(), v_.float()
-            s = torch.zeros(q_.shape[0], q_.shape[1], d_, d_, device=q_.device, dtype=torch.float32)
+            s = torch.zeros(
+                q_.shape[0], q_.shape[1], d_, d_, device=q_.device, dtype=torch.float32
+            )
             outs = []
             for t in range(t_len):
                 gt = torch.exp(g_[:, :, t])[:, :, None, None]
@@ -641,46 +972,127 @@ def run_gdn_recurrence(results, meta):
                 outs.append((s * qt.unsqueeze(-1)).sum(dim=-2))
             return torch.stack(outs, dim=2).to(torch.bfloat16)
 
-        tile_cfgs = [(16, 2), (16, 4), (32, 4), (32, 8)] if D == 64 else [(16, 2), (32, 4)]
+        tile_cfgs = (
+            [(16, 2), (16, 4), (32, 4), (32, 8)] if D == 64 else [(16, 2), (32, 4)]
+        )
         cands = []
         for bdv, nw in tile_cfgs:
-            def _mk(bd=bdv, w_=nw, b_=B, h_=H, t_=T, d_=D, q_=q, k_=k, v_=v, g_=g, bt=beta, o_=out):
+
+            def _mk(
+                bd=bdv,
+                w_=nw,
+                b_=B,
+                h_=H,
+                t_=T,
+                d_=D,
+                q_=q,
+                k_=k,
+                v_=v,
+                g_=g,
+                bt=beta,
+                o_=out,
+            ):
                 def run():
                     _gdn_recurrence_dv_tiled_k[(b_ * h_, triton.cdiv(d_, bd))](
-                        q_, k_, v_, g_, bt, o_, b_, h_, t_, DK=d_, DV=d_, BLOCK_DV=bd,
-                        stride_qb=q_.stride(0), stride_qh=q_.stride(1), stride_qt=q_.stride(2),
-                        stride_kb=k_.stride(0), stride_kh=k_.stride(1), stride_kt=k_.stride(2),
-                        stride_vb=v_.stride(0), stride_vh=v_.stride(1), stride_vt=v_.stride(2),
-                        stride_gb=g_.stride(0), stride_gh=g_.stride(1),
-                        stride_ob=o_.stride(0), stride_oh=o_.stride(1), stride_ot=o_.stride(2),
+                        q_,
+                        k_,
+                        v_,
+                        g_,
+                        bt,
+                        o_,
+                        b_,
+                        h_,
+                        t_,
+                        DK=d_,
+                        DV=d_,
+                        BLOCK_DV=bd,
+                        stride_qb=q_.stride(0),
+                        stride_qh=q_.stride(1),
+                        stride_qt=q_.stride(2),
+                        stride_kb=k_.stride(0),
+                        stride_kh=k_.stride(1),
+                        stride_kt=k_.stride(2),
+                        stride_vb=v_.stride(0),
+                        stride_vh=v_.stride(1),
+                        stride_vt=v_.stride(2),
+                        stride_gb=g_.stride(0),
+                        stride_gh=g_.stride(1),
+                        stride_ob=o_.stride(0),
+                        stride_oh=o_.stride(1),
+                        stride_ot=o_.stride(2),
                         num_warps=w_,
                     )
                     return o_
+
                 def comp():
-                    return compile_stats(_gdn_recurrence_dv_tiled_k[(b_ * h_, triton.cdiv(d_, bd))](
-                        q_, k_, v_, g_, bt, o_, b_, h_, t_, DK=d_, DV=d_, BLOCK_DV=bd,
-                        stride_qb=q_.stride(0), stride_qh=q_.stride(1), stride_qt=q_.stride(2),
-                        stride_kb=k_.stride(0), stride_kh=k_.stride(1), stride_kt=k_.stride(2),
-                        stride_vb=v_.stride(0), stride_vh=v_.stride(1), stride_vt=v_.stride(2),
-                        stride_gb=g_.stride(0), stride_gh=g_.stride(1),
-                        stride_ob=o_.stride(0), stride_oh=o_.stride(1), stride_ot=o_.stride(2),
-                        num_warps=w_,
-                    ))
+                    return compile_stats(
+                        _gdn_recurrence_dv_tiled_k[(b_ * h_, triton.cdiv(d_, bd))](
+                            q_,
+                            k_,
+                            v_,
+                            g_,
+                            bt,
+                            o_,
+                            b_,
+                            h_,
+                            t_,
+                            DK=d_,
+                            DV=d_,
+                            BLOCK_DV=bd,
+                            stride_qb=q_.stride(0),
+                            stride_qh=q_.stride(1),
+                            stride_qt=q_.stride(2),
+                            stride_kb=k_.stride(0),
+                            stride_kh=k_.stride(1),
+                            stride_kt=k_.stride(2),
+                            stride_vb=v_.stride(0),
+                            stride_vh=v_.stride(1),
+                            stride_vt=v_.stride(2),
+                            stride_gb=g_.stride(0),
+                            stride_gh=g_.stride(1),
+                            stride_ob=o_.stride(0),
+                            stride_oh=o_.stride(1),
+                            stride_ot=o_.stride(2),
+                            num_warps=w_,
+                        )
+                    )
+
                 return {"BLOCK_DV": bd, "num_warps": w_}, run, comp
+
             cands.append(_mk())
 
         record_autotuned(
-            results, meta, f"r6_gdn_recurrence_b{B}_h{H}_t{T}_d{D}", "gdn_recurrence",
-            "gdn_gated_delta_recurrence", {"B": B, "H": H, "T": T, "D": D}, "bfloat16/fp32_state",
-            ref_fn, cands, lambda o, r: parity_check(o, r, atol=0.04, rtol=0.03),
-            get_src(ref_fn), get_src(_gdn_recurrence_dv_tiled_k),
+            results,
+            meta,
+            f"r6_gdn_recurrence_b{B}_h{H}_t{T}_d{D}",
+            "gdn_recurrence",
+            "gdn_gated_delta_recurrence",
+            {"B": B, "H": H, "T": T, "D": D},
+            "bfloat16/fp32_state",
+            ref_fn,
+            cands,
+            lambda o, r: parity_check(o, r, atol=0.04, rtol=0.03),
+            get_src(ref_fn),
+            get_src(_gdn_recurrence_dv_tiled_k),
         )
 
 
 @triton.jit
 def _gdn_decode_step_fused_k(
-    Q, K, V, A_RAW, B_RAW, A_LOG, DT_BIAS, STATE_IN, STATE_OUT, OUT,
-    H, DK: tl.constexpr, DV: tl.constexpr, BLOCK_DV: tl.constexpr,
+    Q,
+    K,
+    V,
+    A_RAW,
+    B_RAW,
+    A_LOG,
+    DT_BIAS,
+    STATE_IN,
+    STATE_OUT,
+    OUT,
+    H,
+    DK: tl.constexpr,
+    DV: tl.constexpr,
+    BLOCK_DV: tl.constexpr,
 ):
     pid_bh = tl.program_id(0)
     pid_dv = tl.program_id(1)
@@ -714,8 +1126,12 @@ def _gdn_decode_step_fused_k(
 
 def run_gdn_decode_step(results, meta):
     for B, H, D in [(1, 16, 64), (4, 16, 64), (8, 32, 64), (16, 16, 64), (4, 32, 128)]:
-        q = F.normalize(torch.randn(B, H, D, device="cuda", dtype=torch.bfloat16).float(), dim=-1).to(torch.bfloat16)
-        k = F.normalize(torch.randn(B, H, D, device="cuda", dtype=torch.bfloat16).float(), dim=-1).to(torch.bfloat16)
+        q = F.normalize(
+            torch.randn(B, H, D, device="cuda", dtype=torch.bfloat16).float(), dim=-1
+        ).to(torch.bfloat16)
+        k = F.normalize(
+            torch.randn(B, H, D, device="cuda", dtype=torch.bfloat16).float(), dim=-1
+        ).to(torch.bfloat16)
         v = torch.randn(B, H, D, device="cuda", dtype=torch.bfloat16)
         a_raw = torch.randn(B, H, device="cuda", dtype=torch.bfloat16)
         b_raw = torch.randn(B, H, device="cuda", dtype=torch.bfloat16)
@@ -725,8 +1141,12 @@ def run_gdn_decode_step(results, meta):
         st_out = torch.empty_like(st_in)
         out = torch.empty_like(v)
 
-        def ref_fn(q_=q, k_=k, v_=v, ar=a_raw, br=b_raw, al=a_log, dtb=dt_bias, si=st_in):
-            decay = torch.exp(-torch.exp(al)[None, :] * F.softplus(ar.float() + dtb[None, :]))
+        def ref_fn(
+            q_=q, k_=k, v_=v, ar=a_raw, br=b_raw, al=a_log, dtb=dt_bias, si=st_in
+        ):
+            decay = torch.exp(
+                -torch.exp(al)[None, :] * F.softplus(ar.float() + dtb[None, :])
+            )
             beta = torch.sigmoid(br.float())
             s = si * decay[:, :, None, None]
             kf, qf, vf = k_.float(), q_.float(), v_.float()
@@ -739,36 +1159,104 @@ def run_gdn_decode_step(results, meta):
         tile_cfgs = [(8, 2), (16, 4)] if D == 128 else [(16, 2), (16, 4), (32, 4)]
         cands = []
         for bdv, nw in tile_cfgs:
-            def _mk(bd=bdv, w_=nw, b_=B, h_=H, d_=D, q_=q, k_=k, v_=v, ar=a_raw, br=b_raw, al=a_log, dtb=dt_bias, si=st_in, so=st_out, o_=out):
+
+            def _mk(
+                bd=bdv,
+                w_=nw,
+                b_=B,
+                h_=H,
+                d_=D,
+                q_=q,
+                k_=k,
+                v_=v,
+                ar=a_raw,
+                br=b_raw,
+                al=a_log,
+                dtb=dt_bias,
+                si=st_in,
+                so=st_out,
+                o_=out,
+            ):
                 def run():
                     _gdn_decode_step_fused_k[(b_ * h_, triton.cdiv(d_, bd))](
-                        q_, k_, v_, ar, br, al, dtb, si, so, o_, h_, DK=d_, DV=d_, BLOCK_DV=bd, num_warps=w_,
+                        q_,
+                        k_,
+                        v_,
+                        ar,
+                        br,
+                        al,
+                        dtb,
+                        si,
+                        so,
+                        o_,
+                        h_,
+                        DK=d_,
+                        DV=d_,
+                        BLOCK_DV=bd,
+                        num_warps=w_,
                     )
                     return so, o_
+
                 def comp():
-                    return compile_stats(_gdn_decode_step_fused_k[(b_ * h_, triton.cdiv(d_, bd))](
-                        q_, k_, v_, ar, br, al, dtb, si, so, o_, h_, DK=d_, DV=d_, BLOCK_DV=bd, num_warps=w_,
-                    ))
+                    return compile_stats(
+                        _gdn_decode_step_fused_k[(b_ * h_, triton.cdiv(d_, bd))](
+                            q_,
+                            k_,
+                            v_,
+                            ar,
+                            br,
+                            al,
+                            dtb,
+                            si,
+                            so,
+                            o_,
+                            h_,
+                            DK=d_,
+                            DV=d_,
+                            BLOCK_DV=bd,
+                            num_warps=w_,
+                        )
+                    )
+
                 return {"BLOCK_DV": bd, "num_warps": w_}, run, comp
+
             cands.append(_mk())
 
         def verify_fn(o, r):
             ps = parity_check(o[0], r[0], atol=1e-4, rtol=1e-3)
             po = parity_check(o[1], r[1], atol=0.04, rtol=0.03)
-            return {"ok": ps["ok"] and po["ok"], "s_max_err": ps["max_abs_err"], "o_max_err": po["max_abs_err"]}
+            return {
+                "ok": ps["ok"] and po["ok"],
+                "s_max_err": ps["max_abs_err"],
+                "o_max_err": po["max_abs_err"],
+            }
 
         record_autotuned(
-            results, meta, f"r6_gdn_decode_step_b{B}_h{H}_d{D}", "gdn_recurrence",
-            "gdn_decode_step_fused", {"B": B, "H": H, "D": D}, "bfloat16/fp32_state",
-            ref_fn, cands, verify_fn, get_src(ref_fn), get_src(_gdn_decode_step_fused_k),
+            results,
+            meta,
+            f"r6_gdn_decode_step_b{B}_h{H}_d{D}",
+            "gdn_recurrence",
+            "gdn_decode_step_fused",
+            {"B": B, "H": H, "D": D},
+            "bfloat16/fp32_state",
+            ref_fn,
+            cands,
+            verify_fn,
+            get_src(ref_fn),
+            get_src(_gdn_decode_step_fused_k),
         )
 
 
 @triton.jit
 def _gdn_conv1d_silu_k(
-    X, W, OUT,
-    B, T, C,
-    BLOCK_T: tl.constexpr, BLOCK_C: tl.constexpr,
+    X,
+    W,
+    OUT,
+    B,
+    T,
+    C,
+    BLOCK_T: tl.constexpr,
+    BLOCK_C: tl.constexpr,
 ):
     pid_b = tl.program_id(0)
     pid_t = tl.program_id(1)
@@ -782,13 +1270,33 @@ def _gdn_conv1d_silu_k(
     w2 = tl.load(W + c * 4 + 2, mask=cm, other=0.0).to(tl.float32)
     w3 = tl.load(W + c * 4 + 3, mask=cm, other=0.0).to(tl.float32)
     base = pid_b * T * C
-    x0 = tl.load(X + base + (t - 3)[:, None] * C + c[None, :], mask=((t >= 3) & tm)[:, None] & cm[None, :], other=0.0).to(tl.float32)
-    x1 = tl.load(X + base + (t - 2)[:, None] * C + c[None, :], mask=((t >= 2) & tm)[:, None] & cm[None, :], other=0.0).to(tl.float32)
-    x2 = tl.load(X + base + (t - 1)[:, None] * C + c[None, :], mask=((t >= 1) & tm)[:, None] & cm[None, :], other=0.0).to(tl.float32)
-    x3 = tl.load(X + base + t[:, None] * C + c[None, :], mask=tm[:, None] & cm[None, :], other=0.0).to(tl.float32)
+    x0 = tl.load(
+        X + base + (t - 3)[:, None] * C + c[None, :],
+        mask=((t >= 3) & tm)[:, None] & cm[None, :],
+        other=0.0,
+    ).to(tl.float32)
+    x1 = tl.load(
+        X + base + (t - 2)[:, None] * C + c[None, :],
+        mask=((t >= 2) & tm)[:, None] & cm[None, :],
+        other=0.0,
+    ).to(tl.float32)
+    x2 = tl.load(
+        X + base + (t - 1)[:, None] * C + c[None, :],
+        mask=((t >= 1) & tm)[:, None] & cm[None, :],
+        other=0.0,
+    ).to(tl.float32)
+    x3 = tl.load(
+        X + base + t[:, None] * C + c[None, :],
+        mask=tm[:, None] & cm[None, :],
+        other=0.0,
+    ).to(tl.float32)
     y = x0 * w0[None, :] + x1 * w1[None, :] + x2 * w2[None, :] + x3 * w3[None, :]
     y = y * tl.sigmoid(y)
-    tl.store(OUT + base + t[:, None] * C + c[None, :], y.to(OUT.dtype.element_ty), mask=tm[:, None] & cm[None, :])
+    tl.store(
+        OUT + base + t[:, None] * C + c[None, :],
+        y.to(OUT.dtype.element_ty),
+        mask=tm[:, None] & cm[None, :],
+    )
 
 
 def run_gdn_conv1d_silu(results, meta):
@@ -805,21 +1313,48 @@ def run_gdn_conv1d_silu(results, meta):
 
         cands = []
         for bt, bc, nw in [(8, 64, 4), (16, 64, 4), (16, 128, 8), (8, 128, 4)]:
+
             def _mk(bt_=bt, bc_=bc, nw_=nw, b_=B, t_=T, c_=C, x_=x, w_=w, o_=out):
                 grid = (b_, triton.cdiv(t_, bt_), triton.cdiv(c_, bc_))
+
                 def run():
-                    _gdn_conv1d_silu_k[grid](x_, w_, o_, b_, t_, c_, BLOCK_T=bt_, BLOCK_C=bc_, num_warps=nw_)
+                    _gdn_conv1d_silu_k[grid](
+                        x_, w_, o_, b_, t_, c_, BLOCK_T=bt_, BLOCK_C=bc_, num_warps=nw_
+                    )
                     return o_
+
                 def comp():
-                    return compile_stats(_gdn_conv1d_silu_k[grid](x_, w_, o_, b_, t_, c_, BLOCK_T=bt_, BLOCK_C=bc_, num_warps=nw_))
+                    return compile_stats(
+                        _gdn_conv1d_silu_k[grid](
+                            x_,
+                            w_,
+                            o_,
+                            b_,
+                            t_,
+                            c_,
+                            BLOCK_T=bt_,
+                            BLOCK_C=bc_,
+                            num_warps=nw_,
+                        )
+                    )
+
                 return {"BLOCK_T": bt_, "BLOCK_C": bc_, "num_warps": nw_}, run, comp
+
             cands.append(_mk())
 
         record_autotuned(
-            results, meta, f"r6_gdn_conv1d_silu_b{B}_t{T}_c{C}", "gdn_recurrence",
-            "gdn_causal_conv1d_silu", {"B": B, "T": T, "C": C, "k": 4}, "bfloat16",
-            ref_fn, cands, lambda o, r: parity_check(o, r, atol=0.05, rtol=0.03),
-            get_src(ref_fn), get_src(_gdn_conv1d_silu_k),
+            results,
+            meta,
+            f"r6_gdn_conv1d_silu_b{B}_t{T}_c{C}",
+            "gdn_recurrence",
+            "gdn_causal_conv1d_silu",
+            {"B": B, "T": T, "C": C, "k": 4},
+            "bfloat16",
+            ref_fn,
+            cands,
+            lambda o, r: parity_check(o, r, atol=0.05, rtol=0.03),
+            get_src(ref_fn),
+            get_src(_gdn_conv1d_silu_k),
         )
 
 
@@ -851,20 +1386,38 @@ def run_gdn_gated_rmsnorm(results, meta):
 
         cands = []
         for nw in [1, 2, 4]:
+
             def _mk(w_=nw, r_=rows, d_=D, x_=x, z_=z, ww=w, o_=out, e=eps):
                 def run():
-                    _gdn_gated_rmsnorm_silu_k[(r_,)](x_, z_, ww, o_, r_, D=d_, EPS=e, num_warps=w_)
+                    _gdn_gated_rmsnorm_silu_k[(r_,)](
+                        x_, z_, ww, o_, r_, D=d_, EPS=e, num_warps=w_
+                    )
                     return o_
+
                 def comp():
-                    return compile_stats(_gdn_gated_rmsnorm_silu_k[(r_,)](x_, z_, ww, o_, r_, D=d_, EPS=e, num_warps=w_))
+                    return compile_stats(
+                        _gdn_gated_rmsnorm_silu_k[(r_,)](
+                            x_, z_, ww, o_, r_, D=d_, EPS=e, num_warps=w_
+                        )
+                    )
+
                 return {"num_warps": w_}, run, comp
+
             cands.append(_mk())
 
         record_autotuned(
-            results, meta, f"r6_gdn_gated_rmsnorm_m{M}_h{H}_d{D}", "gdn_recurrence",
-            "gdn_gated_rmsnorm_silu", {"M": M, "H": H, "D": D}, "bfloat16",
-            ref_fn, cands, lambda o, r: parity_check(o, r, atol=0.04, rtol=0.03),
-            get_src(ref_fn), get_src(_gdn_gated_rmsnorm_silu_k),
+            results,
+            meta,
+            f"r6_gdn_gated_rmsnorm_m{M}_h{H}_d{D}",
+            "gdn_recurrence",
+            "gdn_gated_rmsnorm_silu",
+            {"M": M, "H": H, "D": D},
+            "bfloat16",
+            ref_fn,
+            cands,
+            lambda o, r: parity_check(o, r, atol=0.04, rtol=0.03),
+            get_src(ref_fn),
+            get_src(_gdn_gated_rmsnorm_silu_k),
         )
 
 
@@ -872,10 +1425,23 @@ def run_gdn_gated_rmsnorm(results, meta):
 # FAMILY C: Fused RMSNorm + RoPE (Interleaved, Partial, Multi-Head, FP8 KV)
 # ==============================================================================
 
+
 @triton.jit
 def _qk_rmsnorm_rope_interleaved_k(
-    Q, K, QW, KW, COS, SIN, Q_OUT, K_OUT,
-    N_TOK, H_Q, H_K, D: tl.constexpr, HALF: tl.constexpr, EPS,
+    Q,
+    K,
+    QW,
+    KW,
+    COS,
+    SIN,
+    Q_OUT,
+    K_OUT,
+    N_TOK,
+    H_Q,
+    H_K,
+    D: tl.constexpr,
+    HALF: tl.constexpr,
+    EPS,
 ):
     pid_t = tl.program_id(0)
     pid_h = tl.program_id(1)
@@ -910,7 +1476,12 @@ def _qk_rmsnorm_rope_interleaved_k(
 
 
 def run_qk_rmsnorm_rope_interleaved(results, meta):
-    for N_TOK, HQ, HK, D in [(512, 16, 4, 128), (1024, 32, 8, 128), (2048, 16, 4, 128), (1024, 16, 4, 256)]:
+    for N_TOK, HQ, HK, D in [
+        (512, 16, 4, 128),
+        (1024, 32, 8, 128),
+        (2048, 16, 4, 128),
+        (1024, 16, 4, 256),
+    ]:
         q = torch.randn(N_TOK, HQ, D, device="cuda", dtype=torch.bfloat16)
         k = torch.randn(N_TOK, HK, D, device="cuda", dtype=torch.bfloat16)
         qw = torch.randn(D, device="cuda", dtype=torch.bfloat16)
@@ -929,38 +1500,125 @@ def run_qk_rmsnorm_rope_interleaved(results, meta):
             cs, sn = c_[:, None, :].float(), s_[:, None, :].float()
             qe, qod = qn[..., 0::2], qn[..., 1::2]
             ke, kod = kn[..., 0::2], kn[..., 1::2]
-            qo_ = torch.stack([qe * cs - qod * sn, qe * sn + qod * cs], dim=-1).flatten(-2).to(torch.bfloat16)
-            ko_ = torch.stack([ke * cs - kod * sn, ke * sn + kod * cs], dim=-1).flatten(-2).to(torch.bfloat16)
+            qo_ = (
+                torch.stack([qe * cs - qod * sn, qe * sn + qod * cs], dim=-1)
+                .flatten(-2)
+                .to(torch.bfloat16)
+            )
+            ko_ = (
+                torch.stack([ke * cs - kod * sn, ke * sn + kod * cs], dim=-1)
+                .flatten(-2)
+                .to(torch.bfloat16)
+            )
             return qo_, ko_
 
         cands = []
         for nw in [1, 2, 4, 8]:
-            def _mk(w_=nw, nt=N_TOK, hq=HQ, hk=HK, d_=D, q_=q, k_=k, qw_=qw, kw_=kw, c_=cos, s_=sin, qout=qo, kout=ko, e=eps):
+
+            def _mk(
+                w_=nw,
+                nt=N_TOK,
+                hq=HQ,
+                hk=HK,
+                d_=D,
+                q_=q,
+                k_=k,
+                qw_=qw,
+                kw_=kw,
+                c_=cos,
+                s_=sin,
+                qout=qo,
+                kout=ko,
+                e=eps,
+            ):
                 def run():
-                    _qk_rmsnorm_rope_interleaved_k[(nt, hq + hk)](q_, k_, qw_, kw_, c_, s_, qout, kout, nt, hq, hk, D=d_, HALF=d_ // 2, EPS=e, num_warps=w_)
+                    _qk_rmsnorm_rope_interleaved_k[(nt, hq + hk)](
+                        q_,
+                        k_,
+                        qw_,
+                        kw_,
+                        c_,
+                        s_,
+                        qout,
+                        kout,
+                        nt,
+                        hq,
+                        hk,
+                        D=d_,
+                        HALF=d_ // 2,
+                        EPS=e,
+                        num_warps=w_,
+                    )
                     return qout, kout
+
                 def comp():
-                    return compile_stats(_qk_rmsnorm_rope_interleaved_k[(nt, hq + hk)](q_, k_, qw_, kw_, c_, s_, qout, kout, nt, hq, hk, D=d_, HALF=d_ // 2, EPS=e, num_warps=w_))
+                    return compile_stats(
+                        _qk_rmsnorm_rope_interleaved_k[(nt, hq + hk)](
+                            q_,
+                            k_,
+                            qw_,
+                            kw_,
+                            c_,
+                            s_,
+                            qout,
+                            kout,
+                            nt,
+                            hq,
+                            hk,
+                            D=d_,
+                            HALF=d_ // 2,
+                            EPS=e,
+                            num_warps=w_,
+                        )
+                    )
+
                 return {"num_warps": w_}, run, comp
+
             cands.append(_mk())
 
         def verify_fn(o, r):
             pq = parity_check(o[0], r[0], atol=0.04, rtol=0.03)
             pk = parity_check(o[1], r[1], atol=0.04, rtol=0.03)
-            return {"ok": pq["ok"] and pk["ok"], "q_max_err": pq["max_abs_err"], "k_max_err": pk["max_abs_err"]}
+            return {
+                "ok": pq["ok"] and pk["ok"],
+                "q_max_err": pq["max_abs_err"],
+                "k_max_err": pk["max_abs_err"],
+            }
 
         record_autotuned(
-            results, meta, f"r6_qk_rmsnorm_rope_interleaved_t{N_TOK}_hq{HQ}_hk{HK}_d{D}", "rmsnorm_rope",
-            "fused_qk_rmsnorm_rope_interleaved", {"N_TOK": N_TOK, "HQ": HQ, "HK": HK, "D": D}, "bfloat16",
-            ref_fn, cands, verify_fn, get_src(ref_fn), get_src(_qk_rmsnorm_rope_interleaved_k),
+            results,
+            meta,
+            f"r6_qk_rmsnorm_rope_interleaved_t{N_TOK}_hq{HQ}_hk{HK}_d{D}",
+            "rmsnorm_rope",
+            "fused_qk_rmsnorm_rope_interleaved",
+            {"N_TOK": N_TOK, "HQ": HQ, "HK": HK, "D": D},
+            "bfloat16",
+            ref_fn,
+            cands,
+            verify_fn,
+            get_src(ref_fn),
+            get_src(_qk_rmsnorm_rope_interleaved_k),
         )
 
 
 @triton.jit
 def _qk_rmsnorm_partial_rope_k(
-    Q, K, QW, KW, COS, SIN, Q_OUT, K_OUT,
-    N_TOK, H_Q, H_K,
-    D: tl.constexpr, ROT: tl.constexpr, HALF_ROT: tl.constexpr, PASS_D: tl.constexpr, EPS,
+    Q,
+    K,
+    QW,
+    KW,
+    COS,
+    SIN,
+    Q_OUT,
+    K_OUT,
+    N_TOK,
+    H_Q,
+    H_K,
+    D: tl.constexpr,
+    ROT: tl.constexpr,
+    HALF_ROT: tl.constexpr,
+    PASS_D: tl.constexpr,
+    EPS,
 ):
     pid_t = tl.program_id(0)
     pid_h = tl.program_id(1)
@@ -1006,7 +1664,12 @@ def _qk_rmsnorm_partial_rope_k(
 
 
 def run_qk_rmsnorm_partial_rope(results, meta):
-    for N_TOK, HQ, HK, D in [(512, 16, 4, 128), (1024, 32, 8, 128), (2048, 32, 8, 128), (1024, 16, 4, 256)]:
+    for N_TOK, HQ, HK, D in [
+        (512, 16, 4, 128),
+        (1024, 32, 8, 128),
+        (2048, 32, 8, 128),
+        (1024, 16, 4, 256),
+    ]:
         rot = D // 2
         q = torch.randn(N_TOK, HQ, D, device="cuda", dtype=torch.bfloat16)
         k = torch.randn(N_TOK, HK, D, device="cuda", dtype=torch.bfloat16)
@@ -1025,37 +1688,134 @@ def run_qk_rmsnorm_partial_rope(results, meta):
             kf = k_.float()
             kn = kf * torch.rsqrt(kf.pow(2).mean(-1, keepdim=True) + e) * kw_.float()
             cs, sn = c_[:, None, :].float(), s_[:, None, :].float()
-            qo_ = torch.cat([qn[..., :hr] * cs - qn[..., hr:r_] * sn, qn[..., :hr] * sn + qn[..., hr:r_] * cs, qn[..., r_:]], dim=-1).to(torch.bfloat16)
-            ko_ = torch.cat([kn[..., :hr] * cs - kn[..., hr:r_] * sn, kn[..., :hr] * sn + kn[..., hr:r_] * cs, kn[..., r_:]], dim=-1).to(torch.bfloat16)
+            qo_ = torch.cat(
+                [
+                    qn[..., :hr] * cs - qn[..., hr:r_] * sn,
+                    qn[..., :hr] * sn + qn[..., hr:r_] * cs,
+                    qn[..., r_:],
+                ],
+                dim=-1,
+            ).to(torch.bfloat16)
+            ko_ = torch.cat(
+                [
+                    kn[..., :hr] * cs - kn[..., hr:r_] * sn,
+                    kn[..., :hr] * sn + kn[..., hr:r_] * cs,
+                    kn[..., r_:],
+                ],
+                dim=-1,
+            ).to(torch.bfloat16)
             return qo_, ko_
 
         cands = []
         for nw in [1, 2, 4]:
-            def _mk(w_=nw, nt=N_TOK, hq=HQ, hk=HK, d_=D, r_=rot, q_=q, k_=k, qw_=qw, kw_=kw, c_=cos, s_=sin, qout=qo, kout=ko, e=eps):
+
+            def _mk(
+                w_=nw,
+                nt=N_TOK,
+                hq=HQ,
+                hk=HK,
+                d_=D,
+                r_=rot,
+                q_=q,
+                k_=k,
+                qw_=qw,
+                kw_=kw,
+                c_=cos,
+                s_=sin,
+                qout=qo,
+                kout=ko,
+                e=eps,
+            ):
                 def run():
-                    _qk_rmsnorm_partial_rope_k[(nt, hq + hk)](q_, k_, qw_, kw_, c_, s_, qout, kout, nt, hq, hk, D=d_, ROT=r_, HALF_ROT=r_ // 2, PASS_D=d_ - r_, EPS=e, num_warps=w_)
+                    _qk_rmsnorm_partial_rope_k[(nt, hq + hk)](
+                        q_,
+                        k_,
+                        qw_,
+                        kw_,
+                        c_,
+                        s_,
+                        qout,
+                        kout,
+                        nt,
+                        hq,
+                        hk,
+                        D=d_,
+                        ROT=r_,
+                        HALF_ROT=r_ // 2,
+                        PASS_D=d_ - r_,
+                        EPS=e,
+                        num_warps=w_,
+                    )
                     return qout, kout
+
                 def comp():
-                    return compile_stats(_qk_rmsnorm_partial_rope_k[(nt, hq + hk)](q_, k_, qw_, kw_, c_, s_, qout, kout, nt, hq, hk, D=d_, ROT=r_, HALF_ROT=r_ // 2, PASS_D=d_ - r_, EPS=e, num_warps=w_))
+                    return compile_stats(
+                        _qk_rmsnorm_partial_rope_k[(nt, hq + hk)](
+                            q_,
+                            k_,
+                            qw_,
+                            kw_,
+                            c_,
+                            s_,
+                            qout,
+                            kout,
+                            nt,
+                            hq,
+                            hk,
+                            D=d_,
+                            ROT=r_,
+                            HALF_ROT=r_ // 2,
+                            PASS_D=d_ - r_,
+                            EPS=e,
+                            num_warps=w_,
+                        )
+                    )
+
                 return {"num_warps": w_}, run, comp
+
             cands.append(_mk())
 
         def verify_fn(o, r):
             pq = parity_check(o[0], r[0], atol=0.04, rtol=0.03)
             pk = parity_check(o[1], r[1], atol=0.04, rtol=0.03)
-            return {"ok": pq["ok"] and pk["ok"], "q_max_err": pq["max_abs_err"], "k_max_err": pk["max_abs_err"]}
+            return {
+                "ok": pq["ok"] and pk["ok"],
+                "q_max_err": pq["max_abs_err"],
+                "k_max_err": pk["max_abs_err"],
+            }
 
         record_autotuned(
-            results, meta, f"r6_qk_rmsnorm_partial_rope_t{N_TOK}_hq{HQ}_hk{HK}_d{D}", "rmsnorm_rope",
-            "fused_qk_rmsnorm_partial_rope", {"N_TOK": N_TOK, "HQ": HQ, "HK": HK, "D": D, "rotary_frac": 0.5}, "bfloat16",
-            ref_fn, cands, verify_fn, get_src(ref_fn), get_src(_qk_rmsnorm_partial_rope_k),
+            results,
+            meta,
+            f"r6_qk_rmsnorm_partial_rope_t{N_TOK}_hq{HQ}_hk{HK}_d{D}",
+            "rmsnorm_rope",
+            "fused_qk_rmsnorm_partial_rope",
+            {"N_TOK": N_TOK, "HQ": HQ, "HK": HK, "D": D, "rotary_frac": 0.5},
+            "bfloat16",
+            ref_fn,
+            cands,
+            verify_fn,
+            get_src(ref_fn),
+            get_src(_qk_rmsnorm_partial_rope_k),
         )
 
 
 @triton.jit
 def _qk_rmsnorm_rope_mt_k(
-    Q, K, QW, KW, COS, SIN, Q_OUT, K_OUT,
-    N_TOK, H_Q, H_K, D: tl.constexpr, HALF: tl.constexpr, EPS,
+    Q,
+    K,
+    QW,
+    KW,
+    COS,
+    SIN,
+    Q_OUT,
+    K_OUT,
+    N_TOK,
+    H_Q,
+    H_K,
+    D: tl.constexpr,
+    HALF: tl.constexpr,
+    EPS,
     BLOCK_T: tl.constexpr,
 ):
     pid_t = tl.program_id(0)
@@ -1064,35 +1824,68 @@ def _qk_rmsnorm_rope_mt_k(
     tm = ts < N_TOK
     offs = tl.arange(0, HALF)
     m2d = tm[:, None]
-    c = tl.load(COS + ts[:, None] * HALF + offs[None, :], mask=m2d, other=0.0).to(tl.float32)
-    s = tl.load(SIN + ts[:, None] * HALF + offs[None, :], mask=m2d, other=0.0).to(tl.float32)
+    c = tl.load(COS + ts[:, None] * HALF + offs[None, :], mask=m2d, other=0.0).to(
+        tl.float32
+    )
+    s = tl.load(SIN + ts[:, None] * HALF + offs[None, :], mask=m2d, other=0.0).to(
+        tl.float32
+    )
     if pid_h < H_Q:
         base = (ts * H_Q + pid_h) * D
-        x0 = tl.load(Q + base[:, None] + offs[None, :], mask=m2d, other=0.0).to(tl.float32)
-        x1 = tl.load(Q + base[:, None] + HALF + offs[None, :], mask=m2d, other=0.0).to(tl.float32)
+        x0 = tl.load(Q + base[:, None] + offs[None, :], mask=m2d, other=0.0).to(
+            tl.float32
+        )
+        x1 = tl.load(Q + base[:, None] + HALF + offs[None, :], mask=m2d, other=0.0).to(
+            tl.float32
+        )
         w0 = tl.load(QW + offs).to(tl.float32)
         w1 = tl.load(QW + HALF + offs).to(tl.float32)
         inv = tl.rsqrt((tl.sum(x0 * x0 + x1 * x1, axis=1) / D) + EPS)[:, None]
         x0 = x0 * inv * w0[None, :]
         x1 = x1 * inv * w1[None, :]
-        tl.store(Q_OUT + base[:, None] + offs[None, :], (x0 * c - x1 * s).to(Q_OUT.dtype.element_ty), mask=m2d)
-        tl.store(Q_OUT + base[:, None] + HALF + offs[None, :], (x0 * s + x1 * c).to(Q_OUT.dtype.element_ty), mask=m2d)
+        tl.store(
+            Q_OUT + base[:, None] + offs[None, :],
+            (x0 * c - x1 * s).to(Q_OUT.dtype.element_ty),
+            mask=m2d,
+        )
+        tl.store(
+            Q_OUT + base[:, None] + HALF + offs[None, :],
+            (x0 * s + x1 * c).to(Q_OUT.dtype.element_ty),
+            mask=m2d,
+        )
     else:
         kh = pid_h - H_Q
         base = (ts * H_K + kh) * D
-        x0 = tl.load(K + base[:, None] + offs[None, :], mask=m2d, other=0.0).to(tl.float32)
-        x1 = tl.load(K + base[:, None] + HALF + offs[None, :], mask=m2d, other=0.0).to(tl.float32)
+        x0 = tl.load(K + base[:, None] + offs[None, :], mask=m2d, other=0.0).to(
+            tl.float32
+        )
+        x1 = tl.load(K + base[:, None] + HALF + offs[None, :], mask=m2d, other=0.0).to(
+            tl.float32
+        )
         w0 = tl.load(KW + offs).to(tl.float32)
         w1 = tl.load(KW + HALF + offs).to(tl.float32)
         inv = tl.rsqrt((tl.sum(x0 * x0 + x1 * x1, axis=1) / D) + EPS)[:, None]
         x0 = x0 * inv * w0[None, :]
         x1 = x1 * inv * w1[None, :]
-        tl.store(K_OUT + base[:, None] + offs[None, :], (x0 * c - x1 * s).to(K_OUT.dtype.element_ty), mask=m2d)
-        tl.store(K_OUT + base[:, None] + HALF + offs[None, :], (x0 * s + x1 * c).to(K_OUT.dtype.element_ty), mask=m2d)
+        tl.store(
+            K_OUT + base[:, None] + offs[None, :],
+            (x0 * c - x1 * s).to(K_OUT.dtype.element_ty),
+            mask=m2d,
+        )
+        tl.store(
+            K_OUT + base[:, None] + HALF + offs[None, :],
+            (x0 * s + x1 * c).to(K_OUT.dtype.element_ty),
+            mask=m2d,
+        )
 
 
 def run_qk_rmsnorm_rope_mt(results, meta):
-    for N_TOK, HQ, HK, D in [(512, 16, 4, 128), (1024, 16, 4, 128), (2048, 32, 8, 64), (1024, 32, 8, 128)]:
+    for N_TOK, HQ, HK, D in [
+        (512, 16, 4, 128),
+        (1024, 16, 4, 128),
+        (2048, 32, 8, 64),
+        (1024, 32, 8, 128),
+    ]:
         q = torch.randn(N_TOK, HQ, D, device="cuda", dtype=torch.bfloat16)
         k = torch.randn(N_TOK, HK, D, device="cuda", dtype=torch.bfloat16)
         qw = torch.randn(D, device="cuda", dtype=torch.bfloat16)
@@ -1110,37 +1903,127 @@ def run_qk_rmsnorm_rope_mt(results, meta):
             kf = k_.float()
             kn = kf * torch.rsqrt(kf.pow(2).mean(-1, keepdim=True) + e) * kw_.float()
             cs, sn = c_[:, None, :].float(), s_[:, None, :].float()
-            qo_ = torch.cat([qn[..., :h] * cs - qn[..., h:] * sn, qn[..., :h] * sn + qn[..., h:] * cs], dim=-1).to(torch.bfloat16)
-            ko_ = torch.cat([kn[..., :h] * cs - kn[..., h:] * sn, kn[..., :h] * sn + kn[..., h:] * cs], dim=-1).to(torch.bfloat16)
+            qo_ = torch.cat(
+                [
+                    qn[..., :h] * cs - qn[..., h:] * sn,
+                    qn[..., :h] * sn + qn[..., h:] * cs,
+                ],
+                dim=-1,
+            ).to(torch.bfloat16)
+            ko_ = torch.cat(
+                [
+                    kn[..., :h] * cs - kn[..., h:] * sn,
+                    kn[..., :h] * sn + kn[..., h:] * cs,
+                ],
+                dim=-1,
+            ).to(torch.bfloat16)
             return qo_, ko_
 
         cands = []
         for bt, nw in [(4, 2), (8, 4), (16, 4), (16, 8)]:
-            def _mk(bt_=bt, w_=nw, nt=N_TOK, hq=HQ, hk=HK, d_=D, q_=q, k_=k, qw_=qw, kw_=kw, c_=cos, s_=sin, qout=qo, kout=ko, e=eps):
+
+            def _mk(
+                bt_=bt,
+                w_=nw,
+                nt=N_TOK,
+                hq=HQ,
+                hk=HK,
+                d_=D,
+                q_=q,
+                k_=k,
+                qw_=qw,
+                kw_=kw,
+                c_=cos,
+                s_=sin,
+                qout=qo,
+                kout=ko,
+                e=eps,
+            ):
                 def run():
-                    _qk_rmsnorm_rope_mt_k[(triton.cdiv(nt, bt_), hq + hk)](q_, k_, qw_, kw_, c_, s_, qout, kout, nt, hq, hk, D=d_, HALF=d_ // 2, EPS=e, BLOCK_T=bt_, num_warps=w_)
+                    _qk_rmsnorm_rope_mt_k[(triton.cdiv(nt, bt_), hq + hk)](
+                        q_,
+                        k_,
+                        qw_,
+                        kw_,
+                        c_,
+                        s_,
+                        qout,
+                        kout,
+                        nt,
+                        hq,
+                        hk,
+                        D=d_,
+                        HALF=d_ // 2,
+                        EPS=e,
+                        BLOCK_T=bt_,
+                        num_warps=w_,
+                    )
                     return qout, kout
+
                 def comp():
-                    return compile_stats(_qk_rmsnorm_rope_mt_k[(triton.cdiv(nt, bt_), hq + hk)](q_, k_, qw_, kw_, c_, s_, qout, kout, nt, hq, hk, D=d_, HALF=d_ // 2, EPS=e, BLOCK_T=bt_, num_warps=w_))
+                    return compile_stats(
+                        _qk_rmsnorm_rope_mt_k[(triton.cdiv(nt, bt_), hq + hk)](
+                            q_,
+                            k_,
+                            qw_,
+                            kw_,
+                            c_,
+                            s_,
+                            qout,
+                            kout,
+                            nt,
+                            hq,
+                            hk,
+                            D=d_,
+                            HALF=d_ // 2,
+                            EPS=e,
+                            BLOCK_T=bt_,
+                            num_warps=w_,
+                        )
+                    )
+
                 return {"BLOCK_T": bt_, "num_warps": w_}, run, comp
+
             cands.append(_mk())
 
         def verify_fn(o, r):
             pq = parity_check(o[0], r[0], atol=0.04, rtol=0.03)
             pk = parity_check(o[1], r[1], atol=0.04, rtol=0.03)
-            return {"ok": pq["ok"] and pk["ok"], "q_max_err": pq["max_abs_err"], "k_max_err": pk["max_abs_err"]}
+            return {
+                "ok": pq["ok"] and pk["ok"],
+                "q_max_err": pq["max_abs_err"],
+                "k_max_err": pk["max_abs_err"],
+            }
 
         record_autotuned(
-            results, meta, f"r6_qk_rmsnorm_rope_mt_t{N_TOK}_hq{HQ}_hk{HK}_d{D}", "rmsnorm_rope",
-            "fused_qk_rmsnorm_rope_mt", {"N_TOK": N_TOK, "HQ": HQ, "HK": HK, "D": D}, "bfloat16",
-            ref_fn, cands, verify_fn, get_src(ref_fn), get_src(_qk_rmsnorm_rope_mt_k),
+            results,
+            meta,
+            f"r6_qk_rmsnorm_rope_mt_t{N_TOK}_hq{HQ}_hk{HK}_d{D}",
+            "rmsnorm_rope",
+            "fused_qk_rmsnorm_rope_mt",
+            {"N_TOK": N_TOK, "HQ": HQ, "HK": HK, "D": D},
+            "bfloat16",
+            ref_fn,
+            cands,
+            verify_fn,
+            get_src(ref_fn),
+            get_src(_qk_rmsnorm_rope_mt_k),
         )
 
 
 @triton.jit
 def _rmsnorm_rope_kv_fp8_k(
-    K_IN, KW, COS, SIN, K_FP8, K_SC,
-    N_TOK, H_K, D: tl.constexpr, HALF: tl.constexpr, EPS,
+    K_IN,
+    KW,
+    COS,
+    SIN,
+    K_FP8,
+    K_SC,
+    N_TOK,
+    H_K,
+    D: tl.constexpr,
+    HALF: tl.constexpr,
+    EPS,
 ):
     pid_t = tl.program_id(0)
     pid_h = tl.program_id(1)
@@ -1158,7 +2041,9 @@ def _rmsnorm_rope_kv_fp8_k(
     k1 = k1 * inv * w1
     r0 = k0 * c - k1 * s
     r1 = k0 * s + k1 * c
-    amax = tl.maximum(tl.maximum(tl.max(tl.abs(r0), axis=0), tl.max(tl.abs(r1), axis=0)), 1e-12)
+    amax = tl.maximum(
+        tl.maximum(tl.max(tl.abs(r0), axis=0), tl.max(tl.abs(r1), axis=0)), 1e-12
+    )
     sc = amax * (1.0 / 448.0)
     q0 = tl.minimum(tl.maximum(r0 / sc, -448.0), 448.0).to(tl.float8e4nv)
     q1 = tl.minimum(tl.maximum(r1 / sc, -448.0), 448.0).to(tl.float8e4nv)
@@ -1185,19 +2070,71 @@ def run_rmsnorm_rope_kv_fp8(results, meta):
             kv = k_.float()
             kn = kv * torch.rsqrt(kv.pow(2).mean(-1, keepdim=True) + e) * kw_.float()
             cs, sn = c_[:, None, :].float(), s_[:, None, :].float()
-            rk = torch.cat([kn[..., :h] * cs - kn[..., h:] * sn, kn[..., :h] * sn + kn[..., h:] * cs], dim=-1)
+            rk = torch.cat(
+                [
+                    kn[..., :h] * cs - kn[..., h:] * sn,
+                    kn[..., :h] * sn + kn[..., h:] * cs,
+                ],
+                dim=-1,
+            )
             sc = rk.abs().amax(dim=-1, keepdim=True).clamp_min(1e-12) / 448.0
-            return (rk / sc).clamp(-448.0, 448.0).to(torch.float8_e4m3fn), sc.squeeze(-1)
+            return (rk / sc).clamp(-448.0, 448.0).to(torch.float8_e4m3fn), sc.squeeze(
+                -1
+            )
 
         cands = []
         for nw in [1, 2, 4]:
-            def _mk(w_=nw, nt=N_TOK, hk=HK, d_=D, k_=k, kw_=kw, c_=cos, s_=sin, kf_=kf, ks_=ks, e=eps):
+
+            def _mk(
+                w_=nw,
+                nt=N_TOK,
+                hk=HK,
+                d_=D,
+                k_=k,
+                kw_=kw,
+                c_=cos,
+                s_=sin,
+                kf_=kf,
+                ks_=ks,
+                e=eps,
+            ):
                 def run():
-                    _rmsnorm_rope_kv_fp8_k[(nt, hk)](k_, kw_, c_, s_, kf_, ks_, nt, hk, D=d_, HALF=d_ // 2, EPS=e, num_warps=w_)
+                    _rmsnorm_rope_kv_fp8_k[(nt, hk)](
+                        k_,
+                        kw_,
+                        c_,
+                        s_,
+                        kf_,
+                        ks_,
+                        nt,
+                        hk,
+                        D=d_,
+                        HALF=d_ // 2,
+                        EPS=e,
+                        num_warps=w_,
+                    )
                     return kf_, ks_
+
                 def comp():
-                    return compile_stats(_rmsnorm_rope_kv_fp8_k[(nt, hk)](k_, kw_, c_, s_, kf_, ks_, nt, hk, D=d_, HALF=d_ // 2, EPS=e, num_warps=w_))
+                    return compile_stats(
+                        _rmsnorm_rope_kv_fp8_k[(nt, hk)](
+                            k_,
+                            kw_,
+                            c_,
+                            s_,
+                            kf_,
+                            ks_,
+                            nt,
+                            hk,
+                            D=d_,
+                            HALF=d_ // 2,
+                            EPS=e,
+                            num_warps=w_,
+                        )
+                    )
+
                 return {"num_warps": w_}, run, comp
+
             cands.append(_mk())
 
         def verify_fn(o, r):
@@ -1207,9 +2144,18 @@ def run_rmsnorm_rope_kv_fp8(results, meta):
             return p
 
         record_autotuned(
-            results, meta, f"r6_rmsnorm_rope_kv_fp8_t{N_TOK}_hk{HK}_d{D}", "rmsnorm_rope",
-            "fused_rmsnorm_rope_kv_fp8_quant", {"N_TOK": N_TOK, "HK": HK, "D": D}, "bfloat16->fp8_e4m3fn",
-            ref_fn, cands, verify_fn, get_src(ref_fn), get_src(_rmsnorm_rope_kv_fp8_k),
+            results,
+            meta,
+            f"r6_rmsnorm_rope_kv_fp8_t{N_TOK}_hk{HK}_d{D}",
+            "rmsnorm_rope",
+            "fused_rmsnorm_rope_kv_fp8_quant",
+            {"N_TOK": N_TOK, "HK": HK, "D": D},
+            "bfloat16->fp8_e4m3fn",
+            ref_fn,
+            cands,
+            verify_fn,
+            get_src(ref_fn),
+            get_src(_rmsnorm_rope_kv_fp8_k),
         )
 
 
@@ -1217,11 +2163,18 @@ def run_rmsnorm_rope_kv_fp8(results, meta):
 # FAMILY D: Quantized GEMV & Fused Attention
 # ==============================================================================
 
+
 @triton.jit
 def _fp8_b128_gemv_k(
-    X, W, S, Y,
-    N, K, N_BLOCKS_K,
-    BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    X,
+    W,
+    S,
+    Y,
+    N,
+    K,
+    N_BLOCKS_K,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
 ):
     pid_n = tl.program_id(0)
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -1231,7 +2184,12 @@ def _fp8_b128_gemv_k(
     for kb in range(N_BLOCKS_K):
         k_idx = kb * BLOCK_K + offs_k
         xv = tl.load(X + k_idx, mask=k_idx < K, other=0.0).to(tl.float32)
-        wv = tl.load(W + offs_n[:, None] * K + k_idx[None, :], mask=nm[:, None] & (k_idx[None, :] < K), other=0.0, eviction_policy="evict_first").to(tl.float32)
+        wv = tl.load(
+            W + offs_n[:, None] * K + k_idx[None, :],
+            mask=nm[:, None] & (k_idx[None, :] < K),
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
         sc = tl.load(S + offs_n * N_BLOCKS_K + kb, mask=nm, other=0.0).to(tl.float32)
         acc += tl.sum(wv * xv[None, :], axis=1) * sc
     tl.store(Y + offs_n, acc.to(Y.dtype.element_ty), mask=nm)
@@ -1241,44 +2199,88 @@ def run_fp8_gemv(results, meta):
     if not hasattr(torch, "float8_e4m3fn"):
         return
     for N, K in [
-        (4096, 2048), (2048, 4096), (4096, 4096),
-        (6656, 2048), (2048, 6656), (8192, 2048),
+        (4096, 2048),
+        (2048, 4096),
+        (4096, 4096),
+        (6656, 2048),
+        (2048, 6656),
+        (8192, 2048),
     ]:
         bk = 128
         nbk = K // bk
         x = torch.randn(K, device="cuda", dtype=torch.bfloat16)
-        w = (torch.randn(N, K, device="cuda", dtype=torch.float32).clamp(-448, 448)).to(torch.float8_e4m3fn)
-        s = (torch.rand(N, nbk, device="cuda", dtype=torch.float32) * 0.02 + 0.002)
+        w = (torch.randn(N, K, device="cuda", dtype=torch.float32).clamp(-448, 448)).to(
+            torch.float8_e4m3fn
+        )
+        s = torch.rand(N, nbk, device="cuda", dtype=torch.float32) * 0.02 + 0.002
         y = torch.empty(N, device="cuda", dtype=torch.bfloat16)
 
         def ref_fn(x_=x, w_=w, s_=s, n_=N, k_=K, nb=nbk, b_=bk):
-            wd = (w_.float().view(n_, nb, b_) * s_[..., None]).view(n_, k_).to(torch.bfloat16)
+            wd = (
+                (w_.float().view(n_, nb, b_) * s_[..., None])
+                .view(n_, k_)
+                .to(torch.bfloat16)
+            )
             return torch.mv(wd, x_)
 
         cands = []
         for bn, nw in [(4, 2), (8, 4), (16, 4), (16, 8)]:
+
             def _mk(b=bn, w_=nw, n_=N, k_=K, nb=nbk, bk_=bk, x_=x, ww=w, ss=s, yy=y):
                 def run():
-                    _fp8_b128_gemv_k[(triton.cdiv(n_, b),)](x_, ww, ss, yy, n_, k_, nb, BLOCK_N=b, BLOCK_K=bk_, num_warps=w_)
+                    _fp8_b128_gemv_k[(triton.cdiv(n_, b),)](
+                        x_, ww, ss, yy, n_, k_, nb, BLOCK_N=b, BLOCK_K=bk_, num_warps=w_
+                    )
                     return yy
+
                 def comp():
-                    return compile_stats(_fp8_b128_gemv_k[(triton.cdiv(n_, b),)](x_, ww, ss, yy, n_, k_, nb, BLOCK_N=b, BLOCK_K=bk_, num_warps=w_))
+                    return compile_stats(
+                        _fp8_b128_gemv_k[(triton.cdiv(n_, b),)](
+                            x_,
+                            ww,
+                            ss,
+                            yy,
+                            n_,
+                            k_,
+                            nb,
+                            BLOCK_N=b,
+                            BLOCK_K=bk_,
+                            num_warps=w_,
+                        )
+                    )
+
                 return {"BLOCK_N": b, "num_warps": w_}, run, comp
+
             cands.append(_mk())
 
         record_autotuned(
-            results, meta, f"r6_fp8_b128_gemv_n{N}_k{K}", "quant_gemv_attn",
-            "fp8_e4m3_block128_dequant_gemv", {"M": 1, "N": N, "K": K, "block_k": bk}, "fp8_e4m3fn->bfloat16",
-            ref_fn, cands, lambda o, r: parity_check(o, r, atol=0.35, rtol=0.05),
-            get_src(ref_fn), get_src(_fp8_b128_gemv_k),
+            results,
+            meta,
+            f"r6_fp8_b128_gemv_n{N}_k{K}",
+            "quant_gemv_attn",
+            "fp8_e4m3_block128_dequant_gemv",
+            {"M": 1, "N": N, "K": K, "block_k": bk},
+            "fp8_e4m3fn->bfloat16",
+            ref_fn,
+            cands,
+            lambda o, r: parity_check(o, r, atol=0.35, rtol=0.05),
+            get_src(ref_fn),
+            get_src(_fp8_b128_gemv_k),
         )
 
 
 @triton.jit
 def _int4_g128_gemv_asym_k(
-    X, W_PACKED, S, Z, Y,
-    N, K, N_GROUPS,
-    BLOCK_N: tl.constexpr, GROUP_SZ: tl.constexpr,
+    X,
+    W_PACKED,
+    S,
+    Z,
+    Y,
+    N,
+    K,
+    N_GROUPS,
+    BLOCK_N: tl.constexpr,
+    GROUP_SZ: tl.constexpr,
 ):
     pid_n = tl.program_id(0)
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -1290,12 +2292,23 @@ def _int4_g128_gemv_asym_k(
         k0 = g * GROUP_SZ + offs_p * 2
         x_lo = tl.load(X + k0).to(tl.float32)
         x_hi = tl.load(X + k0 + 1).to(tl.float32)
-        wp = tl.load(W_PACKED + offs_n[:, None] * stride_wp + g * (GROUP_SZ // 2) + offs_p[None, :], mask=nm[:, None], other=0, eviction_policy="evict_first")
+        wp = tl.load(
+            W_PACKED
+            + offs_n[:, None] * stride_wp
+            + g * (GROUP_SZ // 2)
+            + offs_p[None, :],
+            mask=nm[:, None],
+            other=0,
+            eviction_policy="evict_first",
+        )
         w_lo = (wp & 0x0F).to(tl.float32)
         w_hi = ((wp >> 4) & 0x0F).to(tl.float32)
         sc = tl.load(S + offs_n * N_GROUPS + g, mask=nm, other=0.0).to(tl.float32)
         zp = tl.load(Z + offs_n * N_GROUPS + g, mask=nm, other=0.0).to(tl.float32)
-        dot = tl.sum((w_lo - zp[:, None]) * x_lo[None, :] + (w_hi - zp[:, None]) * x_hi[None, :], axis=1)
+        dot = tl.sum(
+            (w_lo - zp[:, None]) * x_lo[None, :] + (w_hi - zp[:, None]) * x_hi[None, :],
+            axis=1,
+        )
         acc += dot * sc
     tl.store(Y + offs_n, acc.to(Y.dtype.element_ty), mask=nm)
 
@@ -1306,7 +2319,7 @@ def run_int4_gemv_asym(results, meta):
         ng = K // gs
         x = torch.randn(K, device="cuda", dtype=torch.bfloat16)
         wp = torch.randint(0, 256, (N, K // 2), device="cuda", dtype=torch.uint8)
-        s = (torch.rand(N, ng, device="cuda", dtype=torch.float32) * 0.04 + 0.005)
+        s = torch.rand(N, ng, device="cuda", dtype=torch.float32) * 0.04 + 0.005
         z = (torch.randint(6, 10, (N, ng), device="cuda", dtype=torch.int32)).float()
         y = torch.empty(N, device="cuda", dtype=torch.bfloat16)
 
@@ -1319,33 +2332,94 @@ def run_int4_gemv_asym(results, meta):
 
         cands = []
         for bn, nw in [(4, 2), (8, 4), (16, 4), (16, 8)]:
-            def _mk(b=bn, w_=nw, n_=N, k_=K, ng_=ng, gs_=gs, x_=x, wp_=wp, ss=s, zz=z, yy=y):
+
+            def _mk(
+                b=bn, w_=nw, n_=N, k_=K, ng_=ng, gs_=gs, x_=x, wp_=wp, ss=s, zz=z, yy=y
+            ):
                 def run():
-                    _int4_g128_gemv_asym_k[(triton.cdiv(n_, b),)](x_, wp_, ss, zz, yy, n_, k_, ng_, BLOCK_N=b, GROUP_SZ=gs_, num_warps=w_)
+                    _int4_g128_gemv_asym_k[(triton.cdiv(n_, b),)](
+                        x_,
+                        wp_,
+                        ss,
+                        zz,
+                        yy,
+                        n_,
+                        k_,
+                        ng_,
+                        BLOCK_N=b,
+                        GROUP_SZ=gs_,
+                        num_warps=w_,
+                    )
                     return yy
+
                 def comp():
-                    return compile_stats(_int4_g128_gemv_asym_k[(triton.cdiv(n_, b),)](x_, wp_, ss, zz, yy, n_, k_, ng_, BLOCK_N=b, GROUP_SZ=gs_, num_warps=w_))
+                    return compile_stats(
+                        _int4_g128_gemv_asym_k[(triton.cdiv(n_, b),)](
+                            x_,
+                            wp_,
+                            ss,
+                            zz,
+                            yy,
+                            n_,
+                            k_,
+                            ng_,
+                            BLOCK_N=b,
+                            GROUP_SZ=gs_,
+                            num_warps=w_,
+                        )
+                    )
+
                 return {"BLOCK_N": b, "num_warps": w_}, run, comp
+
             cands.append(_mk())
 
         record_autotuned(
-            results, meta, f"r6_int4_g128_gemv_asym_n{N}_k{K}", "quant_gemv_attn",
-            "int4_g128_dequant_gemv_asym", {"M": 1, "N": N, "K": K, "group_size": gs}, "uint4->bfloat16",
-            ref_fn, cands, lambda o, r: parity_check(o, r, atol=0.35, rtol=0.05),
-            get_src(ref_fn), get_src(_int4_g128_gemv_asym_k),
+            results,
+            meta,
+            f"r6_int4_g128_gemv_asym_n{N}_k{K}",
+            "quant_gemv_attn",
+            "int4_g128_dequant_gemv_asym",
+            {"M": 1, "N": N, "K": K, "group_size": gs},
+            "uint4->bfloat16",
+            ref_fn,
+            cands,
+            lambda o, r: parity_check(o, r, atol=0.35, rtol=0.05),
+            get_src(ref_fn),
+            get_src(_int4_g128_gemv_asym_k),
         )
 
 
 @triton.jit
 def _flash_swa_gqa_softcap_k(
-    Q, K, V, Out,
-    stride_qb, stride_qh, stride_qt, stride_qd,
-    stride_kb, stride_kh, stride_kt, stride_kd,
-    stride_vb, stride_vh, stride_vt, stride_vd,
-    stride_ob, stride_oh, stride_ot, stride_od,
-    T, sm_scale, softcap, inv_softcap,
-    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, HEAD_DIM: tl.constexpr,
-    WINDOW: tl.constexpr, KV_GROUPS: tl.constexpr,
+    Q,
+    K,
+    V,
+    Out,
+    stride_qb,
+    stride_qh,
+    stride_qt,
+    stride_qd,
+    stride_kb,
+    stride_kh,
+    stride_kt,
+    stride_kd,
+    stride_vb,
+    stride_vh,
+    stride_vt,
+    stride_vd,
+    stride_ob,
+    stride_oh,
+    stride_ot,
+    stride_od,
+    T,
+    sm_scale,
+    softcap,
+    inv_softcap,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    WINDOW: tl.constexpr,
+    KV_GROUPS: tl.constexpr,
 ):
     pid_m = tl.program_id(0)
     pid_h = tl.program_id(1)
@@ -1356,7 +2430,13 @@ def _flash_swa_gqa_softcap_k(
     offs_n = tl.arange(0, BLOCK_N)
     mm = offs_m < T
 
-    q_ptrs = Q + pid_b * stride_qb + pid_h * stride_qh + offs_m[:, None] * stride_qt + offs_d[None, :] * stride_qd
+    q_ptrs = (
+        Q
+        + pid_b * stride_qb
+        + pid_h * stride_qh
+        + offs_m[:, None] * stride_qt
+        + offs_d[None, :] * stride_qd
+    )
     q = tl.load(q_ptrs, mask=mm[:, None], other=0.0)
     m_i = tl.full([BLOCK_M], -float("inf"), dtype=tl.float32)
     l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
@@ -1372,8 +2452,20 @@ def _flash_swa_gqa_softcap_k(
     for st in range(start_n, hi_n, BLOCK_N):
         cn = st + offs_n
         nm = cn < T
-        k_ptrs = K + pid_b * stride_kb + pid_kh * stride_kh + cn[:, None] * stride_kt + offs_d[None, :] * stride_kd
-        v_ptrs = V + pid_b * stride_vb + pid_kh * stride_vh + cn[:, None] * stride_vt + offs_d[None, :] * stride_vd
+        k_ptrs = (
+            K
+            + pid_b * stride_kb
+            + pid_kh * stride_kh
+            + cn[:, None] * stride_kt
+            + offs_d[None, :] * stride_kd
+        )
+        v_ptrs = (
+            V
+            + pid_b * stride_vb
+            + pid_kh * stride_vh
+            + cn[:, None] * stride_vt
+            + offs_d[None, :] * stride_vd
+        )
         k = tl.load(k_ptrs, mask=nm[:, None], other=0.0)
         v = tl.load(v_ptrs, mask=nm[:, None], other=0.0)
         qk = tl.dot(q, tl.trans(k)).to(tl.float32) * sm_scale
@@ -1394,18 +2486,84 @@ def _flash_swa_gqa_softcap_k(
         m_i = m_ij
 
     out = acc / l_i[:, None]
-    o_ptrs = Out + pid_b * stride_ob + pid_h * stride_oh + offs_m[:, None] * stride_ot + offs_d[None, :] * stride_od
+    o_ptrs = (
+        Out
+        + pid_b * stride_ob
+        + pid_h * stride_oh
+        + offs_m[:, None] * stride_ot
+        + offs_d[None, :] * stride_od
+    )
     tl.store(o_ptrs, out.to(Out.dtype.element_ty), mask=mm[:, None])
 
 
 def run_flash_swa_and_nope(results, meta):
     configs = [
-        ("r6_flash_swa_gqa_softcap_b2_hq16_hkv4_t1024_d128_w256", "flash_swa_gqa_softcap_d128", 2, 16, 4, 1024, 128, 256, 20.0),
-        ("r6_flash_swa_gqa_softcap_b2_hq16_hkv4_t2048_d128_w256", "flash_swa_gqa_softcap_d128", 2, 16, 4, 2048, 128, 256, 20.0),
-        ("r6_flash_swa_gqa_softcap_b2_hq16_hkv4_t2048_d128_w512", "flash_swa_gqa_softcap_d128", 2, 16, 4, 2048, 128, 512, 20.0),
-        ("r6_flash_swa_gqa_softcap_b1_hq32_hkv4_t2048_d128_w512", "flash_swa_gqa_softcap_d128", 1, 32, 4, 2048, 128, 512, 20.0),
-        ("r6_flash_gqa_nope_softcap_b2_hq16_hkv4_t1024_d128", "flash_gqa_nope_softcap", 2, 16, 4, 1024, 128, 0, 20.0),
-        ("r6_flash_gqa_nope_softcap_b2_hq16_hkv4_t2048_d128", "flash_gqa_nope_softcap", 2, 16, 4, 2048, 128, 0, 20.0),
+        (
+            "r6_flash_swa_gqa_softcap_b2_hq16_hkv4_t1024_d128_w256",
+            "flash_swa_gqa_softcap_d128",
+            2,
+            16,
+            4,
+            1024,
+            128,
+            256,
+            20.0,
+        ),
+        (
+            "r6_flash_swa_gqa_softcap_b2_hq16_hkv4_t2048_d128_w256",
+            "flash_swa_gqa_softcap_d128",
+            2,
+            16,
+            4,
+            2048,
+            128,
+            256,
+            20.0,
+        ),
+        (
+            "r6_flash_swa_gqa_softcap_b2_hq16_hkv4_t2048_d128_w512",
+            "flash_swa_gqa_softcap_d128",
+            2,
+            16,
+            4,
+            2048,
+            128,
+            512,
+            20.0,
+        ),
+        (
+            "r6_flash_swa_gqa_softcap_b1_hq32_hkv4_t2048_d128_w512",
+            "flash_swa_gqa_softcap_d128",
+            1,
+            32,
+            4,
+            2048,
+            128,
+            512,
+            20.0,
+        ),
+        (
+            "r6_flash_gqa_nope_softcap_b2_hq16_hkv4_t1024_d128",
+            "flash_gqa_nope_softcap",
+            2,
+            16,
+            4,
+            1024,
+            128,
+            0,
+            20.0,
+        ),
+        (
+            "r6_flash_gqa_nope_softcap_b2_hq16_hkv4_t2048_d128",
+            "flash_gqa_nope_softcap",
+            2,
+            16,
+            4,
+            2048,
+            128,
+            0,
+            20.0,
+        ),
     ]
     for tid, op_name, B, HQ, HKV, T, D, W, SC in configs:
         q = torch.randn(B, HQ, T, D, device="cuda", dtype=torch.bfloat16)
@@ -1429,49 +2587,150 @@ def run_flash_swa_and_nope(results, meta):
             return torch.matmul(p, vr.float()).to(torch.bfloat16)
 
         cands = []
-        for bm, bn, nw, ns in [(32, 32, 4, 2), (64, 32, 4, 2), (64, 64, 4, 2), (64, 64, 8, 2)]:
-            def _mk(bm_=bm, bn_=bn, nw_=nw, ns_=ns, b_=B, hq=HQ, t_=T, d_=D, w_=W, sc=SC, sms=sm_scale, grp=kv_groups, q_=q, k_=k, v_=v, o_=out):
+        for bm, bn, nw, ns in [
+            (32, 32, 4, 2),
+            (64, 32, 4, 2),
+            (64, 64, 4, 2),
+            (64, 64, 8, 2),
+        ]:
+
+            def _mk(
+                bm_=bm,
+                bn_=bn,
+                nw_=nw,
+                ns_=ns,
+                b_=B,
+                hq=HQ,
+                t_=T,
+                d_=D,
+                w_=W,
+                sc=SC,
+                sms=sm_scale,
+                grp=kv_groups,
+                q_=q,
+                k_=k,
+                v_=v,
+                o_=out,
+            ):
                 grid = (triton.cdiv(t_, bm_), hq, b_)
+
                 def run():
                     _flash_swa_gqa_softcap_k[grid](
-                        q_, k_, v_, o_,
-                        q_.stride(0), q_.stride(1), q_.stride(2), q_.stride(3),
-                        k_.stride(0), k_.stride(1), k_.stride(2), k_.stride(3),
-                        v_.stride(0), v_.stride(1), v_.stride(2), v_.stride(3),
-                        o_.stride(0), o_.stride(1), o_.stride(2), o_.stride(3),
-                        t_, sms, sc, (1.0 / sc if sc > 0 else 0.0),
-                        BLOCK_M=bm_, BLOCK_N=bn_, HEAD_DIM=d_, WINDOW=w_, KV_GROUPS=grp,
-                        num_warps=nw_, num_stages=ns_,
+                        q_,
+                        k_,
+                        v_,
+                        o_,
+                        q_.stride(0),
+                        q_.stride(1),
+                        q_.stride(2),
+                        q_.stride(3),
+                        k_.stride(0),
+                        k_.stride(1),
+                        k_.stride(2),
+                        k_.stride(3),
+                        v_.stride(0),
+                        v_.stride(1),
+                        v_.stride(2),
+                        v_.stride(3),
+                        o_.stride(0),
+                        o_.stride(1),
+                        o_.stride(2),
+                        o_.stride(3),
+                        t_,
+                        sms,
+                        sc,
+                        (1.0 / sc if sc > 0 else 0.0),
+                        BLOCK_M=bm_,
+                        BLOCK_N=bn_,
+                        HEAD_DIM=d_,
+                        WINDOW=w_,
+                        KV_GROUPS=grp,
+                        num_warps=nw_,
+                        num_stages=ns_,
                     )
                     return o_
+
                 def comp():
-                    return compile_stats(_flash_swa_gqa_softcap_k[grid](
-                        q_, k_, v_, o_,
-                        q_.stride(0), q_.stride(1), q_.stride(2), q_.stride(3),
-                        k_.stride(0), k_.stride(1), k_.stride(2), k_.stride(3),
-                        v_.stride(0), v_.stride(1), v_.stride(2), v_.stride(3),
-                        o_.stride(0), o_.stride(1), o_.stride(2), o_.stride(3),
-                        t_, sms, sc, (1.0 / sc if sc > 0 else 0.0),
-                        BLOCK_M=bm_, BLOCK_N=bn_, HEAD_DIM=d_, WINDOW=w_, KV_GROUPS=grp,
-                        num_warps=nw_, num_stages=ns_,
-                    ))
-                return {"BLOCK_M": bm_, "BLOCK_N": bn_, "num_warps": nw_, "num_stages": ns_}, run, comp
+                    return compile_stats(
+                        _flash_swa_gqa_softcap_k[grid](
+                            q_,
+                            k_,
+                            v_,
+                            o_,
+                            q_.stride(0),
+                            q_.stride(1),
+                            q_.stride(2),
+                            q_.stride(3),
+                            k_.stride(0),
+                            k_.stride(1),
+                            k_.stride(2),
+                            k_.stride(3),
+                            v_.stride(0),
+                            v_.stride(1),
+                            v_.stride(2),
+                            v_.stride(3),
+                            o_.stride(0),
+                            o_.stride(1),
+                            o_.stride(2),
+                            o_.stride(3),
+                            t_,
+                            sms,
+                            sc,
+                            (1.0 / sc if sc > 0 else 0.0),
+                            BLOCK_M=bm_,
+                            BLOCK_N=bn_,
+                            HEAD_DIM=d_,
+                            WINDOW=w_,
+                            KV_GROUPS=grp,
+                            num_warps=nw_,
+                            num_stages=ns_,
+                        )
+                    )
+
+                return (
+                    {
+                        "BLOCK_M": bm_,
+                        "BLOCK_N": bn_,
+                        "num_warps": nw_,
+                        "num_stages": ns_,
+                    },
+                    run,
+                    comp,
+                )
+
             cands.append(_mk())
 
         record_autotuned(
-            results, meta, tid, "quant_gemv_attn", op_name,
-            {"B": B, "HQ": HQ, "HKV": HKV, "T": T, "D": D, "window": W, "softcap": SC}, "bfloat16",
-            ref_fn, cands, lambda o, r: parity_check(o, r, atol=0.05, rtol=0.03),
-            get_src(ref_fn), get_src(_flash_swa_gqa_softcap_k),
+            results,
+            meta,
+            tid,
+            "quant_gemv_attn",
+            op_name,
+            {"B": B, "HQ": HQ, "HKV": HKV, "T": T, "D": D, "window": W, "softcap": SC},
+            "bfloat16",
+            ref_fn,
+            cands,
+            lambda o, r: parity_check(o, r, atol=0.05, rtol=0.03),
+            get_src(ref_fn),
+            get_src(_flash_swa_gqa_softcap_k),
         )
 
 
 @triton.jit
 def _flash_decode_gqa_fp8_kv_k(
-    Q, K_FP8, K_SC, V_FP8, V_SC, OUT,
-    S_LEN, sm_scale,
-    HQ: tl.constexpr, HKV: tl.constexpr, KV_GROUPS: tl.constexpr,
-    HEAD_DIM: tl.constexpr, BLOCK_S: tl.constexpr,
+    Q,
+    K_FP8,
+    K_SC,
+    V_FP8,
+    V_SC,
+    OUT,
+    S_LEN,
+    sm_scale,
+    HQ: tl.constexpr,
+    HKV: tl.constexpr,
+    KV_GROUPS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_S: tl.constexpr,
 ):
     pid_h = tl.program_id(0)
     pid_b = tl.program_id(1)
@@ -1492,8 +2751,18 @@ def _flash_decode_gqa_fp8_kv_k(
         vs = tl.load(V_SC + kv_row_base + cs, mask=sm, other=0.0).to(tl.float32)
         k_ptrs = K_FP8 + (kv_row_base + cs[:, None]) * HEAD_DIM + offs_d[None, :]
         v_ptrs = V_FP8 + (kv_row_base + cs[:, None]) * HEAD_DIM + offs_d[None, :]
-        k = tl.load(k_ptrs, mask=sm[:, None], other=0.0, eviction_policy="evict_first").to(tl.float32) * ks[:, None]
-        v = tl.load(v_ptrs, mask=sm[:, None], other=0.0, eviction_policy="evict_first").to(tl.float32) * vs[:, None]
+        k = (
+            tl.load(
+                k_ptrs, mask=sm[:, None], other=0.0, eviction_policy="evict_first"
+            ).to(tl.float32)
+            * ks[:, None]
+        )
+        v = (
+            tl.load(
+                v_ptrs, mask=sm[:, None], other=0.0, eviction_policy="evict_first"
+            ).to(tl.float32)
+            * vs[:, None]
+        )
         scores = tl.sum(k * q[None, :], axis=1)
         scores = tl.where(sm, scores, -float("inf"))
         m_ij = tl.maximum(m_i, tl.max(scores, axis=0))
@@ -1503,7 +2772,10 @@ def _flash_decode_gqa_fp8_kv_k(
         acc = acc * alpha + tl.sum(v * p[:, None], axis=0)
         m_i = m_ij
 
-    tl.store(OUT + (pid_b * HQ + pid_h) * HEAD_DIM + offs_d, (acc / l_i).to(OUT.dtype.element_ty))
+    tl.store(
+        OUT + (pid_b * HQ + pid_h) * HEAD_DIM + offs_d,
+        (acc / l_i).to(OUT.dtype.element_ty),
+    )
 
 
 def run_flash_decode_fp8_kv(results, meta):
@@ -1518,10 +2790,20 @@ def run_flash_decode_fp8_kv(results, meta):
         q = torch.randn(B, HQ, D, device="cuda", dtype=torch.bfloat16)
         kf = torch.randn(B, HKV, S, D, device="cuda", dtype=torch.float32)
         ks = (kf.abs().amax(dim=-1).clamp_min(1e-12) / 448.0).contiguous()
-        kq = (kf / ks[..., None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
+        kq = (
+            (kf / ks[..., None])
+            .clamp(-448.0, 448.0)
+            .to(torch.float8_e4m3fn)
+            .contiguous()
+        )
         vf = torch.randn(B, HKV, S, D, device="cuda", dtype=torch.float32)
         vs = (vf.abs().amax(dim=-1).clamp_min(1e-12) / 448.0).contiguous()
-        vq = (vf / vs[..., None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
+        vq = (
+            (vf / vs[..., None])
+            .clamp(-448.0, 448.0)
+            .to(torch.float8_e4m3fn)
+            .contiguous()
+        )
         out = torch.empty_like(q)
         sms = 1.0 / math.sqrt(D)
         grp = HQ // HKV
@@ -1535,20 +2817,83 @@ def run_flash_decode_fp8_kv(results, meta):
 
         cands = []
         for bs_, nw, ns in [(32, 4, 2), (64, 4, 2), (64, 8, 2), (128, 8, 2)]:
-            def _mk(bs__=bs_, w_=nw, ns_=ns, b_=B, hq=HQ, hkv=HKV, s_=S, d_=D, g_=grp, sms_=sms, q_=q, kq_=kq, ks_=ks, vq_=vq, vs_=vs, o_=out):
+
+            def _mk(
+                bs__=bs_,
+                w_=nw,
+                ns_=ns,
+                b_=B,
+                hq=HQ,
+                hkv=HKV,
+                s_=S,
+                d_=D,
+                g_=grp,
+                sms_=sms,
+                q_=q,
+                kq_=kq,
+                ks_=ks,
+                vq_=vq,
+                vs_=vs,
+                o_=out,
+            ):
                 def run():
-                    _flash_decode_gqa_fp8_kv_k[(hq, b_)](q_, kq_, ks_, vq_, vs_, o_, s_, sms_, HQ=hq, HKV=hkv, KV_GROUPS=g_, HEAD_DIM=d_, BLOCK_S=bs__, num_warps=w_, num_stages=ns_)
+                    _flash_decode_gqa_fp8_kv_k[(hq, b_)](
+                        q_,
+                        kq_,
+                        ks_,
+                        vq_,
+                        vs_,
+                        o_,
+                        s_,
+                        sms_,
+                        HQ=hq,
+                        HKV=hkv,
+                        KV_GROUPS=g_,
+                        HEAD_DIM=d_,
+                        BLOCK_S=bs__,
+                        num_warps=w_,
+                        num_stages=ns_,
+                    )
                     return o_
+
                 def comp():
-                    return compile_stats(_flash_decode_gqa_fp8_kv_k[(hq, b_)](q_, kq_, ks_, vq_, vs_, o_, s_, sms_, HQ=hq, HKV=hkv, KV_GROUPS=g_, HEAD_DIM=d_, BLOCK_S=bs__, num_warps=w_, num_stages=ns_))
+                    return compile_stats(
+                        _flash_decode_gqa_fp8_kv_k[(hq, b_)](
+                            q_,
+                            kq_,
+                            ks_,
+                            vq_,
+                            vs_,
+                            o_,
+                            s_,
+                            sms_,
+                            HQ=hq,
+                            HKV=hkv,
+                            KV_GROUPS=g_,
+                            HEAD_DIM=d_,
+                            BLOCK_S=bs__,
+                            num_warps=w_,
+                            num_stages=ns_,
+                        )
+                    )
+
                 return {"BLOCK_S": bs__, "num_warps": w_, "num_stages": ns_}, run, comp
+
             cands.append(_mk())
 
         record_autotuned(
-            results, meta, f"r6_flash_decode_gqa_fp8kv_b{B}_hq{HQ}_hkv{HKV}_s{S}_d{D}", "quant_gemv_attn",
-            "flash_decode_gqa_fp8_kv", {"B": B, "HQ": HQ, "HKV": HKV, "S": S, "D": D}, "fp8_e4m3fn->bfloat16",
-            ref_fn, cands, lambda o, r: parity_check(o, r, atol=0.05, rtol=0.03),
-            get_src(ref_fn), get_src(_flash_decode_gqa_fp8_kv_k),
+            results,
+            meta,
+            f"r6_flash_decode_gqa_fp8kv_b{B}_hq{HQ}_hkv{HKV}_s{S}_d{D}",
+            "quant_gemv_attn",
+            "flash_decode_gqa_fp8_kv",
+            {"B": B, "HQ": HQ, "HKV": HKV, "S": S, "D": D},
+            "fp8_e4m3fn->bfloat16",
+            ref_fn,
+            cands,
+            lambda o, r: parity_check(o, r, atol=0.05, rtol=0.03),
+            get_src(ref_fn),
+            get_src(_flash_decode_gqa_fp8_kv_k),
         )
 
 
@@ -1625,12 +2970,17 @@ def main() -> int:
         "meta": meta,
         "total_cases": len(results),
         "parity_ok_count": sum(1 for r in results if r.get("parity", {}).get("ok")),
-        "zero_spill_count": sum(1 for r in results if r.get("compile_stats", {}).get("n_spills") == 0),
+        "zero_spill_count": sum(
+            1 for r in results if r.get("compile_stats", {}).get("n_spills") == 0
+        ),
         "verified_beats_compile_count": len(verified),
+        "trial_count_n": len(results),
         "verified_by_family": by_family,
         "verified_by_op": by_op,
         "max_speedup_vs_compile": round(max(speedups, default=0.0), 4),
-        "median_speedup_vs_compile": round(speedups[len(speedups) // 2], 4) if speedups else 0.0,
+        "median_speedup_vs_compile": round(speedups[len(speedups) // 2], 4)
+        if speedups
+        else 0.0,
         "excluded": [
             {
                 "task_id": r["task_id"],
@@ -1641,7 +2991,8 @@ def main() -> int:
                 "n_spills": r.get("compile_stats", {}).get("n_spills"),
                 "error": r.get("error"),
             }
-            for r in results if not r.get("verified")
+            for r in results
+            if not r.get("verified")
         ],
         "elapsed_s": round(time.time() - t0, 2),
     }
@@ -1663,7 +3014,12 @@ def main() -> int:
     )
     print("\n=== SUMMARY R6 TRITON ===")
     print(json.dumps(summary, indent=2), flush=True)
-    print("STAGEA_TRITON_R6_COMPLETE_OK" if len(verified) >= 30 else "STAGEA_TRITON_R6_COMPLETE_BELOW_30", flush=True)
+    print(
+        "STAGEA_TRITON_R6_COMPLETE_OK"
+        if len(verified) >= 30
+        else "STAGEA_TRITON_R6_COMPLETE_BELOW_30",
+        flush=True,
+    )
     return 0
 
 

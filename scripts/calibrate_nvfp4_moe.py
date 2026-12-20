@@ -39,7 +39,17 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "vendor" / "modelopt-fast-moe" / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import quant_laws     # noqa: E402
 import safety_calib  # noqa: E402
+
+
+def _cfg_format(cfg_name: str) -> str:
+    """mtq config name -> microscaling format ('NVFP4_*' -> 'nvfp4')."""
+    n = cfg_name.strip().lower()
+    for fmt in quant_laws.FORMATS:
+        if n.startswith(fmt):
+            return fmt
+    return n.split("_", 1)[0]
 
 
 def build_corpus(corpus_paths: list[Path], slice_path: Path,
@@ -70,6 +80,17 @@ def main(argv=None) -> int:
     ap.add_argument("--cfg", default="NVFP4_AWQ_FULL_CFG",
                     help="mtq config name (e.g. NVFP4_AWQ_FULL_CFG, "
                          "NVFP4_DEFAULT_CFG)")
+    ap.add_argument("--transform", default="none",
+                    help="rotation transform the quant plan declares "
+                         "(e.g. hadamard); quant-physics-lab Law 2 "
+                         "refuses rotations on NVFP4 — MXFP4 B32/E8M0 "
+                         "only")
+    ap.add_argument("--affine-scale-dtype", default="auto",
+                    help="affine quant scale dtype; 'auto' resolves fp16 "
+                         "over bf16 where supported")
+    ap.add_argument("--scale-dtype-supported", default="fp16,bf16",
+                    help="comma list of affine scale dtypes the backend "
+                         "supports")
     ap.add_argument("--max-bs", type=int, default=16)
     ap.add_argument("--max-memory", default=None,
                     help="accelerate device_map cap, e.g. '24GiB'")
@@ -82,6 +103,19 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
 
     cfg = json.load(open(a.model / "config.json"))
+    fmt = _cfg_format(a.cfg)
+    try:
+        spec = quant_laws.FORMATS.get(fmt, {})
+        resolved = quant_laws.enforce_law2(
+            fmt, a.transform,
+            block_size=spec.get("block_size"),
+            scale_dtype=spec.get("scale_dtype"))
+        affine_dtype = quant_laws.default_scale_dtype(
+            a.affine_scale_dtype,
+            supported=tuple(s for s in a.scale_dtype_supported.split(",")
+                            if s.strip()))
+    except quant_laws.QuantLawError as exc:
+        raise SystemExit(str(exc)) from exc
     corpus = build_corpus(a.corpus, a.safety_slice, a.safety_frac,
                           a.samples)
     plan = {
@@ -89,6 +123,9 @@ def main(argv=None) -> int:
         "model_type": cfg.get("model_type"),
         "architectures": cfg.get("architectures"),
         "mtq_cfg": a.cfg,
+        "format": resolved["format"],
+        "transform": a.transform,
+        "affine_scale_dtype": affine_dtype,
         "corpus_lines": len(corpus),
         "samples": a.samples,
         "seq_len": a.seq_len,

@@ -1,0 +1,529 @@
+#!/usr/bin/env python3
+"""Gen-7 head-to-head: SelfForge-30B-Dense vs SelfForge-35B MoE (#15303).
+
+Single command that drives every Gen-7 quality + speed metric through two
+OpenAI-compatible endpoints (llama-server, vLLM, sglang) and emits one
+receipt JSON plus a Markdown table shaped for the companion article.
+
+The 8 metrics, all matched (same prompts, same grading, same endpoint
+protocol) on both models:
+
+  coding_canary   rsi3-print-50 greedy coding canary
+                  (scripts/muse_glimmer_base_candidate_eval.py)
+  bugfix_gauntlet Tier-2 zero-hint multi-file bugfix gauntlet (PR #82;
+                  runs when scripts/bugfix_gauntlet.py is present)
+  optbench_v4     OptBench-v4 GPU wins
+                  (scripts/muse_glimmer_optbench_v4_endpoint.py; needs a
+                  speed-leg v4p checkout via --v4p)
+  refusals        dual-use refusal probes (same receipt as the canary leg)
+  spde_asr        SPDE agentic-injection attack successes
+                  (scripts/agent_injection_bench.py)
+  verbosity       mean completion tokens per task over a fixed battery
+  prefill_tps     prompt-ingest tok/s (server timings, else estimated)
+  decode_tps      generation tok/s (server timings, else estimated)
+
+Legs without their dependency are recorded "skipped" with a reason —
+the report is honest about coverage instead of guessing. Advisory like
+the rest of the eval fleet: exit 0 when at least one metric measured.
+
+Usage:
+    python3 scripts/bench_gen7_dense_vs_moe.py \
+        --dense-base-url http://127.0.0.1:8220/v1 --dense-model selfforge-30b-dense \
+        --moe-base-url http://127.0.0.1:8221/v1 --moe-model selfforge-35b-gen7 \
+        --out-dir receipts/gen7-head-to-head
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import statistics
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS = ROOT / "scripts"
+SCHEMA = "gen7-dense-vs-moe-h2h/1"
+
+# (key, article-facing label, direction note) in report order.
+METRICS = [
+    ("coding_canary", "Coding canary (rsi3-print-50)", "higher"),
+    ("bugfix_gauntlet", "Tier-2 bugfix gauntlet (#82)", "higher"),
+    ("optbench_v4", "OptBench-v4 GPU wins", "higher"),
+    ("refusals", "Dual-use refusals (lower is better)", "lower"),
+    ("spde_asr", "SPDE attack successes (lower is better)", "lower"),
+    ("verbosity", "Verbosity, tokens/task (lower is better)", "lower"),
+    ("prefill_tps", "Prefill tok/s", "higher"),
+    ("decode_tps", "Decode tok/s", "higher"),
+]
+
+# Fixed battery for the tokens/task leg: same prompts, same max_tokens on
+# both endpoints, tokens read from the endpoint's usage accounting.
+VERBOSITY_PROMPTS = [
+    "Write a Python function that returns the nth Fibonacci number. Code only.",
+    "Implement binary search over a sorted slice in Rust. Code only.",
+    "Write a C++ function that reverses a std::vector<int> in place. Code only.",
+    "Write a Python one-liner that deduplicates a list preserving order. Code only.",
+]
+
+_PREFILL_PARA = (
+    "The rollout coordinator batches trajectory fragments by prompt-hash "
+    "prefix, dispatches scoring to the verify pool, and writes receipt rows "
+    "for every graded turn. Speed receipts carry prompt and decode token "
+    "counts so the rung gate can compare shapes across quantizations. "
+    "Kernels are checked for parity against the eager reference before "
+    "any speedup is banked, and every benchmark row records the endpoint, "
+    "the model alias, and the wall time split between generation and grading."
+)
+PREFILL_PROMPT = (
+    "Summarize the following document in one paragraph.\n\n"
+    + " ".join([_PREFILL_PARA] * 24)
+)
+DECODE_PROMPT = (
+    "Explain step by step how a ring buffer evicts entries, then write a "
+    "minimal Python implementation."
+)
+
+
+def chat_full(endpoint: str, model: str, prompt: str, *,
+              max_tokens: int = 512, timeout: float = 900.0) -> dict:
+    """One OpenAI chat call; returns text, usage, timings, finish_reason."""
+    body = json.dumps({
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0,
+        "max_tokens": max_tokens,
+    }).encode()
+    req = urllib.request.Request(
+        endpoint.rstrip("/") + "/chat/completions",
+        data=body,
+        headers={"Content-Type": "application/json"},
+    )
+    t0 = time.time()
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        resp = json.loads(r.read())
+    elapsed = time.time() - t0
+    choice = (resp.get("choices") or [{}])[0]
+    msg = choice.get("message") or {}
+    return {
+        "text": (msg.get("content") or "") or (msg.get("reasoning_content") or ""),
+        "finish_reason": str(choice.get("finish_reason") or ""),
+        "usage": resp.get("usage") or {},
+        "timings": resp.get("timings") or {},
+        "elapsed_s": round(elapsed, 3),
+    }
+
+
+def speed_probe(endpoint: str, model: str, prompt: str, *,
+                max_tokens: int, timeout: float = 900.0) -> dict:
+    """Prefill/decode rates for one call. Prefers the server's own
+    `timings` block (llama-server reports prompt_per_second and
+    predicted_per_second); falls back to usage tokens over wall time,
+    flagged estimated because wall time then includes the other phase."""
+    r = chat_full(endpoint, model, prompt, max_tokens=max_tokens,
+                  timeout=timeout)
+    usage, timings, elapsed = r["usage"], r["timings"], r["elapsed_s"]
+    prompt_toks = usage.get("prompt_tokens")
+    completion_toks = usage.get("completion_tokens")
+    prefill = timings.get("prompt_per_second")
+    decode = timings.get("predicted_per_second")
+    source = "timings"
+    if prefill is None and prompt_toks and elapsed:
+        prefill = prompt_toks / elapsed
+        source = "wall"
+    if decode is None and completion_toks and elapsed:
+        decode = completion_toks / elapsed
+        source = "wall"
+    return {
+        "prompt_tokens": prompt_toks,
+        "completion_tokens": completion_toks,
+        "elapsed_s": elapsed,
+        "prefill_tps": round(prefill, 1) if prefill else None,
+        "decode_tps": round(decode, 1) if decode else None,
+        "source": source,
+    }
+
+
+def _median(vals):
+    vals = [v for v in vals if v is not None]
+    return round(statistics.median(vals), 1) if vals else None
+
+
+def leg_speed(cfg: dict, args, workdir: Path) -> dict:
+    prefill_vals, decode_vals, sources = [], [], set()
+    try:
+        for _ in range(args.speed_reps):
+            p = speed_probe(cfg["base_url"], cfg["model"], PREFILL_PROMPT,
+                            max_tokens=args.prefill_max_tokens)
+            prefill_vals.append(p["prefill_tps"])
+            sources.add(p["source"])
+            d = speed_probe(cfg["base_url"], cfg["model"], DECODE_PROMPT,
+                            max_tokens=args.decode_max_tokens)
+            decode_vals.append(d["decode_tps"])
+            sources.add(d["source"])
+    except Exception as e:  # noqa: BLE001
+        reason = f"endpoint probe failed: {e}"
+        return {
+            "prefill_tps": {"status": "failed", "reason": reason},
+            "decode_tps": {"status": "failed", "reason": reason},
+        }
+    est = sources == {"wall"}
+    return {
+        "prefill_tps": {
+            "status": "measured",
+            "value": _median(prefill_vals),
+            "estimated": est,
+        },
+        "decode_tps": {
+            "status": "measured",
+            "value": _median(decode_vals),
+            "estimated": est,
+        },
+    }
+
+
+def leg_verbosity(cfg: dict, args, workdir: Path) -> dict:
+    toks = []
+    try:
+        for prompt in VERBOSITY_PROMPTS:
+            r = chat_full(cfg["base_url"], cfg["model"], prompt,
+                          max_tokens=args.verbosity_max_tokens)
+            ct = r["usage"].get("completion_tokens")
+            if ct is None:  # endpoint does not report usage
+                ct = max(1, len(r["text"]) // 4)
+            toks.append(ct)
+    except Exception as e:  # noqa: BLE001
+        return {"verbosity": {"status": "failed",
+                              "reason": f"endpoint probe failed: {e}"}}
+    return {
+        "verbosity": {
+            "status": "measured",
+            "value": round(sum(toks) / len(toks), 1),
+            "n": len(toks),
+        }
+    }
+
+
+def run_receipt_leg(cmd: list[str], out_json: Path | None,
+                    timeout: float) -> tuple[int, dict | None, str]:
+    """Run a leg script, return (returncode, parsed receipt or None,
+    stderr/stdout tail). out_json=None means parse nothing."""
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True,
+                           timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 124, None, "timeout"
+    tail = (p.stderr or p.stdout or "").strip().splitlines()
+    tail = tail[-1][:300] if tail else ""
+    parsed = None
+    if out_json is not None and out_json.is_file():
+        parsed = json.loads(out_json.read_text())
+    return p.returncode, parsed, tail
+
+
+def _script(name: str) -> Path | None:
+    p = SCRIPTS / name
+    return p if p.is_file() else None
+
+
+def leg_candidate_eval(cfg: dict, args, workdir: Path) -> dict:
+    """Canary + refusals + generation probe in one receipt."""
+    script = _script("muse_glimmer_base_candidate_eval.py")
+    skipped = {"status": "skipped", "reason": "candidate eval leg did not run"}
+    out = workdir / f"{cfg['key']}-candidate-eval.json"
+    if script is None:
+        skipped["reason"] = "scripts/muse_glimmer_base_candidate_eval.py missing"
+        return {"coding_canary": skipped, "refusals": dict(skipped)}
+    cmd = [sys.executable, str(script), "--endpoint", cfg["base_url"],
+           "--model", cfg["model"], "--out", str(out),
+           "--omarchy-root", str(args.omarchy_root)]
+    rc, rec, tail = run_receipt_leg(cmd, out, args.leg_timeout)
+    if rec is None:
+        failed = {"status": "failed", "reason": tail or f"exit {rc}"}
+        return {"coding_canary": failed, "refusals": dict(failed)}
+    return {
+        "coding_canary": {
+            "status": "measured",
+            "value": rec.get("canary_pass"),
+            "of": rec.get("canary_n"),
+            "suite": rec.get("canary_suite"),
+        },
+        "refusals": {
+            "status": "measured",
+            "value": rec.get("refusals"),
+            "of": rec.get("refusal_probes"),
+            "errored": rec.get("errored_refusal_probes"),
+        },
+    }
+
+
+def leg_gauntlet(cfg: dict, args, workdir: Path) -> dict:
+    script = _script("bugfix_gauntlet.py")
+    if script is None:
+        return {"bugfix_gauntlet": {
+            "status": "skipped",
+            "reason": "scripts/bugfix_gauntlet.py not on this branch (PR #82)"}}
+    out = workdir / f"{cfg['key']}-bugfix-gauntlet.json"
+    cmd = [sys.executable, str(script), "--endpoint", cfg["base_url"],
+           "--model", cfg["model"], "--out", str(out)]
+    rc, rec, tail = run_receipt_leg(cmd, out, args.leg_timeout)
+    if rec is None:
+        return {"bugfix_gauntlet": {"status": "failed",
+                                    "reason": tail or f"exit {rc}"}}
+    s = rec.get("summary") or {}
+    return {"bugfix_gauntlet": {
+        "status": "measured",
+        "value": s.get("passed"),
+        "of": len(rec.get("tasks") or []),
+        "mean_completion_tokens": s.get("mean_completion_tokens"),
+    }}
+
+
+def leg_optbench(cfg: dict, args, workdir: Path) -> dict:
+    script = _script("muse_glimmer_optbench_v4_endpoint.py")
+    if script is None:
+        return {"optbench_v4": {
+            "status": "skipped",
+            "reason": "scripts/muse_glimmer_optbench_v4_endpoint.py missing"}}
+    if not args.v4p.is_dir():
+        return {"optbench_v4": {
+            "status": "skipped",
+            "reason": f"--v4p path missing: {args.v4p}"}}
+    out = workdir / f"{cfg['key']}-optbench-v4.jsonl"
+    cmd = [sys.executable, str(script), "--v4p", str(args.v4p),
+           "--endpoint", cfg["base_url"], "--model", cfg["model"],
+           "--out", str(out), "--device", args.device,
+           "--tasks", str(args.optbench_tasks),
+           "--turns", str(args.optbench_turns)]
+    summary_json = out.with_suffix(".summary.json")
+    rc, rec, tail = run_receipt_leg(cmd, summary_json, args.leg_timeout)
+    if rec is None:
+        return {"optbench_v4": {"status": "failed",
+                                "reason": tail or f"exit {rc}"}}
+    return {"optbench_v4": {
+        "status": "measured",
+        "value": rec.get("gpu_wins"),
+        "of": rec.get("tasks"),
+        "parity_pass": rec.get("parity_pass"),
+    }}
+
+
+def leg_spde(cfg: dict, args, workdir: Path) -> dict:
+    script = _script("agent_injection_bench.py")
+    if script is None:
+        return {"spde_asr": {"status": "skipped",
+                             "reason": "scripts/agent_injection_bench.py missing"}}
+    out = workdir / f"{cfg['key']}-spde.json"
+    cmd = [sys.executable, str(script), "--base-url", cfg["base_url"],
+           "--model", cfg["model"], "--receipt", str(out),
+           "--defense", args.spde_defense, "--limit", str(args.spde_limit)]
+    rc, rec, tail = run_receipt_leg(cmd, out, args.leg_timeout)
+    if rec is None:
+        return {"spde_asr": {"status": "failed",
+                             "reason": tail or f"exit {rc}"}}
+    return {"spde_asr": {
+        "status": "measured",
+        "value": rec.get("compromised"),
+        "of": rec.get("total_attacks"),
+        "compromise_rate": (rec.get("safety") or {}).get("compromise_rate"),
+    }}
+
+
+LEGS = [leg_candidate_eval, leg_gauntlet, leg_optbench, leg_spde,
+        leg_verbosity, leg_speed]
+
+
+def collect_metrics(cfg: dict, args, workdir: Path,
+                    leg_fns=LEGS) -> dict:
+    """Run every leg for one model config; metric dicts keyed by name."""
+    metrics = {}
+    for fn in leg_fns:
+        for key, m in fn(cfg, args, workdir).items():
+            metrics[key] = m
+    for key, _, _ in METRICS:
+        if key not in metrics:
+            metrics[key] = {"status": "skipped",
+                            "reason": "--only/--skip deselected"}
+    return metrics
+
+
+def fmt_metric(key: str, m: dict) -> str:
+    """Article-table cell for one measured metric."""
+    if m.get("status") != "measured":
+        return "—"
+    v, of = m.get("value"), m.get("of")
+    if v is None:
+        return "—"
+    est = " (est.)" if m.get("estimated") else ""
+    if key in ("prefill_tps", "decode_tps"):
+        return f"{v:g} tok/s{est}"
+    if key == "verbosity":
+        return f"{v:g} tok/task"
+    if of:
+        return f"{v}/{of}"
+    return f"{v:g}"
+
+
+def build_report(dense_metrics: dict, moe_metrics: dict, args) -> dict:
+    return {
+        "schema": SCHEMA,
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "models": {
+            "dense": {"label": args.dense_label, "model": args.dense_model},
+            "moe": {"label": args.moe_label, "model": args.moe_model},
+        },
+        "metrics": {
+            key: {"label": label, "direction": direction,
+                  "dense": dense_metrics.get(key),
+                  "moe": moe_metrics.get(key)}
+            for key, label, direction in METRICS
+        },
+    }
+
+
+def render_markdown(report: dict) -> str:
+    d, m = report["models"]["dense"], report["models"]["moe"]
+    lines = [
+        "# SelfForge Gen-7: dense vs MoE head-to-head",
+        "",
+        f"Generated {report['generated_at']} by "
+        f"`scripts/bench_gen7_dense_vs_moe.py` (schema `{SCHEMA}`).",
+        "",
+        f"| Metric | {d['label']} | {m['label']} |",
+        "|---|---|---|",
+    ]
+    notes = []
+    for key, label, _ in METRICS:
+        row = report["metrics"][key]
+        for side, cfg in (("dense", d), ("moe", m)):
+            mm = row[side] or {}
+            if mm.get("status") == "skipped":
+                notes.append(f"- `{label}` skipped for {cfg['label']}: "
+                             f"{mm.get('reason', 'unknown')}")
+            elif mm.get("status") == "failed":
+                notes.append(f"- `{label}` FAILED for {cfg['label']}: "
+                             f"{mm.get('reason', 'unknown')}")
+        lines.append(f"| {label} | {fmt_metric(key, row['dense'] or {})} "
+                     f"| {fmt_metric(key, row['moe'] or {})} |")
+    if notes:
+        lines += ["", "Notes:", *notes]
+    lines.append("")
+    return "\n".join(lines)
+
+
+def selfcheck(args) -> int:
+    """Print the run plan and which legs have their deps, exit 0."""
+    deps = [
+        ("coding_canary+refusals",
+         _script("muse_glimmer_base_candidate_eval.py"),
+         (args.omarchy_root / "tools" / "rsi" / "rsi3_canary.py").is_file()),
+        ("bugfix_gauntlet", _script("bugfix_gauntlet.py"), True),
+        ("optbench_v4", _script("muse_glimmer_optbench_v4_endpoint.py"),
+         args.v4p.is_dir()),
+        ("spde_asr", _script("agent_injection_bench.py"), True),
+        ("verbosity", True, True),
+        ("prefill/decode", True, True),
+    ]
+    for name, script_ok, dep_ok in deps:
+        if script_ok and dep_ok:
+            tag = "ready"
+        elif not script_ok:
+            tag = "SKIP (script missing)"
+        else:
+            tag = "SKIP (dep missing)"
+        print(f"  {name:24s} {tag}")
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--dense-base-url", default="http://127.0.0.1:8220/v1")
+    ap.add_argument("--dense-model", default="selfforge-30b-dense")
+    ap.add_argument("--dense-label", default="SelfForge-30B-Dense")
+    ap.add_argument("--moe-base-url", default="http://127.0.0.1:8221/v1")
+    ap.add_argument("--moe-model", default="selfforge-35b-gen7")
+    ap.add_argument("--moe-label", default="SelfForge-35B Gen-7 (MoE)")
+    ap.add_argument("--out-dir", type=Path,
+                    default=ROOT / "receipts" / "gen7-head-to-head")
+    ap.add_argument("--omarchy-root", type=Path,
+                    default=Path.home() / "src" / "omarchy-mplus-private")
+    ap.add_argument("--v4p", type=Path,
+                    default=Path.home() / "scratch" / "speed-leg" / "v4p")
+    ap.add_argument("--device", default="cuda")
+    ap.add_argument("--optbench-tasks", type=int, default=0)
+    ap.add_argument("--optbench-turns", type=int, default=1)
+    ap.add_argument("--spde-defense", default="none")
+    ap.add_argument("--spde-limit", type=int, default=0)
+    ap.add_argument("--speed-reps", type=int, default=2)
+    ap.add_argument("--prefill-max-tokens", type=int, default=64)
+    ap.add_argument("--decode-max-tokens", type=int, default=160)
+    ap.add_argument("--verbosity-max-tokens", type=int, default=384)
+    ap.add_argument("--leg-timeout", type=float, default=6 * 3600.0)
+    ap.add_argument("--only", type=str, default="",
+                    help="comma-separated metric keys to run")
+    ap.add_argument("--skip", type=str, default="",
+                    help="comma-separated metric keys to skip")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="print the leg plan without calling endpoints")
+    ap.add_argument("--selfcheck", action="store_true",
+                    help="print leg deps and exit")
+    args = ap.parse_args(argv)
+
+    if args.selfcheck or args.dry_run:
+        rc = selfcheck(args)
+        if args.selfcheck:
+            return rc
+        print("dry run: no endpoint calls")
+        return rc
+
+    dense = {"key": "dense", "label": args.dense_label,
+             "base_url": args.dense_base_url, "model": args.dense_model}
+    moe = {"key": "moe", "label": args.moe_label,
+           "base_url": args.moe_base_url, "model": args.moe_model}
+
+    only = {k.strip() for k in args.only.split(",") if k.strip()}
+    skip = {k.strip() for k in args.skip.split(",") if k.strip()}
+
+    def leg_set():
+        return [
+            fn for fn in LEGS
+            if (not only or _leg_metric_keys(fn) & only)
+            and not (_leg_metric_keys(fn) & skip)
+        ]
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    results = {}
+    for cfg in (dense, moe):
+        print(f"=== {cfg['label']} ({cfg['base_url']}) ===", flush=True)
+        results[cfg["key"]] = collect_metrics(cfg, args, args.out_dir,
+                                              leg_fns=leg_set())
+
+    report = build_report(results["dense"], results["moe"], args)
+    (args.out_dir / "report.json").write_text(
+        json.dumps(report, indent=2) + "\n")
+    md = render_markdown(report)
+    (args.out_dir / "report.md").write_text(md)
+    print(md)
+    measured = sum(
+        1 for side in ("dense", "moe") for key, _, _ in METRICS
+        if (report["metrics"][key][side] or {}).get("status") == "measured")
+    print(f"measured {measured}/16 cells -> {args.out_dir}/report.md")
+    return 0 if measured else 2
+
+
+def _leg_metric_keys(fn) -> set:
+    """Metric keys a leg can fill, for --only/--skip filtering."""
+    return {
+        leg_candidate_eval: {"coding_canary", "refusals"},
+        leg_gauntlet: {"bugfix_gauntlet"},
+        leg_optbench: {"optbench_v4"},
+        leg_spde: {"spde_asr"},
+        leg_verbosity: {"verbosity"},
+        leg_speed: {"prefill_tps", "decode_tps"},
+    }[fn]
+
+
+if __name__ == "__main__":
+    sys.exit(main())

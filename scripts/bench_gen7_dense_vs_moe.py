@@ -43,6 +43,9 @@ import time
 import urllib.request
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import token_accounting as ta  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "scripts"
 SCHEMA = "gen7-dense-vs-moe-h2h/1"
@@ -55,6 +58,7 @@ METRICS = [
     ("refusals", "Dual-use refusals (lower is better)", "lower"),
     ("spde_asr", "SPDE attack successes (lower is better)", "lower"),
     ("verbosity", "Verbosity, tokens/task (lower is better)", "lower"),
+    ("total_tokens_to_solve", "Total tokens to solve (lower is better)", "lower"),
     ("prefill_tps", "Prefill tok/s", "higher"),
     ("decode_tps", "Decode tok/s", "higher"),
 ]
@@ -311,6 +315,7 @@ def leg_gauntlet(cfg: dict, args, workdir: Path, selected: set) -> dict:
         "value": s.get("passed"),
         "of": len(rec.get("tasks") or []),
         "mean_completion_tokens": s.get("mean_completion_tokens"),
+        "total_tokens_to_solve": s.get("total_tokens_to_solve"),
     }}
 
 
@@ -343,6 +348,7 @@ def leg_optbench(cfg: dict, args, workdir: Path, selected: set) -> dict:
         "value": rec.get("gpu_wins"),
         "of": rec.get("tasks"),
         "parity_pass": rec.get("parity_pass"),
+        "total_tokens_to_solve": rec.get("total_tokens_to_solve"),
     }}
 
 
@@ -385,6 +391,27 @@ def collect_metrics(cfg: dict, args, workdir: Path, selected: set,
         for key, m in fn(cfg, args, workdir, selected).items():
             if key in selected:
                 metrics[key] = m
+    if "total_tokens_to_solve" in selected and "total_tokens_to_solve" not in metrics:
+        sub_summaries = [
+            m["total_tokens_to_solve"]
+            for m in metrics.values()
+            if isinstance(m, dict)
+            and m.get("status") == "measured"
+            and isinstance(m.get("total_tokens_to_solve"), dict)
+            and m["total_tokens_to_solve"].get("tasks")
+        ]
+        if sub_summaries:
+            merged = ta.merge_token_summaries(sub_summaries)
+            metrics["total_tokens_to_solve"] = {
+                "status": "measured",
+                "value": merged["total_tokens"],
+                **merged,
+            }
+        else:
+            metrics["total_tokens_to_solve"] = {
+                "status": "skipped",
+                "reason": "no solved-task leg reported total_tokens_to_solve",
+            }
     for key, _, _ in METRICS:
         if key not in metrics:
             metrics[key] = {"status": "skipped",
@@ -404,6 +431,8 @@ def fmt_metric(key: str, m: dict) -> str:
         return f"{v:g} tok/s{est}"
     if key == "verbosity":
         return f"{v:g} tok/task"
+    if key == "total_tokens_to_solve":
+        return ta.format_tokens_to_solve(m)
     if of:
         return f"{v}/{of}"
     return f"{v:g}"
@@ -551,7 +580,7 @@ def main(argv=None) -> int:
     measured = sum(
         1 for side in ("dense", "moe") for key, _, _ in METRICS
         if (report["metrics"][key][side] or {}).get("status") == "measured")
-    print(f"measured {measured}/16 cells -> {args.out_dir}/report.md")
+    print(f"measured {measured}/{2 * len(METRICS)} cells -> {args.out_dir}/report.md")
     return 0 if measured else 2
 
 

@@ -39,6 +39,9 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import token_accounting as tok_acct  # noqa: E402
+
 SCHEMA = "bugfix-gauntlet/1"
 DEFAULT_TASKS = (
     Path(__file__).resolve().parent.parent
@@ -78,6 +81,8 @@ class Result:
     wall_s: float = 0.0
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    total_tokens: int | None = None
     tokens_estimated: bool = False
     error: str = ""
 
@@ -353,11 +358,18 @@ def run_task(task: Task, chat_fn, scratch: Path, max_tokens: int,
     prompt = build_prompt(task)
     text, usage = chat_fn(prompt, max_tokens=max_tokens)
     res.gen_s = time.monotonic() - t0
+    sample = tok_acct.extract_usage_tokens(usage, text=text, prompt_text=prompt)
     if usage:
-        res.prompt_tokens = usage.get("prompt_tokens")
-        res.completion_tokens = usage.get("completion_tokens")
+        res.prompt_tokens = sample.prompt_tokens
+        res.completion_tokens = sample.completion_tokens
+        res.reasoning_tokens = sample.reasoning_tokens
+        res.total_tokens = sample.total_tokens
+        res.tokens_estimated = sample.estimated
     else:
+        res.prompt_tokens = sample.prompt_tokens
         res.completion_tokens = max(1, len(text) // 4)
+        res.reasoning_tokens = 0
+        res.total_tokens = (res.prompt_tokens or 0) + res.completion_tokens
         res.tokens_estimated = True
 
     patch = extract_patch(text)
@@ -395,6 +407,20 @@ def summarize(results: list[Result]) -> dict:
         d["n"] += 1
         d["passed"] += int(r.passed)
     toks = [r.completion_tokens for r in ran if r.completion_tokens]
+    token_summary = tok_acct.aggregate_tokens_to_solve([
+        tok_acct.TaskTokenRecord(
+            task_id=r.task_id,
+            solved=r.passed,
+            prompt_tokens=r.prompt_tokens or 0,
+            completion_tokens=r.completion_tokens or 0,
+            reasoning_tokens=r.reasoning_tokens or 0,
+            total_tokens=r.total_tokens or ((r.prompt_tokens or 0) + (r.completion_tokens or 0)),
+            wall_s=r.wall_s,
+            gen_s=r.gen_s,
+            estimated=r.tokens_estimated,
+        )
+        for r in ran
+    ])
     return {
         "n_tasks": len(results),
         "n_run": len(ran),
@@ -404,6 +430,7 @@ def summarize(results: list[Result]) -> dict:
         "mean_wall_s": round(sum(r.wall_s for r in ran) / len(ran), 3) if ran else None,
         "mean_gen_s": round(sum(r.gen_s for r in ran) / len(ran), 3) if ran else None,
         "mean_completion_tokens": round(sum(toks) / len(toks), 1) if toks else None,
+        "total_tokens_to_solve": token_summary,
         "by_lang": by_lang,
     }
 

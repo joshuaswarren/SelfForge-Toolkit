@@ -350,3 +350,43 @@ def test_cli_unknown_metric_rejected(capsys):
     rc = h2h.main(["--only", "bogus_metric"])
     assert rc == 2
     assert "bogus_metric" in capsys.readouterr().err
+
+
+def test_total_tokens_to_solve_aggregates_and_renders(monkeypatch, tmp_path):
+    rec = {
+        "schema": "muse-glimmer-optbench-v4/1",
+        "tasks": 60,
+        "parity_pass": 48,
+        "gpu_wins": 46,
+        "total_tokens_to_solve": {
+            "tasks": 60,
+            "solved": 46,
+            "prompt_tokens": 30000,
+            "completion_tokens": 12000,
+            "reasoning_tokens": 1500,
+            "total_tokens": 42000,
+            "tokens_per_solved_task": 913.0,
+            "median_tokens_solved": 810.0,
+            "total_wall_s": 220.0,
+            "total_gen_s": 55.0,
+            "estimated_tasks": 0,
+        },
+    }
+    v4p = tmp_path / "v4p"
+    v4p.mkdir()
+    monkeypatch.setattr(h2h, "_script", lambda name: Path(name))
+    monkeypatch.setattr(h2h, "run_receipt_leg", _stub_runner(rec))
+    cfg = {"key": "moe", "base_url": "u", "model": "m"}
+    metrics = h2h.collect_metrics(
+        cfg, _args(v4p=v4p), tmp_path, {"optbench_v4", "total_tokens_to_solve"},
+        leg_fns=[h2h.leg_optbench],
+    )
+    tts = metrics["total_tokens_to_solve"]
+    assert tts["status"] == "measured"
+    assert tts["total_tokens"] == 42000
+    assert tts["tokens_per_solved_task"] == 913.0
+    assert tts["median_tokens_solved"] == 810.0
+    cell = h2h.fmt_metric("total_tokens_to_solve", tts)
+    assert "42,000 tok" in cell
+    assert "913.0/solved" in cell
+    assert "med 810.0" in cell

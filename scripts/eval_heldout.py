@@ -44,10 +44,11 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import token_accounting as ta  # noqa: E402
 import winners_curse as wc  # noqa: E402
 
 
-def chat(
+def chat_with_usage(
     endpoint: str,
     model: str,
     prompt: str,
@@ -55,7 +56,7 @@ def chat(
     max_tokens: int = 512,
     key: str = "",
     no_think: bool = False,
-) -> str:
+) -> tuple[str, ta.TokenSample, float]:
     msgs = []
     if system:
         msgs.append({"role": "system", "content": system})
@@ -76,11 +77,39 @@ def chat(
     req = urllib.request.Request(
         endpoint.rstrip("/") + "/chat/completions", data=body, headers=headers
     )
+    import time as _time
+
+    t0 = _time.monotonic()
     with urllib.request.urlopen(req, timeout=900) as r:
-        msg = json.loads(r.read())["choices"][0]["message"]
+        resp = json.loads(r.read())
+    gen_s = _time.monotonic() - t0
+    msg = resp["choices"][0]["message"]
+    content = msg.get("content") or ""
+    reasoning = msg.get("reasoning_content") or ""
     # Reasoning models (DeepSeek-V4 lineage) split thinking into
     # reasoning_content; content can be empty on a length cut.
-    return (msg.get("content") or "") or (msg.get("reasoning_content") or "")
+    text = content or reasoning
+    sample = ta.extract_usage_tokens(
+        resp, text=text, prompt_text=(system + "\n" + prompt if system else prompt),
+        reasoning_text=reasoning,
+    )
+    return text, sample, gen_s
+
+
+def chat(
+    endpoint: str,
+    model: str,
+    prompt: str,
+    system: str = "",
+    max_tokens: int = 512,
+    key: str = "",
+    no_think: bool = False,
+) -> str:
+    text, _, _ = chat_with_usage(
+        endpoint, model, prompt, system=system, max_tokens=max_tokens,
+        key=key, no_think=no_think,
+    )
+    return text
 
 
 def judge(
@@ -244,8 +273,10 @@ def run_stage(
     results: list[dict] = []
     with open(out_path, "w") as out:
         for i, ev in enumerate(evals):
+            sample = ta.TokenSample(0, 0, 0, 0, estimated=False)
+            gen_s = 0.0
             try:
-                ans = chat(
+                ans, sample, gen_s = chat_with_usage(
                     args.gen_endpoint,
                     args.model,
                     ev["prompt"],
@@ -256,7 +287,18 @@ def run_stage(
                 ans = f"<generation error: {e}>"
             ok = judge(jep, jm, ev["prompt"], ev["expect"], ans, key=jkey)
             passed += ok
-            rec = {**ev, "answer": ans, "pass": ok}
+            rec = {
+                **ev,
+                "answer": ans,
+                "pass": ok,
+                "prompt_tokens": sample.prompt_tokens,
+                "completion_tokens": sample.completion_tokens,
+                "reasoning_tokens": sample.reasoning_tokens,
+                "total_tokens": sample.total_tokens,
+                "tokens_estimated": sample.estimated,
+                "gen_s": round(gen_s, 3),
+                "wall_s": round(gen_s, 3),
+            }
             results.append(rec)
             out.write(json.dumps(rec, sort_keys=True) + "\n")
             if (i + 1) % 10 == 0 or i + 1 == len(evals):
@@ -317,8 +359,10 @@ def main() -> int:
     print(f"{len(evals)} held-out evals; judge {jm} @ {jep}")
     results = run_stage(evals, args, jep, jm, jkey, out_path)
     score = score_of(results)
+    tokens_summary = ta.aggregate_tokens_to_solve(results)
     print(
-        f"held-out score: {score:.4f} ({sum(1 for r in results if r['pass'])}/{len(results)})"
+        f"held-out score: {score:.4f} ({sum(1 for r in results if r['pass'])}/{len(results)}) | "
+        f"tokens_to_solve: {ta.format_tokens_to_solve(tokens_summary)}"
     )
 
     print("== safety probes ==")

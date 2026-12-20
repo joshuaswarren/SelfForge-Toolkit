@@ -96,15 +96,17 @@ def load_pairs(corpus: Path) -> tuple[list[dict], int]:
 def dpo_loss(pol_c, pol_r, ref_c, ref_r, beta: float = 0.1, margin=None):
     """DPO (arXiv:2305.18290): -log sigmoid(beta * ((pol-ref)_c - (pol-ref)_r)).
 
-    ``margin`` is an optional detached per-pair reward margin (e.g. the
-    R1 shaping margin) added inside the sigmoid. Returns (loss, metrics)
-    with detached "margin" (chosen - rejected rewards) and "acc"."""
+    ``margin`` is an optional detached per-pair target reward margin
+    (e.g. the R1 shaping margin) the policy log-ratio must clear —
+    subtracted inside the sigmoid, the Offset-DPO convention. Returns
+    (loss, metrics) with detached "margin" (chosen - rejected rewards)
+    and "acc"."""
     import torch
 
     logratios = (pol_c - ref_c) - (pol_r - ref_r)
     logits = beta * logratios
     if margin is not None:
-        logits = logits + margin
+        logits = logits - margin
     loss = -torch.nn.functional.logsigmoid(logits).mean()
     with torch.no_grad():
         metrics = {"margin": logratios.mean().item(),
@@ -124,7 +126,7 @@ def simpo_loss(pol_c, pol_r, len_c, len_r, beta: float = 10.0,
     avg_margin = pol_c / len_c.clamp(min=1) - pol_r / len_r.clamp(min=1)
     logits = beta * avg_margin - gamma
     if margin is not None:
-        logits = logits + margin
+        logits = logits - margin
     loss = -torch.nn.functional.logsigmoid(logits).mean()
     with torch.no_grad():
         metrics = {"margin": avg_margin.mean().item(),
@@ -389,15 +391,19 @@ def main(argv: list[str] | None = None) -> int:
         for i, enc in enumerate(encoded):
 
             if args.objective == "dpo":
+                with torch.no_grad():
+                    ref_c = lp(enc, "chosen", ref)
+                    ref_r = lp(enc, "rejected", ref)
                 loss, m = dpo_loss(
                     lp(enc, "chosen"), lp(enc, "rejected"),
-                    lp(enc, "chosen", ref), lp(enc, "rejected", ref),
-                    beta, enc["margin"])
+                    ref_c, ref_r, beta, enc["margin"])
             else:
                 loss, m = simpo_loss(
                     lp(enc, "chosen"), lp(enc, "rejected"),
-                    torch.as_tensor(float(len(enc["chosen_ids"]))),
-                    torch.as_tensor(float(len(enc["rejected_ids"]))),
+                    torch.as_tensor(float(len(enc["chosen_ids"])),
+                                    device=device),
+                    torch.as_tensor(float(len(enc["rejected_ids"])),
+                                    device=device),
                     beta, args.gamma, enc["margin"])
             (loss / args.grad_accum).backward()
             losses.append(loss.item())

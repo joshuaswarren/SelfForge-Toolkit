@@ -72,8 +72,49 @@ def test_dpo_loss_tracks_the_policy_gap():
 def test_dpo_loss_accepts_a_shaping_margin():
     z = torch.zeros(1)
     loss, _ = t.dpo_loss(z, z, z, z, beta=0.1, margin=torch.tensor([0.4]))
+    # the margin is a target to clear: logits = beta*logratio - margin
     assert loss.item() == pytest.approx(
-        -torch.nn.functional.logsigmoid(torch.tensor(0.4)).item())
+        -torch.nn.functional.logsigmoid(torch.tensor(-0.4)).item())
+
+
+def _pol_grad(loss, pol_c, pol_r):
+    loss.backward()
+    return pol_c.grad.item(), pol_r.grad.item()
+
+
+def test_shaping_margin_is_a_target_the_policy_must_clear():
+    """Sign regression: margin > 0 means chosen is better-shaped, so the
+    policy log-ratio must clear a larger target -> higher loss and a
+    stronger gradient toward chosen, never relieved (Offset-DPO/SimPO
+    target-margin convention)."""
+    z = torch.zeros(1)
+
+    def dpo(margin):
+        pol_c = torch.tensor([0.0], requires_grad=True)
+        pol_r = torch.tensor([0.0], requires_grad=True)
+        loss, _ = t.dpo_loss(pol_c, pol_r, z, z, beta=0.1,
+                           margin=torch.tensor([margin]))
+        return loss, _pol_grad(loss, pol_c, pol_r)
+
+    def simpo(margin):
+        pol_c = torch.tensor([0.0], requires_grad=True)
+        pol_r = torch.tensor([0.0], requires_grad=True)
+        loss, _ = t.simpo_loss(pol_c, pol_r, torch.ones(1), torch.ones(1),
+                             beta=10.0, gamma=0.0,
+                             margin=torch.tensor([margin]))
+        return loss, _pol_grad(loss, pol_c, pol_r)
+
+    for fn in (dpo, simpo):
+        pos, _ = fn(0.4)
+        zero, _ = fn(0.0)
+        neg, _ = fn(-0.4)
+        # a better-shaped chosen raises the bar; a worse-shaped one lowers it
+        assert pos.item() > zero.item() > neg.item()
+        # gradient toward chosen is strictly stronger for the higher target
+        _, (gc_pos, gr_pos) = fn(0.4)
+        _, (gc_zero, gr_zero) = fn(0.0)
+        assert gc_pos < gc_zero < 0      # steeper descent on logp(chosen)
+        assert gr_pos > gr_zero > 0      # steeper ascent on logp(rejected)
 
 
 def test_simpo_loss_is_length_normalized():

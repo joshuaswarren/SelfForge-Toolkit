@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
-"""Bit-exact parity test: ftok CLI vs HF tokenizers.
+"""Bit-exact parity test: ftok CLI vs HF tokenizers (+ libtoks).
 
 Self-contained: compiles tokenizer/ftok_cli.c + fast_tokenizer.c with cc
 into a temp dir if needed, exports .ftok binaries via
 export_tokenizer.py when missing, and skips any model whose HF
 tokenizer.json is not in the local cache. Uses the CLI's `records`
 batch mode (one process per model). Exits nonzero on any mismatch.
+
+When `import toks` (Apache-2.0 actual-computer/toks) is available it
+becomes a second, ~150x faster oracle: all random texts are compared
+three ways (ftok/HF/libtoks) and a bulk leg encodes every .py under
+tokenizer/ + scripts/ through ftok and libtoks, with the first 256 KiB
+also checked against HF. Without libtoks the suite is unchanged (HF
+oracle only) and the bulk leg stops at the same 256 KiB budget.
 """
 import glob
 import os
@@ -99,9 +106,36 @@ def _ftok_batch(ftok_bin, ftok_model, texts):
     return out
 
 
+def _libtoks(tok_json):
+    try:
+        import toks
+    except ImportError:
+        return None
+    try:
+        return toks.Tokenizer.from_file(tok_json)
+    except Exception:
+        return None
+
+
+def _bulk_texts():
+    # Repo source files: multi-KB real text with the unicode/scripts mix
+    # the random pool cannot synthesize. Cheap only because the libtoks
+    # oracle is ~150x the HF path; capped through HF for cross-check.
+    files = sorted(glob.glob(os.path.join(HERE, "*.py")) +
+                   glob.glob(os.path.join(HERE, "..", "scripts", "*.py")))
+    out = []
+    for f in files:
+        try:
+            out.append(open(f, encoding="utf-8", errors="replace").read())
+        except OSError:
+            pass
+    return [t for t in out if t.strip()]
+
+
 def run_model(name, tok_json, ftok_bin, ftok_model, n_random=4000):
     from tokenizers import Tokenizer
     tok = Tokenizer.from_file(tok_json)
+    lt = _libtoks(tok_json)
     tests = list(TESTS)
     import random
     import string
@@ -141,7 +175,53 @@ def run_model(name, tok_json, ftok_bin, ftok_model, n_random=4000):
                 print(f"  MISMATCH #{i} {name!r}: {t[:60]!r}")
                 print(f"    hf : {h[:40]}")
                 print(f"    ft : {fts[i][:40]}")
-    print(f"{name}: {len(tests)-fails}/{len(tests)} exact")
+        if lt is not None:
+            lid = lt.encode(t)
+            if lid != h:
+                fails += 1
+                if fails <= 5:
+                    print(f"  ORACLE-DIFF #{i} {name!r}: {t[:60]!r}")
+                    print(f"    hf : {h[:40]}")
+                    print(f"    lt : {lid[:40]}")
+    bulk = _bulk_texts()
+    ftb = _ftok_batch(ftok_bin, ftok_model, bulk)
+    if ftb is None or len(ftb) != len(bulk):
+        print(f"{name}: FATAL ftok bulk batch failed")
+        return len(tests) + len(bulk)
+    rfails = fails
+    # Every file is checked against at least one oracle: libtoks when
+    # present, else HF while its byte budget lasts. HF also cross-checks
+    # libtoks on the first hf_budget bytes so a libtoks-specific bug is
+    # seen as an oracle diff, not an ftok failure.
+    hf_budget = 262144
+    checked = 0
+    for i, t in enumerate(bulk):
+        ok = True
+        lid = lt.encode(t) if lt is not None else None
+        h = None
+        if hf_budget > 0 or lt is None:
+            if hf_budget <= 0 and lt is None:
+                break  # no oracle left for this file
+            h = tok.encode(t, add_special_tokens=False).ids
+            hf_budget -= len(t.encode())
+        if lid is not None:
+            ok = ftb[i] == lid
+            if h is not None and lid != h:
+                fails += 1
+                if fails <= 5:
+                    print(f"  BULK ORACLE-DIFF #{i} {name!r}")
+        elif h is not None:
+            ok = ftb[i] == h
+        if not ok:
+            fails += 1
+            if fails <= 5:
+                print(f"  BULK MISMATCH #{i} {name!r}: {len(t)} chars")
+        checked += 1
+    bfails = fails - rfails
+    print(f"{name}: {len(tests)-rfails}/{len(tests)} random exact, "
+          f"{checked-bfails}/{checked} bulk exact "
+          f"({checked}/{len(bulk)} files), "
+          f"oracle={'libtoks+hf' if lt else 'hf'}")
     return fails
 
 
@@ -162,6 +242,9 @@ def main():
         "llama": glob.glob(os.path.join(
             hub, "models--hf-internal-testing--llama-tokenizer",
             "snapshots", "*", "tokenizer.json")),
+        "qwen4": glob.glob(os.path.join(
+            hub, "models--Qwen--Qwen4-35B-A3B", "snapshots", "*",
+            "tokenizer-compat", "tokenizer.json")),
     }
     total = 0
     ran = 0

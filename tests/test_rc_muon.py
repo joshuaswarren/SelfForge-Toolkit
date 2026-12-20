@@ -181,6 +181,34 @@ def test_companion_kappa_follows_matrix_load():
     torch.testing.assert_close(n, expected, atol=1e-7, rtol=1e-7)
 
 
+def test_companion_bias_correction_tracks_the_running_beta_product():
+    """kappa varies between steps (changing load): the correction is the
+    running product of the betas actually applied, 1 - prod_s beta ** kappa_s,
+    not 1 - beta ** (kappa_t * t) which retroactively applies today's beta.
+
+    With a constant gradient the product form leaves m_hat = g and
+    v_hat = g ** 2, so each step's increment is exactly -lr_t * sign(g);
+    the stale-beta form under-weights step 1's contribution and lands off."""
+    w = torch.nn.Parameter(torch.eye(2, dtype=torch.float64))
+    n = torch.nn.Parameter(torch.zeros(2, dtype=torch.float64))
+    opt = rc.RCMuon([("w", w), ("norm", n)], m_ref=100, lr=0.0, wd=0.0,
+                    companion_lr=0.01, companion_wd=0.0)
+    g = torch.tensor([1.0, -1.0], dtype=torch.float64)
+    for tokens in (100, 300):               # dtau 1 then 3 -> kappa 1 then 2
+        w.grad = torch.zeros_like(w)
+        n.grad = g.clone()
+        opt.step({"w": tokens})
+    st = opt.state[id(n)]
+    # raw EMA = (1 - prod_s beta_s) * g under a constant gradient
+    torch.testing.assert_close(st["m"], (1.0 - 0.9 ** 3.0) * g, atol=1e-12, rtol=1e-12)
+    torch.testing.assert_close(st["v"], (1.0 - 0.95 ** 3.0) * g.pow(2),
+                               atol=1e-12, rtol=1e-12)
+    # increments: -companion_lr * sqrt(kappa_t) * m_hat / (sqrt(v_hat) + eps)
+    lr_sum = 0.01 * (1.0 + math.sqrt(2.0))
+    expected = -lr_sum * g / (g.abs() + 1e-8)
+    torch.testing.assert_close(n, expected, atol=1e-9, rtol=1e-9)
+
+
 def test_polar_update_rows_are_rms_normalized():
     torch.manual_seed(2)
     p = torch.nn.Parameter(torch.randn(6, 5))

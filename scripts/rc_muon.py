@@ -17,12 +17,12 @@ Per 2D polar matrix k with M[k] active supervision tokens this step:
 
 M[k] == 0 (an idle MoE expert) skips the matrix outright: 0 FLOPs, 0 weight
 decay.  1D parameters and embed_tokens / lm_head are never data-clocked: they
-keep the step-clocked companion (beta_1D = beta_ref_1D ** kappa_1D, b_c =
-1 - beta_ref_1D ** (kappa_1D * t), lr * sqrt(kappa_1D), wd * kappa_1D) at the
-causal running mean kappa_1D = tau_1D / t, and a token count for one raises
-ValueError.  M_ref is the calibration anchor (M_ref = B_cal * L_cal for a
-dense model, K/E of that for one of E Top-K MoE experts); passing none warns
-MRefCalibrationWarning.
+keep the step-clocked companion (beta_1D,s = beta_ref_1D ** kappa_1D,s, b_c =
+1 - prod_s beta_ref_1D ** kappa_1D,s = 1 - beta_ref_1D ** sum(kappa_1D,s),
+lr * sqrt(kappa_1D), wd * kappa_1D) at the causal running mean
+kappa_1D = tau_1D / t, and a token count for one raises ValueError.  M_ref is
+the calibration anchor (M_ref = B_cal * L_cal for a dense model, K/E of that
+for one of E Top-K MoE experts); passing none warns MRefCalibrationWarning.
 """
 
 from __future__ import annotations
@@ -123,6 +123,7 @@ class RCMuon:
         self.state: dict[int, dict] = {}
         self.frozen = 0          # matrices skipped idle: 0 FLOPs, 0 weight decay
         self._tau_1d, self._t_1d = 0.0, 0
+        self._kappa_1d = 0.0     # sum of per-step kappa_s: prod_s beta**kappa_s = beta**_kappa_1d
 
     @torch.no_grad()
     def step(self, active_tokens=None) -> None:
@@ -189,8 +190,14 @@ class RCMuon:
         self._t_1d += 1
         kappa = self._tau_1d / self._t_1d             # causal running mean tau_1D / t
         b1, b2 = BETA_1D[0] ** kappa, BETA_1D[1] ** kappa
-        bc1 = 1.0 - BETA_1D[0] ** (kappa * self._t_1d)
-        bc2 = 1.0 - BETA_1D[1] ** (kappa * self._t_1d)
+        # kappa varies between steps, so each step's EMA beta differs. The
+        # bias correction is the product of the betas actually applied,
+        # prod_s beta**kappa_s = beta ** sum(kappa_s) — correcting by
+        # beta**(kappa_t * t) would retroactively apply today's beta to
+        # every past step.
+        self._kappa_1d += kappa
+        bc1 = 1.0 - BETA_1D[0] ** self._kappa_1d
+        bc2 = 1.0 - BETA_1D[1] ** self._kappa_1d
         lr = self.companion_lr * math.sqrt(kappa)
         wd = self.companion_wd * kappa
         for _, p in self.companion:

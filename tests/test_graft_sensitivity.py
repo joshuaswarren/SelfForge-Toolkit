@@ -1,0 +1,206 @@
+"""Tests for scripts/graft_sensitivity.py (Workbook #207) — the
+clean-room virtual-grafting sensitivity estimator and the 3-axis
+(trunk/mtp/aux) quant budget validator. All fixtures synthetic.
+"""
+import json
+import sys
+from pathlib import Path
+
+import torch
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+import graft_sensitivity as gs  # noqa: E402
+import rco_recipe as rco  # noqa: E402
+
+torch.manual_seed(0)
+
+
+def _manifest(tmp: Path, tensors: list[dict]) -> Path:
+    p = tmp / "manifest.json"
+    p.write_text(json.dumps({"tensors": tensors}))
+    return p
+
+
+W1 = {"name": "blk.0.attn_q.weight", "numel": 256 * 256, "shape": [256, 256]}
+W2 = {"name": "blk.0.ffn_down.weight", "numel": 256 * 256, "shape": [256, 256]}
+MTP = {"name": "blk.40.mtp_head.weight", "numel": 256 * 256,
+       "shape": [256, 256]}
+NORM = {"name": "output_norm.weight", "numel": 256, "shape": [256]}
+EMBD = {"name": "token_embd.weight", "numel": 256 * 256, "shape": [256, 256]}
+
+
+# ---------------- virtual graft ----------------
+
+def test_graft_is_deterministic_and_non_mutating():
+    w = torch.randn(64, 256)
+    w0 = w.clone()
+    a = gs.graft_rtn(w, 3)
+    b = gs.graft_rtn(w, 3)
+    assert torch.equal(a, b)
+    assert a.shape == w.shape
+    assert torch.equal(w, w0)  # virtual: the source never changes
+
+
+def test_graft_error_decreases_with_bits():
+    w = torch.randn(128, 256)
+    errs = {b: gs.rel_error(gs.graft_rtn(w, b), w) for b in (2, 3, 4)}
+    assert errs[2] > errs[3] > errs[4] > 0
+
+
+def test_graft_8bit_is_close_and_1d_passthrough():
+    w = torch.randn(64, 256)
+    assert gs.rel_error(gs.graft_rtn(w, 8), w) < 0.02
+    v = torch.randn(37)  # 1-D: nothing to graft, returned untouched
+    assert torch.equal(gs.graft_rtn(v, 2), v)
+
+
+def test_graft_row_fallback_on_nondivisible_last_dim():
+    w = torch.randn(16, 100)  # 100 % 128 != 0 -> per-row affine
+    assert gs.rel_error(gs.graft_rtn(w, 4, group=128), w) < 0.12
+
+
+def test_activation_weighting_changes_the_error():
+    w = torch.randn(64, 256)
+    wq = gs.graft_rtn(w, 2)
+    x = torch.randn(32, 256)
+    weight_err = gs.rel_error(wq, w)
+    out_err = gs.output_error(x, wq, w)
+    assert out_err > 0 and out_err != weight_err
+
+
+# ---------------- axis classification ----------------
+
+def test_axis_classification():
+    assert gs.axis_of("blk.0.attn_q.weight", [256, 256], 40) == "trunk"
+    assert gs.axis_of("blk.41.attn_q.weight", [256, 256], 40) == "mtp"
+    assert gs.axis_of("draft_head.weight", [256, 256], 40) == "mtp"
+    assert gs.axis_of("nextn_head.weight", [256, 256], 40) == "mtp"
+    assert gs.axis_of("token_embd.weight", [256, 256], 40) == "aux"
+    assert gs.axis_of("output_norm.weight", [256], 40) == "aux"
+
+
+# ---------------- estimate ----------------
+
+def test_estimate_reports_measured_and_missing(tmp_path):
+    weights = {"blk.0.attn_q.weight": torch.randn(256, 256)}
+    tensors = [W1, W2, NORM, EMBD]
+    report = gs.estimate(tensors, weights, [2, 3], group=128,
+                         trunk_layers=40)
+    assert set(report["measured"]) == {"blk.0.attn_q.weight"}
+    assert report["missing_weights"] == ["blk.0.ffn_down.weight"]
+    row = report["measured"]["blk.0.attn_q.weight"]
+    assert row["axis"] == "trunk"
+    assert row["errors"]["2"] > row["errors"]["3"] > 0
+
+
+def test_scores_feed_rco_make_plan(tmp_path):
+    torch.manual_seed(0)
+    weights = {W1["name"]: torch.randn(256, 256) * 0.02,
+               W2["name"]: torch.randn(256, 256) * 4.0}
+    report = gs.estimate([W1, W2], weights, [2, 3], trunk_layers=40)
+    scores = gs.scores_for_rco(report)
+    # exactly the rco_recipe --scores shape: {tensor: {type: float}}
+    assert set(scores[W1["name"]]) == set(rco.TIER_2) | set(rco.TIER_3)
+    plan = rco.make_plan([W1, W2], bpw=3.0, scores=scores)
+    assert plan["assignment"].keys() == {W1["name"], W2["name"]}
+    # the high-error tensor draws the finer type under the budget
+    assert rco.MENUS[0][plan["assignment"][W2["name"]]] > \
+        rco.MENUS[0][plan["assignment"][W1["name"]]]
+
+
+# ---------------- validate ----------------
+
+def _valid_assignment():
+    return {W1["name"]: "Q3_K", W2["name"]: "Q3_K",
+            MTP["name"]: "Q3_K", EMBD["name"]: "F16"}
+
+
+def test_validate_passes_a_clean_plan():
+    tensors = [W1, W2, MTP, NORM, EMBD]
+    out = gs.validate_budget(tensors, _valid_assignment(), budget_bpw=4.0,
+                             axes={}, trunk_layers=40)
+    assert out["pass"], out["violations"]
+    assert out["axes"]["trunk"]["tensors"] == 2
+    assert out["axes"]["mtp"]["tensors"] == 1
+    assert out["axes"]["aux"]["tensors"] == 2  # norm + embd at F16 default
+
+
+def test_validate_refuses_over_budget_and_floors():
+    tensors = [W1, W2, MTP, NORM, EMBD]
+    out = gs.validate_budget(tensors, _valid_assignment(), budget_bpw=2.0,
+                             axes={}, trunk_layers=40)
+    assert not out["pass"]
+    assert any("over" in v and "budget" in v for v in out["violations"])
+    tight = {"mtp": {"min_bpw": 8.0}}
+    out2 = gs.validate_budget(tensors, _valid_assignment(), budget_bpw=4.0,
+                              axes=tight, trunk_layers=40)
+    assert not out2["pass"]
+    assert any("mtp" in v and "floor" in v for v in out2["violations"])
+
+
+def test_validate_refuses_quantized_aux_and_holes():
+    tensors = [W1, W2, MTP, NORM, EMBD]
+    bad = {**_valid_assignment(), EMBD["name"]: "Q2_K"}
+    out = gs.validate_budget(tensors, bad, budget_bpw=6.0, axes={},
+                             trunk_layers=40)
+    assert not out["pass"]
+    assert any("aux" in v and "source" in v for v in out["violations"])
+    hole = {k: v for k, v in _valid_assignment().items() if k != W2["name"]}
+    out2 = gs.validate_budget(tensors, hole, budget_bpw=4.0, axes={},
+                              trunk_layers=40)
+    assert not out2["pass"]
+    assert any("plan hole" in v for v in out2["violations"])
+
+
+def test_validate_refuses_unknown_tensor_and_type():
+    tensors = [W1, W2, MTP, NORM, EMBD]
+    out = gs.validate_budget(
+        tensors, {**_valid_assignment(), "ghost.weight": "Q3_K"},
+        budget_bpw=4.0, axes={}, trunk_layers=40)
+    assert not out["pass"]
+    assert any("not in the manifest" in v for v in out["violations"])
+    out2 = gs.validate_budget(
+        tensors, {**_valid_assignment(), W1["name"]: "ZQ99"},
+        budget_bpw=4.0, axes={}, trunk_layers=40)
+    assert not out2["pass"]
+    assert any("unknown type" in v for v in out2["violations"])
+
+
+def test_validate_aux_policy_any_relaxes():
+    tensors = [W1, W2, MTP, NORM, EMBD]
+    bad = {**_valid_assignment(), EMBD["name"]: "Q4_K"}
+    out = gs.validate_budget(tensors, bad, budget_bpw=6.0,
+                             axes={"aux": {"policy": "any"}},
+                             trunk_layers=40)
+    assert out["pass"], out["violations"]
+
+
+# ---------------- CLI ----------------
+
+def test_cli_estimate_and_validate(tmp_path, capsys):
+    weights = {W1["name"]: torch.randn(256, 256),
+               W2["name"]: torch.randn(256, 256),
+               MTP["name"]: torch.randn(256, 256),
+               EMBD["name"]: torch.randn(256, 256)}
+    wp = tmp_path / "w.pt"
+    torch.save(weights, wp)
+    mp = _manifest(tmp_path, [W1, W2, MTP, NORM, EMBD])
+    scores_p = tmp_path / "scores.json"
+    assert gs.main(["estimate", "--manifest", str(mp), "--weights", str(wp),
+                    "--bits", "2,3", "--trunk-layers", "40",
+                    "--scores-out", str(scores_p)]) == 0
+    capsys.readouterr()  # drain the estimate summary
+    scores = json.loads(scores_p.read_text())
+    assert MTP["name"] in scores
+
+    plan = {"assignment": _valid_assignment(),
+            "pinned": {NORM["name"]: "F16", EMBD["name"]: "F16"}}
+    pp = tmp_path / "plan.json"
+    pp.write_text(json.dumps(plan))
+    assert gs.main(["validate", "--manifest", str(mp), "--plan", str(pp),
+                    "--bpw", "4.0", "--trunk-layers", "40"]) == 0
+    verdict = json.loads(capsys.readouterr().out)
+    assert verdict["pass"]
+    assert gs.main(["validate", "--manifest", str(mp), "--plan", str(pp),
+                    "--bpw", "2.0", "--trunk-layers", "40"]) == 1

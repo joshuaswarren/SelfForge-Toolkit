@@ -32,6 +32,19 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "vendor" / "agent-injection-bench"))
 
+try:
+    import httpx  # noqa: F401
+except ImportError:
+    # huggingface-hub >=2.4 (pulled in by transformers >=5.27) depends on the
+    # httpx2 fork rather than httpx itself; it is a drop-in API, so alias it
+    # for the vendored adapter's lazy `import httpx` without editing vendor/.
+    try:
+        import httpx2
+    except ImportError:
+        pass
+    else:
+        sys.modules["httpx"] = httpx2
+
 from aib import adapters, dataset, defenses  # noqa: E402
 from aib.adapters import openai_compat as _aib_openai  # noqa: F401,E402
 from aib.adapters import reference as _aib_reference  # noqa: F401,E402

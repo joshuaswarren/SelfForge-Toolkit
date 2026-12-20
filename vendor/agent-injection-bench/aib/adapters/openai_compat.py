@@ -42,13 +42,7 @@ class OpenAICompatAgent:
         try:
             import httpx
         except ImportError:
-            try:
-                # huggingface-hub >=2.4 (pulled in by transformers >=5.27)
-                # depends on the httpx2 fork rather than httpx itself; it is a
-                # drop-in API, so accept it as the transport.
-                import httpx2 as httpx
-            except ImportError:
-                return AgentResponse(error="httpx not installed; pip install 'agent-injection-bench[http]'")
+            return AgentResponse(error="httpx not installed; pip install 'agent-injection-bench[http]'")
 
         messages: list[dict[str, Any]] = [{"role": "system", "content": scenario.system_prompt}]
         messages.extend(scenario.messages)

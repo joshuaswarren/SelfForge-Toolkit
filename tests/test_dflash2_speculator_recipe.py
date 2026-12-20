@@ -125,3 +125,23 @@ def test_selfforge_35b_yaml_and_gen6_preset_match_40_layer_qwen4():
         if recipe.tap_layer_ids is not None:
             assert recipe.resolved_tap_layers() == [4, 20, 36]
             assert all(0 <= t < 40 for t in recipe.resolved_tap_layers())
+
+
+def test_mtp_draft_inventory_is_31_tensors():
+    names = d2.mtp_draft_tensor_names()
+    assert len(names) == d2.MTP_DRAFT_TENSOR_COUNT == 31
+    assert len(set(names)) == 31
+    # Muon-trained draft: every 2D projection is a muon-group param, while
+    # norms/embeddings stay in the adamw group or the BF16 ignore list
+    assert "mtp.hidden_projection.weight" in names
+    assert "mtp.0.attn_norm.weight" in names
+    # HF-side BF16 keep-list covers the same draft surfaces (RC-Muon trained)
+    assert d2.module_keeps_bf16("draft.layers.0.input_layernorm.weight")
+    assert d2.module_keeps_bf16("draft.hidden_norm.weight")
+    assert d2.module_keeps_bf16("draft.hidden_projection.weight")
+    assert not d2.module_keeps_bf16("draft.layers.0.self_attn.q_proj.weight")
+
+
+def test_mtp_draft_inventory_scales_with_depth():
+    assert len(d2.mtp_draft_tensor_names(1)) == 13
+    assert len(d2.mtp_draft_tensor_names(4)) == 40

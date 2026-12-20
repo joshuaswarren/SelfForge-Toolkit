@@ -139,6 +139,12 @@ def assign(tensors, recipe):
                  for b in v]
              for k, v in recipe["expert_bands"].items() if k != "$comment"}
     exp_re = re.compile(r"blk\.(\d+)\.(ffn_(?:gate|up|down)_exps)\.weight$")
+    blk_re = re.compile(r"^blk\.(\d+)\.")
+    mtp = recipe.get("mtp", {})
+    mtp_patterns = tuple(mtp.get("patterns", ()))
+    mtp_rules = mtp.get("rules", ())
+    mtp_default = mtp.get("default_type", default)
+    mtp_count = 0
 
     out, seen = [], set()
     hits = {r["match"]: 0 for r in rules}
@@ -149,24 +155,35 @@ def assign(tensors, recipe):
                                  "declares it an integer-keep tensor")
             continue  # left out of the map on purpose: quantizer keeps it
         qt = None
-        m = exp_re.search(name)
-        if m:
-            layer = int(m.group(1))
-            if layer >= layers:
-                # beyond the trunk = MTP/head layers the donor's NoMTP build
-                # lacks: take the protective default instead of a band
-                qt = default
-            else:
-                qt = band_type(bands[m.group(2)], layer)
-        else:
-            for r in rules:
+        blk_m = blk_re.match(name)
+        is_mtp = bool(mtp) and (
+            (blk_m and int(blk_m.group(1)) >= layers)
+            or any(p in name for p in mtp_patterns))
+        if is_mtp:
+            mtp_count += 1
+            for r in mtp_rules:
                 if rule_matches(name, r["match"]):
-                    if "keep" in r:
-                        raise SystemExit(f"{name}: keep rule reached but "
-                                         f"{name} is float ({src_qt})")
                     qt = r["type"]
-                    hits[r["match"]] += 1
                     break
+            if qt is None:
+                qt = mtp_default
+        else:
+            m = exp_re.search(name)
+            if m:
+                layer = int(m.group(1))
+                if layer >= layers:
+                    qt = default
+                else:
+                    qt = band_type(bands[m.group(2)], layer)
+            else:
+                for r in rules:
+                    if rule_matches(name, r["match"]):
+                        if "keep" in r:
+                            raise SystemExit(f"{name}: keep rule reached but "
+                                             f"{name} is float ({src_qt})")
+                        qt = r["type"]
+                        hits[r["match"]] += 1
+                        break
         if qt is None:
             qt = default
         if qt not in QT.values():
@@ -174,6 +191,10 @@ def assign(tensors, recipe):
                              "ggml tensor type the quantizer can emit")
         out.append((name, qt, False))
         seen.add(name)
+    expected_mtp = mtp.get("expected_count")
+    if expected_mtp is not None and mtp_count != expected_mtp:
+        raise SystemExit(f"recipe expects {expected_mtp} MTP/draft tensors "
+                         f"but the source carries {mtp_count}")
     for r, n in hits.items():
         if n == 0 and not any(r in name for name, _, _ in tensors):
             raise SystemExit(f"fixed rule {r!r} matched nothing: the source's "

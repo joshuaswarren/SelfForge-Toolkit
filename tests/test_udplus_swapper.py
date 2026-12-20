@@ -11,6 +11,8 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+
+gguf = pytest.importorskip("gguf")   # CI venv has no gguf; the swapper needs it
 from gguf import GGUFReader, GGUFValueType, GGUFWriter
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))

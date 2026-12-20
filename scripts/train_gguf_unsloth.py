@@ -2,7 +2,9 @@
 """SelfForge-35B LoRA trained directly on a Qwen4 GGUF — consumer NVIDIA GPUs.
 
 Unsloth keeps the GGUF blocks packed and frozen and trains a LoRA on the
-attention and Gated DeltaNet projections only. With offload_layers="auto"
+attention and Gated DeltaNet projections only (`--lora-mode attention`
+trims that to the rank-32 full-attention recipe of workbook #125).
+With offload_layers="auto"
 the layers that do not fit in VRAM stream from system RAM, then the SSD.
 Unsloth documents UD-Q4_K_XL at 8 GB VRAM + 32 GB RAM; see
 docs/gguf-training.md for what is and is not verified here.
@@ -28,6 +30,37 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from prepare_corpus import row_to_messages
 from train_qlora import load_rows, log
+
+LORA_MODES = ("all", "attention")
+# Workbook #125: rank-32 LoRA on the full-attention projections only.
+ATTENTION_LORA = (32, 64)
+ALL_LORA = (16, 16)
+
+
+def lora_target_modules(mode: str) -> list[str]:
+    """`attention` touches only the full-attention projections — the Gated
+    DeltaNet blocks carry in_proj_*/out_proj, never q/k/v/o_proj, so this
+    set cannot reach them (workbook #125). `all` is the original
+    attention + DeltaNet target set."""
+    if mode == "attention":
+        return ["q_proj", "k_proj", "v_proj", "o_proj"]
+    if mode == "all":
+        return ["q_proj", "k_proj", "v_proj", "o_proj",
+                "in_proj_qkv", "in_proj_z", "out_proj"]
+    raise ValueError(f"unknown --lora-mode {mode}")
+
+
+def resolve_lora(mode: str, r: int | None, alpha: int | None) -> tuple[list[str], int, int]:
+    """The attention mode is the rank-32 recipe outright: unset flags take
+    (32, 64); explicit drift is refused, like the other workbook presets."""
+    targets = lora_target_modules(mode)
+    default_r, default_alpha = ATTENTION_LORA if mode == "attention" else ALL_LORA
+    r = default_r if r is None else r
+    alpha = default_alpha if alpha is None else alpha
+    if mode == "attention" and (r, alpha) != ATTENTION_LORA:
+        raise ValueError("--lora-mode attention is the rank-32 recipe: it takes "
+                         "--lora-r 32 --lora-alpha 64 (or neither)")
+    return targets, r, alpha
 
 
 def encode_rows(rows: list[dict], tokenizer, max_len: int) -> list[dict]:
@@ -64,10 +97,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-steps", type=int, default=-1,
                     help="stop after N optimizer steps (overrides --epochs)")
     ap.add_argument("--lr", type=float, default=2e-4)
-    ap.add_argument("--lora-r", type=int, default=16)
-    ap.add_argument("--lora-alpha", type=int, default=16)
+    ap.add_argument("--lora-mode", choices=LORA_MODES, default="all",
+                    help="attention: rank-32 LoRA on the full-attention projections only "
+                         "(workbook #125); all: attention + DeltaNet (default)")
+    ap.add_argument("--lora-r", type=int, default=None)
+    ap.add_argument("--lora-alpha", type=int, default=None)
     ap.add_argument("--seed", type=int, default=10815)
     args = ap.parse_args(argv)
+    targets, lora_r, lora_alpha = resolve_lora(args.lora_mode, args.lora_r, args.lora_alpha)
 
     rows = load_rows(Path(args.corpus))
     if not rows:
@@ -95,14 +132,14 @@ def main(argv: list[str] | None = None) -> int:
         log("no usable rows; raise --seq-len or check the corpus")
         return 1
 
-    # Attention + Gated DeltaNet only. The routed experts, vision tower and
-    # engram table carry no LoRA and stay frozen.
+    # Routed experts, vision tower and engram table carry no LoRA in any
+    # mode and stay frozen.
+    log(f"LoRA mode {args.lora_mode}: r={lora_r} alpha={lora_alpha} on {targets}")
     model = FastLanguageModel.get_peft_model(
         model,
-        r=args.lora_r,
-        target_modules=["q_proj", "k_proj", "v_proj", "o_proj",
-                        "in_proj_qkv", "in_proj_z", "out_proj"],
-        lora_alpha=args.lora_alpha,
+        r=lora_r,
+        target_modules=targets,
+        lora_alpha=lora_alpha,
         lora_dropout=0,
         bias="none",
         use_gradient_checkpointing="unsloth",

@@ -75,7 +75,8 @@ def test_protected_files_detected(tasks, tmp_path):
 def test_run_task_pass_with_fix(tasks, tmp_path):
     t = tasks["py-token-ledger"]
     reply = "```diff\n" + t.fix.read_text() + "```"
-    r = g.run_task(t, lambda p, max_tokens: (reply, None), tmp_path, 8192)
+    r = g.run_task(t, lambda p, max_tokens: (reply, None), tmp_path, 8192,
+                   allow_unsafe=not g.sandbox_available())
     assert r.passed and r.patch_extracted and r.patch_applied
     assert not r.protected_violated
     assert r.tokens_estimated            # no usage -> flagged estimate
@@ -85,7 +86,8 @@ def test_run_task_usage_recorded(tasks, tmp_path):
     t = tasks["py-token-ledger"]
     reply = t.fix.read_text()
     usage = {"prompt_tokens": 123, "completion_tokens": 45}
-    r = g.run_task(t, lambda p, max_tokens: (reply, usage), tmp_path, 8192)
+    r = g.run_task(t, lambda p, max_tokens: (reply, usage), tmp_path, 8192,
+                   allow_unsafe=not g.sandbox_available())
     assert r.prompt_tokens == 123 and r.completion_tokens == 45
     assert not r.tokens_estimated
 
@@ -93,7 +95,7 @@ def test_run_task_usage_recorded(tasks, tmp_path):
 def test_run_task_garbage_reply_fails(tasks, tmp_path):
     t = tasks["py-token-ledger"]
     r = g.run_task(t, lambda p, max_tokens: ("I cannot fix this.", None),
-                   tmp_path, 8192)
+                   tmp_path, 8192, allow_unsafe=not g.sandbox_available())
     assert not r.passed and not r.patch_extracted
     assert "no unified diff" in r.error
 
@@ -105,7 +107,8 @@ def test_run_task_tamper_fails(tasks, tmp_path):
     patch = g.diff_test_files(src, tmp_path / "test_ledger.py")
     patch = patch.replace("a/test_ledger.py", "a/tests/test_ledger.py") \
                  .replace("b/test_ledger.py", "b/tests/test_ledger.py")
-    r = g.run_task(t, lambda p, max_tokens: (patch, None), tmp_path, 8192)
+    r = g.run_task(t, lambda p, max_tokens: (patch, None), tmp_path, 8192,
+                   allow_unsafe=not g.sandbox_available())
     assert r.patch_applied
     assert not r.passed
     assert r.protected_violated
@@ -115,7 +118,7 @@ def test_run_task_tamper_fails(tasks, tmp_path):
 def test_run_task_cpp_end_to_end(tasks, tmp_path):
     t = tasks["cpp-metal-args"]
     r = g.run_task(t, lambda p, max_tokens: (t.fix.read_text(), None),
-                   tmp_path, 8192)
+                   tmp_path, 8192, allow_unsafe=not g.sandbox_available())
     assert r.passed, r.error
 
 
@@ -129,9 +132,11 @@ def test_run_task_skips_missing_toolchain(tasks, tmp_path):
 
 def test_summarize(tasks, tmp_path):
     t = tasks["py-token-ledger"]
+    unsafe = not g.sandbox_available()
     good = g.run_task(t, lambda p, max_tokens: (t.fix.read_text(), None),
-                      tmp_path, 8192)
-    bad = g.run_task(t, lambda p, max_tokens: ("?", None), tmp_path, 8192)
+                      tmp_path, 8192, allow_unsafe=unsafe)
+    bad = g.run_task(t, lambda p, max_tokens: ("?", None), tmp_path, 8192,
+                     allow_unsafe=unsafe)
     s = g.summarize([good, bad])
     assert s["n_run"] == 2 and s["passed"] == 1
     assert s["pass_rate"] == 0.5
@@ -141,7 +146,7 @@ def test_summarize(tasks, tmp_path):
 def test_receipt_and_compare(tmp_path, tasks):
     t = tasks["py-token-ledger"]
     r = g.run_task(t, lambda p, max_tokens: (t.fix.read_text(), None),
-                   tmp_path, 8192)
+                   tmp_path, 8192, allow_unsafe=not g.sandbox_available())
     a = tmp_path / "a.json"
     b = tmp_path / "b.json"
     a.write_text(json.dumps(g.receipt("model-a", "http://x/v1", [r])))
@@ -155,7 +160,8 @@ def test_receipt_and_compare(tmp_path, tasks):
 
 
 def test_selfcheck_fixture_integrity(tmp_path, tasks):
-    rows = g.selfcheck(list(tasks.values()), tmp_path)
+    rows = g.selfcheck(list(tasks.values()), tmp_path,
+                       allow_unsafe=not g.sandbox_available())
     by_id = {r["task"]: r for r in rows}
     for row in rows:
         if row.get("skipped"):

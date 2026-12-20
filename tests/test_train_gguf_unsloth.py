@@ -147,3 +147,48 @@ def test_main_stops_before_the_download_on_an_empty_corpus(calls, tmp_path):
 def test_main_refuses_to_train_when_no_conversation_fits(calls, tmp_path):
     assert run(tmp_path, [ROWS[2]]) == 1
     assert [c[0] for c in calls] == ["load"]
+
+
+def test_lora_mode_attention_is_rank32_full_attention_only(calls, tmp_path):
+    """Workbook #125: q/k/v/o_proj only — the DeltaNet in_proj_*/out_proj
+    modules carry no such names, so they cannot be touched — at r=32,
+    alpha=64. Unset rank flags take the recipe defaults."""
+    assert run(tmp_path, ROWS, "--lora-mode", "attention") == 0
+    peft = {c[0]: c for c in calls}["peft"][1]
+    assert sorted(peft["target_modules"]) == ["k_proj", "o_proj", "q_proj", "v_proj"]
+    assert (peft["r"], peft["lora_alpha"]) == (32, 64)
+
+
+def test_lora_mode_all_keeps_the_original_targets_and_rank(calls, tmp_path):
+    assert run(tmp_path, ROWS) == 0
+    peft = {c[0]: c for c in calls}["peft"][1]
+    assert sorted(peft["target_modules"]) == [
+        "in_proj_qkv", "in_proj_z", "k_proj", "o_proj", "out_proj", "q_proj", "v_proj"]
+    assert (peft["r"], peft["lora_alpha"]) == (16, 16)
+
+
+def test_lora_mode_attention_refuses_rank_drift(tmp_path):
+    """The attention mode IS the rank-32 recipe; an explicit different rank
+    or alpha fails before any corpus or model work."""
+    for extra in (["--lora-r", "16"], ["--lora-alpha", "32"],
+                  ["--lora-r", "16", "--lora-alpha", "32"]):
+        with pytest.raises(ValueError, match="rank-32"):
+            run(tmp_path, ROWS, "--lora-mode", "attention", *extra)
+
+
+def test_lora_mode_attention_accepts_the_recipe_rank(calls, tmp_path):
+    assert run(tmp_path, ROWS, "--lora-mode", "attention",
+               "--lora-r", "32", "--lora-alpha", "64") == 0
+    peft = {c[0]: c for c in calls}["peft"][1]
+    assert (peft["r"], peft["lora_alpha"]) == (32, 64)
+
+
+def test_lora_mode_all_still_takes_a_custom_rank(calls, tmp_path):
+    assert run(tmp_path, ROWS, "--lora-r", "8", "--lora-alpha", "8") == 0
+    peft = {c[0]: c for c in calls}["peft"][1]
+    assert (peft["r"], peft["lora_alpha"]) == (8, 8)
+
+
+def test_lora_mode_rejects_unknown_modes():
+    with pytest.raises(ValueError):
+        t.lora_target_modules("experts")

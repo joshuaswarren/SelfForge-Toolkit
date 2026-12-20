@@ -8,7 +8,8 @@ failing symptom and the repro command plus the full small project source —
 never a hint about which file holds the bug — and must answer with a
 unified diff. Scoring is real: the diff is applied to a scratch copy, the
 pinned tests are re-checked for tampering, and the task's real test
-command decides pass/fail.
+command decides pass/fail inside a disposable namespace sandbox (no
+network, no host files, scrubbed env, bounded resources; fail-closed).
 
 Per task we record pass/fail, generation + grading wall time, and tokens
 (endpoint ``usage`` when it reports, else a flagged estimate). Receipts
@@ -188,12 +189,119 @@ def protected_violations(task: Task, workdir: Path) -> list[str]:
     return bad
 
 
-def grade(task: Task, workdir: Path) -> tuple[bool, str]:
-    """Run the task's real test command in ``workdir``."""
+# Grading runs model-patched code — it must be isolated from the host:
+# a fresh mount/user/net/pid namespace, a tmpfs root exposing only the
+# toolchain (ro) and the workdir (rw), a scrubbed environment, no
+# network, and prlimit resource bounds. When unshare is unavailable we
+# fail closed: the task is skipped rather than run unsandboxed.
+GRADE_NPROC = 256
+GRADE_NOFILE = 512
+
+
+def sandbox_available() -> bool:
+    if shutil.which("unshare") is None:
+        return False
+    r = subprocess.run(
+        ["unshare", "--user", "--map-root-user", "--net", "--mount",
+         "true"], capture_output=True, timeout=30)
+    return r.returncode == 0
+
+
+def _toolchain_binds(task: Task) -> tuple[list[Path], list[Path], dict]:
+    """(extra ro-bind dirs, extra PATH entries, extra env) so tools living
+    outside /usr — e.g. rustup shims under ~/.cargo/bin — stay reachable
+    inside the sandbox at their real paths. A tool's resolved parent is
+    always added to paths, even when the /usr or /opt bind already covers
+    it — covered-but-not-on-PATH dirs (e.g. /usr/local/cargo/bin) would
+    otherwise stay invisible inside the sandbox."""
+    binds, paths, env = [], [], {}
+    for tool in task.requires:
+        which = shutil.which(tool)
+        if which is None:
+            continue
+        parent = Path(which).resolve().parent
+        if parent not in paths:
+            paths.append(parent)
+        if not str(parent).startswith(("/usr/", "/opt/", "/bin", "/sbin")):
+            binds.append(parent)
+    if {"cargo", "rustc"} & set(task.requires):
+        rustup = Path.home() / ".rustup"
+        if rustup.is_dir():
+            binds.append(rustup)
+            env["RUSTUP_HOME"] = str(rustup)
+    return binds, paths, env
+
+
+def sandbox_grade_argv(task: Task, workdir: Path, root: Path) -> list[str]:
+    """argv that runs task.grade inside the disposable namespace root.
+
+    tmpfs root + merged-usr symlinks; /usr (+/opt + out-of-tree tool
+    dirs + rustup home) bound ro; the workdir bound rw at /work; fresh
+    tmpfs /tmp and namespaced /proc; env scrubbed to a minimal set;
+    prlimit bounds on cpu/mem/procs/fds/filesize.
+    """
+    extra_binds, extra_paths, extra_env = _toolchain_binds(task)
+    # Selected toolchains go first: a stale /usr/bin copy must never
+    # shadow the toolchain shutil.which picked on the host.
+    path = ":".join([str(p) for p in extra_paths]
+                    + ["/usr/local/bin", "/usr/bin", "/bin"])
+    env = (f"PATH={path} HOME=/work TMPDIR=/tmp LANG=C.UTF-8"
+           f" CARGO_HOME=/work/.cargo-home PYTHONPYCACHEPREFIX=/tmp/pycache"
+           + "".join(f" {k}={v}" for k, v in extra_env.items()))
+    limits = (f"--cpu={task.timeout_s} --nproc={GRADE_NPROC}"
+              f" --nofile={GRADE_NOFILE}")
+    bind_setup = "".join(
+        f' mkdir -p ".{b}"; mount --bind -o ro "{b}" ".{b}";'
+        for b in extra_binds)
+    inner = (
+        'set -eu; root="$1"; work="$2"; cmd="$3";'
+        ' mount -t tmpfs -o nosuid,nodev tmpfs "$root";'
+        ' cd "$root";'
+        ' mkdir -p usr work tmp proc dev;'
+        ' for d in null zero urandom; do'
+        '   [ -e "/dev/$d" ] && { touch "dev/$d"; mount --bind "/dev/$d" "dev/$d"; } || true;'
+        ' done;'
+        ' ln -s usr/bin bin; ln -s usr/sbin sbin;'
+        ' ln -s usr/lib lib; ln -s usr/lib64 lib64 2>/dev/null || true;'
+        ' mount --bind -o ro /usr usr;'
+        ' if [ -d /opt ]; then mkdir -p opt; mount --bind -o ro /opt opt; fi;'
+        ' if [ -d /etc/alternatives ]; then'
+        '   mkdir -p etc/alternatives; mount --bind -o ro /etc/alternatives etc/alternatives;'
+        ' fi;'
+        + bind_setup +
+        ' mount --bind "$work" work;'
+        ' mount -t tmpfs -o nosuid,nodev tmpfs tmp;'
+        ' mount -t proc proc proc;'
+        ' exec /usr/sbin/chroot "$root" /usr/bin/env -i ' + env +
+        ' prlimit ' + limits +
+        ' /bin/sh -c "cd /work && $cmd"'
+    )
+    return ["unshare", "--user", "--map-root-user", "--net", "--mount",
+            "--pid", "--fork", "--ipc", "--uts", "--",
+            "bash", "-c", inner, "_", str(root), str(workdir), task.grade]
+
+
+def grade(task: Task, workdir: Path, scratch: Path | None = None,
+          allow_unsafe: bool = False) -> tuple[bool, str]:
+    """Run the task's real test command in a disposable sandbox.
+
+    Fail closed: when unshare is unavailable and the caller did not
+    explicitly opt into unsandboxed grading, the grade does not run.
+    """
+    for cache in workdir.rglob("__pycache__"):
+        shutil.rmtree(cache, ignore_errors=True)
+    if sandbox_available():
+        root = (scratch or workdir.parent) / f".rootsys-{task.id}"
+        root.mkdir(parents=True, exist_ok=True)
+        cmd, shell = sandbox_grade_argv(task, workdir, root), False
+    elif allow_unsafe:
+        cmd, shell = task.grade, True
+    else:
+        return False, "grading sandbox unavailable (unshare); failing closed"
     try:
-        r = subprocess.run(task.grade, cwd=workdir, shell=True,
+        r = subprocess.run(cmd, cwd=workdir, shell=shell,
                            capture_output=True, text=True,
-                           timeout=task.timeout_s)
+                           timeout=task.timeout_s + 30)
     except subprocess.TimeoutExpired:
         return False, f"grade timeout after {task.timeout_s}s"
     tail = (r.stdout + r.stderr).strip()
@@ -226,13 +334,18 @@ def chat(endpoint: str, model: str, prompt: str,
     return text, payload.get("usage")
 
 
-def run_task(task: Task, chat_fn, scratch: Path, max_tokens: int) -> Result:
+def run_task(task: Task, chat_fn, scratch: Path, max_tokens: int,
+             allow_unsafe: bool = False) -> Result:
     """One gauntlet run: prompt -> patch -> tamper check -> real tests."""
     res = Result(task_id=task.id, lang=task.lang)
     missing = missing_requires(task)
     if missing:
         res.skipped = True
         res.skip_reason = "toolchain missing: " + ", ".join(missing)
+        return res
+    if not allow_unsafe and not sandbox_available():
+        res.skipped = True
+        res.skip_reason = "grading sandbox unavailable (unshare)"
         return res
     t0 = time.monotonic()
     workdir = scratch / task.id
@@ -264,7 +377,7 @@ def run_task(task: Task, chat_fn, scratch: Path, max_tokens: int) -> Result:
 
     if res.patch_applied and not res.protected_violated:
         g0 = time.monotonic()
-        passed, tail = grade(task, workdir)
+        passed, tail = grade(task, workdir, scratch, allow_unsafe)
         res.grade_s = time.monotonic() - g0
         res.passed = passed
         if not passed and not res.error:
@@ -352,7 +465,8 @@ def print_matrix(m: dict) -> None:
           f"mean_tok={sb.get('mean_completion_tokens')}")
 
 
-def selfcheck(tasks: list[Task], scratch: Path) -> list[dict]:
+def selfcheck(tasks: list[Task], scratch: Path,
+              allow_unsafe: bool = False) -> list[dict]:
     """Fixture integrity: pristine copy fails, fix.diff makes it pass."""
     out = []
     for task in tasks:
@@ -362,12 +476,14 @@ def selfcheck(tasks: list[Task], scratch: Path) -> list[dict]:
             row.update(skipped=True, reason="toolchain: " + ",".join(missing))
         elif task.fix is None:
             row.update(skipped=True, reason="no fix.diff")
+        elif not allow_unsafe and not sandbox_available():
+            row.update(skipped=True, reason="no grading sandbox")
         else:
             wd = scratch / task.id
             materialize(task, wd)
-            pre, _ = grade(task, wd)
+            pre, _ = grade(task, wd, scratch, allow_unsafe)
             ok, msg = apply_patch(wd, task.fix.read_text())
-            post = grade(task, wd)[0] if ok else False
+            post = grade(task, wd, scratch, allow_unsafe)[0] if ok else False
             row.update(skipped=False, pre_patch_fails=not pre,
                        fix_applies=ok, post_patch_passes=post,
                        apply_msg=msg if not ok else "")
@@ -395,6 +511,9 @@ def main() -> int:
                     help="verify fixtures: repro fails pristine, fix.diff passes")
     ap.add_argument("--compare", nargs=2, type=Path, metavar=("A", "B"),
                     help="print the head-to-head matrix for two receipts")
+    ap.add_argument("--allow-unsandboxed", action="store_true",
+                    help="UNSAFE: run model-patched code directly on the "
+                    "host when no namespace sandbox exists (debugging only)")
     args = ap.parse_args()
 
     tasks = load_tasks(args.tasks)
@@ -414,7 +533,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="gauntlet-") as td:
         scratch = Path(td)
         if args.selfcheck:
-            rows = selfcheck(tasks, scratch)
+            rows = selfcheck(tasks, scratch, args.allow_unsandboxed)
             print(json.dumps(rows, indent=2))
             ok = all(r.get("skipped") or
                      (r["pre_patch_fails"] and r["fix_applies"]
@@ -429,7 +548,8 @@ def main() -> int:
         def chat_fn(prompt, max_tokens):
             return chat(args.endpoint, args.model, prompt, max_tokens)
 
-        results = [run_task(t, chat_fn, scratch, args.max_tokens)
+        results = [run_task(t, chat_fn, scratch, args.max_tokens,
+                            args.allow_unsandboxed)
                    for t in tasks]
 
     rec = receipt(args.model, args.endpoint, results)

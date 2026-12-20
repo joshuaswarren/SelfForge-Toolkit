@@ -74,6 +74,41 @@ def test_verify_v5_pair_rejects_broken_candidate():
     assert "max_abs_err" in v["reason"]
 
 
+def test_verify_v5_pair_catches_runtime_exception_and_dtype_mismatch():
+    t = v5.load_tasks_v5(families=["fused_residual_rmsnorm"])[0]
+    smoke = v5.FAMILY_SPECS[t.family]["smoke_shapes"]
+
+    crash_src = "def forward(x, residual, w):\n    raise RuntimeError('boom inside kernel')"
+    v_crash = v5.verify_v5_pair(crash_src, t, device="cpu", shapes_override=smoke)
+    assert v_crash["verdict"] == "fail"
+    assert "runtime error" in v_crash["reason"]
+    assert "RuntimeError" in v_crash["reason"]
+
+    wrong_dtype_src = (
+        "def forward(x, residual, w):\n"
+        "    y = x + residual\n"
+        "    return (y * torch.rsqrt(y.pow(2).mean(-1, keepdim=True) + 1e-6) * w).double()"
+    )
+    v_dtype = v5.verify_v5_pair(wrong_dtype_src, t, device="cpu", shapes_override=smoke)
+    assert v_dtype["verdict"] == "fail"
+    assert "dtype" in v_dtype["reason"]
+
+
+def test_manifest_sha256_and_public_row_include_input_meta():
+    from dataclasses import replace
+
+    tasks = v5.load_tasks_v5()
+    target = next(t for t in tasks if t.input_meta)
+    row = target.to_public_row()
+    assert "input_meta" in row
+    assert row["input_meta"] == target.input_meta
+
+    sha_orig = v5.manifest_sha256([target])
+    mutated = replace(target, input_meta={"mutated_key": {"kind": "changed"}})
+    sha_mut = v5.manifest_sha256([mutated])
+    assert sha_mut != sha_orig
+
+
 def _build_valid_private_manifest_dict() -> dict:
     """Create a synthetic 15-task private confirm manifest covering all 5 tiers
     with disjoint shapes from public_benchmark."""

@@ -250,3 +250,37 @@ def test_cli_build_grid_only_roundtrip(tmp_path):
         adir = Path(entry["adapter_dir"])
         assert (adir / "adapter_model.safetensors").is_file()
         assert (adir / "adapter_config.json").is_file()
+
+
+def test_build_soup_candidate_dense_ties_and_dare_ties_use_sft_anchor():
+    """Dense TIES / DARE-TIES in build_soup_candidate must compute task vectors
+    relative to work_sft (base_sd=work_sft), never trimming raw SFT weights."""
+    sft = {
+        "model.layers.3.self_attn.v_proj.weight": torch.tensor([10.0, -8.0, 6.0, 4.0]),
+    }
+    # Case 1: identical RL checkpoint -> zero task vector -> SFT preserved verbatim
+    for method in ("ties", "dare_ties"):
+        spec = lab.SoupSpec(f"dense_{method}_id", method, {"w_sft": 0.80, "density": 0.25, "drop_rate": 0.50, "seed": 7})
+        merged, _ = lab.build_soup_candidate(spec, sft, sft)
+        assert torch.allclose(
+            merged["model.layers.3.self_attn.v_proj.weight"],
+            sft["model.layers.3.self_attn.v_proj.weight"],
+            atol=1e-6,
+        )
+
+    # Case 2: small noise on coords 0..2, large RL delta on coord 3 -> trimmed coords stay exact SFT
+    delta = torch.tensor([0.001, -0.002, 0.003, 5.0])
+    rl = {"model.layers.3.self_attn.v_proj.weight": sft["model.layers.3.self_attn.v_proj.weight"] + delta}
+    spec_ties = lab.SoupSpec("dense_ties", "ties", {"w_sft": 0.80, "density": 0.25})
+    out_ties, _ = lab.build_soup_candidate(spec_ties, sft, rl)
+    w_out = out_ties["model.layers.3.self_attn.v_proj.weight"]
+    # Coords 0..2 trimmed -> equal to raw SFT anchor
+    assert torch.allclose(w_out[:3], sft["model.layers.3.self_attn.v_proj.weight"][:3], atol=1e-6)
+    # Coord 3 survives with scale = (1 - w_sft) = 0.20 -> 4.0 + 0.20 * 5.0 = 5.0
+    assert w_out[3].item() == pytest.approx(5.0, abs=1e-5)
+
+    # Case 3: density=1.0 recovers exact 0.80 * sft + 0.20 * rl
+    spec_full = lab.SoupSpec("dense_ties_full", "ties", {"w_sft": 0.80, "density": 1.0})
+    out_full, _ = lab.build_soup_candidate(spec_full, sft, rl)
+    expected = 0.80 * sft["model.layers.3.self_attn.v_proj.weight"] + 0.20 * rl["model.layers.3.self_attn.v_proj.weight"]
+    assert torch.allclose(out_full["model.layers.3.self_attn.v_proj.weight"], expected, atol=1e-5)

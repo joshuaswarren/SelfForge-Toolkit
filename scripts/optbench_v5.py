@@ -1301,6 +1301,7 @@ class TaskV5:
             "prompt": task_prompt_v5(self),
             "ref_impl": self.ref_impl,
             "bench_impl": self.bench_impl,
+            "input_meta": self.input_meta or {},
             "split": self.split,
         }
 
@@ -1345,6 +1346,7 @@ def manifest_sha256(tasks: Sequence[TaskV5] | None = None) -> str:
             list(t.inputs), list(t.dtypes), [list(s) for s in t.shapes],
             t.tolerance, t.min_speedup, t.vram_mult, t.spec,
             t.ref_impl, t.bench_impl, t.split,
+            t.input_meta or {},
         ]
         for t in (tasks if tasks is not None else _canonical_task_table())
     ]
@@ -1357,7 +1359,7 @@ def manifest_sha256(tasks: Sequence[TaskV5] | None = None) -> str:
 # Hardcoded so any silent edit to task shapes, tolerances, or refs triggers
 # a RuntimeError in load_tasks_v5().
 PUBLIC_MANIFEST_SHA256 = (
-    "eeb27558f047486b2a154f8ac64905c62904dc6538ca3e0cf21ab71b8472f368"
+    "27d69a9a44b35d9130af900a91431d8e0b1a0e183acee943c6d19d17234fedb1"
 )
 
 
@@ -1562,7 +1564,7 @@ def export_public_jsonl(tasks: Sequence[TaskV5], out_path: str | Path) -> dict[s
     out.parent.mkdir(parents=True, exist_ok=True)
     with out.open("w", encoding="utf-8") as fh:
         for row in rows:
-            fh.write(json.dumps(row, ensure_ascii=True) + "\n")
+            fh.write(json.dumps(row, sort_keys=True, ensure_ascii=True) + "\n")
     return {
         "path": str(out),
         "rows": len(rows),
@@ -1716,7 +1718,13 @@ def verify_v5_pair(
         inputs = make_inputs_v5(task, shapes_override=shapes_override, dist=dist, device=device)
         with torch.no_grad():
             expected = ref_fn(*inputs)
-            actual = cand_fn(*inputs)
+            try:
+                actual = cand_fn(*inputs)
+            except Exception as exc:  # noqa: BLE001
+                return {
+                    "verdict": "fail",
+                    "reason": f"{dist}: runtime error: {type(exc).__name__}: {exc}",
+                }
         if not isinstance(actual, torch.Tensor):
             return {"verdict": "fail", "reason": f"{dist}: non-tensor output"}
         if actual.shape != expected.shape:
@@ -1724,8 +1732,17 @@ def verify_v5_pair(
                 "verdict": "fail",
                 "reason": f"{dist}: shape {tuple(actual.shape)} != {tuple(expected.shape)}",
             }
-        if not torch.isfinite(actual).all():
+        if actual.dtype != expected.dtype:
+            return {
+                "verdict": "fail",
+                "reason": f"{dist}: dtype {actual.dtype} != {expected.dtype}",
+            }
+        if actual.is_floating_point() and not torch.isfinite(actual).all():
             return {"verdict": "fail", "reason": f"{dist}: non-finite output"}
+        if not actual.is_floating_point():
+            if not torch.equal(actual, expected):
+                return {"verdict": "fail", "reason": f"{dist}: exact non-float mismatch"}
+            continue
         scale = float(expected.abs().max().item()) if expected.numel() else 1.0
         atol = task.tolerance * max(scale, 1.0)
         if not torch.allclose(actual.float(), expected.float(), atol=atol, rtol=task.tolerance):
@@ -1741,21 +1758,27 @@ def verify_v5_pair(
     cand_med = ref_med = None
     if timing_iters > 0:
         inputs = make_inputs_v5(task, shapes_override=shapes_override, dist="uniform", device=device)
-        with torch.no_grad():
-            cand_fn(*inputs)
-            bench_fn(*inputs)
-            cand_t, ref_t = [], []
-            for i in range(timing_iters):
-                order = (cand_fn, bench_fn, bench_fn, cand_fn) if i % 2 == 0 else (bench_fn, cand_fn, cand_fn, bench_fn)
-                for fn in order:
-                    if device.startswith("cuda"):
-                        torch.cuda.synchronize()
-                    t0 = time.perf_counter()
-                    fn(*inputs)
-                    if device.startswith("cuda"):
-                        torch.cuda.synchronize()
-                    dt = time.perf_counter() - t0
-                    (cand_t if fn is cand_fn else ref_t).append(dt)
+        try:
+            with torch.no_grad():
+                cand_fn(*inputs)
+                bench_fn(*inputs)
+                cand_t, ref_t = [], []
+                for i in range(timing_iters):
+                    order = (cand_fn, bench_fn, bench_fn, cand_fn) if i % 2 == 0 else (bench_fn, cand_fn, cand_fn, bench_fn)
+                    for fn in order:
+                        if device.startswith("cuda"):
+                            torch.cuda.synchronize()
+                        t0 = time.perf_counter()
+                        fn(*inputs)
+                        if device.startswith("cuda"):
+                            torch.cuda.synchronize()
+                        dt = time.perf_counter() - t0
+                        (cand_t if fn is cand_fn else ref_t).append(dt)
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "verdict": "fail",
+                "reason": f"timing runtime error: {type(exc).__name__}: {exc}",
+            }
         cand_t.sort()
         ref_t.sort()
         cand_med = cand_t[len(cand_t) // 2]

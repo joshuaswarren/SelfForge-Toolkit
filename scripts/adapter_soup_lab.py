@@ -869,20 +869,26 @@ def build_soup_candidate(
     if spec.method == "linear":
         merged, info = merge_linear(all_sds, weights, layer_indices=layer_scope)
     elif spec.method == "ties":
+        ties_base = None if lora_mode else work_sft
+        ties_scale = float(p.get("scale", 1.0 if lora_mode else (1.0 - w_sft)))
         merged, info = merge_ties(
             all_sds, weights,
             density=float(p.get("density", 0.35)),
+            base_sd=ties_base,
             layer_indices=layer_scope,
-            scale=float(p.get("scale", 1.0)),
+            scale=ties_scale,
         )
     elif spec.method == "dare_ties":
+        dare_base = None if lora_mode else work_sft
+        dare_scale = float(p.get("scale", 1.0 if lora_mode else (1.0 - w_sft)))
         merged, info = merge_dare_ties(
             all_sds, weights,
             drop_rate=float(p.get("drop_rate", 0.50)),
             density=float(p.get("density", 0.40)),
+            base_sd=dare_base,
             layer_indices=layer_scope,
             seed=int(p.get("seed", 42)),
-            scale=float(p.get("scale", 1.0)),
+            scale=dare_scale,
         )
     elif spec.method == "breadcrumbs":
         merged, info = merge_breadcrumbs(

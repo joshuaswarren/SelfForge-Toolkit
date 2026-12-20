@@ -177,3 +177,14 @@ def test_cli_ids(tmp_path):
          "--vocab", str(vocab), "-p", "1", "--ids"],
         input="hello\n", capture_output=True, text=True, check=True)
     assert r.stdout.strip() == "1 2 3 3 4"
+
+
+def test_cli_splits_on_tabs_and_crlf(tmp_path):
+    merges = _write_merges(tmp_path)
+    script = ROOT / "tokenizer" / "bpe_dropout.py"
+    r = subprocess.run(
+        [sys.executable, str(script), "--merges", str(merges), "-p", "0"],
+        input="hello\tlo lo\r\n", capture_output=True, text=True, check=True)
+    # tab and CRLF are pretoken separators; neither can glue two words into
+    # one mergeable word (wB1 review).
+    assert r.stdout == "hello\nlo\nlo\n"

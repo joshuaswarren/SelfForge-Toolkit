@@ -21,10 +21,10 @@ Usage:
     python3 tokenizer/bpe_dropout.py --merges merges.txt -p 0.1 --seed 7
     echo hello world | python3 tokenizer/bpe_dropout.py --merges merges.txt -p 0.1
 
-Input lines are split on whitespace into pretokens (apply_bpe
-convention); each pretoken is encoded independently and printed as
-space-separated subwords. With --vocab vocab.json, --ids emits id lines
-instead.
+Input lines are split on any whitespace (spaces, tabs, CRLF) into
+pretokens (apply_bpe convention); each pretoken is encoded independently
+and printed as space-separated subwords. With --vocab vocab.json, --ids
+emits id lines instead.
 """
 from __future__ import annotations
 
@@ -174,9 +174,9 @@ def main() -> int:
     rng = random.Random(args.seed)
 
     for line in sys.stdin:
-        for w in line.rstrip("\n").split(" "):
-            if not w:
-                continue
+        # Split on any whitespace run (space, tab, CRLF), matching the
+        # docstring's "split on whitespace" contract (wB1 review).
+        for w in line.split():
             subwords = encode_word(w, merges, args.dropout, rng)
             if args.ids:
                 missing = [s for s in subwords if s not in vocab]

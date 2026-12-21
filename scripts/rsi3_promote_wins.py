@@ -151,6 +151,66 @@ PRODUCTION_TARGETS: dict[tuple[str, str], dict[str, str]] = {
         "target_shader": "tools/clef2_cuda/clef_cuda.cu",
         "bench_op": "fused_cross_entropy",
     },
+    ("moe_topk_softmax_router", "cuda"): {
+        "target_repo": "ashhart/TensorFold",
+        "target_shader": "tools/clef2_cuda/clef_cuda.cu",
+        "bench_op": "moe_topk_softmax_router",
+    },
+    ("flash_swa_gqa_attention", "cuda"): {
+        "target_repo": "ashhart/TensorFold",
+        "target_shader": "tools/clef2_cuda/attention.cuh",
+        "bench_op": "flash_swa_gqa_attention",
+    },
+    ("flash_swa_gqa_softcap", "cuda"): {
+        "target_repo": "ashhart/TensorFold",
+        "target_shader": "tools/clef2_cuda/attention.cuh",
+        "bench_op": "flash_swa_gqa_softcap",
+    },
+    ("flash_gqa_alibi_attention", "cuda"): {
+        "target_repo": "ashhart/TensorFold",
+        "target_shader": "tools/clef2_cuda/attention.cuh",
+        "bench_op": "flash_gqa_alibi_attention",
+    },
+    ("fused_add_rmsnorm_fp8_quant", "cuda"): {
+        "target_repo": "ashhart/TensorFold",
+        "target_shader": "tools/clef2_cuda/clef_cuda.cu",
+        "bench_op": "fused_add_rmsnorm_fp8_quant",
+    },
+    ("fused_gated_rmsnorm", "cuda"): {
+        "target_repo": "ashhart/TensorFold",
+        "target_shader": "tools/clef2_cuda/clef_cuda.cu",
+        "bench_op": "fused_gated_rmsnorm",
+    },
+    ("int4_g128_dequant_gemv", "cuda"): {
+        "target_repo": "ashhart/TensorFold",
+        "target_shader": "tools/clef2_cuda/clef_cuda.cu",
+        "bench_op": "int4_g128_dequant_gemv",
+    },
+    ("fp8_block128_dequant_gemv", "cuda"): {
+        "target_repo": "ashhart/TensorFold",
+        "target_shader": "tools/clef2_cuda/clef_cuda.cu",
+        "bench_op": "fp8_block128_dequant_gemv",
+    },
+    ("fused_swiglu_fp8_block_quant", "cuda"): {
+        "target_repo": "ashhart/TensorFold",
+        "target_shader": "tools/clef2_cuda/clef_cuda.cu",
+        "bench_op": "fused_swiglu_fp8_block_quant",
+    },
+    ("fused_swiglu_int8_block_quant", "cuda"): {
+        "target_repo": "ashhart/TensorFold",
+        "target_shader": "tools/clef2_cuda/clef_cuda.cu",
+        "bench_op": "fused_swiglu_int8_block_quant",
+    },
+    ("online_cross_entropy_nll", "cuda"): {
+        "target_repo": "ashhart/TensorFold",
+        "target_shader": "tools/clef2_cuda/clef_cuda.cu",
+        "bench_op": "online_cross_entropy_nll",
+    },
+    ("dflash2_rmsnorm_dynconv2", "cuda"): {
+        "target_repo": "ashhart/TensorFold",
+        "target_shader": "tools/clef2_cuda/clef_cuda.cu",
+        "bench_op": "dflash2_rmsnorm_dynconv2",
+    },
     # mlx-serve / omarchy-cluster serving hot paths
     ("kv_append", "vulkan"): {
         "target_repo": "joshuaswarren/omarchy-cluster",

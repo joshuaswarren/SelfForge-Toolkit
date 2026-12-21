@@ -9,6 +9,15 @@ from torch.nn import functional as F
 
 HEADER = re.compile(r"<\|start\|>assistant to=(self|user)<\|message\|>")
 
+# The KL anchor accepts the full assistant recipient grammar: to=self
+# (reasoning), to=user (final answer), and to=<fn_name> tool-call recipients
+# (the #15709 protocol catch — a call whose recipient is the function name
+# was previously unmatched and dropped). The image-export gate above stays
+# strict: an image response that routes to a tool is still refused.
+KL_ANCHOR_HEADER = re.compile(
+    r"<\|start\|>assistant to=(self|user|[A-Za-z_][A-Za-z0-9_.]*)<\|message\|>"
+)
+
 
 def validate(cfg: dict) -> None:
     if (cfg["steps"], cfg["examples"], cfg["lr"], cfg["seed"]) != (8, 192, 1.5e-5, 4408):
@@ -23,9 +32,18 @@ def encode(processor, row: dict) -> tuple[list[int], tuple[int, int]]:
         {"role": "user", "content": row["prompt"]},
         {"role": "assistant", "reasoning_content": row["reasoning"], "content": row["answer"]},
     ], tokenize=False, add_generation_prompt=False)
-    headers = list(HEADER.finditer(text))
-    if [h[1] for h in headers] != ["self", "user"]:
-        raise ValueError("expected Muse assistant headers to=self then to=user")
+    headers = list(KL_ANCHOR_HEADER.finditer(text))
+    # Reasoning first (to=self), then any delivery recipient: to=user or a
+    # to=<fn_name> tool call. A second to=self is not a delivery and cannot
+    # anchor the recipient distribution.
+    if (
+        len(headers) < 2
+        or headers[0][1] != "self"
+        or headers[1][1] == "self"
+    ):
+        raise ValueError(
+            "expected Muse assistant headers to=self then a user/tool recipient"
+        )
     tokens = processor.tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
     positions = []
     for header in headers:

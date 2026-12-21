@@ -157,3 +157,63 @@ def test_local_muse_cli_restores_greedy_image_header(tmp_path, capsys):
     assert json.loads(capsys.readouterr().out)["image_routes"] == ["self"] * 3
     restored = PeftModel.from_pretrained(MuseGlimmerForConditionalGeneration.from_pretrained(base), out)
     assert route8.image_routes(restored, processor, images) == ["self"] * 3
+
+
+class _CharTokenizer:
+    """One token per char so recipient positions are byte offsets."""
+
+    def __call__(self, text, add_special_tokens, return_offsets_mapping):
+        n = len(text)
+        return SimpleNamespace(
+            input_ids=list(range(n)),
+            offset_mapping=[(i, i + 1) for i in range(n)],
+            char_to_token=lambda i: i if 0 <= i < n else None)
+
+
+class _TemplateProcessor:
+    def __init__(self, text):
+        self._text = text
+        self.tokenizer = _CharTokenizer()
+
+    def apply_chat_template(self, messages, tokenize, add_generation_prompt):
+        return self._text
+
+
+_ROW = {"prompt": "p", "reasoning": "r", "answer": "a"}
+
+
+def test_kl_anchor_accepts_tool_call_recipient():
+    text = ("u<|start|>assistant to=self<|message|>think"
+            "<|start|>assistant to=get_weather<|message|>{}")
+    ids, positions = route8.encode(_TemplateProcessor(text), dict(_ROW))
+    assert len(positions) == 2
+    assert ids[positions[0] + 1] == text.index("self")
+    assert ids[positions[1] + 1] == text.index("get_weather")
+
+
+def test_kl_anchor_still_accepts_user_recipient():
+    text = ("u<|start|>assistant to=self<|message|>think"
+            "<|start|>assistant to=user<|message|>done")
+    ids, positions = route8.encode(_TemplateProcessor(text), dict(_ROW))
+    assert ids[positions[1] + 1] == text.index("user")
+
+
+def test_tool_call_missing_to_recipient_fails_loudly():
+    # #15709: a call rendered without its to=<fn_name> header leaves only the
+    # reasoning anchor — the encoder must refuse rather than anchor a
+    # recipient position that is not a call.
+    for broken in (
+        "u<|start|>assistant to=self<|message|>think"
+        "<|start|>assistant<|message|>{}",
+        "u<|start|>assistant to=self<|message|>think"
+        "<|start|>assistant to=<|message|>{}",
+    ):
+        with pytest.raises(ValueError, match="recipient"):
+            route8.encode(_TemplateProcessor(broken), dict(_ROW))
+
+
+def test_second_reasoning_header_is_not_a_delivery_recipient():
+    text = ("u<|start|>assistant to=self<|message|>think"
+            "<|start|>assistant to=self<|message|>more")
+    with pytest.raises(ValueError, match="recipient"):
+        route8.encode(_TemplateProcessor(text), dict(_ROW))

@@ -302,6 +302,31 @@ def sha256_file(p: Path) -> str:
     return h.hexdigest()
 
 
+def make_optimizer(named_parameters, args):
+    """Build the training optimizer for ``--optimizer``.
+
+    ``adamw`` is the historical default. ``rc-muon`` (scripts/rc_muon.py,
+    Workbook #190) data-clocks every 2D trainable matrix while 1D
+    parameters and embed/lm_head stay on the step-clocked AdamW
+    companion; it is returned with a ``step(tokens)`` adapter so the loop
+    passes the accumulation window's supervised-token count.
+    """
+    import torch
+
+    if args.optimizer == "rc-muon":
+        import rc_muon
+        opt = rc_muon.RCMuon(named_parameters, lr=args.muon_lr)
+
+        def step(tokens: float) -> None:
+            opt.step(tokens)
+
+        return opt, step
+
+    params = [p for _, p in named_parameters if p.requires_grad]
+    opt = torch.optim.AdamW(params, lr=args.lr)
+    return opt, lambda _tokens: opt.step()
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--model", required=True)
@@ -321,6 +346,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--lora", type=int, default=16,
                     help="LoRA rank (0 = full fine-tune)")
     ap.add_argument("--lr", type=float, default=5e-7)
+    ap.add_argument("--optimizer", choices=["adamw", "rc-muon"],
+                    default="adamw",
+                    help="rc-muon: Workbook #190 data-clocked polar "
+                    "optimizer for the 2D LoRA/trainable matrices")
+    ap.add_argument("--muon-lr", type=float, default=2e-2,
+                    help="RC-Muon polar learning rate (--optimizer rc-muon)")
     ap.add_argument("--epochs", type=int, default=1)
     ap.add_argument("--grad-accum", type=int, default=8)
     ap.add_argument("--max-prompt", type=int, default=1024)
@@ -362,8 +393,7 @@ def main(argv: list[str] | None = None) -> int:
     beta = args.beta if args.beta is not None else (
         0.1 if args.objective == "dpo" else 10.0)
     rng = random.Random(args.seed)
-    opt = torch.optim.AdamW(
-        [p for p in model.parameters() if p.requires_grad], lr=args.lr)
+    opt, opt_step = make_optimizer(model.named_parameters(), args)
 
     encoded = []
     for pair in pairs:
@@ -388,6 +418,7 @@ def main(argv: list[str] | None = None) -> int:
         rng.shuffle(encoded)
         losses, accs, margins = [], [], []
         opt.zero_grad()
+        window_tokens = 0
         for i, enc in enumerate(encoded):
 
             if args.objective == "dpo":
@@ -409,9 +440,11 @@ def main(argv: list[str] | None = None) -> int:
             losses.append(loss.item())
             accs.append(m["acc"])
             margins.append(m["margin"])
+            window_tokens += len(enc["chosen_ids"]) + len(enc["rejected_ids"])
             if (i + 1) % args.grad_accum == 0 or i + 1 == len(encoded):
-                opt.step()
+                opt_step(window_tokens)
                 opt.zero_grad()
+                window_tokens = 0
         row = {"epoch": epoch, "loss": sum(losses) / len(losses),
                "acc": sum(accs) / len(accs),
                "margin": sum(margins) / len(margins)}

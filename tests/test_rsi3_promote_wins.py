@@ -94,6 +94,7 @@ def test_real_apple_vulkan_and_triton_cuda_wins_promote_and_dedup(tmp_path):
                 "abba_opt_ms": 0.076,
                 "abba_speedup_vs_ref_impl": 2.75,
             },
+            "baseline_code": "def ref_fn(): pass",
             "optimized_code": SAMPLE_TRITON,
         }
     ])
@@ -190,3 +191,103 @@ def test_cli_audit_and_promote_smoke(tmp_path):
     pro = json.loads(p2.stdout)
     assert pro["emitted_count"] == 1
     assert q.is_file()
+
+
+def test_repo_r6_triton_receipt_maps_all_rows_and_promotes(tmp_path):
+    receipt = ROOT / "data" / "receipts" / "gen7_r6_triton_verified_traces_all.jsonl"
+    assert receipt.is_file()
+    aud = promo.audit_traces([receipt], min_speedup=1.02)
+    assert aud["total_rows"] == 56
+    assert aud["by_kernel_kind"]["real_triton_cuda"] == 56
+    fstat = aud["files"][receipt.name]
+    assert fstat["mapped_to_prod_repo"] == 56
+    assert aud["promotable_unique_targets"] >= 4
+
+    queue = tmp_path / "r6_queue.jsonl"
+    res = promo.promote_wins([receipt], queue, min_speedup=1.02)
+    assert res["skipped_unmapped"] == 0
+    assert res["emitted_count"] >= 4
+    emitted_shaders = {c["target_shader"] for c in res["emitted"]}
+    assert "tools/clef2_cuda/delta_fused.cuh" in emitted_shaders
+    assert "tools/clef2_cuda/experts.cuh" in emitted_shaders
+    assert "tools/clef2_cuda/attention.cuh" in emitted_shaders
+
+
+def test_production_target_paths_valid_and_no_stale_files():
+    forbidden = {
+        "overlay/mlx/backend/omarchy/shaders/unary.comp",
+        "omarchy_cluster/kv_cache.py",
+    }
+    for key, spec in promo.PRODUCTION_TARGETS.items():
+        assert spec["target_repo"].count("/") == 1, f"invalid repo for {key}"
+        assert spec["target_shader"] not in forbidden, f"stale path {spec['target_shader']} for {key}"
+        assert not spec["target_shader"].startswith("/"), f"absolute path for {key}"
+    assert promo.PRODUCTION_TARGETS[("gelu_tanh", "vulkan")]["target_shader"] == (
+        "overlay/mlx/backend/omarchy/shaders/elementwise.comp"
+    )
+    assert promo.PRODUCTION_TARGETS[("kv_append", "vulkan")]["target_shader"] == (
+        "omarchy_cluster/kv_window.py"
+    )
+
+
+def test_require_live_abba_rejects_unverifiable_and_uses_baseline_code(tmp_path):
+    vk_no_base = _write_jsonl(tmp_path / "vk_no_base.jsonl", [
+        {
+            "trace_id": "vk-nobase-1",
+            "op": "gemv_f32",
+            "kernel_family": "gemv",
+            "target_arch": "apple-m1-max-vulkan",
+            "parity_pass": True,
+            "speedup_vs_prod": 1.50,
+            "abba_rounds": 4,
+            "candidate_source": SAMPLE_GLSL_CAND,
+        }
+    ])
+    triton_no_verifier = _write_jsonl(tmp_path / "triton.jsonl", [
+        {
+            "trace_id": "triton-live-req-1",
+            "op": "flash_attention_softcap",
+            "target_arch": "sm_89",
+            "parity": {"ok": True, "finite": True, "max_abs_err": 0.01},
+            "timing": {"abba_speedup_vs_ref_impl": 2.5},
+            "baseline_code": "def ref_fn(): pass",
+            "optimized_code": SAMPLE_TRITON,
+        }
+    ])
+    queue = tmp_path / "strict_queue.jsonl"
+    res = promo.promote_wins(
+        [vk_no_base, triton_no_verifier], queue, min_speedup=1.02, require_live_abba=True
+    )
+    assert res["emitted_count"] == 0
+    assert res["rejected_count"] == 2
+    reasons = {r["trace_id"]: r["reason"] for r in res["rejected"]}
+    assert reasons["vk-nobase-1"] == "missing_baseline_for_live_abba"
+    assert reasons["triton-live-req-1"] == "live_abba_required_but_no_verifier_for_real_triton_cuda"
+
+    # Vulkan trace using baseline_code (not baseline_source) must invoke live verifier
+    vk_base_code = _write_jsonl(tmp_path / "vk_base_code.jsonl", [
+        {
+            "trace_id": "vk-basecode-1",
+            "op": "gemv_f32",
+            "kernel_family": "gemv",
+            "target_arch": "apple-m1-max-vulkan",
+            "parity_pass": True,
+            "speedup_vs_prod": 1.40,
+            "abba_rounds": 4,
+            "baseline_code": SAMPLE_GLSL_BASE,
+            "candidate_source": SAMPLE_GLSL_CAND,
+        }
+    ])
+    seen = []
+
+    def verifier(row, base_src, cand_src):
+        seen.append((row["trace_id"], base_src, cand_src))
+        return {"ok": True, "parity_pass": True, "speedup_vs_prod": 1.35, "abba_rounds": 4}
+
+    res2 = promo.promote_wins(
+        [vk_base_code], queue, min_speedup=1.02, require_live_abba=True, abba_verifier=verifier
+    )
+    assert res2["emitted_count"] == 1
+    assert len(seen) == 1 and seen[0][1] == SAMPLE_GLSL_BASE
+    assert res2["emitted"][0]["verification_mode"] == "live_head_to_head_abba"
+

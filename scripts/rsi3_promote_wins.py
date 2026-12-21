@@ -67,7 +67,7 @@ PRODUCTION_TARGETS: dict[tuple[str, str], dict[str, str]] = {
     },
     ("gelu_tanh", "vulkan"): {
         "target_repo": "joshuaswarren/omarchy-mlx",
-        "target_shader": "overlay/mlx/backend/omarchy/shaders/unary.comp",
+        "target_shader": "overlay/mlx/backend/omarchy/shaders/elementwise.comp",
         "bench_op": "gelu_tanh_f32",
     },
     ("causal_attn", "vulkan"): {
@@ -153,8 +153,43 @@ PRODUCTION_TARGETS: dict[tuple[str, str], dict[str, str]] = {
     },
     ("moe_topk_softmax_router", "cuda"): {
         "target_repo": "ashhart/TensorFold",
-        "target_shader": "tools/clef2_cuda/clef_cuda.cu",
+        "target_shader": "tools/clef2_cuda/experts.cuh",
         "bench_op": "moe_topk_softmax_router",
+    },
+    ("moe_topk_sigmoid_bias_router", "cuda"): {
+        "target_repo": "ashhart/TensorFold",
+        "target_shader": "tools/clef2_cuda/experts.cuh",
+        "bench_op": "moe_topk_sigmoid_bias_router",
+    },
+    ("moe_topk_temp_zloss_router", "cuda"): {
+        "target_repo": "ashhart/TensorFold",
+        "target_shader": "tools/clef2_cuda/experts.cuh",
+        "bench_op": "moe_topk_temp_zloss_router",
+    },
+    ("moe_topk_group_limited_router", "cuda"): {
+        "target_repo": "ashhart/TensorFold",
+        "target_shader": "tools/clef2_cuda/experts.cuh",
+        "bench_op": "moe_topk_group_limited_router",
+    },
+    ("moe_shared_gate_combine_res", "cuda"): {
+        "target_repo": "ashhart/TensorFold",
+        "target_shader": "tools/clef2_cuda/experts.cuh",
+        "bench_op": "moe_shared_gate_combine_res",
+    },
+    ("gdn_gated_delta_recurrence", "cuda"): {
+        "target_repo": "ashhart/TensorFold",
+        "target_shader": "tools/clef2_cuda/delta_fused.cuh",
+        "bench_op": "gdn_gated_delta_recurrence",
+    },
+    ("gdn_decode_step_fused", "cuda"): {
+        "target_repo": "ashhart/TensorFold",
+        "target_shader": "tools/clef2_cuda/delta_fused.cuh",
+        "bench_op": "gdn_decode_step_fused",
+    },
+    ("gdn_causal_conv1d_silu", "cuda"): {
+        "target_repo": "ashhart/TensorFold",
+        "target_shader": "tools/clef2_cuda/delta_fused.cuh",
+        "bench_op": "gdn_causal_conv1d_silu",
     },
     ("flash_swa_gqa_attention", "cuda"): {
         "target_repo": "ashhart/TensorFold",
@@ -165,6 +200,21 @@ PRODUCTION_TARGETS: dict[tuple[str, str], dict[str, str]] = {
         "target_repo": "ashhart/TensorFold",
         "target_shader": "tools/clef2_cuda/attention.cuh",
         "bench_op": "flash_swa_gqa_softcap",
+    },
+    ("flash_swa_gqa_softcap_d128", "cuda"): {
+        "target_repo": "ashhart/TensorFold",
+        "target_shader": "tools/clef2_cuda/attention.cuh",
+        "bench_op": "flash_swa_gqa_softcap_d128",
+    },
+    ("flash_decode_gqa_fp8_kv", "cuda"): {
+        "target_repo": "ashhart/TensorFold",
+        "target_shader": "tools/clef2_cuda/attention.cuh",
+        "bench_op": "flash_decode_gqa_fp8_kv",
+    },
+    ("flash_gqa_nope_softcap", "cuda"): {
+        "target_repo": "ashhart/TensorFold",
+        "target_shader": "tools/clef2_cuda/attention.cuh",
+        "bench_op": "flash_gqa_nope_softcap",
     },
     ("flash_gqa_alibi_attention", "cuda"): {
         "target_repo": "ashhart/TensorFold",
@@ -181,15 +231,45 @@ PRODUCTION_TARGETS: dict[tuple[str, str], dict[str, str]] = {
         "target_shader": "tools/clef2_cuda/clef_cuda.cu",
         "bench_op": "fused_gated_rmsnorm",
     },
-    ("int4_g128_dequant_gemv", "cuda"): {
+    ("fused_qk_rmsnorm_partial_rope", "cuda"): {
         "target_repo": "ashhart/TensorFold",
         "target_shader": "tools/clef2_cuda/clef_cuda.cu",
+        "bench_op": "fused_qk_rmsnorm_partial_rope",
+    },
+    ("fused_qk_rmsnorm_rope_interleaved", "cuda"): {
+        "target_repo": "ashhart/TensorFold",
+        "target_shader": "tools/clef2_cuda/clef_cuda.cu",
+        "bench_op": "fused_qk_rmsnorm_rope_interleaved",
+    },
+    ("fused_qk_rmsnorm_rope_mt", "cuda"): {
+        "target_repo": "ashhart/TensorFold",
+        "target_shader": "tools/clef2_cuda/clef_cuda.cu",
+        "bench_op": "fused_qk_rmsnorm_rope_mt",
+    },
+    ("fused_rmsnorm_rope_kv_fp8_quant", "cuda"): {
+        "target_repo": "ashhart/TensorFold",
+        "target_shader": "tools/clef2_cuda/clef_cuda.cu",
+        "bench_op": "fused_rmsnorm_rope_kv_fp8_quant",
+    },
+    ("int4_g128_dequant_gemv", "cuda"): {
+        "target_repo": "ashhart/TensorFold",
+        "target_shader": "tools/clef2_cuda/mix_fast.cuh",
         "bench_op": "int4_g128_dequant_gemv",
+    },
+    ("int4_g128_dequant_gemv_asym", "cuda"): {
+        "target_repo": "ashhart/TensorFold",
+        "target_shader": "tools/clef2_cuda/mix_fast.cuh",
+        "bench_op": "int4_g128_dequant_gemv_asym",
     },
     ("fp8_block128_dequant_gemv", "cuda"): {
         "target_repo": "ashhart/TensorFold",
-        "target_shader": "tools/clef2_cuda/clef_cuda.cu",
+        "target_shader": "tools/clef2_cuda/mix_fast.cuh",
         "bench_op": "fp8_block128_dequant_gemv",
+    },
+    ("fp8_e4m3_block128_dequant_gemv", "cuda"): {
+        "target_repo": "ashhart/TensorFold",
+        "target_shader": "tools/clef2_cuda/mix_fast.cuh",
+        "bench_op": "fp8_e4m3_block128_dequant_gemv",
     },
     ("fused_swiglu_fp8_block_quant", "cuda"): {
         "target_repo": "ashhart/TensorFold",
@@ -214,12 +294,12 @@ PRODUCTION_TARGETS: dict[tuple[str, str], dict[str, str]] = {
     # mlx-serve / omarchy-cluster serving hot paths
     ("kv_append", "vulkan"): {
         "target_repo": "joshuaswarren/omarchy-cluster",
-        "target_shader": "omarchy_cluster/kv_cache.py",
+        "target_shader": "omarchy_cluster/kv_window.py",
         "bench_op": "kv_append",
     },
     ("kv_append", "metal"): {
         "target_repo": "joshuaswarren/omarchy-cluster",
-        "target_shader": "omarchy_cluster/kv_cache.py",
+        "target_shader": "omarchy_cluster/kv_window.py",
         "bench_op": "kv_append",
     },
 }
@@ -247,9 +327,27 @@ FAMILY_ALIASES: dict[str, str] = {
 }
 
 
+def _candidate_families(row: dict[str, Any]) -> list[str]:
+    """Return normalized op/family keys in specificity order (op first, then kernel_family, then family)."""
+    out: list[str] = []
+    for key in ("op", "kernel_family", "family"):
+        val = str(row.get(key) or "").strip().lower()
+        if not val:
+            continue
+        norm = FAMILY_ALIASES.get(val, val)
+        if norm not in out:
+            out.append(norm)
+        if val not in out:
+            out.append(val)
+    return out or ["unknown"]
+
+
 def normalize_family(row: dict[str, Any]) -> str:
-    raw = str(row.get("kernel_family") or row.get("family") or row.get("op") or "unknown").strip().lower()
-    return FAMILY_ALIASES.get(raw, raw)
+    cands = _candidate_families(row)
+    for c in cands:
+        if any(fam == c for fam, _ in PRODUCTION_TARGETS):
+            return c
+    return cands[0]
 
 
 def extract_candidate_source(row: dict[str, Any]) -> str:
@@ -314,17 +412,17 @@ def extract_prod_speedup(row: dict[str, Any]) -> float:
 
 def map_production_target(row: dict[str, Any], src: str) -> dict[str, str] | None:
     backend = detect_backend(row, src)
-    fam = normalize_family(row)
     if row.get("target_repo") and row.get("target_shader"):
         return {
             "target_repo": str(row["target_repo"]),
             "target_shader": str(row["target_shader"]),
-            "bench_op": str(row.get("op") or fam),
+            "bench_op": str(row.get("op") or normalize_family(row)),
             "backend": backend,
         }
-    hit = PRODUCTION_TARGETS.get((fam, backend))
-    if hit:
-        return {**hit, "backend": backend}
+    for fam in _candidate_families(row):
+        hit = PRODUCTION_TARGETS.get((fam, backend))
+        if hit:
+            return {**hit, "backend": backend}
     return None
 
 
@@ -625,29 +723,32 @@ def promote_wins(
         abba_rounds = int(row.get("abba_rounds") or (4 if (row.get("timing") or {}).get("abba_speedup_vs_ref_impl") else 0))
         verification_mode = "trace_abba_verified"
 
-        baseline_glsl = str(row.get("baseline_source") or "")
-        if kind == "real_vulkan_glsl" and baseline_glsl and (abba_verifier is not None or vk_bench_host is not None or require_live_abba):
-            if abba_verifier is not None:
-                vres = abba_verifier(row, baseline_glsl, src)
-            else:
-                vres = default_vulkan_abba_verifier(row, baseline_glsl, src, vk_bench_host=vk_bench_host, vk_bench_bin=vk_bench_bin)
-            verification_mode = "live_head_to_head_abba"
-            if not vres.get("ok") or not vres.get("parity_pass"):
+        baseline_src = str(row.get("baseline_source") or row.get("baseline_code") or "")
+        live_requested = bool(require_live_abba or abba_verifier is not None or (kind == "real_vulkan_glsl" and vk_bench_host is not None))
+        if live_requested:
+            if not baseline_src.strip():
                 rejected.append({
                     "trace_id": row.get("trace_id"),
                     "target_repo": target_repo,
                     "target_shader": target_shader,
-                    "reason": vres.get("reason") or "head_to_head_parity_failed",
+                    "reason": "missing_baseline_for_live_abba",
                 })
                 continue
-            h2h_speedup = float(vres.get("speedup_vs_prod") or 0.0)
-            base_ms = float(vres.get("baseline_median_ms") or base_ms)
-            cand_ms = float(vres.get("cand_median_ms") or cand_ms)
-            max_abs_err = vres.get("max_abs_err", max_abs_err)
-            abba_rounds = int(vres.get("abba_rounds") or 4)
-            parity_ok = True
-        elif abba_verifier is not None:
-            vres = abba_verifier(row, str(row.get("baseline_code") or row.get("baseline_source") or ""), src)
+            if abba_verifier is not None:
+                vres = abba_verifier(row, baseline_src, src)
+            elif kind == "real_vulkan_glsl":
+                vres = default_vulkan_abba_verifier(
+                    row, baseline_src, src, vk_bench_host=vk_bench_host, vk_bench_bin=vk_bench_bin
+                )
+            else:
+                rejected.append({
+                    "trace_id": row.get("trace_id"),
+                    "target_repo": target_repo,
+                    "target_shader": target_shader,
+                    "reason": f"live_abba_required_but_no_verifier_for_{kind}",
+                })
+                continue
+
             verification_mode = "live_head_to_head_abba"
             if not vres.get("ok") or not vres.get("parity_pass"):
                 rejected.append({

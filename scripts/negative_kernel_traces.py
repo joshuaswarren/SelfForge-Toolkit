@@ -16,6 +16,7 @@ LXE = "lxe/inference-optimization"
 OKC = "ethduke/okc-gpu-kernel-sglang-agent-traces"
 TRITON = "makora-ai/triton-gpu-latency"
 KB = "Infatoshi/kernelbench-traces"
+OB5 = "joshuaswarren/OptBench-v5"
 LOCAL = "local/falsified"
 HF = "https://huggingface.co/datasets/"
 
@@ -144,6 +145,43 @@ def _kernelbench(row):
         yield {key: _text(row, key)}, outcome, evidence
 
 
+def _optbench_v5_eval(row):
+    """OptBench-v5 solver receipts -> negative observations on failed attempts.
+
+    Receipt rows are emitted by optbench_v5_eval.py carrying the #15615
+    accounting fields (solved/verdict, token counts, gen_s, wall_s); the
+    harvest keeps those cost fields in the evidence so Gen-8 ERL can weigh
+    failures by their solve spend."""
+    solved = row.get("solved")
+    if solved is not None and type(solved) is not bool:
+        raise ValueError("expected boolean solved")
+    if "verdict" not in row:
+        if solved is None:
+            raise ValueError("missing judgment")
+        ok = solved
+    else:
+        label = _text(row, "verdict").lower()
+        if label == "skip":
+            return
+        if label not in ("pass", "fail"):
+            raise ValueError("unexpected verdict")
+        ok = label == "pass"
+        if solved is not None and solved != ok:
+            raise ValueError("conflicting solved/verdict")
+    if ok:
+        return
+    identity = {"task_id": _text(row, "task_id"),
+                "family": _text(row, "family"), "tier": _text(row, "tier")}
+    if "variant" in row:
+        if type(row["variant"]) is not int or row["variant"] < 0:
+            raise ValueError("invalid variant")
+        identity["variant"] = row["variant"]
+    fields = ("reason", "speedup", "gen_s", "wall_s", "turns",
+              "prompt_tokens", "completion_tokens", "reasoning_tokens",
+              "total_tokens", "tokens_estimated")
+    yield identity, "failed", {k: row[k] for k in fields if row.get(k) not in (None, "")}
+
+
 def _manifest(row):
     run_id = _text(row, "run_id")
     verdict = _text(row, "verdict")
@@ -170,6 +208,7 @@ SOURCES = {
     OKC: ("CC-BY-4.0", HF + OKC, _okc),
     TRITON: ("Apache-2.0", HF + TRITON, _triton),
     KB: ("MIT", None, _kernelbench),
+    OB5: ("Apache-2.0", HF + OB5, _optbench_v5_eval),
     LOCAL: ("LicenseRef-Internal", None, _local),
 }
 for board in ("cuda", "mega", "hard"):

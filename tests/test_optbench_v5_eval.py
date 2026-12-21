@@ -64,6 +64,36 @@ def test_load_tasks_from_export_directory(tmp_path):
     assert [t.task_id for t in tasks] == [t.task_id for t in CANON[:5]]
 
 
+def test_load_tasks_from_hf_export_dir_layout(tmp_path):
+    """export_hf_dataset writes data/public_benchmark.jsonl + data/*.parquet."""
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "public_benchmark.jsonl").write_text(
+        "".join(json.dumps(t.to_public_row()) + "\n" for t in CANON[:4]))
+    tasks = ev.load_public_tasks(tmp_path)
+    assert [t.task_id for t in tasks] == [t.task_id for t in CANON[:4]]
+
+
+def test_load_tasks_from_parquet_style_rows(tmp_path):
+    """Parquet rows carry input_meta as a JSON string — must validate + load."""
+    rows = []
+    for t in CANON[:4]:
+        r = t.to_public_row()
+        r["input_meta"] = json.dumps(r["input_meta"])
+        rows.append(r)
+    export = tmp_path / "r.jsonl"
+    export.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    tasks = ev.load_public_tasks(export)
+    assert tasks == list(CANON[:4])
+
+
+def test_load_tasks_from_real_parquet_shard(tmp_path):
+    pytest.importorskip("pyarrow")
+    hf_export._write_parquet(CANON[:4], tmp_path / "test-00000-of-00001.parquet")
+    tasks = ev.load_public_tasks(tmp_path / "test-00000-of-00001.parquet")
+    assert tasks == list(CANON[:4])
+
+
 def test_load_tasks_rejects_drifted_row(tmp_path):
     rows = [t.to_public_row() for t in CANON[:3]]
     rows[1]["spec"] = "tampered spec"
@@ -157,13 +187,25 @@ def test_run_task_eval_exhausts_turns_on_fail():
     assert hf_export.validate_result_row(row) == []
 
 
-def test_run_task_eval_speedup_below_min_not_solved():
+def test_run_task_eval_speedup_below_min_fails_not_solved():
     verdict = dict(PASS_VERDICT)
     verdict["speedup"] = 1.1            # below MIN_SPEEDUP_V5 = 1.5
     chat = _chat([("src", _sample(), 0.1)])
     row = ev.run_task_eval(CANON[0], chat, lambda s, t: verdict)
-    assert row["verdict"] == "pass" and row["solved"] is False
+    # parity pass under the floor downgrades to fail so solved/verdict agree
+    assert row["verdict"] == "fail" and row["solved"] is False
+    assert "speedup" in row["reason"]
     assert hf_export.validate_result_row(row) == []
+
+
+def test_below_min_receipt_harvests_without_conflict(tmp_path):
+    verdict = dict(PASS_VERDICT)
+    verdict["speedup"] = 1.1
+    chat = _chat([("src", _sample(), 0.1)])
+    row = ev.run_task_eval(CANON[0], chat, lambda s, t: verdict)
+    recs = list(nkt.load_traces(_receipt(tmp_path, [row]),
+                                ev.DATASET_ID, "Apache-2.0"))
+    assert len(recs) == 1 and recs[0]["outcome"] == "failed"
 
 
 def test_extract_candidate_source_fenced_and_bare():

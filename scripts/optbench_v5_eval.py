@@ -117,11 +117,12 @@ def load_tasks_from_rows(rows: Iterable[Mapping[str, Any]]) -> list[v5.TaskV5]:
     for idx, row in enumerate(rows, 1):
         if not isinstance(row, Mapping):
             raise ValueError(f"row {idx}: expected an object")
-        issues = hf_export.validate_task_row(row)
+        got = _normalized_public_row(row)
+        issues = hf_export.validate_task_row(got)
         if issues:
             raise ValueError(f"row {idx} ({row.get('task_id')!r}): "
                              + "; ".join(issues))
-        task = task_from_public_row(row)
+        task = task_from_public_row(got)
         if task.task_id in seen:
             raise ValueError(f"row {idx}: duplicate task_id {task.task_id!r}")
         seen.add(task.task_id)
@@ -130,7 +131,6 @@ def load_tasks_from_rows(rows: Iterable[Mapping[str, Any]]) -> list[v5.TaskV5]:
             raise ValueError(
                 f"row {idx}: task_id {task.task_id!r} not in the pinned "
                 f"{v5.OPTBENCH_V5_VERSION} public manifest")
-        got = _normalized_public_row(row)
         want = ref.to_public_row()
         drift = [k for k in want if got.get(k) != want[k]]
         if drift:
@@ -145,10 +145,11 @@ def load_tasks_from_rows(rows: Iterable[Mapping[str, Any]]) -> list[v5.TaskV5]:
 
 def _iter_source_rows(path: Path) -> Iterable[Mapping[str, Any]]:
     if path.is_dir():
-        jsonl = path / "public_benchmark.jsonl"
-        if jsonl.is_file():
-            yield from _iter_source_rows(jsonl)
-            return
+        for jsonl in (path / "public_benchmark.jsonl",
+                      path / "data" / "public_benchmark.jsonl"):
+            if jsonl.is_file():
+                yield from _iter_source_rows(jsonl)
+                return
         shards = sorted(path.glob(PARQUET_GLOB))
         if shards:
             for shard in shards:
@@ -307,8 +308,16 @@ def run_task_eval(
             ]
     wall_s = time.monotonic() - t0
     speedup = verdict.get("speedup")
-    solved = (verdict.get("verdict") == "pass"
-              and (speedup is None or speedup >= task.min_speedup))
+    # A parity pass below the floor is not solved — emit verdict='fail' so
+    # solved and verdict never disagree on the receipt row (the trace
+    # harvester raises on conflicting rows).
+    if (verdict.get("verdict") == "pass" and speedup is not None
+            and speedup < task.min_speedup):
+        verdict["verdict"] = "fail"
+        verdict["reason"] = (verdict.get("reason")
+                             or f"speedup {speedup:.3f}x < required "
+                             f"{task.min_speedup}x")
+    solved = verdict.get("verdict") == "pass"
     row: dict[str, Any] = {
         "dataset": DATASET_ID,
         "license": LICENSE_ID,

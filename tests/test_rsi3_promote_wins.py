@@ -33,10 +33,33 @@ SAMPLE_SYNTHETIC_TORCH = """def forward(x, w, b):
     return torch.layer_norm(x, (x.shape[-1],), w, b)
 """
 
+SAMPLE_MSL = """#include <metal_stdlib>
+kernel void gemv_metal(device const float* x [[buffer(0)]], uint i [[thread_position_in_grid]]) {}
+"""
+
+SAMPLE_GLSL_CAND_V2 = SAMPLE_GLSL_CAND + "// subgroup-wide vec4 loads\n"
+
 
 def _write_jsonl(path: Path, rows: list[dict]) -> Path:
     path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
     return path
+
+
+def _gemv_row(trace_id: str, speedup: float, **overrides) -> dict:
+    row = {
+        "trace_id": trace_id,
+        "op": "gemv_f32",
+        "kernel_family": "gemv",
+        "target_arch": "apple-m1-max-vulkan",
+        "parity_pass": True,
+        "max_abs_err": 2.4e-7,
+        "speedup_vs_prod": speedup,
+        "abba_rounds": 4,
+        "baseline_source": SAMPLE_GLSL_BASE,
+        "candidate_source": SAMPLE_GLSL_CAND,
+    }
+    row.update(overrides)
+    return row
 
 
 def test_synthetic_optbench_pytorch_wrapper_is_never_promoted(tmp_path):
@@ -291,3 +314,187 @@ def test_require_live_abba_rejects_unverifiable_and_uses_baseline_code(tmp_path)
     assert len(seen) == 1 and seen[0][1] == SAMPLE_GLSL_BASE
     assert res2["emitted"][0]["verification_mode"] == "live_head_to_head_abba"
 
+
+
+# ---------------------------------------------------------------------------
+# First-pass gate counters: parity / speedup floor / unmapped targets
+
+def test_first_pass_gate_counts_threshold_and_unmapped(tmp_path):
+    rows = [
+        _gemv_row("parity-fail", 2.0, parity_pass=False),          # parity fails
+        _gemv_row("below-floor", 1.01),                            # under 1.02 floor
+        {                                                          # maps to no target
+            "trace_id": "unmapped-1",
+            "kernel_family": "totally_custom_op",
+            "target_arch": "sm_89",
+            "parity_pass": True,
+            "speedup_vs_prod": 2.0,
+            "abba_rounds": 4,
+            "optimized_code": SAMPLE_TRITON,
+        },
+    ]
+    trace_file = _write_jsonl(tmp_path / "t.jsonl", rows)
+    res = promo.promote_wins([trace_file], tmp_path / "q.jsonl")
+    assert res["emitted_count"] == 0
+    assert res["skipped_below_threshold"] == 2
+    assert res["skipped_unmapped"] == 1
+
+
+def test_min_speedup_boundary_is_inclusive(tmp_path):
+    trace_file = _write_jsonl(tmp_path / "t.jsonl", [_gemv_row("edge", 1.02)])
+    res = promo.promote_wins([trace_file], tmp_path / "q.jsonl", min_speedup=1.02)
+    assert res["emitted_count"] == 1
+    assert res["skipped_below_threshold"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Best-per-target selection + dedup semantics
+
+def test_best_trace_per_production_target_wins(tmp_path):
+    worse = _gemv_row("gemv-worse", 1.30)
+    better = _gemv_row("gemv-better", 1.70)
+    trace_file = _write_jsonl(tmp_path / "t.jsonl", [worse, better])
+    res = promo.promote_wins([trace_file], tmp_path / "q.jsonl")
+    assert res["emitted_count"] == 1
+    c = res["emitted"][0]
+    assert c["source_trace_id"] == "gemv-better"
+    assert c["head_to_head_speedup"] == 1.7
+
+    audit = promo.audit_traces([trace_file])
+    best = audit["promotable_best"]
+    assert len(best) == 1 and best[0]["trace_id"] == "gemv-better"
+    assert best[0]["speedup_vs_prod"] == 1.7
+
+
+def test_new_candidate_source_republishes_same_target(tmp_path):
+    # Dedup keys on candidate sha, not the target: an improved kernel for an
+    # already-promoted shader must emit a fresh candidate, not dedup away.
+    v1 = _write_jsonl(tmp_path / "v1.jsonl",
+                      [_gemv_row("gemv-v1", 1.30, candidate_source=SAMPLE_GLSL_CAND)])
+    v2 = _write_jsonl(tmp_path / "v2.jsonl",
+                      [_gemv_row("gemv-v2", 1.60, candidate_source=SAMPLE_GLSL_CAND_V2)])
+    queue = tmp_path / "q.jsonl"
+
+    res1 = promo.promote_wins([v1], queue)
+    assert res1["emitted_count"] == 1
+
+    res2 = promo.promote_wins([v2], queue)
+    assert res2["emitted_count"] == 1 and res2["skipped_duplicate"] == 0
+
+    # The byte-identical source is what dedups, not the target.
+    res3 = promo.promote_wins([v1, v2], queue)
+    assert res3["emitted_count"] == 0 and res3["skipped_duplicate"] == 1
+    lines = [json.loads(ln) for ln in queue.read_text().splitlines() if ln.strip()]
+    assert len(lines) == 2
+
+
+def test_zero_abba_rounds_rejects_despite_speedup_and_parity(tmp_path):
+    # A trace carrying only a bare speedup claim — no matched-ABBA receipt —
+    # fails the rounds floor even when parity and speedup pass.
+    row = _gemv_row("no-abba", 1.50, abba_rounds=0)
+    trace_file = _write_jsonl(tmp_path / "t.jsonl", [row])
+    res = promo.promote_wins([trace_file], tmp_path / "q.jsonl")
+    assert res["emitted_count"] == 0 and res["rejected_count"] == 1
+    assert res["rejected"][0]["reason"] == (
+        "gate_failed(parity=True, speedup=1.5000x, abba_rounds=0)"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Backend coverage: Apple Metal + the 5060 Ti CUDA leg
+
+def test_metal_trace_promotes_to_tensorfold_metal_target(tmp_path):
+    row = {
+        "trace_id": "metal-gemv-1",
+        "kernel_family": "gemv",
+        "target_arch": "apple-m4-max-metal",
+        "parity_pass": True,
+        "speedup_vs_prod": 1.44,
+        "abba_rounds": 4,
+        "candidate_source": SAMPLE_MSL,
+        "baseline_source": SAMPLE_MSL,
+    }
+    trace_file = _write_jsonl(tmp_path / "metal.jsonl", [row])
+    res = promo.promote_wins([trace_file], tmp_path / "q.jsonl")
+    assert res["emitted_count"] == 1
+    c = res["emitted"][0]
+    assert c["target_repo"] == "ashhart/TensorFold"
+    assert c["target_shader"] == "engines/mlx_tf/kernels/turbo_gemv.metal"
+    assert c["kernel_kind"] == "real_metal_msl"
+
+
+def test_5060ti_cuda_trace_promotes_to_tensorfold_clef(tmp_path):
+    row = {
+        "trace_id": "5060ti-gdn-1",
+        "kernel_family": "gdn_decode_step_fused",
+        "target_arch": "sm_120",
+        "device": "NVIDIA GeForce RTX 5060 Ti",
+        "gpu": "NVIDIA GeForce RTX 5060 Ti",
+        "parity": {"ok": True, "finite": True, "max_abs_err": 0.008},
+        "timing": {
+            "abba_ref_impl_ms": 0.31,
+            "abba_opt_ms": 0.16,
+            "abba_speedup_vs_ref_impl": 1.94,
+        },
+        "baseline_code": "def ref_fn(): pass",
+        "optimized_code": SAMPLE_TRITON,
+    }
+    trace_file = _write_jsonl(tmp_path / "5060ti.jsonl", [row])
+    res = promo.promote_wins([trace_file], tmp_path / "q.jsonl")
+    assert res["emitted_count"] == 1
+    c = res["emitted"][0]
+    assert c["target_repo"] == "ashhart/TensorFold"
+    assert c["target_shader"] == "tools/clef2_cuda/delta_fused.cuh"
+    assert c["target_arch"] == "sm_120"
+    assert c["head_to_head_speedup"] == 1.94
+    assert c["baseline_median_ms"] == 0.31 and c["cand_median_ms"] == 0.16
+
+
+# ---------------------------------------------------------------------------
+# Emitted candidate contract + mapping overrides
+
+def test_emitted_candidate_carries_the_dispatch_contract(tmp_path):
+    import hashlib
+    trace_file = _write_jsonl(tmp_path / "t.jsonl", [
+        _gemv_row("gemv-contract", 1.50, proposer_model="SelfForge-Gen8",
+                  shapes={"N": 4096, "K": 4096})
+    ])
+    queue = tmp_path / "q.jsonl"
+    res = promo.promote_wins([trace_file], queue)
+    assert res["emitted_count"] == 1
+    c = res["emitted"][0]
+    sha = hashlib.sha256(SAMPLE_GLSL_CAND.encode()).hexdigest()[:16]
+    assert c["schema"] == promo.SCHEMA_CANDIDATE
+    assert c["status"] == "ready_for_pr"
+    assert c["candidate_id"] == f"rsi3-gemv-apple-m1-max-vulkan-{sha[:8]}"
+    assert c["candidate_sha256"] == sha
+    assert c["suggested_branch"] == f"rsi3/gemv-apple-m1-max-vulkan-{sha[:6]}"
+    assert c["verification_mode"] == "trace_abba_verified"
+    assert c["parity_pass"] is True and c["abba_rounds"] == 4
+    assert c["proposer_model"] == "SelfForge-Gen8"
+    assert c["source_trace_id"] == "gemv-contract"
+    assert c["shapes"] == {"N": 4096, "K": 4096}
+    assert "candidate_source" not in c                      # stripped from the return
+    stored = json.loads(queue.read_text().splitlines()[0])
+    assert stored["candidate_source"] == SAMPLE_GLSL_CAND   # kept in the queue file
+
+
+def test_row_level_target_override_wins_over_registry(tmp_path):
+    row = _gemv_row(
+        "override-1", 1.50,
+        target_repo="joshuaswarren/omarchy-mlx",
+        target_shader="overlay/custom/experimental.comp",
+        op="custom_op",
+    )
+    trace_file = _write_jsonl(tmp_path / "t.jsonl", [row])
+    res = promo.promote_wins([trace_file], tmp_path / "q.jsonl")
+    assert res["emitted_count"] == 1
+    c = res["emitted"][0]
+    assert c["target_shader"] == "overlay/custom/experimental.comp"
+
+
+def test_normalize_family_prefers_a_production_mapped_alias():
+    row = {"op": "sdpa", "family": "exotic_family"}
+    assert promo.normalize_family(row) == "causal_attn"
+    row2 = {"op": "gemv_f32", "kernel_family": "weird", "family": "weirder"}
+    assert promo.normalize_family(row2) == "gemv"

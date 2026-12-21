@@ -29,6 +29,8 @@ def _args(**kw):
         general_max_tokens=64, general_workers=4,
         min_free_vram_gib=4.0, max_gpu_util_pct=10.0,
         telemetry_hz=1.0, no_quiet_gate=True, no_telemetry=True,
+        tco_device=None, tco_ref=None, amortization_hours=26280,
+        usd_per_kwh=0.15,
         dry_run=False, selfcheck=False,
     )
     defaults.update(kw)
@@ -495,3 +497,41 @@ def test_main_records_gate_and_telemetry(monkeypatch, tmp_path):
     # the guardrail row renders its score
     row = report["metrics"]["general_battery"]
     assert row["label"] == "General battery (non-regression)"
+
+
+def test_main_stamps_tco_rows_for_measured_decode(monkeypatch, tmp_path):
+    monkeypatch.setattr(h2h, "collect_metrics",
+                        lambda *a, **k: {
+                            "decode_tps": {"status": "measured",
+                                           "value": 45.0},
+                        })
+    rc = h2h.main(["--out-dir", str(tmp_path), "--only", "decode_tps", "--no-quiet-gate", "--no-telemetry",
+                   "--tco-device", "apple_m2", "--tco-ref", "h100_sxm"])
+    assert rc == 0
+    report = json.loads((tmp_path / "report.json").read_text())
+    block = report["tco"]
+    assert block["schema"] == "tco-throughput-per-dollar/1"
+    assert block["prov"] == "modeled" and block["refs"] == ["h100_sxm"]
+    assert len(block["rows"]) == 2
+    row = block["rows"][0]
+    assert row["tok_s"] == 45.0 and row["label"] == "SelfForge-30B-Dense"
+    assert row["tokens_per_dollar"] is not None
+    assert (row["vs"]["h100_sxm"]["effective_cluster_cost_multiplier"] > 1)
+    md = (tmp_path / "report.md").read_text()
+    assert "Throughput per dollar" in md and "tok/$" in md
+
+
+def test_main_tco_rows_none_when_rate_unmeasured(monkeypatch, tmp_path):
+    monkeypatch.setattr(h2h, "collect_metrics",
+                        lambda *a, **k: {
+                            "decode_tps": {"status": "skipped",
+                                           "reason": "endpoint down"},
+                        })
+    rc = h2h.main(["--out-dir", str(tmp_path), "--only", "decode_tps", "--no-quiet-gate", "--no-telemetry",
+                   "--tco-device", "gb10"])
+    report = json.loads((tmp_path / "report.json").read_text())
+    row = report["tco"]["rows"][0]
+    assert row["tok_s"] is None
+    assert row["tokens_per_dollar"] is None
+    assert row["vs"]["h100_sxm"]["effective_cluster_cost_multiplier"] is None
+    assert rc == 2  # no measured cells -> nonzero like before

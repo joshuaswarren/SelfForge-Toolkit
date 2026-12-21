@@ -190,7 +190,7 @@ def test_dataset_card_frontmatter_and_content():
     fm = card.split("---\n")[1]
     assert f"license: {hf.LICENSE_ID}" in fm
     assert "pretty_name: OptBench-v5" in fm
-    assert "data_files: data/public_benchmark.jsonl" in fm
+    assert f"path: data/{hf.PARQUET_NAME}" in fm
     for key in ("task_id", "tier", "family", "shapes_json", "prompt", "ref_impl"):
         assert f"name: {key}" in fm
     assert "| `moe_routed_combine` | 36 |" in card
@@ -215,3 +215,104 @@ def test_cli_export_and_validate(tmp_path, capsys):
     bad = tmp_path / "bad.jsonl"
     bad.write_text('{"task_id": "bogus"}\n')
     assert hf.main(["--validate", str(bad)]) == 1
+
+
+# ------------------------------------------------- HF publish surface (post-mortem)
+
+def test_dataset_card_has_no_em_dashes():
+    """HF dataset cards must be plain ASCII prose."""
+    card = hf.build_dataset_card(
+        v5.load_tasks_v5(), data_sha256="d" * 64, manifest_sha256="m" * 64)
+    assert "\u2014" not in card
+    assert "\u2013" not in card
+
+
+def test_export_writes_license_and_parquet(tmp_path):
+    hf.export_hf_dataset(tmp_path / "ds", v5.load_tasks_v5()[:5])
+    ds = tmp_path / "ds"
+    lic = (ds / "LICENSE").read_text()
+    assert "Apache License" in lic and "Version 2.0" in lic
+    parquet = ds / "data" / hf.PARQUET_NAME
+    assert parquet.is_file() and parquet.stat().st_size > 0
+    manifest = json.loads((ds / "MANIFEST.json").read_text())
+    assert "LICENSE" in manifest["files"]
+    assert f"data/{hf.PARQUET_NAME}" in manifest["files"]
+
+
+def test_parquet_schema_matches_declared_features(tmp_path):
+    """Every column in the parquet must match the YAML dtype declared in the card."""
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    yaml = pytest.importorskip("yaml")
+    hf.export_hf_dataset(tmp_path / "ds", v5.load_tasks_v5()[:5])
+    ds = tmp_path / "ds"
+    table = pq.read_table(ds / "data" / hf.PARQUET_NAME)
+    fm = yaml.safe_load((ds / "README.md").read_text().split("---\n")[1])
+    declared = {}
+    for feat in fm["dataset_info"]["features"]:
+        dtype = feat.get("dtype")
+        if dtype is None and "list" in feat:
+            dtype = "list<string>"
+        declared[feat["name"]] = dtype
+    assert set(declared) == set(table.schema.names)
+    for field in table.schema:
+        declared_dtype = declared[field.name]
+        if declared_dtype.startswith("list<"):
+            assert pa.types.is_list(field.type), field.name
+        else:
+            assert field.type == pa.type_for_alias(declared_dtype), (
+                f"{field.name}: parquet {field.type} != declared {declared_dtype}")
+
+
+_VALID_HF_DTYPES = {
+    "bool", "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32",
+    "uint64", "float16", "float32", "float64", "string", "large_string",
+    "binary", "date32", "date64", "time32", "time64", "timestamp",
+    "json", "audio", "image", "video",
+}
+
+
+def test_card_features_use_only_valid_hf_dtypes():
+    """Regression: `dtype: struct` / `list[string]` crashed load_dataset on publish."""
+    yaml = pytest.importorskip("yaml")
+    card = hf.build_dataset_card(
+        v5.load_tasks_v5(), data_sha256="d" * 64, manifest_sha256="m" * 64)
+    fm = yaml.safe_load(card.split("---\n")[1])
+    for feat in fm["dataset_info"]["features"]:
+        dtype = feat.get("dtype")
+        if dtype is None:
+            assert "list" in feat, f"{feat['name']}: no dtype/list declared"
+            assert feat["list"] in _VALID_HF_DTYPES, feat
+        else:
+            assert dtype in _VALID_HF_DTYPES, (
+                f"{feat['name']}: '{dtype}' is not a datasets feature dtype")
+
+
+def test_card_dataset_info_parses_through_datasets(tmp_path):
+    """The hub path: DatasetCard -> DatasetInfosDict must parse with no TypeError."""
+    card_mod = pytest.importorskip("huggingface_hub")
+    info_mod = pytest.importorskip("datasets.info")
+    hf.export_hf_dataset(tmp_path / "ds", v5.load_tasks_v5()[:5])
+    card = card_mod.DatasetCard.load(str(tmp_path / "ds" / "README.md"))
+    infos = info_mod.DatasetInfosDict.from_dataset_card_data(card.data)
+    feats = infos["default"].features
+    assert feats["input_meta"].dtype == "string"
+    assert feats["variant"].dtype == "int32"
+    assert feats["inputs"].feature.dtype == "string"
+    assert infos["default"].splits["public_benchmark"].num_examples == 5
+
+
+def test_load_dataset_reads_exported_parquet(tmp_path):
+    """datasets.load_dataset on the exported shard returns typed rows."""
+    datasets = pytest.importorskip("datasets")
+    hf.export_hf_dataset(tmp_path / "ds", v5.load_tasks_v5()[:5])
+    parquet = tmp_path / "ds" / "data" / hf.PARQUET_NAME
+    ds = datasets.load_dataset(
+        "parquet", data_files={"public_benchmark": str(parquet)})
+    table = ds["public_benchmark"]
+    assert table.num_rows == 5
+    row = table[0]
+    assert row["task_id"].startswith("v5-pub-")
+    assert row["split"] == "public_benchmark"
+    assert json.loads(row["input_meta"]) == {} or isinstance(
+        json.loads(row["input_meta"]), dict)

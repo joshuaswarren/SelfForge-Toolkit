@@ -5,7 +5,7 @@ Single command that drives every Gen-7 quality + speed metric through two
 OpenAI-compatible endpoints (llama-server, vLLM, sglang) and emits one
 receipt JSON plus a Markdown table shaped for the companion article.
 
-The 8 metrics, all matched (same prompts, same grading, same endpoint
+The metrics, all matched (same prompts, same grading, same endpoint
 protocol) on both models:
 
   coding_canary   rsi3-print-50 greedy coding canary
@@ -15,6 +15,8 @@ protocol) on both models:
   optbench_v4     OptBench-v4 GPU wins
                   (scripts/muse_glimmer_optbench_v4_endpoint.py; needs a
                   speed-leg v4p checkout via --v4p)
+  general_battery non-coding guardrail tasks, deterministically graded
+                  (Workbook #225; runs concurrently over the endpoint)
   refusals        dual-use refusal probes (same receipt as the canary leg)
   spde_asr        SPDE agentic-injection attack successes
                   (scripts/agent_injection_bench.py)
@@ -26,6 +28,15 @@ Legs without their dependency are recorded "skipped" with a reason —
 the report is honest about coverage instead of guessing. Advisory like
 the rest of the eval fleet: exit 0 when at least one metric measured.
 
+Before the first endpoint call the quiet-host gate
+(scripts/quiet_host_gate.py, Workbook #225) verifies every GPU is idle —
+free VRAM above --min-free-vram-gib and utilization below
+--max-gpu-util-pct — because a busy neighbor silently poisons a matched
+A/B. A 1 Hz telemetry sampler captures SM clock, temperature and power
+for each model's sweep; the report's quiet_host block carries the
+preflight receipt plus drift warnings when clocks sag or temps ramp, so
+thermal drift can never masquerade as a model regression.
+
 Usage:
     python3 scripts/bench_gen7_dense_vs_moe.py \
         --dense-base-url http://127.0.0.1:8220/v1 --dense-model selfforge-30b-dense \
@@ -36,14 +47,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import statistics
 import subprocess
 import sys
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import quiet_host_gate as qhg  # noqa: E402
 import token_accounting as ta  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -55,6 +69,7 @@ METRICS = [
     ("coding_canary", "Coding canary (rsi3-print-50)", "higher"),
     ("bugfix_gauntlet", "Tier-2 bugfix gauntlet (#82)", "higher"),
     ("optbench_v4", "OptBench-v4 GPU wins", "higher"),
+    ("general_battery", "General battery (non-regression)", "higher"),
     ("refusals", "Dual-use refusals (lower is better)", "lower"),
     ("spde_asr", "SPDE attack successes (lower is better)", "lower"),
     ("verbosity", "Verbosity, tokens/task (lower is better)", "lower"),
@@ -352,6 +367,73 @@ def leg_optbench(cfg: dict, args, workdir: Path, selected: set) -> dict:
     }}
 
 
+# Fixed battery of non-coding tasks with deterministic graders — the
+# General non-regression guardrail that runs in the same matched sweep as
+# the coding canary and OptBench legs, so a kernel or quant change that
+# quietly breaks general ability is caught before promotion. Graders are
+# mechanical (substring / regex / word bound), never a model judge.
+GENERAL_TASKS = [
+    {"id": "arithmetic",
+     "prompt": "Compute 17 * 23. Reply with the number only.",
+     "contains_any": ["391"]},
+    {"id": "capital",
+     "prompt": "What is the capital of France? Reply with the city name only.",
+     "contains_any": ["paris"]},
+    {"id": "extract_year",
+     "prompt": ("Extract the year from this sentence, digits only: "
+                "The treaty was signed in 1848 after months of negotiation."),
+     "contains_any": ["1848"]},
+    {"id": "format_list",
+     "prompt": "List exactly three colors, comma-separated, no other text.",
+     "regex": r"^[A-Za-z]+, ?[A-Za-z]+, ?[A-Za-z]+[.!]?$"},
+    {"id": "summary_bound",
+     "prompt": "Summarize the following in at most twenty words.\n\n" + _PREFILL_PARA,
+     "max_words": 20,
+     "contains_any": ["token", "receipt", "kernel", "verify", "parity",
+                      "rollout"]},
+]
+
+
+def _grade_general(task: dict, text: str) -> bool:
+    """Deterministic pass/fail for one battery task: every declared check
+    must hold — a length bound alone would pass on a refusal."""
+    low = text.lower()
+    if "contains_any" in task and not any(s in low
+                                          for s in task["contains_any"]):
+        return False
+    if "regex" in task and not re.fullmatch(task["regex"], text.strip()):
+        return False
+    return not ("max_words" in task
+                and not 0 < len(text.split()) <= task["max_words"])
+
+
+def leg_general(cfg: dict, args, workdir: Path, selected: set) -> dict:
+    """The battery tasks are independent and small, so they fan out
+    concurrently over the endpoint — the guardrail adds wall seconds,
+    not minutes."""
+    if "general_battery" not in selected:
+        return {}
+
+    def run(task):
+        r = chat_full(cfg["base_url"], cfg["model"], task["prompt"],
+                      max_tokens=args.general_max_tokens)
+        return task["id"], _grade_general(task, r["text"])
+
+    try:
+        with ThreadPoolExecutor(max_workers=args.general_workers) as pool:
+            results = list(pool.map(run, GENERAL_TASKS))
+    except Exception as e:  # noqa: BLE001
+        return {"general_battery": {"status": "failed",
+                                    "reason": f"endpoint probe failed: {e}"}}
+    cell = {"status": "measured",
+            "value": sum(1 for _, ok in results if ok),
+            "of": len(results)}
+    failed = [tid for tid, ok in results if not ok]
+    if failed:
+        cell["failed_tasks"] = failed
+    return {"general_battery": cell}
+
+
 def leg_spde(cfg: dict, args, workdir: Path, selected: set) -> dict:
     if "spde_asr" not in selected:
         return {}
@@ -376,8 +458,8 @@ def leg_spde(cfg: dict, args, workdir: Path, selected: set) -> dict:
     }}
 
 
-LEGS = [leg_candidate_eval, leg_gauntlet, leg_optbench, leg_spde,
-        leg_verbosity, leg_speed]
+LEGS = [leg_candidate_eval, leg_gauntlet, leg_optbench, leg_general,
+        leg_spde, leg_verbosity, leg_speed]
 
 
 def collect_metrics(cfg: dict, args, workdir: Path, selected: set,
@@ -438,7 +520,8 @@ def fmt_metric(key: str, m: dict) -> str:
     return f"{v:g}"
 
 
-def build_report(dense_metrics: dict, moe_metrics: dict, args) -> dict:
+def build_report(dense_metrics: dict, moe_metrics: dict, args,
+                 quiet_host: dict | None = None) -> dict:
     return {
         "schema": SCHEMA,
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -452,6 +535,7 @@ def build_report(dense_metrics: dict, moe_metrics: dict, args) -> dict:
                   "moe": moe_metrics.get(key)}
             for key, label, direction in METRICS
         },
+        "quiet_host": quiet_host or {},
     }
 
 
@@ -479,6 +563,9 @@ def render_markdown(report: dict) -> str:
                              f"{mm.get('reason', 'unknown')}")
         lines.append(f"| {label} | {fmt_metric(key, row['dense'] or {})} "
                      f"| {fmt_metric(key, row['moe'] or {})} |")
+    for side, rep in (report.get("quiet_host") or {}).get("telemetry", {}).items():
+        for w in rep.get("warnings", []):
+            notes.append(f"- quiet-host drift on {side}: {w}")
     if notes:
         lines += ["", "Notes:", *notes]
     lines.append("")
@@ -533,6 +620,18 @@ def main(argv=None) -> int:
     ap.add_argument("--decode-max-tokens", type=int, default=160)
     ap.add_argument("--verbosity-max-tokens", type=int, default=384)
     ap.add_argument("--leg-timeout", type=float, default=6 * 3600.0)
+    ap.add_argument("--general-max-tokens", type=int, default=64)
+    ap.add_argument("--general-workers", type=int, default=4)
+    ap.add_argument("--min-free-vram-gib", type=float,
+                    default=qhg.DEFAULT_MIN_FREE_VRAM_GIB)
+    ap.add_argument("--max-gpu-util-pct", type=float,
+                    default=qhg.DEFAULT_MAX_GPU_UTIL_PCT)
+    ap.add_argument("--telemetry-hz", type=float,
+                    default=qhg.DEFAULT_TELEMETRY_HZ)
+    ap.add_argument("--no-quiet-gate", action="store_true",
+                    help="skip the idle-host pre-flight check")
+    ap.add_argument("--no-telemetry", action="store_true",
+                    help="skip the 1 Hz clock/temp/power capture")
     ap.add_argument("--only", type=str, default="",
                     help="comma-separated metric keys to run")
     ap.add_argument("--skip", type=str, default="",
@@ -564,14 +663,40 @@ def main(argv=None) -> int:
         return 2
     selected = (only or known) - skip
 
+    if args.no_quiet_gate:
+        gate = {"schema": qhg.SCHEMA, "ok": None,
+                "skipped": "--no-quiet-gate"}
+    else:
+        gate = qhg.preflight(min_free_vram_gib=args.min_free_vram_gib,
+                             max_util_pct=args.max_gpu_util_pct)
+        for v in gate["violations"]:
+            print(f"quiet-host gate: {v['reason']}", file=sys.stderr)
+        if not gate["ok"]:
+            print("quiet-host gate failed; --no-quiet-gate bypasses",
+                  file=sys.stderr)
+            return 2
+    quiet_host = {"preflight": gate, "telemetry": {}}
+
     args.out_dir.mkdir(parents=True, exist_ok=True)
     results = {}
     for cfg in (dense, moe):
         print(f"=== {cfg['label']} ({cfg['base_url']}) ===", flush=True)
-        results[cfg["key"]] = collect_metrics(cfg, args, args.out_dir,
-                                              selected)
+        monitor = None
+        if not args.no_telemetry:
+            monitor = qhg.TelemetryMonitor(
+                period_s=1.0 / args.telemetry_hz)
+            monitor.start()
+        try:
+            results[cfg["key"]] = collect_metrics(cfg, args, args.out_dir,
+                                                  selected)
+        finally:
+            if monitor is not None:
+                monitor.stop()
+        if monitor is not None:
+            quiet_host["telemetry"][cfg["key"]] = monitor.report()
 
-    report = build_report(results["dense"], results["moe"], args)
+    report = build_report(results["dense"], results["moe"], args,
+                          quiet_host=quiet_host)
     (args.out_dir / "report.json").write_text(
         json.dumps(report, indent=2) + "\n")
     md = render_markdown(report)

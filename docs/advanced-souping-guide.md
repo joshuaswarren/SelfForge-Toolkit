@@ -15,6 +15,7 @@ In SelfForge Gen-7 MoE (`Qwen4-35B-A3B`), a uniform `0.80 * SFT + 0.20 * RL` sou
 5. **SLERP (`merge_slerp`):** Exact FP64 spherical linear interpolation per tensor preserving weight norms across orthogonal deltas, with collinear/zero-norm fallback.
 6. **Per-Layer / Layer-Type Differential Souping (`merge_layer_typed`):** Independent RL alphas for `full_attn_q`, `full_attn_k`, `full_attn_v`, `full_attn_o`, `moe_router`, `moe_expert`, `linear_attn`, `mlp`, `embed_head`, plus optional per-layer-index overrides and TIES trimming.
 7. **Curvature-DWM-Guided Delta Souping (`merge_curvature_dwm_soup`):** Preconditions `rl - sft` by `damp * (H_benign + damp * I)^{-1}` via `dwm_curvature_lib.solve_damped_cholesky`, damping RL drift along high-curvature benign Python/language directions while passing low-curvature kernel gains through.
+8. **Closed-Form Frobenius-Normalized SWUDI / ASWUDI Spectral Merging (`merge_swudi`, `merge_aswudi`):** Solves the WUDI normal equation `tau C = D` in closed form per 2-D layer with a spectral filter `h_k` (soft `1 - exp(-t * lambda_k)` + `rank_ratio` truncation for SWUDI; adaptive participation-ratio rank for ASWUDI). Embeddings, LM head, norms, biases and MoE routers are averaged instead; see [swudi-spectral-merge.md](swudi-spectral-merge.md).
 
 ## Zero-Cost Evaluator CLI & Strict Promotion Gate
 

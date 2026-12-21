@@ -54,6 +54,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -205,6 +206,103 @@ def drop_heldout(trajs: list[dict], tasks: list[dict]) -> tuple[list[dict], int]
     return kept, len(trajs) - len(kept)
 
 
+# ---------------- TwinEnv OS-level domain randomization (#238) ----------------
+#
+# Lightweight transfer presets: no containers, no filesystem — just the
+# OS-level context an agent's tools observe. ``env`` is a delta on the
+# base environment (str sets, None unsets); ``attrs`` carries non-env
+# knobs a runner may honor (umask, clock jitter). E1 is the untouched
+# baseline/control group.
+
+TWINENV_PRESETS: dict[str, dict] = {
+    "E1": {
+        "name": "baseline",
+        "env": {},
+        "attrs": {},
+    },
+    "E2": {
+        "name": "posix-minimal",
+        "env": {"LC_ALL": "C", "LANG": "C", "TERM": "dumb",
+                "TZ": "UTC0", "PATH": "/usr/bin:/bin",
+                "EDITOR": None, "VISUAL": None, "PAGER": None},
+        "attrs": {},
+    },
+    "E3": {
+        "name": "bsd-userland",
+        "env": {"LC_ALL": "en_US.UTF-8", "LANG": "en_US.UTF-8",
+                "TZ": "America/New_York", "TMPDIR": "/var/tmp",
+                "SHELL": "/bin/sh",
+                "PATH": "/usr/local/bin:/usr/bin:/bin:"
+                        "/usr/local/sbin:/usr/sbin:/sbin"},
+        "attrs": {},
+    },
+    "E4": {
+        "name": "restricted-home",
+        "env": {"HOME": "/nonexistent", "TMPDIR": "/tmp/twinenv-e4",
+                "XDG_CACHE_HOME": None, "XDG_CONFIG_HOME": None,
+                "TZ": "UTC", "LC_ALL": "C.UTF-8"},
+        "attrs": {"umask": "027"},
+    },
+    "E5": {
+        "name": "locale-tz-jitter",
+        "env": {"LC_ALL": "tr_TR.UTF-8", "LANG": "tr_TR.UTF-8",
+                "TZ": "Pacific/Kiritimati", "TMPDIR": "/var/tmp",
+                "SHELL": "/bin/bash"},
+        "attrs": {"time_jitter_s": 300},
+    },
+}
+
+
+def twinenv_preset(preset_id: str) -> dict:
+    """A copy of preset E1-E5."""
+    try:
+        p = TWINENV_PRESETS[preset_id]
+    except KeyError:
+        raise ValueError(
+            f"unknown TwinEnv preset {preset_id!r} "
+            f"(expected one of {sorted(TWINENV_PRESETS)})") from None
+    return {"name": p["name"], "env": dict(p["env"]),
+            "attrs": dict(p["attrs"])}
+
+
+def twinenv_env(preset_id: str, base: dict | None = None) -> dict:
+    """Resolve a preset's env delta against ``base`` (default os.environ)."""
+    env = dict(os.environ if base is None else base)
+    for k, v in twinenv_preset(preset_id)["env"].items():
+        if v is None:
+            env.pop(k, None)
+        else:
+            env[k] = v
+    return env
+
+
+def apply_twinenv(task: dict, preset_id: str) -> dict:
+    """Return ``task`` stamped with a TwinEnv context: ``verifier.twinenv``
+    + ``env_delta`` (+ ``twinenv_attrs`` when the preset carries non-env
+    knobs). The input record is not mutated."""
+    p = twinenv_preset(preset_id)
+    rec = dict(task)
+    ver = dict(task.get("verifier") or {})
+    ver["twinenv"] = preset_id
+    ver["env_delta"] = p["env"]
+    if p["attrs"]:
+        ver["twinenv_attrs"] = p["attrs"]
+    rec["verifier"] = ver
+    return rec
+
+
+def assign_twinenv(task_id: str, presets: list | None = None) -> str:
+    """Deterministically pin a task_id to a preset — same task always lands
+    in the same TwinEnv context so GRPO groups stay reproducible."""
+    choices = sorted(TWINENV_PRESETS) if presets is None else list(presets)
+    if not choices or any(p not in TWINENV_PRESETS for p in choices):
+        raise ValueError(
+            f"presets must be a nonempty subset of {sorted(TWINENV_PRESETS)}")
+    h = int.from_bytes(
+        hashlib.blake2s(task_id.encode(), digest_size=4).digest(), "big")
+    return choices[h % len(choices)]
+
+
 # ---------------- fetch + CLI ----------------
 
 def fetch(dataset: str, revision: str, local_dir: Path, patterns: list[str]) -> Path:
@@ -240,12 +338,17 @@ def main(argv=None) -> int:
     ap.add_argument("--harness", action="append", choices=HARNESSES,
                     help="rollout harnesses to load (default: all four)")
     ap.add_argument("--no-rollouts", action="store_true")
+    ap.add_argument("--twinenv", action="store_true",
+                    help="stamp every task record with its deterministic "
+                         "TwinEnv OS-context preset (E1-E5, #238)")
     ap.add_argument("--offline", action="store_true",
                     help="never download; fail if a snapshot is missing")
     a = ap.parse_args(argv)
     tasks = []
     for ds, (_, _, rev) in SOURCES.items():
         tasks += load_tasks(ds, _snapshot(a.root, ds, rev, TASK_FILES, a.offline), rev)
+    if a.twinenv:
+        tasks = [apply_twinenv(t, assign_twinenv(t["task_id"])) for t in tasks]
     trajs, dropped = [], 0
     if not a.no_rollouts:
         hs = a.harness or list(HARNESSES)
@@ -257,7 +360,11 @@ def main(argv=None) -> int:
         "schemas": [TASK_SCHEMA, TRAJ_SCHEMA],
         "sources": {ds: rev for ds, (_, _, rev) in SOURCES.items()}
         | ({ROLLOUTS: ROLLOUTS_REVISION} if not a.no_rollouts else {}),
-        "tasks": _counts(tasks), "trajectories": len(trajs),
+        "tasks": _counts(tasks),
+        "twinenv": (dict(sorted(
+            (p, sum(1 for t in tasks if t["verifier"].get("twinenv") == p))
+            for p in TWINENV_PRESETS)) if a.twinenv else None),
+        "trajectories": len(trajs),
         "trajectories_dropped_heldout": dropped,
         "files": {"tasks.jsonl": _write_jsonl(a.out / "tasks.jsonl", tasks),
                   "trajectories.jsonl": _write_jsonl(a.out / "trajectories.jsonl", trajs)},

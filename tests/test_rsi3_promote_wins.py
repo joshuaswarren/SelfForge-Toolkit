@@ -112,7 +112,7 @@ def test_real_apple_vulkan_and_triton_cuda_wins_promote_and_dedup(tmp_path):
     queue = tmp_path / "rsi3-pr-candidates.jsonl"
     res1 = promo.promote_wins([apple_file, triton_file], queue, min_speedup=1.02, abba_verifier=fake_abba)
     assert res1["emitted_count"] == 2
-    lines = [json.loads(l) for l in queue.read_text(encoding="utf-8").splitlines() if l.strip()]
+    lines = [json.loads(line) for line in queue.read_text(encoding="utf-8").splitlines() if line.strip()]
     assert len(lines) == 2
     repos = {c["target_repo"] for c in lines}
     assert repos == {"joshuaswarren/omarchy-mlx", "ashhart/TensorFold"}

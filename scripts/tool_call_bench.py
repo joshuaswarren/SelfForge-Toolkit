@@ -48,7 +48,7 @@ COHORTS: dict[str, tuple[str, bool]] = {
     "adversarial": ("ADVERSARIAL_SCENARIOS", False),
     "structured": ("STRUCTURED_SCENARIOS", False),
     "large-toolset": ("LARGE_TOOLSET_SCENARIOS", False),
-    "all": ("ALL_SCENARIOS", False),
+    "all": ("ALL_SCENARIOS_WITH_HARDMODE", False),
 }
 DEFAULT_COHORT = "tier2"
 
@@ -80,7 +80,7 @@ def resolve_cohort(scenarios_mod, cohort: str, ids: list[str] | None = None):
     """Map a cohort name (or explicit TC-ids) to ScenarioDefinitions."""
     if ids:
         want = {i.strip().upper() for i in ids}
-        pool = list(getattr(scenarios_mod, "ALL_SCENARIOS"))
+        pool = list(getattr(scenarios_mod, "ALL_SCENARIOS_WITH_HARDMODE"))
         picked = [s for s in pool if s.id.upper() in want]
         missing = sorted(want - {s.id.upper() for s in picked})
         if missing:
@@ -105,10 +105,15 @@ def scenario_rows(result: dict) -> list[dict]:
     scores = result.get("scores") or {}
     rows = []
     for r in scores.get("scenario_results") or []:
+        raw_status = _field(r, "status", "")
+        # Enum members (ScenarioStatus.PASS) expose their canonical lowercase
+        # value; str() on one yields "ScenarioStatus.PASS", and to_dict() rows
+        # already carry the value — normalize all three shapes to lowercase.
+        status = getattr(raw_status, "value", raw_status)
         rows.append(
             {
                 "id": _field(r, "scenario_id"),
-                "status": str(_field(r, "status", "")).split(".")[-1],
+                "status": str(status).split(".")[-1].lower(),
                 "points": _field(r, "points"),
                 "turns": _field(r, "turn_count"),
                 "secs": round(_field(r, "duration_seconds", 0.0) or 0.0, 2),

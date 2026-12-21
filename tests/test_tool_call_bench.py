@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import sys
 import types
+from enum import Enum
 from pathlib import Path
 
 import pytest
@@ -26,8 +27,9 @@ def _scen(sid: str, multiturn: bool = False):
 
 
 def _fake_scen_mod():
+    standard = [_scen("TC-01"), _scen("TC-26", True), _scen("TC-46", True)]
     return types.SimpleNamespace(
-        ALL_SCENARIOS=[_scen("TC-01"), _scen("TC-26", True), _scen("TC-46", True)],
+        ALL_SCENARIOS=standard,
         SCENARIOS=[_scen("TC-01")],
         EXTENDED_SCENARIOS=[_scen("TC-16")],
         AGENTIC_SCENARIOS=[_scen("TC-26", True), _scen("TC-46", True)],
@@ -35,7 +37,7 @@ def _fake_scen_mod():
         ADVERSARIAL_SCENARIOS=[_scen("TC-60", True)],
         STRUCTURED_SCENARIOS=[_scen("TC-64")],
         LARGE_TOOLSET_SCENARIOS=[_scen("TC-37")],
-        ALL_SCENARIOS_WITH_HARDMODE=[],
+        ALL_SCENARIOS_WITH_HARDMODE=[*standard, _scen("TC-71")],
     )
 
 
@@ -61,6 +63,21 @@ def test_resolve_cohort_unknown_id_errors():
         tcb.resolve_cohort(_fake_scen_mod(), "all", ids=["TC-99"])
 
 
+def test_resolve_cohort_all_includes_hardmode():
+    # --cohort all must reach the hard-mode scenarios, not just the
+    # 69 standard ones; explicit TC ids must resolve them too.
+    sel = tcb.resolve_cohort(_fake_scen_mod(), "all")
+    assert "TC-71" in [s.id for s in sel]
+    sel = tcb.resolve_cohort(_fake_scen_mod(), "short", ids=["tc-71"])
+    assert [s.id for s in sel] == ["TC-71"]
+
+
+class _Status(str, Enum):
+    PASS = "pass"
+    PARTIAL = "partial"
+    FAIL = "fail"
+
+
 def test_scenario_rows_dict_and_object():
     result = {
         "scores": {
@@ -70,7 +87,7 @@ def test_scenario_rows_dict_and_object():
                  "prompt_tokens": 900, "completion_tokens": 120},
                 types.SimpleNamespace(
                     scenario_id="TC-63",
-                    status=types.SimpleNamespace(value="fail"),
+                    status=_Status.FAIL,
                     points=0, turn_count=3, duration_seconds=1.0,
                     prompt_tokens=100, completion_tokens=20,
                     failure_kind="unparsed_tool_call"),
@@ -80,6 +97,9 @@ def test_scenario_rows_dict_and_object():
     rows = tcb.scenario_rows(result)
     assert rows[0]["id"] == "TC-46" and rows[0]["status"] == "pass"
     assert rows[1]["id"] == "TC-63" and rows[1]["failure_kind"] == "unparsed_tool_call"
+    # A real str-enum member str()s as "_Status.FAIL"; the row must store
+    # the canonical lowercase value that run() counts on.
+    assert rows[1]["status"] == "fail"
 
 
 def _args(**kw):

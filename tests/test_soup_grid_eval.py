@@ -326,11 +326,61 @@ def test_render_grid_markdown(tmp_path):
     assert md.startswith("# Gen-7 MoE Soup Grid Evaluation")
     assert "**PROMOTE**" in md and "`ties`" in md
     for col in ("optbench_v4", "python_bpb", "coding_canary",
-                    "Tokens to Solve", "Wall s", "tok/s", "Verdict"):
+                    "Tokens to Solve", "tok/solved", "Wall s", "tok/s",
+                    "TCO x", "Verdict"):
         assert col in md
     assert "| (incumbent) | baseline |" in md
     assert "ELIGIBLE" in md and "BASELINE" in md
     assert "1,500 tok" in md  # merged token cell via format_tokens_to_solve
+
+
+def test_render_unified_accounting_columns(tmp_path):
+    """tok/solved + TCO x appear on every row and normalize to the incumbent."""
+    tts = _tts(1500, 1200, 30.0)          # merged: 1500 tok / 3 solved = 500
+    cand = {
+        "ties": {"optbench": {"optbench_v4": 12, "total_tokens_to_solve": tts},
+                 "canary": {"coding_canary": 41},
+                 "bpb": {"python_bpb": 0.89}},
+    }
+    inc = _metrics(tok_per_s=20.0)
+    gdir, cmds = _end_to_end(tmp_path, cand)
+    report = sge.run_grid_eval(
+        sge.discover_adapters(gdir), cmds, inc, workdir=tmp_path / "w", timeout=30)
+    row = report["candidates"][0]
+    # merged leg tts: completion 1200 / gen_s 30 -> 40 tok/s vs incumbent 20 -> 2x
+    assert row["metrics"]["tco_multiplier"] == 2.0
+    md = sge.render_grid_markdown(report)
+    line = next(r for r in md.splitlines() if r.startswith("| ties "))
+    cells = [c.strip() for c in line.split("|")]
+    assert cells[7] == "500"               # tok/solved column
+    assert cells[10] == "2"                # TCO x column
+    base = next(r for r in md.splitlines() if r.startswith("| (incumbent) "))
+    assert base.split("|")[-2].strip() == "BASELINE"  # sanity on the row itself
+    bcells = [c.strip() for c in base.split("|")]
+    assert bcells[10] == "1"               # incumbent normalizes to 1.0
+
+
+def test_tco_multiplier_weights_machine_cost(tmp_path):
+    """cost_per_h turns the column into a real throughput-per-dollar ratio."""
+    cand = {"tok_per_s": 40.0, "cost_per_h": 4.0}
+    inc = {"tok_per_s": 20.0, "cost_per_h": 1.0}
+    assert sge.tco_multiplier(cand, inc) == 0.5    # 4x the box for 2x the speed
+    assert sge.tco_multiplier({"tok_per_s": 10.0}, inc) == 0.5
+    assert sge.tco_multiplier({"tok_per_s": 0}, inc) is None
+    assert sge.tco_multiplier({"tok_per_s": 40}, {}) is None
+    # float("inf") throughput is not a real receipt
+    assert sge.tco_multiplier({"tok_per_s": float("inf")}, inc) is None
+
+
+def test_tokens_per_solved_unifies_receipt_shapes(tmp_path):
+    assert sge.tokens_per_solved(
+        {"total_tokens_to_solve": {"tokens_per_solved_task": 500.0}}) == 500.0
+    # fall back to total/solved when the merged block lacks the derived field
+    assert sge.tokens_per_solved(
+        {"total_tokens_to_solve": {"total_tokens": 1500, "solved": 3}}) == 500.0
+    assert sge.tokens_per_solved({}) is None
+    assert sge.tokens_per_solved(
+        {"total_tokens_to_solve": {"total_tokens": 1500, "solved": 0}}) is None
 
 
 def test_main_end_to_end(tmp_path, capsys):

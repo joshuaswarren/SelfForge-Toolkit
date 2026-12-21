@@ -44,7 +44,9 @@ import optbench_v5 as v5  # noqa: E402
 SCHEMA = "optbench-v5-hf/1"
 HF_REPO = "joshuaswarren/OptBench-v5"
 LICENSE_ID = "apache-2.0"
-TASK_ID_RE = re.compile(r"^v5-pub-\d{3}$")
+# All three OptBench-v5 splits; validate_task_row additionally enforces the
+# public prefix, since it validates the public_benchmark schema.
+TASK_ID_RE = re.compile(r"^v5-(?:pub|hld|cfm)-\d{3}$")
 TASK_FILE_SET = ("meta.json", "prompt.md", "ref_impl.py", "bench_impl.py")
 
 
@@ -74,6 +76,10 @@ def validate_task_row(row: Mapping[str, Any]) -> list[str]:
     task_id = row.get("task_id")
     if not isinstance(task_id, str) or not TASK_ID_RE.match(task_id):
         issues.append(f"task_id {task_id!r} must match {TASK_ID_RE.pattern}")
+    elif not task_id.startswith("v5-pub-"):
+        issues.append(
+            f"task_id {task_id!r} is a non-public prefix; "
+            "public_benchmark rows must be v5-pub-*")
     if row.get("tier") not in v5.TIERS:
         issues.append(f"tier {row.get('tier')!r} not one of {v5.TIERS}")
     family = row.get("family")

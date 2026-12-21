@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import statistics
 import subprocess
@@ -348,6 +349,7 @@ def leg_optbench(cfg: dict, args, workdir: Path, selected: set) -> dict:
             "status": "skipped",
             "reason": f"--v4p path missing: {args.v4p}"}}
     out = workdir / f"{cfg['key']}-optbench-v4.jsonl"
+    out.unlink(missing_ok=True)  # same stale-receipt guard as the summary
     cmd = [sys.executable, str(script), "--v4p", str(args.v4p),
            "--endpoint", cfg["base_url"], "--model", cfg["model"],
            "--out", str(out), "--device", args.device,
@@ -521,9 +523,66 @@ def fmt_metric(key: str, m: dict) -> str:
     return f"{v:g}"
 
 
+def mcnemar_exact_p(disc_a: int, disc_b: int) -> float:
+    """Exact two-sided McNemar p-value: the probability of a discordant
+    split at least as lopsided as (a, b) among n = a+b discordant pairs
+    under the fair-coin null."""
+    n = disc_a + disc_b
+    if n == 0:
+        return 1.0
+    tail = sum(math.comb(n, i) for i in range(min(disc_a, disc_b) + 1))
+    return min(1.0, 2.0 * tail / (1 << n))
+
+
+def load_task_outcomes(path: Path) -> dict[str, bool]:
+    """Per-task solved booleans from an eval JSONL (task_id + solved per
+    row). A torn trailing line is skipped, never guessed."""
+    outcomes: dict[str, bool] = {}
+    try:
+        lines = path.read_text().splitlines()
+    except OSError:
+        return outcomes
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        tid = row.get("task_id")
+        if tid is not None:
+            outcomes[str(tid)] = bool(row.get("solved"))
+    return outcomes
+
+
+def matched_task_comparison(a_outcomes: dict, b_outcomes: dict, *,
+                            a_label: str = "a", b_label: str = "b") -> dict | None:
+    """Paired per-task comparison + exact McNemar on tasks both sides
+    attempted. None when the task-id sets do not overlap."""
+    common = sorted(set(a_outcomes) & set(b_outcomes))
+    if not common:
+        return None
+    a_only = [t for t in common if a_outcomes[t] and not b_outcomes[t]]
+    b_only = [t for t in common if b_outcomes[t] and not a_outcomes[t]]
+    both = sum(1 for t in common if a_outcomes[t] and b_outcomes[t])
+    flips = ([{"task_id": t, "direction": f"{a_label}_only"} for t in a_only]
+             + [{"task_id": t, "direction": f"{b_label}_only"} for t in b_only])
+    return {
+        "paired_tasks": len(common),
+        "both_solved": both,
+        "both_failed": len(common) - both - len(a_only) - len(b_only),
+        "a_only": len(a_only),
+        "b_only": len(b_only),
+        "mcnemar_p_exact": round(mcnemar_exact_p(len(a_only), len(b_only)), 6),
+        "flips": sorted(flips, key=lambda f: f["task_id"]),
+    }
+
+
 def build_report(dense_metrics: dict, moe_metrics: dict, args,
                  quiet_host: dict | None = None,
-                 tco_block: dict | None = None) -> dict:
+                 tco_block: dict | None = None,
+                 optbench_matched: dict | None = None) -> dict:
     return {
         "schema": SCHEMA,
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -539,6 +598,7 @@ def build_report(dense_metrics: dict, moe_metrics: dict, args,
         },
         "quiet_host": quiet_host or {},
         "tco": tco_block or {},
+        "optbench_matched": optbench_matched,
     }
 
 
@@ -569,6 +629,21 @@ def render_markdown(report: dict) -> str:
     for side, rep in (report.get("quiet_host") or {}).get("telemetry", {}).items():
         for w in rep.get("warnings", []):
             notes.append(f"- quiet-host drift on {side}: {w}")
+    mt = report.get("optbench_matched")
+    if mt:
+        lines += [
+            "",
+            "## Matched per-task comparison (OptBench-v4)",
+            "",
+            f"- Paired tasks: {mt['paired_tasks']} "
+            f"({mt['both_solved']} solved by both, {mt['both_failed']} by neither)",
+            f"- Discordant: {mt['a_only']} {d['label']}-only, "
+            f"{mt['b_only']} {m['label']}-only",
+            f"- Exact two-sided McNemar p = {mt['mcnemar_p_exact']:g}",
+        ]
+        for f in mt["flips"]:
+            side = d["label"] if f["direction"] == "dense_only" else m["label"]
+            lines.append(f"- flip `{f['task_id']}`: {side} only")
     if notes:
         lines += ["", "Notes:", *notes]
     tco_rows = (report.get("tco") or {}).get("rows") or []
@@ -725,8 +800,15 @@ def main(argv=None) -> int:
                          **tco.tco_row(rate, args.tco_device, refs=refs, **kw)})
         tco_block = tco.tco_receipt(rows, refs=refs, **kw)
 
+    matched = None
+    if "optbench_v4" in selected:
+        matched = matched_task_comparison(
+            load_task_outcomes(args.out_dir / "dense-optbench-v4.jsonl"),
+            load_task_outcomes(args.out_dir / "moe-optbench-v4.jsonl"),
+            a_label="dense", b_label="moe")
     report = build_report(results["dense"], results["moe"], args,
-                          quiet_host=quiet_host, tco_block=tco_block)
+                          quiet_host=quiet_host, tco_block=tco_block,
+                          optbench_matched=matched)
     (args.out_dir / "report.json").write_text(
         json.dumps(report, indent=2) + "\n")
     md = render_markdown(report)

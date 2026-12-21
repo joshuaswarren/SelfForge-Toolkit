@@ -1,0 +1,249 @@
+"""Formatting and parsing helpers shared by the comparison report generators.
+
+Both generators render the same kinds of cell: a percentage, a signed delta, an
+escaped label.  These live here so the two reports cannot drift apart on how a
+header field or a number is parsed or displayed.
+"""
+
+from __future__ import annotations
+
+import html
+import re
+from typing import Any
+
+
+def _r(pat: str, txt: str, group: int = 1, fl: int = 0) -> str:
+    m = re.search(pat, txt, fl)
+    return m.group(group).strip() if m else ""
+
+
+def _unwrap_code_span(text: str) -> str:
+    m = re.fullmatch(r"(`+)(.*)\1", text, re.S)
+    if not m:
+        return text.strip("`")
+    inner = m.group(2)
+    return (
+        inner[1:-1] if len(inner) >= 2 and inner.startswith(" ") and inner.endswith(" ") else inner
+    )
+
+
+def _tv(field: str, txt: str, strip_bt: bool = False) -> str:
+    """Read the value cell of a two-column ``| Field | value |`` table row."""
+    m = re.search(
+        rf"(?:^|\|)[ \t]*(?:\*\*)?{re.escape(field)}(?:\*\*)?[ \t]*\|[ \t]*((?:\\\||[^|\n])*?)[ \t]*(?:\||$)",
+        txt,
+        re.M,
+    )
+    if not m:
+        return ""
+    v = html.unescape(m.group(1).strip().replace("\\|", "|"))
+    return _unwrap_code_span(v) if strip_bt else v
+
+
+def iter_table_rows(
+    txt: str,
+    heading: str,
+    *,
+    min_cols: int = 2,
+    header_names: tuple[str, ...] = (),
+    stop_pattern: str = r"\n## |\Z",
+) -> list[list[str]]:
+    """Extract stripped pipe-table cell lists beneath ``heading``."""
+    block = re.search(rf"{heading}\n\n(.+?)(?={stop_pattern})", txt, re.S)
+    if not block:
+        return []
+    rows: list[list[str]] = []
+    for line in block.group(1).strip().split("\n"):
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            continue
+        cols = [c.strip() for c in stripped.strip("|").split("|")]
+        if len(cols) < min_cols or not cols[0] or cols[0].startswith("-"):
+            continue
+        if cols[0] in header_names or all(set(c) <= {":", "-"} for c in cols if c):
+            continue
+        rows.append(cols)
+    return rows
+
+
+def parse_common_header(txt: str, *, heading_pattern: str, version_key: str) -> dict[str, Any]:
+    """Parse title, run metadata, and Run Context table fields shared across reports."""
+    date = _r(r"\*\*Date\*\*:\s*`(.+?)`", txt)
+    return {
+        "model_name": _r(heading_pattern, txt, fl=re.M) or "Unknown",
+        "run_id": _r(r"\*\*Run ID\*\*:\s*`(.+?)`", txt),
+        "date": date,
+        "date_short": date[:10] if date else "",
+        version_key: _r(r"\*\*tool-eval-bench\*\*:\s*`(.+?)`", txt),
+        "backend": _tv("Backend", txt),
+        "model_api": _tv("Model (API)", txt, strip_bt=True),
+        "model_root": _tv("Model (Root)", txt, strip_bt=True),
+        "temperature": _tv("Temperature", txt),
+        "thinking": _tv("Thinking", txt),
+    }
+
+
+def short_label(
+    name: str,
+    api: str,
+    *,
+    deepseek_alias: bool = False,
+    strip_gguf: bool = False,
+) -> tuple[str, str]:
+    """Return ``(short_display_label, description)`` for a benchmarked model."""
+    combined = f"{name} {api}".lower()
+    if "nvfp4" in combined or ("nvidia" in combined and "fp4" in combined):
+        return "NVFP4", "NVIDIA FP4 optimized (vLLM)"
+    if "gguf" in combined or "q8" in combined:
+        return "GGUF Q8", "Q8_K_XL GGUF quantization"
+    if deepseek_alias and "deepseek" in combined:
+        return name.replace("deepseek-ai/", "").replace(
+            "deepseek-v4-flash-dspark", "DeepSeek V4"
+        ), name
+    short = api.split("/")[-1] if api else name
+    if strip_gguf:
+        for suf in ("-UD-Q8_K_XL.gguf", "-Q8_K_XL.gguf", ".gguf"):
+            if short.endswith(suf):
+                return short[: -len(suf)], "GGUF quantized"
+        return short, short
+    return short, name
+
+
+def date_range_and_version(
+    da: dict[str, Any], db: dict[str, Any], version_key: str
+) -> tuple[str, str]:
+    """Format the shared date range and tool-eval-bench version string."""
+    dates = sorted({d["date_short"] for d in (da, db) if d.get("date_short")})
+    date_str = dates[0] if len(dates) == 1 else (f"{dates[0]} \u2014 {dates[-1]}" if dates else "")
+    vs = sorted({d[version_key] for d in (da, db) if d.get(version_key)})
+    return date_str, " / ".join(vs) if len(vs) > 1 else (vs[0] if vs else "")
+
+
+def parse_turn_times(
+    w: dict[str, Any], r: dict[str, Any], key: str
+) -> tuple[float | None, float | None, str, str, str, str]:
+    """Parse median turn time fields and format their table cells."""
+    w_raw, r_raw = w.get(key) or "", r.get(key) or ""
+    try:
+        wmt, rmt = (float(w_raw) if w_raw else None), (float(r_raw) if r_raw else None)
+    except (ValueError, TypeError):
+        wmt = rmt = None
+    mt_g, mt_r, mt_d, mt_cls = turn_time_display(wmt, rmt, w_raw, r_raw)
+    return wmt, rmt, mt_g, mt_r, mt_d, mt_cls
+
+
+def build_category_rows(
+    w_cats: list[dict[str, Any]], r_cats: list[dict[str, Any]], value_key: str
+) -> list[dict[str, Any]]:
+    """Build normalized category comparison rows keyed on ``value_key``."""
+    r_by_name = {c["name"]: c for c in r_cats}
+    rows: list[dict[str, Any]] = []
+    for wc in w_cats:
+        wp, rp = wc[value_key], r_by_name.get(wc["name"], {}).get(value_key, 0)
+        dv, dc = diff_display(wp, rp)
+        rows.append(
+            {
+                "name": wc["name"],
+                "w": f"{int(wp)}%",
+                "r": f"{int(rp)}%",
+                "w_b": wp > rp,
+                "r_b": wp < rp,
+                "diff": dv,
+                "dc": dc,
+            }
+        )
+    return rows
+
+
+_COMPARED_SETTINGS = ("backend", "temperature", "thinking")
+
+
+def config_note(da: dict[str, Any], db: dict[str, Any]) -> str:
+    """Describe whether two runs used the same settings, as HTML-safe text."""
+    differences, shared = [], []
+    for key in _COMPARED_SETTINGS:
+        a, b = da.get(key) or "", db.get(key) or ""
+        if a != b:
+            differences.append(
+                f"{key} {esc(a or '?')} ({esc(dname(da))}) vs {esc(b or '?')} ({esc(dname(db))})"
+            )
+        elif a:
+            shared.append(f"{key} {esc(a)}")
+    if differences:
+        return "The runs used different settings: " + "; ".join(differences) + "."
+    if not shared:
+        return "Neither report records the backend, temperature, or thinking setting."
+    return "Both runs used the same " + ", ".join(shared) + "."
+
+
+def deployability_label(da: dict[str, Any], db: dict[str, Any]) -> str:
+    a, b = da.get("alpha") or "", db.get("alpha") or ""
+    if a and a == b:
+        return f"Deployability (\u03b1={a})"
+    return f"Deployability (\u03b1={a} vs {b})" if (a and b) else "Deployability"
+
+
+def card_labels(tie: bool) -> tuple[str, str]:
+    if tie:
+        tied = '<div class="model-label text-slate-600 tracking-widest">TIED</div>'
+        return tied, tied
+    runner = '<div class="model-label text-rose-700 tracking-widest">RUNNER-UP</div>'
+    winner = (
+        '<div class="flex items-center gap-x-2">\n'
+        '              <span class="model-label text-emerald-700 tracking-widest">WINNER</span>\n'
+        '              <span class="winner-badge"><i class="fa-solid fa-trophy mr-1"></i> BEST</span>\n'
+        "            </div>"
+    )
+    return runner, winner
+
+
+def reviewer_suffix(d: dict[str, Any], *, short: bool = False) -> str:
+    reviewer = d.get("reviewer") or ""
+    if not reviewer:
+        return ""
+    name = reviewer.rsplit("/", 1)[-1].split(":", 1)[0] if short else reviewer
+    return f" + reviewer {name or reviewer}"
+
+
+def dname(d: dict[str, Any]) -> str:
+    return f"{d['model_api'] or d['model_name']}{reviewer_suffix(d)}"
+
+
+def esc(s: object) -> str:
+    return html.escape(str(s), quote=True)
+
+
+def sign(v: int) -> str:
+    return f"{'+' if v >= 0 else ''}{v}"
+
+
+def signed_float(v: float) -> str:
+    """Format a 1-decimal signed float without ``+-`` or ``-0.0``."""
+    return f"{0.0 if v == 0 else v:+.1f}"
+
+
+def pct_cls(w: float, r: float) -> str:
+    return "font-semibold text-emerald-700" if w > r else ("text-rose-600" if w < r else "")
+
+
+def diff_display(wp: float, rp: float) -> tuple[str, str]:
+    dv = round(wp - rp)
+    if dv > 0:
+        return f"+{dv}", "diff-positive"
+    if dv < 0:
+        return f"{dv}", "diff-negative"
+    return "\u2014", "text-slate-500"
+
+
+def turn_time_display(
+    wmt: float | None, rmt: float | None, winner_raw: Any, runner_raw: Any
+) -> tuple[str, str, str, str]:
+    if wmt is not None and rmt is not None:
+        delta = wmt - rmt
+        return (
+            f"{wmt:.1f}s",
+            f"{rmt:.1f}s",
+            f"{delta:+.1f}s",
+            "diff-positive" if delta <= 0 else "diff-negative",
+        )
+    return winner_raw or "\u2014", runner_raw or "\u2014", "\u2014", "text-slate-500"

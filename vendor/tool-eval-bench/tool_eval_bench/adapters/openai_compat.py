@@ -1,0 +1,560 @@
+"""OpenAI-compatible adapter for any /v1/chat/completions endpoint.
+
+Works with vLLM, LiteLLM, llama.cpp, and any other server exposing
+the OpenAI chat completions API with tool-calling support.
+When stream=True, uses SSE to measure time-to-first-token (TTFT).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+import httpx
+
+from tool_eval_bench.adapters.http_retry import (
+    DEFAULT_MAX_RATE_LIMIT_RETRIES,
+    DEFAULT_MAX_RETRIES,
+    RateLimitCoordinator,
+    RateLimitObserver,
+    RateLimitStatus,
+    RetryingHTTPAdapter,
+    _backoff_delay,
+    _rate_limit_delay,
+    _retry_after_seconds,
+    stream_error_is_infrastructure,
+)
+from tool_eval_bench.domain.adapters import (
+    BackendAdapter,
+    ChatCompletionResult,
+    ProviderToolCall,
+    extract_openai_usage_tokens,
+)
+from tool_eval_bench.domain.effort import normalize_openai_effort_payload
+from tool_eval_bench.domain.models import DEFAULT_REQUEST_TIMEOUT_SECONDS, ChatMessage
+from tool_eval_bench.utils.json_repair import repair_json_object
+from tool_eval_bench.utils.openai_compat import completion_stream_error, max_tokens_retry_payload
+from tool_eval_bench.utils.urls import chat_completions_url as _chat_completions_url
+
+logger = logging.getLogger(__name__)
+
+
+def _rejection_log_level(payload: dict[str, Any], status: int) -> int:
+    """Quiet the rejection the orchestrator answers by retrying a weaker response_format."""
+    if "response_format" in payload and status in (400, 422):
+        return logging.DEBUG
+    return logging.WARNING
+
+
+def _is_pre_inference_backend_error(body: str) -> bool:
+    """Return whether a 4xx body names a known failure before inference."""
+    return "failed to initialize samplers" in body.lower()
+
+
+# Re-exported for callers and tests that reach for the retry policy through the
+# adapter module it used to live in.
+__all__ = [
+    "DEFAULT_MAX_RATE_LIMIT_RETRIES",
+    "DEFAULT_MAX_RETRIES",
+    "OpenAICompatibleAdapter",
+    "RateLimitCoordinator",
+    "RateLimitObserver",
+    "RateLimitStatus",
+    "_backoff_delay",
+    "_rate_limit_delay",
+    "_retry_after_seconds",
+]
+
+
+def _repair_streamed_tool_args(s: str) -> str:
+    """Repair truncated JSON from streamed tool-call arguments."""
+    return repair_json_object(s)
+
+
+def _is_complete_json(raw: str) -> bool:
+    try:
+        json.loads(raw)
+    except json.JSONDecodeError:
+        return False
+    return True
+
+
+def _starts_new_call(
+    slot: dict,
+    func: dict,
+    ids_seen: dict[str, int],
+    incoming_id: str | None = None,
+) -> bool:
+    """Whether a delta with an unseen id at an occupied index is a separate call.
+
+    Splits when the occupied slot holds only a synthetic id and the delta
+    carries an explicit id and function name, or when the slot holds a real id,
+    the delta carries a name or arguments, and either the delta names a
+    function or the slot's arguments are already complete JSON.  A server that
+    sends a fresh id on every fragment of one call therefore still merges its
+    fragments, and an id-only delta never opens an empty call.
+    """
+    if slot["id"] not in ids_seen:
+        return bool(incoming_id and func.get("name"))
+    if not func.get("name") and not func.get("arguments"):
+        return False
+    if func.get("name"):
+        return True
+    return _is_complete_json(slot["arguments"])
+
+
+@dataclass
+class _OpenAIStreamAccumulator:
+    """Assemble OpenAI SSE chunks into a single :class:`ChatCompletionResult`."""
+
+    ttft_ms: float | None = None
+    content_parts: list[str] = field(default_factory=list)
+    tool_calls_map: dict[int, dict[str, Any]] = field(default_factory=dict)
+    tool_call_indices_by_id: dict[str, int] = field(default_factory=dict)
+    # Where a server's explicit index points after a split or out-of-order match.
+    slot_for_index: dict[int, int] = field(default_factory=dict)
+    next_tool_call_index: int = 0
+    message_extra_content: dict[str, Any] | None = None
+    reasoning_parts: list[str] = field(default_factory=list)
+    stream_usage: dict[str, Any] = field(default_factory=dict)
+    finish_reason: str | None = None
+
+    def _alloc_slot(self) -> int:
+        while self.next_tool_call_index in self.tool_calls_map:
+            self.next_tool_call_index += 1
+        idx = self.next_tool_call_index
+        self.next_tool_call_index += 1
+        return idx
+
+    def _resolve_slot_index(
+        self, explicit_idx: Any, call_id: str | None, func: dict[str, Any]
+    ) -> int:
+        if explicit_idx is not None:
+            raw_idx = int(explicit_idx)
+            if raw_idx in self.slot_for_index:
+                idx = self.slot_for_index[raw_idx]
+                slot = self.tool_calls_map.get(idx)
+                if call_id and slot is not None and slot["id"] != call_id:
+                    if call_id in self.tool_call_indices_by_id:
+                        idx = self.tool_call_indices_by_id[call_id]
+                        self.slot_for_index[raw_idx] = idx
+                    elif _starts_new_call(slot, func, self.tool_call_indices_by_id, call_id):
+                        idx = self._alloc_slot()
+                        self.slot_for_index[raw_idx] = idx
+                return idx
+
+            if call_id and call_id in self.tool_call_indices_by_id:
+                prior_idx = self.tool_call_indices_by_id[call_id]
+                prior_slot = self.tool_calls_map[prior_idx]
+                # Parallel streamed calls at distinct indices can share one call_id;
+                # allocate a new slot unless this is an id-bearing continuation over
+                # incomplete arguments without a function name.
+                if func.get("name") or _is_complete_json(prior_slot["arguments"]):
+                    idx = raw_idx if raw_idx not in self.tool_calls_map else self._alloc_slot()
+                else:
+                    idx = prior_idx
+                self.slot_for_index[raw_idx] = idx
+                return idx
+
+            idx = raw_idx
+            slot = self.tool_calls_map.get(idx)
+            if (
+                call_id
+                and slot is not None
+                and slot["id"] != call_id
+                and _starts_new_call(slot, func, self.tool_call_indices_by_id, call_id)
+            ):
+                idx = self._alloc_slot()
+            self.slot_for_index[raw_idx] = idx
+            return idx
+
+        if call_id and call_id in self.tool_call_indices_by_id:
+            return self.tool_call_indices_by_id[call_id]
+        if call_id:
+            return self._alloc_slot()
+        if len(self.tool_calls_map) == 1:
+            return next(iter(self.tool_calls_map))
+        return self._alloc_slot()
+
+    def consume(self, chunk: dict[str, Any], started: float) -> ChatCompletionResult | None:
+        err_result = OpenAICompatibleAdapter._stream_error_result(
+            chunk, (time.perf_counter() - started) * 1000, self.ttft_ms
+        )
+        if err_result is not None:
+            return err_result
+
+        usage_chunk = chunk.get("usage")
+        if isinstance(usage_chunk, dict) and usage_chunk:
+            for key, value in usage_chunk.items():
+                if value is None:
+                    continue
+                existing = self.stream_usage.get(key)
+                if isinstance(value, dict) and isinstance(existing, dict):
+                    for sub_k, sub_v in value.items():
+                        if sub_v is not None:
+                            existing[sub_k] = sub_v
+                elif isinstance(value, dict):
+                    self.stream_usage[key] = dict(value)
+                else:
+                    self.stream_usage[key] = value
+
+        choices = chunk.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            return None
+
+        if choices[0].get("finish_reason"):
+            self.finish_reason = str(choices[0]["finish_reason"])
+        raw_delta = choices[0].get("delta")
+        delta = raw_delta if isinstance(raw_delta, dict) else {}
+        reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+
+        if self.ttft_ms is None and (reasoning or delta.get("content") or delta.get("tool_calls")):
+            self.ttft_ms = (time.perf_counter() - started) * 1000
+
+        if delta.get("content"):
+            self.content_parts.append(str(delta["content"]))
+        if reasoning:
+            self.reasoning_parts.append(str(reasoning))
+
+        raw_tc_deltas = delta.get("tool_calls")
+        for tc_delta in raw_tc_deltas if isinstance(raw_tc_deltas, list) else []:
+            if not isinstance(tc_delta, dict):
+                continue
+            raw_call_id = tc_delta.get("id")
+            call_id = (
+                str(raw_call_id) if raw_call_id is not None and str(raw_call_id) != "" else None
+            )
+            raw_func = tc_delta.get("function")
+            func = raw_func if isinstance(raw_func, dict) else {}
+            idx = self._resolve_slot_index(tc_delta.get("index"), call_id, func)
+
+            if call_id:
+                self.tool_call_indices_by_id.setdefault(call_id, idx)
+            if idx not in self.tool_calls_map:
+                self.tool_calls_map[idx] = {
+                    "id": call_id or f"tool_call_{idx + 1}",
+                    "name": "",
+                    "arguments": "",
+                    "extra_content": None,
+                }
+            if func.get("name"):
+                self.tool_calls_map[idx]["name"] = str(func["name"])
+            arg_fragment = func.get("arguments")
+            if arg_fragment:
+                self.tool_calls_map[idx]["arguments"] += (
+                    arg_fragment if isinstance(arg_fragment, str) else json.dumps(arg_fragment)
+                )
+            if call_id:
+                self.tool_calls_map[idx]["id"] = call_id
+            if isinstance(tc_delta.get("extra_content"), dict):
+                self.tool_calls_map[idx]["extra_content"] = tc_delta["extra_content"]
+
+        if isinstance(delta.get("extra_content"), dict):
+            self.message_extra_content = delta["extra_content"]
+        return None
+
+    def finalize(self, elapsed_ms: float, *, saw_done: bool) -> ChatCompletionResult:
+        content = "".join(self.content_parts)
+        reasoning_str = "".join(self.reasoning_parts) or None
+        skip_repair = self.finish_reason == "length" or (
+            self.finish_reason is None and not saw_done
+        )
+
+        tool_calls: list[ProviderToolCall] = []
+        for idx in sorted(self.tool_calls_map):
+            tc = self.tool_calls_map[idx]
+            raw_args = tc["arguments"]
+            repaired_args = raw_args if skip_repair else _repair_streamed_tool_args(raw_args)
+            if repaired_args != raw_args:
+                logger.debug(
+                    "Repaired streamed tool-call arguments for index %d: %.80s → %.80s",
+                    idx,
+                    raw_args,
+                    repaired_args,
+                )
+            tool_calls.append(
+                ProviderToolCall(
+                    id=tc["id"],
+                    name=tc["name"] or "unknown_tool",
+                    arguments_str=repaired_args,
+                    extra_content=tc["extra_content"],
+                )
+            )
+
+        cached_tokens, reasoning_tokens = extract_openai_usage_tokens(self.stream_usage)
+        return ChatCompletionResult(
+            content=content,
+            tool_calls=tool_calls,
+            raw_response={},
+            elapsed_ms=elapsed_ms,
+            ttft_ms=self.ttft_ms,
+            reasoning=reasoning_str,
+            message_extra_content=self.message_extra_content,
+            prompt_tokens=self.stream_usage.get("prompt_tokens"),
+            completion_tokens=self.stream_usage.get("completion_tokens"),
+            finish_reason=self.finish_reason,
+            cached_tokens=cached_tokens,
+            reasoning_tokens=reasoning_tokens,
+        )
+
+
+def _normalize_tool_calls(raw_calls: list[dict] | None) -> list[ProviderToolCall]:
+    if not raw_calls or not isinstance(raw_calls, list):
+        return []
+    result = []
+    for idx, call in enumerate(raw_calls):
+        if not isinstance(call, dict):
+            continue
+        func = call.get("function")
+        if not isinstance(func, dict):
+            func = {}
+        args = func.get("arguments", "{}")
+        if args is None:
+            args_str = "{}"
+        elif isinstance(args, str):
+            args_str = args
+        else:
+            args_str = json.dumps(args)
+        extra = call.get("extra_content")
+        result.append(
+            ProviderToolCall(
+                id=str(call.get("id") or f"tool_call_{idx + 1}"),
+                name=str(func.get("name") or "unknown_tool"),
+                arguments_str=args_str,
+                extra_content=extra if isinstance(extra, dict) else None,
+            )
+        )
+    return result
+
+
+class OpenAICompatibleAdapter(RetryingHTTPAdapter, BackendAdapter):
+    """OpenAI-compatible adapter with connection reuse.
+
+    Works with any server exposing /v1/chat/completions (vLLM, LiteLLM,
+    llama.cpp, etc.).  The underlying httpx.AsyncClient is lazily created
+    on first use and reused across all requests.
+    Call ``aclose()`` when done (optional — Python GC handles cleanup).
+    """
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._max_completion_tokens_endpoints: set[tuple[str, str]] = set()
+
+    async def chat_completion(
+        self,
+        *,
+        model: str,
+        messages: list[ChatMessage],
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = "auto",
+        temperature: float = 0.0,
+        max_tokens: int = 4096,
+        timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
+        api_key: str | None = None,
+        base_url: str = "",
+        extra_params: dict[str, Any] | None = None,
+        stream: bool = False,
+        response_format: dict[str, Any] | None = None,
+        parallel_tool_calls: bool | None = True,
+        conversation_id: str | None = None,
+    ) -> ChatCompletionResult:
+        url = _chat_completions_url(base_url)
+        endpoint = (url, model)
+        token_key = (
+            "max_completion_tokens"
+            if endpoint in self._max_completion_tokens_endpoints
+            else "max_tokens"
+        )
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            token_key: max_tokens,
+            "temperature": temperature,
+        }
+
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = tool_choice
+            if parallel_tool_calls is not None:
+                payload["parallel_tool_calls"] = parallel_tool_calls
+
+        if response_format:
+            payload["response_format"] = response_format
+
+        if extra_params:
+            payload.update(extra_params)
+            normalize_openai_effort_payload(payload, base_url=base_url)
+            if endpoint in self._max_completion_tokens_endpoints:
+                if "max_tokens" in payload and "max_completion_tokens" not in extra_params:
+                    payload["max_completion_tokens"] = payload.pop("max_tokens")
+                else:
+                    payload.pop("max_tokens", None)
+            elif "max_completion_tokens" in extra_params:
+                payload.pop("max_tokens", None)
+            elif "max_tokens" in extra_params:
+                payload.pop("max_completion_tokens", None)
+
+        if stream:
+            payload["stream"] = True
+            # Usage is emitted by OpenAI-compatible servers in a final
+            # stream chunk only when requested.  Preserve an explicit caller
+            # mapping, including an intentional ``include_usage=False``.
+            payload.setdefault("stream_options", {"include_usage": True})
+
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        return await self._execute_chat(
+            url=url,
+            payload=payload,
+            headers=headers,
+            timeout_seconds=timeout_seconds,
+            conversation_id=conversation_id,
+            request_fn=self._stream_request if stream else self._non_stream_request,
+        )
+
+    def _retry_with_max_completion_tokens(
+        self, payload: dict[str, Any], url: str, status: int, body: str
+    ) -> bool:
+        retry_payload = max_tokens_retry_payload(payload, status, body)
+        if retry_payload is None:
+            return False
+        payload.clear()
+        payload.update(retry_payload)
+        self._max_completion_tokens_endpoints.add((url, str(payload.get("model", ""))))
+        logger.info("Endpoint rejected max_tokens; retrying with max_completion_tokens")
+        return True
+
+    @classmethod
+    def _parse_json_dict(cls, data: Any, elapsed_ms: float) -> ChatCompletionResult | None:
+        return cls._parse_response(data, elapsed_ms) if isinstance(data, dict) else None
+
+    async def _non_stream_request(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        timeout: httpx.Timeout | None = None,
+    ) -> ChatCompletionResult:
+        return await self._execute_json_request(
+            client,
+            url,
+            payload,
+            headers,
+            parse_body=self._parse_json_dict,
+            timeout=timeout,
+            retry_on_error=lambda status, body: self._retry_with_max_completion_tokens(
+                payload, url, status, body
+            ),
+            error_label="Server",
+            error_log_level=lambda status: _rejection_log_level(payload, status),
+            is_infrastructure_error=_is_pre_inference_backend_error,
+            target_logger=logger,
+        )
+
+    async def _stream_request(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        timeout: httpx.Timeout | None = None,
+    ) -> ChatCompletionResult:
+        """Stream SSE response, measuring TTFT accurately."""
+        return await self._execute_sse_stream(
+            client,
+            url,
+            payload,
+            headers,
+            make_accumulator=_OpenAIStreamAccumulator,
+            parse_fallback_body=self._parse_json_dict,
+            timeout=timeout,
+            retry_on_error=lambda status, body: self._retry_with_max_completion_tokens(
+                payload, url, status, body
+            ),
+            error_label="Server",
+            stream_error_label="Stream request",
+            error_log_level=lambda status: _rejection_log_level(payload, status),
+            is_infrastructure_error=_is_pre_inference_backend_error,
+            handle_error_line=True,
+            target_logger=logger,
+        )
+
+    @staticmethod
+    def _stream_error_result(
+        data: dict[str, Any], elapsed_ms: float, ttft_ms: float | None = None
+    ) -> ChatCompletionResult | None:
+        error = completion_stream_error(data)
+        if error is None:
+            return None
+        status, err_message = error
+        details = data.get("error")
+        context_overflow = (
+            isinstance(details, dict) and details.get("code") == "context_length_exceeded"
+        )
+        return ChatCompletionResult(
+            content=f"[server error {status}] {err_message}",
+            raw_response=data,
+            elapsed_ms=elapsed_ms,
+            ttft_ms=ttft_ms,
+            transport_error_status=status,
+            transport_error_is_infrastructure=stream_error_is_infrastructure(
+                status, context_overflow=context_overflow
+            ),
+        )
+
+    @classmethod
+    def _parse_response(cls, data: dict, elapsed_ms: float) -> ChatCompletionResult:
+        err_result = cls._stream_error_result(data, elapsed_ms)
+        if err_result is not None:
+            return err_result
+
+        choices = data.get("choices")
+
+        message: dict[str, Any] = {}
+        finish_reason: str | None = None
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            raw_message = choices[0].get("message")
+            if isinstance(raw_message, dict):
+                message = raw_message
+            finish_reason = choices[0].get("finish_reason") or None
+
+        content = message.get("content") or ""
+        if isinstance(content, list):
+            content = " ".join(
+                part.get("text", "")
+                for part in content
+                if isinstance(part, dict) and part.get("type") == "text"
+            ).strip()
+        elif not isinstance(content, str):
+            content = str(content)
+
+        tool_calls = _normalize_tool_calls(message.get("tool_calls"))
+        reasoning = message.get("reasoning_content") or message.get("reasoning")
+
+        # Extract token usage (most OpenAI-compatible servers include this)
+        raw_usage = data.get("usage")
+        usage = raw_usage if isinstance(raw_usage, dict) else {}
+        prompt_tokens = usage.get("prompt_tokens")
+        completion_tokens = usage.get("completion_tokens")
+        cached_tokens, reasoning_tokens = extract_openai_usage_tokens(usage)
+        extra_content = message.get("extra_content")
+
+        return ChatCompletionResult(
+            content=content,
+            tool_calls=tool_calls,
+            raw_response=data,
+            elapsed_ms=elapsed_ms,
+            reasoning=str(reasoning) if reasoning is not None else None,
+            message_extra_content=extra_content if isinstance(extra_content, dict) else None,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            finish_reason=str(finish_reason) if finish_reason else None,
+            cached_tokens=cached_tokens,
+            reasoning_tokens=reasoning_tokens,
+        )

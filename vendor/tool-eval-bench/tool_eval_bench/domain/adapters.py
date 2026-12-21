@@ -1,0 +1,142 @@
+"""Domain ports for chat-completion backends.
+
+The domain owns the request/response contract used by runners and benchmark
+plugins. Concrete HTTP adapters implement this port in ``tool_eval_bench.adapters``.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from abc import ABC, abstractmethod
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Any
+
+from tool_eval_bench.domain.models import DEFAULT_REQUEST_TIMEOUT_SECONDS, ChatMessage
+
+logger = logging.getLogger(__name__)
+
+
+def optional_token_count(value: Any) -> int | None:
+    """Return *value* when it is a non-negative ``int`` (excluding ``bool``)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def extract_openai_usage_tokens(usage: Any) -> tuple[int | None, int | None]:
+    """Extract ``(cached_tokens, reasoning_tokens)`` from an OpenAI ``usage`` mapping."""
+    if not isinstance(usage, Mapping):
+        return None, None
+    prompt_details = usage.get("prompt_tokens_details")
+    cached = (
+        optional_token_count(prompt_details.get("cached_tokens"))
+        if isinstance(prompt_details, Mapping)
+        else None
+    )
+    if cached is None:
+        cached = optional_token_count(usage.get("prompt_cache_hit_tokens"))
+    completion_details = usage.get("completion_tokens_details")
+    reasoning = (
+        optional_token_count(completion_details.get("reasoning_tokens"))
+        if isinstance(completion_details, Mapping)
+        else None
+    )
+    return cached, reasoning
+
+
+# HTTP statuses an adapter should retry, and which — if they survive the retry
+# budget — indicate a saturated endpoint rather than a bad request.  A 500 is
+# excluded: it normally reflects a request the server cannot process at all.
+# 529 is the Messages API's "overloaded", its equivalent of a 503.
+RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({429, 502, 503, 504, 529})
+
+
+@dataclass
+class ProviderToolCall:
+    """A tool call returned by a model in OpenAI wire format."""
+
+    id: str
+    name: str
+    arguments_str: str
+    # Provider-specific fields must survive a multi-turn round trip. Gemini
+    # uses this for the thought signature required by Gemini 3 function calls.
+    extra_content: dict[str, Any] | None = None
+
+    @property
+    def arguments(self) -> dict[str, Any]:
+        """Return parsed object arguments, or an empty mapping when invalid."""
+        try:
+            parsed = json.loads(self.arguments_str)
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            logger.debug("Failed to parse tool call arguments: %.80s", self.arguments_str)
+            return {}
+
+
+@dataclass
+class ChatCompletionResult:
+    """Result of a single chat completion request."""
+
+    content: str
+    tool_calls: list[ProviderToolCall] = field(default_factory=list)
+    raw_response: dict = field(default_factory=dict)
+    elapsed_ms: float = 0.0
+    ttft_ms: float | None = None
+    reasoning: str | None = None
+    # Metadata attached to the assistant message itself, including provider
+    # extensions from empty/content-only streaming deltas.
+    message_extra_content: dict[str, Any] | None = None
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    # Why generation stopped, normalised to the OpenAI vocabulary: "stop",
+    # "length", "tool_calls", or None when the provider did not say. "length"
+    # with no content and no tool calls is a turn the token ceiling ate.
+    finish_reason: str | None = None
+    # HTTP status when the server rejected the request outright and the adapter
+    # degraded to a soft result rather than raising. The turn produced no model
+    # output at all, so a caller must not grade ``content`` as an answer. The
+    # runner decides whether the request or the serving stack caused the error.
+    transport_error_status: int | None = None
+    # True when the adapter can identify a rejection that happened inside the
+    # serving stack before inference, even if an earlier turn produced output.
+    transport_error_is_infrastructure: bool = False
+    # True when the server answered but the body was not valid JSON. The
+    # adapter puts a "[malformed response]" placeholder in ``content``; like a
+    # transport error, that is not a model answer and must not be graded.
+    malformed: bool = False
+    cached_tokens: int | None = None
+    reasoning_tokens: int | None = None
+
+
+class BackendAdapter(ABC):
+    """Port implemented by backend-specific chat-completion adapters."""
+
+    @abstractmethod
+    async def chat_completion(
+        self,
+        *,
+        model: str,
+        messages: list[ChatMessage],
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = "auto",
+        temperature: float = 0.0,
+        max_tokens: int = 4096,
+        timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
+        api_key: str | None = None,
+        base_url: str = "",
+        extra_params: dict[str, Any] | None = None,
+        stream: bool = False,
+        response_format: dict[str, Any] | None = None,
+        parallel_tool_calls: bool | None = True,
+        conversation_id: str | None = None,
+    ) -> ChatCompletionResult:
+        """Send a full chat-completion request.
+
+        ``conversation_id`` names the conversation the request continues.  It
+        is stable across the turns of one scenario, and an adapter configured
+        with a session header sends it there so a gateway can route and cache
+        by conversation.  A single-shot caller leaves it unset.
+        """
+        ...

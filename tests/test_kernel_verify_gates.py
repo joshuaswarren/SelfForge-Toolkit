@@ -5,7 +5,6 @@ matching wxray's C kernels; overruns are exercised with ctypes writes.
 """
 from __future__ import annotations
 
-import ctypes
 import json
 import subprocess
 import sys
@@ -42,17 +41,15 @@ def _run_gate_in_subprocess(snippet: str, timeout: float = 120.0) -> dict:
         capture_output=True, text=True, timeout=timeout,
     )
     assert r.returncode == 0, f"gate subprocess died:\n{r.stderr[-2000:]}"
-    line = next(l for l in r.stdout.splitlines() if l.startswith("REPORT_JSON="))
+    line = next(ln for ln in r.stdout.splitlines() if ln.startswith("REPORT_JSON="))
     return json.loads(line[len("REPORT_JSON="):])
 
 
 from kernel_verify_gates import (
-    check_bounds,
     cold_copy_bandwidth,
     guarded_buffer,
     roofline_pct,
     sha256_parity,
-    verify_kernel,
 )
 
 

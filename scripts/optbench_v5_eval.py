@@ -254,8 +254,10 @@ def extract_candidate_source(body: str) -> str:
 
 
 def feedback_msg_v5(verdict: Mapping[str, Any]) -> str:
-    """Retry-turn feedback: the verifier's verdict and reason, nothing else."""
-    reason = str(verdict.get("reason") or "verification failed")
+    """Retry-turn feedback: the verdict and a capped, expected-value-free
+    reason (Workbook #237). Full detail stays on the receipt row;
+    SELFFORGE_VERIFIER_DEBUG=1 restores it for human debugging."""
+    reason = v5.agent_visible_reason(verdict)
     return ("The submitted kernel did not pass verification. "
             f"verdict={verdict.get('verdict')} reason={reason}\n"
             "Submit a corrected implementation defining forward(...) only.")

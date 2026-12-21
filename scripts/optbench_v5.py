@@ -44,6 +44,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sys
 import time
 from collections.abc import Mapping, Sequence
@@ -1800,6 +1801,62 @@ def verify_v5_pair(
         "cand_median_s": cand_med,
         "ref_median_s": ref_med,
     }
+
+
+# ---------------------------------------------------------------------------
+# Agent-visible disclosure policy (Workbook #237)
+#
+# Verdict reasons carry values derived from the expected output (shapes,
+# dtypes, max_abs_err magnitudes, measured speedups) and raw exception
+# payloads that can embed operand values. An agent that sees them can
+# iterate toward a hardcoded or shape-overfit submission instead of a real
+# kernel. ``agent_visible_reason`` returns a capped, category-only string
+# for retry feedback; the full reason always stays on the receipt row.
+# ``SELFFORGE_VERIFIER_DEBUG=1`` restores the verbatim string for humans.
+# ---------------------------------------------------------------------------
+VERIFIER_DEBUG_ENV = "SELFFORGE_VERIFIER_DEBUG"
+AGENT_REASON_CAP = 240
+_DIST_PREFIXES = ("uniform", "sparse", "unaligned", "timing")
+
+
+def _redact_reason(reason: str) -> str:
+    """Strip anything computed from expected tensors/values; keep the
+    failure category. Compile-error text is kept: it describes the
+    candidate's own source and never touches the reference output."""
+    dist, sep, detail = reason.partition(": ")
+    head = f"{dist}: " if sep and dist in _DIST_PREFIXES else ""
+    d = detail if head else reason
+    if "!=" in d and "shape" in d:
+        return head + "shape mismatch"
+    if "!=" in d and "dtype" in d:
+        return head + "dtype mismatch"
+    if "max_abs_err" in d:
+        return head + "output values differ beyond tolerance"
+    if "runtime error" in d:
+        # keep the exception type (the candidate's own failure class); the
+        # message may embed operand values from the candidate's tensors
+        exc = d.split("runtime error: ", 1)[-1].split(":", 1)[0].strip()
+        return head + (f"runtime error ({exc})" if exc else "runtime error")
+    if "speedup" in d and "<" in d:
+        # the required floor is already public in the task prompt; the
+        # measured value is not disclosed
+        req = d.split("required", 1)[-1].strip().rstrip("x").strip()
+        return head + (f"speedup below required {req}x"
+                       if req else "speedup below required floor")
+    return reason if not head else f"{head}{d}"
+
+
+def agent_visible_reason(verdict: Mapping[str, Any], *,
+                         environ: Mapping[str, str] | None = None) -> str:
+    """The capped failure string an agent may see on a retry turn.
+
+    Verbatim when ``SELFFORGE_VERIFIER_DEBUG=1`` (debug escape hatch);
+    otherwise category-only with all expected values/tensors stripped.
+    The full reason on the verdict/receipt row is never touched."""
+    reason = str(verdict.get("reason") or "verification failed")
+    env = os.environ if environ is None else environ
+    out = reason if env.get(VERIFIER_DEBUG_ENV) == "1" else _redact_reason(reason)
+    return out[:AGENT_REASON_CAP]
 
 
 def summarize_v5_run(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:

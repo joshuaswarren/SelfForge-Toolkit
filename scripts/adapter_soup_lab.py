@@ -774,6 +774,270 @@ def merge_curvature_dwm_soup(
 
 
 # ---------------------------------------------------------------------------
+# Closed-form Frobenius-normalized SWUDI / ASWUDI spectral merging
+# (arXiv:2606.07289, clean-room implementation)
+# ---------------------------------------------------------------------------
+
+# Keys merged by averaging their task vectors instead of the 2-D spectral closed
+# form: embeddings, LM head, norms, biases and MoE routers.
+SWUDI_EXCLUDED_KEY_TOKENS: tuple[str, ...] = (
+    "embed_tokens",
+    "lm_head",
+    "norm",
+    "bias",
+    "moe_router",
+    "router",
+)
+
+_SWUDI_EIG_EPS = 1e-12
+
+
+def is_swudi_excluded(key: str) -> bool:
+    """True when ``key`` is excluded from the SWUDI/ASWUDI 2-D spectral solve."""
+    low = key.lower()
+    if any(tok in low for tok in SWUDI_EXCLUDED_KEY_TOKENS):
+        return True
+    return classify_tensor_key(key) == "moe_router"
+
+
+def swudi_kept_rank(eigvals: torch.Tensor, rank_ratio: float | None) -> int:
+    """Number of leading ``C`` eigen-directions the spectral filter keeps.
+
+    With ``rank_ratio=r`` this is ``ceil(r * d_in)``. With ``rank_ratio=None``
+    (ASWUDI) it is the participation-ratio rank of the singular values
+    ``sqrt(lambda_k)`` of the stacked normalized task vectors:
+    ``K = ceil((sum_k sqrt(lambda_k))^2 / sum_k lambda_k)``.
+    """
+    lam = torch.as_tensor(eigvals, dtype=torch.float64).clamp(min=0.0).flatten()
+    k = lam.numel()
+    if k == 0:
+        return 0
+    if rank_ratio is None:
+        total = float(lam.sum().item())
+        if total <= 0.0:
+            return 0
+        root_sum = float(lam.sqrt().sum().item())
+        keep = int(math.ceil(root_sum * root_sum / total))
+    else:
+        r = float(rank_ratio)
+        if not (0.0 < r <= 1.0):
+            raise ValueError(f"rank_ratio must be in (0, 1], got {rank_ratio!r}")
+        keep = int(math.ceil(r * k))
+    return max(0, min(k, keep))
+
+
+def swudi_spectral_filter(
+    eigvals: torch.Tensor,
+    *,
+    exp_time: float | None = 1300.0,
+    rank_ratio: float | None = 0.65,
+) -> torch.Tensor:
+    """Closed-form spectral filter ``h_k`` over descending ``C`` eigenvalues.
+
+    * **SWUDI** (``rank_ratio=r``, ``exp_time=t``):
+      ``h_k = 1[k <= ceil(r * d_in)] * (1 - exp(-t * lambda_k))``. The soft
+      factor is the WUDI gradient flow stopped at time ``t``.
+    * **ASWUDI** (``rank_ratio=None``): hard mask ``1[k <= K]`` with the
+      adaptive participation-ratio rank from :func:`swudi_kept_rank`.
+    * ``exp_time=None`` drops the soft factor, leaving the hard mask only.
+
+    ``eigvals`` must be sorted descending (as after ``torch.linalg.eigh``);
+    negative eigenvalues are clamped to zero.
+    """
+    lam = torch.as_tensor(eigvals, dtype=torch.float64).clamp(min=0.0).flatten()
+    k = lam.numel()
+    h = torch.zeros_like(lam)
+    if k == 0:
+        return h
+    keep = swudi_kept_rank(lam, rank_ratio)
+    if keep:
+        h[:keep] = 1.0
+    if exp_time is not None:
+        t = float(exp_time)
+        if not math.isfinite(t) or t < 0.0:
+            raise ValueError(f"exp_time must be finite and >= 0, got {exp_time!r}")
+        h = h * (1.0 - torch.exp(-t * lam))
+    return h
+
+
+def swudi_normal_equations(
+    task_vectors: Sequence[torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Frobenius-normalized WUDI normal equations ``(C, D, tau_init)``.
+
+    For 2-D task vectors ``tau_i`` of shape ``[d_out, d_in]``::
+
+        C = sum_i tau_i^T tau_i / ||tau_i||_F^2      [d_in, d_in]
+        D = sum_i tau_i tau_i^T tau_i / ||tau_i||_F^2 [d_out, d_in]
+        tau_init = sum_i tau_i
+
+    The per-expert ``1 / ||tau_i||_F^2`` weighting makes ``C`` invariant to any
+    positive rescaling of an individual task vector (a heterogeneous adapter
+    norm spread leaves the normal matrix, and its condition number, unchanged).
+    All-zero task vectors contribute nothing.
+    """
+    mats = [t.to(torch.float64) for t in task_vectors]
+    if not mats:
+        raise ValueError("swudi requires at least one task vector")
+    if mats[0].dim() != 2:
+        raise ValueError(f"swudi task vectors must be 2-D, got shape {tuple(mats[0].shape)}")
+    d_out, d_in = mats[0].shape
+    C = torch.zeros(d_in, d_in, dtype=torch.float64)
+    D = torch.zeros(d_out, d_in, dtype=torch.float64)
+    tau_init = torch.zeros(d_out, d_in, dtype=torch.float64)
+    for t in mats:
+        if t.dim() != 2 or t.shape != (d_out, d_in):
+            raise ValueError(
+                f"swudi task vector shape {tuple(t.shape)} does not match {tuple(mats[0].shape)}"
+            )
+        f2 = float((t * t).sum().item())
+        if f2 <= _SWUDI_EIG_EPS:
+            continue
+        tau_init = tau_init + t
+        vtv = t.T @ t
+        inv = 1.0 / f2
+        C = C + vtv * inv
+        D = D + (t @ vtv) * inv
+    return C, D, tau_init
+
+
+def swudi_solve_2d(
+    task_vectors: Sequence[torch.Tensor],
+    *,
+    exp_time: float | None = 1300.0,
+    rank_ratio: float | None = 0.65,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Closed-form Frobenius-normalized SWUDI/ASWUDI solution for one 2-D layer.
+
+    With ``C = Q diag(lambda) Q^T`` (descending eigenvalues) the merged task
+    vector is::
+
+        tau_m = tau_init + (D - tau_init C) Q diag(h_k / lambda_k) Q^T
+
+    where ``h_k`` is :func:`swudi_spectral_filter`. Null-space directions
+    (``lambda_k <= eps``) get zero gain, so the ``1 / lambda_k`` inversion is
+    never taken on an unsupported direction.
+    """
+    mats = [t.to(torch.float64) for t in task_vectors]
+    C, D, tau_init = swudi_normal_equations(mats)
+    d_out, d_in = mats[0].shape
+    if float(C.abs().max().item()) == 0.0:
+        return torch.zeros(d_out, d_in, dtype=torch.float64), {
+            "method": "swudi" if rank_ratio is not None else "aswudi",
+            "kept_rank": 0,
+            "d_in": d_in,
+            "d_out": d_out,
+            "eig_max": 0.0,
+            "filter_sum": 0.0,
+            "exp_time": None if exp_time is None else float(exp_time),
+            "rank_ratio": None if rank_ratio is None else float(rank_ratio),
+        }
+    eigvals, eigvecs = torch.linalg.eigh(0.5 * (C + C.T))
+    order = torch.argsort(eigvals, descending=True)
+    lam = eigvals[order].clamp(min=0.0)
+    Q = eigvecs[:, order]
+    h = swudi_spectral_filter(lam, exp_time=exp_time, rank_ratio=rank_ratio)
+    gain = torch.where(lam > _SWUDI_EIG_EPS, h / lam.clamp(min=_SWUDI_EIG_EPS), torch.zeros_like(lam))
+    residual = D - tau_init @ C
+    merged = tau_init + ((residual @ Q) * gain) @ Q.T
+    info = {
+        "method": "swudi" if rank_ratio is not None else "aswudi",
+        "kept_rank": swudi_kept_rank(lam, rank_ratio),
+        "d_in": d_in,
+        "d_out": d_out,
+        "eig_max": float(lam[0].item()),
+        "filter_sum": float(h.sum().item()),
+        "exp_time": None if exp_time is None else float(exp_time),
+        "rank_ratio": None if rank_ratio is None else float(rank_ratio),
+    }
+    return merged, info
+
+
+def merge_swudi(
+    state_dicts: Sequence[StateDict],
+    *,
+    exp_time: float | None = 1300.0,
+    rank_ratio: float | None = 0.65,
+    scaling_factor: float = 1.0,
+    base_sd: StateDict | None = None,
+    layer_indices: frozenset[int] | None = None,
+    anchor_idx: int = 0,
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    """Closed-form Frobenius-normalized SWUDI / ASWUDI spectral merging.
+
+    Clean-room implementation of arXiv:2606.07289. With ``base_sd`` given the
+    task vectors are ``sd[i] - base_sd`` and the merged vector is added back to
+    the base; with ``base_sd=None`` the inputs are task vectors already (the
+    exact LoRA delta space ``build_soup_candidate`` feeds in).
+
+    Per 2-D key the WUDI normal equation ``tau C = D`` is solved in closed form
+    with the spectral filter ``h_k`` (see :func:`swudi_spectral_filter`).
+    Embeddings / LM head / norms / biases / MoE routers (``is_swudi_excluded``),
+    non-2-D tensors and keys outside ``layer_indices`` are merged by averaging
+    their task vectors instead; non-floating tensors are copied from the anchor.
+
+    ``exp_time=None, rank_ratio=None`` selects ASWUDI (no soft filter, adaptive
+    participation-ratio rank per layer).
+    """
+    keys = _validate_same_schema(state_dicts)
+    method = "swudi" if rank_ratio is not None else "aswudi"
+    out: dict[str, torch.Tensor] = {}
+    spectral_keys = 0
+    averaged_keys = 0
+    kept_ranks: list[int] = []
+    for k in keys:
+        t_anchor = state_dicts[anchor_idx][k]
+        if not t_anchor.is_floating_point() or not _in_layer_scope(k, layer_indices):
+            out[k] = t_anchor.clone()
+            continue
+        base = (
+            base_sd[k].to(torch.float64)
+            if base_sd is not None
+            else torch.zeros((), dtype=torch.float64)
+        )
+        taus = [sd[k].to(torch.float64) - base for sd in state_dicts]
+        if t_anchor.dim() != 2 or is_swudi_excluded(k):
+            tau_avg = torch.stack(taus).mean(dim=0)
+            out[k] = (base + float(scaling_factor) * tau_avg).to(dtype=t_anchor.dtype)
+            averaged_keys += 1
+            continue
+        merged_tau, sinfo = swudi_solve_2d(taus, exp_time=exp_time, rank_ratio=rank_ratio)
+        out[k] = (base + float(scaling_factor) * merged_tau).to(dtype=t_anchor.dtype)
+        spectral_keys += 1
+        kept_ranks.append(int(sinfo["kept_rank"]))
+
+    return out, {
+        "method": method,
+        "exp_time": None if exp_time is None else float(exp_time),
+        "rank_ratio": None if rank_ratio is None else float(rank_ratio),
+        "scaling_factor": float(scaling_factor),
+        "spectral_keys": spectral_keys,
+        "averaged_keys": averaged_keys,
+        "mean_kept_rank": round(sum(kept_ranks) / len(kept_ranks), 3) if kept_ranks else 0.0,
+    }
+
+
+def merge_aswudi(
+    state_dicts: Sequence[StateDict],
+    *,
+    scaling_factor: float = 1.0,
+    base_sd: StateDict | None = None,
+    layer_indices: frozenset[int] | None = None,
+    anchor_idx: int = 0,
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    """ASWUDI: SWUDI with no soft filter and the adaptive participation-ratio rank."""
+    return merge_swudi(
+        state_dicts,
+        exp_time=None,
+        rank_ratio=None,
+        scaling_factor=scaling_factor,
+        base_sd=base_sd,
+        layer_indices=layer_indices,
+        anchor_idx=anchor_idx,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Unified candidate builder (supports both PEFT LoRA and dense state dicts)
 # ---------------------------------------------------------------------------
 
@@ -804,6 +1068,10 @@ def default_soup_grid(
             "alpha": 0.20, "beta": 0.20, "gamma": 0.02, "layer_indices": scope,
         }),
         SoupSpec("slerp_t20", "slerp", {"t": 0.20, "layer_indices": scope}),
+        SoupSpec("swudi_r65_t1300", "swudi", {
+            "exp_time": 1300.0, "rank_ratio": 0.65, "layer_indices": scope,
+        }),
+        SoupSpec("aswudi_adaptive", "aswudi", {"layer_indices": scope}),
         SoupSpec("layer_typed_attn_vo_heavy", "layer_typed", {
             "rl_weights_by_type": {
                 "full_attn_q": 0.10, "full_attn_k": 0.05,
@@ -912,6 +1180,25 @@ def build_soup_candidate(
             layer_indices=layer_scope,
             use_ties_trim=bool(p.get("use_ties_trim", False)),
             ties_density=float(p.get("ties_density", 0.50)),
+        )
+    elif spec.method in ("swudi", "aswudi"):
+        # Dense weights have no pretrained base here: the SFT dict is the anchor
+        # (same convention as dense TIES). LoRA mode passes exact deltas.
+        swudi_base = None if lora_mode else work_sft
+        if spec.method == "aswudi":
+            swudi_exp, swudi_rank = None, None
+        else:
+            raw_exp = p.get("exp_time", 1300.0)
+            raw_rank = p.get("rank_ratio", 0.65)
+            swudi_exp = None if raw_exp is None else float(raw_exp)
+            swudi_rank = None if raw_rank is None else float(raw_rank)
+        merged, info = merge_swudi(
+            all_sds,
+            exp_time=swudi_exp,
+            rank_ratio=swudi_rank,
+            scaling_factor=float(p.get("scaling_factor", 1.0)),
+            base_sd=swudi_base,
+            layer_indices=layer_scope,
         )
     elif spec.method == "curvature_dwm":
         merged, info = merge_curvature_dwm_soup(

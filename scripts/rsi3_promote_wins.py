@@ -13,12 +13,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
-import sys
 import tempfile
-from collections import Counter, defaultdict
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -377,7 +377,6 @@ def _git_head_sha(repo_dir: Path | None) -> str:
 
 
 def _parse_dispatch_grid(op: str, shapes: dict[str, Any], glsl: str) -> tuple[int, int, int]:
-    import math
     m_ls = re.search(r"local_size_x\s*=\s*(\d+)", glsl)
     lsx = max(1, min(1024, int(m_ls.group(1)))) if m_ls else 64
     m_rows = re.search(r"//\s*ROWS_PER_WG\s*:\s*(\d+)", glsl, re.IGNORECASE)

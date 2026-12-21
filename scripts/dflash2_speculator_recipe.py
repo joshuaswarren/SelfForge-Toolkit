@@ -232,6 +232,11 @@ class DFlash2TrainRecipe:
     optimizer: str = "muon"
     muon_lr: float = DEFAULT_MUON_LR
     lr: float = DEFAULT_ADAMW_LR
+    # RC-Muon (Workbook #190, scripts/rc_muon.py): data-clocked polar updates.
+    # "sqrt" adaptation vs "one" retention; m_ref anchors the token clock —
+    # None defers the anchor to the first training batch.
+    rc_muon_mu: str = "sqrt"
+    rc_muon_m_ref: float | None = None
     draft_quantization: str = "FP8_BLOCK"
     fp8_bf16_ignore: list[str] = field(default_factory=fp8_block_bf16_ignore_patterns)
     hidden_states_dtype: str = "bfloat16"
@@ -254,8 +259,13 @@ class DFlash2TrainRecipe:
             raise ValueError("recipe requires per_position_loss_weight dpace")
         if self.loss_fn != "ce":
             raise ValueError("D-PACE requires loss_fn ce")
-        if self.optimizer != "muon":
-            raise ValueError("recipe expects optimizer muon")
+        if self.optimizer not in ("muon", "rc_muon"):
+            raise ValueError("recipe expects optimizer muon or rc_muon")
+        if self.optimizer == "rc_muon":
+            if self.rc_muon_mu not in ("sqrt", "one"):
+                raise ValueError("rc_muon_mu must be 'sqrt' (adaptation) or 'one' (retention)")
+            if self.rc_muon_m_ref is not None and self.rc_muon_m_ref <= 0:
+                raise ValueError("rc_muon_m_ref must be positive")
         if not (self.muon_lr > 0 and self.lr > 0):
             raise ValueError("learning rates must be positive")
         if self.draft_quantization != "FP8_BLOCK":
@@ -284,7 +294,16 @@ class DFlash2TrainRecipe:
                 "per_position_loss_weight": self.per_position_loss_weight,
                 "dpace_alpha": self.dpace_alpha,
             },
-            "optimizer": {"optimizer": self.optimizer, "lr": self.lr, "muon_lr": self.muon_lr},
+            "optimizer": {
+                "optimizer": self.optimizer,
+                "lr": self.lr,
+                "muon_lr": self.muon_lr,
+                **(
+                    {"rc_muon": {"m_ref": self.rc_muon_m_ref, "mu": self.rc_muon_mu}}
+                    if self.optimizer == "rc_muon"
+                    else {}
+                ),
+            },
             "dflash": {"block_size": self.block_size, "sample_from_anchor": False},
             "dflash2": {
                 "selector_miss_policy": self.selector_miss_policy,
@@ -315,6 +334,12 @@ class DFlash2TrainRecipe:
             "--optimizer", self.optimizer,
             "--lr", str(self.lr),
             "--muon-lr", str(self.muon_lr),
+            *(["--rc-muon-mu", self.rc_muon_mu] if self.optimizer == "rc_muon" else []),
+            *(
+                ["--rc-muon-m-ref", str(self.rc_muon_m_ref)]
+                if self.optimizer == "rc_muon" and self.rc_muon_m_ref is not None
+                else []
+            ),
             "--selector-miss-policy", self.selector_miss_policy,
             "--selector-loss-alpha", str(self.selector_loss_alpha),
             "--target-layer-ids", *[str(i) for i in taps],

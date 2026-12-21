@@ -301,3 +301,48 @@ def test_zero_grad_clears_both_lists():
     n.grad = torch.ones_like(n)
     opt.zero_grad()
     assert w.grad is None and n.grad is None
+
+
+def test_converges_on_synthetic_quadratic():
+    """Least-squares bowl: the data-clocked polar steps converge deterministically."""
+    torch.manual_seed(7)
+    d, n = 8, 64
+    X = torch.randn(n, d)
+    W_star = torch.randn(d, d)
+    Y = X @ W_star
+    w = torch.nn.Parameter(torch.zeros(d, d))
+    opt = rc.RCMuon([("w", w)], m_ref=n, lr=0.02, wd=0.0, mu="one")
+    loss0 = (X @ w - Y).pow(2).mean().item()
+    for _ in range(300):
+        (X @ w - Y).pow(2).mean().backward()
+        opt.step(n)
+        opt.zero_grad()
+    final = (X @ w - Y).pow(2).mean().item()
+    assert final < loss0 * 0.05, f"quadratic bowl not converged: {loss0} -> {final}"
+    torch.testing.assert_close(w.detach(), W_star, atol=0.1, rtol=0.1)
+
+
+def test_converges_on_lora_factorization():
+    """A low-rank B @ A head fits a synthetic linear map; both 2D params data-clock."""
+    torch.manual_seed(11)
+    d_in, r, d_out, n = 16, 4, 8, 64
+    X = torch.randn(n, d_in)
+    W_true = torch.randn(d_in, d_out)
+    Y = X @ W_true
+    # Standard LoRA init: A small-random, B zero — an all-zero product is a
+    # saddle point with vanishing gradients for both factors.
+    b = torch.nn.Parameter(torch.zeros(d_in, r))
+    a = torch.nn.Parameter(torch.randn(r, d_out) * 0.01)
+    opt = rc.RCMuon([("lora_b", b), ("lora_a", a)], m_ref=n, lr=0.02, wd=0.0, mu="one")
+    loss0 = ((X @ b) @ a - Y).pow(2).mean().item()
+    for _ in range(400):
+        ((X @ b) @ a - Y).pow(2).mean().backward()
+        opt.step(n)
+        opt.zero_grad()
+    final = ((X @ b) @ a - Y).pow(2).mean().item()
+    # Muon's fixed-magnitude polar step plateaus on the bilinear B@A surface —
+    # it lands a real, deterministic ~4x reduction (~52% relative product
+    # error), not the quadratic's near-zero floor. Pin the honest bound.
+    assert final < loss0 * 0.3, f"LoRA factorization not converged: {loss0} -> {final}"
+    rel_err = ((b @ a - W_true).norm() / W_true.norm()).item()
+    assert rel_err < 0.6, f"B@A stayed far from the target map: {rel_err:.3f}"

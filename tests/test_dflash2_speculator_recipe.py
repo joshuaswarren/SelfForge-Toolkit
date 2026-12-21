@@ -145,3 +145,43 @@ def test_mtp_draft_inventory_is_31_tensors():
 def test_mtp_draft_inventory_scales_with_depth():
     assert len(d2.mtp_draft_tensor_names(1)) == 13
     assert len(d2.mtp_draft_tensor_names(4)) == 40
+
+
+def test_recipe_rc_muon_flag_emits_optimizer_block_and_cli():
+    """Workbook #190: optimizer="rc_muon" validates, emits its knobs, and
+    reaches the speculators argv."""
+    r = d2.DFlash2TrainRecipe(
+        optimizer="rc_muon", rc_muon_mu="one", rc_muon_m_ref=4096.0,
+        tap_layer_ids=[2, 18, 33], verifier_num_hidden_layers=36,
+    )
+    r.validate()
+    opt = r.to_speculators_yaml_dict()["optimizer"]
+    assert opt["optimizer"] == "rc_muon"
+    assert opt["rc_muon"] == {"m_ref": 4096.0, "mu": "one"}
+    argv = r.speculators_cli_argv(data_path="/data", save_path="/out")
+    assert argv[argv.index("--optimizer") + 1] == "rc_muon"
+    assert argv[argv.index("--rc-muon-mu") + 1] == "one"
+    assert argv[argv.index("--rc-muon-m-ref") + 1] == "4096.0"
+
+
+def test_recipe_rc_muon_defaults_to_first_batch_anchor_and_sqrt_clock():
+    r = d2.DFlash2TrainRecipe(optimizer="rc_muon")
+    r.validate()
+    opt = r.to_speculators_yaml_dict()["optimizer"]
+    assert opt["rc_muon"] == {"m_ref": None, "mu": "sqrt"}
+    argv = r.speculators_cli_argv(data_path="/data", save_path="/out")
+    assert "--rc-muon-m-ref" not in argv  # deferred anchor emits no flag
+    assert argv[argv.index("--rc-muon-mu") + 1] == "sqrt"
+
+
+def test_recipe_rejects_bad_optimizer_and_rc_muon_knobs():
+    with pytest.raises(ValueError, match="muon or rc_muon"):
+        d2.DFlash2TrainRecipe(optimizer="sgd").validate()
+    with pytest.raises(ValueError, match="rc_muon_mu"):
+        d2.DFlash2TrainRecipe(optimizer="rc_muon", rc_muon_mu="bogus").validate()
+    with pytest.raises(ValueError, match="rc_muon_m_ref"):
+        d2.DFlash2TrainRecipe(optimizer="rc_muon", rc_muon_m_ref=0.0).validate()
+    # muon stays valid and emits no rc_muon block
+    r = d2.DFlash2TrainRecipe()
+    r.validate()
+    assert "rc_muon" not in r.to_speculators_yaml_dict()["optimizer"]

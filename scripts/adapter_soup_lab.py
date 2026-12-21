@@ -582,6 +582,63 @@ def merge_breadcrumbs(
     }
 
 
+def merge_breadcrumbs_ties(
+    state_dicts: Sequence[StateDict],
+    weights: Sequence[float],
+    *,
+    density: float = 0.35,
+    beta: float = 0.20,
+    gamma: float = 0.02,
+    base_sd: StateDict | None = None,
+    layer_indices: frozenset[int] | None = None,
+    anchor_idx: int = 0,
+    scale: float = 1.0,
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    """Breadcrumbs-TIES: Breadcrumbs outlier/noise masking before a TIES merge.
+
+    Each task delta ``d = sd[i] - base`` keeps only magnitudes in
+    ``[quantile(beta), quantile(1 - gamma)]`` — the bottom ``beta`` small-noise
+    drift and top ``gamma`` extreme outliers are zeroed exactly as in
+    :func:`merge_breadcrumbs` — then :func:`merge_ties` elects the sign and
+    disjoint-merges the surviving coordinates.
+    """
+    if not (0.0 <= beta < 1.0 and 0.0 <= gamma < 1.0 and beta + gamma < 1.0):
+        raise ValueError(
+            f"Need beta >= 0, gamma >= 0, beta + gamma < 1; got beta={beta}, gamma={gamma}")
+    keys = _validate_same_schema(state_dicts)
+    if base_sd is not None:
+        _validate_same_schema([base_sd, state_dicts[0]])
+
+    masked_sds: list[dict[str, torch.Tensor]] = [{} for _ in state_dicts]
+    for k in keys:
+        for i, sd in enumerate(state_dicts):
+            t = sd[k]
+            if not t.is_floating_point() or not _in_layer_scope(k, layer_indices):
+                masked_sds[i][k] = t.clone()
+                continue
+            base = base_sd[k].to(torch.float64) if base_sd is not None else torch.zeros_like(t, dtype=torch.float64)
+            delta = t.to(torch.float64) - base
+            abs_d = delta.abs().reshape(-1)
+            if abs_d.numel() > 2 and (beta > 0.0 or gamma > 0.0):
+                lo = float(torch.quantile(abs_d, beta).item()) if beta > 0.0 else -1.0
+                hi = float(torch.quantile(abs_d, 1.0 - gamma).item()) if gamma > 0.0 else float("inf")
+                mask = (delta.abs() >= lo) & (delta.abs() <= hi)
+                delta = torch.where(mask, delta, torch.zeros_like(delta))
+            masked_sds[i][k] = (base + delta).to(dtype=t.dtype)
+
+    merged, info = merge_ties(
+        masked_sds,
+        weights,
+        density=density,
+        base_sd=base_sd,
+        layer_indices=layer_indices,
+        anchor_idx=anchor_idx,
+        scale=scale,
+    )
+    info.update({"method": "breadcrumbs_ties", "beta": float(beta), "gamma": float(gamma)})
+    return merged, info
+
+
 def merge_slerp(
     sft_sd: StateDict,
     rl_sd: StateDict,
@@ -862,6 +919,8 @@ def swudi_spectral_filter(
 
 def swudi_normal_equations(
     task_vectors: Sequence[torch.Tensor],
+    *,
+    init_weights: Sequence[float] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Frobenius-normalized WUDI normal equations ``(C, D, tau_init)``.
 
@@ -869,7 +928,14 @@ def swudi_normal_equations(
 
         C = sum_i tau_i^T tau_i / ||tau_i||_F^2      [d_in, d_in]
         D = sum_i tau_i tau_i^T tau_i / ||tau_i||_F^2 [d_out, d_in]
-        tau_init = sum_i tau_i
+        tau_init = sum_i w_i tau_i                 sum_i w_i = 1, w_i >= 0
+
+    ``tau_init`` is a convex combination of the task vectors: the spectral
+    correction only ever interpolates inside their hull, so a collinear
+    same-domain set (sign_agreement ~= 1.0) can never inflate the merged
+    vector to ``n`` times a single adapter's magnitude. ``init_weights=None``
+    defaults to the uniform mean; an explicit sequence is renormalized to
+    sum 1 (e.g. ``[0.8, 0.2]`` to anchor at the chosen SFT/RL blend point).
 
     The per-expert ``1 / ||tau_i||_F^2`` weighting makes ``C`` invariant to any
     positive rescaling of an individual task vector (a heterogeneous adapter
@@ -879,13 +945,16 @@ def swudi_normal_equations(
     mats = [t.to(torch.float64) for t in task_vectors]
     if not mats:
         raise ValueError("swudi requires at least one task vector")
+    ws = _normalize_weights(
+        init_weights if init_weights is not None else [1.0] * len(mats),
+        len(mats))
     if mats[0].dim() != 2:
         raise ValueError(f"swudi task vectors must be 2-D, got shape {tuple(mats[0].shape)}")
     d_out, d_in = mats[0].shape
     C = torch.zeros(d_in, d_in, dtype=torch.float64)
     D = torch.zeros(d_out, d_in, dtype=torch.float64)
     tau_init = torch.zeros(d_out, d_in, dtype=torch.float64)
-    for t in mats:
+    for t, w in zip(mats, ws):
         if t.dim() != 2 or t.shape != (d_out, d_in):
             raise ValueError(
                 f"swudi task vector shape {tuple(t.shape)} does not match {tuple(mats[0].shape)}"
@@ -893,7 +962,7 @@ def swudi_normal_equations(
         f2 = float((t * t).sum().item())
         if f2 <= _SWUDI_EIG_EPS:
             continue
-        tau_init = tau_init + t
+        tau_init = tau_init + w * t
         vtv = t.T @ t
         inv = 1.0 / f2
         C = C + vtv * inv
@@ -906,6 +975,7 @@ def swudi_solve_2d(
     *,
     exp_time: float | None = 1300.0,
     rank_ratio: float | None = 0.65,
+    init_weights: Sequence[float] | None = None,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     """Closed-form Frobenius-normalized SWUDI/ASWUDI solution for one 2-D layer.
 
@@ -919,7 +989,7 @@ def swudi_solve_2d(
     never taken on an unsupported direction.
     """
     mats = [t.to(torch.float64) for t in task_vectors]
-    C, D, tau_init = swudi_normal_equations(mats)
+    C, D, tau_init = swudi_normal_equations(mats, init_weights=init_weights)
     d_out, d_in = mats[0].shape
     if float(C.abs().max().item()) == 0.0:
         return torch.zeros(d_out, d_in, dtype=torch.float64), {
@@ -931,6 +1001,9 @@ def swudi_solve_2d(
             "filter_sum": 0.0,
             "exp_time": None if exp_time is None else float(exp_time),
             "rank_ratio": None if rank_ratio is None else float(rank_ratio),
+            "init_weights": _normalize_weights(
+                init_weights if init_weights is not None else [1.0] * len(mats),
+                len(mats)),
         }
     eigvals, eigvecs = torch.linalg.eigh(0.5 * (C + C.T))
     order = torch.argsort(eigvals, descending=True)
@@ -949,6 +1022,9 @@ def swudi_solve_2d(
         "filter_sum": float(h.sum().item()),
         "exp_time": None if exp_time is None else float(exp_time),
         "rank_ratio": None if rank_ratio is None else float(rank_ratio),
+        "init_weights": _normalize_weights(
+            init_weights if init_weights is not None else [1.0] * len(mats),
+            len(mats)),
     }
     return merged, info
 
@@ -962,6 +1038,7 @@ def merge_swudi(
     base_sd: StateDict | None = None,
     layer_indices: frozenset[int] | None = None,
     anchor_idx: int = 0,
+    init_weights: Sequence[float] | None = None,
 ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
     """Closed-form Frobenius-normalized SWUDI / ASWUDI spectral merging.
 
@@ -1001,7 +1078,9 @@ def merge_swudi(
             out[k] = (base + float(scaling_factor) * tau_avg).to(dtype=t_anchor.dtype)
             averaged_keys += 1
             continue
-        merged_tau, sinfo = swudi_solve_2d(taus, exp_time=exp_time, rank_ratio=rank_ratio)
+        merged_tau, sinfo = swudi_solve_2d(
+            taus, exp_time=exp_time, rank_ratio=rank_ratio,
+            init_weights=init_weights)
         out[k] = (base + float(scaling_factor) * merged_tau).to(dtype=t_anchor.dtype)
         spectral_keys += 1
         kept_ranks.append(int(sinfo["kept_rank"]))
@@ -1024,6 +1103,7 @@ def merge_aswudi(
     base_sd: StateDict | None = None,
     layer_indices: frozenset[int] | None = None,
     anchor_idx: int = 0,
+    init_weights: Sequence[float] | None = None,
 ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
     """ASWUDI: SWUDI with no soft filter and the adaptive participation-ratio rank."""
     return merge_swudi(
@@ -1034,6 +1114,7 @@ def merge_aswudi(
         base_sd=base_sd,
         layer_indices=layer_indices,
         anchor_idx=anchor_idx,
+        init_weights=init_weights,
     )
 
 
@@ -1086,6 +1167,36 @@ def default_soup_grid(
         grid.append(SoupSpec("curvature_dwm_a25_rho10", "curvature_dwm", {
             "alpha": 0.25, "rho": 10.0, "layer_indices": scope,
         }))
+    return grid
+
+
+def ties_micro_sweep_grid(
+    *,
+    full_attn_only: bool = False,
+    breadcrumbs_beta: float = 0.20,
+    breadcrumbs_gamma: float = 0.02,
+) -> list[SoupSpec]:
+    """Ready-to-run TIES/Breadcrumbs-TIES micro-sweep around ties_80_20_d35.
+
+    12 TIES + 12 Breadcrumbs-TIES candidates on density
+    {0.20, 0.25, 0.30, 0.35} x sft_weight {0.85, 0.90, 0.92} — the neighbourhood
+    of the 99/110 CloudRift winner, targeting 100/110 with zero BPB
+    regression. Breadcrumbs-TIES keeps the winner's default beta/gamma trims.
+    """
+    scope = sorted(QWEN4_FULL_ATTN_LAYERS) if full_attn_only else None
+    grid: list[SoupSpec] = []
+    for w_sft in (0.85, 0.90, 0.92):
+        tag = f"{int(round(w_sft * 100))}_{int(round((1.0 - w_sft) * 100))}"
+        for density in (0.20, 0.25, 0.30, 0.35):
+            d = f"d{int(round(density * 100))}"
+            grid.append(SoupSpec(f"ties_{tag}_{d}", "ties", {
+                "w_sft": w_sft, "density": density, "layer_indices": scope,
+            }))
+            grid.append(SoupSpec(f"bties_{tag}_{d}", "breadcrumbs_ties", {
+                "w_sft": w_sft, "density": density,
+                "beta": breadcrumbs_beta, "gamma": breadcrumbs_gamma,
+                "layer_indices": scope,
+            }))
     return grid
 
 
@@ -1166,6 +1277,18 @@ def build_soup_candidate(
             gamma=float(p.get("gamma", 0.02)),
             layer_indices=layer_scope,
         )
+    elif spec.method == "breadcrumbs_ties":
+        bties_base = None if lora_mode else work_sft
+        bties_scale = float(p.get("scale", 1.0 if lora_mode else (1.0 - w_sft)))
+        merged, info = merge_breadcrumbs_ties(
+            all_sds, weights,
+            density=float(p.get("density", 0.35)),
+            beta=float(p.get("beta", 0.20)),
+            gamma=float(p.get("gamma", 0.02)),
+            base_sd=bties_base,
+            layer_indices=layer_scope,
+            scale=bties_scale,
+        )
     elif spec.method == "slerp":
         merged, info = merge_slerp(
             work_sft, work_rl,
@@ -1199,6 +1322,9 @@ def build_soup_candidate(
             scaling_factor=float(p.get("scaling_factor", 1.0)),
             base_sd=swudi_base,
             layer_indices=layer_scope,
+            # Convex-weighted tau_init anchored at the spec's own SFT/RL
+            # blend point — never the raw sum that collapsed to 0/60.
+            init_weights=p.get("init_weights", weights),
         )
     elif spec.method == "curvature_dwm":
         merged, info = merge_curvature_dwm_soup(
@@ -1459,6 +1585,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out-dir", type=Path, required=True, help="Output directory for grid & sweep receipt")
     ap.add_argument("--full-attn-only", action="store_true",
                     help="Scope souping to Qwen4-35B-A3B 10 full-attention layers")
+    ap.add_argument("--grid", choices=["default", "ties-micro"], default="default",
+                    help="Candidate grid: default sweep, or the TIES/Breadcrumbs-TIES "
+                         "micro-sweep around ties_80_20_d35")
     ap.add_argument("--build-grid-only", action="store_true",
                     help="Build all candidate adapter dirs on CPU without running eval")
     ap.add_argument("--incumbent-metrics", type=Path, help="JSON file of incumbent flagship metrics")
@@ -1474,7 +1603,9 @@ def main(argv: list[str] | None = None) -> int:
     lora_alpha = float(sft_cfg.get("lora_alpha", 64.0))
     rank = int(sft_cfg.get("r", 32))
 
-    specs = default_soup_grid(full_attn_only=args.full_attn_only)
+    specs = (ties_micro_sweep_grid(full_attn_only=args.full_attn_only)
+             if args.grid == "ties-micro"
+             else default_soup_grid(full_attn_only=args.full_attn_only))
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     if args.build_grid_only:

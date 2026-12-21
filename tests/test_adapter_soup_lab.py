@@ -105,6 +105,53 @@ def test_breadcrumbs_strips_both_noise_tail_and_outlier_spikes():
     assert info["method"] == "breadcrumbs"
 
 
+def test_breadcrumbs_ties_masks_spikes_then_sign_merges():
+    sft = {"w": torch.zeros(100)}
+    rl = torch.linspace(0.01, 1.0, 100)
+    rl[-1] = 500.0  # outlier spike that TIES alone would elect + merge
+    merged, info = lab.merge_breadcrumbs_ties(
+        [sft, {"w": rl}], [0.5, 0.5], density=1.0, beta=0.20, gamma=0.05,
+        scale=1.0)
+    assert merged["w"][-1].item() == 0.0       # spike removed before merging
+    assert merged["w"][0].item() == 0.0        # noise tail removed
+    # only rl's delta is nonzero/sign-agreeing -> merged keeps its magnitude
+    assert merged["w"][50].item() == pytest.approx(rl[50].item(), abs=1e-4)
+    assert info["method"] == "breadcrumbs_ties"
+    assert info["beta"] == 0.20 and info["gamma"] == 0.05
+
+
+def test_breadcrumbs_ties_rejects_bad_trims():
+    sft = {"w": torch.zeros(4)}
+    with pytest.raises(ValueError):
+        lab.merge_breadcrumbs_ties([sft, sft], [0.5, 0.5], beta=0.9, gamma=0.2)
+
+
+def test_ties_micro_sweep_grid_covers_winner_neighbourhood():
+    grid = lab.ties_micro_sweep_grid()
+    assert len(grid) == 24  # 12 ties + 12 breadcrumbs_ties
+    ties = [s for s in grid if s.method == "ties"]
+    bties = [s for s in grid if s.method == "breadcrumbs_ties"]
+    assert {s.params["w_sft"] for s in ties} == {0.85, 0.90, 0.92}
+    assert {s.params["density"] for s in ties} == {0.20, 0.25, 0.30, 0.35}
+    assert all(s.params["beta"] == 0.20 and s.params["gamma"] == 0.02
+               for s in bties)
+    names = [s.name for s in grid]
+    assert "ties_85_15_d35" in names and "bties_90_10_d35" in names
+    assert len(names) == len(set(names))  # unique
+
+
+def test_build_soup_candidate_breadcrumbs_ties_dense():
+    sft = _make_fake_moe_sd(11, scale=0.05)
+    rl = _make_fake_moe_sd(12, scale=0.05)
+    spec = lab.SoupSpec("bties_test", "breadcrumbs_ties", {
+        "w_sft": 0.90, "density": 0.30, "beta": 0.20, "gamma": 0.02,
+    })
+    out, info = lab.build_soup_candidate(spec, sft, rl)
+    assert info["method"] == "breadcrumbs_ties"
+    assert set(out) == set(sft)
+    assert torch.equal(out["step_counter"], sft["step_counter"])
+
+
 def test_slerp_preserves_norm_on_orthogonal_tensors():
     a = {"w": torch.tensor([3.0, 0.0])}
     b = {"w": torch.tensor([0.0, 3.0])}

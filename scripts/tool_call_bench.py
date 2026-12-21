@@ -170,14 +170,24 @@ def message_violations(content, tool_calls, *, min_calls: int, label: str) -> li
             f"{label}: expected >= {min_calls} parsed tool_calls under "
             f"tool_choice=auto, got {len(calls)}"
         )
+    offered_names = {tool["function"]["name"] for tool in _GATE_TOOLS}
     for index, call in enumerate(calls):
-        if _tool_call_name(call) is None:
+        name = _tool_call_name(call)
+        if name is None:
             violations.append(
                 f"{label}: tool_calls[{index}] is missing its to=<fn_name> "
                 "recipient (no function.name)"
             )
+        elif name not in offered_names:
+            violations.append(
+                f"{label}: tool_calls[{index}] tool name {name!r} was not offered"
+            )
         raw_args = _tool_call_arguments(call)
-        if raw_args is not None:
+        if raw_args is None:
+            violations.append(
+                f"{label}: tool_calls[{index}] arguments are missing"
+            )
+        else:
             if isinstance(raw_args, str):
                 try:
                     parsed = json.loads(raw_args)

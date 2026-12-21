@@ -266,6 +266,23 @@ def test_message_violations_missing_function_name_fails_loudly():
     assert any("to=<fn_name>" in v for v in out)
 
 
+def test_message_violations_rejects_unknown_and_unoffered_tool_names():
+    for name in ("unknown_tool", "delete_everything"):
+        out = tcb.message_violations(
+            None, [_call(name=name)], min_calls=1, label="single")
+        assert any(f"{name!r} was not offered" in violation for violation in out)
+
+
+def test_message_violations_missing_arguments_fail():
+    for call in (
+        types.SimpleNamespace(id="call_0", name="get_current_weather", arguments_str=None),
+        {"id": "call_0", "type": "function",
+         "function": {"name": "get_current_weather"}},
+    ):
+        out = tcb.message_violations(None, [call], min_calls=1, label="single")
+        assert any("arguments are missing" in violation for violation in out)
+
+
 def test_message_violations_bad_arguments_fail():
     bad = _call(arguments="not-json{")
     assert any("not valid JSON" in v for v in

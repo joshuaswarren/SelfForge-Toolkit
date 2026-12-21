@@ -234,7 +234,8 @@ def add_counters(root: Path, cid: str, counters: Mapping[str, Any],
     if not counters:
         raise ValueError("counters must be a non-empty mapping")
     for key, value in counters.items():
-        if not isinstance(key, str) or not isinstance(value, (int, float)):
+        if not isinstance(key, str) or not isinstance(value, (int, float)) \
+                or isinstance(value, bool):
             raise ValueError(f"counter {key!r} must map a string key to a number")
     row = {"id": f"ct_{secrets.token_hex(6)}", "ts": _now(), "campaign": cid,
            "phase": phase, "source": source, "kind": "counters",
@@ -251,7 +252,8 @@ def counter_trend(root: Path, cid: str, key: str | None = None) -> dict[str, dic
     series: dict[str, list[float]] = {}
     for row in _jsonl_rows(counters_path(root, cid)):
         for k, v in (row.get("counters") or {}).items():
-            if isinstance(v, (int, float)) and (key is None or k == key):
+            if isinstance(v, (int, float)) and not isinstance(v, bool) \
+                    and (key is None or k == key):
                 series.setdefault(k, []).append(v)
     return {k: {"n": len(vs), "first": vs[0], "last": vs[-1],
                 "min": min(vs), "max": max(vs)} for k, vs in sorted(series.items())}
@@ -299,22 +301,41 @@ def ancestry(root: Path, cid: str, kernel: str) -> dict[str, Any]:
     order: list[str] = []
     visited: set[str] = set()
 
-    def walk(name: str, depth: int) -> int:
+    def collect(name: str) -> None:
         if name in visited:
-            return depth - 1
+            return
         visited.add(name)
         node = nodes.get(name)
         if node is None:
             order.append(name)
-            return depth - 1  # 'base' and other sentinels are not promoted levels
-        deepest = depth
+            return  # 'base' and other sentinels are not promoted levels
         for parent in node["parents"]:
-            deepest = max(deepest, walk(parent, depth + 1))
+            collect(parent)
         order.append(name)
-        return deepest
 
-    depth = walk(kernel, 0)
-    return {"campaign": cid, "kernel": kernel, "depth": depth,
+    collect(kernel)
+
+    # Node depth = longest chain of promoted ancestors, computed per node
+    # (memoized) so a diamond DAG's depth cannot depend on parent listing
+    # order. The append-only promotion log keeps the graph acyclic; the
+    # active set is a defensive guard only.
+    heights: dict[str, int] = {}
+    active: set[str] = set()
+
+    def height(name: str) -> int:
+        node = nodes.get(name)
+        if node is None or name in active:
+            return 0
+        if name in heights:
+            return heights[name]
+        active.add(name)
+        h = max((1 + height(p) for p in node["parents"] if p in nodes),
+                default=0)
+        active.discard(name)
+        heights[name] = h
+        return h
+
+    return {"campaign": cid, "kernel": kernel, "depth": height(kernel),
             "ancestors": order, "nodes": [nodes[k] for k in order if k in nodes]}
 
 
@@ -355,10 +376,16 @@ def gate_verdict(candidate: str, dev_score: float | None, confirm_score: float |
         b, c = wc.paired_pass_fail(cand_rows, base_rows)
         p = wc.mcnemar_exact_two_sided(b, c)
         threshold = wc.adjusted_alpha(alpha, trials, method)
-        mcnemar_ok = p < threshold
+        # Direction check first: a significant p with b <= c is evidence of a
+        # *regression* (baseline wins more discordant pairs), never a promote.
+        mcnemar_ok = b > c and p < threshold
         checks.append({"name": "mcnemar", "ok": mcnemar_ok, "b": b, "c": c,
                        "p": p, "alpha": threshold, "trials": trials, "method": method})
-        if not mcnemar_ok:
+        if b <= c:
+            reasons.append(
+                f"mcnemar direction wrong: b={b} candidate-only wins <= "
+                f"c={c} baseline-only wins")
+        elif p >= threshold:
             reasons.append(
                 f"mcnemar p={p:.4g} not below adjusted alpha {threshold:.4g} (N={trials})")
 
@@ -402,7 +429,8 @@ def record_gate(root: Path, cid: str, verdict: Mapping[str, Any],
 # ---- resume briefing ----------------------------------------------------------
 
 
-def resume(root: Path, cid: str, limit: int = 8) -> dict[str, Any]:
+def resume(root: Path, cid: str, limit: int = 8,
+           memory: str | Path | None = None) -> dict[str, Any]:
     """The briefing an agent reads at session start: who this campaign is, what
     died, what the counters say, what got promoted, and the last gate calls."""
     campaign = require_campaign(root, cid)
@@ -412,7 +440,7 @@ def resume(root: Path, cid: str, limit: int = 8) -> dict[str, Any]:
     heads = [k for k in kernels
              if not any(k in n["parents"] for n in kernels.values())]
     gates = _jsonl_rows(gates_path(root, cid))
-    memories = [r for r in _jsonl_rows(memory_path(root, None))
+    memories = [r for r in _jsonl_rows(memory_path(root, memory))
                 if r.get("kind") == REMNIC_KIND and r.get("subject") == cid]
     return {
         "campaign": campaign,
@@ -563,7 +591,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if verdict["promoted"] else 1
 
     if args.cmd == "resume":
-        out(resume(root, args.campaign, args.limit))
+        out(resume(root, args.campaign, args.limit, mem))
         return 0
     if args.cmd == "memory":
         require_campaign(root, args.campaign)

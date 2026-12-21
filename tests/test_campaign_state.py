@@ -107,6 +107,22 @@ def test_ancestry_walks_parents_oldest_first(tmp_path):
         cs.ancestry(tmp_path, c, "never")
 
 
+def test_ancestry_depth_is_parent_order_invariant(tmp_path):
+    """Batch-61 regression: a diamond DAG's depth must not depend on the
+    order parents are listed in."""
+    c_a, c_b = new(tmp_path, name="gen9-a")["id"], new(tmp_path / "b", name="gen9-b")["id"]
+    for root, cid, v3_parents in (
+            (tmp_path, c_a, ["v2", "v1"]),
+            (tmp_path / "b", c_b, ["v1", "v2"])):
+        cs.promote(root, cid, "v1", ["base"])
+        cs.promote(root, cid, "v2", ["v1"])
+        cs.promote(root, cid, "v3", v3_parents)
+    a = cs.ancestry(tmp_path, c_a, "v3")
+    b = cs.ancestry(tmp_path / "b", c_b, "v3")
+    assert a["depth"] == b["depth"] == 2
+    assert a["ancestors"] == b["ancestors"] == ["base", "v1", "v2", "v3"]
+
+
 # ---- Winner's-Curse gate -----------------------------------------------------------
 
 
@@ -144,6 +160,18 @@ def test_gate_rejects_insignificant_mcnemar(tmp_path):
                             cand_rows=cand, base_rows=base)
     assert verdict["promoted"] is False
     assert any("mcnemar" in r for r in verdict["reasons"])
+
+
+def test_gate_rejects_significant_regression(tmp_path):
+    """Batch-61 regression: a statistically significant McNemar p with
+    b <= c is a *regression*, never a promote."""
+    base = rows({f"e{i}": True for i in range(9)})
+    cand = rows({f"e{i}": False for i in range(9)})
+    verdict = cs.gate_verdict("regressed_k", 0.0, 0.0, trials=1,
+                            cand_rows=cand, base_rows=base)
+    assert verdict["promoted"] is False
+    assert verdict["mcnemar_ok"] is False
+    assert any("direction" in r for r in verdict["reasons"])
 
 
 def test_gate_rejects_effect_under_aa_floor(tmp_path):
@@ -207,6 +235,29 @@ def test_resume_briefing_covers_all_surfaces(tmp_path):
     assert brief["kernels"]["heads"] == ["k2"]
     assert brief["gates"]["n"] == 0 and brief["gates"]["last"] is None
     assert brief["memory_records"] == 4  # deadend + counters + two promotions
+
+
+def test_resume_reads_the_explicit_memory_store(tmp_path):
+    """Batch-61 regression: --memory events must surface in resume's count."""
+    c = new(tmp_path)["id"]
+    shared = tmp_path / "shared-memory.jsonl"
+    cs.add_deadend(tmp_path, c, "idea", "why", memory=shared)
+    assert cs.resume(tmp_path, c, memory=shared)["memory_records"] == 1
+    assert cs.resume(tmp_path, c)["memory_records"] == 0  # default store untouched
+
+
+def test_cli_resume_honors_memory_flag(tmp_path, capsys):
+    shared = tmp_path / "shared.jsonl"
+    base = ["--root", str(tmp_path), "--memory", str(shared)]
+    assert cs.main(base + ["new", "--gpu", "m4-max", "--name", "gen9"]) == 0
+    cid = json.loads(capsys.readouterr().out)["id"]
+    assert cs.main(base + ["deadend", "add", "--campaign", cid,
+                           "--hypothesis", "fp8 wins", "--falsified-by", "bpb"]) == 0
+    capsys.readouterr()
+    assert cs.main(base + ["resume", "--campaign", cid]) == 0
+    brief = json.loads(capsys.readouterr().out)
+    assert brief["memory_records"] == 1  # the deadend record in the shared store
+    assert cs._jsonl_rows(shared) and not (tmp_path / "memory.jsonl").exists()
 
 
 def test_cli_end_to_end(tmp_path, capsys):

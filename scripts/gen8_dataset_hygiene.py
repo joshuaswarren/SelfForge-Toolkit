@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""Gen-8 training-trace hygiene gate: dedup + benchmark contamination firewall.
+
+One gate for every Gen-8 training corpus — harvested RSI-3 kernel traces
+(5060 Ti Triton legs, Apple vulkan/metal legs), SFT/GRPO shard JSONLs, or
+message-pair corpora — before it feeds training:
+
+1. **Exact dedup** — sha256 over normalized row text; first copy wins.
+2. **Near dedup** — MinHash-LSH over word 5-gram shingles (the
+   ``prepare_corpus`` implementation, imported): union-find clusters at
+   ``--jaccard`` (default 0.85) drop all but the earliest member.
+3. **Contamination firewall** — every surviving row's normalized word
+   n-grams (``--n-gram``, default 13, matching the held-out-eval firewall)
+   must be disjoint from each benchmark's gram set, and its task ids must
+   not collide with a benchmark task id. Benchmarks are declared as
+   ``--bench name:path`` (a JSONL file, a directory of them, or .txt), or
+   built from the in-repo registries with ``--bench-v5`` (180 public
+   tasks) / ``--bench-v5h`` (42 held-out tasks). OptBench-v4 exports and
+   the Coding Canary-50 task file arrive the same way — ``--bench
+   optbench-v4:v4.jsonl --bench canary-50:canary50.jsonl``.
+
+A contaminated row is never redacted or "cleaned" — it moves to
+``quarantine.jsonl`` with its reason, so the clean set stays byte-honest.
+
+Outputs in ``--out-dir``:
+    clean.jsonl        rows that pass, input order preserved
+    quarantine.jsonl   every dropped row + {"reason": ...}
+    report.json        gen8-dataset-hygiene/1 receipt: counts, per-bench
+                       hits (row index + matched gram samples + task ids),
+                       gram-set sha256s for provenance
+
+Usage:
+    python3 scripts/gen8_dataset_hygiene.py \
+        --traces traces/spark-5060ti.jsonl traces/16m1mbp.jsonl \
+        --bench-v5 --bench-v5h \
+        --bench optbench-v4:benchmarks/v4.jsonl \
+        --bench canary-50:benchmarks/coding_canary_50.jsonl \
+        --out-dir hygiene/gen8-traces
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import hashlib
+import json
+import sys
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import prepare_corpus as pc  # noqa: E402 — stdlib only, shared hygiene helpers
+
+SCHEMA = "gen8-dataset-hygiene/1"
+DEFAULT_NGRAM = 13
+DEFAULT_JACCARD = 0.85
+NEAR_SHINGLE_N = 5
+
+# Text-bearing row fields, in preference order. Anything not listed still
+# reaches the JSON-dump fallback, so unknown row shapes are still checked.
+_TEXT_KEYS = (
+    "prompt", "spec", "expect", "response", "text", "title", "summary",
+    "prompt_md", "instruction", "problem",
+    "candidate_source", "optimized_code", "source", "code",
+    "ref_impl", "bench_impl", "baseline_code", "solution",
+)
+_ID_KEYS = ("task_id", "task", "id")
+
+
+# ---------------------------------------------------------------------------
+# Row text + ids
+# ---------------------------------------------------------------------------
+
+def row_text(row: Mapping[str, Any]) -> str:
+    """All hygiene-relevant text on a row: messages first, then named text
+    fields, then the full JSON row as fallback so nothing slips through."""
+    return pc.norm_text(" ".join(row_docs(row)))
+
+
+def row_docs(row: Mapping[str, Any]) -> list[str]:
+    """Field-granular documents: each text field is its own doc so a short
+    leakable field (an 11-word spec) is checkable on its own terms."""
+    parts: list[str] = []
+    msgs = row.get("messages")
+    if isinstance(msgs, list):
+        parts.append(pc.doc_text(msgs))
+    for k in _TEXT_KEYS:
+        v = row.get(k)
+        if isinstance(v, str) and v.strip():
+            parts.append(v)
+    if not parts:
+        parts.append(json.dumps(row, sort_keys=True))
+    return parts
+
+
+def row_ids(row: Mapping[str, Any]) -> frozenset:
+    ids = set()
+    for k in _ID_KEYS:
+        v = row.get(k)
+        if isinstance(v, (str, int)) and str(v).strip():
+            ids.add(str(v).strip().lower())
+    return frozenset(ids)
+
+
+# ---------------------------------------------------------------------------
+# Benchmark side
+# ---------------------------------------------------------------------------
+
+def _bench_doc_grams(docs: Sequence[str], n: int) -> tuple[set, list[str]]:
+    """Per-doc n-grams plus a short-doc list: a doc under n words can never
+    yield an n-gram match, so it is checked by normalized substring instead."""
+    grams: set = set()
+    short: list[str] = []
+    for doc in docs:
+        norm = pc.norm_text(doc)
+        if not norm:
+            continue
+        if len(norm.split()) < n:
+            short.append(norm)
+        else:
+            grams |= pc.word_ngrams(norm, n)
+    return grams, short
+
+
+def load_bench(path: str | Path, n: int = DEFAULT_NGRAM) -> dict[str, Any]:
+    """A benchmark corpus -> {ids, grams, short_docs, docs} from .jsonl / dir / .txt."""
+    p = Path(path)
+    files = ([p] if p.is_file()
+             else sorted(p.glob("*.jsonl")) + sorted(p.glob("*.txt")))
+    if not files:
+        raise ValueError(f"benchmark path {p} has no .jsonl/.txt files")
+    ids: set[str] = set()
+    docs: list[str] = []
+    for f in files:
+        if f.suffix == ".txt":
+            docs.append(f.read_text())
+            continue
+        for line in f.read_text().splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            ids |= row_ids(row)
+            docs.extend(row_docs(row))
+    grams, short = _bench_doc_grams(docs, n)
+    return {"ids": frozenset(ids), "grams": frozenset(grams),
+            "short_docs": short, "docs": len(docs)}
+
+
+def _registry_bench(tasks: Sequence[Any], name: str,
+                    n: int = DEFAULT_NGRAM) -> dict[str, Any]:
+    """Task objects -> the leak surface: id + spec/ref/bench code + the
+    generated prompt text, each as its own doc so short fields stay
+    checkable. Field-level so non-public splits (v5h held-out) are covered
+    too — `to_public_row` would rightly refuse."""
+    import optbench_v5 as v5
+    ids, docs = set(), []
+    for t in tasks:
+        ids.add(str(t.task_id).lower())
+        docs.extend([t.spec, t.ref_impl, t.bench_impl, v5.task_prompt_v5(t)])
+    grams, short = _bench_doc_grams(docs, n)
+    return {"ids": frozenset(ids), "grams": frozenset(grams),
+            "short_docs": short, "docs": len(docs), "name": name}
+
+
+def bench_v5(n: int = DEFAULT_NGRAM) -> dict[str, Any]:
+    import optbench_v5 as v5
+    return _registry_bench(v5.load_tasks_v5(), "optbench-v5", n)
+
+
+def bench_v5h(n: int = DEFAULT_NGRAM) -> dict[str, Any]:
+    import optbench_v5h as v5h
+    return _registry_bench(v5h.load_tasks_v5h(), "optbench-v5h", n)
+
+
+# ---------------------------------------------------------------------------
+# The gate
+# ---------------------------------------------------------------------------
+
+def run_hygiene(
+    trace_paths: Sequence[Path],
+    benches: Mapping[str, Mapping[str, Any]],
+    *,
+    n_gram: int = DEFAULT_NGRAM,
+    jaccard: float = DEFAULT_JACCARD,
+    near_dedup: bool = True,
+) -> dict[str, Any]:
+    """Dedup + contamination gate over the trace rows. Returns the receipt."""
+    rows: list[dict[str, Any]] = []
+    for p in trace_paths:
+        for line in Path(p).read_text().splitlines():
+            if line.strip():
+                rows.append(json.loads(line))
+
+    # exact dedup — first copy wins
+    seen: set[str] = set()
+    survivors: list[dict[str, Any]] = []
+    exact_dups: list[dict[str, Any]] = []
+    for i, row in enumerate(rows):
+        key = hashlib.sha256(row_text(row).encode()).hexdigest()
+        if key in seen:
+            exact_dups.append({"index": i, "row": row})
+        else:
+            seen.add(key)
+            survivors.append({"index": i, "row": row})
+
+    # near dedup via MinHash-LSH (prepare_corpus implementation)
+    near_dups: list[dict[str, Any]] = []
+    verified_pairs = 0
+    if near_dedup and len(survivors) > 1:
+        shingles = [pc.word_ngrams(row_text(s["row"]), NEAR_SHINGLE_N)
+                    for s in survivors]
+        drop_idx, verified_pairs = pc.near_dup_drop(shingles, jaccard)
+        kept = []
+        for j, s in enumerate(survivors):
+            (near_dups if j in drop_idx else kept).append(s)
+        survivors = kept
+
+    # contamination firewall on the deduplicated survivors
+    contaminated: list[dict[str, Any]] = []
+    clean: list[dict[str, Any]] = []
+    bench_hits: dict[str, int] = {name: 0 for name in benches}
+    for s in survivors:
+        row = s["row"]
+        text = row_text(row)
+        grams = pc.word_ngrams(text, n_gram)
+        ids = row_ids(row)
+        hits = []
+        for name, b in benches.items():
+            overlap = grams & b["grams"]
+            id_hit = sorted(ids & b["ids"])
+            short_hit = [d[:80] for d in b.get("short_docs", []) if d in text]
+            if overlap or id_hit or short_hit:
+                bench_hits[name] += 1
+                hits.append({
+                    "bench": name,
+                    "matched_grams": len(overlap),
+                    "sample_grams": [" ".join(g) for g in sorted(overlap)[:3]],
+                    "task_id_hit": id_hit,
+                    "short_doc_hit": short_hit[:3],
+                })
+        if hits:
+            contaminated.append({"index": s["index"], "row": row,
+                                 "reason": "contamination", "hits": hits})
+        else:
+            clean.append({"index": s["index"], "row": row})
+
+    quarantine = (
+        [{"index": d["index"], "row": d["row"], "reason": "exact-duplicate"}
+         for d in exact_dups]
+        + [{"index": d["index"], "row": d["row"], "reason": "near-duplicate"}
+           for d in near_dups]
+        + contaminated)
+
+    bench_meta = {
+        name: {"docs": b["docs"], "gram_count": len(b["grams"]),
+               "task_ids": len(b["ids"]),
+               "grams_sha256": pc.ngrams_sha256(b["grams"]),
+               "hits": bench_hits[name]}
+        for name, b in benches.items()
+    }
+    return {
+        "schema": SCHEMA,
+        "traces": [str(p) for p in trace_paths],
+        "n_gram": n_gram, "jaccard": jaccard,
+        "counts": {
+            "input": len(rows),
+            "exact_duplicates": len(exact_dups),
+            "near_duplicates": len(near_dups),
+            "near_dup_pairs_verified": verified_pairs,
+            "contaminated": len(contaminated),
+            "clean": len(clean),
+        },
+        "benches": bench_meta,
+        "contamination": [
+            {"index": c["index"], "task_ids": sorted(row_ids(c["row"])),
+             "hits": c["hits"]} for c in contaminated],
+        "clean": [c["row"] for c in clean],
+        "quarantine": sorted(quarantine, key=lambda q: q["index"]),
+    }
+
+
+def write_outputs(report: Mapping[str, Any], out_dir: str | Path) -> None:
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "clean.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in report["clean"]))
+    (out / "quarantine.jsonl").write_text(
+        "".join(json.dumps(
+            {"reason": q["reason"], "hits": q.get("hits"), "row": q["row"]})
+            + "\n" for q in report["quarantine"]))
+    receipt = {k: v for k, v in report.items() if k not in ("clean", "quarantine")}
+    (out / "report.json").write_text(json.dumps(receipt, indent=2) + "\n")
+
+
+def _expand(paths: Sequence[str]) -> list[Path]:
+    out: list[Path] = []
+    for p in paths:
+        hits = sorted(glob.glob(p))
+        if hits:
+            out.extend(Path(h) for h in hits)
+        else:
+            out.append(Path(p))
+    return out
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Gen-8 training-trace hygiene gate")
+    ap.add_argument("--traces", nargs="+", required=True,
+                    help="training-trace JSONL files or globs")
+    ap.add_argument("--bench", action="append", default=[], metavar="NAME:PATH",
+                    help="benchmark corpus (JSONL file, dir of them, or .txt)")
+    ap.add_argument("--bench-v5", action="store_true",
+                    help="check against the in-repo OptBench-v5 public registry")
+    ap.add_argument("--bench-v5h", action="store_true",
+                    help="check against the in-repo OptBench-v5h held-out registry")
+    ap.add_argument("--n-gram", type=int, default=DEFAULT_NGRAM)
+    ap.add_argument("--jaccard", type=float, default=DEFAULT_JACCARD)
+    ap.add_argument("--no-near-dedup", action="store_true",
+                    help="exact dedup only — skip the MinHash-LSH pass")
+    ap.add_argument("--out-dir", type=Path, required=True)
+    args = ap.parse_args(argv)
+
+    benches: dict[str, Mapping[str, Any]] = {}
+    for spec in args.bench:
+        name, sep, path = spec.partition(":")
+        if not sep or not name:
+            ap.error(f"--bench must be NAME:PATH, got {spec!r}")
+        benches[name] = load_bench(path, args.n_gram)
+    if args.bench_v5:
+        benches["optbench-v5"] = bench_v5(args.n_gram)
+    if args.bench_v5h:
+        benches["optbench-v5h"] = bench_v5h(args.n_gram)
+    if not benches:
+        ap.error("declare at least one --bench/--bench-v5/--bench-v5h")
+
+    report = run_hygiene(_expand(args.traces), benches,
+                         n_gram=args.n_gram, jaccard=args.jaccard,
+                         near_dedup=not args.no_near_dedup)
+    write_outputs(report, args.out_dir)
+    c = report["counts"]
+    print(f"{c['clean']}/{c['input']} clean "
+          f"({c['exact_duplicates']} exact dup, {c['near_duplicates']} near dup, "
+          f"{c['contaminated']} contaminated) -> {args.out_dir}")
+    return 0 if c["contaminated"] == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -3,7 +3,8 @@
 
 Reads harvested RSI-3 trace JSONLs from the Apple boxes (16m1mbp, spark —
 or any host; a row's host is its ``host``/``machine``/``hostname`` field),
-re-grades every attempt against the compiled-baseline contract
+skips exact duplicate rows across overlapping exports, then re-grades every
+attempt against the compiled-baseline contract
 (``rsi3_real_baseline_grader``) so the win count is honest rather than
 row-carried, and emits:
 
@@ -95,7 +96,17 @@ def analyze_row(row: Mapping[str, Any], source: str) -> dict[str, Any]:
 
 def analyze(traces: Sequence[Path]) -> dict[str, Any]:
     rows = _promote.load_jsonl(list(traces))
-    attempts = [analyze_row(r, src) for src, r in rows]
+    seen: set[str] = set()
+    unique_rows = []
+    exact_duplicates = 0
+    for src, row in rows:
+        key = json.dumps(row, sort_keys=True, separators=(",", ":"))
+        if key in seen:
+            exact_duplicates += 1
+            continue
+        seen.add(key)
+        unique_rows.append((src, row))
+    attempts = [analyze_row(r, src) for src, r in unique_rows]
     apple_attempts = [a for a in attempts if a["apple"]]
     apple_wins = [a for a in apple_attempts if a["grade"] == "win"]
 
@@ -120,6 +131,7 @@ def analyze(traces: Sequence[Path]) -> dict[str, Any]:
     return {
         "schema": SCHEMA,
         "traces": [str(p) for p in traces],
+        "exact_duplicates": exact_duplicates,
         "totals": _rates(attempts),
         "apple": _rates(apple_attempts),
         "grade_counts": grade_counts,

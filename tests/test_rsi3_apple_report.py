@@ -63,6 +63,37 @@ def test_analyze_counts_wins_and_hosts(tmp_path):
     assert report["grade_counts"]["regression"] == 1
 
 
+def test_analyze_dedups_exact_rows_across_overlapping_exports(tmp_path):
+    first = vk_row("t1", 1.10)
+    second = vk_row("t2", 1.50)
+    loss = vk_row("loss", 0.90)
+    export_a = _write_jsonl(tmp_path / "a.jsonl", [first, second])
+    reordered_copy = dict(reversed(list(first.items())))
+    export_b = _write_jsonl(tmp_path / "b.jsonl", [reordered_copy, loss])
+
+    report = rep.analyze([export_a, export_b])
+
+    assert report["exact_duplicates"] == 1
+    assert report["totals"] == {"attempts": 3, "wins": 2, "win_rate": 0.6667}
+    retained = next(a for a in report["attempts"] if a["trace_id"] == "t1")
+    assert retained["source_trace"] == str(export_a)
+    table = rep.kernel_table(report)[0]
+    assert table["attempts"] == 3
+    assert table["median_speedup"] == 1.3
+
+
+def test_analyze_keeps_changed_rows_with_the_same_trace_id(tmp_path):
+    original = vk_row("same-id", 1.10)
+    changed = vk_row("same-id", 1.50)
+    traces = _write_jsonl(tmp_path / "traces.jsonl", [original, changed])
+
+    report = rep.analyze([traces])
+
+    assert report["exact_duplicates"] == 0
+    assert report["totals"]["attempts"] == 2
+    assert [a["speedup"] for a in report["attempts"]] == [1.10, 1.50]
+
+
 def test_kernel_table_reports_median_and_best(tmp_path):
     traces = _write_jsonl(tmp_path / "t.jsonl", [
         vk_row("t1", 1.10, op="gemv"),

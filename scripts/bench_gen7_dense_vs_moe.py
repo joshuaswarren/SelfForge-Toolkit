@@ -58,6 +58,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import quiet_host_gate as qhg  # noqa: E402
+import tco_metrics as tco  # noqa: E402
 import token_accounting as ta  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -521,7 +522,8 @@ def fmt_metric(key: str, m: dict) -> str:
 
 
 def build_report(dense_metrics: dict, moe_metrics: dict, args,
-                 quiet_host: dict | None = None) -> dict:
+                 quiet_host: dict | None = None,
+                 tco_block: dict | None = None) -> dict:
     return {
         "schema": SCHEMA,
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -536,6 +538,7 @@ def build_report(dense_metrics: dict, moe_metrics: dict, args,
             for key, label, direction in METRICS
         },
         "quiet_host": quiet_host or {},
+        "tco": tco_block or {},
     }
 
 
@@ -568,6 +571,11 @@ def render_markdown(report: dict) -> str:
             notes.append(f"- quiet-host drift on {side}: {w}")
     if notes:
         lines += ["", "Notes:", *notes]
+    tco_rows = (report.get("tco") or {}).get("rows") or []
+    if tco_rows:
+        lines += ["", "## Throughput per dollar (modeled)"]
+        for row in tco_rows:
+            lines.append(f"- {tco.summary_line(row)}")
     lines.append("")
     return "\n".join(lines)
 
@@ -632,6 +640,15 @@ def main(argv=None) -> int:
                     help="skip the idle-host pre-flight check")
     ap.add_argument("--no-telemetry", action="store_true",
                     help="skip the 1 Hz clock/temp/power capture")
+    ap.add_argument("--tco-device", choices=tco.device_names(), default=None,
+                    help="stamp measured decode tok/s with tokens-per-dollar "
+                         "TCO rows for this device")
+    ap.add_argument("--tco-ref", action="append", default=None,
+                    help="TCO reference device (repeatable; default "
+                         "H100 + GB300)")
+    ap.add_argument("--amortization-hours", type=int,
+                    default=tco.AMORTIZATION_HOURS)
+    ap.add_argument("--usd-per-kwh", type=float, default=tco.USD_PER_KWH)
     ap.add_argument("--only", type=str, default="",
                     help="comma-separated metric keys to run")
     ap.add_argument("--skip", type=str, default="",
@@ -695,8 +712,21 @@ def main(argv=None) -> int:
         if monitor is not None:
             quiet_host["telemetry"][cfg["key"]] = monitor.report()
 
+    tco_block = None
+    if args.tco_device:
+        refs = tuple(args.tco_ref) if args.tco_ref else tco.DEFAULT_REFS
+        kw = {"amort_hours": args.amortization_hours,
+              "usd_per_kwh": args.usd_per_kwh}
+        rows = []
+        for cfg in (dense, moe):
+            cell = results[cfg["key"]].get("decode_tps") or {}
+            rate = cell.get("value") if cell.get("status") == "measured" else None
+            rows.append({"label": cfg["label"],
+                         **tco.tco_row(rate, args.tco_device, refs=refs, **kw)})
+        tco_block = tco.tco_receipt(rows, refs=refs, **kw)
+
     report = build_report(results["dense"], results["moe"], args,
-                          quiet_host=quiet_host)
+                          quiet_host=quiet_host, tco_block=tco_block)
     (args.out_dir / "report.json").write_text(
         json.dumps(report, indent=2) + "\n")
     md = render_markdown(report)

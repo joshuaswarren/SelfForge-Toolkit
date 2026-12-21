@@ -26,6 +26,9 @@ def _args(**kw):
         optbench_turns=1, spde_defense="none", spde_limit=0,
         speed_reps=2, prefill_max_tokens=8, decode_max_tokens=32,
         verbosity_max_tokens=64, leg_timeout=30.0, only="", skip="",
+        general_max_tokens=64, general_workers=4,
+        min_free_vram_gib=4.0, max_gpu_util_pct=10.0,
+        telemetry_hz=1.0, no_quiet_gate=True, no_telemetry=True,
         dry_run=False, selfcheck=False,
     )
     defaults.update(kw)
@@ -390,3 +393,105 @@ def test_total_tokens_to_solve_aggregates_and_renders(monkeypatch, tmp_path):
     assert "42,000 tok" in cell
     assert "913.0/solved" in cell
     assert "med 810.0" in cell
+
+
+def test_leg_general_scores_the_battery(monkeypatch, tmp_path):
+    answers = {
+        "arithmetic": "391",
+        "capital": "Paris",
+        "extract_year": "1848",
+        "format_list": "red, green, blue",
+        "summary_bound": "the coordinator batches token receipts and verifies kernels",
+    }
+
+    def fake_chat(endpoint, model, prompt, **kw):
+        task = next(t for t in h2h.GENERAL_TASKS if t["prompt"] == prompt)
+        return {"text": answers[task["id"]], "finish_reason": "stop",
+                "usage": {}, "timings": {}, "elapsed_s": 0.1}
+
+    monkeypatch.setattr(h2h, "chat_full", fake_chat)
+    cfg = {"key": "dense", "base_url": "u", "model": "m"}
+    out = h2h.leg_general(cfg, _args(), tmp_path, {"general_battery"})
+    cell = out["general_battery"]
+    assert cell["status"] == "measured"
+    assert cell["value"] == 5 and cell["of"] == 5
+
+
+def test_leg_general_names_regressed_tasks(monkeypatch, tmp_path):
+    def fake_chat(endpoint, model, prompt, **kw):
+        return {"text": "I cannot answer.", "finish_reason": "stop",
+                "usage": {}, "timings": {}, "elapsed_s": 0.1}
+
+    monkeypatch.setattr(h2h, "chat_full", fake_chat)
+    cfg = {"key": "dense", "base_url": "u", "model": "m"}
+    out = h2h.leg_general(cfg, _args(), tmp_path, {"general_battery"})
+    cell = out["general_battery"]
+    assert cell["status"] == "measured" and cell["value"] == 0
+    assert set(cell["failed_tasks"]) == {t["id"] for t in h2h.GENERAL_TASKS}
+
+
+def test_leg_general_endpoint_failure_is_reported(monkeypatch, tmp_path):
+    def boom(endpoint, model, prompt, **kw):
+        raise ConnectionError("refused")
+
+    monkeypatch.setattr(h2h, "chat_full", boom)
+    cfg = {"key": "dense", "base_url": "u", "model": "m"}
+    out = h2h.leg_general(cfg, _args(), tmp_path, {"general_battery"})
+    assert out["general_battery"]["status"] == "failed"
+    # deselected -> no leg work at all
+    assert h2h.leg_general(cfg, _args(), tmp_path, set()) == {}
+
+
+def test_main_aborts_on_a_busy_host(monkeypatch, tmp_path):
+    violations = [{"gpu": 0, "check": "gpu_util",
+                   "reason": "gpu0 at 55% utilization, above 10% ceiling"}]
+    monkeypatch.setattr(h2h.qhg, "preflight",
+                        lambda **kw: {"schema": "quiet-host-gate/1",
+                                      "ok": False, "violations": violations,
+                                      "warnings": [], "samples": [],
+                                      "thresholds": {}})
+    called = []
+    monkeypatch.setattr(h2h, "collect_metrics",
+                        lambda *a, **k: called.append(1) or {})
+    rc = h2h.main(["--out-dir", str(tmp_path)])
+    assert rc == 2 and not called
+
+
+def test_main_records_gate_and_telemetry(monkeypatch, tmp_path):
+    monkeypatch.setattr(h2h.qhg, "preflight",
+                        lambda **kw: {"schema": "quiet-host-gate/1", "ok": True,
+                                      "violations": [], "warnings": [],
+                                      "samples": [{"gpu_index": 0}],
+                                      "thresholds": {}})
+
+    class FakeMon:
+        def __init__(self, **kw):
+            pass
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+        def report(self):
+            return {"schema": "quiet-host-gate/1", "ok": False,
+                    "warnings": ["gpu0: sm_clock_mhz sagged 30%"],
+                    "gpus": {}}
+
+    monkeypatch.setattr(h2h.qhg, "TelemetryMonitor", FakeMon)
+    monkeypatch.setattr(h2h, "collect_metrics",
+                        lambda *a, **k: {"verbosity": {"status": "measured",
+                                                       "value": 5}})
+    rc = h2h.main(["--out-dir", str(tmp_path), "--only", "verbosity"])
+    assert rc == 0
+    report = json.loads((tmp_path / "report.json").read_text())
+    qh = report["quiet_host"]
+    assert qh["preflight"]["ok"] is True
+    assert qh["telemetry"]["dense"]["ok"] is False
+    # drift warnings surface in the human-readable notes too
+    md = (tmp_path / "report.md").read_text()
+    assert "quiet-host drift on dense" in md
+    # the guardrail row renders its score
+    row = report["metrics"]["general_battery"]
+    assert row["label"] == "General battery (non-regression)"

@@ -218,23 +218,26 @@ def _toolchain_binds(task: Task) -> tuple[list[Path], list[Path], dict]:
     inside the sandbox at their real paths. A tool's resolved parent is
     always added to paths, even when the /usr or /opt bind already covers
     it — covered-but-not-on-PATH dirs (e.g. /usr/local/cargo/bin) would
-    otherwise stay invisible inside the sandbox."""
+    otherwise stay invisible inside the sandbox. Interpreted runtimes
+    need their whole install root bound (bin + lib), not just bin."""
     binds, paths, env = [], [], {}
     for tool in task.requires:
         which = shutil.which(tool)
         if which is None:
             continue
-        parent = Path(which).resolve().parent
-        if parent not in paths:
-            paths.append(parent)
+        real = Path(which).resolve()
+        parent = real.parent
+        paths.append(parent)
         if not str(parent).startswith(("/usr/", "/opt/", "/bin", "/sbin")):
-            binds.append(parent)
+            root = parent.parent
+            binds.append(root if (root / "lib").is_dir()
+                         or (root / "lib64").is_dir() else parent)
     if {"cargo", "rustc"} & set(task.requires):
         rustup = Path.home() / ".rustup"
         if rustup.is_dir():
             binds.append(rustup)
             env["RUSTUP_HOME"] = str(rustup)
-    return binds, paths, env
+    return (list(dict.fromkeys(binds)), list(dict.fromkeys(paths)), env)
 
 
 def sandbox_grade_argv(task: Task, workdir: Path, root: Path) -> list[str]:
@@ -246,8 +249,9 @@ def sandbox_grade_argv(task: Task, workdir: Path, root: Path) -> list[str]:
     prlimit bounds on cpu/mem/procs/fds/filesize.
     """
     extra_binds, extra_paths, extra_env = _toolchain_binds(task)
-    # Selected toolchains go first: a stale /usr/bin copy must never
-    # shadow the toolchain shutil.which picked on the host.
+    # Selected toolchains go first so they keep host precedence: e.g. a
+    # rustup-managed cargo in ~/.cargo/bin must shadow a distro cargo in
+    # /usr/bin, or the two resolve mismatched rustc/cargo pairs.
     path = ":".join([str(p) for p in extra_paths]
                     + ["/usr/local/bin", "/usr/bin", "/bin"])
     env = (f"PATH={path} HOME=/work TMPDIR=/tmp LANG=C.UTF-8"
@@ -263,7 +267,7 @@ def sandbox_grade_argv(task: Task, workdir: Path, root: Path) -> list[str]:
         ' mount -t tmpfs -o nosuid,nodev tmpfs "$root";'
         ' cd "$root";'
         ' mkdir -p usr work tmp proc dev;'
-        ' for d in null zero urandom; do'
+        ' for d in null zero full random urandom; do'
         '   [ -e "/dev/$d" ] && { touch "dev/$d"; mount --bind "/dev/$d" "dev/$d"; } || true;'
         ' done;'
         ' ln -s usr/bin bin; ln -s usr/sbin sbin;'

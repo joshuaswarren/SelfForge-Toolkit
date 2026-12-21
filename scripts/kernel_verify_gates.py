@@ -57,7 +57,7 @@ SCHEMA = "kernel-verify-gates/1"
 # THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.
 
 PAGE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
-PROT_NONE = 0x4  # Linux; mmap.PROT_NONE is absent from the stdlib stubs
+PROT_NONE = 0x0  # Linux; mmap.PROT_NONE is absent from the stdlib stubs
 
 
 def guarded_buffer(user_len: int) -> tuple[mmap.mmap, memoryview, int]:

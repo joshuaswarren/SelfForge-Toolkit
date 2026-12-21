@@ -5,17 +5,51 @@ matching wxray's C kernels; overruns are exercised with ctypes writes.
 """
 from __future__ import annotations
 
-import ctypes
+import json
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
 
 import pytest
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent.parent / "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+
+def _run_gate_in_subprocess(snippet: str, timeout: float = 120.0) -> dict:
+    """Run a verify-gates call in a fresh interpreter and return its report.
+
+    check_bounds/verify_kernel isolate the candidate with fork(). Forking
+    from the pytest parent is hazardous on CI: by the time this file runs,
+    the suite holds live C-extension threads and at-fork handlers (tqdm
+    monitor, torch/OpenMP arenas) that can corrupt the parent's heap —
+    the hosted runner died with a SIGSEGV in unrelated code minutes after
+    a deliberately-crashed child. A clean subprocess inherits none of that
+    state, so the crash contract stays fully exercised while pytest's own
+    process can never receive the signal."""
+    script = (
+        "import ctypes, json, sys\n"
+        f"sys.path.insert(0, {_SCRIPTS_DIR!r})\n"
+        "from kernel_verify_gates import check_bounds, verify_kernel\n"
+        f"{textwrap.dedent(snippet).rstrip()}\n"
+        'print("REPORT_JSON=" + json.dumps(report))\n'
+    )
+    r = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True, text=True, timeout=timeout,
+    )
+    assert r.returncode == 0, f"gate subprocess died:\n{r.stderr[-2000:]}"
+    line = next(ln for ln in r.stdout.splitlines() if ln.startswith("REPORT_JSON="))
+    return json.loads(line[len("REPORT_JSON="):])
+
+
 from kernel_verify_gates import (
-    check_bounds,
     cold_copy_bandwidth,
     guarded_buffer,
     roofline_pct,
     sha256_parity,
-    verify_kernel,
 )
 
 
@@ -33,20 +67,21 @@ def test_guard_page_allocates_user_len_with_guard_page():
 def test_check_bounds_catches_guard_page_overrun():
     """A candidate that writes one byte past its length faults on the
     PROT_NONE guard page; the fork-isolated grader reports it as a fail."""
-
-    def overrunner(addr, length):  # pragma: no cover - runs in the child
-        ctypes.memset(addr, 0xAA, length + 64)  # crosses the guard page
-
-    report = check_bounds(overrunner, user_len=64, timeout=15.0)
+    report = _run_gate_in_subprocess("""\
+        def overrunner(addr, length):  # pragma: no cover - runs in the child
+            ctypes.memset(addr, 0xAA, length + 64)  # crosses the guard page
+        report = check_bounds(overrunner, user_len=64, timeout=15.0)
+    """)
     assert report["pass"] is False
     assert "crashed" in report["detail"]
 
 
 def test_check_bounds_passes_in_bounds_memset():
-    def in_bounds(addr, length):  # pragma: no cover - runs in the child
-        ctypes.memset(addr, 0x41, length)
-
-    report = check_bounds(in_bounds, user_len=1024, timeout=15.0)
+    report = _run_gate_in_subprocess("""\
+        def in_bounds(addr, length):  # pragma: no cover - runs in the child
+            ctypes.memset(addr, 0x41, length)
+        report = check_bounds(in_bounds, user_len=1024, timeout=15.0)
+    """)
     assert report["pass"] is True
 
 
@@ -77,7 +112,9 @@ def test_roofline_pct_bounds():
 
 
 def test_verify_kernel_end_to_end():
-    rep = verify_kernel(bytes.upper, b"hello gates", b"HELLO GATES")
+    rep = _run_gate_in_subprocess(
+        "report = verify_kernel(bytes.upper, b\"hello gates\", b\"HELLO GATES\")"
+    )
     assert rep["schema"] == "kernel-verify-gates/1"
     assert rep["pass"] is True
     assert rep["roofline_pct"] is not None and 0 < rep["roofline_pct"] < 200
@@ -89,15 +126,13 @@ def test_verify_kernel_bounds_gate_catches_faulting_candidate():
     internal safe helper. A candidate that memsets far past its own small
     buffer segfaults inside the forked child; verify_kernel must report the
     bounds gate failed and the overall pass as False."""
-
-    def crasher(x: bytes) -> bytes:  # pragma: no cover - child body
-        import ctypes
-
-        buf = ctypes.create_string_buffer(4)
-        ctypes.memset(buf, 0x41, 65536)  # guaranteed overrun -> SIGSEGV
-        return x.upper()
-
-    rep = verify_kernel(crasher, b"boom", b"BOOM")
+    rep = _run_gate_in_subprocess("""\
+        def crasher(x: bytes) -> bytes:  # pragma: no cover - child body
+            buf = ctypes.create_string_buffer(4)
+            ctypes.memset(buf, 0x41, 65536)  # guaranteed overrun -> SIGSEGV
+            return x.upper()
+        report = verify_kernel(crasher, b"boom", b"BOOM")
+    """)
     bounds = [g for g in rep["gates"] if g["gate"] == "bounds"][0]
     assert bounds["pass"] is False
     assert rep["pass"] is False

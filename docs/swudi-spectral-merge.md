@@ -20,7 +20,15 @@ is quadratic and its stationary point solves `tau C = D`, with
 With `C = Q diag(lambda_1 >= ... >= lambda_d) Q^T`:
 
     tau_m = tau_init + (D - tau_init C) Q diag(h_k / lambda_k) Q^T,
-    tau_init = sum_i tau_i
+    tau_init = sum_i w_i tau_i,   sum_i w_i = 1, w_i >= 0
+
+`tau_init` is a **convex** combination of the task vectors (uniform mean by
+default; `init_weights` overrides and `build_soup_candidate` anchors it at the
+spec's own `w_sft` blend point). The correction term then only interpolates
+inside the adapters' convex hull, so a collinear same-domain adapter set
+(sign_agreement = 1.0) can no longer inflate the merged vector to ~n times a
+single adapter's magnitude — the failure mode behind the `swudi_*` 0/60
+OptBench collapse on the 12-adapter CloudRift grid.
 
 | Method | Spectral filter `h_k` | Hyperparameters |
 | --- | --- | --- |

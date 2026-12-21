@@ -108,14 +108,43 @@ def test_swudi_full_rank_solution_satisfies_normal_equation():
     assert info["method"] == "swudi"
     # With no spectral truncation the solution is D @ C^{-1}, independent of tau_init
     assert torch.allclose(tau_m, D @ torch.linalg.inv(C), atol=1e-9)
-    assert torch.allclose(tau_init, a + b)
+    # Convex-weighted tau_init: the uniform mean, not the raw sum
+    assert torch.allclose(tau_init, (a + b) / 2)
+    assert info["init_weights"] == [0.5, 0.5]
 
 
-def test_swudi_zero_time_falls_back_to_task_vector_sum():
+def test_swudi_init_weights_anchor_at_blend_point():
+    a, b = _task_vectors(1, d=8)
+    _, _, tau_init = lab.swudi_normal_equations([a, b], init_weights=[0.8, 0.2])
+    assert torch.allclose(tau_init, 0.8 * a + 0.2 * b)
+    # non-normalized inputs are renormalized to a convex combination
+    _, _, tau_init2 = lab.swudi_normal_equations([a, b], init_weights=[8.0, 2.0])
+    assert torch.allclose(tau_init2, 0.8 * a + 0.2 * b)
+
+
+def test_swudi_zero_time_falls_back_to_convex_mean():
     a, b = _task_vectors(1, d=8)
     tau_m, info = lab.swudi_solve_2d([a, b], exp_time=0.0, rank_ratio=1.0)
-    assert torch.allclose(tau_m, a + b, atol=1e-12)
+    assert torch.allclose(tau_m, (a + b) / 2, atol=1e-12)
     assert info["filter_sum"] == 0.0
+
+
+def test_swudi_collinear_adapters_do_not_inflate():
+    """Regression for the 12-adapter CloudRift collapse: near-collinear
+    same-domain task vectors (sign_agreement ~= 1.0) used to sum to ~n x a
+    single adapter's magnitude -> 0/60 OptBench. The convex tau_init keeps
+    the merged vector at adapter scale even with the filter truncated."""
+    torch.manual_seed(7)
+    v = torch.randn(6, 8, dtype=torch.float64)
+    a = v + 0.01 * torch.randn(6, 8, dtype=torch.float64)
+    b = 1.7 * v + 0.01 * torch.randn(6, 8, dtype=torch.float64)
+    c = 0.6 * v + 0.01 * torch.randn(6, 8, dtype=torch.float64)
+    # heavy truncation (rank 1 of 8): correction cannot compensate a huge init
+    tau_m, _ = lab.swudi_solve_2d([a, b, c], exp_time=0.0, rank_ratio=0.125)
+    n_merged = float(torch.linalg.norm(tau_m).item())
+    n_max = max(float(torch.linalg.norm(t).item()) for t in (a, b, c))
+    assert n_merged <= 1.5 * n_max  # old raw-sum init: ~3x n_max through truncation
+    assert torch.allclose(tau_m, (a + b + c) / 3, atol=1e-12)
 
 
 def test_swudi_zero_task_vectors_return_zero():

@@ -327,3 +327,41 @@ def test_main_shape_weight_and_no_pairs(harness, tmp_path):
     empty.write_text("")
     assert t.main(["--model", "fake/base", "--corpus", str(empty),
                    "--out", str(tmp_path / "r2")]) == 1
+
+
+# ------------------------------------------------------- optimizer selection
+
+def test_make_optimizer_selects_rc_muon_and_steps_on_tokens():
+    import rc_muon
+    m = TinyLM()
+    args = types.SimpleNamespace(optimizer="rc-muon", muon_lr=2e-2, lr=5e-7)
+    opt, step = t.make_optimizer(m.named_parameters(), args)
+    assert isinstance(opt, rc_muon.RCMuon)
+    # TinyLM: emb/head weights are 2D (data-clocked), head.bias 1D (companion)
+    matrix_names = {n for n, _ in opt.matrices}
+    assert "emb.weight" in matrix_names and "head.weight" in matrix_names
+    assert {n for n, _ in opt.companion} == {"head.bias"}
+    m.emb.weight.grad = torch.ones_like(m.emb.weight)
+    before = m.emb.weight.detach().clone()
+    step(128)                       # the token-counted step path
+    assert not torch.equal(m.emb.weight.detach(), before)
+    assert opt.state[id(m.emb.weight)]["tau"] > 0
+
+
+def test_make_optimizer_defaults_to_adamw():
+    m = TinyLM()
+    args = types.SimpleNamespace(optimizer="adamw", lr=1e-3)
+    opt, step = t.make_optimizer(m.named_parameters(), args)
+    assert isinstance(opt, torch.optim.AdamW)
+    m.emb.weight.grad = torch.ones_like(m.emb.weight)
+    step(128)                       # tokens ignored on the adamw path
+    assert len(opt.param_groups) == 1
+
+
+def test_main_rc_muon_trains_end_to_end(harness, tmp_path):
+    assert _run(tmp_path, "--optimizer", "rc-muon", "--muon-lr", "1e-2") == 0
+    report = json.loads(
+        (tmp_path / "run" / "report.json").read_text())
+    assert math.isfinite(report["history"][0]["loss"])
+    assert report["history"][0]["loss"] > 0
+    assert (tmp_path / "run" / "adapter" / "w.bin").exists()

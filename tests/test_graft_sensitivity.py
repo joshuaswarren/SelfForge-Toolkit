@@ -6,15 +6,10 @@ import json
 import sys
 from pathlib import Path
 
-import torch
-
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import graft_sensitivity as gs  # noqa: E402
 import rco_recipe as rco  # noqa: E402
-
-torch.manual_seed(0)
-
 
 def _manifest(tmp: Path, tensors: list[dict]) -> Path:
     p = tmp / "manifest.json"
@@ -33,6 +28,7 @@ EMBD = {"name": "token_embd.weight", "numel": 256 * 256, "shape": [256, 256]}
 # ---------------- virtual graft ----------------
 
 def test_graft_is_deterministic_and_non_mutating():
+    import torch
     w = torch.randn(64, 256)
     w0 = w.clone()
     a = gs.graft_rtn(w, 3)
@@ -43,12 +39,14 @@ def test_graft_is_deterministic_and_non_mutating():
 
 
 def test_graft_error_decreases_with_bits():
+    import torch
     w = torch.randn(128, 256)
     errs = {b: gs.rel_error(gs.graft_rtn(w, b), w) for b in (2, 3, 4)}
     assert errs[2] > errs[3] > errs[4] > 0
 
 
 def test_graft_8bit_is_close_and_1d_passthrough():
+    import torch
     w = torch.randn(64, 256)
     assert gs.rel_error(gs.graft_rtn(w, 8), w) < 0.02
     v = torch.randn(37)  # 1-D: nothing to graft, returned untouched
@@ -56,11 +54,13 @@ def test_graft_8bit_is_close_and_1d_passthrough():
 
 
 def test_graft_row_fallback_on_nondivisible_last_dim():
+    import torch
     w = torch.randn(16, 100)  # 100 % 128 != 0 -> per-row affine
     assert gs.rel_error(gs.graft_rtn(w, 4, group=128), w) < 0.12
 
 
 def test_activation_weighting_changes_the_error():
+    import torch
     w = torch.randn(64, 256)
     wq = gs.graft_rtn(w, 2)
     x = torch.randn(32, 256)
@@ -83,6 +83,7 @@ def test_axis_classification():
 # ---------------- estimate ----------------
 
 def test_estimate_reports_measured_and_missing(tmp_path):
+    import torch
     weights = {"blk.0.attn_q.weight": torch.randn(256, 256)}
     tensors = [W1, W2, NORM, EMBD]
     report = gs.estimate(tensors, weights, [2, 3], group=128,
@@ -95,10 +96,18 @@ def test_estimate_reports_measured_and_missing(tmp_path):
 
 
 def test_scores_feed_rco_make_plan(tmp_path):
+    import torch
     torch.manual_seed(0)
-    weights = {W1["name"]: torch.randn(256, 256) * 0.02,
-               W2["name"]: torch.randn(256, 256) * 4.0}
+    # W2 gets genuine within-group dynamic range: column-scale cycling
+    # puts 1x/10x/100x magnitudes in every 128-group, so abs-max affine
+    # destroys the small elements (a plain scalar multiplier is scale-
+    # invariant and would produce an identical relative error).
+    w2 = torch.randn(256, 256)
+    w2 *= torch.tensor([10.0 ** (j % 3) for j in range(256)])
+    weights = {W1["name"]: torch.randn(256, 256), W2["name"]: w2}
     report = gs.estimate([W1, W2], weights, [2, 3], trunk_layers=40)
+    assert (report["measured"][W2["name"]]["errors"]["2"]
+            > report["measured"][W1["name"]]["errors"]["2"])
     scores = gs.scores_for_rco(report)
     # exactly the rco_recipe --scores shape: {tensor: {type: float}}
     assert set(scores[W1["name"]]) == set(rco.TIER_2) | set(rco.TIER_3)
@@ -179,6 +188,7 @@ def test_validate_aux_policy_any_relaxes():
 # ---------------- CLI ----------------
 
 def test_cli_estimate_and_validate(tmp_path, capsys):
+    import torch
     weights = {W1["name"]: torch.randn(256, 256),
                W2["name"]: torch.randn(256, 256),
                MTP["name"]: torch.randn(256, 256),

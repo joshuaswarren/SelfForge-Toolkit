@@ -22,6 +22,10 @@ Design:
   - Updates run in FP32 inside ``step()``: unscale -> optimizer math ->
     rescale to FP16. Params, grads, and step counts stay in their
     normal dtypes.
+  - Both optimizers override ``load_state_dict`` to keep the saved buffer
+    dtypes (``torch.optim.preserve_state_dtype_on_load``): the default
+    loader would cast the scaled FP16 buffer to the fp32 param dtype,
+    which ``step()`` would then read as unscaled values (1024x step).
 
 The scale is a power of two so rescaling is exact in binary floating
 point — the only rounding is the FP16 storage itself.
@@ -82,6 +86,15 @@ class ScaledSGDMomentum(torch.optim.SGD):
         kwargs.setdefault("fused", False)
         super().__init__(params, *args, **kwargs)
         self.momentum_scale = float(momentum_scale)
+
+    def load_state_dict(self, state_dict) -> None:
+        # Same dtype-is-the-scale-marker contract as ScaledFP16AdamW: the
+        # default Optimizer.load_state_dict casts state tensors to the param
+        # dtype, which would upcast a scaled fp16 momentum buffer to fp32 —
+        # step() would then read it unscaled (1024x step) and re-scale it to
+        # overflow on the way back. Preserve the saved buffer dtypes.
+        with torch.optim.preserve_state_dtype_on_load():
+            super().load_state_dict(state_dict)
 
     @torch.no_grad()
     def step(self, closure=None):  # noqa: D102

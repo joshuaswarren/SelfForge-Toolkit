@@ -68,6 +68,27 @@ def test_leak_anneals_to_zero_over_300_steps():
     assert float(head.leak) == 0.0
 
 
+def test_negative_preactivations_leak_while_annealing():
+    """The leak slope must act on negative dot products, not after a ReLU."""
+    cfg = _cfg()
+    head = QSARoutingHead(cfg)
+    head.set_step(0)
+    with torch.no_grad():
+        head.index_q_proj.weight.fill_(1.0)
+        head.index_k_proj.weight.fill_(-1.0)
+    x = torch.ones(12, cfg.d_model)
+    raw = torch.einsum("thd,bd->thb", head.queries(x), head.block_keys(x))
+    assert (raw < 0).all()  # every head's pre-activation is negative
+    vis = causal_block_mask(12, raw.shape[2], cfg.block_size)
+    expected = torch.nn.functional.leaky_relu(raw, negative_slope=float(head.leak)).sum(dim=1)
+    got = head.scores(x)[vis]
+    assert (got < 0).all()  # a clamp_min(0) before the leak would zero these
+    assert torch.allclose(got, expected[vis])
+    # Annealed to ReLU the same inputs clamp to zero.
+    head.set_step(cfg.anneal_steps)
+    assert torch.count_nonzero(head.scores(x)[vis]) == 0
+
+
 def test_lr_schedule_warmup_then_cosine():
     cfg = _cfg()
     assert lr_at(0, cfg) == cfg.lr / 150

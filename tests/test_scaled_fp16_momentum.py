@@ -143,6 +143,49 @@ def test_state_dict_roundtrip_keeps_fp16():
         assert opt2.state[p]["exp_avg_sq"].dtype == torch.float16
 
 
+def test_sgd_state_dict_reload_keeps_fp16_buffer():
+    model = _linear()
+    opt = ScaledSGDMomentum(model.parameters(), lr=1e-2, momentum=0.9)
+    _step(model, opt, 2, scale=4.0)
+    model2 = _linear(1)
+    opt2 = ScaledSGDMomentum(model2.parameters(), lr=1e-2, momentum=0.9)
+    opt2.load_state_dict(opt.state_dict())
+    for p in model2.parameters():
+        buf = opt2.state[p]["momentum_buffer"]
+        assert buf.dtype == torch.float16
+        assert torch.isfinite(buf).all()
+
+
+def test_sgd_reload_then_step_matches_uninterrupted_run():
+    """A reloaded scaled-FP16 SGD must step like the uninterrupted run.
+
+    If load_state_dict upcasts the 1024x-scaled fp16 buffer to fp32, step()
+    reads it unscaled (1024x step) and rescales it into fp16 overflow.
+    """
+    torch.manual_seed(4)
+    model = _linear(4)
+    opt = ScaledSGDMomentum(model.parameters(), lr=1e-2, momentum=0.9)
+    _step(model, opt, 3, scale=4.0)
+
+    model2 = _linear(4)
+    model2.load_state_dict(model.state_dict())
+    opt2 = ScaledSGDMomentum(model2.parameters(), lr=1e-2, momentum=0.9)
+    opt2.load_state_dict(opt.state_dict())
+
+    for _ in range(3):
+        x = torch.randn(2, 8) * 4.0
+        for m, o in ((model, opt), (model2, opt2)):
+            loss = m(x).pow(2).mean()
+            o.zero_grad(set_to_none=True)
+            loss.backward()
+            o.step()
+    for p_ref, p_new in zip(model.parameters(), model2.parameters()):
+        assert torch.isfinite(p_new).all()
+        assert torch.allclose(p_ref, p_new, rtol=1e-5, atol=1e-6)
+    for p in model2.parameters():
+        assert opt2.state[p]["momentum_buffer"].dtype == torch.float16
+
+
 def test_zero_scale_rejected():
     try:
         ScaledFP16AdamW(_linear().parameters(), momentum_scale=0.0)

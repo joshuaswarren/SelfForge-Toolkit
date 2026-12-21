@@ -115,7 +115,9 @@ class QSARoutingHead(nn.Module):
         """[T, n_blk] routing scores; causally invisible blocks get -inf."""
         q = self.queries(x)
         k = self.block_keys(x)
-        s = torch.einsum("thd,bd->thb", q, k).clamp_min(0.0)
+        # LeakyReLU straight on the raw dot products: clamping to >= 0 first
+        # would make the annealing leak slope a no-op (dead-ReLU for all steps).
+        s = torch.einsum("thd,bd->thb", q, k)
         s = torch.nn.functional.leaky_relu(s, negative_slope=float(self.leak))
         s = s.sum(dim=1)
         mask = causal_block_mask(x.shape[0], k.shape[0], self.cfg.block_size, device=x.device)

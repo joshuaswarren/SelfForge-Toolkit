@@ -1,0 +1,95 @@
+"""Leak-free surface-feature logistic baseline for critic evals (Workbook #240)."""
+from __future__ import annotations
+
+import json
+import random
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+
+import critic_baseline_check as cb  # noqa: E402
+
+
+def test_surface_features_use_only_the_text():
+    f = cb.surface_features("```py\nx = 1\n```\nWhat?")
+    assert f["code_fence"] == 1.0
+    assert f["question_marks"] == 1.0
+    assert f["char_len"] == len("```py\nx = 1\n```\nWhat?")
+    assert set(f) == set(cb.FEATURE_NAMES)  # fixed map — nothing label-shaped
+
+
+def test_logistic_learns_a_separable_signal():
+    rng = random.Random(0)
+    X = [[float(rng.random() > 0.5), rng.random()] for _ in range(60)]
+    y = [int(row[0] > 0.5) for row in X]
+    # names must align with FEATURE_NAMES length — pad to the real arity
+    X = [row + [0.0] * (len(cb.FEATURE_NAMES) - 2) for row in X]
+    w, b, mean, std = cb.fit_logistic(X, y, epochs=300, lr=0.5)
+    preds = []
+    for row in X:
+        xs = [(row[j] - mean[j]) / std[j] for j in range(len(row))]
+        z = sum(wj * xj for wj, xj in zip(w, xs)) + b
+        preds.append(1.0 / (1.0 + pow(2.718281828, -z)))
+    assert cb.accuracy(preds, y) > 0.9
+
+
+def test_auc_perfect_random_and_undefined():
+    assert cb.auc([0.9, 0.8, 0.1, 0.2], [1, 1, 0, 0]) == 1.0
+    assert cb.auc([0.1, 0.9, 0.8, 0.2], [1, 1, 0, 0]) == 0.5
+    assert cb.auc([0.5, 0.6], [1, 1]) is None  # single class
+
+
+def _surface_correlated_rows(n=80, seed=0):
+    """Labels correlated with a surface feature (long text = solved) so the
+    baseline should score well; the leak-free check is that this bar exists."""
+    rng = random.Random(seed)
+    rows = []
+    for i in range(n):
+        label = i % 2
+        text = ("x " * (200 if label else 5)) + f"row{i}"
+        rows.append({"text": text, "label": label})
+    rng.shuffle(rows)
+    return rows
+
+
+def test_baseline_catches_surface_correlated_labels():
+    rep = cb.evaluate(_surface_correlated_rows(), folds=4)
+    assert rep["baseline"]["auc"] is not None
+    assert rep["baseline"]["auc"] > 0.95  # the trivial model sees the leak
+
+
+def test_learned_score_margin_verdicts():
+    rows = _surface_correlated_rows(40)
+    for r in rows:  # a learned score no better than the surface leak
+        r["critic_score"] = 1.0 if len(r["text"]) > 100 else 0.0
+    rep = cb.evaluate(rows, folds=4, min_margin=0.01)
+    assert rep["learned"]["auc"] == 1.0
+    # both saturate — no margin, so the critic FAILS the bar
+    assert rep["verdict"] == "fails_baseline"
+
+
+def test_baseline_only_report_when_no_score_field():
+    rep = cb.evaluate(_surface_correlated_rows(30), folds=3)
+    assert rep["verdict"] == "baseline_only"
+    assert "learned" not in rep
+
+
+def test_evaluate_rejects_missing_fields_and_tiny_input():
+    with pytest.raises(ValueError):
+        cb.evaluate([{"text": "only"}])
+    with pytest.raises(ValueError):
+        cb.evaluate([{"text": "a", "label": 1}])
+
+
+def test_cli_exit_codes(tmp_path):
+    rows = _surface_correlated_rows(30)
+    p = tmp_path / "rows.jsonl"
+    p.write_text("\n".join(json.dumps(r) for r in rows))
+    assert cb.main(["--input", str(p)]) == 0            # baseline_only
+    for r in rows:
+        r["critic_score"] = 0.5                        # flat score = no margin
+    p.write_text("\n".join(json.dumps(r) for r in rows))
+    assert cb.main(["--input", str(p), "--min-margin", "0.05"]) == 1

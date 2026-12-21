@@ -78,11 +78,13 @@ def test_validate_result_row_enforces_solve_accounting():
     good2 = {"task_id": "v5-pub-002", "verdict": "fail", "wall_s": 0.0}
     assert hf.validate_result_row(good2) == []
 
-    # #239: receipts for held-out and confirm-split tasks are legal —
-    # TASK_ID_RE accepts all three splits; only the task-row schema
-    # restricts to v5-pub-*.
+    # Receipts may name any v5 namespace — holdout and private-confirm runs
+    # produce result rows too; the pub-only firewall lives on task rows.
     assert hf.validate_result_row({"task_id": "v5-cfm-001", "solved": True}) == []
+    assert hf.validate_result_row({"task_id": "v5-hld-007", "verdict": "pass"}) == []
     assert hf.validate_result_row({"task_id": "v5-hld-042", "verdict": "fail"}) == []
+    # ...but an unknown namespace is still rejected.
+    assert hf.validate_result_row({"task_id": "v5-zzz-001", "solved": True})
     assert hf.validate_result_row({"task_id": "v5-pub-001"})          # no outcome
     assert hf.validate_result_row({"task_id": "v5-pub-001", "solved": "yes"})
     assert hf.validate_result_row({"task_id": "v5-pub-001", "solved": True,

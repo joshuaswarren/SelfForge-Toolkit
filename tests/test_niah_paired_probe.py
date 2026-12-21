@@ -133,3 +133,8 @@ def test_emit_prompts_cli(tmp_path):
 def test_endpoint_required_without_emit():
     with pytest.raises(SystemExit):
         np_.main(["--cases", "1"])
+
+
+def test_build_case_rejects_out_of_range_depth():
+    with pytest.raises(ValueError):
+        np_.build_case("n0001", n_fillers=4, depth=1.5, seed=0)

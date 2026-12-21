@@ -180,14 +180,19 @@ def confirm_decision(
     if min_pass and not floor_ok:
         reasons.append(f"candidate passed {cand_pass}/{n} < floor {min_pass}")
     significant = p <= alpha
+    direction_ok = b > c
     if not significant:
         reasons.append(f"McNemar p={p:.4g} > alpha {alpha} "
                        f"(b={b} cand-only, c={c} base-only discordants)")
+    elif not direction_ok:
+        reasons.append(f"McNemar direction wrong: b={b} cand-only <= c={c} "
+                       "base-only discordants — a significant loss never promotes")
     return {
-        "ok": coverage_ok and floor_ok and significant,
+        "ok": coverage_ok and floor_ok and significant and direction_ok,
         "coverage_ok": coverage_ok,
         "floor_ok": floor_ok,
         "significant": significant,
+        "direction_ok": direction_ok,
         "n_paired": n,
         "unpaired": unpaired,
         "expect_n": expect_n or None,

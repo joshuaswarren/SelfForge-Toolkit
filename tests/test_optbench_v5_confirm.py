@@ -80,6 +80,18 @@ def test_decision_fails_on_coverage_gap():
     assert d["n_paired"] == 105 and d["unpaired"] == 10
 
 
+def test_decision_fails_on_significant_regression():
+    """Batch-64 repro: floor met but significantly LOSING to baseline
+    (b=0 cand-only, c=11 base-only) must never promote."""
+    cand = rows([(f"t{i}", i < 99) for i in range(110)])
+    base = rows([(f"t{i}", True) for i in range(110)])
+    d = oc.confirm_decision(cand, base, "task_id", expect_n=110, min_pass=99)
+    assert (d["b_cand_only"], d["c_base_only"]) == (0, 11)
+    assert d["significant"]  # the loss IS statistically significant
+    assert not d["ok"] and not d["direction_ok"]
+    assert any("direction" in r for r in d["reasons"])
+
+
 def test_decision_fails_without_significance():
     # identical outcomes -> zero discordants -> p == 1.0, a tie never promotes
     cand = rows([(f"t{i}", True) for i in range(110)])

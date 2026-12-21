@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sys
+from types import SimpleNamespace
 from pathlib import Path
 
 import pytest
@@ -159,3 +160,24 @@ def test_probe_runner_maps_failures():
         return P()
     with pytest.raises(RuntimeError, match="exit 3"):
         qhg.nvidia_smi_probe(runner=nonzero)
+
+
+def _smi_runner(stdout="", returncode=0, stderr=""):
+    def run(cmd, **kw):
+        return SimpleNamespace(stdout=stdout, stderr=stderr,
+                               returncode=returncode)
+    return run
+
+
+def test_gpu_names_queries_live_driver():
+    names = qhg.gpu_names(runner=_smi_runner(
+        "NVIDIA GB10\nNVIDIA GeForce RTX 5090\n"))
+    assert names == ["NVIDIA GB10", "NVIDIA GeForce RTX 5090"]
+
+
+def test_gpu_names_unknown_without_driver():
+    def no_smi(cmd, **kw):
+        raise FileNotFoundError("nvidia-smi")
+    assert qhg.gpu_names(runner=no_smi) == ["unknown"]
+    assert qhg.gpu_names(runner=_smi_runner(returncode=9)) == ["unknown"]
+    assert qhg.gpu_names(runner=_smi_runner("")) == ["unknown"]

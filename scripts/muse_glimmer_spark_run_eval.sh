@@ -32,8 +32,9 @@ if ! curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
   [[ -n "$pid" ]] && kill "$pid" || true
   sleep 2
   # Text-only eval: mmproj needs newer llama.cpp muse-glimmer projector support.
-  nohup "$LLAMA" -m "$GGUF" -c 16384 --parallel 1 -ngl 999 -fa on --jinja \
-    --reasoning off --reasoning-budget 0 --host 127.0.0.1 --port "$PORT" --alias "$ALIAS" \
+  # Exact launch flags are stamped into the eval summary (eval integrity).
+  SERVER_FLAGS="-m $GGUF -c 16384 --parallel 1 -ngl 999 -fa on --jinja --reasoning off --reasoning-budget 0 --host 127.0.0.1 --port $PORT --alias $ALIAS"
+  nohup "$LLAMA" $SERVER_FLAGS \
     >"$RECEIPTS/llama-server-$PORT.log" 2>&1 &
   echo $! >"$RECEIPTS/llama-server-$PORT.pid"
   for _ in $(seq 1 120); do
@@ -53,6 +54,7 @@ python3 "$TOOLKIT/scripts/muse_glimmer_base_candidate_eval.py" \
 
 python3 "$TOOLKIT/scripts/muse_glimmer_optbench_v4_endpoint.py" \
   --v4p "$V4P" --endpoint "$EP" --model "$ALIAS" --device cuda \
+  --llama-server-flags "${SERVER_FLAGS:-}" \
   --out "$RECEIPTS/muse-glimmer-optbench-v4.jsonl" \
   | tee "$RECEIPTS/muse-glimmer-optbench-v4.log"
 

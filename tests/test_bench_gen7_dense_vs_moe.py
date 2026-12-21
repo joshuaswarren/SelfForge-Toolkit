@@ -535,3 +535,58 @@ def test_main_tco_rows_none_when_rate_unmeasured(monkeypatch, tmp_path):
     assert row["tokens_per_dollar"] is None
     assert row["vs"]["h100_sxm"]["effective_cluster_cost_multiplier"] is None
     assert rc == 2  # no measured cells -> nonzero like before
+
+
+def test_mcnemar_exact_p_known_values():
+    assert h2h.mcnemar_exact_p(0, 0) == 1.0
+    # n=3, all discordant one way: 2 * C(3,0) / 8 = 0.25
+    assert h2h.mcnemar_exact_p(3, 0) == pytest.approx(0.25)
+    # n=10, 9 vs 1: 2 * (C(10,0)+C(10,1)) / 1024 = 0.021484...
+    assert h2h.mcnemar_exact_p(9, 1) == pytest.approx(0.021484375)
+    # symmetric discordance is fully consistent with the null
+    assert h2h.mcnemar_exact_p(5, 5) == 1.0
+
+
+def test_load_task_outcomes_reads_rows_and_skips_torn_tail(tmp_path):
+    p = tmp_path / "runs.jsonl"
+    p.write_text(
+        json.dumps({"task_id": "t1", "solved": True}) + "\n"
+        + json.dumps({"task_id": "t2", "solved": False}) + "\n"
+        + '{"task_id": "t3", "solved": tr' + "\n")  # torn write
+    assert h2h.load_task_outcomes(p) == {"t1": True, "t2": False}
+    assert h2h.load_task_outcomes(tmp_path / "missing.jsonl") == {}
+
+
+def test_matched_task_comparison_flips_and_mcnemar():
+    dense = {"t1": True, "t2": True, "t3": False, "t4": True}
+    moe = {"t1": True, "t2": False, "t3": True, "t4": False, "t5": True}
+    mt = h2h.matched_task_comparison(dense, moe, a_label="dense",
+                                     b_label="moe")
+    assert mt["paired_tasks"] == 4  # t5 absent on dense side is unpaired
+    assert mt["both_solved"] == 1 and mt["both_failed"] == 0
+    assert mt["a_only"] == 2 and mt["b_only"] == 1
+    assert mt["mcnemar_p_exact"] == pytest.approx(1.0)  # n=3, 2v1: 2*4/8
+    dirs = {f["task_id"]: f["direction"] for f in mt["flips"]}
+    assert dirs == {"t2": "dense_only", "t3": "moe_only", "t4": "dense_only"}
+    assert h2h.matched_task_comparison({}, {"t1": True}) is None
+    assert h2h.matched_task_comparison({"t1": True}, {"t9": True}) is None
+
+
+def test_render_markdown_matched_section():
+    measured = {k: {"status": "measured", "value": 50, "of": 50}
+                for k, _, _ in h2h.METRICS}
+    matched = {
+        "paired_tasks": 10, "both_solved": 6, "both_failed": 2,
+        "a_only": 2, "b_only": 0, "mcnemar_p_exact": 0.5,
+        "flips": [{"task_id": "t2", "direction": "dense_only"}],
+    }
+    report = h2h.build_report(dict(measured), dict(measured), _args(),
+                              optbench_matched=matched)
+    md = h2h.render_markdown(report)
+    assert "Matched per-task comparison" in md
+    assert "McNemar p = 0.5" in md
+    assert "flip `t2`: Dense only" in md
+    # absent matched block renders no section
+    report = h2h.build_report(dict(measured), dict(measured), _args())
+    assert "McNemar" not in h2h.render_markdown(report)
+    assert report["optbench_matched"] is None

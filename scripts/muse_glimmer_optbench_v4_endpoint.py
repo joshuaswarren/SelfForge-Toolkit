@@ -14,19 +14,39 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import quiet_host_gate as qhg  # noqa: E402
 import token_accounting as ta  # noqa: E402
 
 
+def server_props(endpoint: str, timeout: float = 5.0) -> dict | None:
+    """llama-server's own /props (default_generation_settings, build_info,
+    total_slots) — the serving host's reported truth. None when the
+    endpoint does not answer, so remote or non-llama servers never
+    fabricate a flags record."""
+    base = endpoint.rstrip("/")
+    if base.endswith("/v1"):
+        base = base[: -len("/v1")]
+    try:
+        with urllib.request.urlopen(base + "/props", timeout=timeout) as r:
+            props = json.loads(r.read())
+        return props if isinstance(props, dict) else None
+    except Exception:
+        return None
+
+
 def chat_with_usage(
-    endpoint: str, model: str, messages: list, max_tokens: int = 2048
+    endpoint: str, model: str, messages: list, max_tokens: int = 2048,
+    sampling: dict | None = None,
 ) -> tuple[str, ta.TokenSample, float]:
     """OpenAI chat returning (text, TokenSample, gen_s)."""
-    body = json.dumps({
+    request = {
         "model": model,
         "messages": messages,
         "temperature": 0.2,
         "max_tokens": max_tokens,
-    }).encode()
+    }
+    request.update(sampling or {})
+    body = json.dumps(request).encode()
     req = urllib.request.Request(
         endpoint.rstrip("/") + "/chat/completions",
         data=body,
@@ -82,6 +102,13 @@ def main() -> int:
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--tasks", type=int, default=0)
     ap.add_argument("--turns", type=int, default=1)
+    ap.add_argument("--temperature", type=float, default=0.2)
+    ap.add_argument("--top-p", type=float, default=None)
+    ap.add_argument("--reasoning-effort", default=None)
+    ap.add_argument("--gpu-name", default="",
+                    help="serving GPU name; live nvidia-smi probe when unset")
+    ap.add_argument("--llama-server-flags", default="",
+                    help="exact llama-server launch flags, stamped into the summary")
     args = ap.parse_args()
     sys.path.insert(0, str(args.v4p))
     from kernel_verifier import verify_kernel  # noqa: E402
@@ -91,6 +118,12 @@ def main() -> int:
     tasks = load_tasks_v4()
     if args.tasks:
         tasks = tasks[: args.tasks]
+
+    sampling = {"temperature": args.temperature}
+    if args.top_p is not None:
+        sampling["top_p"] = args.top_p
+    if args.reasoning_effort is not None:
+        sampling["reasoning_effort"] = args.reasoning_effort
 
     passed = gpu_wins = failed = 0
     token_records: list[ta.TaskTokenRecord] = []
@@ -107,7 +140,8 @@ def main() -> int:
             turns_used = 0
             for turn in range(args.turns):
                 turns_used = turn + 1
-                body, sample, turn_gen_s = chat_with_usage(args.endpoint, args.model, messages)
+                body, sample, turn_gen_s = chat_with_usage(
+                    args.endpoint, args.model, messages, sampling=sampling)
                 p_toks += sample.prompt_tokens
                 c_toks += sample.completion_tokens
                 r_toks += sample.reasoning_tokens
@@ -167,10 +201,22 @@ def main() -> int:
                 flush=True,
             )
     tokens_summary = ta.aggregate_tokens_to_solve(token_records)
+    gpu_names = [args.gpu_name] if args.gpu_name else qhg.gpu_names()
     summary = {
         "schema": "muse-glimmer-optbench-v4/1",
         "endpoint": args.endpoint,
         "model": args.model,
+        "environment": {
+            "gpu_names": gpu_names,
+            "llama_server_flags": args.llama_server_flags or None,
+            "server_props": server_props(args.endpoint),
+            "request_payload": {
+                **sampling,
+                "max_tokens": 2048,
+                "top_p": sampling.get("top_p"),
+                "reasoning_effort": sampling.get("reasoning_effort"),
+            },
+        },
         "tasks": len(tasks),
         "parity_pass": passed,
         "gpu_wins": gpu_wins,

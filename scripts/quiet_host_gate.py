@@ -137,6 +137,20 @@ def nvidia_smi_probe(runner=subprocess.run) -> list[GpuSample]:
     return samples
 
 
+def gpu_names(runner=subprocess.run) -> list[str]:
+    """Live GPU names via nvidia-smi, 'unknown' when the driver is absent.
+    Eval receipts stamp the real device — never a hardcoded model string."""
+    cmd = ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"]
+    try:
+        p = runner(cmd, capture_output=True, text=True, timeout=10)
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return ["unknown"]
+    if p.returncode != 0:
+        return ["unknown"]
+    names = [ln.strip() for ln in p.stdout.splitlines() if ln.strip()]
+    return names or ["unknown"]
+
+
 def preflight(probe_fn: ProbeFn = nvidia_smi_probe, *,
               min_free_vram_gib: float = DEFAULT_MIN_FREE_VRAM_GIB,
               max_util_pct: float = DEFAULT_MAX_GPU_UTIL_PCT) -> dict:

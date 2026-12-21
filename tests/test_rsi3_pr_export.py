@@ -247,3 +247,94 @@ def test_validate_dir_fails_closed_on_invalid_and_empty(tmp_path):
     exp.export_candidates(out, staging_dirs=[staged])
     report = exp.validate_dir(out)
     assert report["ok"] is True and report["counts"] == {"valid": 1, "invalid": 0}
+
+
+def test_failed_validation_leaves_no_bundle_dir(tmp_path):
+    """_export_one used to write out/<candidate_id>/ before validation and never
+    clean up on failure, so a mixed queue left invalid bundle dirs behind and
+    validate_dir failed on the whole export."""
+    rows = [
+        _queue_row(candidate_id="rsi3-good"),
+        _queue_row(candidate_id="rsi3-bad", parity_pass=False),  # fails parity gate
+    ]
+    queue = _write_jsonl(tmp_path / "q.jsonl", rows)
+    out = tmp_path / "out"
+    manifest = exp.export_candidates(out, queue_paths=[queue])
+    assert manifest["counts"] == {"exported": 1, "skipped": 1}
+    assert manifest["skipped"][0]["reason"] == "validation_failed"
+    assert "parity_bit_exact" in manifest["skipped"][0]["failures"]
+    assert (out / "rsi3-good").is_dir()
+    assert not (out / "rsi3-bad").exists()
+    # no leftover staging dirs — only the published bundle + export manifest
+    assert sorted(p.name for p in out.iterdir()) == ["export-manifest.json", "rsi3-good"]
+    report = exp.validate_dir(out)
+    assert report["ok"] is True and report["counts"] == {"valid": 1, "invalid": 0}
+
+    # staged-path failure (tampered staged receipt) is cleaned the same way
+    staged = _stage_dir(tmp_path, [_vk_row()])
+    rec_path = next((staged / "receipts").glob("*.json"))
+    rec = json.loads(rec_path.read_text())
+    rec["parity"]["ok"] = False
+    rec_path.write_text(json.dumps(rec))
+    out2 = tmp_path / "out2"
+    manifest2 = exp.export_candidates(out2, staging_dirs=[staged])
+    assert manifest2["counts"] == {"exported": 0, "skipped": 1}
+    assert manifest2["skipped"][0]["reason"] == "validation_failed"
+    assert sorted(p.name for p in out2.iterdir()) == ["export-manifest.json"]
+
+
+def test_bool_values_do_not_bypass_int_validation(tmp_path):
+    """bool is a subclass of int: `abba_rounds: true` laundered through
+    int(True) -> 1 and `max_err: false` satisfied `!= 0` via False == 0."""
+    # queue path: True used to reach the receipt as int() -> 1
+    row = _queue_row(candidate_id="rsi3-bool", abba_rounds=True,
+                     parity_pass=True, max_abs_err=False)
+    queue = _write_jsonl(tmp_path / "q.jsonl", [row])
+    out = tmp_path / "out"
+    manifest = exp.export_candidates(out, queue_paths=[queue])
+    assert manifest["counts"] == {"exported": 0, "skipped": 1}
+    skip = manifest["skipped"][0]
+    assert skip["reason"] == "validation_failed"
+    assert "abba_rounds" in skip["failures"]
+    assert "parity_bit_exact" in skip["failures"]
+    assert not (out / "rsi3-bool").exists()
+
+    # staged/crafted receipt carrying raw bools must fail the same checks
+    staged = _stage_dir(tmp_path, [_vk_row()])
+    out2 = tmp_path / "ok"
+    exp.export_candidates(out2, staging_dirs=[staged])
+    bundle = next(p for p in out2.iterdir() if p.is_dir())
+    rec = json.loads((bundle / "receipt.json").read_text())
+    rec["abba"]["rounds"] = True
+    (bundle / "receipt.json").write_text(json.dumps(rec))
+    assert "abba_rounds" in exp.validate_bundle(bundle)["failures"]
+    rec["abba"]["rounds"] = 4
+    rec["parity"]["max_err"] = False
+    (bundle / "receipt.json").write_text(json.dumps(rec))
+    assert "parity_bit_exact" in exp.validate_bundle(bundle)["failures"]
+
+
+def test_unsafe_candidate_id_rejected_before_path_join(tmp_path):
+    """candidate_id lands in out/<candidate_id> unchecked — crafted queue rows
+    could traverse out of the export root."""
+    bad_ids = ["../evil", "..\\evil", "/abs/evil", "nested/dir", ".."]
+    rows = [_queue_row(candidate_id=cid) for cid in bad_ids]
+    queue = _write_jsonl(tmp_path / "q.jsonl", rows)
+    out = tmp_path / "out"
+    manifest = exp.export_candidates(out, queue_paths=[queue])
+    assert manifest["counts"]["exported"] == 0
+    assert len(manifest["skipped"]) == len(bad_ids)
+    assert all(s["reason"] == "unsafe_candidate_id" for s in manifest["skipped"])
+    # nothing escaped or nested under the export root
+    assert not (tmp_path / "evil").exists()
+    assert [p.name for p in out.iterdir()] == ["export-manifest.json"]
+
+    # _export_one refuses unsafe ids directly as a second line of defense
+    raised = False
+    try:
+        exp._export_one(out, "../evil", {}, payload_text="x",
+                        payload_name="patch.diff", target={}, trace_id=None)
+    except ValueError:
+        raised = True
+    assert raised
+    assert not (tmp_path / "evil").exists()

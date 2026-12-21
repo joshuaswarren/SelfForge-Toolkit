@@ -35,8 +35,11 @@ from __future__ import annotations
 import argparse
 import difflib
 import json
+import os
 import re
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +59,15 @@ KNOWN_ENGINES: frozenset[str] = frozenset(
 
 _BACKEND_SUFFIX = {"vulkan": "comp", "metal": "metal", "cuda": "cu"}
 _KIND_BACKEND = {"vulkan": "vulkan", "metal": "metal", "cuda": "cuda", "triton": "cuda"}
+
+# A candidate_id becomes <out>/<candidate_id>: only single-segment names.
+# Leading alnum rejects ".", "..", and dotfiles; no '/' or '\' anywhere, so
+# a crafted queue row or staged receipt cannot traverse out of the export root.
+_SAFE_CANDIDATE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+
+
+def _safe_candidate_id(candidate_id: str) -> bool:
+    return _SAFE_CANDIDATE_ID.fullmatch(candidate_id) is not None
 
 
 def _backend_of(candidate: dict[str, Any]) -> str:
@@ -137,11 +149,18 @@ def validate_bundle(bundle_dir: Path) -> dict[str, Any]:
         elif not cand_ms < base_ms:
             failures.append("abba_win_direction")
         rounds = abba.get("rounds")
-        if not isinstance(rounds, int) or rounds < 1:
+        # bool is a subclass of int — `rounds: true` would satisfy the raw
+        # isinstance check and `True >= 1` would pass; reject it explicitly.
+        if not isinstance(rounds, int) or isinstance(rounds, bool) or rounds < 1:
             failures.append("abba_rounds")
         parity = receipt.get("parity") if isinstance(receipt.get("parity"), dict) else {}
         max_err = parity.get("max_err")
-        if parity.get("ok") is not True or (max_err is not None and max_err != 0):
+        if parity.get("ok") is not True or (
+            max_err is not None
+            and (isinstance(max_err, bool)
+                 or not isinstance(max_err, (int, float))
+                 or max_err != 0)
+        ):
             failures.append("parity_bit_exact")
         speedup = _speedup(receipt)
         if medians_ok and speedup is not None and base_ms and cand_ms:
@@ -209,7 +228,9 @@ def _receipt_from_queue_row(row: dict[str, Any]) -> dict[str, Any]:
                               "repo": row.get("target_repo"),
                               "artifact": row.get("target_shader"),
                               "harness": row.get("verification_mode") or "trace_abba_verified"},
-        "abba": {"rounds": int(row.get("abba_rounds") or 0),
+        # Verbatim, un-coerced: validate_bundle applies the int (non-bool)
+        # contract so `abba_rounds: true` cannot launder through int() as 1.
+        "abba": {"rounds": row.get("abba_rounds"),
                  "baseline_median_ms": row.get("baseline_median_ms"),
                  "candidate_median_ms": row.get("cand_median_ms"),
                  "eager_median_ms": row.get("eager_median_ms"),
@@ -320,17 +341,34 @@ def _export_one(
         "provenance": dict(receipt.get("provenance") or {}),
         "runs_executed": 0,
     }
-    bundle = out_dir / candidate_id
-    _stager._write_atomic(bundle / payload_name, payload_text)
-    _stager._write_atomic(bundle / "receipt.json", receipt_text)
-    _stager._write_atomic(bundle / "pr_body.md", _pr_body(candidate_id, manifest, receipt))
-    _stager._write_atomic(bundle / "manifest.json",
-                          json.dumps(manifest, indent=2, sort_keys=True) + "\n")
-    validation = validate_bundle(bundle)
-    manifest["validation"] = validation
-    _stager._write_atomic(bundle / "manifest.json",
-                          json.dumps(manifest, indent=2, sort_keys=True) + "\n")
-    return manifest
+    if not _safe_candidate_id(candidate_id):
+        raise ValueError(f"unsafe candidate_id rejected for bundle path: {candidate_id!r}")
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # Build + validate in a private temp dir under out_dir and publish by
+    # rename only when the bundle passes: a failed candidate must never leave
+    # an invalid bundle dir behind for validate_dir to trip over.
+    staging = Path(tempfile.mkdtemp(prefix=".exporting-", dir=out_dir))
+    try:
+        _stager._write_atomic(staging / payload_name, payload_text)
+        _stager._write_atomic(staging / "receipt.json", receipt_text)
+        _stager._write_atomic(staging / "pr_body.md", _pr_body(candidate_id, manifest, receipt))
+        _stager._write_atomic(staging / "manifest.json",
+                              json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+        validation = validate_bundle(staging)
+        manifest["validation"] = validation
+        _stager._write_atomic(staging / "manifest.json",
+                              json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+        if validation["ok"]:
+            bundle = out_dir / candidate_id
+            if bundle.exists():
+                shutil.rmtree(bundle)
+            os.replace(staging, bundle)
+            staging = None  # renamed into place — nothing left to clean
+        return manifest
+    finally:
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
 
 
 def export_candidates(
@@ -353,6 +391,10 @@ def export_candidates(
             continue
         receipt = _receipt_from_queue_row(row)
         candidate_id = _candidate_id(row, receipt)
+        if not _safe_candidate_id(candidate_id):
+            skipped.append({"source": source, "candidate_id": candidate_id,
+                            "reason": "unsafe_candidate_id"})
+            continue
         if candidate_id in seen:
             skipped.append({"source": source, "candidate_id": candidate_id, "reason": "duplicate"})
             continue
@@ -406,6 +448,10 @@ def export_candidates(
                                 "reason": "receipt_unreadable"})
                 continue
             candidate_id = _candidate_id({}, receipt)
+            if not _safe_candidate_id(candidate_id):
+                skipped.append({"source": str(staging_dir), "candidate_id": candidate_id,
+                                "reason": "unsafe_candidate_id"})
+                continue
             if candidate_id in seen:
                 skipped.append({"source": str(staging_dir), "candidate_id": candidate_id,
                                 "reason": "duplicate"})
@@ -468,7 +514,10 @@ def validate_dir(out_dir: Path) -> dict[str, Any]:
     results: list[dict[str, Any]] = []
     children = sorted(out_dir.iterdir()) if out_dir.is_dir() else []
     for child in children:
-        if child.is_dir() and (child / "manifest.json").exists():
+        # Hidden dirs are _export_one's private staging dirs — a crash-leftover
+        # there is not a bundle and must not be validated (or counted).
+        if child.is_dir() and not child.name.startswith(".") \
+                and (child / "manifest.json").exists():
             res = validate_bundle(child)
             results.append({"bundle": child.name, **res})
     return {"dir": str(out_dir), "bundles": results,

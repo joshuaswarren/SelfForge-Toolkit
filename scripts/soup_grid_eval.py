@@ -32,6 +32,14 @@ Gate semantics match ``adapter_soup_lab.evaluate_promotion_gate``: a candidate
 is ELIGIBLE only when it strictly beats the incumbent on the primary metric
 AND regresses on zero guard metrics against incumbent (and SFT when given).
 
+Every report row carries two unified accounting columns (#15595/#15800):
+``tok/solved`` is ``total_tokens`` over solved tasks from the merged
+``total_tokens_to_solve`` block, and ``TCO x`` is the SemiAnalysis-style
+throughput-per-dollar multiplier versus the incumbent (``tco_multiplier``) —
+tok/s per machine-hour cost, normalized so baseline is 1.0. A metrics row may
+carry ``cost_per_h`` (USD/machine-hour); absent it, the incumbent's cost is
+assumed, making the multiplier a pure throughput ratio on equal hardware.
+
 Usage:
     python3 scripts/soup_grid_eval.py \
         --grid-dir /tmp/gen7-soup-grid \
@@ -316,6 +324,44 @@ def evaluate_adapter(
     }
 
 
+def _pos_finite(v: Any) -> float | None:
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0:
+        return float(v)
+    return None
+
+
+def tco_multiplier(metrics: Mapping[str, Any],
+                   incumbent: Mapping[str, Any]) -> float | None:
+    """SemiAnalysis-style throughput-per-dollar multiplier vs the incumbent.
+
+    ``tok_per_s`` per ``cost_per_h`` (USD/machine-hour), normalized so the
+    incumbent is 1.0: >1.0 means more useful tokens per dollar, <1.0 fewer.
+    A missing ``cost_per_h`` inherits the incumbent's — equal hardware turns
+    the multiplier into a pure throughput ratio. Missing/invalid throughput
+    yields ``None`` and renders ``--``.
+    """
+    cand_tps = _pos_finite(metrics.get("tok_per_s"))
+    inc_tps = _pos_finite(incumbent.get("tok_per_s"))
+    if cand_tps is None or inc_tps is None:
+        return None
+    inc_cost = _pos_finite(incumbent.get("cost_per_h")) or 1.0
+    cand_cost = _pos_finite(metrics.get("cost_per_h")) or inc_cost
+    return round((cand_tps / cand_cost) / (inc_tps / inc_cost), 4)
+
+
+def tokens_per_solved(metrics: Mapping[str, Any]) -> float | None:
+    """Unified total-tokens-per-solved-task from a merged token block."""
+    tts = metrics.get("total_tokens_to_solve")
+    if not isinstance(tts, Mapping):
+        return None
+    v = _pos_finite(tts.get("tokens_per_solved_task"))
+    if v is not None:
+        return v
+    total = _pos_finite(tts.get("total_tokens"))
+    solved = _pos_finite(tts.get("solved"))
+    return round(total / solved, 1) if total and solved else None
+
+
 def run_grid_eval(
     adapters: Sequence[Mapping[str, Any]],
     leg_cmds: Mapping[str, str],
@@ -348,6 +394,7 @@ def run_grid_eval(
                 row["gate"] = {"eligible": False, "verdict": "INCOMPLETE",
                                "reason": str(exc)}
         gate = row["gate"]
+        row["metrics"]["tco_multiplier"] = tco_multiplier(row["metrics"], incumbent)
         if gate["eligible"] and (best is None or gate["primary_gain"] > best["gate"]["primary_gain"]):
             best = row
         rows.append(row)
@@ -393,14 +440,19 @@ def render_grid_markdown(report: Mapping[str, Any]) -> str:
     p_name = report["primary_metric"]["name"]
     guards = list(report["guard_metrics"].keys())
     cols = ["Adapter", "Method", p_name, *guards,
-            "Tokens to Solve", "Wall s", "tok/s", "Verdict"]
+            "Tokens to Solve", "tok/solved", "Wall s", "tok/s", "TCO x", "Verdict"]
 
     def _row(name: str, method: str, m: Mapping[str, Any], verdict: str) -> str:
         tts = m.get("total_tokens_to_solve")
+        tco = m.get("tco_multiplier")
+        if tco is None and name == "(incumbent)":
+            tco = tco_multiplier(m, m)
         cells = [name, method, _fmt(m.get(p_name)),
                  *(_fmt(m.get(g)) for g in guards),
                  ta.format_tokens_to_solve(tts) if isinstance(tts, Mapping) else _fmt(tts),
-                 _fmt(m.get("wall_clock_s")), _fmt(m.get("tok_per_s")), verdict]
+                 _fmt(tokens_per_solved(m)),
+                 _fmt(m.get("wall_clock_s")), _fmt(m.get("tok_per_s")),
+                 _fmt(tco), verdict]
         return "| " + " | ".join(cells) + " |"
 
     lines = [

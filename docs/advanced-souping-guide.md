@@ -39,3 +39,20 @@ python3 scripts/adapter_soup_lab.py \
 ```
 
 A candidate promotes (`decision == "PROMOTE"`) **only** when it strictly beats the prior flagship incumbent on the primary metric (`optbench_v4` or `optbench_v5`) AND has zero regressions against both the incumbent and the SFT anchor on every guard metric (`python_bpb`, `coding_canary`, etc.). Otherwise the CLI records `decision == "HOLD"` and leaves the flagship untouched.
+
+## Diagnostics & cross-generation Pareto (#15594)
+
+Before committing GPU eval budget to the grid, run
+`scripts/soup_module_diagnostics.py` for a module-wise read on where the RL
+delta concentrates (delta share, SFT/RL cosine, sign agreement, TIES trim
+retention per layer type) — it informs the `rl_weights_by_type` alphas and
+`ties_density` choices behind `merge_layer_typed`. To act on that diagnosis
+directly, `scripts/soup_lever_harness.py` builds module-scoped candidates:
+SLERP/TIES/DARE-TIES/SWUDI/ASWUDI/Breadcrumbs/Layer-Typed merges restricted to
+the diagnosed hot module types (or an explicit `--scope-layers` set) with the
+SFT anchor kept verbatim everywhere else, emitting a `sweep_manifest.json`
+that `soup_grid_eval` and `gen_candidate_pareto` consume unchanged. After evals land, roll every candidate receipt
+(Gen-6, Gen-7 Dense, Gen-7 MoE, soup survivors) into one
+`total_tokens_to_solve` x `wall_s` Pareto report with
+`scripts/gen_candidate_pareto.py`; see
+[gen8-candidate-pareto-and-soup-diagnostics.md](gen8-candidate-pareto-and-soup-diagnostics.md).

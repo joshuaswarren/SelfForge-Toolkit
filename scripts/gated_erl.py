@@ -840,3 +840,49 @@ def run_gated_experience_state(
 
 def experience_jsonl_line(rec: ErlExperience) -> str:
     return json.dumps(rec.to_dict(), ensure_ascii=False)
+
+
+GEN8_TRAINER_SCHEMA = "gen8-trainer-config/1"
+
+
+@dataclass(frozen=True)
+class Gen8TrainerConfig:
+    """Default Gen-8 trainer config (#15801).
+
+    ``scaled_fp16_momentum`` is default-ON: the optimizer's first-moment
+    buffer is held as FP16 at the 1,024x scale from
+    ``scripts/scaled_fp16_momentum.py``, halving that state's bytes with
+    no second persistent copy. Set it False only to fall back to the
+    stock FP32 buffer for a debugging A/B.
+    """
+    optimizer: str = "adamw"  # "adamw" | "sgd"
+    learning_rate: float = 1e-5
+    weight_decay: float = 0.0
+    momentum: float = 0.9  # sgd only
+    momentum_scale: float = 1024.0
+    scaled_fp16_momentum: bool = True  # opt-out flag; default-ON
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"schema": GEN8_TRAINER_SCHEMA, **asdict(self)}
+
+
+def build_optimizer(params, config: Gen8TrainerConfig = Gen8TrainerConfig()):
+    """Construct the Gen-8 trainer optimizer from config.
+
+    Default: the scaled-FP16 momentum variant (ScaledFP16AdamW or
+    ScaledSGDMomentum). Opt-out (``scaled_fp16_momentum=False``) returns
+    the plain torch optimizer with the same hyperparameters.
+    """
+    kwargs = {"lr": config.learning_rate, "weight_decay": config.weight_decay}
+    if config.optimizer == "adamw":
+        plain_cls, scaled_name = torch.optim.AdamW, "ScaledFP16AdamW"
+    elif config.optimizer == "sgd":
+        plain_cls, scaled_name = torch.optim.SGD, "ScaledSGDMomentum"
+        kwargs["momentum"] = config.momentum
+    else:
+        raise GatedErlError(f"unknown Gen-8 optimizer {config.optimizer!r}")
+    if not config.scaled_fp16_momentum:
+        return plain_cls(params, **kwargs)
+    import scaled_fp16_momentum  # sibling script; lazy so gated_erl stays torch-only
+    return getattr(scaled_fp16_momentum, scaled_name)(
+        params, momentum_scale=config.momentum_scale, **kwargs)

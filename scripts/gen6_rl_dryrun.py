@@ -39,6 +39,7 @@ import artrl_rewriter as artrl        # noqa: E402
 import crossdlm                       # noqa: E402
 import gen5_rl_dryrun as g5dr         # noqa: E402  launch guard
 import invariant_parity as ip         # noqa: E402
+import loop_topology                  # noqa: E402
 import lt2                            # noqa: E402
 import maple_ladir as ml              # noqa: E402
 from gen6_recipe import (Gen6Config, LatentRollout, TextRollout,  # noqa: E402
@@ -205,7 +206,12 @@ def main(argv=None) -> int:
                     help="repulsive-KDE rollout guidance cap")
     ap.add_argument("--lt2", action="store_true",
                     help="LT2 looped transformer produces rollout logits")
-    ap.add_argument("--lt2-loops", type=int, default=4)
+    ap.add_argument("--lt2-loops", type=int,
+                    help="loop count; needs --unlock-loop-topology unless it "
+                    "equals the locked value (loop_topology.py)")
+    ap.add_argument("--unlock-loop-topology", action="store_true",
+                    help="leave the locked (k,k,k) x 2 ablation topology; "
+                    "the receipt records it")
     ap.add_argument("--lt2-d-model", type=int, default=32)
     ap.add_argument("--maple", action="store_true",
                     help="MAPLE+Uni-LaDiR reveal-order/ELBO leg per group")
@@ -213,6 +219,14 @@ def main(argv=None) -> int:
     ap.add_argument("--report", type=Path,
                     help="write the JSON report to this path as well")
     a = ap.parse_args(argv)
+    if a.unlock_loop_topology:
+        topology = {"n_loops": a.lt2_loops or 4, "prelude_layers": 0,
+                    "core_layers": 1, "coda_layers": 0}
+    else:
+        topology = loop_topology.layers()
+        if a.lt2_loops not in (None, topology["n_loops"]):
+            ap.error(f"--lt2-loops is locked to {topology['n_loops']} for ablations; "
+                     "pass --unlock-loop-topology to change it")
 
     fails = []
     tasks, dropped = load_prompts(a.prompts, a.limit)
@@ -281,9 +295,9 @@ def main(argv=None) -> int:
         torch.manual_seed(Gen6Config().seed + 1)
         lt2_student = lt2.LoopedTransformerHybrid(
             vocab_size=V_VOC, d_model=a.lt2_d_model, n_heads=4,
-            n_loops=a.lt2_loops, max_len=T_SEQ).eval()
+            max_len=T_SEQ, **topology).eval()
         print(f"[dryrun] LT2 student: d={a.lt2_d_model} "
-              f"loops={a.lt2_loops} "
+              f"topology={loop_topology.signature(**topology)} "
               f"({'rollout logits' if a.lt2 else 'drafter only'})")
 
     # CrossDLM teacher: frozen toy causal teacher (same shape the
@@ -478,7 +492,9 @@ def main(argv=None) -> int:
                             "gamma_max": cfg.gamma_max},
                   "lt2": {"enabled": a.lt2,
                           "rollouts": mod["lt2_rollouts"],
-                          "n_loops": a.lt2_loops},
+                          "n_loops": topology["n_loops"],
+                          "topology": loop_topology.signature(**topology),
+                          "topology_locked": not a.unlock_loop_topology},
                   "maple": {"enabled": a.maple,
                             "groups": len(mod["maple"])},
                   "crossdlm": {"enabled": a.crossdlm,

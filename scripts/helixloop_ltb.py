@@ -9,7 +9,7 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
-from lt2 import TransformerBlock, causal_mask
+from lt2 import BlockStack, TransformerBlock, causal_mask
 
 
 class LocalLTBResidualGate(nn.Module):
@@ -41,6 +41,8 @@ def apply_local_ltb_residual_gate(
 
 
 def _infer_d_model(block: nn.Module) -> int:
+    if isinstance(block, BlockStack) and len(block.blocks):
+        block = block.blocks[0]
     if isinstance(block, TransformerBlock):
         return block.ln1.normalized_shape[0]
     if hasattr(block, "in_features"):
@@ -86,17 +88,26 @@ class HelixLoopedTransformerHybrid(nn.Module):
         n_heads: int = 4,
         n_loops: int = 4,
         max_len: int = 512,
+        prelude_layers: int = 0,
+        core_layers: int = 1,
+        coda_layers: int = 0,
     ):
         super().__init__()
         self.embed = nn.Embedding(vocab_size, d_model)
         self.pos = nn.Embedding(max_len, d_model)
-        core = TransformerBlock(d_model, n_heads)
+        self.prelude = BlockStack(d_model, n_heads, prelude_layers)
+        core = (TransformerBlock(d_model, n_heads) if core_layers == 1
+                else BlockStack(d_model, n_heads, core_layers))
         self.looped = HelixLoopedLayer(core, n_loops)
+        self.coda = BlockStack(d_model, n_heads, coda_layers)
         self.norm = nn.LayerNorm(d_model)
         self.head = nn.Linear(d_model, vocab_size)
 
     def forward(self, tokens: torch.Tensor) -> torch.Tensor:
         seq_len = tokens.shape[1]
         x = self.embed(tokens) + self.pos.weight[:seq_len]
-        x = self.looped(x, attn_mask=causal_mask(seq_len, tokens.device))
+        mask = causal_mask(seq_len, tokens.device)
+        x = self.prelude(x, attn_mask=mask)
+        x = self.looped(x, attn_mask=mask)
+        x = self.coda(x, attn_mask=mask)
         return self.head(self.norm(x))

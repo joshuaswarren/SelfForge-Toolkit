@@ -102,6 +102,13 @@ def main() -> int:
                     "this fraction over its epoch-0 baseline (forgetting "
                     "signature); needs replay-tagged rows in the corpus")
     ap.add_argument("--probe-rows", type=int, default=8)
+    ap.add_argument("--early-kill-ref", type=Path,
+                    help="forecast JSON from trajectory_forecaster.py: kill the run "
+                    "(exit 44) if loss or weight norm leaves it at 10-25%% of steps")
+    ap.add_argument("--weight-decay", type=float, default=0.0)
+    ap.add_argument("--timescale-ref-steps", type=int,
+                    help="optimizer steps of the dry run --lr/--weight-decay were "
+                    "tuned on; rescales both by sqrt(ref/this run), warmup by T")
     ap.add_argument("--no-overfit-guard", action="store_true",
                     help="disable the token-acc cap and replay-drift "
                     "early-stop probes")
@@ -112,6 +119,8 @@ def main() -> int:
     args = ap.parse_args()
     if args.opd and not args.opd_teacher_packets:
         ap.error("--opd requires --opd-teacher-packets (pre-transported .sfopd hidden states)")
+    if args.early_kill_ref and args.no_overfit_guard:
+        ap.error("--early-kill-ref is part of the overfit guard; drop --no-overfit-guard")
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -168,7 +177,8 @@ def main() -> int:
     teacher_head = None
 
     from transformers import TrainerCallback
-    from sft_overfit_guard import acc_value, is_replay
+    from sft_overfit_guard import acc_value, is_replay, make_guard_callback
+    from trajectory_forecaster import planned_steps, timescale_scale
 
     callbacks = []
 
@@ -194,6 +204,12 @@ def main() -> int:
                     control.should_save = True
 
         callbacks.append(_AccCap())
+
+    guard = None
+    if not args.no_overfit_guard:
+        ref = json.loads(args.early_kill_ref.read_text()) if args.early_kill_ref else None
+        guard = make_guard_callback(TrainerCallback, ref, log)
+        callbacks.append(guard)
 
     probe_enc = []
     if not args.no_overfit_guard:
@@ -288,14 +304,24 @@ def main() -> int:
         log("no usable rows; aborting")
         return 1
 
+    lr, weight_decay, warmup = args.lr, args.weight_decay, 37
+    steps = planned_steps(len(data), args.epochs)
+    log(f"planned optimizer steps: {steps}")  # --max-steps for a forecast
+    if args.timescale_ref_steps:
+        lr, weight_decay, warmup = timescale_scale(
+            lr, weight_decay, warmup, args.timescale_ref_steps, steps)
+        log(f"timescale: {args.timescale_ref_steps} -> {steps} steps: "
+            f"lr={lr:.3g} wd={weight_decay:.3g} warmup={warmup}")
+
     cfg = SFTConfig(
         output_dir=str(out / "trainer"),
         per_device_train_batch_size=1,
         gradient_accumulation_steps=8,
-        learning_rate=args.lr,
+        learning_rate=lr,
+        weight_decay=weight_decay,
         num_train_epochs=args.epochs,
         lr_scheduler_type="cosine",
-        warmup_steps=37,
+        warmup_steps=warmup,
         logging_steps=10,
         save_strategy="epoch",
         bf16=True,
@@ -356,6 +382,10 @@ def main() -> int:
         trainer = SFTTrainer(model=model, args=cfg, train_dataset=data,
                              processing_class=tok, callbacks=callbacks)
     trainer.train()
+    if guard is not None and guard.killed:
+        (out / "EARLY-KILL").write_text(guard.killed + "\n")
+        log("early-kill: no adapter saved")
+        return 44
 
     adapter_dir = out / "adapter"
     model.save_pretrained(adapter_dir)

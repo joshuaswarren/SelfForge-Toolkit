@@ -50,20 +50,42 @@ def causal_mask(seq_len: int, device=None) -> torch.Tensor:
     return torch.triu(m, diagonal=1)
 
 
+class BlockStack(nn.Module):
+    """Several blocks run in sequence, taking the same keyword arguments."""
+
+    def __init__(self, d_model: int, n_heads: int, depth: int):
+        super().__init__()
+        self.blocks = nn.ModuleList(TransformerBlock(d_model, n_heads) for _ in range(depth))
+
+    def forward(self, x: torch.Tensor, **kw) -> torch.Tensor:
+        for block in self.blocks:
+            x = block(x, **kw)
+        return x
+
+
 class LoopedTransformerHybrid(nn.Module):
-    """Non-looped stem (token + position embed) -> weight-tied looped core -> non-looped head."""
+    """Stem (token + position embed, optional prelude layers) -> weight-tied looped
+    core -> optional coda layers -> head."""
 
     def __init__(self, vocab_size: int, d_model: int = 128, n_heads: int = 4,
-                 n_loops: int = 4, max_len: int = 512):
+                 n_loops: int = 4, max_len: int = 512, prelude_layers: int = 0,
+                 core_layers: int = 1, coda_layers: int = 0):
         super().__init__()
         self.embed = nn.Embedding(vocab_size, d_model)
         self.pos = nn.Embedding(max_len, d_model)
-        self.looped = LoopedLayer(TransformerBlock(d_model, n_heads), n_loops)
+        self.prelude = BlockStack(d_model, n_heads, prelude_layers)
+        core = (TransformerBlock(d_model, n_heads) if core_layers == 1
+                else BlockStack(d_model, n_heads, core_layers))
+        self.looped = LoopedLayer(core, n_loops)
+        self.coda = BlockStack(d_model, n_heads, coda_layers)
         self.norm = nn.LayerNorm(d_model)
         self.head = nn.Linear(d_model, vocab_size)
 
     def forward(self, tokens: torch.Tensor) -> torch.Tensor:
         seq_len = tokens.shape[1]
         x = self.embed(tokens) + self.pos.weight[:seq_len]
-        x = self.looped(x, attn_mask=causal_mask(seq_len, tokens.device))
+        mask = causal_mask(seq_len, tokens.device)
+        x = self.prelude(x, attn_mask=mask)
+        x = self.looped(x, attn_mask=mask)
+        x = self.coda(x, attn_mask=mask)
         return self.head(self.norm(x))

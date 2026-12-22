@@ -19,6 +19,12 @@ Gen-6 cannot repeat it:
                  train_qlora.py --token-acc-cap uses the same predicate
                  in-process via acc_saturated().
 
+  early-kill     `watch --reference` / train_qlora.py --early-kill-ref: a run
+                 whose loss or router-free Frobenius weight norm leaves the
+                 trajectory_forecaster.py forecast at 10-25% of its steps is
+                 stopped. Trainers that save trainer_state.json only per epoch
+                 need the in-process flag.
+
 A "replay row" is any corpus row carrying {"replay": true} or
 {"source": "replay"} (nested under "meta" too). prepare_corpus.py preserves
 the marker and reports replay_frac; corpora that predate the marker get a
@@ -31,6 +37,8 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import math
+import re
 import sys
 import time
 from pathlib import Path
@@ -230,17 +238,133 @@ def newest_trainer_state(target: Path) -> Path | None:
     return states[-1] if states else None
 
 
+# --- trajectory early-kill (arXiv:2611.35517v2) ----------------------------
+# A run is compared with the forecast from trajectory_forecaster.py while it
+# has spent only 10-25% of its steps. MoE routers are left out of the weight
+# norm: `mlp.gate` is the router, `mlp.gate_proj` (SwiGLU) is not.
+
+ROUTER_PARAM = re.compile(
+    r"(?:^|\.)mlp\.gate(?:\.|_weight\b|$)|\.router\.|block_sparse_moe\.gate")
+KILL_BAND = (0.10, 0.25)
+
+
+def frobenius_norm(named_params) -> float:
+    """sqrt(sum ||W||_F^2) over trainable, non-router parameters."""
+    total = 0.0
+    for name, p in named_params:
+        if ROUTER_PARAM.search(name) or not getattr(p, "requires_grad", True):
+            continue
+        v = p.detach().float() if hasattr(p, "detach") else p
+        total += float((v * v).sum())
+    return math.sqrt(total)
+
+
+def _interp(x: float, xs: list[float], ys: list[float]) -> float:
+    if x >= xs[-1]:
+        return ys[-1]
+    for i in range(1, len(xs)):
+        if x <= xs[i]:
+            w = (x - xs[i - 1]) / (xs[i] - xs[i - 1])
+            return ys[i - 1] + w * (ys[i] - ys[i - 1])
+    return ys[-1]
+
+
+def _sustained(values: list[float], tol: float, window: int) -> float | None:
+    """The value that completes the first `window` consecutive breaches."""
+    streak = 0
+    for v in values:
+        streak = streak + 1 if v > tol else 0
+        if streak >= window:
+            return v
+    return None
+
+
+def early_kill(log_history: list[dict], ref: dict, max_steps: int | None = None,
+               loss_tol: float = 0.10, norm_tol: float = 0.15,
+               window: int = 3) -> dict:
+    """Kill verdict from the logs inside the 10-25% budget band.
+
+    Loss: `window` consecutive logs more than `loss_tol` ABOVE the forecast
+    (or non-finite). Weight norm: `window` consecutive logs whose M(t)/M(0)
+    is more than `norm_tol` away from the reference runs', either way.
+    """
+    total = ref["max_steps"]
+    if max_steps and max_steps != total:
+        raise ValueError(f"reference was forecast for {total} steps, "
+                         f"run has {max_steps}: rebuild the reference")
+    t_off, l_off, final = ref["t_offset"], ref["loss_offset"], ref["final_loss"]
+    norms = [e["weight_norm"] for e in log_history if "weight_norm" in e]
+    excess, drift = [], []
+    for e in log_history:
+        step = e.get("step")
+        if step is None or not KILL_BAND[0] <= step / total <= KILL_BAND[1]:
+            continue
+        x = (step - t_off) / (total - t_off)
+        if x < ref["x"][0]:
+            continue  # still in burn-in
+        if "loss" in e:
+            expected = l_off + _interp(x, ref["x"], ref["phi"]) * (final - l_off)
+            loss = e["loss"]
+            excess.append(loss / expected - 1.0 if math.isfinite(loss) else math.inf)
+        if "weight_norm" in e and "norm_ratio" in ref:
+            ratio = e["weight_norm"] / norms[0]
+            dev = abs(ratio / _interp(x, ref["x"], ref["norm_ratio"]) - 1.0)
+            drift.append(dev if math.isfinite(dev) else math.inf)
+    reasons = []
+    bad_loss = _sustained(excess, loss_tol, window)
+    if bad_loss is not None:
+        reasons.append(f"loss {bad_loss:+.1%} above forecast (tolerance {loss_tol:.0%})")
+    bad_norm = _sustained(drift, norm_tol, window)
+    if bad_norm is not None:
+        reasons.append(f"weight norm {bad_norm:.1%} off reference (tolerance {norm_tol:.0%})")
+    return {"kill": bool(reasons), "reason": "; ".join(reasons) or None,
+            "loss_points": len(excess), "norm_points": len(drift)}
+
+
+def make_guard_callback(base: type, ref: dict | None, log=print):
+    """A TrainerCallback that logs `weight_norm` and, given a reference,
+    stops a run that leaves the forecast. `base` is transformers'
+    TrainerCallback (passed in so this module needs no transformers)."""
+
+    class _TrajectoryGuard(base):
+        killed: str | None = None
+
+        def on_train_begin(self, args, state, control, model=None, **kw):
+            if ref and state.max_steps != ref["max_steps"]:
+                raise ValueError(f"reference was forecast for {ref['max_steps']} "
+                                 f"steps, this run has {state.max_steps}")
+            state.log_history.append(
+                {"step": 0, "weight_norm": frobenius_norm(model.named_parameters())})
+
+        def on_log(self, args, state, control, model=None, **kw):
+            if not state.log_history or "loss" not in state.log_history[-1]:
+                return
+            state.log_history[-1]["weight_norm"] = frobenius_norm(model.named_parameters())
+            if not ref or self.killed:
+                return
+            verdict = early_kill(state.log_history, ref)
+            if verdict["kill"]:
+                self.killed = verdict["reason"]
+                log(f"early-kill at step {state.global_step}: {self.killed}")
+                control.should_training_stop = True
+
+    return _TrajectoryGuard()
+
+
 def watch(target: Path, cap: float, window: int, interval: float,
-          stop_file: Path | None, once: bool) -> int:
+          stop_file: Path | None, once: bool, ref: dict | None = None) -> int:
     while True:
         state = newest_trainer_state(target)
-        fired, last = False, None
+        fired, last, history, kill = False, None, [], None
         if state:
             try:
-                history = json.loads(state.read_text())["log_history"]
+                doc = json.loads(state.read_text())
+                history = doc["log_history"]
             except (OSError, ValueError, KeyError):
-                history = []
+                doc, history = {}, []
             fired, last = acc_saturated(history, cap, window)
+            if ref:
+                kill = early_kill(history, ref, doc.get("max_steps"))
         print(f"[guard] {state or 'no trainer_state.json yet'} "
               f"token_acc={last} cap={cap} window={window} "
               f"{'EARLY-STOP' if fired else 'watching'}", flush=True)
@@ -250,6 +374,11 @@ def watch(target: Path, cap: float, window: int, interval: float,
                     f"token_acc {last} >= {cap} over {window} logs\n")
             print("[guard] EARLY-STOP: token accuracy saturated — the "
                   "memorization band precedes forgetting", flush=True)
+            return 0
+        if kill and kill["kill"]:
+            if stop_file:
+                stop_file.write_text(kill["reason"] + "\n")
+            print(f"[guard] EARLY-KILL: {kill['reason']}", flush=True)
             return 0
         if once:
             return 2
@@ -278,6 +407,9 @@ def main(argv=None) -> int:
     w.add_argument("--stop-file", type=Path)
     w.add_argument("--once", action="store_true",
                    help="evaluate once, print the verdict, exit")
+    w.add_argument("--reference", type=Path,
+                   help="forecast from trajectory_forecaster.py; also early-kill "
+                        "on loss/weight-norm at 10-25%% of the run")
 
     a = ap.parse_args(argv)
     if a.cmd == "check-corpus":
@@ -301,8 +433,9 @@ def main(argv=None) -> int:
                   "cannot verify replay mix", file=sys.stderr)
         return 0
     if a.cmd == "watch":
+        ref = json.loads(a.reference.read_text()) if a.reference else None
         return watch(a.target, a.acc_cap, a.window, a.interval,
-                     a.stop_file, a.once)
+                     a.stop_file, a.once, ref)
     return 2
 
 

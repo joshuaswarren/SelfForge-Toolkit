@@ -1162,25 +1162,29 @@ def verify_apple_pair(
                 "verdict": "fail",
                 "reason": f"{dist}: dtype {actual.dtype} != {expected.dtype}",
             }
-        if actual.is_floating_point() and not torch.isfinite(actual).all():
-            return {"verdict": "fail", "reason": f"{dist}: non-finite output"}
-        if not actual.is_floating_point():
-            if not torch.equal(actual, expected):
-                return {"verdict": "fail", "reason": f"{dist}: exact non-float mismatch"}
+        if actual.is_floating_point():
+            # Some torch/MPS builds throw AcceleratorError inside isfinite/
+            # allclose on valid tensors; parity checks run on a small CPU
+            # copy while candidate timing below still measures on-device.
+            act = actual.detach().to(device="cpu", dtype=torch.float32)
+            exp = expected.detach().to(device="cpu", dtype=torch.float32)
+            if not torch.isfinite(act).all():
+                return {"verdict": "fail", "reason": f"{dist}: non-finite output"}
+            scale = float(exp.abs().max().item()) if exp.numel() else 1.0
+            atol = task.tolerance * max(scale, 1.0)
+            if not torch.allclose(act, exp, atol=atol, rtol=task.tolerance):
+                diff = float((act - exp).abs().max().item())
+                return {
+                    "verdict": "fail",
+                    "reason": f"{dist}: max_abs_err={diff:.3e} > tol={task.tolerance}",
+                }
+            if act.numel():
+                max_abs_err = max(
+                    max_abs_err, float((act - exp).abs().max().item())
+                )
             continue
-        scale = float(expected.abs().max().item()) if expected.numel() else 1.0
-        atol = task.tolerance * max(scale, 1.0)
-        if not torch.allclose(actual.float(), expected.float(), atol=atol, rtol=task.tolerance):
-            diff = float((actual.float() - expected.float()).abs().max().item())
-            return {
-                "verdict": "fail",
-                "reason": f"{dist}: max_abs_err={diff:.3e} > tol={task.tolerance}",
-            }
-        if actual.numel():
-            max_abs_err = max(
-                max_abs_err,
-                float((actual.float() - expected.float()).abs().max().item()),
-            )
+        if not torch.equal(actual, expected):
+            return {"verdict": "fail", "reason": f"{dist}: exact non-float mismatch"}
 
     speedup = None
     cand_med = ref_med = None

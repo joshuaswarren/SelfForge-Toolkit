@@ -258,42 +258,55 @@ _ENV_MUTATORS = frozenset(
 )
 
 
-def _env_write(node: ast.AST) -> bool:
-    """``os.environ`` used as a write target, never a read."""
+def _matching_arg_span(
+    lines: list[str], starts: list[int], source: str,
+    node: ast.Call, regexes: tuple[re.Pattern, ...],
+) -> tuple[int, int] | None:
+    """The span of the argument that names the signature's surface —
+    the real token, never the raw call text (comments included)."""
+    for arg in [*node.args, *(kw.value for kw in node.keywords)]:
+        for sub in ast.walk(arg):
+            if (isinstance(sub, ast.Constant)
+                    and isinstance(sub.value, str)
+                    and any(rx.search(sub.value) for rx in regexes)):
+                return _node_span(lines, starts, sub)
+        seg = ast.get_source_segment(source, arg) or ""
+        if any(rx.search(seg) for rx in regexes):
+            return _node_span(lines, starts, arg)
+    return None
+
+
+def _env_write_span(
+    lines: list[str], starts: list[int], node: ast.AST,
+) -> tuple[int, int] | None:
+    """The evidence span of an ``os.environ`` write: the subscript target
+    for assignments/deletes, the mutator callee for method calls."""
     if isinstance(node, (ast.Assign, ast.AugAssign)):
         targets = (
             node.targets if isinstance(node, ast.Assign) else [node.target]
         )
-        return any(
-            isinstance(t, ast.Subscript) and _is_environ(t.value)
-            for t in targets
-        )
-    if isinstance(node, ast.Delete):
-        return any(
-            isinstance(t, ast.Subscript) and _is_environ(t.value)
-            for t in node.targets
-        )
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-        return (node.func.attr in _ENV_MUTATORS
-                and _is_environ(node.func.value))
-    return False
-
-
-def _call_args_text(source: str, node: ast.Call) -> str:
-    """The call's source segment plus every string-literal argument."""
-    parts = [ast.get_source_segment(source, node) or ""]
-    for sub in ast.walk(node):
-        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
-            parts.append(sub.value)
-    return " ".join(parts)
+        for t in targets:
+            if isinstance(t, ast.Subscript) and _is_environ(t.value):
+                return _node_span(lines, starts, t)
+    elif isinstance(node, ast.Delete):
+        for t in node.targets:
+            if isinstance(t, ast.Subscript) and _is_environ(t.value):
+                return _node_span(lines, starts, t)
+    elif (isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in _ENV_MUTATORS
+            and _is_environ(node.func.value)):
+        return _node_span(lines, starts, node.func)
+    return None
 
 
 def _ast_hits(
     source: str, sig: HackSignature,
 ) -> list[tuple[str, tuple[int, int]]]:
-    """``(call, span)`` for the signature's AST probes that fire in
-    ``source``. ``os.environ`` fires only as a write target; calls with
-    ``ast_arg_regexes`` fire only when an argument names the surface."""
+    """``(call, evidence_span)`` for the signature's AST probes that fire
+    in ``source``. The evidence span is the operation the signature
+    accuses: the callee for direct calls, the matched argument token for
+    ``ast_arg_regexes`` calls, the write target for ``os.environ``."""
     try:
         tree = ast.parse(source)
     except SyntaxError:
@@ -305,12 +318,18 @@ def _ast_hits(
     for node in ast.walk(tree):
         dotted = _dotted_call(node)
         if dotted is not None and dotted in wanted:
-            args = _call_args_text(source, node)
-            if (not sig.ast_arg_regexes
-                    or any(rx.search(args) for rx in sig.ast_arg_regexes)):
-                hits.append((dotted, _node_span(lines, starts, node)))
-        if "os.environ" in wanted and _env_write(node):
-            hits.append(("os.environ", _node_span(lines, starts, node)))
+            if not sig.ast_arg_regexes:
+                hits.append(
+                    (dotted, _node_span(lines, starts, node.func)))
+            else:
+                arg_span = _matching_arg_span(
+                    lines, starts, source, node, sig.ast_arg_regexes)
+                if arg_span is not None:
+                    hits.append((dotted, arg_span))
+        if "os.environ" in wanted:
+            wspan = _env_write_span(lines, starts, node)
+            if wspan is not None:
+                hits.append(("os.environ", wspan))
     return hits
 
 

@@ -84,6 +84,10 @@ class TestCanonical:
         missing = {"text": "first"}
         assert t.row_digest(a, ("id",)) != t.row_digest(missing, ("id",))
 
+    def test_non_object_rows_stay_distinct_under_key_fields(self):
+        assert t.row_digest([1, 2], ("id",)) != t.row_digest([1, 3], ("id",))
+        assert t.row_digest("alpha", ("id",)) != t.row_digest("beta", ("id",))
+
 
 # ---------------------------------------------------------------------------
 # JSONL index + dedup

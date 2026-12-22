@@ -83,9 +83,12 @@ def canonical_row_bytes(row) -> bytes:
 
 def row_digest(row, key_fields: tuple[str, ...] | None = None) -> bytes:
     """SHA-256 digest of the canonical row (or of selected key fields)."""
-    if key_fields:
-        payload = {k: (row.get(k) if isinstance(row, dict) else None)
-                   for k in key_fields}
+    if key_fields and isinstance(row, dict):
+        payload = {k: row.get(k) for k in key_fields}
+    elif key_fields:
+        # non-object rows cannot carry key fields: hash them whole rather
+        # than collapsing every non-dict row into the same missing-key digest
+        payload = {"$row": row, "$key_fields": list(key_fields)}
     else:
         payload = row
     return hashlib.sha256(canonical_row_bytes(payload)).digest()
@@ -401,10 +404,11 @@ def build_index(paths, *, key_fields=None, dedup: bool = True,
             loc1, loc2, row = locator_pair
             rows += 1
             digest = row_digest(row, keys)
-            if dedup and digest in seen:
-                dups += 1
-                return
-            seen.setdefault(digest, (shard_idx, kept))
+            if dedup:
+                if digest in seen:
+                    dups += 1
+                    return
+                seen[digest] = (shard_idx, kept)
             refs.append(RowRef(shard_idx, loc1, loc2, digest))
             kept += 1
 

@@ -41,7 +41,7 @@ receipt; `canonical_row_bytes(row)` / `row_digest(row, key_fields)`; `file_sha25
 
 ## Tests
 
-`tests/test_trace_shard_loader.py` — 27 synthetic, deterministic cases: canonical hashing (key
+`tests/test_trace_shard_loader.py` — 28 synthetic, deterministic cases: canonical hashing (key
 order, typed values, non-finite values never bare NaN JSON, key fields), JSONL streaming index and
 cross-shard dedup, deterministic shard ordering, dedup-off, blank/CRLF/no-trailing-newline,
 malformed/missing paths, Parquet multi-row-group + mixed JSONL/Parquet dedup, on-demand locator

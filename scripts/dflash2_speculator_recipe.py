@@ -128,6 +128,78 @@ def dflash2_dpace_ce_loss(
     return loss, stats
 
 
+# KV bridge (Halo winner transfer #5): a rank-capped linear map lets a
+# shallow draft read a deep verifier tap layer's KV without the raw
+# layer-skip accuracy collapse. Distillation freezes both trunks and
+# trains the bridge on forward KL + MSE over unit-normalized K/V rows.
+DEFAULT_KV_BRIDGE_RANK = 64
+DEFAULT_KV_BRIDGE_KL_WEIGHT = 1.0
+DEFAULT_KV_BRIDGE_MSE_WEIGHT = 1.0
+
+
+def normalized_kv_mse(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    *,
+    eps: float = 1e-8,
+) -> torch.Tensor:
+    """MSE over unit-normalized rows: direction must match, scale is free."""
+    if pred.shape != target.shape:
+        raise ValueError(f"normalized_kv_mse shape mismatch: {tuple(pred.shape)} vs {tuple(target.shape)}")
+    p = pred / pred.norm(dim=-1, keepdim=True).clamp_min(eps)
+    t = target / target.norm(dim=-1, keepdim=True).clamp_min(eps)
+    return F.mse_loss(p, t)
+
+
+def forward_kl(
+    teacher_probs: torch.Tensor,
+    draft_logits: torch.Tensor,
+    *,
+    tau: float = 1.0,
+    loss_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """KL(p_teacher || softmax(draft_logits/tau)) meaned over (masked) rows."""
+    if teacher_probs.shape != draft_logits.shape:
+        raise ValueError("teacher_probs and draft_logits must share shape")
+    log_q = F.log_softmax(draft_logits / tau, dim=-1)
+    p = teacher_probs.to(log_q.dtype)
+    kl = (p * (torch.log(p.clamp_min(1e-12)) - log_q)).sum(dim=-1)
+    if loss_mask is None:
+        return kl.mean()
+    m = loss_mask.to(kl.dtype)
+    return (kl * m).sum() / m.sum().clamp_min(1)
+
+
+def dflash2_kv_bridge_loss(
+    teacher_probs: torch.Tensor,
+    draft_logits: torch.Tensor,
+    k_hat: torch.Tensor,
+    k_target: torch.Tensor,
+    v_hat: torch.Tensor,
+    v_target: torch.Tensor,
+    loss_mask: torch.Tensor | None = None,
+    *,
+    kl_weight: float = DEFAULT_KV_BRIDGE_KL_WEIGHT,
+    kv_mse_weight: float = DEFAULT_KV_BRIDGE_MSE_WEIGHT,
+    tau: float = 1.0,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Combined KV-bridge distillation loss: forward KL + normalized KV MSE."""
+    kl = forward_kl(teacher_probs, draft_logits, tau=tau, loss_mask=loss_mask)
+    kv_mse = normalized_kv_mse(k_hat, k_target) + normalized_kv_mse(v_hat, v_target)
+    total = kl_weight * kl + kv_mse_weight * kv_mse
+    stats = {
+        "loss": float(total.detach()),
+        "kl": float(kl.detach()),
+        "kv_mse": float(kv_mse.detach()),
+        "token_count": (
+            float(loss_mask.sum())
+            if loss_mask is not None
+            else float(k_hat.numel() // k_hat.shape[-1])
+        ),
+    }
+    return total, stats
+
+
 def resolve_tap_layer_ids(
     tap_layer_ids: Sequence[int] | None,
     verifier_num_layers: int,
@@ -240,6 +312,14 @@ class DFlash2TrainRecipe:
     draft_quantization: str = "FP8_BLOCK"
     fp8_bf16_ignore: list[str] = field(default_factory=fp8_block_bf16_ignore_patterns)
     hidden_states_dtype: str = "bfloat16"
+    # KV bridge (Halo transfer #5): rank-capped K/V maps let the shallow
+    # draft read verifier tap-layer KV without layer-skip collapse.
+    kv_bridge: bool = False
+    kv_bridge_rank: int = DEFAULT_KV_BRIDGE_RANK
+    kv_bridge_kl_weight: float = DEFAULT_KV_BRIDGE_KL_WEIGHT
+    kv_bridge_mse_weight: float = DEFAULT_KV_BRIDGE_MSE_WEIGHT
+    # None: bridge every resolved hidden-state tap layer.
+    kv_bridge_tap_layer_ids: list[int] | None = None
     seed: int = 42
     schema: str = SCHEMA
 
@@ -248,6 +328,14 @@ class DFlash2TrainRecipe:
             self.tap_layer_ids,
             self.verifier_num_hidden_layers,
             include_last_layer=self.include_last_layer,
+        )
+
+    def resolved_kv_bridge_tap_layers(self) -> list[int]:
+        if self.kv_bridge_tap_layer_ids is None:
+            return self.resolved_tap_layers()
+        return resolve_tap_layer_ids(
+            self.kv_bridge_tap_layer_ids,
+            self.verifier_num_hidden_layers,
         )
 
     def validate(self) -> None:
@@ -270,11 +358,22 @@ class DFlash2TrainRecipe:
             raise ValueError("learning rates must be positive")
         if self.draft_quantization != "FP8_BLOCK":
             raise ValueError("draft_quantization must be FP8_BLOCK")
+        if self.kv_bridge:
+            if self.kv_bridge_rank < 1:
+                raise ValueError("kv_bridge_rank must be >= 1")
+            for w in (self.kv_bridge_kl_weight, self.kv_bridge_mse_weight):
+                if not (math.isfinite(w) and w >= 0):
+                    raise ValueError("kv-bridge loss weights must be finite and >= 0")
+            if self.kv_bridge_kl_weight == 0 and self.kv_bridge_mse_weight == 0:
+                raise ValueError("at least one kv-bridge loss weight must be > 0")
+            self.resolved_kv_bridge_tap_layers()
         self.resolved_tap_layers()
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d["resolved_tap_layer_ids"] = self.resolved_tap_layers()
+        if self.kv_bridge:
+            d["resolved_kv_bridge_tap_layer_ids"] = self.resolved_kv_bridge_tap_layers()
         return d
 
     def to_speculators_yaml_dict(self) -> dict[str, Any]:
@@ -313,6 +412,20 @@ class DFlash2TrainRecipe:
                 "draft_quantization": self.draft_quantization,
                 "fp8_block_bf16_ignore": self.fp8_bf16_ignore,
                 "draft_param_budget": self.draft_param_budget,
+                **(
+                    {
+                        "kv_bridge": {
+                            "rank": self.kv_bridge_rank,
+                            "kl_weight": self.kv_bridge_kl_weight,
+                            "mse_weight": self.kv_bridge_mse_weight,
+                            "tap_layer_ids": [
+                                str(i) for i in self.resolved_kv_bridge_tap_layers()
+                            ],
+                        }
+                    }
+                    if self.kv_bridge
+                    else {}
+                ),
             },
         }
 
@@ -342,6 +455,17 @@ class DFlash2TrainRecipe:
             ),
             "--selector-miss-policy", self.selector_miss_policy,
             "--selector-loss-alpha", str(self.selector_loss_alpha),
+            *(
+                [
+                    "--kv-bridge-rank", str(self.kv_bridge_rank),
+                    "--kv-bridge-kl-weight", str(self.kv_bridge_kl_weight),
+                    "--kv-bridge-mse-weight", str(self.kv_bridge_mse_weight),
+                    "--kv-bridge-tap-layer-ids",
+                    *[str(i) for i in self.resolved_kv_bridge_tap_layers()],
+                ]
+                if self.kv_bridge
+                else []
+            ),
             "--target-layer-ids", *[str(i) for i in taps],
             "--seed", str(self.seed),
         ]
@@ -387,6 +511,31 @@ def mtp_draft_tensor_names(
     ]
     names.extend(f"{prefix}.{mod}" for mod in MTP_DRAFT_HEAD_MODULES)
     return names
+
+
+# One rank-capped bridge per (draft layer, verifier tap layer) pair: a
+# down projection to the bottleneck rank and an up projection back, for
+# K and V. Bridges ship beside the MTP head; MTP_DRAFT_TENSOR_COUNT is
+# unchanged because bridges are auxiliary tensors, not draft layers.
+KV_BRIDGE_MODULES: tuple[str, ...] = (
+    "k_down.weight",
+    "k_up.weight",
+    "v_down.weight",
+    "v_up.weight",
+)
+
+
+def kv_bridge_tensor_names(
+    pairs: Iterable[tuple[int, int]],
+    *,
+    prefix: str = "mtp",
+) -> list[str]:
+    """GGUF names for KV bridges, one set per (draft, tap) layer pair."""
+    return [
+        f"{prefix}.kv_bridge.{draft_layer}.{tap_layer}.{mod}"
+        for draft_layer, tap_layer in pairs
+        for mod in KV_BRIDGE_MODULES
+    ]
 
 
 def _recipe_for_target(name: str) -> DFlash2TrainRecipe:

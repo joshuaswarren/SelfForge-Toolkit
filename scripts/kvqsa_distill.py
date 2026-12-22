@@ -29,11 +29,19 @@ Calibration inputs are the captured per-layer tensors, not the backbone:
 (teacher attention mass aggregated into r=4 blocks ``[T, n_blk]``,
 GQA-averaged). Only global NoPE layers take heads; SWA/GDN/RoPE layers
 are skipped by ``select_distill_layers``.
+
+The second half of the file is the KV bridge (Halo winner transfer #5):
+a shallow speculator draft that attends over verifier tap-layer KV reads
+it through a rank-capped linear bridge instead of raw layer-skip reuse.
+Verifier and draft trunk stay frozen; only the bridge trains, against a
+``KVBridgeDoc`` of captured tensors plus a caller-supplied frozen draft
+forward. The loss is forward KL on the bridged draft distribution plus
+MSE over unit-normalized K and V rows (``normalized_mse``).
 """
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 
 import torch
@@ -246,6 +254,248 @@ def distill_backbone(
         head = QSARoutingHead(cfg)
         reports.append(distill_layer(layer, head, docs, held_out=held_out.get(layer, ()), cfg=cfg))
         heads[layer] = {k: v.detach().clone() for k, v in head.state_dict().items()}
+    return heads, reports
+
+
+# --- KV bridge (Halo winner transfer #5) --------------------------------
+#
+# A shallow draft (3-5 layers) that reuses a deep verifier's KV cache by
+# raw layer index collapses: the drafter's trained query geometry does not
+# match layer-36 K/V. The bridge is a rank-capped linear map per
+# (draft layer, verifier tap layer) pair; distillation trains only the
+# bridge while the verifier and draft trunks stay frozen.
+
+
+@dataclass(frozen=True)
+class KVBridgeConfig:
+    d_in: int
+    d_out: int
+    rank: int = 64
+    tau: float = 1.0
+    kl_weight: float = 1.0
+    kv_mse_weight: float = 1.0
+    warmup_steps: int = 150
+    total_steps: int = 3000
+    lr: float = 1.5e-3
+    weight_decay: float = 0.0
+    cos_threshold: float = 0.9
+    eps: float = 1e-8
+
+
+class KVBridge(nn.Module):
+    """One rank-capped map, verifier KV width -> draft KV width.
+
+    ``up @ down`` caps the effective map at ``cfg.rank``; the bottleneck
+    keeps the bridge on shared cross-layer geometry instead of memorising
+    one deep layer's KV quirks.
+    """
+
+    def __init__(self, cfg: KVBridgeConfig) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.down = nn.Linear(cfg.d_in, cfg.rank, bias=False)
+        self.up = nn.Linear(cfg.rank, cfg.d_out, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.up(self.down(x))
+
+    def effective_matrix(self) -> torch.Tensor:
+        return self.up.weight @ self.down.weight
+
+    def effective_rank(self) -> int:
+        return int(torch.linalg.matrix_rank(self.effective_matrix()))
+
+
+class LayerKVBridge(nn.Module):
+    """K and V bridges for one (draft layer <- verifier tap layer) pair."""
+
+    def __init__(self, cfg: KVBridgeConfig) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.k = KVBridge(cfg)
+        self.v = KVBridge(cfg)
+
+    def forward(self, k_ver: torch.Tensor, v_ver: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.k(k_ver), self.v(v_ver)
+
+
+def normalized_mse(pred: torch.Tensor, target: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+    """MSE over unit-normalized rows: direction must match, scale is free.
+
+    Verifier and draft KV live at different magnitudes; matching unit rows
+    keeps the loss on the geometry the bridge actually has to learn.
+    """
+    if pred.shape != target.shape:
+        raise ValueError(f"normalized_mse shape mismatch: {tuple(pred.shape)} vs {tuple(target.shape)}")
+    p = pred / pred.norm(dim=-1, keepdim=True).clamp_min(eps)
+    t = target / target.norm(dim=-1, keepdim=True).clamp_min(eps)
+    return torch.nn.functional.mse_loss(p, t)
+
+
+def row_cosine_mean(pred: torch.Tensor, target: torch.Tensor, eps: float = 1e-8) -> float:
+    """Mean per-row cosine similarity, the bridge acceptance metric."""
+    if pred.shape != target.shape:
+        raise ValueError(f"row_cosine_mean shape mismatch: {tuple(pred.shape)} vs {tuple(target.shape)}")
+    p = pred / pred.norm(dim=-1, keepdim=True).clamp_min(eps)
+    t = target / target.norm(dim=-1, keepdim=True).clamp_min(eps)
+    return float((p * t).sum(dim=-1).mean())
+
+
+def forward_kl_loss(
+    p_target: torch.Tensor,
+    logits: torch.Tensor,
+    tau: float = 1.0,
+    mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """KL(p_target || softmax(logits/tau)) per row, meaned over (masked) rows."""
+    log_q = torch.log_softmax(logits / tau, dim=-1)
+    p = p_target.to(log_q.dtype)
+    kl = (p * (torch.log(p.clamp_min(1e-12)) - log_q)).sum(dim=-1)
+    if mask is None:
+        return kl.mean()
+    m = mask.to(kl.dtype)
+    return (kl * m).sum() / m.sum().clamp_min(1)
+
+
+@dataclass(frozen=True)
+class KVBridgeDoc:
+    """Frozen captured tensors for one calibration sequence.
+
+    ``k_ver``/``v_ver`` come from the verifier tap layer; ``k_draft``/
+    ``v_draft`` are the drafter's own KV for the same rows (the bridge
+    target); ``p_target`` is the teacher distribution per position;
+    ``draft_input`` is whatever the frozen ``draft_forward`` consumes.
+    """
+
+    k_ver: torch.Tensor
+    v_ver: torch.Tensor
+    k_draft: torch.Tensor
+    v_draft: torch.Tensor
+    p_target: torch.Tensor
+    draft_input: torch.Tensor
+
+
+BridgeForward = Callable[[torch.Tensor, torch.Tensor, KVBridgeDoc], torch.Tensor]
+
+
+def kv_bridge_loss(
+    k_hat: torch.Tensor,
+    v_hat: torch.Tensor,
+    doc: KVBridgeDoc,
+    draft_logits: torch.Tensor,
+    cfg: KVBridgeConfig,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Forward KL on the bridged draft distribution + normalized KV MSE."""
+    kl = forward_kl_loss(doc.p_target, draft_logits, cfg.tau)
+    mse = normalized_mse(k_hat, doc.k_draft, cfg.eps) + normalized_mse(
+        v_hat, doc.v_draft, cfg.eps
+    )
+    total = cfg.kl_weight * kl + cfg.kv_mse_weight * mse
+    stats = {
+        "kl": float(kl.detach()),
+        "kv_mse": float(mse.detach()),
+        "loss": float(total.detach()),
+    }
+    return total, stats
+
+
+@dataclass
+class BridgeReport:
+    draft_layer: int
+    tap_layer: int
+    steps: int
+    final_loss: float
+    cos_k: float
+    cos_v: float
+    kl: float
+    passed: bool
+    loss_trace: list[float] = field(default_factory=list)
+
+
+def distill_kv_bridge(
+    draft_layer: int,
+    tap_layer: int,
+    bridge: LayerKVBridge,
+    docs: Sequence[KVBridgeDoc],
+    *,
+    draft_forward: BridgeForward,
+    held_out: Sequence[KVBridgeDoc] = (),
+    cfg: KVBridgeConfig | None = None,
+    log_every: int = 250,
+) -> BridgeReport:
+    """Distill one bridge; only bridge parameters take an optimizer step.
+
+    ``draft_forward(k_hat, v_hat, doc) -> [T, vocab] logits`` wraps the
+    frozen drafter: gradient flows through the bridged KV into the bridge,
+    never into trunk weights (the optimizer sees only bridge parameters).
+    """
+    cfg = cfg or bridge.cfg
+    opt = torch.optim.AdamW(bridge.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+    trace: list[float] = []
+    last_loss = float("nan")
+    for step in range(cfg.total_steps):
+        doc = docs[step % len(docs)]
+        for g in opt.param_groups:
+            g["lr"] = lr_at(step, cfg)
+        k_hat, v_hat = bridge(doc.k_ver, doc.v_ver)
+        logits = draft_forward(k_hat, v_hat, doc)
+        loss, _ = kv_bridge_loss(k_hat, v_hat, doc, logits, cfg)
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        opt.step()
+        last_loss = loss.item()
+        if step % log_every == 0 or step == cfg.total_steps - 1:
+            trace.append(last_loss)
+    eval_docs = held_out or docs
+    cos_k = cos_v = kl = 0.0
+    with torch.no_grad():
+        for doc in eval_docs:
+            k_hat, v_hat = bridge(doc.k_ver, doc.v_ver)
+            cos_k += row_cosine_mean(k_hat, doc.k_draft, cfg.eps)
+            cos_v += row_cosine_mean(v_hat, doc.v_draft, cfg.eps)
+            kl += float(forward_kl_loss(doc.p_target, draft_forward(k_hat, v_hat, doc), cfg.tau))
+    n = len(eval_docs)
+    cos_k, cos_v, kl = cos_k / n, cos_v / n, kl / n
+    return BridgeReport(
+        draft_layer=draft_layer,
+        tap_layer=tap_layer,
+        steps=cfg.total_steps,
+        final_loss=last_loss,
+        cos_k=cos_k,
+        cos_v=cos_v,
+        kl=kl,
+        passed=min(cos_k, cos_v) >= cfg.cos_threshold,
+        loss_trace=trace,
+    )
+
+
+def distill_kv_bridges(
+    pairs: Sequence[tuple[int, int]],
+    captures: Mapping[tuple[int, int], Sequence[KVBridgeDoc]],
+    cfg: KVBridgeConfig,
+    *,
+    draft_forwards: Mapping[tuple[int, int], BridgeForward] | BridgeForward,
+    held_out: Mapping[tuple[int, int], Sequence[KVBridgeDoc]] | None = None,
+) -> tuple[dict[tuple[int, int], dict[str, torch.Tensor]], list[BridgeReport]]:
+    """One bridge per (draft_layer, tap_layer) pair; {pair: state_dict}, reports."""
+    heads: dict[tuple[int, int], dict[str, torch.Tensor]] = {}
+    reports: list[BridgeReport] = []
+    held_out = held_out or {}
+    for pair in pairs:
+        docs = captures.get(pair)
+        if not docs:
+            continue
+        fwd = draft_forwards[pair] if isinstance(draft_forwards, Mapping) else draft_forwards
+        bridge = LayerKVBridge(cfg)
+        reports.append(
+            distill_kv_bridge(
+                pair[0], pair[1], bridge, docs,
+                draft_forward=fwd,
+                held_out=held_out.get(pair, ()),
+                cfg=cfg,
+            )
+        )
+        heads[pair] = {k: v.detach().clone() for k, v in bridge.state_dict().items()}
     return heads, reports
 
 

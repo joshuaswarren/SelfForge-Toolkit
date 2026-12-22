@@ -185,3 +185,112 @@ def test_recipe_rejects_bad_optimizer_and_rc_muon_knobs():
     r = d2.DFlash2TrainRecipe()
     r.validate()
     assert "rc_muon" not in r.to_speculators_yaml_dict()["optimizer"]
+
+
+# --- KV bridge (Halo winner transfer #5) --------------------------------
+
+
+def test_normalized_kv_mse_is_scale_free():
+    t = torch.randn(5, 8)
+    assert d2.normalized_kv_mse(3 * t, t) < 1e-10
+    assert d2.normalized_kv_mse(-t, t) > 0.4
+
+
+def test_forward_kl_zero_at_teacher_and_masked():
+    z = torch.randn(6, 7)
+    p = torch.softmax(z, dim=-1)
+    assert float(d2.forward_kl(p, z)) < 1e-5
+    mask = torch.tensor([1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
+    q = torch.log_softmax(z, dim=-1)
+    rows = (p * (torch.log(p.clamp_min(1e-12)) - q)).sum(dim=-1)
+    assert float(d2.forward_kl(p, z, loss_mask=mask)) == pytest.approx(float(rows[:3].mean()))
+
+
+def test_kv_bridge_loss_combines_terms_with_mask():
+    torch.manual_seed(0)
+    t_len, vocab, d = 8, 12, 6
+    p = torch.softmax(torch.randn(t_len, vocab), dim=-1)
+    logits = torch.randn(t_len, vocab)
+    k_target = torch.randn(t_len, d)
+    v_target = torch.randn(t_len, d)
+    k_hat = k_target + 0.05 * torch.randn(t_len, d)
+    v_hat = v_target + 0.05 * torch.randn(t_len, d)
+    mask = torch.ones(t_len)
+    mask[0] = 0
+    loss, stats = d2.dflash2_kv_bridge_loss(
+        p, logits, k_hat, k_target, v_hat, v_target, mask
+    )
+    assert stats["token_count"] == t_len - 1
+    assert stats["loss"] == pytest.approx(stats["kl"] + stats["kv_mse"])
+    assert float(loss) == pytest.approx(stats["loss"])
+    # weights shift the total but not the per-term stats
+    loss2, _ = d2.dflash2_kv_bridge_loss(
+        p, logits, k_hat, k_target, v_hat, v_target, mask,
+        kl_weight=2.0, kv_mse_weight=0.0,
+    )
+    assert float(loss2) == pytest.approx(2 * stats["kl"])
+
+
+def test_kv_bridge_off_by_default_and_yaml_clean():
+    r = d2.DFlash2TrainRecipe()
+    r.validate()
+    assert not r.kv_bridge
+    assert "kv_bridge" not in r.to_speculators_yaml_dict()["selfforge_extensions"]
+    argv = r.speculators_cli_argv(data_path="/d", save_path="/o")
+    assert "--kv-bridge-rank" not in argv
+    assert "resolved_kv_bridge_tap_layer_ids" not in r.to_dict()
+
+
+def test_kv_bridge_recipe_emits_yaml_dict_and_argv():
+    r = d2.DFlash2TrainRecipe(
+        kv_bridge=True,
+        tap_layer_ids=[4, 20, 36],
+        verifier_num_hidden_layers=40,
+    )
+    r.validate()
+    ext = r.to_speculators_yaml_dict()["selfforge_extensions"]["kv_bridge"]
+    assert ext["rank"] == d2.DEFAULT_KV_BRIDGE_RANK == 64
+    assert ext["tap_layer_ids"] == ["4", "20", "36"]
+    assert r.to_dict()["resolved_kv_bridge_tap_layer_ids"] == [4, 20, 36]
+    argv = r.speculators_cli_argv(data_path="/d", save_path="/o")
+    assert argv[argv.index("--kv-bridge-rank") + 1] == "64"
+    i = argv.index("--kv-bridge-tap-layer-ids")
+    assert argv[i + 1 : i + 4] == ["4", "20", "36"]
+
+
+def test_kv_bridge_custom_taps_and_validation():
+    r = d2.DFlash2TrainRecipe(
+        kv_bridge=True,
+        kv_bridge_tap_layer_ids=[8, 16],
+        verifier_num_hidden_layers=40,
+    )
+    assert r.resolved_kv_bridge_tap_layers() == [8, 16]
+    r.validate()
+    with pytest.raises(ValueError, match="rank"):
+        d2.DFlash2TrainRecipe(kv_bridge=True, kv_bridge_rank=0).validate()
+    with pytest.raises(ValueError, match="> 0"):
+        d2.DFlash2TrainRecipe(
+            kv_bridge=True, kv_bridge_kl_weight=0.0, kv_bridge_mse_weight=0.0
+        ).validate()
+    with pytest.raises(ValueError):
+        d2.DFlash2TrainRecipe(
+            kv_bridge=True,
+            kv_bridge_tap_layer_ids=[99],
+            verifier_num_hidden_layers=40,
+        ).validate()
+
+
+def test_kv_bridge_tensor_names_auxiliary_not_draft():
+    names = d2.kv_bridge_tensor_names([(0, 4), (2, 36)])
+    assert names == [
+        "mtp.kv_bridge.0.4.k_down.weight",
+        "mtp.kv_bridge.0.4.k_up.weight",
+        "mtp.kv_bridge.0.4.v_down.weight",
+        "mtp.kv_bridge.0.4.v_up.weight",
+        "mtp.kv_bridge.2.36.k_down.weight",
+        "mtp.kv_bridge.2.36.k_up.weight",
+        "mtp.kv_bridge.2.36.v_down.weight",
+        "mtp.kv_bridge.2.36.v_up.weight",
+    ]
+    draft_names = set(d2.mtp_draft_tensor_names())
+    assert not draft_names.intersection(names)

@@ -9,18 +9,25 @@ with per-shard file SHA-256s.
 * **Streaming** — JSONL is memory-mapped and scanned for line offsets (`iter_jsonl_locators`, no
   retained line bytes); Parquet is read through pyarrow `iter_batches` with a bounded batch size.
   No shard is ever loaded whole into Python memory.
-* **Zero-copy index** — a `RowRef` is `(shard, loc1, loc2, digest)` only: `(offset, length)` for
+* **Zero-copy index** — a `RowRef` is `(shard, loc1, loc2, digest, row_sha256)` only: `(offset, length)` for
   JSONL, `(row_group, row_in_group)` for Parquet. `TraceIndex.read_row(ref)` re-reads one row from
-  its locator on demand; `TraceIndex.iter_rows()` streams kept rows in index order.
+  its locator on demand; `TraceIndex.iter_rows()` streams kept rows in index order. Both refuse a
+  row whose content changed since it was indexed.
 * **Exact dedup** — each row is hashed with SHA-256 over its canonical JSON form (sorted keys,
   compact separators, typed non-JSON values: bytes, temporals, decimals, non-finite floats).
+  A literal object shaped exactly like a typed value (e.g. `{"$bytes": ...}`) is written as
+  `{"$literal": {...}}` so the two never compare equal; other `$` keys are untouched.
   Duplicate rows are dropped, the first occurrence wins in deterministic (shard path, row order)
   order. `--key a,b` hashes only the selected fields; `--no-dedup` keeps duplicate rows.
 * **Exact SHA-256 manifest** — records every shard's path, format, size, file SHA-256, `rows`,
   `kept_rows`, `duplicate_rows`, totals, and `manifest_sha256` (SHA-256 over the canonical manifest
   body). Output is byte-deterministic for identical inputs.
 * **Verify** — `verify` re-hashes each shard, checks sizes and cheap row counts, and checks
-  `manifest_sha256`; any drift is a refusal (exit 44).
+  `manifest_sha256`; any drift is a refusal (exit 44). A shard that already failed its hash or size
+  is not recounted.
+* **Safe outputs** — an output that is an input shard or another output (same path, symlink or hard
+  link) is refused before anything is written. Outputs are staged beside their destination and
+  moved into place only after every read succeeded.
 
 ## Usage
 
@@ -41,12 +48,13 @@ receipt; `canonical_row_bytes(row)` / `row_digest(row, key_fields)`; `file_sha25
 
 ## Tests
 
-`tests/test_trace_shard_loader.py` — 28 synthetic, deterministic cases: canonical hashing (key
+`tests/test_trace_shard_loader.py` — synthetic, deterministic cases: canonical hashing (key
 order, typed values, non-finite values never bare NaN JSON, key fields), JSONL streaming index and
 cross-shard dedup, deterministic shard ordering, dedup-off, blank/CRLF/no-trailing-newline,
 malformed/missing paths, Parquet multi-row-group + mixed JSONL/Parquet dedup, on-demand locator
 reads, exact file SHA-256 manifest and byte determinism, tamper/missing-shard/relative-path verify,
-kept refs round-trip, `dedup` canonical JSONL determinism, and CLI exit codes.
+kept refs round-trip, `dedup` canonical JSONL determinism, output aliasing, staged writes, typed-tag
+collisions, rows changed after indexing, corrupt Parquet, and CLI exit codes.
 
 ```sh
 python3 -m pytest tests/test_trace_shard_loader.py -q

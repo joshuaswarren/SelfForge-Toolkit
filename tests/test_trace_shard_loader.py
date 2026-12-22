@@ -6,6 +6,7 @@ tmp_path; no network, no real trace data.
 from __future__ import annotations
 
 import datetime as dt
+import decimal
 import json
 import math
 import sys
@@ -357,3 +358,122 @@ class TestCli:
         t._write_manifest(mpath, t.build_index([d]).manifest())
         assert t.main(["verify", str(mpath)]) == 0
         assert "ok" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# Input safety: aliasing, staged writes, tag collisions, stale indexes
+# ---------------------------------------------------------------------------
+
+class TestInputSafety:
+    @pytest.mark.parametrize("alias", ["same", "hardlink", "symlink"])
+    @pytest.mark.parametrize("argv", [
+        ["dedup", "SHARD", "--out", "ALIAS"],
+        ["dedup", "SHARD", "--out", "OTHER", "--manifest", "ALIAS"],
+        ["index", "SHARD", "--out", "ALIAS"],
+        ["index", "SHARD", "--kept", "ALIAS"],
+    ])
+    def test_output_aliasing_an_input_is_refused(self, tmp_path, capsys, alias, argv):
+        shard = write_jsonl(tmp_path / "a.jsonl", [ROWS[0], ROWS[0]])
+        before = shard.read_bytes()
+        link = tmp_path / "link.out"
+        if alias == "same":
+            link = shard
+        elif alias == "hardlink":
+            link.hardlink_to(shard)
+        else:
+            link.symlink_to(shard)
+        other = tmp_path / "other.out"
+        names = {"SHARD": str(shard), "ALIAS": str(link), "OTHER": str(other)}
+        assert t.main([names.get(a, a) for a in argv] + ["--json"]) == t.REFUSE
+        assert json.loads(capsys.readouterr().out)["ok"] is False
+        assert shard.read_bytes() == before
+        assert not other.exists()
+
+    def test_outputs_aliasing_each_other_are_refused(self, tmp_path):
+        shard = write_jsonl(tmp_path / "a.jsonl", ROWS)
+        out = tmp_path / "out"
+        (tmp_path / "x").mkdir()
+        assert t.main(["dedup", str(shard), "--out", str(out),
+                       "--manifest", str(tmp_path / "x" / ".." / "out")]) == t.REFUSE
+        assert not out.exists()
+
+    def test_failed_read_leaves_existing_outputs_untouched(self, tmp_path, monkeypatch):
+        shard = write_jsonl(tmp_path / "in" / "a.jsonl", ROWS)
+        out, manifest = tmp_path / "clean.jsonl", tmp_path / "manifest.json"
+        out.write_text("old rows\n")
+        manifest.write_text("old manifest\n")
+        real = t.build_index
+
+        def index_then_mutate(*args, **kwargs):
+            index = real(*args, **kwargs)
+            write_jsonl(shard, [*ROWS[:2], {**ROWS[2], "id": 9}])
+            return index
+
+        monkeypatch.setattr(t, "build_index", index_then_mutate)
+        assert t.main(["dedup", str(shard), "--out", str(out),
+                       "--manifest", str(manifest)]) == t.REFUSE
+        assert out.read_text() == "old rows\n"
+        assert manifest.read_text() == "old manifest\n"
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["clean.jsonl", "in", "manifest.json"]
+
+    def test_output_overwrite_keeps_file_mode(self, tmp_path):
+        shard = write_jsonl(tmp_path / "in" / "a.jsonl", ROWS)
+        out = tmp_path / "clean.jsonl"
+        out.write_text("old\n")
+        out.chmod(0o640)
+        assert t.main(["dedup", str(shard), "--out", str(out)]) == 0
+        assert len(out.read_text().splitlines()) == 3
+        assert out.stat().st_mode & 0o777 == 0o640
+
+    @pytest.mark.parametrize("value", [
+        b"a", dt.date(2026, 1, 2), decimal.Decimal("1.5"), float("nan"), dt.timedelta(1)])
+    def test_typed_value_differs_from_its_literal_tag(self, value):
+        literal = json.loads(t.canonical_row_bytes({"x": value}))
+        escaped = t.canonical_row_bytes(literal)
+        assert t.canonical_row_bytes({"x": value}) != escaped
+        # and the escape itself cannot be forged
+        assert escaped != t.canonical_row_bytes(json.loads(escaped))
+
+    def test_parquet_bytes_and_jsonl_tag_literal_are_both_kept(self, tmp_path):
+        d = tmp_path / "traces"
+        write_parquet(d / "a.parquet", [{"x": b"a"}])
+        write_jsonl(d / "b.jsonl", [{"x": {"$bytes": "YQ=="}}])
+        out = tmp_path / "clean.jsonl"
+        assert t.main(["dedup", str(d), "--out", str(out)]) == 0
+        assert len(set(out.read_text().splitlines())) == 2
+
+    def test_ordinary_dollar_keys_are_written_unchanged(self):
+        row = {"schema": {"$ref": "#/defs/x"}, "$schema": "s", "m": {"$bytes": "a", "n": 1}}
+        assert json.loads(t.canonical_row_bytes(row)) == row
+
+    @pytest.mark.parametrize("key_fields", [None, ("id",)])
+    @pytest.mark.parametrize("fmt", ["jsonl", "parquet"])
+    def test_row_changed_after_indexing_is_refused(self, tmp_path, fmt, key_fields):
+        write = write_jsonl if fmt == "jsonl" else write_parquet
+        shard = write(tmp_path / f"a.{fmt}", [{"id": 1, "v": 1}])
+        index = t.build_index([shard], key_fields=key_fields)
+        write(shard, [{"id": 1, "v": 2}])
+        with pytest.raises(t.TraceShardError, match="changed since"):
+            index.read_row(index.refs[0])
+        with pytest.raises(t.TraceShardError, match="changed since"):
+            list(index.iter_rows())
+
+    def test_truncated_parquet_verifies_as_refusal(self, tmp_path, capsys):
+        shard = write_parquet(tmp_path / "a.parquet", ROWS)
+        mpath = tmp_path / "manifest.json"
+        assert t.main(["index", str(shard), "--out", str(mpath)]) == 0
+        shard.write_bytes(shard.read_bytes()[:-20])
+        capsys.readouterr()
+        assert t.main(["verify", str(mpath), "--json"]) == t.REFUSE
+        receipt = json.loads(capsys.readouterr().out)
+        assert receipt["shards"][0]["rows"] is None  # known-bad shard is not recounted
+        assert any("sha256 mismatch" in f for f in receipt["failures"])
+
+    def test_corrupt_parquet_is_a_shard_error_everywhere(self, tmp_path):
+        shard = write_parquet(tmp_path / "a.parquet", ROWS)
+        index = t.build_index([shard])
+        shard.write_bytes(b"not parquet")
+        for call in (lambda: t.build_index([shard]), lambda: t.count_shard_rows(shard),
+                     lambda: index.read_row(index.refs[0]), lambda: list(index.iter_rows())):
+            with pytest.raises(t.TraceShardError):
+                call()

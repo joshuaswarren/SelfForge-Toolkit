@@ -34,11 +34,13 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import datetime as dt
 import decimal
 import hashlib
 import json
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -57,9 +59,16 @@ class TraceShardError(RuntimeError):
 # Canonical row representation + hashing
 # ---------------------------------------------------------------------------
 
+# Key sets the typed encodings below produce. A literal object with exactly one
+# of these shapes is wrapped in $literal so it cannot pass for a typed value.
+_TAG_SHAPES = ({"$bytes"}, {"$temporal"}, {"$decimal"}, {"$float"},
+               {"$type", "$str"}, {"$literal"})
+
+
 def _normalize_value(value):
     if isinstance(value, dict):
-        return {str(k): _normalize_value(v) for k, v in value.items()}
+        out = {str(k): _normalize_value(v) for k, v in value.items()}
+        return {"$literal": out} if out.keys() in _TAG_SHAPES else out
     if isinstance(value, (list, tuple)):
         return [_normalize_value(v) for v in value]
     if isinstance(value, (bytes, bytearray, memoryview)):
@@ -220,24 +229,35 @@ def _require_pyarrow():
     return pq
 
 
+@contextlib.contextmanager
+def _open_parquet(path: Path):
+    """Open a Parquet shard; any pyarrow failure while it is in use becomes a
+    TraceShardError."""
+    pq = _require_pyarrow()
+    import pyarrow as pa
+
+    try:
+        with pq.ParquetFile(str(path)) as pf:
+            yield pf
+    except (pa.ArrowException, OSError, ValueError, IndexError) as exc:
+        raise TraceShardError(f"{path}: unreadable parquet shard: {exc}") from exc
+
+
 def iter_parquet_rows(path: Path, batch_size: int = 65536):
     """Stream ``((row_group, row_in_group), row)`` from a Parquet shard."""
-    pq = _require_pyarrow()
-    pf = pq.ParquetFile(str(path))
-    for rg_idx in range(pf.num_row_groups):
-        row_in_group = 0
-        for batch in pf.iter_batches(batch_size=batch_size, row_groups=[rg_idx]):
-            for row in batch.to_pylist():
-                yield (rg_idx, row_in_group), row
-                row_in_group += 1
+    with _open_parquet(path) as pf:
+        for rg_idx in range(pf.num_row_groups):
+            row_in_group = 0
+            for batch in pf.iter_batches(batch_size=batch_size, row_groups=[rg_idx]):
+                for row in batch.to_pylist():
+                    yield (rg_idx, row_in_group), row
+                    row_in_group += 1
 
 
 def read_parquet_at(path: Path, row_group: int, row_in_group: int):
     """Read one Parquet row from a locator (zero-copy index lookup)."""
-    pq = _require_pyarrow()
-    pf = pq.ParquetFile(str(path))
-    table = pf.read_row_group(row_group)
-    return table.slice(row_in_group, 1).to_pylist()[0]
+    with _open_parquet(path) as pf:
+        return pf.read_row_group(row_group).slice(row_in_group, 1).to_pylist()[0]
 
 
 def count_shard_rows(path: Path) -> int:
@@ -246,8 +266,8 @@ def count_shard_rows(path: Path) -> int:
     if fmt == "jsonl":
         return sum(1 for _ in iter_jsonl_locators(path))
     if fmt == "parquet":
-        pq = _require_pyarrow()
-        return int(pq.ParquetFile(str(path)).metadata.num_rows)
+        with _open_parquet(path) as pf:
+            return int(pf.metadata.num_rows)
     raise TraceShardError(f"unsupported shard suffix: {path}")
 
 
@@ -256,15 +276,19 @@ def count_shard_rows(path: Path) -> int:
 # ---------------------------------------------------------------------------
 
 class RowRef:
-    """Index entry for one kept row: location + content digest only."""
+    """Index entry for one kept row: location + content digests only.
 
-    __slots__ = ("shard", "loc1", "loc2", "digest")
+    ``digest`` is the dedup digest (key fields only under ``--key``);
+    ``row_sha256`` always covers the whole row and guards later reads."""
 
-    def __init__(self, shard: int, loc1: int, loc2: int, digest: bytes):
+    __slots__ = ("shard", "loc1", "loc2", "digest", "row_sha256")
+
+    def __init__(self, shard: int, loc1: int, loc2: int, digest: bytes, row_sha256: bytes):
         self.shard = int(shard)
         self.loc1 = int(loc1)
         self.loc2 = int(loc2)
         self.digest = digest
+        self.row_sha256 = row_sha256
 
     def locator(self) -> list[int]:
         return [self.loc1, self.loc2]
@@ -302,11 +326,16 @@ class TraceIndex:
     def unique_rows(self) -> int:
         return len(self.refs)
 
+    def _checked(self, ref: RowRef, row):
+        if row_digest(row) != ref.row_sha256:
+            raise TraceShardError(f"{self.shards[ref.shard].path}: row at {ref.locator()} "
+                                  "changed since it was indexed")
+        return row
+
     def read_row(self, ref: RowRef):
         shard = self.shards[ref.shard]
-        if shard.format == "jsonl":
-            return read_jsonl_at(shard.path, ref.loc1, ref.loc2)
-        return read_parquet_at(shard.path, ref.loc1, ref.loc2)
+        read = read_jsonl_at if shard.format == "jsonl" else read_parquet_at
+        return self._checked(ref, read(shard.path, ref.loc1, ref.loc2))
 
     def iter_rows(self):
         """Yield kept unique rows in deterministic index order, reading each
@@ -326,20 +355,20 @@ class TraceIndex:
                         fh.seek(ref.loc1)
                         raw = fh.read(ref.loc2)
                         try:
-                            yield json.loads(raw)
+                            row = json.loads(raw)
                         except ValueError as exc:
                             raise TraceShardError(
                                 f"{shard.path}: invalid JSON at offset {ref.loc1}: {exc}") from exc
+                        yield self._checked(ref, row)
             else:
-                pq = _require_pyarrow()
-                pf = pq.ParquetFile(str(shard.path))
-                current_rg = None
-                table = None
-                for ref in group:
-                    if ref.loc1 != current_rg:
-                        table = pf.read_row_group(ref.loc1)
-                        current_rg = ref.loc1
-                    yield table.slice(ref.loc2, 1).to_pylist()[0]
+                with _open_parquet(shard.path) as pf:
+                    current_rg = None
+                    table = None
+                    for ref in group:
+                        if ref.loc1 != current_rg:
+                            table = pf.read_row_group(ref.loc1)
+                            current_rg = ref.loc1
+                        yield self._checked(ref, table.slice(ref.loc2, 1).to_pylist()[0])
             i = j
 
     def manifest(self) -> dict:
@@ -409,7 +438,8 @@ def build_index(paths, *, key_fields=None, dedup: bool = True,
                     dups += 1
                     return
                 seen[digest] = (shard_idx, kept)
-            refs.append(RowRef(shard_idx, loc1, loc2, digest))
+            refs.append(RowRef(shard_idx, loc1, loc2, digest,
+                               row_digest(row) if keys else digest))
             kept += 1
 
         if fmt == "jsonl":
@@ -488,10 +518,10 @@ def verify_manifest(manifest_path: Path, *, check_rows: bool = True) -> dict:
                     report["ok"] = False
                     report["failures"].append(
                         f"size mismatch: manifest {shard.get('size')} != actual {size}")
-                if check_rows:
+                if check_rows and report["ok"]:
                     try:
                         rows = count_shard_rows(path)
-                    except TraceShardError as exc:
+                    except (TraceShardError, OSError) as exc:
                         report["ok"] = False
                         report["failures"].append(str(exc))
                     else:
@@ -544,19 +574,54 @@ def _parse_key_fields(raw: str | None) -> tuple[str, ...] | None:
     return fields or None
 
 
-def _write_kept_refs(path: Path, index: TraceIndex) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fh:
-        for entry in index.kept_refs():
-            fh.write(json.dumps(entry, sort_keys=True, separators=(",", ":"),
-                                ensure_ascii=False) + "\n")
+def _refuse_aliases(inputs: list[Path], outputs: list[Path]) -> None:
+    """Refuse an output that is an input or another output, by path or inode."""
+    taken = list(inputs)
+    for out in outputs:
+        for other in taken:
+            if out.resolve() == other.resolve() or (
+                    out.exists() and other.exists() and out.samefile(other)):
+                raise TraceShardError(f"output {out} is the same file as {other}")
+        taken.append(out)
+
+
+def _publish(outputs) -> None:
+    """Write every ``(path, chunks)`` to a sibling temp file, then move them all
+    into place, so a failed read never destroys an existing output."""
+    staged: list[tuple[Path, Path]] = []
+    try:
+        for path, chunks in outputs:
+            path = path.resolve()  # write through a symlink, as open() would
+            path.parent.mkdir(parents=True, exist_ok=True)
+            special = path.exists() and not path.is_file()  # /dev/stdout and friends
+            tmp = path if special else path.with_name(f".{path.name}.{os.getpid()}.tmp")
+            with open(tmp, "wb" if special else "xb") as fh:
+                if not special:
+                    staged.append((tmp, path))
+                for chunk in chunks:
+                    fh.write(chunk)
+            if path.is_file():
+                tmp.chmod(path.stat().st_mode & 0o7777)
+        for tmp, path in staged:
+            os.replace(tmp, path)
+    finally:
+        for tmp, _ in staged:
+            tmp.unlink(missing_ok=True)
+
+
+def _kept_ref_lines(index: TraceIndex):
+    for entry in index.kept_refs():
+        yield (json.dumps(entry, sort_keys=True, separators=(",", ":"),
+                          ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def _manifest_bytes(manifest: dict) -> bytes:
+    return (json.dumps(manifest, indent=2, sort_keys=True,
+                       ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
 
 
 def _write_manifest(path: Path, manifest: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(manifest, indent=2, sort_keys=True,
-                               ensure_ascii=False, allow_nan=False) + "\n",
-                    encoding="utf-8")
+    _publish([(path, [_manifest_bytes(manifest)])])
 
 
 def main(argv=None) -> int:
@@ -599,19 +664,26 @@ def main(argv=None) -> int:
 
     try:
         key_fields = _parse_key_fields(args.key)
-        index = build_index(args.shards, key_fields=key_fields,
+        manifest_path = args.out if args.cmd == "index" else args.manifest
+        rows_path = args.kept if args.cmd == "index" else args.out
+        files = discover_shards(args.shards)
+        _refuse_aliases(files, [p for p in (rows_path, manifest_path) if p is not None])
+        index = build_index(files, key_fields=key_fields,
                             dedup=not getattr(args, "no_dedup", False))
         manifest = index.manifest()
-    except TraceShardError as exc:
-        receipt = _refusal("trace_shard_index", str(exc))
+        outputs = []
+        if rows_path is not None:
+            outputs.append((rows_path, _kept_ref_lines(index) if args.cmd == "index" else
+                            (canonical_row_bytes(row) + b"\n" for row in index.iter_rows())))
+        if manifest_path is not None:
+            outputs.append((manifest_path, [_manifest_bytes(manifest)]))
+        _publish(outputs)
+    except (TraceShardError, OSError) as exc:
+        receipt = _refusal(f"trace_shard_{args.cmd}", str(exc))
         print(_dump_json(receipt) if args.json else _text_summary(receipt), end="")
         return REFUSE
 
     if args.cmd == "index":
-        if args.out is not None:
-            _write_manifest(args.out, manifest)
-        if args.kept is not None:
-            _write_kept_refs(args.kept, index)
         if args.json:
             print(_dump_json(manifest))
         else:
@@ -623,12 +695,6 @@ def main(argv=None) -> int:
         return 0
 
     if args.cmd == "dedup":
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        with open(args.out, "wb") as fh:
-            for row in index.iter_rows():
-                fh.write(canonical_row_bytes(row) + b"\n")
-        if args.manifest is not None:
-            _write_manifest(args.manifest, manifest)
         if args.json:
             summary = dict(manifest)
             summary["check"] = "trace_shard_dedup"

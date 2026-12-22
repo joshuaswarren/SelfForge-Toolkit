@@ -48,6 +48,27 @@ def test_dla_window_validation_and_lm_head_off():
         d.dla_targets(dict(TEXT, layer_types=["unknown"] * 40))
 
 
+def test_dla_qsa_plan_pins_the_deterministic_backward():
+    plan = d.dla_qsa_plan(MODEL)
+    assert plan["schema"] == d.QSA_SCHEMA
+    assert plan["layers"] == [31, 35]  # full attention inside the DLA window
+    assert plan["modules"] == [f"model.language_model.layers.{i}.self_attn" for i in (31, 35)]
+    assert plan["backward"] == "key_tile_major"
+    assert plan["writer"] == "(key_tile, kv_head)"
+    assert plan["atomics"] == "none"
+    assert plan["routing_window"] == d.QSA_ROUTING_WINDOW == 2048
+    assert [m.split(".self_attn")[0] for m in plan["modules"]] == \
+        [f"{d.root_prefix(MODEL)}.layers.{i}" for i in plan["layers"]]
+    with pytest.raises(ValueError):
+        d.dla_qsa_plan(MODEL, (39, 28))
+
+
+def test_qsa_window_constant_matches_the_backward_module():
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import qsa_ordered_bwd as qb
+    assert d.QSA_ROUTING_WINDOW == qb.QSA_ROUTING_WINDOW == 2048
+
+
 def test_nvfp4_exclusion_matches_published_275():
     exc = d.nvfp4_exclude_modules()
     assert len(exc) == 275 and len(set(exc)) == 275
@@ -104,3 +125,7 @@ def test_cli(tmp_path, capsys):
     out = tmp_path / "exclude.json"
     assert d.main(["exclude", "--out", str(out)]) == 0
     assert json.loads(out.read_text())["excluded_count"] == 275
+    capsys.readouterr()
+    assert d.main(["qsa", "--config", str(cfg)]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["layers"] == [31, 35] and plan["routing_window"] == 2048

@@ -10,6 +10,36 @@ from delight import group_advantages
 
 EFFORTS = ("low", "high", "xhigh")
 MODES = ("capability", "compression")
+# The Gen-8 routing window of the deterministic QSA backward
+# (scripts/qsa_ordered_bwd.py, kept torch-free here for the recipe path).
+QSA_ROUTING_WINDOW = 2048
+
+
+def qsa_geometry(config: dict) -> dict:
+    """The attention shape the deterministic QSA backward must serve.
+
+    One writer per (key tile, kv head): q heads group onto kv heads, so
+    ``num_attention_heads % num_key_value_heads`` must be 0, and head_dim
+    must be a power of two for the kernel path. Missing
+    ``num_key_value_heads`` means multi-head attention. Refuses a shape the
+    backward cannot serve rather than training with reordered gradients.
+    """
+    composite = config.get("model_type") == "qwen4_moe"
+    text = config.get("text_config", {}) if composite else config
+    q_heads = text.get("num_attention_heads")
+    kv_heads = text.get("num_key_value_heads", q_heads)
+    head_dim = text.get("head_dim")
+    if head_dim is None:
+        hidden = text.get("hidden_size")
+        if type(hidden) is int and type(q_heads) is int and q_heads and hidden % q_heads == 0:
+            head_dim = hidden // q_heads
+    # type() and not isinstance(): a JSON true is an int to isinstance.
+    if not (type(q_heads) is int and type(kv_heads) is int and q_heads >= 1
+            and 1 <= kv_heads <= q_heads and q_heads % kv_heads == 0
+            and type(head_dim) is int and head_dim >= 1 and head_dim & (head_dim - 1) == 0):
+        raise ValueError("checkpoint attention shape does not fit the deterministic QSA backward")
+    return {"q_heads": q_heads, "kv_heads": kv_heads, "kv_group": q_heads // kv_heads,
+            "head_dim": head_dim, "routing_window": QSA_ROUTING_WINDOW}
 
 
 def validate(cfg: dict) -> None:
@@ -43,6 +73,7 @@ def attach(model, cfg: dict):
 
     validate(cfg)
     paths = targets(model.config.to_dict())
+    qsa_geometry(model.config.to_dict())  # refuse a shape the deterministic backward cannot serve
     for path in paths:
         model.get_submodule(path)
     model.requires_grad_(False)

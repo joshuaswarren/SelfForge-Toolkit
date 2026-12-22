@@ -18,6 +18,7 @@ WarCollarIndustries/Qwen4-35B-A3B-Chiseled:
 
     qwen4_dla.py targets --config model/config.json --lo 28 --hi 39
     qwen4_dla.py exclude --out configs/qwen4-35b-a3b-nvfp4-exclude.json
+    qwen4_dla.py qsa --config model/config.json
 """
 from __future__ import annotations
 
@@ -26,6 +27,12 @@ import json
 from pathlib import Path
 
 SCHEMA = "selfforge-qwen4-dla/1"
+QSA_SCHEMA = "selfforge-qwen4-qsa/1"
+# Gen-8 routing window of the deterministic key-tile-major QSA backward
+# (scripts/qsa_ordered_bwd.py): one writer per (key tile, kv head), no
+# atomics; a key tile never holds contributors from outside one
+# 2048-token span.
+QSA_ROUTING_WINDOW = 2048
 GDN_PROJ = ("in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj")
 ATTN_PROJ = ("q_proj", "k_proj", "v_proj", "o_proj")
 # Tegiwa's measured window on the 40-layer trunk.
@@ -130,6 +137,25 @@ def nvfp4_exclude_modules(num_layers: int = 40, full_attention_period: int = 4,
     return out
 
 
+def dla_qsa_plan(config: dict, window: tuple[int, int] = DLA_WINDOW) -> dict:
+    """The deterministic QSA backward contract for the DLA window.
+
+    Every full-attention layer inside [lo, hi) takes LoRA on qkvo, so its
+    gradients must come from the key-tile-major backward: one writer per
+    (key tile, kv head) for the 40 q-heads / 8 kv-heads grouped-query
+    shape, no atomics, the Gen-8 routing window."""
+    layers = layer_types(config)
+    lo, hi = window
+    if not (0 <= lo < hi <= len(layers)):
+        raise ValueError(f"window {window} outside the {len(layers)}-layer trunk")
+    attn = [i for i in range(lo, hi) if layers[i] in FULL_ATTENTION]
+    root = root_prefix(config)
+    return {"schema": QSA_SCHEMA, "layers": attn,
+            "modules": [f"{root}.layers.{i}.self_attn" for i in attn],
+            "backward": "key_tile_major", "writer": "(key_tile, kv_head)",
+            "atomics": "none", "routing_window": QSA_ROUTING_WINDOW}
+
+
 def exclusion_plan(**kwargs) -> dict:
     modules = nvfp4_exclude_modules(**kwargs)
     return {"schema": SCHEMA, "quant_algo": "NVFP4", "group_size": 16,
@@ -148,11 +174,18 @@ def main(argv: list[str] | None = None) -> int:
     e = sub.add_parser("exclude", help="the NVFP4 BF16-keep exclusion list")
     e.add_argument("--layers", type=int, default=40)
     e.add_argument("--out", type=Path)
+    s = sub.add_parser("qsa", help="the deterministic QSA backward contract for the window")
+    s.add_argument("--config", type=Path, required=True, help="model config.json")
+    s.add_argument("--lo", type=int, default=DLA_WINDOW[0])
+    s.add_argument("--hi", type=int, default=DLA_WINDOW[1])
     args = ap.parse_args(argv)
 
     if args.cmd == "targets":
         cfg = json.loads(args.config.read_text())
         print("\n".join(dla_targets(cfg, (args.lo, args.hi), not args.no_lm_head)))
+    elif args.cmd == "qsa":
+        cfg = json.loads(args.config.read_text())
+        print(json.dumps(dla_qsa_plan(cfg, (args.lo, args.hi)), indent=2))
     else:
         plan = exclusion_plan(num_layers=args.layers)
         text = json.dumps(plan, indent=2) + "\n"

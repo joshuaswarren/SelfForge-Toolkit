@@ -29,6 +29,36 @@ def test_language_only_full_schedule_and_bad_layouts():
             qwen.targets(dict(TEXT, layer_types=bad))
 
 
+def test_qsa_geometry_certifies_the_deterministic_backward_shape():
+    # The Qwen4-35B-A3B trunk: 40 q heads grouped onto 8 kv heads.
+    text = dict(TEXT, num_attention_heads=40, num_key_value_heads=8, hidden_size=2560)
+    geom = qwen.qsa_geometry({"model_type": "qwen4_moe", "text_config": text})
+    assert geom == {"q_heads": 40, "kv_heads": 8, "kv_group": 5, "head_dim": 64,
+                    "routing_window": 2048}
+    # head_dim is taken over hidden_size // heads when present, and a missing
+    # num_key_value_heads is multi-head attention.
+    geom = qwen.qsa_geometry(dict(TEXT, num_attention_heads=4, head_dim=32))
+    assert geom["kv_heads"] == 4 and geom["kv_group"] == 1 and geom["head_dim"] == 32
+    geom = qwen.qsa_geometry(dict(TEXT, num_attention_heads=4, hidden_size=64))
+    assert geom["head_dim"] == 16
+    for bad in (dict(TEXT, num_attention_heads=6, num_key_value_heads=4, hidden_size=96),
+                dict(TEXT, num_attention_heads=4, hidden_size=72),   # head_dim 18, not a power of two
+                dict(TEXT),                                          # no head shape at all
+                dict(TEXT, num_attention_heads=4, hidden_size=65),   # 65 // 4 is 16, but 65 / 4 is not
+                dict(TEXT, num_attention_heads=True, hidden_size=64),
+                dict(TEXT, num_attention_heads=4, num_key_value_heads=True, hidden_size=64),
+                dict(TEXT, num_attention_heads=4, head_dim=True),
+                dict(TEXT, num_attention_heads=1, hidden_size=True),
+                dict(TEXT, num_attention_heads=4, num_key_value_heads=8, hidden_size=64)):
+        with pytest.raises(ValueError, match="deterministic QSA backward"):
+            qwen.qsa_geometry(bad)
+
+
+def test_qsa_window_constant_matches_the_backward_module():
+    import qsa_ordered_bwd as qb
+    assert qwen.QSA_ROUTING_WINDOW == qb.QSA_ROUTING_WINDOW == 2048
+
+
 @pytest.mark.parametrize("key,change", [("qwen4_lora", {"rank": 64}), ("muse_route8", {"steps": 7})])
 def test_dryrun_rejects_preset_drift(key, change):
     config = load_config(ROOT / "configs/gen7-selfforge-35b.yaml")

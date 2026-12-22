@@ -6,6 +6,7 @@ needed; those tests are skipped where triton is not installed. Set
 ``QSA_ORDERED_BWD_REQUIRE_TRITON=1`` to make a missing triton a failure.
 """
 import ast
+import hashlib
 import importlib.util
 import json
 import os
@@ -37,17 +38,20 @@ def _causal_scores(t_len, n_blocks, seed):
     return scores.masked_fill(unseen, float("-inf"))
 
 
-def _case(t_len, heads, head_dim, n_blocks, k_blocks, seed):
+def _case(t_len, heads, head_dim, n_blocks, k_blocks, seed, kv_heads=None):
+    """q is [T, heads, D]; k/v are [T, kv_heads, D] (kv_heads=heads is MHA)."""
+    kv_heads = heads if kv_heads is None else kv_heads
     g = torch.Generator().manual_seed(seed)
-    q, k, v = (torch.randn(t_len, heads, head_dim, generator=g) for _ in range(3))
+    q = torch.randn(t_len, heads, head_dim, generator=g)
+    k, v = (torch.randn(t_len, kv_heads, head_dim, generator=g) for _ in range(2))
     blocks = qb.select_blocks(_causal_scores(t_len, n_blocks, seed), k_blocks)
     dout = torch.randn(t_len, heads, head_dim, generator=g)
     return q, k, v, blocks, dout
 
 
-def _backward_inputs(shape, seed):
+def _backward_inputs(shape, seed, kv_heads=None):
     """(q, dout, p, ds, blocks, n_blocks): what the dK / dV writers take."""
-    q, k, v, blocks, dout = _case(*shape, seed=seed)
+    q, k, v, blocks, dout = _case(*shape, seed=seed, kv_heads=kv_heads)
     n_blocks = shape[3]
     out, p, _, v_sel = qb.qsa_attention_forward(q, k, v, blocks, n_blocks)
     dp = torch.einsum("thd,tkrhd->tkrh", dout, v_sel)
@@ -128,6 +132,19 @@ def test_inverse_routing_refuses_a_window_that_would_truncate():
         qb.inverse_routing(blocks, 1, max_window=8)
 
 
+def test_routing_window_is_pinned_at_2048():
+    """Gen-8 window: a key tile holds at most one (row, slot) per row of the
+    2048-token span that can see it. More is refused, never truncated."""
+    assert qb.QSA_ROUTING_WINDOW == 2048
+    blocks = torch.zeros(2050, 1, dtype=torch.uint8)  # one tile, 2050 contributors
+    with pytest.raises(ValueError, match="max_window=2048"):
+        qb.inverse_routing(blocks, 1)
+    rows, _, counts = qb.inverse_routing(blocks, 1, max_window=4096)
+    assert int(counts[0]) == 2050 and rows.shape[1] == 2050
+    rows, _, counts = qb.inverse_routing(blocks[:2048], 1)
+    assert int(counts[0]) == 2048 and rows.shape[1] == 2048
+
+
 @pytest.mark.parametrize("shape", [(37, 4, 16, 10, 3), (64, 2, 32, 8, 8), (131, 1, 8, 13, 4)])
 def test_torch_walk_matches_autograd_within_float32_rounding(shape):
     """dq, dk, dv against autograd on the same forward, which accumulates dK
@@ -168,6 +185,101 @@ def test_torch_walk_skips_a_selected_block_that_holds_no_token():
         assert torch.allclose(mine, ref, atol=1e-5, rtol=1e-4), name
 
 
+@pytest.mark.parametrize("shape", [(37, 8, 2, 16, 10, 3), (61, 6, 3, 8, 7, 4), (64, 4, 4, 32, 8, 8)])
+def test_gqa_torch_walk_matches_autograd_within_float32_rounding(shape):
+    """Grouped-query attention: one writer per (key block, kv head); the
+    query heads of a group accumulate into their kv head in a fixed order.
+    Shape is (tokens, q_heads, kv_heads, head_dim, n_blocks, k_blocks)."""
+    t_len, heads, kv_heads, head_dim, n_blocks, k_blocks = shape
+    q, k, v, blocks, dout = _case(t_len, heads, head_dim, n_blocks, k_blocks,
+                                  seed=5, kv_heads=kv_heads)
+    dq, dk, dv = qb.qsa_attention_backward(q, k, v, blocks, n_blocks, dout)
+
+    assert dq.shape == q.shape and dk.shape == dv.shape == k.shape
+    autograd = [x.clone().requires_grad_(True) for x in (q, k, v)]
+    out, *_ = qb.qsa_attention_forward(*autograd, blocks, n_blocks)
+    out.backward(dout)
+    for name, mine, ref in zip(("dq", "dk", "dv"), (dq, dk, dv), (x.grad for x in autograd)):
+        assert torch.allclose(mine, ref, atol=1e-5, rtol=1e-4), name
+
+
+def test_gqa_head_shapes_are_validated():
+    q, dout, p, ds, blocks, n_blocks = _backward_inputs((37, 4, 16, 10, 3), seed=12)
+    for bad in (0, 3, 8):  # nothing, not a divisor of 4, more heads than q has
+        with pytest.raises(ValueError, match="kv_heads"):
+            qb.fixed_order_dk_dv(q, dout, p, ds, blocks, n_blocks, kv_heads=bad)
+    k = torch.randn(37, 3, 16)  # 3 kv heads cannot group onto 4 query heads
+    with pytest.raises(ValueError, match="kv_heads"):
+        qb.qsa_attention_forward(q, k, k.clone(), blocks, n_blocks)
+
+
+def _grad_hash(*tensors):
+    digest = hashlib.sha256()
+    for t in tensors:
+        digest.update(t.detach().cpu().contiguous().view(torch.int32).numpy().tobytes())
+    return digest.hexdigest()
+
+
+@pytest.mark.parametrize("heads,kv_heads", [(4, 4), (8, 2)])
+def test_gradient_hashes_are_bit_identical_across_repeated_runs(heads, kv_heads):
+    q, k, v, blocks, dout = _case(29, heads, 16, 8, 3, seed=14, kv_heads=kv_heads)
+    first = _grad_hash(*qb.qsa_attention_backward(q, k, v, blocks, 8, dout))
+    second = _grad_hash(*qb.qsa_attention_backward(q, k, v, blocks, 8, dout))
+    assert first == second
+
+
+def test_slot_permuted_selection_gives_identical_dk_dv_hashes():
+    """The writer's own order: with p and ds held fixed, listing the same
+    selections in a different slot order must not move one bit of dK or dV."""
+    t_len, heads, kv_heads, head_dim, n_blocks, k_blocks = 61, 4, 2, 16, 8, 4
+    q, k, v, blocks, dout = _case(t_len, heads, head_dim, n_blocks, k_blocks,
+                                  seed=16, kv_heads=kv_heads)
+    out, p, _, v_sel = qb.qsa_attention_forward(q, k, v, blocks, n_blocks)
+    group = heads // kv_heads
+    dout5 = dout.reshape(t_len, kv_heads, group, head_dim)
+    p5 = p.reshape(t_len, k_blocks, p.shape[2], kv_heads, group)
+    dp = torch.einsum("tvhd,tkrvd->tkrvh", dout5, v_sel)
+    ds = (p5 * (dp - (dout5 * out.reshape(t_len, kv_heads, group, head_dim))
+                .sum(dim=-1)[:, None, None, :, :])).reshape(t_len, k_blocks, p.shape[2], heads)
+    dk, dv = qb.fixed_order_dk_dv(q, dout, p, ds, blocks, n_blocks, kv_heads=kv_heads)
+    order = torch.randperm(k_blocks, generator=torch.Generator().manual_seed(8))
+    dk2, dv2 = qb.fixed_order_dk_dv(q, dout, p[:, order], ds[:, order], blocks[:, order],
+                                    n_blocks, kv_heads=kv_heads)
+    assert _grad_hash(dk, dv) == _grad_hash(dk2, dv2)
+
+
+_HASH_CHILD = textwrap.dedent("""
+    import hashlib, sys
+    sys.path.insert(0, {scripts!r})
+    import torch
+    import qsa_ordered_bwd as qb
+
+    g = torch.Generator().manual_seed(15)
+    t_len, q_heads, kv_heads, head_dim, n_blocks, k_blocks = 29, 8, 2, 16, 8, 3
+    q = torch.randn(t_len, q_heads, head_dim, generator=g)
+    k, v = (torch.randn(t_len, kv_heads, head_dim, generator=g) for _ in range(2))
+    block_size = -(-t_len // n_blocks)
+    scores = torch.randn(t_len, n_blocks, generator=g)
+    scores[torch.arange(t_len)[:, None] // block_size < torch.arange(n_blocks)[None, :]] = float("-inf")
+    blocks = qb.select_blocks(scores, k_blocks)
+    dout = torch.randn(t_len, q_heads, head_dim, generator=g)
+    digest = hashlib.sha256()
+    for t in qb.qsa_attention_backward(q, k, v, blocks, n_blocks, dout):
+        digest.update(t.cpu().view(torch.int32).numpy().tobytes())
+    print(digest.hexdigest())
+""")
+
+
+def test_gradient_hashes_repeat_across_processes():
+    """Two interpreter runs must produce bit-identical gradient hashes."""
+    cmd = [sys.executable, "-c", _HASH_CHILD.format(scripts=str(SCRIPTS))]
+    runs = [subprocess.run(cmd, capture_output=True, text=True, timeout=300) for _ in range(2)]
+    for proc in runs:
+        assert proc.returncode == 0, proc.stderr[-2000:]
+    hashes = [proc.stdout.strip() for proc in runs]
+    assert hashes[0] == hashes[1] and len(hashes[0]) == 64
+
+
 def test_every_row_must_select_a_token():
     q, k, v = (torch.randn(8, 2, 8) for _ in range(3))
     blocks = torch.full((8, 2), 4, dtype=torch.uint8)  # nothing selected anywhere
@@ -203,14 +315,16 @@ def test_no_atomic_is_called_anywhere_in_the_module():
 
 
 _TRITON_CHILD = textwrap.dedent("""
-    import json, sys
+    import hashlib, json, sys
     sys.path.insert(0, {scripts!r})
     import torch
     import qsa_ordered_bwd as qb
 
-    def case(t_len, heads, head_dim, n_blocks, k_blocks, seed):
+    def case(t_len, heads, head_dim, n_blocks, k_blocks, seed, kv_heads=None):
+        kv_heads = heads if kv_heads is None else kv_heads
         g = torch.Generator().manual_seed(seed)
-        q, k, v = (torch.randn(t_len, heads, head_dim, generator=g) for _ in range(3))
+        q = torch.randn(t_len, heads, head_dim, generator=g)
+        k, v = (torch.randn(t_len, kv_heads, head_dim, generator=g) for _ in range(2))
         block_size = -(-t_len // n_blocks)
         scores = torch.randn(t_len, n_blocks, generator=g)
         scores[torch.arange(t_len)[:, None] // block_size < torch.arange(n_blocks)[None, :]] = float("-inf")
@@ -221,10 +335,18 @@ _TRITON_CHILD = textwrap.dedent("""
     def bits(a, b):
         return bool((a.view(torch.int32) == b.view(torch.int32)).all())
 
+    def digest(*ts):
+        h = hashlib.sha256()
+        for t in ts:
+            h.update(t.cpu().contiguous().view(torch.int32).numpy().tobytes())
+        return h.hexdigest()
+
     out = []
-    for shape in [(29, 4, 16, 8, 3), (61, 2, 32, 8, 4), (64, 4, 8, 8, 8), (5, 1, 16, 4, 2)]:
-        t_len, heads, head_dim, n_blocks, k_blocks = shape
-        q, k, v, blocks, dout = case(*shape, seed=6)
+    for shape in [(29, 4, 16, 8, 3, None), (61, 2, 32, 8, 4, None), (64, 4, 8, 8, 8, None),
+                  (5, 1, 16, 4, 2, None), (29, 8, 16, 8, 3, 2), (61, 6, 32, 8, 4, 2)]:
+        t_len, heads, head_dim, n_blocks, k_blocks, kv_heads = shape
+        q, k, v, blocks, dout = case(t_len, heads, head_dim, n_blocks, k_blocks,
+                                     seed=6, kv_heads=kv_heads)
         dq, dk, dv = qb.qsa_attention_backward(q, k, v, blocks, n_blocks, dout)
         dq2, dk2, dv2 = qb.qsa_attention_backward(q, k, v, blocks, n_blocks, dout, kernel=True)
         dq3, dk3, dv3 = qb.qsa_attention_backward(q, k, v, blocks, n_blocks, dout, kernel=True)
@@ -232,18 +354,25 @@ _TRITON_CHILD = textwrap.dedent("""
             "shape": list(shape),
             "kernel_equals_walk": bits(dk2, dk) and bits(dv2, dv) and bits(dq2, dq),
             "rerun_is_bit_identical": bits(dk3, dk2) and bits(dv3, dv2),
+            "hashes": [digest(dq, dk, dv), digest(dq2, dk2, dv2), digest(dq3, dk3, dv3)],
         }})
 
     # The kernel's own order: with p and ds held fixed, listing the same selections
-    # in a different slot order must not move one bit of dK or dV.
-    q, k, v, blocks, dout = case(61, 2, 32, 8, 4, seed=7)
+    # in a different slot order must not move one bit of dK or dV (GQA case).
+    q, k, v, blocks, dout = case(61, 4, 32, 8, 4, seed=7, kv_heads=2)
     n_blocks = 8
+    kv_heads = 2
     fwd, p, _, v_sel = qb.qsa_attention_forward(q, k, v, blocks, n_blocks)
-    dp = torch.einsum("thd,tkrhd->tkrh", dout, v_sel)
-    ds = p * (dp - (dout * fwd).sum(dim=-1)[:, None, None, :])
-    dk, dv = qb.triton_qsa_dk_dv(q, dout, p, ds, blocks, n_blocks)
+    group = 4 // kv_heads
+    dout5 = dout.reshape(61, kv_heads, group, 32)
+    dp = torch.einsum("tvhd,tkrvd->tkrvh", dout5, v_sel)
+    ds = (p.reshape(61, 4, p.shape[2], kv_heads, group)
+          * (dp - (dout5 * fwd.reshape(61, kv_heads, group, 32)).sum(dim=-1)[:, None, None, :, :])
+          ).reshape(61, 4, p.shape[2], 4)
+    dk, dv = qb.triton_qsa_dk_dv(q, dout, p, ds, blocks, n_blocks, kv_heads=kv_heads)
     order = torch.randperm(4, generator=torch.Generator().manual_seed(8))
-    dk_swapped, dv_swapped = qb.triton_qsa_dk_dv(q, dout, p[:, order], ds[:, order], blocks[:, order], n_blocks)
+    dk_swapped, dv_swapped = qb.triton_qsa_dk_dv(
+        q, dout, p[:, order], ds[:, order], blocks[:, order], n_blocks, kv_heads=kv_heads)
     print(json.dumps({{"cases": out,
                        "slot_order_free": bits(dk_swapped, dk) and bits(dv_swapped, dv)}}))
 """)
@@ -257,9 +386,12 @@ def test_kernel_matches_the_torch_walk_bit_for_bit_in_the_interpreter():
         capture_output=True, text=True, env=env, timeout=600, check=False)
     assert proc.returncode == 0, proc.stderr[-3000:]
     res = json.loads(proc.stdout.strip().splitlines()[-1])
-    assert [c["shape"] for c in res["cases"]] == [[29, 4, 16, 8, 3], [61, 2, 32, 8, 4],
-                                                   [64, 4, 8, 8, 8], [5, 1, 16, 4, 2]]
+    assert [c["shape"] for c in res["cases"]] == [
+        [29, 4, 16, 8, 3, None], [61, 2, 32, 8, 4, None], [64, 4, 8, 8, 8, None],
+        [5, 1, 16, 4, 2, None], [29, 8, 16, 8, 3, 2], [61, 6, 32, 8, 4, 2]]
     assert all(c["kernel_equals_walk"] and c["rerun_is_bit_identical"] for c in res["cases"]), res
+    # walk hash == kernel hash == rerun hash, per case
+    assert all(len(set(c["hashes"])) == 1 for c in res["cases"]), res
     assert res["slot_order_free"] is True
 
 

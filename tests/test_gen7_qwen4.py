@@ -44,6 +44,11 @@ def test_qsa_geometry_certifies_the_deterministic_backward_shape():
     for bad in (dict(TEXT, num_attention_heads=6, num_key_value_heads=4, hidden_size=96),
                 dict(TEXT, num_attention_heads=4, hidden_size=72),   # head_dim 18, not a power of two
                 dict(TEXT),                                          # no head shape at all
+                dict(TEXT, num_attention_heads=4, hidden_size=65),   # 65 // 4 is 16, but 65 / 4 is not
+                dict(TEXT, num_attention_heads=True, hidden_size=64),
+                dict(TEXT, num_attention_heads=4, num_key_value_heads=True, hidden_size=64),
+                dict(TEXT, num_attention_heads=4, head_dim=True),
+                dict(TEXT, num_attention_heads=1, hidden_size=True),
                 dict(TEXT, num_attention_heads=4, num_key_value_heads=8, hidden_size=64)):
         with pytest.raises(ValueError, match="deterministic QSA backward"):
             qwen.qsa_geometry(bad)

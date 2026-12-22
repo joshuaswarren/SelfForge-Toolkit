@@ -145,6 +145,46 @@ def test_routing_window_is_pinned_at_2048():
     assert int(counts[0]) == 2048 and rows.shape[1] == 2048
 
 
+def test_bounded_window_is_one_span_and_one_slot_per_row():
+    """Counting contributors is not enough: two far-apart rows are only two
+    contributors, and so is one row that lists the same tile twice."""
+    blocks = torch.full((2049, 1), 1, dtype=torch.uint8)  # sentinel: nothing picked
+    blocks[0] = blocks[2048] = 0
+    with pytest.raises(ValueError, match="span"):
+        qb.inverse_routing(blocks, 1)
+    assert int(qb.inverse_routing(blocks[1:], 1)[2][0]) == 1
+    blocks[2048], blocks[2047] = 1, 0  # rows 0 and 2047 fit one 2048-row span
+    assert int(qb.inverse_routing(blocks, 1)[2][0]) == 2
+
+    with pytest.raises(ValueError, match="more than once"):
+        qb.inverse_routing(torch.tensor([[0, 0], [0, 1]]), 2)
+    assert qb.inverse_routing(torch.tensor([[2, 2], [0, 1]]), 2)[2].tolist() == [1, 1]
+    # Lifting the bound lifts the whole contract.
+    assert qb.inverse_routing(torch.tensor([[0, 0], [0, 1]]), 2, None)[2].tolist() == [3, 1]
+
+
+@pytest.mark.parametrize("bad, match", [
+    (torch.tensor([[-1, 0]] * 4), "block ids must be in"),
+    (torch.tensor([[3, 0]] * 4), "block ids must be in"),
+    (torch.tensor([[0.75, 0.0]] * 4), "integer dtype"),
+    (torch.tensor([[0, 1]] * 3), "one row per query"),
+    (torch.tensor([[0, 1]]), "one row per query"),  # would broadcast
+])
+def test_forward_validates_blocks_before_indexing(bad, match):
+    q = torch.zeros(4, 1, 1)
+    v = torch.arange(4.0).reshape(4, 1, 1)
+    with pytest.raises(ValueError, match=match):
+        qb.qsa_attention_forward(q, q, v, bad, 2)
+
+
+@needs_triton
+def test_max_window_keeps_its_positional_slot():
+    q = torch.zeros(4, 1, 1)
+    weights = torch.zeros(4, 1, 4, 1)
+    with pytest.raises(ValueError, match="max_window=2"):
+        qb.triton_qsa_dk_dv(q, q, weights, weights, torch.zeros(4, 1, dtype=torch.uint8), 1, 2)
+
+
 @pytest.mark.parametrize("shape", [(37, 4, 16, 10, 3), (64, 2, 32, 8, 8), (131, 1, 8, 13, 4)])
 def test_torch_walk_matches_autograd_within_float32_rounding(shape):
     """dq, dk, dv against autograd on the same forward, which accumulates dK

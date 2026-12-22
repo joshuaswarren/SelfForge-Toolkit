@@ -31,11 +31,12 @@ def qsa_geometry(config: dict) -> dict:
     head_dim = text.get("head_dim")
     if head_dim is None:
         hidden = text.get("hidden_size")
-        if isinstance(hidden, int) and isinstance(q_heads, int) and q_heads:
+        if type(hidden) is int and type(q_heads) is int and q_heads and hidden % q_heads == 0:
             head_dim = hidden // q_heads
-    if not (isinstance(q_heads, int) and isinstance(kv_heads, int) and q_heads >= 1
+    # type() and not isinstance(): a JSON true is an int to isinstance.
+    if not (type(q_heads) is int and type(kv_heads) is int and q_heads >= 1
             and 1 <= kv_heads <= q_heads and q_heads % kv_heads == 0
-            and isinstance(head_dim, int) and head_dim >= 1 and head_dim & (head_dim - 1) == 0):
+            and type(head_dim) is int and head_dim >= 1 and head_dim & (head_dim - 1) == 0):
         raise ValueError("checkpoint attention shape does not fit the deterministic QSA backward")
     return {"q_heads": q_heads, "kv_heads": kv_heads, "kv_group": q_heads // kv_heads,
             "head_dim": head_dim, "routing_window": QSA_ROUTING_WINDOW}

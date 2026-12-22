@@ -124,9 +124,10 @@ def inverse_routing(blocks: torch.Tensor, n_blocks: int,
     ``counts[b]`` entries of ``rows[b]`` and ``slots[b]`` are the query rows
     and the slots that picked it, in ascending row order; the rest of the
     window is -1. ``max_window`` — the Gen-8 ``QSA_ROUTING_WINDOW`` by
-    default — refuses a table whose busiest block needs a wider window: a
-    window that silently truncated would drop gradient. Pass ``None`` to
-    lift the bound.
+    default — refuses a table that breaks the window contract: a block picked
+    twice by one row, or by rows that do not fit one ``max_window``-row span.
+    A window that silently truncated would drop gradient. Pass ``None`` to
+    lift the contract.
     """
     _check_blocks(blocks, n_blocks)
     ids = blocks.to(torch.int64)
@@ -138,17 +139,25 @@ def inverse_routing(blocks: torch.Tensor, n_blocks: int,
     order = torch.argsort(slots, stable=True)
     order = order[torch.argsort(rows[order], stable=True)]
     order = order[torch.argsort(ids[picked][order], stable=True)]
-    rows, slots = rows[order], slots[order]
-    counts = torch.bincount(ids[picked][order], minlength=n_blocks).to(torch.int32)
+    rows, slots, tiles = rows[order], slots[order], ids[picked][order]
+    counts = torch.bincount(tiles, minlength=n_blocks).to(torch.int32)
     width = max(int(counts.max()), 1) if counts.numel() else 1
     if max_window is not None and width > max_window:
         raise ValueError(
             f"the busiest key block has {width} contributors, more than max_window={max_window}")
+    first = torch.cumsum(counts, dim=0, dtype=torch.int64) - counts.to(torch.int64)
+    if max_window is not None:
+        if bool(((tiles[1:] == tiles[:-1]) & (rows[1:] == rows[:-1])).any()):
+            raise ValueError("a query row selects the same key block more than once")
+        used = counts > 0
+        spans = rows[(first + counts - 1)[used]] - rows[first[used]] + 1
+        if bool((spans > max_window).any()):
+            raise ValueError(f"a key block's query rows span {int(spans.max())} rows, "
+                             f"more than max_window={max_window}")
     window_rows = torch.full((n_blocks, width), -1, dtype=torch.int32)
     window_slots = torch.full((n_blocks, width), -1, dtype=torch.int32)
-    first = torch.cumsum(counts, dim=0, dtype=torch.int64) - counts.to(torch.int64)
-    window_rows[ids[picked][order], torch.arange(rows.numel()) - first[ids[picked][order]]] = rows.to(torch.int32)
-    window_slots[ids[picked][order], torch.arange(rows.numel()) - first[ids[picked][order]]] = slots.to(torch.int32)
+    window_rows[tiles, torch.arange(rows.numel()) - first[tiles]] = rows.to(torch.int32)
+    window_slots[tiles, torch.arange(rows.numel()) - first[tiles]] = slots.to(torch.int32)
     return window_rows, window_slots, counts
 
 
@@ -251,8 +260,8 @@ if triton is not None:
         tl.store(dk_ptr + out, acc_dk, mask=tok_valid[:, None])
         tl.store(dv_ptr + out, acc_dv, mask=tok_valid[:, None])
 
-    def triton_qsa_dk_dv(q, dout, p, ds, blocks, n_blocks, *, kv_heads=None,
-                         max_window: Optional[int] = QSA_ROUTING_WINDOW):
+    def triton_qsa_dk_dv(q, dout, p, ds, blocks, n_blocks,
+                         max_window: Optional[int] = QSA_ROUTING_WINDOW, *, kv_heads=None):
         """dK and dV in one Triton program per (key block, kv head), no atomics.
 
         float32 only; ``head_dim`` and the block size must be powers of two.
@@ -308,6 +317,10 @@ def qsa_attention_forward(q, k, v, blocks, n_blocks):
     for name, x in (("q", q), ("k", k), ("v", v)):
         if x.dtype != torch.float32:
             raise ValueError(f"{name} must be float32, got {x.dtype}")
+    # Before any indexing: a negative id would read the last tile, silently.
+    _check_blocks(blocks, n_blocks)
+    if blocks.shape[0] != n_tokens:
+        raise ValueError("blocks needs one row per query row")
     ids = blocks.to(torch.int64)
     block_size = -(-n_tokens // n_blocks)
     n_slots = ids.shape[1]

@@ -70,8 +70,74 @@ METRIC_DIRECTIONS: dict[str, str] = {
 }
 REGRESSION_METRICS = tuple(METRIC_DIRECTIONS)
 
+# Dual credit-assignment tracking (WB #276): pass@1 + pass@8 + advantage
+# entropy ride alongside the regression metrics in every evaluation.
+DUAL_TRACKING_METRICS = ("pass_at_1", "pass_at_8", "adv_entropy")
+
 StateDict = Mapping[str, torch.Tensor]
 MetricsFn = Callable[[Mapping[str, torch.Tensor]], Mapping[str, float]]
+
+
+def pass_at_k(n: int, c: int, k: int) -> float:
+    """Unbiased pass@k: 1 - C(n-c, k)/C(n, k) in product form.
+
+    ``n`` rollouts, ``c`` correct. ``k > n`` degrades to pass@n — a group
+    smaller than k cannot draw k samples.
+    """
+    if n <= 0 or not (0 <= c <= n):
+        raise ValueError(f"need 0 <= c <= n, got c={c}, n={n}")
+    k = min(k, n)
+    if k < 1:
+        raise ValueError(f"k must be >= 1, got {k}")
+    if n - c < k:
+        return 1.0
+    return 1.0 - math.prod((n - c - i) / (n - i) for i in range(k))
+
+
+def advantage_entropy(solve_rates) -> float:
+    """Mean binary entropy (nats) of per-task solve rates.
+
+    Groups whose rollouts all-solve or all-fail contribute zero — the
+    zero-advantage share of the batch the credit-assignment fix targets.
+    """
+    rates = [float(r) for r in solve_rates]
+    if not rates:
+        raise ValueError("solve_rates must be non-empty")
+    for r in rates:
+        if not math.isfinite(r) or not (0.0 <= r <= 1.0):
+            raise ValueError(f"solve rates must lie in [0, 1], got {r}")
+
+    def _h(p: float) -> float:
+        if p <= 0.0 or p >= 1.0:
+            return 0.0
+        return -(p * math.log(p) + (1.0 - p) * math.log(1.0 - p))
+
+    return sum(_h(r) for r in rates) / len(rates)
+
+
+def dual_tracking(rollout_outcomes) -> dict[str, float]:
+    """pass@1 + pass@8 + advantage entropy for one eval's rollout outcomes.
+
+    ``rollout_outcomes`` maps task -> iterable of per-rollout bools (or
+    {task: (n, c)} counts). Returns the three DUAL_TRACKING_METRICS.
+    """
+    pairs: list[tuple[int, int]] = []
+    for item in rollout_outcomes.values() if isinstance(rollout_outcomes, Mapping) else rollout_outcomes:
+        if isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], int):
+            n, c = item
+        else:
+            flags = [bool(x) for x in item]
+            n, c = len(flags), sum(flags)
+        if n <= 0 or not (0 <= c <= n):
+            raise ValueError(f"invalid outcome pair n={n}, c={c}")
+        pairs.append((n, c))
+    if not pairs:
+        raise ValueError("rollout_outcomes must be non-empty")
+    return {
+        "pass_at_1": sum(pass_at_k(n, c, 1) for n, c in pairs) / len(pairs),
+        "pass_at_8": sum(pass_at_k(n, c, 8) for n, c in pairs) / len(pairs),
+        "adv_entropy": advantage_entropy([c / n for n, c in pairs]),
+    }
 
 
 @dataclass(frozen=True)
@@ -101,6 +167,9 @@ class ReleaseGateResult:
     decision: RegressionDecision
     evaluations: dict[str, dict[str, float]]
     soup_state_dict: dict[str, torch.Tensor] | None = None
+    # pass@1/pass@8/adv_entropy per evaluated stage (sft/rl/soup), when the
+    # eval_fn reports them — informational, never part of the gate decision.
+    tracking: dict[str, dict[str, float]] | None = None
 
 
 def _require_finite(metrics: Mapping[str, float], label: str) -> dict[str, float]:
@@ -137,6 +206,16 @@ def decide_regression(sft_metrics: Mapping[str, float],
                               compared=tuple(compared))
 
 
+def _tracking_from(evaluations: dict[str, dict[str, float]]) -> dict[str, dict[str, float]] | None:
+    """Pull the DUAL_TRACKING_METRICS out of each stage's metrics, if present."""
+    out = {
+        stage: {k: float(m[k]) for k in DUAL_TRACKING_METRICS if k in m}
+        for stage, m in evaluations.items()
+    }
+    out = {s: t for s, t in out.items() if t}
+    return out or None
+
+
 def auto_soup_on_regression(sft_sd: StateDict, rl_sd: StateDict,
                             eval_fn: MetricsFn,
                             w_sft: float = DEFAULT_W_SFT) -> ReleaseGateResult:
@@ -154,11 +233,13 @@ def auto_soup_on_regression(sft_sd: StateDict, rl_sd: StateDict,
     evaluations = {"sft": sft_metrics, "rl": rl_metrics}
     if not decision.regressed:
         return ReleaseGateResult(chosen="rl", regressed=False,
-                                 decision=decision, evaluations=evaluations)
+                                 decision=decision, evaluations=evaluations,
+                                 tracking=_tracking_from(evaluations))
     soup = soup_state_dicts(sft_sd, rl_sd, w_hq=w_sft)
     evaluations["soup"] = dict(eval_fn(soup))
     return ReleaseGateResult(chosen="soup", regressed=True, decision=decision,
-                             evaluations=evaluations, soup_state_dict=soup)
+                             evaluations=evaluations, soup_state_dict=soup,
+                             tracking=_tracking_from(evaluations))
 
 
 def _load_state_dict(path: Path) -> dict[str, torch.Tensor]:
@@ -197,7 +278,7 @@ def run_release_gate(sft_path: str | Path, rl_path: str | Path,
         result = ReleaseGateResult(
             chosen=result.chosen, regressed=result.regressed,
             decision=result.decision, evaluations=result.evaluations,
-            soup_state_dict=result.soup_state_dict)
+            soup_state_dict=result.soup_state_dict, tracking=result.tracking)
     if receipt_out is not None:
         receipt = {
             "schema": "release-gate/1",
@@ -205,6 +286,7 @@ def run_release_gate(sft_path: str | Path, rl_path: str | Path,
             "regressed": result.regressed,
             "w_sft": float(w_sft),
             "evaluations": result.evaluations,
+            "tracking": result.tracking,
             "failing_metrics": [list(f) for f in result.decision.failing_metrics],
             "compared": [list(c) for c in result.decision.compared],
         }

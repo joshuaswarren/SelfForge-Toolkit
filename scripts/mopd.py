@@ -55,6 +55,72 @@ except ImportError:  # pragma: no cover - direct module import path
 ADV_CLIP = 5.0
 
 
+class TeacherDriftError(RuntimeError):
+    """A MOPD teacher moved after the frozen-teacher pin (WB #276)."""
+
+
+class FrozenTeacherGuard:
+    """Frozen-teacher invariant for the MOPD teacher roster (WB #276).
+
+    The credit-assignment contract needs every teacher to be the same
+    function for the whole distillation. ``nn.Module`` teachers get the
+    static check — eval mode and zero ``requires_grad`` params, at bind
+    and at every ``verify()``. Callable teachers (remote heads, captured
+    logp providers) get the dynamic check: a fixed probe run must be
+    bitwise deterministic, and ``verify()`` re-runs it demanding
+    ``torch.equal`` against the bound reference — a swapped checkpoint or
+    a stochastic forward is caught before it rewrites a single advantage.
+    """
+
+    def __init__(self, teachers, probe_input: torch.Tensor) -> None:
+        if not teachers:
+            raise ValueError("teachers must be non-empty")
+        self._teachers = list(teachers)
+        self._probe = probe_input
+        self._refs = []
+        for i, t in enumerate(self._teachers):
+            self._check_module(t, i)
+            self._refs.append(self._deterministic_probe(t, i))
+
+    @staticmethod
+    def _check_module(t, i: int) -> None:
+        if not isinstance(t, torch.nn.Module):
+            return
+        if t.training:
+            raise ValueError(f"teacher[{i}] must be in eval mode")
+        bad = [n for n, p in t.named_parameters() if p.requires_grad]
+        if bad:
+            raise ValueError(
+                f"teacher[{i}] has requires_grad params: {bad[:4]}")
+
+    def _deterministic_probe(self, t, i: int) -> torch.Tensor:
+        with torch.no_grad():
+            a = t(self._probe)
+            b = t(self._probe)
+        a = torch.as_tensor(a)
+        b = torch.as_tensor(b)
+        if a.shape != b.shape:
+            raise ValueError(f"teacher[{i}] probe shape instability")
+        if not torch.equal(a, b):
+            raise ValueError(
+                f"teacher[{i}] is not deterministic on the probe — "
+                "a stochastic teacher cannot anchor credit assignment")
+        return a.detach()
+
+    def verify(self) -> None:
+        """Re-pin modules and re-run probes; raise TeacherDriftError on drift."""
+        for i, t in enumerate(self._teachers):
+            try:
+                self._check_module(t, i)
+            except ValueError as e:
+                raise TeacherDriftError(str(e)) from e
+            with torch.no_grad():
+                now = torch.as_tensor(t(self._probe))
+            if now.shape != self._refs[i].shape or not torch.equal(now, self._refs[i]):
+                raise TeacherDriftError(
+                    f"teacher[{i}] drifted: probe output changed since bind")
+
+
 def per_token_logp(logits: torch.Tensor, labels: torch.Tensor,
                    ignore_index: int = -100) -> torch.Tensor:
     """Per-token log-prob of ``labels`` under ``logits`` [B, T, V].

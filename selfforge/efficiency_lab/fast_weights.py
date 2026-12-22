@@ -33,6 +33,8 @@ class NightReport:
     rolled_back: bool = False
     holdout_before: dict[str, float] = field(default_factory=dict)
     holdout_after: dict[str, float] = field(default_factory=dict)
+    retention_before: dict[str, float] = field(default_factory=dict)
+    retention_after: dict[str, float] = field(default_factory=dict)
     regressions: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
@@ -78,16 +80,19 @@ class NightlyConsolidator:
     """Runs one ``night()`` per chunk; the student supplies the fast/slow stores."""
 
     def __init__(self, student, guard: HoldoutGuard, *, surprise_gain: float = 0.02,
-                 truncate_rank: int | None = None):
+                 truncate_rank: int | None = None,
+                 retention: "Post128KRetentionGate | None" = None):
         self.student, self.guard = student, guard
         self.surprise_gain = float(surprise_gain)
         self.truncate_rank = truncate_rank
+        self.retention = retention
         self.nights: list[NightReport] = []
 
     def night(self, index: int, chunk_size: int,
               train_chunk: Callable[[object], None], probe_nll: Callable[[object], float]) -> NightReport:
         student = self.student
         hold_before = self.guard.scores(student)                 # pre-night holdout scores
+        ret_before = self.retention.scores(student) if self.retention else {}
         nll_before = float(probe_nll(student))
         snap = student.snapshot()
         train_chunk(student)                                     # fast (+ base) update on the chunk
@@ -103,6 +108,12 @@ class NightlyConsolidator:
         hold_after = self.guard.scores(student)
         report.holdout_after = hold_after
         report.regressions = self.guard.regressions(hold_before, hold_after)
+        if self.retention:
+            ret_after = self.retention.scores(student)
+            report.retention_before, report.retention_after = ret_before, ret_after
+            report.regressions += [
+                f"post128k:{n}" for n in self.retention.regressions(ret_before, ret_after)
+            ]
         if report.regressions:
             student.restore(snap)
             report.rolled_back = True
@@ -110,3 +121,60 @@ class NightlyConsolidator:
             report.consolidated = True
         self.nights.append(report)
         return report
+
+
+# ---------------------------------------------------------------------------
+# WB #273 (KAIST TTT): strict 3-way On/Off/Baseline verdict + post-128K gate
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ThreeWayVerdict:
+    """Strict 3-arm TTT evaluation verdict: on / off / baseline.
+
+    ``passed`` requires the TTT-on arm to clear BOTH comparators — the
+    fast-weights-off arm (so consolidation, not the eval harness, produced
+    the gain) and the pre-night baseline (so the night actually helped).
+    Every arm score must be finite; a missing or NaN arm fails closed.
+    """
+
+    on: float
+    off: float
+    baseline: float
+    passed: bool
+    reason: str
+
+
+def three_way_verdict(on: float, off: float, baseline: float, *,
+                      min_gain: float = 0.0, tolerance: float = 0.0) -> ThreeWayVerdict:
+    """Compare the three arms: on >= off - tol AND on >= baseline + min_gain."""
+    vals = {"on": float(on), "off": float(off), "baseline": float(baseline)}
+    for name, v in vals.items():
+        if v != v or v in (float("inf"), float("-inf")):
+            raise ValueError(f"three-way arm {name!r} is not a finite score: {v}")
+    if tolerance < 0.0 or min_gain < 0.0:
+        raise ValueError("tolerance and min_gain must be >= 0")
+    if vals["on"] < vals["off"] - tolerance:
+        return ThreeWayVerdict(vals["on"], vals["off"], vals["baseline"], False,
+                               "on arm regressed vs off arm")
+    if vals["on"] < vals["baseline"] + min_gain:
+        return ThreeWayVerdict(vals["on"], vals["off"], vals["baseline"], False,
+                               "on arm failed to beat baseline by min_gain")
+    return ThreeWayVerdict(vals["on"], vals["off"], vals["baseline"], True, "ok")
+
+
+class Post128KRetentionGate(HoldoutGuard):
+    """Long-context retention guard: evaluators score AFTER a 128K prefix.
+
+    Same contract as ``HoldoutGuard`` — every named evaluator is checked
+    and any drop beyond tolerance is a regression — but its evaluators are
+    understood to probe post-128K-token retention specifically, so a night
+    cannot trade long-context recall for short-probe NLL gains.
+    """
+
+    def __init__(self, evaluators, tolerance: float = 0.0,
+                 prefix_tokens: int = 128_000):
+        super().__init__(evaluators, tolerance)
+        if prefix_tokens < 1:
+            raise ValueError("prefix_tokens must be >= 1")
+        self.prefix_tokens = int(prefix_tokens)

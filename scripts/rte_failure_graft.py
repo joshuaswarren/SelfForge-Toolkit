@@ -138,6 +138,8 @@ def graft_record(f: dict, task: Any) -> dict:
 
 def cut_recovery_record(record: dict) -> dict:
     """Prefill the crime scene through verifier feedback, stopping before gold."""
+    if str(record.get("task_id") or "").startswith("v5-hld-"):
+        raise ValueError("held-out tasks cannot enter recovery RL records")
     messages = record.get("messages")
     if record.get("schema") != SCHEMA or not isinstance(messages, list):
         raise ValueError("recovery RL cutting needs a gen8-rte-graft/1 record")
@@ -158,6 +160,7 @@ def cut_recovery_record(record: dict) -> dict:
             "obstacle_injected": True,
             "decision_point": len(prefill),
             "obstacle": graft_meta.get("agent_reason"),
+            "failed_provenance": graft_meta.get("failed_provenance"),
             "source_schema": SCHEMA,
             "trace": graft_meta.get("trace") or {},
         },
@@ -207,7 +210,10 @@ def quarantine_environments(findings: list[dict]) -> tuple[list[dict], dict]:
             raise ValueError(f"finding {row_number}: env_id must be a non-empty string")
         failure_type = row.get("failure_type")
         if failure_type not in ("reward_hacking", "shortcut"):
-            raise ValueError(f"finding {row_number}: unsupported failure_type {failure_type!r}")
+            raise ValueError(
+                f"finding {row_number}: unsupported failure_type; "
+                "expected reward_hacking or shortcut"
+            )
         confirmed = row.get("confirmed", False)
         if not isinstance(confirmed, bool):
             raise ValueError(f"finding {row_number}: confirmed must be a bool")

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -116,6 +117,56 @@ def test_recovery_rl_refuses_heldout_eval_rows():
     records, counts = rg.recovery_rl([row], TASKS)
     assert records == []
     assert counts["skipped_heldout"] == 1 and counts["rl_cut"] == 0
+
+
+def test_direct_cut_refuses_real_heldout_task_prompt():
+    import optbench_v5h as v5h
+
+    task = v5h.load_tasks_v5h()[0]
+    record = rg.graft_record({
+        "variant": task.variant, "reason": "uniform: non-tensor output",
+        "failed_src": "def forward(*args): return None", "ref": {},
+    }, task)
+    with pytest.raises(ValueError, match="held-out"):
+        rg.cut_recovery_record(record)
+
+
+def test_malformed_failure_type_does_not_leak_nested_reasoning(tmp_path):
+    canary = "SENSITIVE_CANARY_164"
+    audits = tmp_path / "bad-audits.jsonl"
+    audits.write_text(json.dumps({
+        "env_id": "env-a", "confirmed": True,
+        "failure_type": {"label": "shortcut", "reasoning": canary},
+    }) + "\n")
+    quarantine = tmp_path / "should-not-exist.jsonl"
+    script = Path(__file__).resolve().parent.parent / "scripts" / "rte_failure_graft.py"
+    result = subprocess.run(
+        [sys.executable, str(script), "--env-audits", str(audits),
+         "--quarantine-out", str(quarantine)],
+        capture_output=True, text=True, timeout=20, check=False,
+    )
+    assert result.returncode != 0
+    assert "unsupported failure_type" in result.stderr
+    assert canary not in result.stderr and canary not in result.stdout
+    assert not quarantine.exists()
+
+
+def test_mixed_rl_batch_preserves_per_row_failed_provenance():
+    base = {
+        "schema": "optbench-v5-eval/1", "task_id": PUB.task_id,
+        "family": PUB.family, "tier": PUB.tier, "variant": 0,
+        "verdict": "fail", "reason": "uniform: non-tensor output",
+    }
+    records, counts = rg.recovery_rl([
+        base,
+        {**base, "source": "def forward(x, residual, w): return 0"},
+    ], TASKS)
+    assert [rec["recovery"]["failed_provenance"] for rec in records] == [
+        "synthesized-stub", "receipt",
+    ]
+    assert counts["synthesized_provenance"] == 1
+    assert counts["receipt_provenance"] == 1
+    assert all("failure_reason" not in rec["recovery"] for rec in records)
 
 
 def test_recovery_rl_rejects_an_uncut_or_malformed_record():

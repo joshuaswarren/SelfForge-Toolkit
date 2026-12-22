@@ -5,6 +5,7 @@
 # Optional speed: flash-linear-attention + causal-conv1d for the
 # delta-net fast path (torch fallback works without them).
 torch>=2.6
+numpy>=1.24,<3
 pyyaml>=6
 transformers>=5.5.0
 peft>=0.17

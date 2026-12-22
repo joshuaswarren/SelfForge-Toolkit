@@ -451,6 +451,21 @@ class TestDiff:
                             ("F32", [N_EXPERTS], f32_bytes(GOOD))})
         assert g.assert_router_bias_preserved(src, good)["ok"] is True
 
+    @pytest.mark.parametrize("bad", [float("nan"), float("inf"), -1e-6, "0.1", True])
+    def test_non_finite_or_negative_tolerances_are_refused(self, tmp_path, bad):
+        src = model_dir(tmp_path, "base",
+                        **{"model.layers.0.mlp.gate.bias":
+                           ("F32", [N_EXPERTS], f32_bytes(GOOD))})
+        tgt = model_dir(tmp_path, "merged",
+                        **{"model.layers.0.mlp.gate.bias":
+                           ("F32", [N_EXPERTS], f32_bytes(GOOD))})
+        with pytest.raises(ValueError):
+            g.diff_checkpoints(src, tgt, atol=bad)
+        with pytest.raises(ValueError):
+            g.diff_checkpoints(src, tgt, rtol=bad)
+        with pytest.raises(ValueError):
+            g.check_checkpoint(tgt, atol=bad)
+
 
 # ---------------------------------------------------------------------------
 # CLI
@@ -502,3 +517,17 @@ class TestCli:
                            ("F32", [N_EXPERTS], b"\x00" * (4 * N_EXPERTS))})
         assert g.main(["check", str(bad)]) == g.REFUSE
         assert "REFUSE" in capsys.readouterr().out
+
+    def test_cli_nan_tolerance_refuses_json(self, tmp_path, capsys):
+        src = model_dir(tmp_path, "base",
+                        **{"model.layers.0.mlp.gate.bias":
+                           ("F32", [N_EXPERTS], f32_bytes(GOOD))})
+        tgt = model_dir(tmp_path, "merged",
+                        **{"model.layers.0.mlp.gate.bias":
+                           ("F32", [N_EXPERTS], f32_bytes(GOOD))})
+        assert g.main(["diff", str(src), str(tgt), "--atol", "nan", "--json"]) == g.REFUSE
+        out = json.loads(capsys.readouterr().out)
+        assert out["ok"] is False and any("atol" in f for f in out["failures"])
+        assert g.main(["check", str(tgt), "--rtol", "-1", "--json"]) == g.REFUSE
+        out = json.loads(capsys.readouterr().out)
+        assert out["ok"] is False and any("rtol" in f for f in out["failures"])

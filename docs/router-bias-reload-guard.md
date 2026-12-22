@@ -39,8 +39,9 @@ read for the small router-bias tensors, in chunks:
 * `diff SOURCE TARGET [--allow-changed]` — matches router-bias tensors across naming conventions by
   layer (`model.layers.N` / `blk.N` / `h.N` / `blocks.N`); refuses `MISSING`, `ZEROED`, `SHAPE` and
   `CHANGED` (float compare `max_abs_diff > atol + rtol * max|source|`, default `1e-6` / `1e-5`;
-  `--allow-changed` downgrades changed to a warning). Extra zeroed router-bias tensors in the target
-  are refused too.
+  `atol`/`rtol` are validated as finite non-negative numbers before comparison and the CLI refuses
+  NaN/negative tolerances with a 44 JSON receipt; `--allow-changed` downgrades changed to a
+  warning). Extra zeroed router-bias tensors in the target are refused too.
 * Python hook: `assert_router_bias_preserved(source, target)` raises `RouterBiasError` before an
   export or eval runs; `check_checkpoint` / `diff_checkpoints` return the JSON receipt.
 
@@ -49,12 +50,12 @@ Exit codes follow the repo convention: `0` pass, `44` refuse, `2` usage. Every r
 
 ## Tests
 
-`tests/test_router_bias_reload_guard.py` — 51 synthetic, deterministic, CPU-only cases: name
+`tests/test_router_bias_reload_guard.py` — 57 synthetic, deterministic, CPU-only cases: name
 classification (router spellings vs non-router biases), layer extraction, zeroed/shaped/bad safetensors
 (single + sharded), duplicate shard tensors, config-driven aux-free expectation, npz (MLX) and GGUF
-checks, identical/missing/zeroed/changed/shape/extra diffs, cross-format safetensors→GGUF and
-safetensors→npz diffs, non-finite values surviving strict JSON, `assert_router_bias_preserved`, and
-CLI exit codes / receipts.
+checks, identical/missing/zeroed/changed/shape/extra diffs, finite/negative tolerance validation,
+cross-format safetensors→GGUF and safetensors→npz diffs, non-finite values surviving strict JSON,
+`assert_router_bias_preserved`, and CLI exit codes / receipts.
 
 ```sh
 python3 -m pytest tests/test_router_bias_reload_guard.py -q

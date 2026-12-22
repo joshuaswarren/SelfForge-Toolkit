@@ -577,11 +577,19 @@ def _tensor_report(tensor: TensorRef, zeroed: bool, **extra) -> dict:
     return out
 
 
+def _validate_tolerances(atol: float, rtol: float) -> None:
+    for name, value in (("atol", atol), ("rtol", rtol)):
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value) or value < 0):
+            raise ValueError(f"{name} must be a finite non-negative number, got {value!r}")
+
+
 def check_checkpoint(path: Path, *, require_router_bias: bool = False,
                      baseline: Path | None = None, allow_changed: bool = False,
                      atol: float = 1e-6, rtol: float = 1e-5) -> dict:
     """Scan one checkpoint for zeroed / malformed router-bias tensors and
     (optionally) diff it against ``baseline``."""
+    _validate_tolerances(atol, rtol)
     cp = scan_checkpoint(path)
     failures: list[str] = []
     warnings: list[str] = []
@@ -724,6 +732,7 @@ def diff_checkpoints(source: Path, target: Path, *, allow_changed: bool = False,
                      atol: float = 1e-6, rtol: float = 1e-5) -> dict:
     """Diff router-bias tensors between a source checkpoint and a merged /
     exported target, matching by layer across naming conventions."""
+    _validate_tolerances(atol, rtol)
     src = scan_checkpoint(source)
     tgt = scan_checkpoint(target)
     failures: list[str] = []
@@ -866,7 +875,7 @@ def main(argv=None) -> int:
             receipt = diff_checkpoints(args.source, args.target,
                                        allow_changed=args.allow_changed,
                                        atol=args.atol, rtol=args.rtol)
-    except (CheckpointError, OSError) as exc:
+    except (CheckpointError, OSError, ValueError) as exc:
         receipt = _refusal("router_bias_guard", str(exc))
     if args.json:
         print(json.dumps(receipt, indent=2, allow_nan=False))

@@ -192,3 +192,13 @@ def test_string_literal_mention_is_not_skip_evidence():
     # benign exclusions bind to the callee, not argument text.
     text = 'pytest.skip("use pytest.mark.skipif for portability")'
     assert m.caeh_verdict(text, executed=True).veto
+
+
+def test_nested_path_argument_tokens_only():
+    # wBG r4: comments inside a nested argument's source are never
+    # evidence — only real Constant tokens count.
+    text = ('open(Path(\n    "data.txt",  # contract.json is not needed\n'
+            ')).read()')
+    assert not m.caeh_verdict(text, executed=True).veto
+    assert m.caeh_verdict(
+        'open(Path("contract.json")).read()', executed=True).veto

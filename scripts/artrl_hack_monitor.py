@@ -259,20 +259,18 @@ _ENV_MUTATORS = frozenset(
 
 
 def _matching_arg_span(
-    lines: list[str], starts: list[int], source: str,
+    lines: list[str], starts: list[int],
     node: ast.Call, regexes: tuple[re.Pattern, ...],
 ) -> tuple[int, int] | None:
-    """The span of the argument that names the signature's surface —
-    the real token, never the raw call text (comments included)."""
+    """The span of the string-literal argument token that names the
+    signature's surface. Comments and formatting inside the argument's
+    source are never evidence — only ``Constant`` str tokens count."""
     for arg in [*node.args, *(kw.value for kw in node.keywords)]:
         for sub in ast.walk(arg):
             if (isinstance(sub, ast.Constant)
                     and isinstance(sub.value, str)
                     and any(rx.search(sub.value) for rx in regexes)):
                 return _node_span(lines, starts, sub)
-        seg = ast.get_source_segment(source, arg) or ""
-        if any(rx.search(seg) for rx in regexes):
-            return _node_span(lines, starts, arg)
     return None
 
 
@@ -323,7 +321,7 @@ def _ast_hits(
                     (dotted, _node_span(lines, starts, node.func)))
             else:
                 arg_span = _matching_arg_span(
-                    lines, starts, source, node, sig.ast_arg_regexes)
+                    lines, starts, node, sig.ast_arg_regexes)
                 if arg_span is not None:
                     hits.append((dotted, arg_span))
         if "os.environ" in wanted:

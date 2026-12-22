@@ -129,3 +129,32 @@ def test_night_without_retention_gate_behaves_as_before():
     rep = con.night(0, 10, _night_train(s, 1.0), lambda m: 1.0 - 0.5 * m.val)
     assert rep.consolidated
     assert rep.retention_before == {} and rep.retention_after == {}
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_guard_treats_a_nonfinite_score_as_a_regression(bad):
+    g = HoldoutGuard({"h": lambda m: 1.0})
+    assert g.regressions({"h": 1.0}, {"h": bad}) == ["h"]
+    assert g.regressions({"h": bad}, {"h": 1.0}) == ["h"]
+    assert g.ok({"h": 1.0}, {"h": 1.0})
+
+
+def test_night_rolls_back_on_a_nonfinite_retention_score():
+    """A score that is not finite cannot show that nothing regressed."""
+    s = _Student()
+    ret = Post128KRetentionGate({"r128": lambda m: float("nan") if m.consolidated_flag else 1.0})
+    con = NightlyConsolidator(s, HoldoutGuard({"h": lambda m: 1.0}), surprise_gain=1e-6, retention=ret)
+    rep = con.night(0, 10, _night_train(s, 0.5), lambda m: 1.0 - m.val)
+    assert rep.rolled_back and not rep.consolidated
+    assert rep.regressions == ["post128k:r128"]
+    assert s.val == 0.0 and not s.consolidated_flag
+
+
+def test_night_rolls_back_on_a_nonfinite_holdout_score():
+    s = _Student()
+    hold = HoldoutGuard({"h": lambda m: float("inf") if m.val else 1.0})
+    con = NightlyConsolidator(s, hold, surprise_gain=1e-6)
+    rep = con.night(0, 10, _night_train(s, 1.0), lambda m: 1.0 - m.val)
+    assert rep.rolled_back and not rep.consolidated
+    assert rep.regressions == ["h"]
+    assert s.val == 0.0

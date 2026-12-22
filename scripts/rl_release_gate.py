@@ -119,11 +119,14 @@ def dual_tracking(rollout_outcomes) -> dict[str, float]:
     """pass@1 + pass@8 + advantage entropy for one eval's rollout outcomes.
 
     ``rollout_outcomes`` maps task -> iterable of per-rollout bools (or
-    {task: (n, c)} counts). Returns the three DUAL_TRACKING_METRICS.
+    {task: (n, c)} counts). A two-int tuple is a count pair; bools are always
+    outcomes, so ``(True, False)`` is one solve in two rollouts. Returns the
+    three DUAL_TRACKING_METRICS.
     """
     pairs: list[tuple[int, int]] = []
     for item in rollout_outcomes.values() if isinstance(rollout_outcomes, Mapping) else rollout_outcomes:
-        if isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], int):
+        if (isinstance(item, tuple) and len(item) == 2
+                and all(isinstance(x, int) and not isinstance(x, bool) for x in item)):
             n, c = item
         else:
             flags = [bool(x) for x in item]

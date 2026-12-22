@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from dataclasses import dataclass
 
@@ -73,7 +74,7 @@ class MarginalNLLHalter:
     def step(self, ce_nats: float) -> HaltDecision:
         """Feed the mean CE (nats/token) of the tokens added this step."""
         ce = float(ce_nats)
-        if not (ce == ce) or ce < 0.0:  # NaN or negative
+        if not math.isfinite(ce) or ce < 0.0:
             raise ValueError(f"ce_nats must be a finite non-negative float, got {ce_nats}")
         self._steps += 1
         if self._steps >= self.max_steps:
@@ -128,7 +129,8 @@ class OverLoopGuard:
             self._seen[old] -= 1
             if self._seen[old] == 0:
                 del self._seen[old]
-        if count > self.cycle_repeat:
+        # Count after eviction: the key just pushed out may have been this same key.
+        if self._seen[state_key] > self.cycle_repeat:
             return HaltDecision(True, "over_loop", None, self._steps)
         return HaltDecision(False, "", None, self._steps)
 

@@ -84,6 +84,13 @@ def test_default_threshold_is_002_nats():
     assert mh.DEFAULT_GAIN_THRESHOLD == 0.02
 
 
+def test_halter_rejects_infinite_ce():
+    h = mh.MarginalNLLHalter()
+    assert not h.step(1.0).halt
+    with pytest.raises(ValueError):
+        h.step(float("inf"))
+
+
 # ---------------------------------------------------------------------------
 # OverLoopGuard — DeepSWE anti-over-looping
 # ---------------------------------------------------------------------------
@@ -120,6 +127,14 @@ def test_overloop_window_evicts_old_keys():
     assert not g.step("x").halt
     d = g.step("x")  # second sighting within window → > repeat → halt
     assert d.halt and d.reason == "over_loop"
+
+
+def test_overloop_counts_the_key_after_the_window_evicts():
+    g = mh.OverLoopGuard(cycle_repeat=2, window=3)
+    for key in ["A", "A", "B", "A"]:  # the active window A B A holds two As, not three
+        assert not g.step(key).halt
+    g = mh.OverLoopGuard(cycle_repeat=2, window=3)
+    assert [g.step(k).halt for k in ["A", "A", "A"]] == [False, False, True]
 
 
 def test_overloop_max_steps_cap():

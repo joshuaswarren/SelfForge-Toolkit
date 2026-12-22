@@ -95,10 +95,11 @@ class FrozenTeacherGuard:
 
     def _deterministic_probe(self, t, i: int) -> torch.Tensor:
         with torch.no_grad():
-            a = t(self._probe)
-            b = t(self._probe)
-        a = torch.as_tensor(a)
-        b = torch.as_tensor(b)
+            # Copy the first output before the second call: a teacher may hand back the same
+            # buffer every time, and an alias would make this check and verify() compare it
+            # with itself.
+            a = torch.as_tensor(t(self._probe)).clone()
+            b = torch.as_tensor(t(self._probe))
         if a.shape != b.shape:
             raise ValueError(f"teacher[{i}] probe shape instability")
         if not torch.equal(a, b):

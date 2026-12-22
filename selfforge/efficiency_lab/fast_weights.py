@@ -17,6 +17,7 @@ never leave the student worse on a holdout than the night found it.
 """
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
 
@@ -68,9 +69,16 @@ class HoldoutGuard:
         return {name: float(fn(student)) for name, fn in self.evaluators.items()}
 
     def regressions(self, before: Mapping[str, float], after: Mapping[str, float]) -> list[str]:
-        """Holdouts whose score dropped beyond tolerance; a score that vanished is a regression."""
-        return sorted(name for name in set(before) | set(after)
-                      if after.get(name, float("-inf")) < before.get(name, 0.0) - self.tolerance)
+        """Holdouts whose score dropped beyond tolerance.
+
+        A score that vanished, or is not finite on either side, is a regression: ``nan < x`` is
+        always False, so an unmeasurable holdout would otherwise read as "nothing regressed"."""
+        dropped = []
+        for name in set(before) | set(after):
+            was, now = before.get(name, 0.0), after.get(name, float("-inf"))
+            if not (math.isfinite(was) and math.isfinite(now)) or now < was - self.tolerance:
+                dropped.append(name)
+        return sorted(dropped)
 
     def ok(self, before: Mapping[str, float], after: Mapping[str, float]) -> bool:
         return not self.regressions(before, after)

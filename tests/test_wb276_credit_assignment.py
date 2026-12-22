@@ -93,6 +93,17 @@ def test_invariant_rejects_paramless_module():
         FrozenTeacherInvariant(torch.nn.ReLU())
 
 
+def test_invariant_pins_a_module_with_a_scalar_parameter():
+    m = _frozen_linear()
+    m.temperature = torch.nn.Parameter(torch.tensor(1.0), requires_grad=False)
+    inv = FrozenTeacherInvariant(m, name="scalar-teacher")
+    inv.verify(m)
+    with torch.no_grad():
+        m.temperature.add_(0.5)
+    with pytest.raises(FrozenTeacherDriftError):
+        inv.verify(m)
+
+
 # ---------------------------------------------------------------------------
 # Frozen-teacher guard — mopd probe determinism
 # ---------------------------------------------------------------------------
@@ -142,6 +153,28 @@ def test_mopd_guard_refuses_train_mode_module_at_bind():
 def test_mopd_guard_requires_teachers():
     with pytest.raises(ValueError):
         mopd.FrozenTeacherGuard([], torch.randn(2, 4))
+
+
+def test_mopd_guard_refuses_a_teacher_that_rewrites_its_output_buffer():
+    # The first three outputs are 1, 2 and 3, each the same buffer object.
+    buf = torch.zeros(2)
+    with pytest.raises(ValueError, match="deterministic"):
+        mopd.FrozenTeacherGuard([lambda x: buf.add_(1)], torch.randn(2, 4))
+
+
+def test_mopd_guard_reference_survives_a_later_buffer_rewrite():
+    buf = torch.ones(2)
+    calls = []
+
+    def teacher(x):
+        calls.append(1)
+        if len(calls) > 2:  # stable through bind, then the buffer starts moving
+            buf.add_(1)
+        return buf
+
+    guard = mopd.FrozenTeacherGuard([teacher], torch.randn(2, 4))
+    with pytest.raises(mopd.TeacherDriftError):
+        guard.verify()
 
 
 # ---------------------------------------------------------------------------
@@ -302,6 +335,15 @@ def test_dual_tracking_rejects_empty_and_bad():
         rrg.dual_tracking({})
     with pytest.raises(ValueError):
         rrg.dual_tracking({"t": (4, 5)})
+
+
+def test_dual_tracking_bool_tuple_is_two_outcomes_not_two_counts():
+    as_list = rrg.dual_tracking({"t": [True, False]})
+    assert as_list["pass_at_1"] == pytest.approx(0.5)
+    assert as_list["pass_at_8"] == pytest.approx(1.0)
+    for outcomes in ((True, False), (False, True)):
+        assert rrg.dual_tracking({"t": outcomes}) == as_list
+    assert rrg.dual_tracking({"t": (2, 1)}) == as_list  # two ints stay a count pair
 
 
 def test_gate_carries_tracking_when_eval_fn_reports_it():

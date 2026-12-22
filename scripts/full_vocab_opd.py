@@ -298,7 +298,7 @@ class FrozenTeacherInvariant:
         for i, p in enumerate(params):
             cpu = p.cpu().contiguous()
             h.update(f"{i}:{tuple(cpu.shape)}:{cpu.dtype}:".encode("utf-8"))
-            h.update(cpu.view(torch.uint8).numpy().tobytes())
+            h.update(cpu.reshape(-1).view(torch.uint8).numpy().tobytes())
         return h.hexdigest()
 
     def verify(self, module: nn.Module) -> None:

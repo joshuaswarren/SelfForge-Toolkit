@@ -56,6 +56,13 @@ def test_deadend_add_is_idempotent(tmp_path):
     assert len(cs._jsonl_rows(cs.deadends_path(tmp_path))) == 1
 
 
+def test_deadend_is_recorded_once_per_campaign(tmp_path):
+    first = new(tmp_path)["id"]
+    second = cs.new_campaign(tmp_path, "other", "m4-max")["id"]
+    for cid in (first, second):
+        assert "duplicate" not in cs.add_deadend(tmp_path, cid, "x", "reason")
+
+
 def test_deadend_check_cli_exit_codes(tmp_path):
     c = new(tmp_path)["id"]
     assert cs.main(["--root", str(tmp_path), "deadend", "add", "--campaign", c,

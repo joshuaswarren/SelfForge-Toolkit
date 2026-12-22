@@ -196,6 +196,11 @@ def build_loop_graph(attempts: Iterable[Attempt], retry_budget: int = DEFAULT_RE
     cutoffs: list[int] = []
     for _task, idxs in sorted(by_task.items()):
         chain = sorted(idxs, key=lambda i: seq[i].attempt_index)
+        # Success terminates the chain: post-success attempts stay in the node
+        # list as raw observations, but earn no retry edges and no cutoffs -
+        # a harness that records them is already past the loop that matters.
+        chain = chain[:next((k + 1 for k, i in enumerate(chain) if seq[i].ok),
+                            len(chain))]
         for prev, cur in zip(chain, chain[1:]):
             edges.append((prev, cur))
         # The last attempt of a failed chain is a cutoff when it exhausted the
@@ -213,17 +218,21 @@ def run_with_telemetry(tasks: Sequence[str], run_once: Any,
     """Drive a harness callable over tasks and record its attempt DAG.
 
     ``run_once(task_id, attempt_index)`` executes one attempt and either
-    returns (success) or raises. Each exception is mapped through
-    ``attempt_from_exc``; a task stops at its first success or when the
-    retry budget cuts it off. The callable must be deterministic for the
-    graph to be - that is the harness's contract, not this function's.
+    returns (success) or raises. Ordinary ``Exception`` subclasses are
+    mapped through ``attempt_from_exc`` and retried; a task stops at its
+    first success or when the retry budget cuts it off. ``BaseException``
+    that is not an ``Exception`` - KeyboardInterrupt, SystemExit - is
+    never recorded or retried: it propagates at once, because a user
+    interrupt or process exit is not a task failure. The callable must be
+    deterministic for the graph to be - that is the harness's contract,
+    not this function's.
     """
     recorded: list[Attempt] = []
     for task_id in tasks:
         for k in range(retry_budget + 1):
             try:
                 run_once(task_id, k)
-            except BaseException as exc:  # recorded, then optionally re-raised as cutoff
+            except Exception as exc:  # retryable: recorded, then optionally a cutoff
                 recorded.append(attempt_from_exc(task_id, k, exc))
             else:
                 recorded.append(Attempt(task_id=task_id, attempt_index=k, error_class=OK))

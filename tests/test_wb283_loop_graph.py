@@ -192,3 +192,48 @@ def test_summary_merges_runs_and_names_unresolved_surface():
 def test_summary_of_empty_map_is_well_formed():
     s = summarize({})
     assert s["runs"] == 0 and s["attempts"] == 0 and s["unresolved"] == []
+
+
+# ---------------------------------------------------------------------------
+# wM's edge cases (issuecomment-7952748847)
+# ---------------------------------------------------------------------------
+
+
+def test_post_success_attempts_earn_no_edges_or_cutoffs():
+    """Success terminates the chain: attempts recorded after the first ok
+    stay in the node list as raw observations but add no retry edge, no
+    transition, and no cutoff (wM 7952748847, finding 1)."""
+    seq = [
+        Attempt("t", 0, OK),        # success on the first try
+        Attempt("t", 1, "timeout"), # post-success observation: not a retry
+        Attempt("t", 2, OK),        # post-success observation: not a retry
+    ]
+    g = build_loop_graph(seq, retry_budget=2)
+    assert g.edges == ()
+    assert g.transitions() == {}
+    assert g.cutoffs == ()
+    assert g.unresolved() == ()
+    assert [a.attempt_index for a in g.attempts] == [0, 1, 2]  # nodes preserved
+
+
+def test_keyboard_interrupt_propagates_without_retry():
+    """Control-flow exceptions are not task failures: KeyboardInterrupt
+    propagates immediately instead of being recorded as a retry (wM
+    7952748847, finding 2)."""
+    calls = []
+
+    def interrupted(_task, _k):
+        calls.append(_k)
+        raise KeyboardInterrupt("user interrupt")
+
+    with pytest.raises(KeyboardInterrupt):
+        run_with_telemetry(["t"], interrupted, retry_budget=2)
+    assert calls == [0]  # one attempt, zero retries
+
+
+def test_system_exit_propagates_without_retry():
+    def exiting(_task, _k):
+        raise SystemExit(3)
+
+    with pytest.raises(SystemExit):
+        run_with_telemetry(["t"], exiting, retry_budget=2)

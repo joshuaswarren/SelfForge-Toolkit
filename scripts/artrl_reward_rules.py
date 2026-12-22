@@ -137,3 +137,86 @@ def context_warn_fractions(
     return (first, *sorted(
         round(100 * f) for f in repeat_fracs if round(100 * f) > first
     ))
+
+
+# ---------------------------------------------------------------------------
+# Multiplicative-veto reward settlement (Halo Tier-1 T1-01)
+# ---------------------------------------------------------------------------
+
+# The component key a veto check's penalty settles under. A fired veto
+# keeps this standing: the episode's reward is its penalties and nothing
+# else. Carry it negative in ``components``.
+VETO_PENALTY_KEY = "veto_penalty"
+
+# The component keys whose terms an external backend scores after the
+# episode (judge terms, reward models). Under
+# ``degenerate_groups_exclude_external_terms`` they never rescue a group
+# whose environment credit is flat.
+EXTERNAL_PREFIX = "external:"
+
+
+def settle_components(
+    components: dict[str, float],
+    *,
+    vetoed: bool = False,
+) -> dict[str, float]:
+    """One member's settled credit under the veto rule.
+
+    ``vetoed`` is multiplicative: every positive component is zeroed and
+    the penalties stand -- ``-veto_penalty`` (and any other negative term)
+    is what the episode earns. Without a veto the components pass through
+    unchanged.
+    """
+    if not vetoed:
+        return dict(components)
+    return {key: min(value, 0.0) for key, value in components.items()}
+
+
+def settle_group(
+    members: Sequence[dict[str, float]],
+    *,
+    vetoes: Sequence[bool] = (),
+    external_keys: frozenset[str] | Sequence[str] = (),
+    skip_when_no_credit: bool = False,
+    degenerate_groups_exclude_external_terms: bool = False,
+) -> list[float | None]:
+    """Settle one rollout group's reward components; ``None`` masks a member.
+
+    Each member's components settle under the veto rule first, then the
+    group is judged:
+
+      * ``skip_when_no_credit`` masks a member whose settled credit sums
+        to exactly 0 -- a member carrying no signal feeds no gradient.
+        The invariant holds under veto: a vetoed member still pays its
+        ``-veto_penalty`` (nonzero credit, kept), and a vetoed member
+        with no penalty term earns literally nothing and is skipped.
+      * ``degenerate_groups_exclude_external_terms`` judges group
+        degeneracy on the non-external components alone: members whose
+        settled credit differs only through ``external_keys`` (or the
+        ``external:`` prefix) are still degenerate, and a degenerate
+        group's members are all masked. When it fires, the members keep
+        their full settled credit -- the exclusion is a test, not a cut.
+    """
+    ext = set(external_keys)
+    settled = [
+        settle_components(
+            m, vetoed=vetoes[i] if i < len(vetoes) else False,
+        )
+        for i, m in enumerate(members)
+    ]
+    totals = [sum(s.values()) for s in settled]
+
+    def internal_credit(member: dict[str, float]) -> float:
+        return sum(
+            v for k, v in member.items()
+            if k not in ext and not k.startswith(EXTERNAL_PREFIX)
+        )
+
+    if degenerate_groups_exclude_external_terms and totals:
+        internals = [internal_credit(s) for s in settled]
+        if len(set(internals)) == 1:
+            return [MASKED] * len(settled)
+
+    if skip_when_no_credit:
+        return [t if t != 0.0 else MASKED for t in totals]
+    return totals

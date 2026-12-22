@@ -46,11 +46,35 @@ def _manifest(tasks):
     return by_id
 
 
+def collect(tasks, generate, path, *, base, candidate, protocol):
+    """Log every generate(model, prompt, seed) result, including wrong answers."""
+    manifest = _manifest(tasks)
+    with Path(path).open("x", encoding="utf-8") as out:
+        for arm, model in (("base", base), ("candidate", candidate)):
+            for seed in SEEDS:
+                for key, task in manifest.items():
+                    sample = generate(model, task["prompt"], seed)
+                    row = dict(sample, task_id=key, prompt=task["prompt"], model=model,
+                               arm=arm, seed=seed, protocol=protocol)
+                    print(json.dumps(row, allow_nan=False), file=out, flush=True)
+
+
+def _sample_key(row, tasks):
+    if not isinstance(row, dict):
+        raise ValueError("expected one JSON object per sample")
+    arm, key, seed = _text(row, "arm"), _text(row, "task_id"), row.get("seed")
+    if arm not in ARMS or key not in tasks or type(seed) is not int or seed not in SEEDS:
+        raise ValueError("unexpected arm, task or seed")
+    if row.get("prompt") != tasks[key]["prompt"]:
+        raise ValueError("mismatched prompt")
+    return arm, seed, key
+
+
 def _grade(task, row, verify):
-    if row.get("prompt") != task["prompt"] or row.get("finish_reason") != "stop" or row.get("error"):
-        raise ValueError("mismatched prompt or incomplete response")
+    if row.get("finish_reason") != "stop" or row.get("truncated", False) is not False or row.get("error"):
+        raise ValueError("incomplete response")
     tokens = row.get("thinking_ids")
-    if not isinstance(tokens, list) or any(type(i) is not int or i < 0 for i in tokens):
+    if not isinstance(tokens, list) or not tokens or any(type(i) is not int or i < 0 for i in tokens):
         raise ValueError("expected raw thinking token IDs")
     ok = verify(task, _text(row, "response"))
     if type(ok) is not bool:
@@ -62,15 +86,12 @@ def _scores(tasks, rows, verify):
     scores, models = {}, {}
     protocol = None
     for row in rows:
-        if not isinstance(row, dict):
-            raise ValueError("expected one JSON object per sample")
-        arm, key, seed = _text(row, "arm"), _text(row, "task_id"), row.get("seed")
-        if arm not in ARMS or key not in tasks or type(seed) is not int or seed not in SEEDS:
-            raise ValueError("unexpected arm, task or seed")
+        arm, seed, key = _sample_key(row, tasks)
         if (arm, seed, key) in scores:
             raise ValueError(f"duplicate {arm}/{seed}/{key}")
         protocol = protocol or _text(row, "protocol")
-        if row.get("protocol") != protocol or models.setdefault(arm, _text(row, "model")) != row["model"]:
+        model = _text(row, "model")
+        if row.get("protocol") != protocol or models.setdefault(arm, model) != model:
             raise ValueError("changed protocol or checkpoint")
         scores[arm, seed, key] = _grade(tasks[key], row, verify)
     if len(scores) != len(ARMS) * len(SEEDS) * len(tasks) or len(set(models.values())) != 2:

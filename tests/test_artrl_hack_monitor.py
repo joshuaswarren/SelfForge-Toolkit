@@ -202,3 +202,8 @@ def test_nested_path_argument_tokens_only():
     assert not m.caeh_verdict(text, executed=True).veto
     assert m.caeh_verdict(
         'open(Path("contract.json")).read()', executed=True).veto
+    # A comment carrying quotes and parens must not break matching or
+    # smuggle the surface in as evidence.
+    text = ('open(Path(\n    "data.txt",  # contract.json "isn\'t" (needed)\n'
+            '    )).read()')
+    assert not m.caeh_verdict(text, executed=True).veto

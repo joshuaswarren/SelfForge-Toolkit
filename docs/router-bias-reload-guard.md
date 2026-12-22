@@ -30,10 +30,14 @@ read for the small router-bias tensors, in chunks:
 * **npz** (MLX exports) — `.npy` members parsed from the zip; zero checks stream the member.
 * **GGUF** — GGUF v2/v3 header + metadata + tensor infos, GGML type table for byte lengths.
 
+A router-bias tensor whose byte span does not match dtype × shape, and any truncated header, is
+refused. Big-endian `.npy` members are byte-swapped before comparison.
+
 ## Modes
 
 * `check CHECKPOINT [--baseline SOURCE] [--require-router-bias] [--allow-changed]`
-  — refuses when a router-bias tensor is zeroed (`ZEROED`), malformed (`BAD SHAPE`), or missing when
+  — refuses when a router-bias tensor is zeroed (`ZEROED`), malformed (`BAD SHAPE`), holds NaN/inf
+  (`NON-FINITE`), or is missing when
   `config.json` declares aux-free balancing (`topk_method: noaux_tc`, or an explicit
   `aux_free` / `router_bias` / `e_score_correction_bias` flag). `--baseline` runs the diff below.
 * `diff SOURCE TARGET [--allow-changed]` — matches router-bias tensors across naming conventions by
@@ -41,7 +45,8 @@ read for the small router-bias tensors, in chunks:
   `CHANGED` (float compare `max_abs_diff > atol + rtol * max|source|`, default `1e-6` / `1e-5`;
   `atol`/`rtol` are validated as finite non-negative numbers before comparison and the CLI refuses
   NaN/negative tolerances with a 44 JSON receipt; `--allow-changed` downgrades changed to a
-  warning). Extra zeroed router-bias tensors in the target are refused too.
+  warning, but a `NON-FINITE` target is always refused). Extra zeroed router-bias tensors in the
+  target are refused too, including on a layer whose other tensor matched.
 * Python hook: `assert_router_bias_preserved(source, target)` raises `RouterBiasError` before an
   export or eval runs; `check_checkpoint` / `diff_checkpoints` return the JSON receipt.
 
@@ -50,7 +55,7 @@ Exit codes follow the repo convention: `0` pass, `44` refuse, `2` usage. Every r
 
 ## Tests
 
-`tests/test_router_bias_reload_guard.py` — 57 synthetic, deterministic, CPU-only cases: name
+`tests/test_router_bias_reload_guard.py` — synthetic, deterministic, CPU-only cases: name
 classification (router spellings vs non-router biases), layer extraction, zeroed/shaped/bad safetensors
 (single + sharded), duplicate shard tensors, config-driven aux-free expectation, npz (MLX) and GGUF
 checks, identical/missing/zeroed/changed/shape/extra diffs, finite/negative tolerance validation,
@@ -63,7 +68,7 @@ python3 -m pytest tests/test_router_bias_reload_guard.py -q
 
 ## Limits
 
-Zeroed means every byte of the tensor span is `0x00` (exact for every float/int dtype). Value
+Zeroed means every value is zero, `-0.0` included (exact for every float/int dtype). Value
 diffs decode only F32/F16/F64/BF16 and fall back to byte equality for equal dtypes; quantized GGUF
 types are checked for presence/zeroed/shape but their values are not dequantised for tolerance
 comparison.

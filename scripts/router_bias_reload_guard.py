@@ -46,6 +46,7 @@ gen8_data_template_hygiene).
 from __future__ import annotations
 
 import argparse
+import array
 import ast
 import hashlib
 import json
@@ -89,15 +90,19 @@ GGUF_FIXED = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i",
 GGUF_STRING = 8
 GGUF_ARRAY = 9
 
+# big-endian descriptors are mapped to these after a byte swap
 _NUMPY_DESCR = {
-    "<f4": "F32", "<f2": "F16", "<f8": "F64", ">f4": "F32", ">f2": "F16",
-    ">f8": "F64", "<i8": "I64", "<i4": "I32", "<i2": "I16", "<i1": "I8",
-    "|i1": "I8", ">i8": "I64", ">i4": "I32", ">i2": "I16",
+    "<f4": "F32", "<f2": "F16", "<f8": "F64",
+    "<i8": "I64", "<i4": "I32", "<i2": "I16", "<i1": "I8", "|i1": "I8",
     "<u1": "U8", "|u1": "U8", "<u2": "U16", "<u4": "U32", "<u8": "U64",
     "|b1": "BOOL", "<c8": "C64", "<c16": "C128",
 }
 
 FLOAT_DTYPES = ("F32", "F16", "F64", "BF16")
+DTYPE_BYTES = {"BOOL": 1, "I8": 1, "U8": 1, "I16": 2, "U16": 2, "F16": 2, "BF16": 2,
+               "I32": 4, "U32": 4, "F32": 4, "I64": 8, "U64": 8, "F64": 8,
+               "C64": 8, "C128": 16}
+_SWAP_CODES = {2: "H", 4: "I", 8: "Q"}
 
 
 class CheckpointError(RuntimeError):
@@ -162,12 +167,13 @@ class TensorRef:
     """A tensor located inside a checkpoint file (never its data)."""
 
     __slots__ = ("name", "variant", "layer", "shape", "dtype", "nbytes",
-                 "file", "data_offset", "format", "zip_member", "zip_data_offset")
+                 "file", "data_offset", "format", "zip_member", "zip_data_offset",
+                 "swap_width")
 
     def __init__(self, *, name: str, variant: str, layer: int | None,
                  shape: tuple[int, ...], dtype: str, nbytes: int, file: Path,
                  data_offset: int, format: str, zip_member: str | None = None,
-                 zip_data_offset: int = 0):
+                 zip_data_offset: int = 0, swap_width: int = 0):
         self.name = name
         self.variant = variant
         self.layer = layer
@@ -179,6 +185,7 @@ class TensorRef:
         self.format = format
         self.zip_member = zip_member
         self.zip_data_offset = int(zip_data_offset)
+        self.swap_width = swap_width  # item width of big-endian data, else 0
 
     def match_key(self) -> tuple:
         """Cross-format matching key: (layer, router-bias family). Tensor
@@ -204,8 +211,19 @@ class Checkpoint:
         self.total_tensors = total_tensors
 
 
+def _check_span(file: Path, name: str, dtype: str, shape, nbytes: int) -> None:
+    """Refuse a tensor whose byte span does not match dtype x shape."""
+    if any(isinstance(d, bool) or not isinstance(d, int) or d < 0 for d in shape):
+        raise CheckpointError(f"{file}: tensor {name!r} has an invalid shape {shape!r}")
+    width = DTYPE_BYTES.get(dtype.upper())
+    if width is not None and nbytes != math.prod(shape) * width:
+        raise CheckpointError(
+            f"{file}: tensor {name!r} span is {nbytes} bytes but {dtype} "
+            f"{list(shape)} needs {math.prod(shape) * width}")
+
+
 def _iter_tensor_bytes(tensor: TensorRef, chunk_size: int = 1 << 20):
-    """Yield the tensor's raw bytes in chunks, never reading it all at once."""
+    """Yield the tensor's little-endian bytes in chunks, never reading it all at once."""
     if tensor.format == "npz":
         with zipfile.ZipFile(tensor.file) as zf:
             with zf.open(tensor.zip_member) as fh:
@@ -217,10 +235,15 @@ def _iter_tensor_bytes(tensor: TensorRef, chunk_size: int = 1 << 20):
                     skip -= len(chunk)
                 remaining = tensor.nbytes
                 while remaining > 0:
-                    chunk = fh.read(min(remaining, chunk_size))
-                    if not chunk:
+                    want = min(remaining, chunk_size)
+                    chunk = fh.read(want)
+                    if len(chunk) != want:
                         raise CheckpointError(f"{tensor.file}: truncated tensor {tensor.name}")
-                    remaining -= len(chunk)
+                    remaining -= want
+                    if tensor.swap_width:
+                        items = array.array(_SWAP_CODES[tensor.swap_width], chunk)
+                        items.byteswap()
+                        chunk = items.tobytes()
                     yield chunk
         return
     with open(tensor.file, "rb") as fh:
@@ -235,13 +258,19 @@ def _iter_tensor_bytes(tensor: TensorRef, chunk_size: int = 1 << 20):
 
 
 def tensor_is_zero(tensor: TensorRef) -> bool:
-    """True when every byte of the tensor is 0x00 (a zeroed bias vector) or
+    """True when every value is zero (a zeroed bias vector, -0.0 included) or
     the tensor is empty. Byte-level check: exact for every float/int dtype."""
     if tensor.nbytes <= 0:
         return True
+    dtype = tensor.dtype.upper()
+    width = DTYPE_BYTES[dtype] if dtype in FLOAT_DTYPES else 0
+    pos = 0
     for chunk in _iter_tensor_bytes(tensor):
-        if chunk.count(0) != len(chunk):
+        # -0.0 is all zero bytes except 0x80 in the last (sign) byte
+        signs = chunk[(width - 1 - pos) % width::width].count(0x80) if width else 0
+        if chunk.count(0) + signs != len(chunk):
             return False
+        pos += len(chunk)
     return True
 
 
@@ -276,6 +305,10 @@ def decode_float_values(tensor: TensorRef, max_bytes: int = 16 * 1024 * 1024) ->
         return None
     halves = struct.unpack(f"<{tensor.nbytes // 2}H", raw)
     return [struct.unpack("<f", struct.pack("<I", h << 16))[0] for h in halves]
+
+
+def _has_non_finite(values: list[float] | None) -> bool:
+    return values is not None and not all(map(math.isfinite, values))
 
 
 # ---------------------------------------------------------------------------
@@ -323,6 +356,7 @@ def _scan_safetensors(files: list[Path]) -> tuple[list[TensorRef], int]:
             if name in seen:
                 raise CheckpointError(f"duplicate tensor {name!r} in {seen[name]} and {file}")
             seen[name] = file
+            _check_span(file, name, dtype, shape, end - begin)
             tensors.append(TensorRef(
                 name=name, variant=variant, layer=layer_index(name),
                 shape=tuple(shape), dtype=dtype, nbytes=end - begin, file=file,
@@ -330,8 +364,9 @@ def _scan_safetensors(files: list[Path]) -> tuple[list[TensorRef], int]:
     return tensors, total
 
 
-def _npy_header_info(file: Path, info: zipfile.ZipInfo) -> tuple[str, tuple[int, ...], int, int]:
-    """Return (dtype, shape, data_offset_in_member, nbytes) for a .npy member."""
+def _npy_header_info(file: Path, info: zipfile.ZipInfo
+                     ) -> tuple[str, tuple[int, ...], int, int, int]:
+    """Return (dtype, shape, data_offset_in_member, nbytes, swap_width) for a .npy member."""
     with zipfile.ZipFile(file) as zf:
         with zf.open(info) as fh:
             magic = fh.read(6)
@@ -356,14 +391,18 @@ def _npy_header_info(file: Path, info: zipfile.ZipInfo) -> tuple[str, tuple[int,
         raise CheckpointError(f"{file}:{info.filename}: malformed npy header: {exc}") from exc
     if not isinstance(header, dict) or "descr" not in header or "shape" not in header:
         raise CheckpointError(f"{file}:{info.filename}: bad npy header")
-    descr = header["descr"]
-    dtype = _NUMPY_DESCR.get(str(descr).lower(), str(descr))
+    descr = str(header["descr"])
+    swap_width = 0
+    if re.fullmatch(r">[fiu][248]", descr):
+        swap_width = int(descr[2])
+        descr = "<" + descr[1:]
+    dtype = _NUMPY_DESCR.get(descr.lower(), descr)
     shape = tuple(int(d) for d in header["shape"])
     data_offset = prefix + hlen
     nbytes = info.file_size - data_offset
     if nbytes < 0:
         raise CheckpointError(f"{file}:{info.filename}: truncated npy data")
-    return dtype, shape, data_offset, nbytes
+    return dtype, shape, data_offset, nbytes, swap_width
 
 
 def _scan_npz(files: list[Path]) -> tuple[list[TensorRef], int]:
@@ -379,16 +418,17 @@ def _scan_npz(files: list[Path]) -> tuple[list[TensorRef], int]:
                 if not info.filename.endswith(".npy"):
                     continue
                 name = info.filename[:-4].replace("/", ".")
-                dtype, shape, data_offset, nbytes = _npy_header_info(file, info)
+                dtype, shape, data_offset, nbytes, swap_width = _npy_header_info(file, info)
                 total += 1
                 variant = classify_router_bias(name)
                 if variant is None:
                     continue
+                _check_span(file, name, dtype, shape, nbytes)
                 tensors.append(TensorRef(
                     name=name, variant=variant, layer=layer_index(name),
                     shape=shape, dtype=dtype, nbytes=nbytes, file=file,
                     data_offset=0, format="npz", zip_member=info.filename,
-                    zip_data_offset=data_offset))
+                    zip_data_offset=data_offset, swap_width=swap_width))
     return tensors, total
 
 
@@ -452,6 +492,8 @@ def _scan_gguf(file: Path) -> tuple[list[TensorRef], int]:
                 name, off = _read_gguf_str(buf, off)
                 ndim, = struct.unpack_from("<I", buf, off)
                 off += 4
+                if 8 * ndim > size - off:
+                    raise CheckpointError(f"{file}: truncated GGUF tensor table")
                 dims = struct.unpack_from("<" + "Q" * ndim, buf, off) if ndim else ()
                 off += 8 * ndim
                 ggml_type, = struct.unpack_from("<I", buf, off)
@@ -485,6 +527,8 @@ def _scan_gguf(file: Path) -> tuple[list[TensorRef], int]:
                 variant = classify_router_bias(name)
                 if variant is None:
                     continue
+                if any(rel_offset < o < rel_offset + nbytes for o in rel_offsets):
+                    raise CheckpointError(f"{file}: tensor {name!r} overlaps the next tensor")
                 tensors.append(TensorRef(
                     name=name, variant=variant, layer=layer_index(name),
                     shape=tuple(dims), dtype=dtype, nbytes=nbytes, file=file,
@@ -518,16 +562,19 @@ def scan_checkpoint(path: Path) -> Checkpoint:
     """Scan a checkpoint for router-bias tensors without loading the model."""
     path = Path(path)
     fmt, files = _discover(path)
-    if fmt == "safetensors":
-        tensors, total = _scan_safetensors(files)
-    elif fmt == "npz":
-        tensors, total = _scan_npz(files)
-    else:
-        tensors, total = [], 0
-        for file in files:
-            file_tensors, file_total = _scan_gguf(file)
-            tensors.extend(file_tensors)
-            total += file_total
+    try:
+        if fmt == "safetensors":
+            tensors, total = _scan_safetensors(files)
+        elif fmt == "npz":
+            tensors, total = _scan_npz(files)
+        else:
+            tensors, total = [], 0
+            for file in files:
+                file_tensors, file_total = _scan_gguf(file)
+                tensors.extend(file_tensors)
+                total += file_total
+    except (struct.error, OverflowError) as exc:
+        raise CheckpointError(f"{path}: truncated or malformed header: {exc}") from exc
     tensors.sort(key=lambda t: (t.layer if t.layer is not None else -1, t.name))
     return Checkpoint(path, fmt, files, tensors, total)
 
@@ -601,6 +648,8 @@ def check_checkpoint(path: Path, *, require_router_bias: bool = False,
             failures.append(
                 f"ZEROED router-bias tensor {tensor.describe()} — aux-free MoE load "
                 "balancing is silently disabled")
+        if _has_non_finite(decode_float_values(tensor)):
+            failures.append(f"NON-FINITE router-bias tensor {tensor.describe()}")
         if len(tensor.shape) != 1 or not tensor.shape or tensor.shape[0] <= 0:
             failures.append(
                 f"BAD SHAPE router-bias tensor {tensor.describe()} — expected a 1-D "
@@ -683,15 +732,17 @@ def _compare_pair(source: TensorRef, target: TensorRef, *,
         tgt_vals = decode_float_values(target)
         if src_vals is not None and tgt_vals is not None and len(src_vals) == len(tgt_vals):
             value_check = "floats"
-            diffs = [abs(a - b) for a, b in zip(src_vals, tgt_vals)]
-            raw_max = max(diffs, default=0.0)
-            scale = max((abs(v) for v in src_vals), default=0.0)
-            if math.isfinite(raw_max):
-                max_abs_diff = raw_max
-                changed = raw_max > atol + rtol * scale
-            else:
-                max_abs_diff = None
+            if _has_non_finite(tgt_vals):
+                failures.append(f"NON-FINITE router-bias tensor {target.describe()}")
+            if _has_non_finite(src_vals) or _has_non_finite(tgt_vals):
+                # max() silently ignores a NaN that is not first
                 changed = tensor_sha256(source) != tensor_sha256(target)
+            else:
+                raw_max = max((abs(a - b) for a, b in zip(src_vals, tgt_vals)), default=0.0)
+                scale = max((abs(v) for v in src_vals), default=0.0)
+                changed = raw_max > atol + rtol * scale
+                # two finite float64 values can still differ by inf
+                max_abs_diff = raw_max if math.isfinite(raw_max) else None
         elif source.dtype == target.dtype:
             value_check = "bytes"
             changed = tensor_sha256(source) != tensor_sha256(target)
@@ -764,9 +815,9 @@ def diff_checkpoints(source: Path, target: Path, *, allow_changed: bool = False,
             failures.extend(pair["failures"])
             warnings.extend(pair["warnings"])
     for key in sorted(tgt_groups, key=lambda k: (str(k[0]), str(k[1]))):
-        if key in src_groups:
-            continue
         for extra in tgt_groups[key]:
+            if extra.name in used_target_names:
+                continue
             zeroed = tensor_is_zero(extra)
             warnings.append(f"EXTRA router-bias tensor in target not present in source: "
                             f"{extra.describe()}")

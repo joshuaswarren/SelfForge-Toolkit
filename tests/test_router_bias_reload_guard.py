@@ -531,3 +531,91 @@ class TestCli:
         assert g.main(["check", str(tgt), "--rtol", "-1", "--json"]) == g.REFUSE
         out = json.loads(capsys.readouterr().out)
         assert out["ok"] is False and any("rtol" in f for f in out["failures"])
+
+
+# ---------------------------------------------------------------------------
+# Corrupt values, spans and headers
+# ---------------------------------------------------------------------------
+
+BIAS = "model.layers.0.mlp.gate.bias"
+
+
+def bias_dir(tmp_path, name, values, shape=None):
+    return model_dir(tmp_path, name,
+                     **{BIAS: ("F32", shape or [len(values)], f32_bytes(values))})
+
+
+class TestCorruption:
+    @pytest.mark.parametrize("values", [
+        [1.0, float("nan")], [float("nan"), 2.0], [1.0, float("inf")]])
+    def test_non_finite_target_is_refused(self, tmp_path, values):
+        src = bias_dir(tmp_path, "src", [1.0, 2.0])
+        tgt = bias_dir(tmp_path, "tgt", values)
+        for allow_changed in (False, True):
+            receipt = g.diff_checkpoints(src, tgt, allow_changed=allow_changed)
+            assert receipt["ok"] is False
+            json.dumps(receipt, allow_nan=False)
+        assert g.check_checkpoint(tgt)["ok"] is False
+
+    def test_finite_values_whose_difference_overflows_are_changed(self, tmp_path):
+        src, tgt = (model_dir(tmp_path, name, **{BIAS: ("F64", [2], struct.pack("<2d", 1.0, v))})
+                    for name, v in (("src", 1.7e308), ("tgt", -1.7e308)))
+        receipt = g.diff_checkpoints(src, tgt)
+        assert receipt["ok"] is False
+        json.dumps(receipt, allow_nan=False)
+
+    @pytest.mark.parametrize("dtype,raw", [
+        ("F32", struct.pack("<2f", -0.0, 0.0)), ("F16", struct.pack("<2e", -0.0, 0.0)),
+        ("F64", struct.pack("<2d", -0.0, 0.0)), ("BF16", b"\x00\x80\x00\x00")])
+    def test_signed_zeros_count_as_zeroed(self, tmp_path, dtype, raw):
+        receipt = g.check_checkpoint(model_dir(tmp_path, "m", **{BIAS: (dtype, [2], raw)}))
+        assert receipt["ok"] is False
+        assert any("ZEROED" in f for f in receipt["failures"])
+
+    def test_0x80_outside_a_float_sign_byte_is_not_zero(self, tmp_path):
+        d = model_dir(tmp_path, "f", **{BIAS: ("F32", [1], b"\x80\x00\x00\x00")})
+        assert g.check_checkpoint(d)["ok"] is True
+        d = model_dir(tmp_path, "i", **{BIAS: ("I32", [1], b"\x00\x00\x00\x80")})
+        assert g.check_checkpoint(d)["ok"] is True
+
+    def test_unmatched_zeroed_tensor_on_a_matched_layer_is_refused(self, tmp_path):
+        src = bias_dir(tmp_path, "src", GOOD)
+        tgt = model_dir(tmp_path, "tgt", **{
+            BIAS: ("F32", [N_EXPERTS], f32_bytes(GOOD)),
+            "model.layers.0.mlp.router.bias":
+                ("F32", [N_EXPERTS], b"\x00" * (4 * N_EXPERTS))})
+        receipt = g.diff_checkpoints(src, tgt)
+        assert receipt["ok"] is False
+        assert any("EXTRA ZEROED" in f for f in receipt["failures"])
+
+    @pytest.mark.parametrize("descr", [">f2", ">f4", ">f8"])
+    def test_big_endian_npz_matches_little_endian_source(self, tmp_path, descr):
+        src = bias_dir(tmp_path, "src", GOOD)
+        same = write_npz(tmp_path / "same.npz", {BIAS: np.array(GOOD, dtype=descr)})
+        assert g.diff_checkpoints(src, same)["ok"] is True
+        changed = write_npz(tmp_path / "changed.npz",
+                            {BIAS: np.array([*GOOD[:3], 5.0], dtype=descr)})
+        assert g.diff_checkpoints(src, changed)["ok"] is False
+        zeros = write_npz(tmp_path / "zeros.npz", {BIAS: np.array([-0.0, 0.0], dtype=descr)})
+        assert g.check_checkpoint(zeros)["ok"] is False
+
+    def test_span_shorter_than_shape_is_refused(self, tmp_path, capsys):
+        d = bias_dir(tmp_path, "short", [1.0], shape=[2])
+        assert g.main(["check", str(d), "--json"]) == g.REFUSE
+        assert "span" in json.loads(capsys.readouterr().out)["failures"][0]
+
+    def test_gguf_tensor_overlapping_the_next_is_refused(self, tmp_path):
+        path = write_gguf(tmp_path / "m.gguf", [
+            ("blk.0.exp_probs_b.bias", (16,), 0, f32_bytes([1.0])),
+            ("other", (8,), 0, f32_bytes([1.0] * 8))])
+        with pytest.raises(g.CheckpointError, match="overlap"):
+            g.scan_checkpoint(path)
+
+    def test_every_gguf_truncation_is_a_refusal(self, tmp_path, capsys):
+        full = write_gguf(tmp_path / "full.gguf", [
+            ("blk.0.exp_probs_b.bias", (N_EXPERTS,), 0, f32_bytes(GOOD))]).read_bytes()
+        short = tmp_path / "short.gguf"
+        for size in range(len(full)):
+            short.write_bytes(full[:size])
+            assert g.main(["check", str(short), "--json"]) == g.REFUSE, size
+            assert json.loads(capsys.readouterr().out)["ok"] is False

@@ -280,15 +280,25 @@ def run_task_eval(
     *,
     turns: int = 1,
     max_tokens: int = 8192,
+    completion_cap: int = 0,
+    include_trace: bool = False,
 ) -> dict[str, Any]:
     """One OptBench-Apple task: prompt -> candidate -> verify, retrying on fail.
 
     ``chat_fn(messages, max_tokens)`` returns ``(text, TokenSample, gen_s)``;
     ``verify_fn(source, task)`` returns a ``verify_v5_pair`` verdict dict.
+    ``completion_cap`` (>0) clamps each single-turn request below
+    ``max_tokens`` — the OptBench-Apple audit found every solve finishes in
+    <=251 completion tokens while runaway failures burn the full 8192, so
+    the default cap cuts failure-loop spend at zero lost solves.
+    ``include_trace`` attaches a ``trace`` object (prompt messages plus each
+    turn's raw response and verdict) for ``optbench_trace_harvest.py``.
     The returned row satisfies ``optbench_apple_hf.validate_result_row`` and is
     directly harvestable by ``negative_kernel_traces`` under
     ``joshuaswarren/OptBench-Apple``.
     """
+    if completion_cap > 0:
+        max_tokens = min(max_tokens, completion_cap)
     t0 = time.monotonic()
     messages = [{"role": "user", "content": v5.task_prompt_apple(task)}]
     verdict: dict[str, Any] = {"verdict": "fail", "reason": "no_turn"}
@@ -296,6 +306,7 @@ def run_task_eval(
     gen_s_total = 0.0
     any_est = False
     turns_used = 0
+    trace_turns: list[dict[str, Any]] = []
     for turn in range(max(1, turns)):
         turns_used = turn + 1
         body, sample, gen_s = chat_fn(messages, max_tokens)
@@ -313,6 +324,13 @@ def run_task_eval(
             # MPS tensor state) — that is a failed task, not a dead run.
             verdict = {"verdict": "fail",
                        "reason": f"verify error: {type(exc).__name__}: {exc}"}
+        if include_trace:
+            trace_turns.append({
+                "turn": turn + 1,
+                "response": body,
+                "verdict": verdict.get("verdict"),
+                "reason": verdict.get("reason"),
+            })
         if verdict.get("verdict") == "pass":
             break
         if turn + 1 < turns:
@@ -331,6 +349,9 @@ def run_task_eval(
         verdict["reason"] = (verdict.get("reason")
                              or f"speedup {speedup:.3f}x < required "
                              f"{task.min_speedup}x")
+        if trace_turns:
+            trace_turns[-1]["verdict"] = "fail"
+            trace_turns[-1]["reason"] = verdict["reason"]
     solved = verdict.get("verdict") == "pass"
     row: dict[str, Any] = {
         "dataset": DATASET_ID,
@@ -362,6 +383,17 @@ def run_task_eval(
         raise RuntimeError(
             f"internal error: emitted result row violates the #15615 "
             f"accounting contract for {task.task_id}: {'; '.join(issues)}")
+    if include_trace:
+        # Attached after contract validation so receipt rows stay clean;
+        # --trace-out consumers want the raw turns, not the accounting row.
+        row["trace"] = {
+            "task_id": task.task_id,
+            "prompt_messages": list(messages),
+            "turns_detail": trace_turns,
+            "verdict": verdict.get("verdict"),
+            "reason": verdict.get("reason"),
+            "solved": solved,
+        }
     return row
 
 
@@ -384,7 +416,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--tier", choices=v5.TIERS)
     ap.add_argument("--families", nargs="*", default=None)
     ap.add_argument("--turns", type=int, default=1)
-    ap.add_argument("--max-tokens", type=int, default=8192)
+    ap.add_argument("--max-tokens", type=int, default=None,
+                    help="per-request completion budget; when given it "
+                    "wins over --completion-cap (thinking models that "
+                    "need longer completions should pass this or "
+                    "--completion-cap 0)")
+    ap.add_argument("--completion-cap", type=int, default=1024,
+                    help="completion-token cap applied per request only "
+                    "when --max-tokens is not given (0 disables -> 8192 "
+                    "ceiling). The audit found every solve finishes <=251 "
+                    "tokens while failures loop at 8192")
+    ap.add_argument("--trace-out", type=Path, default=None,
+                    help="also write per-task trace rows (prompt messages, "
+                    "raw responses, per-turn verdicts) for "
+                    "optbench_trace_harvest.py")
     ap.add_argument("--device", default="mps")
     ap.add_argument("--timing-iters", type=int, default=16,
                     help="ABBA timing iterations per task (0 = parity only)")
@@ -412,19 +457,43 @@ def main(argv: Sequence[str] | None = None) -> int:
             timing_iters=args.timing_iters,
             min_speedup=task.min_speedup if args.timing_iters else 0.0)
 
+    # An explicit --max-tokens wins over the cap; otherwise the cap
+    # clamps the 8192 ceiling (cap=0 leaves it uncapped).
+    cap = 0 if args.max_tokens is not None else args.completion_cap
+    base = args.max_tokens if args.max_tokens is not None else 8192
+    budget = min(base, cap) if cap > 0 else base
+    print(f"[eval] per-request completion budget: {budget} tokens "
+          f"(max_tokens={args.max_tokens}, "
+          f"completion_cap={args.completion_cap})", flush=True)
+
     rows: list[dict[str, Any]] = []
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    with args.out.open("w") as out:
-        for i, task in enumerate(tasks):
-            row = run_task_eval(task, chat_fn, verify_fn,
-                                turns=args.turns, max_tokens=args.max_tokens)
-            rows.append(row)
-            out.write(json.dumps(row) + "\n")
-            out.flush()
-            solved = sum(1 for r in rows if r["solved"])
-            print(f"[{i + 1}/{len(tasks)}] {task.task_id} "
-                  f"{row['verdict']} solved={solved} tok={row['total_tokens']} "
-                  f"wall_s={row['wall_s']}", flush=True)
+    trace_fh = None
+    if args.trace_out:
+        args.trace_out.parent.mkdir(parents=True, exist_ok=True)
+        trace_fh = args.trace_out.open("w")
+    try:
+        with args.out.open("w") as out:
+            for i, task in enumerate(tasks):
+                row = run_task_eval(
+                    task, chat_fn, verify_fn,
+                    turns=args.turns, max_tokens=base,
+                    completion_cap=cap,
+                    include_trace=bool(trace_fh))
+                rows.append({k: v for k, v in row.items() if k != "trace"})
+                out.write(json.dumps(rows[-1]) + "\n")
+                if trace_fh:
+                    trace_fh.write(json.dumps(row) + "\n")
+                    trace_fh.flush()
+                out.flush()
+                solved = sum(1 for r in rows if r["solved"])
+                print(f"[{i + 1}/{len(tasks)}] {task.task_id} "
+                      f"{row['verdict']} solved={solved} "
+                      f"tok={row['total_tokens']} "
+                      f"wall_s={row['wall_s']}", flush=True)
+    finally:
+        if trace_fh:
+            trace_fh.close()
 
     summary = v5.summarize_apple_run(rows)
     summary.update({
@@ -435,6 +504,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "model": args.model,
         "device": args.device,
         "turns": args.turns,
+        "max_tokens": budget,
+        "completion_cap": cap,
         "timing_iters": args.timing_iters,
     })
     args.out.with_suffix(".summary.json").write_text(

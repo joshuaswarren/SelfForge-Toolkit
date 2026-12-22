@@ -251,6 +251,8 @@ licenses + provenance beside each tree):
 - `scripts/promote_flagship.py` — promotes winning generation GGUF, LoRA GGUF, and MLX-4bit weights directly into flagship `joshuaswarren/SelfForge-35B` via server-side `CommitOperationCopy` (refuses to overwrite prior generations by default)
 - `scripts/delight.py` — Delightful Policy Gradient gate, GRPO
   `group_advantages`, `pg_loss`, diagnostics, and trainer
+- `scripts/pedagogical_rl.py` — Pedagogical RL trajectory format, reward (`R * G_jump * G_leak`)
+  and surprisal-gated imitation loss; see `docs/pedagogical-rl.md`
 - `scripts/full_vocab_opd.py` — Full-Vocab Blockwise OPD (hidden-state
   transport, exact chunked/tiled reverse KL / forward KL / JSD with
   recomputed backward, and zero-logit-materialization DPG + OPD fusion);

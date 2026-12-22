@@ -309,7 +309,9 @@ def make_optimizer(named_parameters, args):
     Workbook #190) data-clocks every 2D trainable matrix while 1D
     parameters and embed/lm_head stay on the step-clocked AdamW
     companion; it is returned with a ``step(tokens)`` adapter so the loop
-    passes the accumulation window's supervised-token count.
+    passes the accumulation window's supervised-token count. ``wave-muon``
+    (scripts/wave_muon.py, Workbook #286) is step-clocked, so its adapter
+    ignores the token count.
     """
     import torch
 
@@ -321,6 +323,11 @@ def make_optimizer(named_parameters, args):
             opt.step(tokens)
 
         return opt, step
+
+    if args.optimizer == "wave-muon":
+        import wave_muon
+        opt = wave_muon.WaveMuon(named_parameters, lr=args.muon_lr)
+        return opt, lambda _tokens: opt.step()
 
     params = [p for _, p in named_parameters if p.requires_grad]
     opt = torch.optim.AdamW(params, lr=args.lr)
@@ -346,12 +353,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--lora", type=int, default=16,
                     help="LoRA rank (0 = full fine-tune)")
     ap.add_argument("--lr", type=float, default=5e-7)
-    ap.add_argument("--optimizer", choices=["adamw", "rc-muon"],
+    ap.add_argument("--optimizer", choices=["adamw", "rc-muon", "wave-muon"],
                     default="adamw",
                     help="rc-muon: Workbook #190 data-clocked polar "
-                    "optimizer for the 2D LoRA/trainable matrices")
+                    "optimizer; wave-muon: Workbook #286 wave-damped "
+                    "spectral-orthogonal optimizer; both for the 2D "
+                    "LoRA/trainable matrices")
     ap.add_argument("--muon-lr", type=float, default=2e-2,
-                    help="RC-Muon polar learning rate (--optimizer rc-muon)")
+                    help="polar learning rate for --optimizer rc-muon / "
+                    "wave-muon")
     ap.add_argument("--epochs", type=int, default=1)
     ap.add_argument("--grad-accum", type=int, default=8)
     ap.add_argument("--max-prompt", type=int, default=1024)

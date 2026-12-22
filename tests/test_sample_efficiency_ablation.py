@@ -136,7 +136,7 @@ def test_train_holdout_trace_and_task_leakage_are_rejected():
         )
     ]
     with pytest.raises(ValueError, match="task_id overlap"):
-        ablation.run_ablation(train, task_overlap, require_task_disjoint=True)
+        ablation.run_ablation(train, task_overlap)
 
 
 def test_full_default_budget_ablation_is_deterministic_cpu_and_offline(monkeypatch):
@@ -183,6 +183,19 @@ def _write_real_rows(path: Path, traces, task_number: int):
             }
         )
     path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+
+def test_default_jsonl_loader_to_runner_rejects_task_overlap(tmp_path):
+    train_path = tmp_path / "overlap-train.jsonl"
+    holdout_path = tmp_path / "overlap-holdout.jsonl"
+    _write_real_rows(train_path, ablation.synthetic_traces(2000), 1)
+    _write_real_rows(
+        holdout_path, ablation.synthetic_traces(1, seed=1, holdout=True), 1
+    )
+    train = ablation.load_traces(train_path)
+    holdout = ablation.load_traces(holdout_path)
+    with pytest.raises(ValueError, match="task_id overlap"):
+        ablation.run_ablation(train, holdout)
 
 
 def test_cli_real_jsonl_enforces_disjoint_tasks_and_marks_source(tmp_path):

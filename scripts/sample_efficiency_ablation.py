@@ -245,7 +245,6 @@ def run_ablation(
     budgets: Sequence[int] = BUDGETS,
     seed: int = 0,
     source: str = "jsonl",
-    require_task_disjoint: bool = False,
 ) -> dict[str, Any]:
     if source not in ("jsonl", "synthetic"):
         raise ValueError("source must be 'jsonl' or 'synthetic'")
@@ -254,7 +253,7 @@ def run_ablation(
     }
     if trace_overlap:
         raise ValueError(f"train/holdout trace_id overlap: {sorted(trace_overlap)[:3]}")
-    if require_task_disjoint:
+    if source == "jsonl":
         task_overlap = {trace.task_id for trace in train} & {
             trace.task_id for trace in holdout
         }
@@ -368,7 +367,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             holdout,
             seed=args.seed,
             source="synthetic" if args.synthetic else "jsonl",
-            require_task_disjoint=not args.synthetic,
         )
     except ValueError as exc:
         parser.error(str(exc))

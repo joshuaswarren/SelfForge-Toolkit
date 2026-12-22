@@ -66,7 +66,7 @@ def mcnemar_exact_two_sided(b: int, c: int) -> float:
     if n == 0:
         return 1.0
     k = min(b, c)
-    # P(X <= k) for X ~ Binomial(n, 0.5), computed in log space for large n.
+    # P(X <= k) for X ~ Binomial(n, 0.5), exact integer arithmetic.
     tail = sum(math.comb(n, i) for i in range(k + 1)) / (2 ** n)
     return min(1.0, 2.0 * tail)
 
@@ -123,12 +123,15 @@ def compare(a_rows: dict[str, dict[str, Any]],
                      and not b_rows[t].get("solved"))
     return {
         "paired_tasks": len(common),
+        "labels": {"a": label_a, "b": label_b},
         "unpaired_a_only": sorted(set(a_rows) - set(b_rows)),
         "unpaired_b_only": sorted(set(b_rows) - set(a_rows)),
+        # Fixed cell keys: labels are display values only, so two receipts
+        # with the same file stem cannot collapse a table cell.
         "table_2x2": {
-            f"{label_a}+{label_b}+": {"n": len(both), "task_ids": both},
-            f"{label_a} only": {"n": len(a_only), "task_ids": a_only},
-            f"{label_b} only": {"n": len(b_only), "task_ids": b_only},
+            "both": {"n": len(both), "task_ids": both},
+            "a_only": {"n": len(a_only), "task_ids": a_only},
+            "b_only": {"n": len(b_only), "task_ids": b_only},
             "neither": {"n": len(neither), "task_ids": neither},
         },
         "mcnemar": {

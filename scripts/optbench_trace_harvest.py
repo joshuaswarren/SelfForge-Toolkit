@@ -8,10 +8,10 @@ run) and emits Gen-8-format training rows:
   winner]}`` for tasks exactly one run solved (the oa-pub-040/055/056
   pattern: a trace only one model could produce is the highest-value
   distillation signal).
-* ``failure_contrast`` — paired rows ``{"messages": [...], "chosen":
-  [winning assistant turn], "rejected": [failing assistant turn]}`` for
-  tasks where runs disagree (the 30B router_topk shape-bug pattern: same
-  prompt, one kernel passes verification, one fails).
+* ``failure_contrast`` — paired rows ``{"messages": [first prompt only],
+  "chosen": [winning assistant turn], "rejected": [failing assistant
+  turn]}`` for tasks where runs disagree (the 30B router_topk shape-bug
+  pattern: same prompt, one kernel passes verification, one fails).
 
 Each input file is one run; ``--names`` labels them (default: file stem).
 Rows without a ``trace`` object (plain ``--out`` receipts) are skipped with
@@ -40,8 +40,10 @@ import optbench_apple_eval as ev  # noqa: E402 — extract_candidate_source
 SCHEMA = "gen8-optbench-apple-trace/1"
 
 
-def load_trace_rows(path: Path, name: str) -> list[dict[str, Any]]:
+def load_trace_rows(path: Path, name: str) -> tuple[list[dict[str, Any]], int]:
+    """Return (trace rows, count of rows dropped for lacking a trace)."""
     rows = []
+    skipped = 0
     with path.open() as fh:
         for lineno, line in enumerate(fh, 1):
             line = line.strip()
@@ -49,11 +51,12 @@ def load_trace_rows(path: Path, name: str) -> list[dict[str, Any]]:
                 continue
             row = json.loads(line)
             if not isinstance(row.get("trace"), dict):
-                continue  # plain receipt row, no trace payload
+                skipped += 1  # plain receipt row, no trace payload
+                continue
             row["_run"] = name
             row["_src_line"] = lineno
             rows.append(row)
-    return rows
+    return rows, skipped
 
 
 def _turn_source(turn: dict[str, Any]) -> str:
@@ -75,7 +78,9 @@ def _assistant_msg(content: str) -> dict[str, str]:
     return {"role": "assistant", "content": content}
 
 
-def harvest(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, int]]:
+def harvest(rows: list[dict[str, Any]],
+            run_names: list[str] | None = None
+            ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     by_task: dict[str, list[dict[str, Any]]] = defaultdict(list)
     skipped_no_trace = 0
     for r in rows:
@@ -83,6 +88,10 @@ def harvest(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str,
             skipped_no_trace += 1
             continue
         by_task[str(r["trace"].get("task_id") or r.get("task_id"))].append(r)
+
+    # A unique win requires every named run to have attempted the task —
+    # trace files flush per task, so a stopped run leaves partial input.
+    expected_runs = set(run_names) if run_names else None
 
     out: list[dict[str, Any]] = []
     counts = {"unique_winner": 0, "contrast_pairs": 0,
@@ -106,6 +115,19 @@ def harvest(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str,
         prompt = list(winners[0]["trace"].get("prompt_messages") or [])
         if not prompt:
             continue
+        # Contrast pairs share only the first prompt: the winner's full
+        # conversation includes its own failed tries and the feedback on
+        # them, which the losing run never saw.
+        first_prompt = []
+        for m in prompt:
+            if m.get("role") == "assistant":
+                break
+            first_prompt.append(m)
+        if not first_prompt:
+            continue
+        attempted = {r.get("_run") for r in runs}
+        all_attempted = (expected_runs is None
+                         or attempted == expected_runs)
         win_meta = {
             "task_id": task_id,
             "winner_run": winners[0].get("_run"),
@@ -116,7 +138,7 @@ def harvest(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str,
             "n_losers": len(losers),
         }
 
-        if len(winners) == 1:
+        if len(winners) == 1 and all_attempted:
             counts["unique_winner"] += 1
             out.append({
                 "schema": SCHEMA,
@@ -138,7 +160,7 @@ def harvest(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str,
                 out.append({
                     "schema": SCHEMA,
                     "kind": "failure_contrast",
-                    "messages": prompt,
+                    "messages": first_prompt,
                     "chosen": [_assistant_msg(win_src)],
                     "rejected": [_assistant_msg(lose_src)],
                     "meta": {
@@ -168,10 +190,14 @@ def main(argv: list[str] | None = None) -> int:
     names = args.names or [p.stem for p in args.traces]
 
     rows: list[dict[str, Any]] = []
+    skipped_no_trace = 0
     for path, name in zip(args.traces, names):
-        rows.extend(load_trace_rows(path, name))
+        part, skipped = load_trace_rows(path, name)
+        rows.extend(part)
+        skipped_no_trace += skipped
 
-    emitted, counts = harvest(rows)
+    emitted, counts = harvest(rows, run_names=names)
+    counts["skipped_no_trace"] += skipped_no_trace
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with args.out.open("w") as fh:
         for row in emitted:

@@ -349,6 +349,9 @@ def run_task_eval(
         verdict["reason"] = (verdict.get("reason")
                              or f"speedup {speedup:.3f}x < required "
                              f"{task.min_speedup}x")
+        if trace_turns:
+            trace_turns[-1]["verdict"] = "fail"
+            trace_turns[-1]["reason"] = verdict["reason"]
     solved = verdict.get("verdict") == "pass"
     row: dict[str, Any] = {
         "dataset": DATASET_ID,
@@ -413,13 +416,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--tier", choices=v5.TIERS)
     ap.add_argument("--families", nargs="*", default=None)
     ap.add_argument("--turns", type=int, default=1)
-    ap.add_argument("--max-tokens", type=int, default=8192,
-                    help="per-request completion budget ceiling")
+    ap.add_argument("--max-tokens", type=int, default=None,
+                    help="per-request completion budget; when given it "
+                    "wins over --completion-cap (thinking models that "
+                    "need longer completions should pass this or "
+                    "--completion-cap 0)")
     ap.add_argument("--completion-cap", type=int, default=1024,
-                    help="single-turn non-thinking completion-token cap "
-                    "(0 disables; the audit found every solve finishes "
-                    "<=251 tokens while failures loop at 8192). Effective "
-                    "budget is min(--max-tokens, --completion-cap)")
+                    help="completion-token cap applied per request only "
+                    "when --max-tokens is not given (0 disables -> 8192 "
+                    "ceiling). The audit found every solve finishes <=251 "
+                    "tokens while failures loop at 8192")
     ap.add_argument("--trace-out", type=Path, default=None,
                     help="also write per-task trace rows (prompt messages, "
                     "raw responses, per-turn verdicts) for "
@@ -451,18 +457,28 @@ def main(argv: Sequence[str] | None = None) -> int:
             timing_iters=args.timing_iters,
             min_speedup=task.min_speedup if args.timing_iters else 0.0)
 
+    # An explicit --max-tokens wins over the cap; otherwise the cap
+    # clamps the 8192 ceiling (cap=0 leaves it uncapped).
+    cap = 0 if args.max_tokens is not None else args.completion_cap
+    base = args.max_tokens if args.max_tokens is not None else 8192
+    budget = min(base, cap) if cap > 0 else base
+    print(f"[eval] per-request completion budget: {budget} tokens "
+          f"(max_tokens={args.max_tokens}, "
+          f"completion_cap={args.completion_cap})", flush=True)
+
     rows: list[dict[str, Any]] = []
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    trace_fh = (args.trace_out.open("w") if args.trace_out else None)
+    trace_fh = None
     if args.trace_out:
         args.trace_out.parent.mkdir(parents=True, exist_ok=True)
+        trace_fh = args.trace_out.open("w")
     try:
         with args.out.open("w") as out:
             for i, task in enumerate(tasks):
                 row = run_task_eval(
                     task, chat_fn, verify_fn,
-                    turns=args.turns, max_tokens=args.max_tokens,
-                    completion_cap=args.completion_cap,
+                    turns=args.turns, max_tokens=base,
+                    completion_cap=cap,
                     include_trace=bool(trace_fh))
                 rows.append({k: v for k, v in row.items() if k != "trace"})
                 out.write(json.dumps(rows[-1]) + "\n")
@@ -488,8 +504,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "model": args.model,
         "device": args.device,
         "turns": args.turns,
-        "max_tokens": args.max_tokens,
-        "completion_cap": args.completion_cap,
+        "max_tokens": budget,
+        "completion_cap": cap,
         "timing_iters": args.timing_iters,
     })
     args.out.with_suffix(".summary.json").write_text(

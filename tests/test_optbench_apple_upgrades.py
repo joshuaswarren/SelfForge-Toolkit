@@ -140,9 +140,9 @@ def test_compare_2x2_and_cost():
          "t3": _row("t3", True, ct=120), "t4": _row("t4", False, ct=8100)}
     rep = cmp.compare(a, b, "a", "b")
     cells = rep["table_2x2"]
-    assert cells["a+b+"]["task_ids"] == ["t1"]
-    assert cells["a only"]["task_ids"] == ["t2"]
-    assert cells["b only"]["task_ids"] == ["t3"]
+    assert cells["both"]["task_ids"] == ["t1"]
+    assert cells["a_only"]["task_ids"] == ["t2"]
+    assert cells["b_only"]["task_ids"] == ["t3"]
     assert cells["neither"]["task_ids"] == ["t4"]
     assert rep["mcnemar"]["b_a_only"] == 1
     assert rep["mcnemar"]["c_b_only"] == 1
@@ -171,8 +171,33 @@ def test_compare_main_cli(tmp_path, capsys):
     pb.write_text(json.dumps(_row("t1", False, ct=512)) + "\n")
     assert cmp.main([str(pa), str(pb)]) == 0
     rep = json.loads(capsys.readouterr().out)
-    assert rep["table_2x2"]["a only"]["n"] == 1
-    assert rep["table_2x2"]["b only"]["n"] == 0
+    assert rep["table_2x2"]["a_only"]["n"] == 1
+    assert rep["table_2x2"]["b_only"]["n"] == 0
+    assert rep["labels"] == {"a": "a", "b": "b"}
+
+
+def test_compare_same_file_stem_keeps_all_cells(tmp_path, capsys):
+    """Two receipts named rows.jsonl in different dirs must not collapse
+    the 2x2 table (labels are display values, not keys)."""
+    da, db = tmp_path / "35b", tmp_path / "30b"
+    da.mkdir()
+    db.mkdir()
+    pa, pb = da / "rows.jsonl", db / "rows.jsonl"
+    pa.write_text("".join(json.dumps(_row(t, s)) + "\n"
+                          for t, s in (("t1", True), ("t2", True),
+                                       ("t3", False), ("t4", False))))
+    pb.write_text("".join(json.dumps(_row(t, s)) + "\n"
+                          for t, s in (("t1", True), ("t2", False),
+                                       ("t3", True), ("t4", False))))
+    assert cmp.main([str(pa), str(pb)]) == 0
+    rep = json.loads(capsys.readouterr().out)
+    cells = rep["table_2x2"]
+    assert cells["both"]["task_ids"] == ["t1"]
+    assert cells["a_only"]["task_ids"] == ["t2"]
+    assert cells["b_only"]["task_ids"] == ["t3"]
+    assert cells["neither"]["task_ids"] == ["t4"]
+    assert rep["mcnemar"]["b_a_only"] == 1
+    assert rep["mcnemar"]["c_b_only"] == 1
 
 
 # ---------------------------------------------------------------------------
@@ -253,3 +278,109 @@ def test_harvest_main_cli(tmp_path, capsys):
     lines = [json.loads(line) for line in out.read_text().splitlines()]
     assert {r["kind"] for r in lines} == {"unique_winner", "failure_contrast"}
     capsys.readouterr()
+
+
+def test_harvest_unique_winner_requires_all_runs():
+    """A task only one run attempted is not a unique win — trace files
+    flush per task, so a stopped run leaves exactly this input."""
+    rows = [
+        _trace_row("oa-pub-040", "a", True),
+        _trace_row("oa-pub-040", "b", False, body=LOSE_BODY, verdict="fail"),
+        _trace_row("oa-pub-041", "a", True),  # run b stopped before this
+    ]
+    out, counts = hv.harvest(rows, run_names=["a", "b"])
+    uw = [r for r in out if r["kind"] == "unique_winner"]
+    assert [r["meta"]["task_id"] for r in uw] == ["oa-pub-040"]
+    assert counts["unique_winner"] == 1
+    # Without run_names (direct API) the attempted-set check is skipped.
+    out2, counts2 = hv.harvest(rows)
+    assert counts2["unique_winner"] == 2
+
+
+def test_harvest_main_counts_skipped_no_trace(tmp_path, capsys):
+    pa = tmp_path / "run_a.jsonl"   # plain --out receipt: no trace payload
+    pb = tmp_path / "run_b.jsonl"
+    out = tmp_path / "gen8.jsonl"
+    pa.write_text(json.dumps({"task_id": "oa-pub-040", "solved": True}) + "\n")
+    pb.write_text(json.dumps(_trace_row("oa-pub-040", "b", True)) + "\n")
+    assert hv.main(["--traces", str(pa), str(pb),
+                    "--names", "a", "b", "--out", str(out)]) == 0
+    counts = json.loads(capsys.readouterr().out)
+    assert counts["skipped_no_trace"] == 1
+
+
+def test_contrast_pairs_on_first_prompt_only():
+    """Multi-turn winner traces must not leak the winner's own failed
+    tries and feedback into the shared contrast prompt."""
+    win = _trace_row("oa-pub-040", "a", True)
+    win["trace"]["prompt_messages"] = [
+        {"role": "user", "content": "prompt for oa-pub-040"},
+        {"role": "assistant", "content": "first bad try"},
+        {"role": "user", "content": "feedback on the try"},
+    ]
+    lose = _trace_row("oa-pub-040", "b", False,
+                      body=LOSE_BODY, verdict="fail")
+    out, _ = hv.harvest([win, lose], run_names=["a", "b"])
+    pair = [r for r in out if r["kind"] == "failure_contrast"][0]
+    assert pair["messages"] == [
+        {"role": "user", "content": "prompt for oa-pub-040"}]
+    # unique_winner keeps the full winning trajectory.
+    uw = [r for r in out if r["kind"] == "unique_winner"][0]
+    assert len(uw["messages"]) == 4
+
+
+# ---------------------------------------------------------------------------
+# eval CLI: --trace-out parent dir + --max-tokens precedence
+# ---------------------------------------------------------------------------
+
+def _patch_eval_main(monkeypatch, seen):
+    def fake_chat(endpoint, model, messages, max_tokens, api_key=""):
+        seen.append(max_tokens)
+        return WIN_BODY, _sample(), 0.01
+    monkeypatch.setattr(ev, "load_public_tasks", lambda source: [TASK])
+    monkeypatch.setattr(ev, "chat_with_usage", fake_chat)
+    monkeypatch.setattr(v5, "verify_apple_pair",
+                        lambda *a, **k: dict(PASS))
+
+
+def test_eval_main_trace_out_nested_dir(tmp_path, monkeypatch):
+    seen = []
+    _patch_eval_main(monkeypatch, seen)
+    out = tmp_path / "receipts" / "out.jsonl"
+    trace = tmp_path / "deep" / "nested" / "trace.jsonl"
+    assert ev.main(["--source", "export", "--endpoint", "http://e",
+                    "--model", "m", "--out", str(out),
+                    "--trace-out", str(trace),
+                    "--tasks", "1", "--timing-iters", "0"]) == 0
+    rows = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert len(rows) == 1 and rows[0]["trace"]["solved"] is True
+    # Default run: cap applies (1024), printed and recorded.
+    assert seen == [1024]
+    summary = json.loads(out.with_suffix(".summary.json").read_text())
+    assert summary["max_tokens"] == 1024
+    assert summary["completion_cap"] == 1024
+
+
+def test_eval_main_explicit_max_tokens_wins(tmp_path, monkeypatch):
+    seen = []
+    _patch_eval_main(monkeypatch, seen)
+    out = tmp_path / "out.jsonl"
+    assert ev.main(["--source", "export", "--endpoint", "http://e",
+                    "--model", "m", "--out", str(out),
+                    "--max-tokens", "16384",
+                    "--tasks", "1", "--timing-iters", "0"]) == 0
+    assert seen == [16384]
+    summary = json.loads(out.with_suffix(".summary.json").read_text())
+    assert summary["max_tokens"] == 16384
+    assert summary["completion_cap"] == 0
+
+
+def test_eval_main_completion_cap_zero_uncaps(tmp_path, monkeypatch):
+    seen = []
+    _patch_eval_main(monkeypatch, seen)
+    out = tmp_path / "out.jsonl"
+    assert ev.main(["--source", "export", "--endpoint", "http://e",
+                    "--model", "m", "--out", str(out),
+                    "--completion-cap", "0",
+                    "--tasks", "1", "--timing-iters", "0"]) == 0
+    assert seen == [8192]

@@ -17,7 +17,13 @@ invented or backfilled:
      ``artrl_reward_rules.score_rollout``: platform failures are MASKED
      (dropped, no gradient), out-of-budget and self-destruct attempts
      score 0 even when the verifier would pass them.
-  3. **#108 compiled-baseline verification** — ``rsi3_real_baseline_grader``
+  3. **WB #285 eval-integrity & harness anti-cheat** —
+     ``eval_integrity_gate.check_candidate`` scans the candidate source
+     and row fields for hardcoded benchmark shortcuts, hidden mock
+     overrides, skipped verification assertions, and non-compiled eager
+     wrappers; any finding rejects the row outright (a cheat must not
+     enter training even as a GRPO negative).
+  4. **#108 compiled-baseline verification** — ``rsi3_real_baseline_grader``
      decides what is a win: only speedups measured against a compiled
      engine baseline count; eager-PyTorch wrappers and parity failures are
      rejected, unevidenced rows are ungradeable and dropped.
@@ -52,6 +58,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import artrl_reward_rules as artrl  # noqa: E402
+import eval_integrity_gate as _integrity  # noqa: E402
 import optbench_v5 as v5  # noqa: E402
 import optbench_v5_hf as hf_export  # noqa: E402
 import rsi3_promote_wins as _promote  # noqa: E402
@@ -147,7 +154,7 @@ def classify_row(
     registry: dict | None = None,
     min_speedup: float = _grader.MIN_SPEEDUP,
 ) -> dict[str, Any]:
-    """Run all three gates over one trace row.
+    """Run all four gates over one trace row.
 
     Returns ``{"status": "masked"/"reject", "reason": ...}`` or
     ``{"status": "scored", "row": row, "grade": ..., "score": ...,
@@ -164,6 +171,14 @@ def classify_row(
     masked_score = anti_hack_score(row, True)
     if masked_score is None:
         return {"status": "masked", "reason": "platform_failure"}
+    # WB #285 integrity gate: rigged candidates/harnesses never reach a
+    # shard — not even as scored negatives.
+    verdict = _integrity.check_candidate(row)
+    if verdict["verdict"] == "reject":
+        kinds = sorted({f["kind"] for f in verdict["findings"]})
+        return {"status": "reject",
+                "reason": "eval_integrity: " + ", ".join(kinds),
+                "findings": verdict["findings"]}
     try:
         prov = optbench_v5_provenance(row)
     except ValueError as exc:

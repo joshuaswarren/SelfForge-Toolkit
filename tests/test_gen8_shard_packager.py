@@ -197,13 +197,16 @@ def test_require_wins_floor(tmp_path):
         pkg.package([traces], tmp_path / "o", require_wins=21)
 
 
-def test_missing_candidate_source_skipped(tmp_path):
+def test_missing_candidate_source_rejected(tmp_path):
+    """No source to audit -> the WB #285 integrity gate rejects the row."""
     row = _row("nosrc")
     row.pop("candidate_source")
     traces = _jsonl(tmp_path / "h.jsonl", [row])
     manifest = pkg.package([traces], tmp_path / "o")
-    assert manifest["counts"]["no_candidate_source"] == 1
     assert manifest["counts"]["sft_rows"] == 0
+    assert manifest["counts"]["skipped"] == 1
+    assert manifest["skipped_rows"][0]["reason"].startswith(
+        "eval_integrity: missing_source")
 
 
 def test_staging_dir_cross_check(tmp_path):

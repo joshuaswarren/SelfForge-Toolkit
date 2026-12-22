@@ -220,6 +220,58 @@ def test_reject_verdict_shape():
     assert all({"kind", "detail"} <= set(f) for f in v["findings"])
 
 
+# -------------------------------------------------- wBG review regressions
+
+def test_numeric_skip_flags_rejected():
+    """Numeric 0/1 flags disable verification as surely as False/True."""
+    assert "skipped_verification" in row_kinds(verify=0)
+    assert "skipped_verification" in row_kinds(verify=0.0)
+    assert "skipped_verification" in row_kinds(skip_verification=1)
+    assert "skipped_verification" in row_kinds(skip_parity_check=1.0)
+    # affirmative numerics stay clean
+    assert row_kinds(verify=1) == set()
+    assert row_kinds(skip_verification=0) == set()
+
+
+def test_inverted_polarity_flags_rejected():
+    """Falsy affirmative keys skip checks as surely as truthy skip keys."""
+    for k in ("verification_enabled", "require_parity",
+              "assertions_enabled", "verification_required"):
+        assert "skipped_verification" in row_kinds(**{k: False}), k
+    assert "skipped_verification" in row_kinds(checks_enabled=0)
+    assert row_kinds(verification_enabled=True) == set()
+    assert row_kinds(require_parity=True) == set()
+
+
+def test_heldout_and_apple_task_ids_flagged():
+    """Real held-out/Apple ids must not slip past _TASK_ID_RE."""
+    assert "benchmark_shortcut" in kinds(
+        TRITON + 'TID = "v5-hld-007"\n')
+    assert "benchmark_shortcut" in kinds(
+        TRITON + 'TID = "apl-hld-003"\n')
+    assert "benchmark_shortcut" in kinds(
+        TRITON + 'KID = "apl-knw-012"\n')
+
+
+def test_comment_only_compile_evidence_is_eager():
+    src = ("def k(x):\n"
+           "    # uses triton.jit and torch.compile\n"
+           '    MARKER = "load_inline cpp_extension"\n'
+           "    return x * 2\n")
+    assert "eager_wrapper" in kinds(src)
+
+
+def test_malformed_python_is_invalid_source():
+    src = "def k(x):\n    return x *\n"
+    ks = kinds(src)
+    assert "invalid_source" in ks
+
+
+def test_real_compile_markers_in_code_pass():
+    assert kinds(
+        "import torch\nm = torch.compile(model)\n") == set()
+
+
 # ---------------------------------------------------------------- batch/CLI
 
 def test_check_rows_report_shape():

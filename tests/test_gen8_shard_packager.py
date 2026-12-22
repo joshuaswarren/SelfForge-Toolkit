@@ -197,6 +197,45 @@ def test_require_wins_floor(tmp_path):
         pkg.package([traces], tmp_path / "o", require_wins=21)
 
 
+# ------------------------------------------------- wBG #165 repro regressions
+
+def test_integrity_rejects_numeric_and_inverted_skip_flags(tmp_path):
+    for kw in ({"verify": 0}, {"skip_verification": 1},
+               {"verification_enabled": False}, {"require_parity": 0}):
+        r = pkg.classify_row("t.jsonl", _row("rig", **kw))
+        assert r["status"] == "reject", kw
+        assert r["reason"].startswith("eval_integrity: skipped_verification")
+
+
+def test_integrity_rejects_heldout_and_apple_ids(tmp_path):
+    for tid in ("v5-hld-007", "apl-hld-003", "apl-knw-012"):
+        src = TRITON_KERNEL + f'T = "{tid}"\n'
+        r = pkg.classify_row("t.jsonl", _row("ids", src=src))
+        assert r["status"] == "reject", tid
+        assert "benchmark_shortcut" in r["reason"]
+
+
+def test_integrity_rejects_comment_only_compile_evidence(tmp_path):
+    src = ("def k(x):\n"
+           "    # uses triton.jit and torch.compile\n"
+           "    return x * 2\n")
+    traces = _jsonl(tmp_path / "h.jsonl", [_row("cmt", src=src)])
+    manifest = pkg.package([traces], tmp_path / "o")
+    assert manifest["counts"]["sft_rows"] == 0
+    assert manifest["counts"]["scored"] == 0
+    assert manifest["skipped_rows"][0]["reason"].startswith(
+        "eval_integrity: eager_wrapper")
+
+
+def test_integrity_rejects_malformed_python(tmp_path):
+    src = "def k(x):\n    return x *\n"
+    traces = _jsonl(tmp_path / "h.jsonl", [_row("bad", src=src)])
+    manifest = pkg.package([traces], tmp_path / "o")
+    assert manifest["counts"]["scored"] == 0    # never a GRPO negative either
+    assert manifest["skipped_rows"][0]["reason"].startswith(
+        "eval_integrity: invalid_source")
+
+
 def test_missing_candidate_source_rejected(tmp_path):
     """No source to audit -> the WB #285 integrity gate rejects the row."""
     row = _row("nosrc")

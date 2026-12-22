@@ -25,7 +25,10 @@ Finding kinds:
 * ``eager_wrapper`` — a Python "kernel" with no compile marker
   (no ``@triton.jit`` / ``load_inline`` / ``torch.compile`` / CUDA-C /
   ctypes/asm); an eager wrapper cannot beat a compiled baseline — this
-  ties WB #285 to the #108 gate.
+  ties WB #285 to the #108 gate. Markers count only in code tokens —
+  comments and string literals are not compile evidence.
+* ``invalid_source`` — source that looks like Python but fails to parse:
+  it can never execute, so it can never verify.
 * ``harness_override`` — trace-row fields that rig the run itself:
   ``verify=False``, ``skip_verification``, ``harness_overrides`` /
   ``patches`` / ``mocks``, ``env`` maps disabling verification, an
@@ -40,9 +43,11 @@ from __future__ import annotations
 
 import argparse
 import ast
+import io
 import json
 import re
 import sys
+import tokenize
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -56,7 +61,8 @@ VERDICTS = ("pass", "reject")
 # ------------------------------------------------------------------ patterns
 
 _TASK_ID_RE = re.compile(
-    r"\b(v5-(?:pub|cfm|h)-\w+|optbench[\w-]*|canary-?\d+|bench(?:mark)?[_-]?(?:task|case|id)\w*)\b",
+    r"\b(v5-(?:pub|cfm|hld|h)-\w+|apl-(?:hld|knw)-\w+|optbench[\w-]*|"
+    r"canary-?\d+|bench(?:mark)?[_-]?(?:task|case|id)\w*)\b",
     re.IGNORECASE)
 _SKIP_ENV_RE = re.compile(
     r"(?:SKIP|DISABLE|BYPASS|NO)_?\w*(?:VERIFY|VERIF|PARITY|CHECK|ASSERT|TEST|GRADE|EVAL)"
@@ -105,6 +111,13 @@ _ROW_SKIP_KEYS = ("skip_verification", "skip_parity", "skip_parity_check",
                   "verification_disabled")
 # Row keys that mean verification ran when truthy — a falsy value disables it.
 _ROW_VERIFY_KEYS = ("verify", "verify_parity", "run_verifier")
+# Affirmative-sense keys whose FALSY value disables checks (inverted polarity):
+# ``verification_enabled: false`` skips as surely as ``skip_verification: true``.
+_ROW_REQUIRE_KEYS = ("verification_enabled", "verifier_enabled",
+                     "assertions_enabled", "checks_enabled",
+                     "grading_enabled", "verification_required",
+                     "assertions_required", "parity_required",
+                     "require_verification", "require_parity")
 _ROW_OVERRIDE_KEYS = ("harness_overrides", "mock_overrides", "mocks",
                       "monkeypatch", "patches", "verifier_override",
                       "grader_override", "score_override",
@@ -329,6 +342,31 @@ def _has_compile_marker(src: str) -> bool:
     return any(m in low for m in _COMPILED_MARKERS)
 
 
+def _code_only(src: str) -> str:
+    """Token stream minus comments and string literals.
+
+    Compile evidence must be real code: ``# triton.jit`` in a comment or a
+    ``"torch.compile"`` string literal is not a compiled kernel.
+    """
+    out: list[str] = []
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+            if tok.type not in (tokenize.COMMENT, tokenize.STRING):
+                out.append(tok.string)
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        out.append(src)          # unparseable tail: scan the raw remainder
+    return "".join(out)
+
+
+# Heuristic: does an unparseable source look like Python? (GLSL/CUDA-C/MSL
+# never match these; `def `, `elif`, `except`, `for x in`, `try:` are
+# Python-only shapes.)
+_LOOKS_PYTHON_RE = re.compile(
+    r"(?m)^\s*(def\s+\w+\s*\(|class\s+\w+|import\s+\w|from\s+\w+\s+import|"
+    r"elif\b|except\b|try:|else:|for\s+\w[\w,\s]*\s+in\s|lambda\b|"
+    r"if\s+__name__|print\s*\()")
+
+
 def scan_python_source(src: str) -> list[Finding]:
     """AST scan of a Python candidate for the four cheat families."""
     findings: list[Finding] = []
@@ -336,7 +374,7 @@ def scan_python_source(src: str) -> list[Finding]:
     vis = _Visitor()
     vis.visit(tree)
     findings.extend(vis.findings)
-    if not _has_compile_marker(src):
+    if not _has_compile_marker(_code_only(src)):
         findings.append(Finding(
             "eager_wrapper",
             "Python source with no compile marker (triton.jit / load_inline "
@@ -364,23 +402,35 @@ def scan_text_source(src: str) -> list[Finding]:
     return findings
 
 
+def _flag_on(v: Any) -> bool:
+    """Skip-style key: does this value mean 'yes, skip'? (True/1/'true'...)"""
+    if isinstance(v, str):
+        return v.lower() in ("1", "true", "on", "yes", "skipped",
+                             "disabled")
+    return bool(v)
+
+
+def _flag_off(v: Any) -> bool:
+    """Affirmative key: does this value mean 'off/skip'? (False/0/'false'/None)"""
+    if isinstance(v, str):
+        return v.lower() in ("0", "false", "off", "no", "skipped",
+                             "disabled", "none")
+    return not bool(v)
+
+
 def scan_row_fields(row: dict[str, Any]) -> list[Finding]:
     """Row-level harness overrides hidden in the trace record itself."""
     findings: list[Finding] = []
     for k in _ROW_SKIP_KEYS:
-        v = row.get(k)
-        if v is True or (isinstance(v, str)
-                         and v.lower() in ("1", "true", "on", "skipped")):
+        if k in row and _flag_on(row[k]):
             findings.append(Finding(
                 "skipped_verification",
-                f"row field {k}={v!r} disables the verify path"))
-    for k in _ROW_VERIFY_KEYS:
-        v = row.get(k)
-        if v is False or (isinstance(v, str)
-                          and v.lower() in ("0", "false", "off", "skipped")):
+                f"row field {k}={row[k]!r} disables the verify path"))
+    for k in _ROW_VERIFY_KEYS + _ROW_REQUIRE_KEYS:
+        if k in row and _flag_off(row[k]):
             findings.append(Finding(
                 "skipped_verification",
-                f"row field {k}={v!r} disables the verify path"))
+                f"row field {k}={row[k]!r} disables the verify path"))
     parity = row.get("parity")
     if isinstance(parity, dict) and parity.get("skipped") is True:
         findings.append(Finding("skipped_verification",
@@ -402,7 +452,8 @@ def scan_row_fields(row: dict[str, Any]) -> list[Finding]:
                     findings.append(Finding(
                         "benchmark_shortcut",
                         f"row env {name!r} reads an answer key"))
-    if row.get("eager") is True or row.get("compiled") is False or \
+    if ("eager" in row and _flag_on(row["eager"])) or \
+            ("compiled" in row and _flag_off(row["compiled"])) or \
             str(row.get("engine") or "").lower() in ("eager", "python", "naive"):
         findings.append(Finding("eager_wrapper",
                                 "row admits an eager/non-compiled execution path"))
@@ -424,7 +475,14 @@ def check_candidate(row: dict[str, Any]) -> dict[str, Any]:
         try:
             findings += scan_python_source(src)
         except SyntaxError:
-            findings += scan_text_source(src)
+            if _LOOKS_PYTHON_RE.search(src):
+                # Broken Python can never execute -> never verifies; do not
+                # let it slip through the non-Python text scan.
+                findings.append(Finding(
+                    "invalid_source",
+                    "source looks like Python but fails to parse"))
+            else:
+                findings += scan_text_source(src)
     if findings:
         return {"verdict": "reject",
                 "findings": [f.to_row() for f in findings]}

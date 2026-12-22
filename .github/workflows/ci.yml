@@ -33,7 +33,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install ruff==0.14.10
-      - run: ruff check scripts tests
+      - run: ruff check scripts tests selfforge
 
   # Byte-compare the committed lxe corpus against a regeneration from the
   # pinned upstream rev. Always runs: squeal's python selection never sees

@@ -51,9 +51,11 @@ def test_default_hybrid_is_unchanged_without_prelude_or_coda():
 
 
 def _dryrun(tmp_path, *extra):
-    rec = {"id": "t/1", "family": "multiharness", "split": "train",
-           "prompt": "solve", "verifier": {"kind": "multiharness", "reward_mode": "exit"},
-           "rollouts": {"zero_variance": False}}
+    rec = {"schema": "gen5-task/1", "task_id": "t/1", "family": "multiharness",
+           "split": "train", "validated": True, "source": "fixture",
+           "prompt": [{"role": "user", "content": "solve"}],
+           "verifier": {"kind": "harbor", "reward_kinds": ["test_execution"]},
+           "rollouts": {"n": 4, "zero_variance": False}}
     prompts, report = tmp_path / "p.jsonl", tmp_path / "r.json"
     prompts.write_text(json.dumps(rec) + "\n")
     rc = dr.main(["--prompts", str(prompts), "--report", str(report), "--crossdlm", *extra])

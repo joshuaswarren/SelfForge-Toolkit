@@ -119,8 +119,8 @@ def test_load_run_reads_trainer_state_and_jsonl(tmp_path):
     assert np.array_equal(loaded.steps, run.steps) and loaded.weight_norm is None
     rows = tmp_path / "log.jsonl"
     rows.write_text("".join(json.dumps({"step": s, "loss": 5.0 - s / 100}) + "\n"
-                            for s in range(10, 70, 10)))
-    assert len(tf.load_run(rows, 1e15).loss) == 6
+                            for s in range(10, 210, 10)))
+    assert len(tf.load_run(rows, 1e15).loss) == 20
 
 
 def test_load_run_refuses_an_unfinished_run(tmp_path):

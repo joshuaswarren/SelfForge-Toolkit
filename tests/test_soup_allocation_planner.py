@@ -1,0 +1,322 @@
+"""Tests for scripts/soup_allocation_planner.py (WB #284 allocation law).
+
+All tensors are tiny synthetic state dicts on CPU — no weights are downloaded.
+"""
+import math
+import sys
+from pathlib import Path
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
+import soup_allocation_planner as sap
+
+
+def _sd(w, dtype=torch.float32):
+    """One-tensor state dict with a non-float buffer."""
+    return {
+        "layers.0.w": torch.tensor(w, dtype=dtype).reshape(-1),
+        "step": torch.tensor(7),
+    }
+
+
+def _anchor_and_ckpts(anchor_w, *ckpt_ws, dtype=torch.float32):
+    anchor = _sd(anchor_w, dtype=dtype)
+    ckpts = {f"ckpt{i}": _sd(w, dtype=dtype) for i, w in enumerate(ckpt_ws)}
+    return anchor, ckpts
+
+
+# ---------------------------------------------------------------------------
+# The allocation law
+# ---------------------------------------------------------------------------
+
+def test_model_stock_t_matches_the_closed_form():
+    assert sap.model_stock_t(2, 1.0) == pytest.approx(1.0)          # 2c/(1+c)
+    assert sap.model_stock_t(2, 0.5) == pytest.approx(2 / 3)
+    assert sap.model_stock_t(3, 0.5) == pytest.approx(0.75)         # 3c/(2c+1)
+    assert sap.model_stock_t(4, 0.8) == pytest.approx(3.2 / 3.4)
+
+
+def test_model_stock_t_clamps_and_rejects():
+    assert sap.model_stock_t(2, 0.0) == 0.0       # orthogonal deltas -> pure anchor
+    assert sap.model_stock_t(2, -0.9) == 0.0      # divergent deltas -> pure anchor
+    assert sap.model_stock_t(5, -1.0) == 0.0      # denom <= 0 regime -> pure anchor
+    with pytest.raises(ValueError, match=">= 2"):
+        sap.model_stock_t(1, 1.0)
+    with pytest.raises(ValueError, match="finite"):
+        sap.model_stock_t(2, float("nan"))
+
+
+def test_ema_window_weights_newest_is_heaviest():
+    w = sap.ema_window_weights(3, 0.5)  # raw [0.25, 0.5, 1.0] / 1.75
+    assert w == pytest.approx([1 / 7, 2 / 7, 4 / 7])
+    assert sum(w) == pytest.approx(1.0)
+    assert sap.ema_window_weights(4, 1.0) == pytest.approx([0.25] * 4)
+    with pytest.raises(ValueError, match="decay"):
+        sap.ema_window_weights(3, 0.0)
+    with pytest.raises(ValueError, match="decay"):
+        sap.ema_window_weights(3, 1.5)
+
+
+def test_density_floor_clamps_but_never_below():
+    assert sap.enforce_density_floor(0.10) == pytest.approx(sap.TIES_DENSITY_FLOOR)
+    assert sap.enforce_density_floor(0.30) == pytest.approx(0.30)
+    assert sap.enforce_density_floor(0.80) == pytest.approx(0.80)
+    assert sap.enforce_density_floor(5.0) == pytest.approx(1.0)
+    for bad in (0.0, -0.2, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="density"):
+            sap.enforce_density_floor(bad)
+
+
+# ---------------------------------------------------------------------------
+# Geometry
+# ---------------------------------------------------------------------------
+
+def test_delta_cosine_known_directions():
+    anchor = _sd([0.0, 0.0])
+    keys = sap._float_keys(anchor)
+    a = sap.delta_vector(_sd([1.0, 0.0]), anchor, keys)
+    b = sap.delta_vector(_sd([0.0, 1.0]), anchor, keys)
+    assert sap.delta_cosine(a, b) == pytest.approx(0.0)
+    c = sap.delta_vector(_sd([2.0, 2.0]), anchor, keys)
+    assert sap.delta_cosine(a, c) == pytest.approx(math.sqrt(0.5))
+    with pytest.raises(ValueError, match="zero-magnitude"):
+        sap.delta_cosine(a, sap.delta_vector(anchor, anchor, keys))
+
+
+def test_mean_pairwise_cosine_averages_pairs():
+    anchor = _sd([0.0, 0.0])
+    keys = sap._float_keys(anchor)
+    deltas = [sap.delta_vector(_sd(w), anchor, keys)
+              for w in ([1.0, 0.0], [1.0, 0.0], [0.0, 1.0])]
+    # pairs: cos=1.0, 0.0, 0.0 -> mean 1/3
+    assert sap.mean_pairwise_cosine(deltas) == pytest.approx(1 / 3)
+    with pytest.raises(ValueError):
+        sap.mean_pairwise_cosine(deltas[:1])
+
+
+# ---------------------------------------------------------------------------
+# Planning
+# ---------------------------------------------------------------------------
+
+def test_plan_allocations_builds_uniform_and_ema_per_window():
+    anchor, ckpts = _anchor_and_ckpts([0.0, 0.0], [1.0, 0.2], [1.0, -0.2], [1.0, 0.1])
+    plans = sap.plan_allocations(ckpts, anchor,
+                                 window_sizes=(2, 3), ema_decays=(0.5, 0.9))
+    assert len(plans) == 6                              # 2 windows x (uniform + 2 EMA)
+    by_key = {(p.strategy, p.window, p.extra.get("decay")): p for p in plans}
+    k2 = by_key[("uniform", ("ckpt1", "ckpt2"), None)]  # trailing window, newest last
+    assert k2.weights == pytest.approx((0.5, 0.5))
+    assert k2.anchor_weight == pytest.approx(1 - k2.t_star)
+    ema = by_key[("ema_window", ("ckpt0", "ckpt1", "ckpt2"), 0.5)]
+    assert ema.weights[-1] > ema.weights[-2] > ema.weights[0]
+    assert sum(ema.weights) == pytest.approx(1.0)
+    # every plan in a window shares that window's t*/cos_theta
+    k3_uniform = by_key[("uniform", ("ckpt0", "ckpt1", "ckpt2"), None)]
+    assert ema.t_star == pytest.approx(k3_uniform.t_star)
+    assert 0.0 < k2.t_star < 1.0 and -1.0 <= k2.cos_theta <= 1.0
+
+
+def test_plan_allocations_enforces_density_floor_and_records_request():
+    anchor, ckpts = _anchor_and_ckpts([0.0], [1.0], [1.1])
+    plans = sap.plan_allocations(ckpts, anchor, density=0.10, merge="ties")
+    assert all(p.density == pytest.approx(0.30) for p in plans)
+    assert all(p.requested_density == pytest.approx(0.10) for p in plans)
+    assert all(p.merge == "ties" for p in plans)
+
+
+def test_plan_allocations_validates_inputs():
+    anchor, ckpts = _anchor_and_ckpts([0.0], [1.0])
+    with pytest.raises(ValueError, match=">= 2"):
+        sap.plan_allocations(ckpts, anchor)
+    ckpts["extra"] = {"layers.0.w": torch.zeros(1), "step": torch.tensor(7)}
+    anchor_bad = _sd([0.0])
+    anchor_bad["other"] = torch.ones(2)
+    with pytest.raises(ValueError, match="keys differ"):
+        sap.plan_allocations({"a": _sd([1.0]), "b": _sd([2.0])}, anchor_bad)
+    with pytest.raises(ValueError, match="merge"):
+        sap.plan_allocations({"a": _sd([1.0]), "b": _sd([2.0])}, _sd([0.0]),
+                             merge="slerp")
+    nan_ck = _sd([1.0])
+    nan_ck["layers.0.w"][0] = float("nan")
+    with pytest.raises(ValueError, match="non-finite"):
+        sap.plan_allocations({"a": nan_ck, "b": _sd([2.0])}, _sd([0.0]))
+
+
+# ---------------------------------------------------------------------------
+# Materialization
+# ---------------------------------------------------------------------------
+
+def test_materialize_linear_is_anchor_plus_t_times_weighted_delta():
+    anchor, ckpts = _anchor_and_ckpts([0.0, 0.0], [1.0, 0.2], [1.0, -0.2])
+    plan = sap.AllocationPlan(
+        name="manual", strategy="uniform", window=("ckpt0", "ckpt1"),
+        weights=(0.5, 0.5), t_star=0.80, cos_theta=0.9, density=0.30)
+    out = sap.materialize(plan, anchor, ckpts)
+    # centroid = [1, 0]; anchor + 0.8 * (centroid - anchor) = [0.8, 0]
+    assert torch.allclose(out["layers.0.w"], torch.tensor([0.8, 0.0]))
+    assert out["step"].item() == 7                      # non-float passthrough
+    out["layers.0.w"].add_(10.0)
+    assert torch.equal(anchor["layers.0.w"], torch.zeros(2))  # no aliasing
+
+
+def test_materialize_linear_t_one_is_pure_centroid_t_zero_is_anchor():
+    anchor, ckpts = _anchor_and_ckpts([0.0], [1.0], [3.0])
+    for t, expect in ((1.0, 2.0), (0.0, 0.0), (0.5, 1.0)):
+        plan = sap.AllocationPlan(
+            name=f"t{int(t*10)}", strategy="uniform", window=("ckpt0", "ckpt1"),
+            weights=(0.5, 0.5), t_star=t, cos_theta=1.0, density=1.0)
+        out = sap.materialize(plan, anchor, ckpts)
+        assert float(out["layers.0.w"]) == pytest.approx(expect)
+
+
+def test_materialize_ties_trims_below_top_density():
+    anchor, ckpts = _anchor_and_ckpts([0.0, 0.0, 0.0],
+                                     [1.0, 0.01, 2.0], [0.9, 0.02, 1.8])
+    plan = sap.AllocationPlan(
+        name="ties30", strategy="uniform", window=("ckpt0", "ckpt1"),
+        weights=(0.5, 0.5), t_star=1.0, cos_theta=1.0,
+        density=0.30, merge="ties")
+    out = sap.materialize(plan, anchor, ckpts)
+    # density 0.30 on numel 3 keeps the top-1 coordinate (index 2) only.
+    assert torch.allclose(out["layers.0.w"], torch.tensor([0.0, 0.0, 1.9]))
+
+
+def test_materialize_ties_refuses_sub_floor_density():
+    anchor, ckpts = _anchor_and_ckpts([0.0], [1.0], [1.1])
+    plan = sap.AllocationPlan(
+        name="bad", strategy="uniform", window=("ckpt0", "ckpt1"),
+        weights=(0.5, 0.5), t_star=1.0, cos_theta=1.0,
+        density=0.20, merge="ties")
+    with pytest.raises(ValueError, match="floor"):
+        sap.materialize(plan, anchor, ckpts)
+
+
+def test_materialize_validates_plan_and_inputs():
+    anchor, ckpts = _anchor_and_ckpts([0.0], [1.0], [1.1])
+    base = dict(strategy="uniform", window=("ckpt0", "ckpt1"),
+                weights=(0.5, 0.5), t_star=1.0, cos_theta=1.0, density=1.0)
+    with pytest.raises(ValueError, match="unknown"):
+        sap.materialize(sap.AllocationPlan(
+            name="x", window=("ckpt0", "ghost"), **{k: v for k, v in base.items() if k != "window"}),
+            anchor, ckpts)
+    with pytest.raises(ValueError, match="sum to 1.0"):
+        sap.materialize(sap.AllocationPlan(
+            name="x", weights=(0.5, 0.4), **{k: v for k, v in base.items() if k != "weights"}),
+            anchor, ckpts)
+    with pytest.raises(ValueError, match="t_star"):
+        sap.materialize(sap.AllocationPlan(
+            name="x", t_star=1.2, **{k: v for k, v in base.items() if k != "t_star"}),
+            anchor, ckpts)
+    diverging = dict(ckpts)
+    diverging["ckpt0"] = _sd([1.0])
+    diverging["ckpt0"]["step"] = torch.tensor(9)
+    with pytest.raises(ValueError, match="non-float"):
+        sap.materialize(sap.AllocationPlan(name="x", **base), anchor, diverging)
+
+
+def test_materialize_preserves_dtype():
+    anchor, ckpts = _anchor_and_ckpts([0.0], [1.0], [3.0], dtype=torch.bfloat16)
+    plan = sap.AllocationPlan(
+        name="bf16", strategy="uniform", window=("ckpt0", "ckpt1"),
+        weights=(0.5, 0.5), t_star=1.0, cos_theta=1.0, density=1.0)
+    out = sap.materialize(plan, anchor, ckpts)
+    assert out["layers.0.w"].dtype == torch.bfloat16
+    assert float(out["layers.0.w"]) == pytest.approx(2.0, abs=0.02)
+
+
+# ---------------------------------------------------------------------------
+# Holdout-verified selection
+# ---------------------------------------------------------------------------
+
+def _bowl_eval(target):
+    """Held-out metric: squared distance of the (single-tensor) soup to target."""
+    def eval_fn(sd):
+        d = float((sd["layers.0.w"] - target).norm())
+        return {"holdout_bpb": d}
+    return eval_fn
+
+
+def test_holdout_gate_beats_every_reference_or_nothing():
+    cand = {"holdout_bpb": 0.10}
+    refs = {"anchor": {"holdout_bpb": 1.0}, "ckpt0": {"holdout_bpb": 0.2},
+            "ckpt1": {"holdout_bpb": 0.3}}
+    assert sap.holdout_gate(cand, refs, primary=("holdout_bpb", "lower"))["eligible"]
+    # tie against one reference fails the gate
+    refs["ckpt1"] = {"holdout_bpb": 0.10}
+    gate = sap.holdout_gate(cand, refs, primary=("holdout_bpb", "lower"))
+    assert not gate["eligible"] and gate["worst_primary_margin"] == pytest.approx(0.0)
+    # guard regression against a single reference fails the gate
+    refs = {"anchor": {"holdout_bpb": 1.0, "canary": 0.5},
+            "ckpt0": {"holdout_bpb": 0.2, "canary": 0.5},
+            "ckpt1": {"holdout_bpb": 0.3, "canary": 0.9}}
+    cand["canary"] = 0.8
+    gate = sap.holdout_gate(cand, refs, primary=("holdout_bpb", "lower"),
+                            guards={"canary": "higher"})
+    assert not gate["eligible"]
+    assert gate["regressions"][0]["reference"] == "ckpt1"
+    with pytest.raises(ValueError, match="finite"):
+        sap.holdout_gate({"holdout_bpb": float("nan")}, refs,
+                         primary=("holdout_bpb", "lower"))
+
+
+def test_select_on_holdout_promotes_a_strictly_better_soup():
+    # Optimum sits at the centroid of two agreeing checkpoints; anchor is far.
+    anchor, ckpts = _anchor_and_ckpts([0.0, 0.0], [1.0, 0.2], [1.0, -0.2])
+    plans = sap.plan_allocations(ckpts, anchor, window_sizes=(2,), ema_decays=(0.9,))
+    report = sap.select_on_holdout(
+        plans, anchor, ckpts, _bowl_eval(torch.tensor([1.0, 0.0])),
+        primary=("holdout_bpb", "lower"))
+    assert report["decision"] == "PROMOTE"
+    assert report["winner_metrics"]["holdout_bpb"] < 0.05
+    # every reference was scored once: anchor + the two windowed checkpoints
+    assert set(report["references"]) == {"anchor", "ckpt0", "ckpt1"}
+    assert report["references"]["anchor"]["holdout_bpb"] == pytest.approx(1.0)
+
+
+def test_select_on_holdout_holds_when_a_single_checkpoint_wins():
+    # Optimum is ckpt0 itself; any anchor pull-back makes the soup worse.
+    anchor, ckpts = _anchor_and_ckpts([0.0, 0.0], [1.0, 0.2], [1.0, -0.2])
+    plans = sap.plan_allocations(ckpts, anchor, window_sizes=(2,), ema_decays=(0.9,))
+    report = sap.select_on_holdout(
+        plans, anchor, ckpts, _bowl_eval(torch.tensor([1.0, 0.2])),
+        primary=("holdout_bpb", "lower"))
+    assert report["decision"] == "HOLD" and report["winner"] is None
+
+
+def test_select_on_holdout_fails_closed_on_nan_eval():
+    anchor, ckpts = _anchor_and_ckpts([0.0], [1.0], [1.1])
+    plans = sap.plan_allocations(ckpts, anchor, window_sizes=(2,), ema_decays=())
+    report = sap.select_on_holdout(
+        plans, anchor, ckpts,
+        lambda sd: {"holdout_bpb": float("nan")},
+        primary=("holdout_bpb", "lower"))
+    assert report["decision"] == "HOLD"
+    assert all(r["gate"]["verdict"] == "INCOMPLETE" for r in report["candidates"])
+
+
+def test_select_on_holdout_higher_is_better_primary():
+    anchor, ckpts = _anchor_and_ckpts([0.0, 0.0], [1.0, 0.2], [1.0, -0.2])
+    plans = sap.plan_allocations(ckpts, anchor, window_sizes=(2,), ema_decays=(0.9,))
+
+    def eval_fn(sd):
+        return {"holdout_score": -float((sd["layers.0.w"] - torch.tensor([1.0, 0.0])).norm())}
+
+    report = sap.select_on_holdout(
+        plans, anchor, ckpts, eval_fn, primary=("holdout_score", "higher"))
+    assert report["decision"] == "PROMOTE"
+    assert report["primary_metric"]["direction"] == "higher"
+
+
+def test_select_on_holdout_min_gain_and_empty_plans():
+    anchor, ckpts = _anchor_and_ckpts([0.0, 0.0], [1.0, 0.2], [1.0, -0.2])
+    plans = sap.plan_allocations(ckpts, anchor, window_sizes=(2,), ema_decays=())
+    # soup margin vs ckpt0 (~0.15) is below an inflated min gain -> HOLD
+    report = sap.select_on_holdout(
+        plans, anchor, ckpts, _bowl_eval(torch.tensor([1.0, 0.0])),
+        primary=("holdout_bpb", "lower"), min_primary_gain=0.2)
+    assert report["decision"] == "HOLD"
+    with pytest.raises(ValueError, match="at least one plan"):
+        sap.select_on_holdout([], anchor, ckpts, _bowl_eval(torch.tensor([0.0])))

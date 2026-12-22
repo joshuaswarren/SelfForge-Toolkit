@@ -12,13 +12,14 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import quiet_host_gate as qhg  # noqa: E402
 import token_accounting as ta  # noqa: E402
 
 
-def server_props(endpoint: str, timeout: float = 5.0) -> dict | None:
+def server_props(endpoint: str, timeout: float = 5.0, *, model: str | None = None) -> dict | None:
     """llama-server's own /props (default_generation_settings, build_info,
     total_slots) — the serving host's reported truth. None when the
     endpoint does not answer, so remote or non-llama servers never
@@ -26,12 +27,24 @@ def server_props(endpoint: str, timeout: float = 5.0) -> dict | None:
     base = endpoint.rstrip("/")
     if base.endswith("/v1"):
         base = base[: -len("/v1")]
+    url = base + "/props"
+    if model is not None:
+        url += "?" + urlencode({"model": model})  # router mode: inspect the model we will actually call
     try:
-        with urllib.request.urlopen(base + "/props", timeout=timeout) as r:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
             props = json.loads(r.read())
         return props if isinstance(props, dict) else None
-    except Exception:
+    except (OSError, ValueError):
         return None
+
+
+def reasoning_effort_levels(props: dict | None) -> list[str] | None:
+    """None means unverified; [] means the template advertises no distinct levels."""
+    caps = (props or {}).get("chat_template_caps")
+    levels = caps.get("reasoning_effort_levels") if isinstance(caps, dict) else None
+    if isinstance(levels, list) and all(isinstance(level, str) and level.strip() for level in levels):
+        return levels
+    return None
 
 
 def chat_with_usage(
@@ -104,12 +117,30 @@ def main() -> int:
     ap.add_argument("--turns", type=int, default=1)
     ap.add_argument("--temperature", type=float, default=0.2)
     ap.add_argument("--top-p", type=float, default=None)
-    ap.add_argument("--reasoning-effort", default=None)
+    ap.add_argument("--reasoning-effort", metavar="LEVEL",
+                    help="pin an advertised effort on every turn (e.g. low for a floor ablation); "
+                         "omit to measure the unpinned server/template default")
     ap.add_argument("--gpu-name", default="",
                     help="serving GPU name; live nvidia-smi probe when unset")
     ap.add_argument("--llama-server-flags", default="",
                     help="exact llama-server launch flags, stamped into the summary")
     args = ap.parse_args()
+
+    props = server_props(args.endpoint, model=args.model)
+    effort_levels = reasoning_effort_levels(props)
+    effort = args.reasoning_effort
+    if effort is not None:
+        if effort_levels is None:
+            ap.error("cannot verify --reasoning-effort: the selected model's /props did not advertise valid "
+                     "chat_template_caps.reasoning_effort_levels")
+        if effort not in effort_levels:
+            ap.error(f"--reasoning-effort {effort!r} is not advertised by the selected model; "
+                     f"available levels: {', '.join(effort_levels) or 'none'}")
+    else:
+        available = "unverified" if effort_levels is None else (", ".join(effort_levels) or "none advertised")
+        print("reasoning effort unpinned: using the server/template default (which may be high); "
+              f"levels: {available}", file=sys.stderr)
+
     sys.path.insert(0, str(args.v4p))
     from kernel_verifier import verify_kernel  # noqa: E402
     from optbench_eval import task_prompt, feedback_msg  # noqa: E402
@@ -122,8 +153,8 @@ def main() -> int:
     sampling = {"temperature": args.temperature}
     if args.top_p is not None:
         sampling["top_p"] = args.top_p
-    if args.reasoning_effort is not None:
-        sampling["reasoning_effort"] = args.reasoning_effort
+    if effort is not None:
+        sampling["reasoning_effort"] = effort
 
     passed = gpu_wins = failed = 0
     token_records: list[ta.TaskTokenRecord] = []
@@ -209,7 +240,9 @@ def main() -> int:
         "environment": {
             "gpu_names": gpu_names,
             "llama_server_flags": args.llama_server_flags or None,
-            "server_props": server_props(args.endpoint),
+            "server_props": props,
+            "reasoning_effort_levels": effort_levels,
+            "reasoning_effort_mode": "pinned" if effort is not None else "server-default",
             "request_payload": {
                 **sampling,
                 "max_tokens": 2048,

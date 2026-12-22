@@ -79,6 +79,19 @@ def test_disjoint_gradients_on_shared_logits_and_frozen_reference():
     assert kl > 0
 
 
+def test_invalid_logit_rows_do_not_backpropagate():
+    x = torch.zeros(1, 4, requires_grad=True)
+    y = torch.zeros_like(x, requires_grad=True)
+    args = dict(labels=torch.tensor([1]), n_restarts=0, mlp=[x], attention=[y], anchor=1., group_size=1)
+    with pytest.raises(ValueError, match="misaligned"):
+        swift.backward(x + y, torch.zeros(2, 4), **args)
+    with pytest.raises(ValueError, match="non-finite"):
+        swift.backward(x + y, torch.full_like(x, torch.nan), **args)
+    assert x.grad is None and y.grad is None
+    with pytest.raises(ValueError, match="both MLP and attention"):
+        swift.SwiftTrainer(torch.nn.Linear(2, 3).requires_grad_(False))
+
+
 def tiny_model():
     pytest.importorskip("peft")
     from transformers import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
@@ -103,6 +116,9 @@ def test_real_qwen4_step_updates_only_experts_and_attention_adapters():
     assert not trainer.step(TASK, [WRONG], verify)["updated"]
     assert not trainer.optimizer.state
     policy.train()
+    with pytest.raises(ValueError, match="vocabulary"):
+        trainer.step(TASK, [dict(SHORT, thinking_ids=[128])], verify)
+    assert policy.training and not trainer.optimizer.state
     first = trainer.step(TASK, [WRONG, SHORT, LONG], verify)
     assert first["updated"] and first["loop_positions"] == [[], [4, 8]]
     assert policy.training

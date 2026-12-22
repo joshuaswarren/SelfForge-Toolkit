@@ -172,10 +172,13 @@ class SwiftTrainer:
 
     def _replay(self, prompt, row, starts, group_size):
         thought, answer = row["thinking_ids"], row["answer_ids"]
-        device = self.policy.get_input_embeddings().weight.device
-        ids = torch.tensor(prompt + thought + answer, device=device)
+        embedding = self.policy.get_input_embeddings().weight
+        tokens = prompt + thought + answer
+        if max(tokens) >= embedding.shape[0]:
+            raise ValueError("rollout token outside the policy vocabulary")
+        ids = torch.tensor(tokens, device=embedding.device)
         offsets = starts + list(range(len(thought), len(thought) + len(answer)))
-        targets = torch.tensor(offsets, device=device) + len(prompt)
+        targets = torch.tensor(offsets, device=embedding.device) + len(prompt)
         # Avoid materializing a long reasoning trace times the entire vocabulary.
         inputs = dict(input_ids=ids[None, :-1], logits_to_keep=targets - 1, use_cache=False)
         with torch.no_grad(), self.policy.disable_adapter():

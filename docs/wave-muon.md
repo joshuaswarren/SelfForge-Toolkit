@@ -44,16 +44,28 @@ matching the `rc_muon.py` partition.
 
 `state_dict()` / `load_state_dict()` are keyed by parameter name, so
 optimizer state round-trips through `torch.save` without `id()` addresses
-leaking into the file. Loading a checkpoint with unknown names or mismatched
-shapes raises `ValueError`; managed params missing from a non-empty group
-warn and start fresh.
+leaking into the file. The checkpoint carries a `_format` marker
+(`selfforge-wavemuon-state/1`); loading validates everything first — foreign
+dicts (e.g. an `AdamW` state), unknown names, and incomplete entries (a
+matrix needs both `m` and `c`; a companion `m`, `v`, `t`) raise `ValueError`
+— and only then replaces `self.state` atomically, so a rejected load leaves
+live momentum untouched and a restored snapshot drops post-snapshot state.
+Managed params absent from a non-empty checkpoint warn and start fresh.
+
+Reduced precision: all optimizer math (matrix momentum/carrier, companion
+moments) runs in fp32; only the applied update casts down to the parameter
+dtype — at fp16 an `eps=1e-8` denominator would otherwise round to zero and
+NaN zero-gradient rows.
 
 ## Tests
 
-`tests/test_wave_muon.py` (19 tests, ~40 s CPU): spectral flattening bounds,
-the contraction invariant, alternating-gradient damping vs. coherent
-full-step, degenerate-gradient finiteness (zero / ±1e30), bitwise
-determinism, `torch.save` checkpoint round-trip, the LoRA/full-param/embed
-partition, and quadratic + LoRA-factorization convergence. Wiring is covered
+`tests/test_wave_muon.py` (23 tests, ~65 s CPU): spectral flattening bounds,
+the contraction invariant (including the tiny-underflowed-carrier case),
+alternating-gradient damping vs. coherent full-step, degenerate-gradient
+finiteness (zero / ±1e30), fp16 companion rows staying finite on zero
+gradients, bitwise determinism, `torch.save` checkpoint round-trip, strict
++ atomic checkpoint loading (foreign/incomplete dicts rejected, restored
+snapshots drop post-save momentum), the LoRA/full-param/embed partition,
+and quadratic + LoRA-factorization convergence. Wiring is covered
 in `tests/test_preference_train.py` (`--optimizer wave-muon` with LoRA and
 `--lora 0` full-param end-to-end).

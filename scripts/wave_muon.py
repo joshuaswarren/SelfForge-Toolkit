@@ -33,16 +33,24 @@ undamped Muon exactly.
 
 1D parameters and embed_tokens / lm_head stay on a step-clocked AdamW
 companion (``BETA_1D``), matching the rc_muon.py partition: 2D matrices get
-polar updates, everything else gets AdamW.  state_dict() / load_state_dict()
-are keyed by parameter name, so a checkpoint round-trips through torch.save
-without id() addresses leaking into the file.
+polar updates, everything else gets AdamW.  All optimizer math runs in
+float32 — moments, carriers, polar factors — and only the applied update
+casts down to the parameter dtype (at fp16 a naive eps underflows to zero
+and zero-gradient rows NaN).
+
+state_dict() / load_state_dict() are keyed by parameter name, so a
+checkpoint round-trips through torch.save without id() addresses leaking
+into the file.  The loader validates the whole checkpoint (``_format``
+marker, managed names, complete per-entry slots, matching shapes) and swaps
+``self.state`` in one atomic step: a rejected checkpoint mutates nothing,
+and a restored snapshot carries no post-snapshot momentum.
 """
 
 from __future__ import annotations
 
 import math
 import warnings
-from typing import Iterable
+from typing import Any, Iterable
 
 import torch
 
@@ -51,6 +59,8 @@ BETA_1D = (0.90, 0.95)    # companion step-clocked AdamW (beta_1, beta_2)
 RHO = 0.9                 # carrier EMA for the wave decomposition
 ZETA = 0.5                # damping ratio on the oscillatory residual
 _EMBED_KEYS = ("embed", "lm_head", "wte")
+_STATE_FORMAT = "selfforge-wavemuon-state/1"
+_REQUIRED_SLOTS = {"matrix": {"m", "c"}, "companion": {"m", "v", "t"}}
 
 
 def ns5(x: torch.Tensor, steps: int = 5) -> torch.Tensor:
@@ -141,12 +151,19 @@ class WaveMuon:
         ``u = kappa_+ * c_hat + (1-zeta) * (perp + kappa_- * c_hat)`` is an
         orthogonal split of O, so ``||u||_F <= ||O||_F`` always — damping can
         only shrink the step.  An empty carrier (first step) has no wave
-        history to damp against and returns O unchanged.
+        history to damp against and returns O unchanged.  A pathologically
+        tiny carrier (FP32 underflowed, e.g. near-zero momentum) is rescaled
+        by its max-abs before normalization — without the rescale the norm
+        division cannot produce a unit ``c_hat`` and the split stops being a
+        contraction.
         """
-        cn = c.norm()
-        if self.zeta == 0.0 or cn <= 0:
+        if self.zeta == 0.0:
             return o
-        c_hat = c / cn
+        scale = c.abs().max()
+        if not bool(torch.isfinite(scale)) or not bool(scale > 0):
+            return o
+        c_hat = c / scale
+        c_hat = c_hat / c_hat.norm()
         kappa = (o * c_hat).sum()
         perp = o - kappa * c_hat
         return (kappa.clamp(min=0) * c_hat
@@ -160,18 +177,22 @@ class WaveMuon:
                 continue
             st = self.state.setdefault(id(p), {})
             if "m" not in st:
-                st["m"] = torch.zeros_like(p)
-                st["v"] = torch.zeros_like(p)
+                # FP32 moments and update math: at fp16 an eps=1e-8 rounds
+                # to zero and zero-grad rows hit 0/0 -> NaN. Only the final
+                # add casts down to the parameter dtype.
+                st["m"] = torch.zeros_like(p, dtype=torch.float32)
+                st["v"] = torch.zeros_like(p, dtype=torch.float32)
                 st["t"] = 0
             st["t"] += 1
+            gf = g.float()
             m, v = st["m"], st["v"]
-            m.mul_(b1).add_(g, alpha=1.0 - b1)
-            v.mul_(b2).addcmul_(g, g, value=1.0 - b2)
+            m.mul_(b1).add_(gf, alpha=1.0 - b1)
+            v.mul_(b2).addcmul_(gf, gf, value=1.0 - b2)
             bc1 = 1.0 - b1 ** st["t"]
             bc2 = 1.0 - b2 ** st["t"]
+            update = (m / bc1) / (v / bc2).sqrt().add_(self.eps)
             p.mul_(1.0 - self.companion_lr * self.companion_wd)
-            p.addcdiv_(m.div(bc1), v.div(bc2).sqrt().add_(self.eps),
-                       value=-self.companion_lr)
+            p.add_(update.to(p.dtype), alpha=-self.companion_lr)
 
     def zero_grad(self, set_to_none: bool = True) -> None:
         for _, p in self.matrices + self.companion:
@@ -186,7 +207,8 @@ class WaveMuon:
 
     def state_dict(self) -> dict:
         """Name-keyed optimizer state; safe for torch.save."""
-        out: dict[str, dict] = {"matrix": {}, "companion": {}}
+        out: dict[str, Any] = {"_format": _STATE_FORMAT,
+                               "matrix": {}, "companion": {}}
         for group, params in (("matrix", self.matrices),
                               ("companion", self.companion)):
             for name, p in params:
@@ -199,30 +221,62 @@ class WaveMuon:
     def load_state_dict(self, sd: dict) -> None:
         """Load a state_dict produced by :meth:`state_dict`.
 
-        Every stored name must resolve to a managed parameter and tensor
-        shapes must match — a stale or foreign checkpoint fails loudly here
-        instead of silently skewing momentum.
+        Validates the whole checkpoint before touching live state: the
+        ``_format`` marker must match, every stored name must resolve to a
+        managed parameter, every entry must carry its full slot set
+        (``m``/``c`` for matrices, ``m``/``v``/``t`` for the companion) with
+        matching shapes, and nothing extra may ride along. Only then is
+        ``self.state`` replaced atomically — a rejected load leaves the
+        optimizer untouched, and a param absent from the checkpoint starts
+        fresh (legitimate lazy params), so a restored snapshot can never
+        keep post-snapshot momentum.
         """
+        if not isinstance(sd, dict) or sd.get("_format") != _STATE_FORMAT:
+            raise ValueError("not a WaveMuon state dict "
+                             f"(_format {sd.get('_format')!r} != "
+                             f"{_STATE_FORMAT!r})")
+        pending: dict[int, dict] = {}
+        lazy: list[str] = []
         for group, params in (("matrix", self.matrices),
                               ("companion", self.companion)):
             want = {name: p for name, p in params}
-            stored = sd.get(group, {})
+            stored = sd.get(group) or {}
+            if not isinstance(stored, dict):
+                raise ValueError(f"{group!r} group is not a name->state dict")
+            required = _REQUIRED_SLOTS[group]
             for name, st in stored.items():
                 if name not in want:
                     raise ValueError(f"checkpoint holds unknown {group} "
                                      f"parameter {name!r}")
+                if not isinstance(st, dict) or set(st) != required:
+                    raise ValueError(
+                        f"{name!r} checkpoint entry must carry exactly "
+                        f"{sorted(required)} (got {sorted(st) if isinstance(st, dict) else type(st).__name__})")
                 p = want[name]
-                dst = self.state.setdefault(id(p), {})
-                for k, v in st.items():
-                    if torch.is_tensor(v):
-                        if v.shape != p.shape:
+                dst: dict = {}
+                for k in sorted(st):
+                    v = st[k]
+                    if k == "t":
+                        if not isinstance(v, int):
                             raise ValueError(
-                                f"{name!r} state {k!r} shape {tuple(v.shape)} "
-                                f"!= param shape {tuple(p.shape)}")
-                        dst[k] = v.to(device=p.device).clone()
-                    else:
+                                f"{name!r} slot 't' must be an int step "
+                                f"counter, got {type(v).__name__}")
                         dst[k] = v
-            missing = [n for n in want if n not in stored]
-            if stored and missing:
-                warnings.warn(f"WaveMuon: {group} params without checkpoint "
-                              f"state start fresh: {missing}", stacklevel=2)
+                        continue
+                    if not torch.is_tensor(v):
+                        raise ValueError(
+                            f"{name!r} slot {k!r} must be a tensor, got "
+                            f"{type(v).__name__}")
+                    if v.shape != p.shape:
+                        raise ValueError(
+                            f"{name!r} state {k!r} shape {tuple(v.shape)} "
+                            f"!= param shape {tuple(p.shape)}")
+                    dst[k] = v.to(device=p.device,
+                                  dtype=torch.float32).clone()
+                pending[id(p)] = dst
+            lazy.extend(n for n in want if n not in stored)
+        self.state = pending
+        stored_any = any(sd.get(g) for g in ("matrix", "companion"))
+        if stored_any and lazy:
+            warnings.warn(f"WaveMuon: params without checkpoint state start "
+                          f"fresh: {lazy}", stacklevel=2)

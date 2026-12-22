@@ -189,12 +189,103 @@ def test_checkpoint_roundtrip_bitwise():
 def test_load_state_dict_rejects_foreign_checkpoint():
     w = torch.nn.Parameter(torch.randn(8, 4))
     opt = wm.WaveMuon([("w", w)])
+    with pytest.raises(ValueError, match="not a WaveMuon state dict"):
+        opt.load_state_dict({"matrix": {"w": {"m": torch.zeros(8, 4),
+                                              "c": torch.zeros(8, 4)}}})
+    # An AdamW checkpoint is foreign too.
+    adamw_sd = torch.optim.AdamW([w]).state_dict()
+    with pytest.raises(ValueError, match="not a WaveMuon state dict"):
+        opt.load_state_dict(adamw_sd)
+    base = {"_format": wm._STATE_FORMAT}
     with pytest.raises(ValueError, match="unknown matrix parameter"):
-        opt.load_state_dict({"matrix": {"not_w": {"m": torch.zeros(8, 4),
-                                                  "c": torch.zeros(8, 4)}}})
+        opt.load_state_dict({**base, "matrix":
+                             {"not_w": {"m": torch.zeros(8, 4),
+                                        "c": torch.zeros(8, 4)}}})
     with pytest.raises(ValueError, match="shape"):
-        opt.load_state_dict({"matrix": {"w": {"m": torch.zeros(4, 4),
-                                              "c": torch.zeros(4, 4)}}})
+        opt.load_state_dict({**base, "matrix":
+                             {"w": {"m": torch.zeros(4, 4),
+                                    "c": torch.zeros(4, 4)}}})
+
+
+def test_load_state_dict_rejects_incomplete_entries():
+    """A matrix entry needs both m and c; a companion entry needs m, v, t."""
+    w = torch.nn.Parameter(torch.randn(8, 4))
+    b = torch.nn.Parameter(torch.randn(4))
+    opt = wm.WaveMuon([("w", w), ("b", b)])
+    base = {"_format": wm._STATE_FORMAT}
+    with pytest.raises(ValueError, match="exactly"):
+        opt.load_state_dict({**base, "matrix": {"w": {"m": torch.zeros(8, 4)}}})
+    with pytest.raises(ValueError, match="exactly"):
+        opt.load_state_dict({**base, "matrix": {"w": {
+            "m": torch.zeros(8, 4), "c": torch.zeros(8, 4), "x": 1}}})
+    with pytest.raises(ValueError, match="exactly"):
+        opt.load_state_dict({**base, "companion": {"b": {
+            "m": torch.zeros(4), "v": torch.zeros(4)}}})
+    # Empty groups and lazy parameters are legitimate.
+    opt.load_state_dict({**base, "matrix": {}, "companion": {}})
+    assert opt.state == {}
+
+
+def test_load_is_atomic_and_restores_snapshot():
+    """A rejected load mutates nothing; an accepted one drops post-save state."""
+    torch.manual_seed(14)
+    a = torch.nn.Parameter(torch.randn(4, 4))
+    b = torch.nn.Parameter(torch.randn(4, 4))
+    opt = wm.WaveMuon([("a", a), ("b", b)], lr=0.02, wd=0.0)
+    a.grad = torch.randn(4, 4)
+    opt.step()                       # only A stepped
+    sd = opt.state_dict()
+    # B steps after the snapshot, gaining live momentum.
+    b.grad = torch.eye(4)
+    opt.step()
+    b_init = b.detach().clone()
+    opt.load_state_dict(sd)          # restore: B's post-snapshot state is gone
+    b.grad = torch.zeros(4, 4)
+    opt.step()
+    assert torch.equal(b.detach(), b_init), "restored snapshot kept stale momentum"
+    # Rejected load leaves live state untouched.
+    keys_before = set(opt.state)
+    m_before = opt.state[id(a)]["m"].clone()
+    with pytest.raises(ValueError):
+        opt.load_state_dict({"_format": wm._STATE_FORMAT,
+                             "matrix": {"a": {"m": torch.zeros(2, 2),
+                                              "c": torch.zeros(2, 2)}}})
+    assert set(opt.state) == keys_before
+    assert torch.equal(opt.state[id(a)]["m"], m_before)
+
+
+def test_tiny_underflowed_carrier_keeps_contraction():
+    """wBG repro: carrier ~4e-23 underflows fp32; the split must still contract."""
+    def run(zeta):
+        w = torch.nn.Parameter(torch.zeros(2, 2))
+        opt = wm.WaveMuon([("w", w)], lr=0.02, wd=0.0, zeta=zeta)
+        w.grad = torch.diag(torch.tensor([9e-31, 0.0]))
+        opt.step()
+        before = w.detach().clone()
+        w.grad = torch.diag(torch.tensor([1.0, 0.0]))
+        opt.step()
+        return (w.detach() - before).norm().item() / 0.02
+    damped = run(0.5)
+    undamped = run(0.0)
+    assert damped <= undamped * 1.01, f"{damped:.6f} > {undamped:.6f}"
+
+
+def test_fp16_companion_rows_stay_finite():
+    """wBG repro: fp16 embed rows with zero grads hit 0/0 under fp16 moments."""
+    emb = torch.nn.Embedding(4, 3, dtype=torch.float16)
+    torch.manual_seed(15)
+    with torch.no_grad():
+        emb.weight.copy_(torch.randn(4, 3).half())
+    opt = wm.WaveMuon([("model.embed_tokens.weight", emb.weight)],
+                      lr=0.02, companion_wd=0.01)
+    init = emb.weight.detach().clone()
+    emb(torch.tensor([0])).sum().backward()
+    opt.step()
+    assert torch.isfinite(emb.weight).all()
+    decay = 1.0 - 0.02 * 0.01
+    for i in (1, 2, 3):              # untouched rows: decay only, no NaN
+        torch.testing.assert_close(emb.weight[i], init[i] * decay,
+                                   atol=1e-3, rtol=1e-3)
 
 
 def test_determinism_bitwise():

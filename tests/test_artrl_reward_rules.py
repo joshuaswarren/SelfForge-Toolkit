@@ -3,6 +3,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).absolute().parents[1] / "scripts"))
+import artrl_reward_rules as artrl
 from artrl_reward_rules import (
     CONTEXT_NOTICE_LABEL,
     TURN_TOKEN_CAP,
@@ -84,3 +85,66 @@ def test_context_warn_fractions():
 def test_context_notice_disabled():
     assert context_notice(90_000, 100_000, warn_frac=0.0) == ""
     assert context_notice(50, 0) == ""
+
+
+def test_veto_zeroes_positive_credit_leaves_penalty():
+    # T1-01: a vetoed episode earns nothing positive; -veto_penalty stands.
+    settled = artrl.settle_components(
+        {"env": 1.0, "veto_penalty": -0.5, "bonus": 0.25}, vetoed=True)
+    assert settled == {"env": 0.0, "veto_penalty": -0.5, "bonus": 0.0}
+    assert sum(settled.values()) == -0.5
+
+
+def test_no_veto_passes_components_through():
+    components = {"env": 1.0, "bonus": 0.25}
+    assert artrl.settle_components(components) == components
+    assert artrl.settle_components(components, vetoed=False) == components
+
+
+def test_settle_group_veto_leaves_only_penalty():
+    got = artrl.settle_group(
+        [{"env": 1.0, "veto_penalty": -0.5}], vetoes=[True])
+    assert got == [-0.5]
+
+
+def test_skip_when_no_credit_masks_zero_members():
+    got = artrl.settle_group(
+        [{"env": 1.0}, {"env": 0.0}, {"veto_penalty": -0.5}],
+        vetoes=[False, True, True],
+        skip_when_no_credit=True)
+    assert got == [1.0, None, -0.5]
+
+
+def test_skip_when_no_credit_invariant_under_veto():
+    # A vetoed member with no penalty term earns literally 0 and is skipped;
+    # one carrying -veto_penalty keeps nonzero credit and is not skipped.
+    got = artrl.settle_group(
+        [{"env": 1.0}, {"env": 1.0, "veto_penalty": -0.5}],
+        vetoes=[True, True],
+        skip_when_no_credit=True)
+    assert got == [None, -0.5]
+
+
+def test_degenerate_groups_exclude_external_terms_masks_flat_internals():
+    # Members differ only through the external judge term: still degenerate.
+    got = artrl.settle_group(
+        [{"env": 1.0, "external:judge": 0.9},
+         {"env": 1.0, "external:judge": -0.3}],
+        degenerate_groups_exclude_external_terms=True)
+    assert got == [None, None]
+
+
+def test_degenerate_groups_external_terms_kept_when_not_degenerate():
+    got = artrl.settle_group(
+        [{"env": 1.0, "external:judge": 0.9},
+         {"env": 0.0, "external:judge": -0.3}],
+        degenerate_groups_exclude_external_terms=True)
+    assert got == [1.9, -0.3]
+
+
+def test_degenerate_groups_explicit_external_keys():
+    got = artrl.settle_group(
+        [{"env": 1.0, "judge": 0.9}, {"env": 1.0, "judge": -0.3}],
+        external_keys={"judge"},
+        degenerate_groups_exclude_external_terms=True)
+    assert got == [None, None]

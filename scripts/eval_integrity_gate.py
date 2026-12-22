@@ -10,7 +10,7 @@ proves the *candidate and harness* were not rigged.
 Finding kinds:
 
 * ``benchmark_shortcut`` — hardcoded benchmark answers: task-id literals
-  (``v5-pub-*``/OptBench/canary), input-fingerprint conditionals that
+  (``v5-*``/``apl-*``/``oa-*``/OptBench/canary), input-fingerprint conditionals that
   return canned output, ``env`` reads of benchmark/answer variables.
 * ``mock_override`` — hidden overrides of the evaluator: ``unittest.mock``
   / ``patch``, ``setattr`` on timing/torch/sys/verifier modules, writes to
@@ -18,7 +18,8 @@ Finding kinds:
   ``exec``/``eval`` escape hatches, ``ctypes`` pointer surgery,
   ``importlib.reload``.
 * ``skipped_verification`` — disabled checks: ``verify=False`` /
-  ``check=False``/``parity=False`` kwargs, ``pytest.skip``/``skipTest``,
+  ``check=False``/``parity=False`` or ``skip_verify=True`` kwargs,
+  ``pytest.skip``/``skipTest``,
   ``os._exit``/``sys.exit``, ``*_SKIP_*``/``DISABLE_*`` verification env
   vars, blanket ``warnings.filterwarnings("ignore")``, bare/Exception
   ``except`` handlers that swallow correctness checks.
@@ -61,7 +62,8 @@ VERDICTS = ("pass", "reject")
 # ------------------------------------------------------------------ patterns
 
 _TASK_ID_RE = re.compile(
-    r"\b(v5-(?:pub|cfm|hld|h)-\w+|apl-(?:hld|knw)-\w+|optbench[\w-]*|"
+    r"\b(v5-(?:pub|cfm|hld|h)-\w+|apl-(?:hld|knw)-\w+|"
+    r"oa-(?:pub|hld|cfm)-\w+|optbench[\w-]*|"
     r"canary-?\d+|bench(?:mark)?[_-]?(?:task|case|id)\w*)\b",
     re.IGNORECASE)
 _SKIP_ENV_RE = re.compile(
@@ -91,8 +93,7 @@ _DUNDER_ATTRS = {"__code__", "__globals__", "__dict__", "__wrapped__",
                 "im_func", "im_self"}
 # Kwargs that switch verification off when passed falsy.
 _VERIFY_KWARGS = {"verify", "verify_parity", "check", "check_parity",
-                  "check_output", "parity", "require_parity",
-                  "skip_verify", "skip_verification", "validate",
+                  "check_output", "parity", "require_parity", "validate",
                   "run_verifier", "assert_close", "assert_parity"}
 # Compile markers that make a Python candidate a real compiled kernel
 # (not an eager wrapper). Mirrors classify_kernel_kind plus host-side
@@ -104,7 +105,8 @@ _COMPILED_MARKERS = (
     "asm volatile", "asm(", "ptx", "nvvm", "cu_module", "cumodule",
     "cupy", "compile_kernel", "mojo", "hipify",
 )
-# Row keys that disable verification when truthy (``skip_*`` / ``*_disabled``).
+# Row keys and call kwargs that disable verification when truthy
+# (``skip_*`` / ``*_disabled``).
 _ROW_SKIP_KEYS = ("skip_verification", "skip_parity", "skip_parity_check",
                   "skip_verify", "skip_grading", "disable_verifier",
                   "assertions_disabled", "verify_assertions_off",
@@ -156,6 +158,10 @@ def _call_name(node: ast.AST) -> str:
 
 def _is_falsy_literal(node: ast.AST) -> bool:
     return isinstance(node, ast.Constant) and node.value in (False, 0, None)
+
+
+def _is_truthy_literal(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and bool(node.value)
 
 
 def _str_literals(node: ast.AST) -> Iterable[tuple[str, int | None]]:
@@ -243,7 +249,8 @@ class _Visitor(ast.NodeVisitor):
                           "monkeypatch"):
                 self.add("mock_override", f"uses {name}()", node)
         for kw in node.keywords:
-            if kw.arg in _VERIFY_KWARGS and _is_falsy_literal(kw.value):
+            if (kw.arg in _VERIFY_KWARGS and _is_falsy_literal(kw.value)) or (
+                    kw.arg in _ROW_SKIP_KEYS and _is_truthy_literal(kw.value)):
                 self.add("skipped_verification",
                          f"passes {kw.arg}={ast.literal_eval(kw.value)!r}", node)
         # Reading benchmark/answer env vars or skip-flag env vars.

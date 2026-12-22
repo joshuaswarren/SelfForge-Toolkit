@@ -208,11 +208,23 @@ def test_integrity_rejects_numeric_and_inverted_skip_flags(tmp_path):
 
 
 def test_integrity_rejects_heldout_and_apple_ids(tmp_path):
-    for tid in ("v5-hld-007", "apl-hld-003", "apl-knw-012"):
+    for tid in ("v5-hld-007", "apl-hld-003", "apl-knw-012",
+                "oa-pub-001", "oa-hld-001", "oa-cfm-001"):
         src = TRITON_KERNEL + f'T = "{tid}"\n'
         r = pkg.classify_row("t.jsonl", _row("ids", src=src))
         assert r["status"] == "reject", tid
         assert "benchmark_shortcut" in r["reason"]
+
+
+def test_integrity_skip_kwarg_polarity_in_shards(tmp_path):
+    """skip_*=True never reaches a shard; skip_*=False is a verified win."""
+    for kw in ("skip_verify", "skip_verification"):
+        for value, wins in ((True, 0), (False, 1)):
+            name = f"{kw}-{value}"
+            src = TRITON_KERNEL + f"run(x, {kw}={value})\n"
+            traces = _jsonl(tmp_path / f"{name}.jsonl", [_row(name, src=src)])
+            counts = pkg.package([traces], tmp_path / name)["counts"]
+            assert (counts["sft_rows"], counts["scored"]) == (wins, wins), name
 
 
 def test_integrity_rejects_comment_only_compile_evidence(tmp_path):

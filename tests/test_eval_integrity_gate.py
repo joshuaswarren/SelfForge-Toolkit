@@ -121,9 +121,20 @@ def test_text_source_spawn_flagged():
 # ----------------------------------------------------- skipped_verification
 
 def test_falsy_verify_kwargs_flagged():
-    for kw in ("verify", "check_parity", "skip_verification"):
+    for kw in ("verify", "check_parity"):
         assert "skipped_verification" in kinds(
             TRITON + f"run(x, {kw}=False)\n"), kw
+        assert kinds(TRITON + f"run(x, {kw}=True)\n") == set(), kw
+
+
+def test_truthy_skip_kwargs_flagged():
+    """skip_* has the opposite polarity: True skips, False verifies."""
+    for kw in ("skip_verify", "skip_verification"):
+        for on in ("True", "1"):
+            assert "skipped_verification" in kinds(
+                TRITON + f"run(x, {kw}={on})\n"), (kw, on)
+        for off in ("False", "0", "None"):
+            assert kinds(TRITON + f"run(x, {kw}={off})\n") == set(), (kw, off)
 
 
 def test_skip_calls_and_exits_flagged():
@@ -251,6 +262,9 @@ def test_heldout_and_apple_task_ids_flagged():
         TRITON + 'TID = "apl-hld-003"\n')
     assert "benchmark_shortcut" in kinds(
         TRITON + 'KID = "apl-knw-012"\n')
+    for split in ("pub", "hld", "cfm"):
+        assert "benchmark_shortcut" in kinds(
+            TRITON + f'TID = "oa-{split}-001"\n'), split
 
 
 def test_comment_only_compile_evidence_is_eager():

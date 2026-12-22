@@ -43,14 +43,16 @@ def scored_lm_head_loss(
     positions and already shifted by the caller. Rows whose label is
     ``ignore_index`` never reach the GEMM; kept rows compute the same
     logits as the full projection — CPU parity is tested for the fixture shapes.
+    With no scored position the loss is 0, with zero gradients; the full
+    projection's mean over nothing is NaN there.
     """
     flat_hidden = hidden.reshape(-1, hidden.size(-1))
     flat_labels = labels.reshape(-1)
     mask = flat_labels != ignore_index
+    logits = F.linear(flat_hidden[mask], lm_weight, bias).float()
     if not mask.any():
-        return hidden.sum() * 0.0  # keeps autograd alive, contributes nothing
-    logits = F.linear(flat_hidden[mask], lm_weight, bias)
-    return F.cross_entropy(logits.float(), flat_labels[mask])
+        return logits.sum()  # sum of no rows: 0, still connected to every input
+    return F.cross_entropy(logits, flat_labels[mask], ignore_index=ignore_index)
 
 
 def full_lm_head_loss(
@@ -140,6 +142,8 @@ def plan_projection_cache(
 
 def total_grad_norm(grads: list[torch.Tensor], norm_type: float = 2.0) -> torch.Tensor:
     """The same total norm ``clip_grad_norm_`` computes (norm_type 2.0)."""
+    if not grads:
+        return torch.tensor(0.0)
     return torch.norm(torch.stack([g.norm(norm_type) for g in grads]), norm_type)
 
 
@@ -151,6 +155,8 @@ class DeferredClipAdamW:
     norm first, then multiplies each gradient by the clip coefficient
     before the AdamW update. This pure torch reference does not fuse GPU
     kernels. CPU fixture parameter updates match the stock optimizer.
+    A parameter with no gradient (an idle expert) is skipped, and its bias
+    correction counts only its own steps, as in the stock optimizer.
     """
 
     def __init__(self, params, lr=1e-3, betas=(0.9, 0.999), eps=1e-8,
@@ -158,29 +164,31 @@ class DeferredClipAdamW:
         self.params = list(params)
         self.lr, self.eps, self.wd, self.max_norm = lr, eps, weight_decay, max_norm
         self.b1, self.b2 = betas
-        self.t = 0
+        self.steps = [0] * len(self.params)
         self.m = [torch.zeros_like(p) for p in self.params]
         self.v = [torch.zeros_like(p) for p in self.params]
         self.last_scale: float | None = None
 
+    @torch.no_grad()
     def step(self) -> torch.Tensor:
-        grads = [p.grad for p in self.params]
-        total = total_grad_norm(grads)
+        total = total_grad_norm([p.grad for p in self.params if p.grad is not None])
         # keep the coefficient in float32 tensor math — clip_grad_norm_'s
         # own formulation; Python-float division lands on a different ULP.
         scale = (self.max_norm / (total + 1e-6)).clamp(max=1.0)
         self.last_scale = float(scale)
-        self.t += 1
-        bc1 = 1 - self.b1 ** self.t
-        bc2 = 1 - self.b2 ** self.t
-        step_size = self.lr / bc1
         for i, p in enumerate(self.params):
+            if p.grad is None:
+                continue
+            self.steps[i] += 1
+            bc1 = 1 - self.b1 ** self.steps[i]
+            bc2 = 1 - self.b2 ** self.steps[i]
+            step_size = self.lr / bc1
             g = p.grad * scale
             self.m[i].lerp_(g, 1 - self.b1)  # torch.optim.AdamW's own op
             self.v[i].mul_(self.b2).addcmul_(g, g, value=1 - self.b2)
             denom = (self.v[i].sqrt() / math.sqrt(bc2)).add_(self.eps)
-            p.data.mul_(1 - self.lr * self.wd)
-            p.data.addcdiv_(self.m[i], denom, value=-step_size)
+            p.mul_(1 - self.lr * self.wd)
+            p.addcdiv_(self.m[i], denom, value=-step_size)
         return total
 
 
@@ -239,7 +247,8 @@ _FP8_MAX = 448.0
 
 _BF16_ONLY_PATTERNS = (
     "embed", "wte", "lm_head",  # embeddings
-    "router", "expert_gate",    # MoE routing
+    # MoE routing. The dots keep a dense MLP's gate_proj eligible.
+    "router", "expert_gate", ".gate.", "mlp.gate_weight",
     "lora_a", "lora_b", "lora_",  # adapters
 )
 
@@ -269,9 +278,9 @@ class FP8Momentum:
     bitwise equality.
     """
 
-    def __init__(self):
-        self._q: torch.Tensor | None = None
-        self._scale: torch.Tensor | None = None
+    def __init__(self, codes: torch.Tensor | None = None, scale: torch.Tensor | None = None):
+        self.codes = codes
+        self.scale = scale
 
     @staticmethod
     def _pack(t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -282,17 +291,17 @@ class FP8Momentum:
         return q, scale.to(torch.float32)
 
     def write(self, t: torch.Tensor) -> None:
-        self._q, self._scale = self._pack(t)
+        self.codes, self.scale = self._pack(t)
 
     def read(self, out_dtype: torch.dtype = torch.float32) -> torch.Tensor:
-        if self._q is None or self._scale is None:
+        if self.codes is None or self.scale is None:
             raise ValueError("empty FP8Momentum")
-        return (self._q.to(torch.float32) * self._scale).to(out_dtype)
+        return (self.codes.to(torch.float32) * self.scale).to(out_dtype)
 
     @property
     def storage_bytes(self) -> int:
         """1 byte per element + one fp32 scalar — vs 2 bytes for BF16."""
-        return self._q.numel() + 4 if self._q is not None else 0
+        return self.codes.numel() + 4 if self.codes is not None else 0
 
 
 class SafetensorsShadow:
@@ -364,16 +373,50 @@ class FP8SqrtVAdamW(torch.optim.Optimizer):
 
     def __init__(self, named_params, *, allow_approximate=False, lr=1e-3,
                  betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01):
-        if not allow_approximate:
+        if allow_approximate is not True:  # a truthy "false" from a config is not consent
             raise ValueError("FP8 state is approximate; set allow_approximate=True")
-        if lr < 0 or eps <= 0 or weight_decay < 0 or not all(0 <= b < 1 for b in betas):
-            raise ValueError("invalid optimizer settings")
+        settings = dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay)
+        self._check_settings(settings)
         pairs = list(named_params)
         self.roles = {id(p): fp8_adamw_role(n, p) for n, p in pairs}
-        super().__init__([p for _, p in pairs], dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay))
+        super().__init__([p for _, p in pairs], settings)
+
+    @staticmethod
+    def _check_settings(group) -> None:
+        lr, eps, weight_decay = group["lr"], group["eps"], group["weight_decay"]
+        if (not all(math.isfinite(x) for x in (lr, eps, weight_decay))
+                or lr < 0 or eps <= 0 or weight_decay < 0
+                or not all(0 <= b < 1 for b in group["betas"])):
+            raise ValueError("invalid optimizer settings")
+
+    def state_dict(self):
+        """Plain tensors and scalars only, so ``weights_only=True`` can load it."""
+        saved = super().state_dict()
+        saved["state"] = {
+            index: {key: {"codes": value.codes, "scale": value.scale} if isinstance(value, FP8Momentum) else value
+                    for key, value in state.items()}
+            for index, state in saved["state"].items()
+        }
+        return saved
+
+    def load_state_dict(self, state_dict) -> None:
+        indices = [i for group in state_dict["param_groups"] for i in group["params"]]
+        params = [p for group in self.param_groups for p in group["params"]]
+        states = [(p, state_dict["state"].get(i, {})) for i, p in zip(indices, params)]
+        if any(state and ("sqrt_v" in state) != self.roles[id(p)] for p, state in states):
+            raise ValueError("saved state does not match this parameter's FP8 role")
+        super().load_state_dict(state_dict)
+        # The base class casts float state to the parameter's dtype, which would
+        # round the FP32 scale to BF16: rebuild the FP8 state from what was saved.
+        for p, state in states:
+            for key, value in state.items():
+                if isinstance(value, dict):
+                    self.state[p][key] = FP8Momentum(value["codes"].to(p.device), value["scale"].to(p.device))
 
     @torch.no_grad()
     def step(self, closure=None):
+        for group in self.param_groups:
+            self._check_settings(group)
         loss = None
         if closure is not None:
             with torch.enable_grad():

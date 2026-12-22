@@ -272,3 +272,146 @@ def test_excluded_norm_matches_stock():
         opt.step()
         stock.step()
         assert torch.equal(p, q)
+
+
+# --- review regressions -----------------------------------------------------
+
+
+def test_all_ignored_loss_is_a_zero_connected_to_every_trainable_input():
+    hidden = torch.full((1, 8, 1), 10000.0, dtype=torch.float16)  # the sum overflows FP16
+    lm_w = torch.ones(3, 1, dtype=torch.float16, requires_grad=True)
+    bias = torch.zeros(3, dtype=torch.float16, requires_grad=True)
+    labels = torch.full((1, 8), -100)
+    loss = g.scored_lm_head_loss(hidden, lm_w, labels, bias)  # hidden is frozen
+    assert loss.item() == 0.0
+    loss.backward()
+    assert torch.equal(lm_w.grad, torch.zeros_like(lm_w))
+    assert torch.equal(bias.grad, torch.zeros_like(bias))
+
+    trainable = hidden.clone().requires_grad_()
+    g.scored_lm_head_loss(trainable, lm_w, labels, bias).backward()
+    assert torch.equal(trainable.grad, torch.zeros_like(trainable))
+
+
+def test_sliced_loss_honours_a_custom_ignore_index():
+    hidden, lm_w = torch.randn(1, 2, 4), torch.randn(3, 4)
+    for loss in (g.full_lm_head_loss, g.scored_lm_head_loss):
+        with pytest.raises(IndexError):  # -100 is not special when ignore_index is -1
+            loss(hidden, lm_w, torch.tensor([[-100, 0]]), ignore_index=-1)
+    labels = torch.tensor([[-1, 0]])
+    assert torch.equal(g.full_lm_head_loss(hidden, lm_w, labels, ignore_index=-1),
+                       g.scored_lm_head_loss(hidden, lm_w, labels, ignore_index=-1))
+
+
+def test_deferred_clip_matches_stock_when_experts_activate_at_different_steps():
+    torch.manual_seed(6)
+    stock = [torch.randn(4, 4) for _ in range(3)]
+    mine = [p.clone() for p in stock]
+    opt = torch.optim.AdamW(stock, lr=0.01, weight_decay=0.01)
+    deferred = g.DeferredClipAdamW(mine, lr=0.01, weight_decay=0.01, max_norm=1.0)
+    # Which params have a gradient at each step; the fourth step is entirely idle.
+    for active in ({0}, {0, 1}, {1, 2}, set(), {0, 1, 2}):
+        for i, (p, q) in enumerate(zip(stock, mine)):
+            grad = torch.randn(4, 4) * 3 if i in active else None
+            p.grad, q.grad = grad, None if grad is None else grad.clone()
+        total = torch.nn.utils.clip_grad_norm_(stock, max_norm=1.0)
+        opt.step()
+        assert torch.equal(deferred.step(), total)
+        assert all(torch.equal(p, q) for p, q in zip(stock, mine)), active
+
+
+def test_deferred_clip_step_is_visible_to_autograd():
+    p = torch.nn.Parameter(torch.ones(1))
+    loss = p.square().sum()  # saves p for its backward
+    p.grad = torch.ones(1)
+    g.DeferredClipAdamW([p], lr=0.1).step()
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        loss.backward()
+
+
+@pytest.mark.parametrize("name, expected", [
+    ("model.language_model.layers.0.mlp.gate.weight", False),
+    ("model.language_model.layers.0.mlp.shared_expert_gate.weight", False),
+    ("model.layers.1.block_sparse_moe.gate.weight", False),
+    ("model.layers.1.mlp.gate_weight", False),
+    ("model.layers.1.mlp.gate_proj.weight", True),
+    ("model.layers.1.mlp.experts.3.gate_proj.weight", True),
+])
+def test_fp8_role_excludes_real_router_names_only(name, expected):
+    assert g.fp8_adamw_role(name, torch.empty(8, 32, dtype=torch.bfloat16)) is expected
+
+
+def _fp8_params(seed=8):
+    torch.manual_seed(seed)
+    return [("mlp.weight", torch.nn.Parameter(torch.randn(4, 8, dtype=torch.bfloat16))),
+            ("norm.weight", torch.nn.Parameter(torch.randn(8, dtype=torch.bfloat16)))]
+
+
+@pytest.mark.parametrize("opt_in", [False, None, 1, "true", "false", "0"])
+def test_fp8_opt_in_must_be_literally_true(opt_in):
+    with pytest.raises(ValueError, match="approximate"):
+        g.FP8SqrtVAdamW(_fp8_params(), allow_approximate=opt_in)
+
+
+_BAD_SETTINGS = [
+    (key, value) for key in ("lr", "eps", "weight_decay") for value in (float("nan"), float("inf"), -1.0)
+] + [("betas", (float("nan"), 0.999)), ("betas", (0.9, 1.0))]
+
+
+@pytest.mark.parametrize("key, value", _BAD_SETTINGS)
+def test_fp8_rejects_bad_settings_before_touching_a_weight(key, value):
+    with pytest.raises(ValueError, match="settings"):
+        g.FP8SqrtVAdamW(_fp8_params(), allow_approximate=True, **{key: value})
+    # A scheduler or a loaded checkpoint can set the same value later.
+    params = _fp8_params()
+    opt = g.FP8SqrtVAdamW(params, allow_approximate=True)
+    before = [p.detach().clone() for _, p in params]
+    for _, p in params:
+        p.grad = torch.ones_like(p)
+    opt.param_groups[0][key] = value
+    with pytest.raises(ValueError, match="settings"):
+        opt.step()
+    assert all(torch.equal(p, old) for (_, p), old in zip(params, before))
+    assert not opt.state
+
+
+def test_fp8_state_survives_a_weights_only_checkpoint(tmp_path):
+    params = _fp8_params()
+    opt = g.FP8SqrtVAdamW(params, allow_approximate=True, lr=0.01)
+
+    def step(pairs, optimizer, seed):
+        generator = torch.Generator().manual_seed(seed)
+        for _, p in pairs:
+            p.grad = torch.randn(p.shape, generator=generator).to(p.dtype)
+        optimizer.step()
+
+    for seed in range(3):
+        step(params, opt, seed)
+    torch.save(opt.state_dict(), tmp_path / "opt.pt")
+    loaded = torch.load(tmp_path / "opt.pt", weights_only=True)
+
+    resumed = [(n, torch.nn.Parameter(p.detach().clone())) for n, p in params]
+    opt2 = g.FP8SqrtVAdamW(resumed, allow_approximate=True)
+    opt2.load_state_dict(loaded)
+    for key in ("exp_avg", "sqrt_v"):
+        old, new = opt.state[params[0][1]][key], opt2.state[resumed[0][1]][key]
+        assert new.codes.dtype == torch.float8_e4m3fn and new.scale.dtype == torch.float32
+        assert torch.equal(new.codes.view(torch.uint8), old.codes.view(torch.uint8))
+        assert torch.equal(new.scale, old.scale)
+    for seed in (10, 11):
+        step(params, opt, seed)
+        step(resumed, opt2, seed)
+        assert all(torch.equal(p, q) for (_, p), (_, q) in zip(params, resumed))
+
+
+def test_fp8_load_refuses_state_saved_for_another_role():
+    params = _fp8_params()
+    opt = g.FP8SqrtVAdamW(params, allow_approximate=True)
+    for _, p in params:
+        p.grad = torch.ones_like(p)
+    opt.step()
+    renamed = [("router.weight", params[0][1]), params[1]]
+    opt2 = g.FP8SqrtVAdamW(renamed, allow_approximate=True)
+    with pytest.raises(ValueError, match="role"):
+        opt2.load_state_dict(opt.state_dict())
+    assert not opt2.state

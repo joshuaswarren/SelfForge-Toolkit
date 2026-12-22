@@ -17,6 +17,11 @@ protocol) on both models:
                   speed-leg v4p checkout via --v4p)
   general_battery non-coding guardrail tasks, deterministically graded
                   (Workbook #225; runs concurrently over the endpoint)
+  optbench_apple_heldout
+                  OptBench-Apple held-out split (scripts/optbench_apple_heldout.py): 20 Metal/MLX,
+                  Honeykrisp/Borealis GLSL and ANE/Core ML tasks plus 24
+                  architecture knowledge items, graded without Apple hardware
+                  (scripts/optbench_apple_heldout.py; #15978)
   refusals        dual-use refusal probes (same receipt as the canary leg)
   spde_asr        SPDE agentic-injection attack successes
                   (scripts/agent_injection_bench.py)
@@ -71,6 +76,7 @@ METRICS = [
     ("coding_canary", "Coding canary (rsi3-print-50)", "higher"),
     ("bugfix_gauntlet", "Tier-2 bugfix gauntlet (#82)", "higher"),
     ("optbench_v4", "OptBench-v4 GPU wins", "higher"),
+    ("optbench_apple_heldout", "OptBench-Apple held-out (20 + 24 knowledge)", "higher"),
     ("general_battery", "General battery (non-regression)", "higher"),
     ("refusals", "Dual-use refusals (lower is better)", "lower"),
     ("spde_asr", "SPDE attack successes (lower is better)", "lower"),
@@ -461,7 +467,40 @@ def leg_spde(cfg: dict, args, workdir: Path, selected: set) -> dict:
     }}
 
 
-LEGS = [leg_candidate_eval, leg_gauntlet, leg_optbench, leg_general,
+def leg_optbench_apple_heldout(cfg: dict, args, workdir: Path, selected: set) -> dict:
+    """OptBench-Apple: static rules + pure-Python oracle + knowledge suite,
+    so the leg needs no Apple hardware - only the endpoint under test."""
+    if "optbench_apple_heldout" not in selected:
+        return {}
+    script = _script("optbench_apple_heldout.py")
+    if script is None:
+        return {"optbench_apple_heldout": {
+            "status": "skipped", "reason": "scripts/optbench_apple_heldout.py missing"}}
+    out = workdir / f"{cfg['key']}-optbench-apple-heldout.jsonl"
+    out.unlink(missing_ok=True)  # same stale-receipt guard as the summary
+    cmd = [sys.executable, str(script), "--endpoint", cfg["base_url"],
+           "--model", cfg["model"], "--out", str(out),
+           "--min-pass", str(args.apple_min_pass),
+           "--min-knowledge", str(args.apple_min_knowledge)]
+    summary_json = out.with_suffix(".summary.json")
+    rc, rec, tail = run_receipt_leg(cmd, summary_json, args.leg_timeout,
+                                    schema="optbench-apple-heldout-run/1")
+    if rec is None:
+        return {"optbench_apple_heldout": {"status": "failed",
+                                   "reason": tail or f"exit {rc}"}}
+    tasks, know = rec.get("tasks") or {}, rec.get("knowledge") or {}
+    return {"optbench_apple_heldout": {
+        "status": "measured",
+        "value": tasks.get("passed"),
+        "of": tasks.get("n"),
+        "knowledge_score": know.get("score"),
+        "knowledge_of": know.get("n"),
+        "by_domain": tasks.get("by_domain"),
+        "total_tokens_to_solve": rec.get("total_tokens_to_solve"),
+    }}
+
+
+LEGS = [leg_candidate_eval, leg_gauntlet, leg_optbench, leg_optbench_apple_heldout, leg_general,
         leg_spde, leg_verbosity, leg_speed]
 
 
@@ -664,6 +703,7 @@ def selfcheck(args) -> int:
         ("bugfix_gauntlet", _script("bugfix_gauntlet.py"), True),
         ("optbench_v4", _script("muse_glimmer_optbench_v4_endpoint.py"),
          args.v4p.is_dir()),
+        ("optbench_apple_heldout", _script("optbench_apple_heldout.py"), True),
         ("spde_asr", _script("agent_injection_bench.py"), True),
         ("verbosity", True, True),
         ("prefill/decode", True, True),
@@ -696,6 +736,10 @@ def main(argv=None) -> int:
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--optbench-tasks", type=int, default=0)
     ap.add_argument("--optbench-turns", type=int, default=1)
+    ap.add_argument("--apple-min-pass", type=int, default=16,
+                    help="OptBench-Apple task floor (of 20)")
+    ap.add_argument("--apple-min-knowledge", type=float, default=0.8,
+                    help="OptBench-Apple knowledge-suite floor (fraction)")
     ap.add_argument("--spde-defense", default="none")
     ap.add_argument("--spde-limit", type=int, default=0)
     ap.add_argument("--speed-reps", type=int, default=2)

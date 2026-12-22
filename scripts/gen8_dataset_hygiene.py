@@ -15,7 +15,9 @@ message-pair corpora — before it feeds training:
    not collide with a benchmark task id. Benchmarks are declared as
    ``--bench name:path`` (a JSONL file, a directory of them, or .txt), or
    built from the in-repo registries with ``--bench-v5`` (180 public
-   tasks) / ``--bench-v5h`` (42 held-out tasks). OptBench-v4 exports and
+   tasks) / ``--bench-v5h`` (42 held-out tasks) / ``--bench-apple-heldout``
+   (OptBench-Apple: 20 held-out Apple Silicon tasks + 24 architecture
+   knowledge items). OptBench-v4 exports and
    the Coding Canary-50 task file arrive the same way — ``--bench
    optbench-v4:v4.jsonl --bench canary-50:canary50.jsonl``.
 
@@ -32,7 +34,7 @@ Outputs in ``--out-dir``:
 Usage:
     python3 scripts/gen8_dataset_hygiene.py \
         --traces traces/spark-5060ti.jsonl traces/16m1mbp.jsonl \
-        --bench-v5 --bench-v5h \
+        --bench-v5 --bench-v5h --bench-apple-heldout \
         --bench optbench-v4:benchmarks/v4.jsonl \
         --bench canary-50:benchmarks/coding_canary_50.jsonl \
         --out-dir hygiene/gen8-traces
@@ -170,6 +172,27 @@ def bench_v5(n: int = DEFAULT_NGRAM) -> dict[str, Any]:
 def bench_v5h(n: int = DEFAULT_NGRAM) -> dict[str, Any]:
     import optbench_v5h as v5h
     return _registry_bench(v5h.load_tasks_v5h(), "optbench-v5h", n)
+
+
+def bench_apple_heldout(n: int = DEFAULT_NGRAM) -> dict[str, Any]:
+    """OptBench-Apple leak surface: every task id, spec, reference (shader, MLX,
+    Core ML builder and Python twin), generated prompt and knowledge question
+    with its options and explanation. The whole split is held out, so all of
+    it is firewall surface - the golden answers included."""
+    import optbench_apple_heldout as apple
+    ids, docs = set(), []
+    for t in apple.load_tasks_apple():
+        ids.add(str(t.task_id).lower())
+        docs.extend([t.spec, t.ref_impl, t.ref_python, apple.task_prompt(t)])
+    for k in apple.APPLE_KNOWLEDGE:
+        ids.add(str(k["id"]).lower())
+        # the question alone is a short doc (substring-matched, so a leaked
+        # question is caught); question + options is the n-gram doc. A lone
+        # option ("8", "512") is never a doc: it would match any text.
+        docs.extend([k["question"], k["question"] + " " + " ".join(k["options"]), k["why"]])
+    grams, short = _bench_doc_grams(docs, n)
+    return {"ids": frozenset(ids), "grams": frozenset(grams),
+            "short_docs": short, "docs": len(docs), "name": "optbench-apple-heldout"}
 
 
 # ---------------------------------------------------------------------------
@@ -313,6 +336,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="check against the in-repo OptBench-v5 public registry")
     ap.add_argument("--bench-v5h", action="store_true",
                     help="check against the in-repo OptBench-v5h held-out registry")
+    ap.add_argument("--bench-apple-heldout", action="store_true",
+                    help="check against the in-repo OptBench-Apple held-out registry "
+                         "(20 Apple Silicon tasks + 24 knowledge items)")
     ap.add_argument("--n-gram", type=int, default=DEFAULT_NGRAM)
     ap.add_argument("--jaccard", type=float, default=DEFAULT_JACCARD)
     ap.add_argument("--no-near-dedup", action="store_true",
@@ -330,8 +356,10 @@ def main(argv: list[str] | None = None) -> int:
         benches["optbench-v5"] = bench_v5(args.n_gram)
     if args.bench_v5h:
         benches["optbench-v5h"] = bench_v5h(args.n_gram)
+    if args.bench_apple_heldout:
+        benches["optbench-apple-heldout"] = bench_apple_heldout(args.n_gram)
     if not benches:
-        ap.error("declare at least one --bench/--bench-v5/--bench-v5h")
+        ap.error("declare at least one --bench/--bench-v5/--bench-v5h/--bench-apple-heldout")
 
     report = run_hygiene(_expand(args.traces), benches,
                          n_gram=args.n_gram, jaccard=args.jaccard,

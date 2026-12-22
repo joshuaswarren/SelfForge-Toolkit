@@ -252,6 +252,13 @@ licenses + provenance beside each tree):
   frozen held-out isolation
 - `scripts/eval_dpg_ab.py` — reproducible offline DPG vs Standard PG A/B
   evaluator; measured receipt in `docs/dpg-ab-eval-receipt.md`
+- `scripts/optbench_apple_heldout.py`, `scripts/gen8_promotion_gate.py` —
+  the held-out sibling of the public OptBench-Apple benchmark for the Gen-8
+  promotion gate (20 Metal/MLX, Honeykrisp/Borealis Vulkan and ANE/Core ML
+  tasks plus 24 architecture knowledge items, disjoint from the public
+  split, graded by static rules and a pure-Python oracle on any host), and
+  the gate that composes it with OptBench-v5h, Coding Canary-50 and
+  General-5 into one fail-closed decision; see `docs/optbench-apple-heldout.md`
 - `scripts/fineenvs.py` — FineEnvs RL sources (SmolDataEnvs multi-harness,
   repo2rlenv pr-runtime + equivalence-tests, openai-math Lean) and the
   Qwen3.8-27B multi-harness teacher rollouts → Gen-5 `gen5-task/1` /

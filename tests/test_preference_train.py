@@ -348,6 +348,22 @@ def test_make_optimizer_selects_rc_muon_and_steps_on_tokens():
     assert opt.state[id(m.emb.weight)]["tau"] > 0
 
 
+def test_make_optimizer_selects_wave_muon_and_ignores_tokens():
+    import wave_muon
+    m = TinyLM()
+    args = types.SimpleNamespace(optimizer="wave-muon", muon_lr=2e-2, lr=5e-7)
+    opt, step = t.make_optimizer(m.named_parameters(), args)
+    assert isinstance(opt, wave_muon.WaveMuon)
+    # TinyLM: emb/head weights are 2D (polar), head.bias 1D (companion)
+    assert {n for n, _ in opt.matrices} == {"emb.weight", "head.weight"}
+    assert {n for n, _ in opt.companion} == {"head.bias"}
+    m.emb.weight.grad = torch.ones_like(m.emb.weight)
+    before = m.emb.weight.detach().clone()
+    step(128)                       # token count accepted but unused
+    assert not torch.equal(m.emb.weight.detach(), before)
+    assert "m" in opt.state[id(m.emb.weight)]
+
+
 def test_make_optimizer_defaults_to_adamw():
     m = TinyLM()
     args = types.SimpleNamespace(optimizer="adamw", lr=1e-3)
@@ -365,3 +381,22 @@ def test_main_rc_muon_trains_end_to_end(harness, tmp_path):
     assert math.isfinite(report["history"][0]["loss"])
     assert report["history"][0]["loss"] > 0
     assert (tmp_path / "run" / "adapter" / "w.bin").exists()
+
+
+def test_main_wave_muon_trains_end_to_end(harness, tmp_path):
+    assert _run(tmp_path, "--optimizer", "wave-muon", "--muon-lr", "1e-2") == 0
+    report = json.loads(
+        (tmp_path / "run" / "report.json").read_text())
+    assert math.isfinite(report["history"][0]["loss"])
+    assert report["history"][0]["loss"] > 0
+    assert (tmp_path / "run" / "adapter" / "w.bin").exists()
+
+
+def test_main_wave_muon_full_param(harness, tmp_path):
+    """--lora 0 keeps every parameter trainable: full-param wave-muon loop."""
+    assert _run(tmp_path, "--optimizer", "wave-muon", "--muon-lr", "1e-2",
+                "--lora", "0", "--objective", "simpo") == 0
+    report = json.loads(
+        (tmp_path / "run" / "report.json").read_text())
+    assert math.isfinite(report["history"][0]["loss"])
+    assert (tmp_path / "run" / "model" / "w.bin").exists()

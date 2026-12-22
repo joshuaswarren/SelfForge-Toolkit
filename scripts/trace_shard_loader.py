@@ -147,6 +147,22 @@ def _is_blank(mm, start: int, end: int) -> bool:
     return True
 
 
+def _iter_jsonl_spans(mm, size: int):
+    """Yield ``(offset, length)`` for every non-blank line in an mmap."""
+    pos = 0
+    while pos < size:
+        nl = mm.find(b"\n", pos)
+        end = size if nl == -1 else nl
+        line_end = end
+        if line_end > pos and mm[line_end - 1] == 0x0D:
+            line_end -= 1
+        if not _is_blank(mm, pos, line_end):
+            yield pos, line_end - pos
+        if nl == -1:
+            break
+        pos = nl + 1
+
+
 def iter_jsonl_locators(path: Path):
     """Yield ``(offset, length)`` for every non-blank line, memory-mapped.
 
@@ -159,18 +175,27 @@ def iter_jsonl_locators(path: Path):
         return
     with open(path, "rb") as fh:
         with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-            pos = 0
-            while pos < size:
-                nl = mm.find(b"\n", pos)
-                end = size if nl == -1 else nl
-                line_end = end
-                if line_end > pos and mm[line_end - 1] == 0x0D:
-                    line_end -= 1
-                if not _is_blank(mm, pos, line_end):
-                    yield pos, line_end - pos
-                if nl == -1:
-                    break
-                pos = nl + 1
+            yield from _iter_jsonl_spans(mm, size)
+
+
+def iter_jsonl_rows(path: Path):
+    """Yield ``(offset, length, row)`` for every non-blank JSONL line while
+    holding the shard open once (streaming, one line parsed at a time)."""
+    import mmap
+
+    size = path.stat().st_size
+    if size == 0:
+        return
+    with open(path, "rb") as fh:
+        with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+            for start, length in _iter_jsonl_spans(mm, size):
+                raw = mm[start:start + length]
+                try:
+                    row = json.loads(raw)
+                except ValueError as exc:
+                    raise TraceShardError(
+                        f"{path}: invalid JSON at offset {start}: {exc}") from exc
+                yield start, length, row
 
 
 def read_jsonl_at(path: Path, offset: int, length: int):
@@ -282,9 +307,37 @@ class TraceIndex:
 
     def iter_rows(self):
         """Yield kept unique rows in deterministic index order, reading each
-        row on demand from its shard locator."""
-        for ref in self.refs:
-            yield self.read_row(ref)
+        row on demand from its shard locator (one open handle per shard)."""
+        i = 0
+        n = len(self.refs)
+        while i < n:
+            shard_idx = self.refs[i].shard
+            shard = self.shards[shard_idx]
+            j = i
+            while j < n and self.refs[j].shard == shard_idx:
+                j += 1
+            group = self.refs[i:j]
+            if shard.format == "jsonl":
+                with open(shard.path, "rb") as fh:
+                    for ref in group:
+                        fh.seek(ref.loc1)
+                        raw = fh.read(ref.loc2)
+                        try:
+                            yield json.loads(raw)
+                        except ValueError as exc:
+                            raise TraceShardError(
+                                f"{shard.path}: invalid JSON at offset {ref.loc1}: {exc}") from exc
+            else:
+                pq = _require_pyarrow()
+                pf = pq.ParquetFile(str(shard.path))
+                current_rg = None
+                table = None
+                for ref in group:
+                    if ref.loc1 != current_rg:
+                        table = pf.read_row_group(ref.loc1)
+                        current_rg = ref.loc1
+                    yield table.slice(ref.loc2, 1).to_pylist()[0]
+            i = j
 
     def manifest(self) -> dict:
         body = {
@@ -356,8 +409,8 @@ def build_index(paths, *, key_fields=None, dedup: bool = True,
             kept += 1
 
         if fmt == "jsonl":
-            for offset, length in iter_jsonl_locators(path):
-                consider((offset, length, read_jsonl_at(path, offset, length)))
+            for offset, length, row in iter_jsonl_rows(path):
+                consider((offset, length, row))
         else:
             for (row_group, row_in_group), row in iter_parquet_rows(path, batch_size):
                 consider((row_group, row_in_group, row))

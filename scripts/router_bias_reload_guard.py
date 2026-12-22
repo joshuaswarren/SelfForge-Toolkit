@@ -866,7 +866,7 @@ def main(argv=None) -> int:
             receipt = diff_checkpoints(args.source, args.target,
                                        allow_changed=args.allow_changed,
                                        atol=args.atol, rtol=args.rtol)
-    except CheckpointError as exc:
+    except (CheckpointError, OSError) as exc:
         receipt = _refusal("router_bias_guard", str(exc))
     if args.json:
         print(json.dumps(receipt, indent=2, allow_nan=False))

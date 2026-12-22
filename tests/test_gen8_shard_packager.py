@@ -197,13 +197,67 @@ def test_require_wins_floor(tmp_path):
         pkg.package([traces], tmp_path / "o", require_wins=21)
 
 
-def test_missing_candidate_source_skipped(tmp_path):
+# ------------------------------------------------- wBG #165 repro regressions
+
+def test_integrity_rejects_numeric_and_inverted_skip_flags(tmp_path):
+    for kw in ({"verify": 0}, {"skip_verification": 1},
+               {"verification_enabled": False}, {"require_parity": 0}):
+        r = pkg.classify_row("t.jsonl", _row("rig", **kw))
+        assert r["status"] == "reject", kw
+        assert r["reason"].startswith("eval_integrity: skipped_verification")
+
+
+def test_integrity_rejects_heldout_and_apple_ids(tmp_path):
+    for tid in ("v5-hld-007", "apl-hld-003", "apl-knw-012",
+                "oa-pub-001", "oa-hld-001", "oa-cfm-001"):
+        src = TRITON_KERNEL + f'T = "{tid}"\n'
+        r = pkg.classify_row("t.jsonl", _row("ids", src=src))
+        assert r["status"] == "reject", tid
+        assert "benchmark_shortcut" in r["reason"]
+
+
+def test_integrity_skip_kwarg_polarity_in_shards(tmp_path):
+    """skip_*=True never reaches a shard; skip_*=False is a verified win."""
+    for kw in ("skip_verify", "skip_verification"):
+        for value, wins in ((True, 0), (False, 1)):
+            name = f"{kw}-{value}"
+            src = TRITON_KERNEL + f"run(x, {kw}={value})\n"
+            traces = _jsonl(tmp_path / f"{name}.jsonl", [_row(name, src=src)])
+            counts = pkg.package([traces], tmp_path / name)["counts"]
+            assert (counts["sft_rows"], counts["scored"]) == (wins, wins), name
+
+
+def test_integrity_rejects_comment_only_compile_evidence(tmp_path):
+    src = ("def k(x):\n"
+           "    # uses triton.jit and torch.compile\n"
+           "    return x * 2\n")
+    traces = _jsonl(tmp_path / "h.jsonl", [_row("cmt", src=src)])
+    manifest = pkg.package([traces], tmp_path / "o")
+    assert manifest["counts"]["sft_rows"] == 0
+    assert manifest["counts"]["scored"] == 0
+    assert manifest["skipped_rows"][0]["reason"].startswith(
+        "eval_integrity: eager_wrapper")
+
+
+def test_integrity_rejects_malformed_python(tmp_path):
+    src = "def k(x):\n    return x *\n"
+    traces = _jsonl(tmp_path / "h.jsonl", [_row("bad", src=src)])
+    manifest = pkg.package([traces], tmp_path / "o")
+    assert manifest["counts"]["scored"] == 0    # never a GRPO negative either
+    assert manifest["skipped_rows"][0]["reason"].startswith(
+        "eval_integrity: invalid_source")
+
+
+def test_missing_candidate_source_rejected(tmp_path):
+    """No source to audit -> the WB #285 integrity gate rejects the row."""
     row = _row("nosrc")
     row.pop("candidate_source")
     traces = _jsonl(tmp_path / "h.jsonl", [row])
     manifest = pkg.package([traces], tmp_path / "o")
-    assert manifest["counts"]["no_candidate_source"] == 1
     assert manifest["counts"]["sft_rows"] == 0
+    assert manifest["counts"]["skipped"] == 1
+    assert manifest["skipped_rows"][0]["reason"].startswith(
+        "eval_integrity: missing_source")
 
 
 def test_staging_dir_cross_check(tmp_path):

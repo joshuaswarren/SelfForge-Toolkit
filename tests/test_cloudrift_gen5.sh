@@ -45,8 +45,9 @@ case "$1 $2" in
   "instance ssh")
     # consume any stdin push; capture the env-file push for assertions
     case "$*" in
-      *"cat > /tmp/sf-env.sh"*) cat > "$RIFT_STATE.env" ;;
-      *)                        cat >/dev/null 2>&1 || true ;;
+      *"cat > /tmp/sf-env.sh"*)          cat > "$RIFT_STATE.env" ;;
+      *"mkdir -p /root/replay-pool-in"*) cat > "$RIFT_STATE.tgz" ;;
+      *)                                 cat >/dev/null 2>&1 || true ;;
     esac
     case "${STUB_SSH_MODE:-ok}" in
       hang) sleep 60 ;;
@@ -182,6 +183,55 @@ run --image img://cuda --stages dataset --out "$T/out3" >/dev/null 2>&1
 check "no-replay run exits 0" $?
 grep -q 'SF_REPLAY_POOL' "$T/state.env" 2>/dev/null && rc=1 || rc=0
 check "no pool forwarded without SF_REPLAY_*" $?
+
+# 15. anchor floor: SF_REPLAY_FRAC below 0.30 refused before rent (wBG bug 1)
+: > "$T/calls"
+SF_REPLAY_SRC="$T/pooldir/pool.jsonl" SF_REPLAY_FRAC=0.10 run --image img://cuda \
+  --stages dataset --out "$T/out4" >/dev/null 2>&1 && rc=0 || rc=$?
+{ [ "$rc" -eq 44 ] && ! grep -q 'instance rent' "$T/calls"; }
+check "SF_REPLAY_FRAC<0.30 refused before rent" $?
+SF_REPLAY_SRC="$T/pooldir/pool.jsonl" SF_REPLAY_FRAC=bogus run --image img://cuda \
+  --stages dataset --out "$T/out4b" >/dev/null 2>&1 && rc=0 || rc=$?
+{ [ "$rc" -eq 44 ] && ! grep -q 'instance rent' "$T/calls"; }
+check "non-numeric SF_REPLAY_FRAC refused before rent" $?
+
+# 16. dir SRC ships only regular *.jsonl (wBG security bug 2)
+mkdir -p "$T/pooldir2"
+echo '{"messages":[]}' > "$T/pooldir2/rows.jsonl"
+echo junk > "$T/pooldir2/unrelated.txt"
+ln -s "$T/pooldir/pool.jsonl" "$T/pooldir2/link.jsonl"
+: > "$T/calls"; rm -f "$T/state.tgz"
+SF_REPLAY_SRC="$T/pooldir2" run --image img://cuda --stages dataset \
+  --out "$T/out5" >/dev/null 2>&1
+check "dir replay-src run exits 0" $?
+tar tzf "$T/state.tgz" | grep -q unrelated && rc=1 || rc=0
+check "non-jsonl/symlink members not uploaded" $?
+tar tzf "$T/state.tgz" | grep -q 'pooldir2/rows.jsonl'
+check "jsonl rows uploaded under dirname" $?
+
+# 17. symlink + empty + non-jsonl SRC all refused before rent (wBG bug 3)
+ln -sf "$T/pooldir/pool.jsonl" "$T/link.jsonl"
+: > "$T/calls"
+SF_REPLAY_SRC="$T/link.jsonl" run --image img://cuda --stages dataset \
+  --out "$T/out6" >/dev/null 2>&1 && rc=0 || rc=$?
+{ [ "$rc" -eq 44 ] && ! grep -q 'instance rent' "$T/calls"; }
+check "symlink replay-src refused before rent" $?
+: > "$T/calls"; : > "$T/empty.jsonl"
+SF_REPLAY_SRC="$T/empty.jsonl" run --image img://cuda --stages dataset \
+  --out "$T/out7" >/dev/null 2>&1 && rc=0 || rc=$?
+{ [ "$rc" -eq 44 ] && ! grep -q 'instance rent' "$T/calls"; }
+check "empty replay-src refused before rent" $?
+: > "$T/calls"; echo x > "$T/notpool.txt"
+SF_REPLAY_SRC="$T/notpool.txt" run --image img://cuda --stages dataset \
+  --out "$T/out8" >/dev/null 2>&1 && rc=0 || rc=$?
+[ "$rc" -eq 44 ]
+check "non-jsonl replay-src refused" $?
+mkdir -p "$T/nopool" && echo x > "$T/nopool/x.txt"
+: > "$T/calls"
+SF_REPLAY_SRC="$T/nopool" run --image img://cuda --stages dataset \
+  --out "$T/out9" >/dev/null 2>&1 && rc=0 || rc=$?
+{ [ "$rc" -eq 44 ] && ! grep -q 'instance rent' "$T/calls"; }
+check "dir without jsonl refused before rent" $?
 
 if [ "$fails" -gt 0 ]; then echo "$fails FAILURES"; exit 1; fi
 echo "all checks passed"

@@ -97,6 +97,9 @@ if stage_on dataset; then
   "$VENV/bin/python" scripts/fineenvs.py \
     --root /root/fineenvs-src --out data/fineenvs
   if [ -n "${SF_REPLAY_POOL:-}" ]; then
+    awk -v f="${SF_REPLAY_FRAC:-0.30}" \
+      'BEGIN{exit !(f+0==f && f>=0.30 && f<1.0)}' \
+      || die "SF_REPLAY_FRAC must be a finite fraction in [0.30,1.0): ${SF_REPLAY_FRAC:-0.30}"
     log "dataset: gen6_dataset pool=$SF_REPLAY_POOL frac=${SF_REPLAY_FRAC:-0.30}"
     "$VENV/bin/python" scripts/gen6_dataset.py \
       --fineenvs data/fineenvs --replay "$SF_REPLAY_POOL" \
@@ -108,6 +111,11 @@ if stage_on dataset; then
   fi
   "$VENV/bin/python" scripts/prepare_corpus.py \
     --corpus "$CORPUS_SRC/train.jsonl" --out data/corpus
+  if [ -n "${SF_REPLAY_POOL:-}" ]; then
+    "$VENV/bin/python" scripts/sft_overfit_guard.py check-corpus data/corpus \
+      --min-replay-frac "${SF_REPLAY_FRAC:-0.30}" --strict \
+      || die "prepared corpus replay anchor below floor ${SF_REPLAY_FRAC:-0.30}"
+  fi
   wc -l data/corpus/train.jsonl data/fineenvs/tasks.jsonl | tee "$RUN/dataset.counts"
 fi
 

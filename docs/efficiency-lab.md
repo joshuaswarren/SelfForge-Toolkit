@@ -1,0 +1,89 @@
+# Sample-Efficiency Breakthrough Lab (`selfforge/efficiency_lab/`)
+
+A controlled, fixed-budget ablation harness for the question *how few verified
+traces does a mechanism need?* (Joshua #16166). Budgets are **100, 500 and
+2,000 verified traces**. At every budget each arm consumes exactly that many
+traces and takes the same number of optimizer steps as the others, so the only
+thing that differs between arms is the mechanism under test.
+
+```bash
+python3 -m selfforge.efficiency_lab --simulate --out-dir runs/efficiency-lab      # toy CPU student (4 epochs, lr 0.1)
+python3 -m selfforge.efficiency_lab --plan --pool receipts/gen8-sft.jsonl \
+    --budgets 100,500,2000                                                      # real pool, no training
+```
+
+## Controls (what the harness holds fixed)
+
+| control | how |
+|---|---|
+| sample budget | `BudgetGuard` refuses the N+1'th trace an arm consumes; `traces_used` is reported per cell |
+| same traces | every arm draws from one nested plan (`nested_plan`): the 100 are among the 500, among the 2,000 |
+| same starting point | `cell_seed(cfg, budget)` carries no arm term: every arm at a budget starts from identical weights and batch order |
+| same compute per sample | `LabConfig.steps_for(budget) = ceil(budget / batch) * epochs` for every arm (reported, asserted in tests) |
+| same loss scale | the credit arm's weights are normalised to mean 1 |
+| same scoring | one `holdout_eval(student) -> {name: score}` for all arms, evaluated on a fresh student per cell |
+| reproducible | seeds derive from `(config.seed, budget, arm)`; two runs give byte-identical results (minus wall time) |
+
+## The four arms (`arms.py`)
+
+| arm | mechanism | differs from baseline in |
+|---|---|---|
+| `raw_sft` | plain SFT, uniform loss weight, fixed depth | nothing - the control |
+| `coreglass_credit` | **Coreglass-diff causal credit.** A fix is worth the register spills it removed: `credit = 1 + 2 * spill_fraction * minimality`, where `spill_fraction` is the share of the reference kernel's spills the fix removed (from `CoreglassCounters`) and `minimality = minimal_diff_lines / diff_lines` within the group of fixes of the same task - the smallest diff that removes the spills gets 1, a bigger change that removed the same spills is discounted. Traces with no counter evidence keep weight 1. | loss weights |
+| `fast_weight` | **Surprise-gated nightly fast-weight LoRA consolidation.** The budget arrives in nightly chunks; a fast LoRA (high learning rate, slow store frozen) is trained on the chunk and folded into the slow store only if (1) it lowered the chunk-probe NLL by more than `surprise_gain` nats - a model that was not surprised has nothing to consolidate - and (2) the consolidated student does not regress on any **unseen holdout** (OptBench-v5h + the OptBench-Apple held-out split in a real run). Either gate failing restores the pre-night snapshot. | optimizer trajectory |
+| `looped_cluster` | **Looped depth + marginal-NLL halting + orthogonal clustering.** A weight-tied block loops up to `max_loops`; a sequence stops adopting loops once the marginal NLL gain of a loop falls below `halt_eps`. The budget is spread over `clusters` clusters whose centroids are re-orthogonalized every k-means iteration (`max |cos| < 1e-4`), allocated proportionally to cluster size, filled from the plan's order inside each cluster. | architecture, sample selection, halting |
+
+## What a result carries
+
+`LabResult` (`selfforge-efficiency-lab/1`): one `ArmResult` per (budget, arm)
+with `traces_used`, `steps`, `tokens`, train NLL, every holdout score, and the
+arm's own diagnostics - the nightly log (surprised / consolidated / rolled back,
+holdout scores before and after), the halting histogram and mean loops, the
+cluster sizes, quotas and `max_abs_cosine`. `metrics.arms[arm]` adds the
+sample-efficiency view: score at every budget, `traces_to_target` (first
+budget reaching `LabConfig.target`) and the AUC over log-budget.
+
+## Running for real
+
+The built-in student (`student.ToyStudent`: vocab 32, d_model 16) exists so the
+harness, its guards and its report run end to end on CPU in tests and in
+`--simulate`. **Simulated scores are dev-set fit measures, not benchmark
+results.** A real run injects:
+
+```python
+from selfforge.efficiency_lab import LabConfig, run_ablation, render_markdown, to_json
+from selfforge.efficiency_lab.traces import load_pool
+
+pool = load_pool("receipts/gen8-sft.jsonl")          # selfforge-gen8-sft/1 rows + coreglass counters
+
+def student_factory(arm, seed):
+    return MyStudent(seed=seed, looped=(arm.value == "looped_cluster"))   # train_step / probe_nll /
+                                                                         # snapshot / restore / consolidate
+def holdout_eval(student):
+    return {
+        "optbench_v5h": grade_v5h(student),                    # scripts/optbench_v5h.py holdout pass rate
+        "optbench_apple_heldout": grade_apple(student),        # scripts/optbench_apple_heldout.py floors
+    }
+
+result = run_ablation(LabConfig(budgets=(100, 500, 2000), target=0.8), pool,
+                      student_factory, holdout_eval,
+                      note="real student; holdouts = OptBench-v5h + OptBench-Apple held-out")
+```
+
+The fast-weight arm's guard then refuses any consolidation that would lower
+either holdout score. `--plan --pool FILE` validates a real pool against the
+budgets (nesting, cluster allocation) without training.
+
+## Tests
+
+```sh
+pytest tests/test_efficiency_lab.py -q
+ruff check scripts tests selfforge
+```
+
+26 tests: nested budgets and the guard, identical initial weights across arms, Coreglass parsing and credit
+monotonicity (spills removed, minimality, the minimal fix), pool loading,
+LoRA exactness and truncation, snapshot/restore, halting bounds, the surprise
+gate, the holdout-guard rollback (weights restored bit-exact), centroid
+orthogonality and exact allocation, per-arm budget exactness and identical
+steps, arm isolation, determinism, metrics, the report, and the CLI.

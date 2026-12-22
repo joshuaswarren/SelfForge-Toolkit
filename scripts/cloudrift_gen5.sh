@@ -130,6 +130,14 @@ fi
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 [ -f "$HERE/cloudrift_vm_run.sh" ] || die "scripts/cloudrift_vm_run.sh missing"
+# Normalize trailing slashes first: 'path/to/pool/' would pass -L against the
+# resolved target and hide a symlinked dir.
+if [ -n "${SF_REPLAY_SRC:-}" ]; then
+  while [ "${#SF_REPLAY_SRC}" -gt 1 ] \
+    && [ "${SF_REPLAY_SRC%/}" != "$SF_REPLAY_SRC" ]; do
+    SF_REPLAY_SRC=${SF_REPLAY_SRC%/}
+  done
+fi
 [ -z "${SF_REPLAY_SRC:-}" ] || [ -e "$SF_REPLAY_SRC" ] \
   || die "SF_REPLAY_SRC not found: $SF_REPLAY_SRC"
 [ -z "${SF_REPLAY_SRC:-}" ] || [ ! -L "$SF_REPLAY_SRC" ] \
@@ -147,7 +155,7 @@ if [ -n "${SF_REPLAY_SRC:-}" ]; then
   src_base=$(basename -- "$SF_REPLAY_SRC")
   if [ -d "$SF_REPLAY_SRC" ]; then
     POOL_MEMBERS=$(find "$SF_REPLAY_SRC" -mindepth 1 -maxdepth 1 -type f \
-                     -name '*.jsonl' -printf '%f\n' | sort \
+                     -name '*.jsonl' -size +0c -printf '%f\n' | sort \
                    | awk -v b="$src_base" '{print b "/" $0}')
     [ -n "$POOL_MEMBERS" ] || \
       die "SF_REPLAY_SRC has no regular *.jsonl files: $SF_REPLAY_SRC"

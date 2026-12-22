@@ -112,7 +112,8 @@ if stage_on dataset; then
   "$VENV/bin/python" scripts/prepare_corpus.py \
     --corpus "$CORPUS_SRC/train.jsonl" --out data/corpus
   if [ -n "${SF_REPLAY_POOL:-}" ]; then
-    "$VENV/bin/python" scripts/sft_overfit_guard.py check-corpus data/corpus \
+    "$VENV/bin/python" scripts/sft_overfit_guard.py check-corpus \
+      data/corpus/train.jsonl \
       --min-replay-frac "${SF_REPLAY_FRAC:-0.30}" --strict \
       || die "prepared corpus replay anchor below floor ${SF_REPLAY_FRAC:-0.30}"
   fi

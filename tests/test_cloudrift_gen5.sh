@@ -233,5 +233,25 @@ SF_REPLAY_SRC="$T/nopool" run --image img://cuda --stages dataset \
 { [ "$rc" -eq 44 ] && ! grep -q 'instance rent' "$T/calls"; }
 check "dir without jsonl refused before rent" $?
 
+# 18. boundary: symlinked dir via trailing slash + all-empty dir refused (wBG r2)
+mkdir -p "$T/poolreal" && echo '{"messages":[]}' > "$T/poolreal/rows.jsonl"
+ln -s "$T/poolreal" "$T/pointer"
+: > "$T/calls"
+SF_REPLAY_SRC="$T/pointer/" run --image img://cuda --stages dataset \
+  --out "$T/out10" >/dev/null 2>&1 && rc=0 || rc=$?
+{ [ "$rc" -eq 44 ] && ! grep -q 'instance rent' "$T/calls"; }
+check "trailing-slash symlinked dir refused before rent" $?
+mkdir -p "$T/allempty" && : > "$T/allempty/empty.jsonl"
+: > "$T/calls"
+SF_REPLAY_SRC="$T/allempty" run --image img://cuda --stages dataset \
+  --out "$T/out11" >/dev/null 2>&1 && rc=0 || rc=$?
+{ [ "$rc" -eq 44 ] && ! grep -q 'instance rent' "$T/calls"; }
+check "all-empty jsonl dir refused before rent" $?
+
+# 19. vm gate points at the actual CUDA train file, not the dir (wBG r2)
+grep -q 'check-corpus \\$' scripts/cloudrift_vm_run.sh \
+  && grep -q 'data/corpus/train.jsonl' scripts/cloudrift_vm_run.sh
+check "corpus gate checks train.jsonl not dir" $?
+
 if [ "$fails" -gt 0 ]; then echo "$fails FAILURES"; exit 1; fi
 echo "all checks passed"

@@ -557,6 +557,23 @@ class TestCorruption:
             json.dumps(receipt, allow_nan=False)
         assert g.check_checkpoint(tgt)["ok"] is False
 
+    @pytest.mark.parametrize("extra", [
+        "model.layers.0.mlp.router.bias", "model.layers.5.mlp.gate.bias"])
+    @pytest.mark.parametrize("bad", [float("nan"), float("-inf")])
+    def test_non_finite_unpaired_target_is_refused(self, tmp_path, extra, bad):
+        src = bias_dir(tmp_path, "src", GOOD)
+        tgt = model_dir(tmp_path, "tgt", **{
+            BIAS: ("F32", [N_EXPERTS], f32_bytes(GOOD)),
+            extra: ("F32", [2], f32_bytes([1.0, bad]))})
+        receipt = g.diff_checkpoints(src, tgt, allow_changed=True)
+        assert receipt["ok"] is False
+        assert any("EXTRA NON-FINITE" in f for f in receipt["failures"])
+
+    def test_non_finite_target_is_refused_when_source_is_not_float(self, tmp_path):
+        src = model_dir(tmp_path, "src", **{BIAS: ("I32", [2], struct.pack("<2i", 1, 2))})
+        tgt = bias_dir(tmp_path, "tgt", [1.0, float("nan")])
+        assert g.diff_checkpoints(src, tgt)["ok"] is False
+
     def test_finite_values_whose_difference_overflows_are_changed(self, tmp_path):
         src, tgt = (model_dir(tmp_path, name, **{BIAS: ("F64", [2], struct.pack("<2d", 1.0, v))})
                     for name, v in (("src", 1.7e308), ("tgt", -1.7e308)))

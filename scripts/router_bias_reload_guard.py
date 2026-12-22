@@ -724,6 +724,8 @@ def _compare_pair(source: TensorRef, target: TensorRef, *,
     if tgt_zero:
         failures.append(f"ZEROED router-bias tensor {target.describe()} — the target "
                         "lost its aux-free load-balance bias")
+    if _has_non_finite(decode_float_values(target)):
+        failures.append(f"NON-FINITE router-bias tensor {target.describe()}")
     if tuple(source.shape) != tuple(target.shape):
         failures.append(f"SHAPE router-bias tensor {target.name}: "
                         f"{list(source.shape)} -> {list(target.shape)}")
@@ -732,8 +734,6 @@ def _compare_pair(source: TensorRef, target: TensorRef, *,
         tgt_vals = decode_float_values(target)
         if src_vals is not None and tgt_vals is not None and len(src_vals) == len(tgt_vals):
             value_check = "floats"
-            if _has_non_finite(tgt_vals):
-                failures.append(f"NON-FINITE router-bias tensor {target.describe()}")
             if _has_non_finite(src_vals) or _has_non_finite(tgt_vals):
                 # max() silently ignores a NaN that is not first
                 changed = tensor_sha256(source) != tensor_sha256(target)
@@ -823,6 +823,8 @@ def diff_checkpoints(source: Path, target: Path, *, allow_changed: bool = False,
                             f"{extra.describe()}")
             if zeroed:
                 failures.append(f"EXTRA ZEROED router-bias tensor {extra.describe()}")
+            if _has_non_finite(decode_float_values(extra)):
+                failures.append(f"EXTRA NON-FINITE router-bias tensor {extra.describe()}")
     if not src.router_tensors and not tgt.router_tensors:
         warnings.append("neither checkpoint contains router-bias tensors "
                         "(dense model or a router without aux-free bias)")

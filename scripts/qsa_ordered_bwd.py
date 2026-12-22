@@ -180,6 +180,8 @@ def fixed_order_dk_dv(q, dout, p, ds, blocks, n_blocks):
     dv = torch.zeros_like(q)
     for block in range(n_blocks):
         lo, hi = block * block_size, min((block + 1) * block_size, n_tokens)
+        if lo >= hi:  # a selected block past the last token holds nothing to write, as the kernel's mask says
+            continue
         for j in range(int(counts[block])):
             row, slot = int(window_rows[block, j]), int(window_slots[block, j])
             dk[lo:hi] += ds[row, slot, : hi - lo, :, None] * scaled_q[row][None, :, :]

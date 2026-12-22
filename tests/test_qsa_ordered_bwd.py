@@ -148,6 +148,26 @@ def test_torch_walk_matches_autograd_within_float32_rounding(shape):
     assert not torch.allclose(dropped, ref_dk, atol=1e-5, rtol=1e-4)
 
 
+def test_torch_walk_skips_a_selected_block_that_holds_no_token():
+    """26 tokens over 8 blocks of width 4: block 7 starts at 28, past the last token.
+    Under independent (non-causal) routing every row selects all 8 blocks, so the
+    walk reaches a block whose destination slice is empty."""
+    t_len, heads, head_dim, n_blocks = 26, 2, 8, 8
+    g = torch.Generator().manual_seed(7)
+    q, k, v = (torch.randn(t_len, heads, head_dim, generator=g) for _ in range(3))
+    blocks = qb.select_blocks(torch.randn(t_len, n_blocks, generator=g), n_blocks)
+    dout = torch.randn(t_len, heads, head_dim, generator=g)
+    assert (torch.sort(blocks, dim=1).values == torch.arange(n_blocks)).all(), "every row must select all 8 blocks"
+
+    dq, dk, dv = qb.qsa_attention_backward(q, k, v, blocks, n_blocks, dout)
+
+    autograd = [x.clone().requires_grad_(True) for x in (q, k, v)]
+    out, *_ = qb.qsa_attention_forward(*autograd, blocks, n_blocks)
+    out.backward(dout)
+    for name, mine, ref in zip(("dq", "dk", "dv"), (dq, dk, dv), (x.grad for x in autograd)):
+        assert torch.allclose(mine, ref, atol=1e-5, rtol=1e-4), name
+
+
 def test_every_row_must_select_a_token():
     q, k, v = (torch.randn(8, 2, 8) for _ in range(3))
     blocks = torch.full((8, 2), 4, dtype=torch.uint8)  # nothing selected anywhere

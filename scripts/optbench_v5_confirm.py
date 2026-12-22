@@ -18,8 +18,15 @@ against the Gen-6 flagship on tasks neither model has seen:
 * **general leg** — a heldout-style JSONL of ``{"eval_id","prompt","expect"}``
   rows graded by a judge endpoint at temperature 0, identical prompts and
   judge on both sides (the ``eval_heldout.py`` battery contract).
+* **optbench_apple_heldout leg** (``--apple-leg``) — the OptBench-Apple held-out
+  Apple Silicon held-out split (``optbench_apple_heldout``): 20 Metal/MLX, Honeykrisp/Borealis
+  GLSL and ANE/Core ML tasks plus 24 architecture knowledge items, graded by
+  static rules and a pure-Python oracle on any host (#15978). Paired per task
+  and knowledge item like the other legs; the leg's own floors (tasks >=
+  ``--apple-min-pass`` of 20, knowledge >= ``--apple-min-knowledge``) are
+  folded into the decision.
 
-Both legs pair rows by task/eval id and decide promotion on:
+Every leg pairs rows by task/eval id and decides promotion on:
 
   1. **coverage** — candidate and baseline answered the same N tasks;
      ``--expect-n N`` (e.g. 110) pins the expected battery size;
@@ -306,6 +313,50 @@ def run_general_leg(
     return rows
 
 
+def run_apple_confirm_leg(
+    candidate_endpoint: str, candidate_model: str,
+    baseline_endpoint: str, baseline_model: str,
+    out_dir: Path, *, alpha: float = DEFAULT_ALPHA,
+    min_pass: int | None = None, min_knowledge: float | None = None,
+    live_runner=None, cand_chat_fn=None, base_chat_fn=None,
+) -> dict[str, Any]:
+    """Drive both endpoints through OptBench-Apple and decide promotion.
+
+    Rows pair on ``task_id`` (20 tasks + 24 knowledge items = 44 pairs). The
+    McNemar decision carries no floor of its own; the leg's own floors
+    (tasks >= min_pass of 20, knowledge >= min_knowledge) are folded in so a
+    candidate cannot promote on a paired tie with a sub-floor score."""
+    import optbench_apple_heldout as apple
+
+    kw = {"min_pass": min_pass, "min_knowledge": min_knowledge}
+    kw = {k: v for k, v in kw.items() if v is not None}
+    cand = apple.run_apple_leg(candidate_endpoint, candidate_model,
+                               out_dir / f"{candidate_model}-optbench-apple-heldout.jsonl",
+                               live_runner=live_runner, chat_fn=cand_chat_fn, **kw)
+    base = apple.run_apple_leg(baseline_endpoint, baseline_model,
+                               out_dir / f"{baseline_model}-optbench-apple-heldout.jsonl",
+                               live_runner=live_runner, chat_fn=base_chat_fn, **kw)
+    decision = confirm_decision(cand["rows"], base["rows"], "task_id",
+                                expect_n=apple.N_TASKS + apple.N_KNOWLEDGE,
+                                min_pass=0, alpha=alpha)
+    floor = cand["summary"]["floor"]
+    decision["apple_floor"] = floor
+    decision["knowledge"] = cand["summary"]["knowledge"]
+    if not floor["ok"]:
+        reasons = list(decision["reasons"])
+        if not floor["tasks_ok"]:
+            reasons.append(f"optbench_apple_heldout tasks {cand['summary']['tasks']['passed']}/"
+                           f"{cand['summary']['tasks']['n']} below floor {floor['min_pass']}")
+        if not floor["knowledge_ok"]:
+            reasons.append(f"optbench_apple_heldout knowledge {cand['summary']['knowledge'].get('score')}"
+                           f" below floor {floor['min_knowledge']}")
+        decision["reasons"] = reasons
+        decision["ok"] = False
+    return {"decision": decision,
+            "meta": {"tasks": cand["summary"]["tasks"],
+                     "knowledge": cand["summary"]["knowledge"]}}
+
+
 # ---------------------------------------------------------------------------
 # Report
 # ---------------------------------------------------------------------------
@@ -386,32 +437,45 @@ def main(argv: Sequence[str] | None = None) -> int:
                     help="ABBA timing iterations (0 = parity only)")
     ap.add_argument("--turns", type=int, default=1)
     ap.add_argument("--max-tokens", type=int, default=8192)
+    ap.add_argument("--apple-leg", action="store_true",
+                    help="also run the OptBench-Apple held-out leg (#15978)")
+    ap.add_argument("--apple-min-pass", type=int, default=None,
+                    help="OptBench-Apple held-out task floor (default: optbench_apple_heldout.DEFAULT_MIN_PASS)")
+    ap.add_argument("--apple-min-knowledge", type=float, default=None,
+                    help="OptBench-Apple held-out knowledge floor (default: optbench_apple_heldout.DEFAULT_MIN_KNOWLEDGE)")
     ap.add_argument("--out-dir", type=Path, required=True)
     args = ap.parse_args(argv)
-    if not args.private_manifest and not args.source:
-        ap.error("name --private-manifest FILE, or --source public "
-                 "for a public-tail dry-run")
+    if not args.private_manifest and not args.source and not args.apple_leg:
+        ap.error("name --private-manifest FILE, --source public for a "
+                 "public-tail dry-run, or --apple-leg")
 
-    tasks, task_meta = load_confirm_tasks(args)
     legs: dict[str, dict[str, Any]] = {}
+    if args.private_manifest or args.source:
+        tasks, task_meta = load_confirm_tasks(args)
+        cand_rows = run_optbench_leg(
+            tasks, args.candidate_endpoint, args.candidate_model,
+            args.out_dir / f"{args.candidate_model}-optbench.jsonl",
+            device=args.device, timing_iters=args.timing_iters,
+            turns=args.turns, max_tokens=args.max_tokens)
+        base_rows = run_optbench_leg(
+            tasks, args.baseline_endpoint, args.baseline_model,
+            args.out_dir / f"{args.baseline_model}-optbench.jsonl",
+            device=args.device, timing_iters=args.timing_iters,
+            turns=args.turns, max_tokens=args.max_tokens)
+        legs["optbench_v5"] = {
+            "decision": confirm_decision(
+                cand_rows, base_rows, "task_id",
+                expect_n=args.expect_n,
+                min_pass=args.min_pass, alpha=args.alpha),
+            "meta": task_meta,
+        }
 
-    cand_rows = run_optbench_leg(
-        tasks, args.candidate_endpoint, args.candidate_model,
-        args.out_dir / f"{args.candidate_model}-optbench.jsonl",
-        device=args.device, timing_iters=args.timing_iters,
-        turns=args.turns, max_tokens=args.max_tokens)
-    base_rows = run_optbench_leg(
-        tasks, args.baseline_endpoint, args.baseline_model,
-        args.out_dir / f"{args.baseline_model}-optbench.jsonl",
-        device=args.device, timing_iters=args.timing_iters,
-        turns=args.turns, max_tokens=args.max_tokens)
-    legs["optbench_v5"] = {
-        "decision": confirm_decision(
-            cand_rows, base_rows, "task_id",
-            expect_n=args.expect_n,
-            min_pass=args.min_pass, alpha=args.alpha),
-        "meta": task_meta,
-    }
+    if args.apple_leg:
+        legs["optbench_apple_heldout"] = run_apple_confirm_leg(
+            args.candidate_endpoint, args.candidate_model,
+            args.baseline_endpoint, args.baseline_model, args.out_dir,
+            alpha=args.alpha, min_pass=args.apple_min_pass,
+            min_knowledge=args.apple_min_knowledge)
 
     if args.general_battery:
         if not (args.judge_endpoint and args.judge_model):

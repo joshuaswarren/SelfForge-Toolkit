@@ -119,6 +119,38 @@ def test_plan_allocations_builds_uniform_and_ema_per_window():
     assert 0.0 < k2.t_star < 1.0 and -1.0 <= k2.cos_theta <= 1.0
 
 
+def test_plan_names_are_unique_even_when_decay_tags_collide():
+    # Regression: 0.95 and 1.0 both rounded to "ema10" at one decimal; a
+    # duplicated name made --materialize-winner export the wrong plan.
+    anchor, ckpts = _anchor_and_ckpts([0.0], [1.0], [1.1])
+    plans = sap.plan_allocations(ckpts, anchor, window_sizes=(2,),
+                                 ema_decays=(0.95, 1.0, 0.9, 0.9))
+    assert len(plans) == 5                          # 1 uniform + 4 EMA
+    assert len({p.name for p in plans}) == len(plans)
+    # the duplicate-decay plans share weights but not names
+    by_decay = [p for p in plans if p.extra.get("decay") == 0.9]
+    assert len(by_decay) == 2 and by_decay[0].name != by_decay[1].name
+
+
+def test_select_on_holdout_winner_index_identifies_the_winning_plan():
+    # The report must let a caller recover the exact winning plan by index,
+    # not by a name that could collide.
+    anchor, ckpts = _anchor_and_ckpts([0.0, 0.0], [1.0, 0.2], [1.0, -0.2])
+    plans = sap.plan_allocations(ckpts, anchor, window_sizes=(2,),
+                                 ema_decays=(0.5, 0.9))
+    report = sap.select_on_holdout(
+        plans, anchor, ckpts, _bowl_eval(torch.tensor([1.0, 0.0])),
+        primary=("holdout_bpb", "lower"))
+    assert report["decision"] == "PROMOTE"
+    winner_plan = plans[report["winner_index"]]
+    assert winner_plan.name == report["winner"]
+    # the indexed plan's materialization reproduces the winning metrics
+    sd = sap.materialize(winner_plan, anchor, ckpts)
+    remeasured = _bowl_eval(torch.tensor([1.0, 0.0]))(sd)
+    assert remeasured["holdout_bpb"] == pytest.approx(
+        report["winner_metrics"]["holdout_bpb"])
+
+
 def test_plan_allocations_enforces_density_floor_and_records_request():
     anchor, ckpts = _anchor_and_ckpts([0.0], [1.0], [1.1])
     plans = sap.plan_allocations(ckpts, anchor, density=0.10, merge="ties")

@@ -272,6 +272,16 @@ def plan_allocations(
         ema_window_weights(2, d)  # validates range
 
     plans: list[AllocationPlan] = []
+    used_names: set[str] = set()
+
+    def _name(base: str) -> str:
+        """Plan names must be unique: selection receipts key on them."""
+        name, i = base, 2
+        while name in used_names:
+            name, i = f"{base}#{i}", i + 1
+        used_names.add(name)
+        return name
+
     for k in sizes:
         window = tuple(names[-k:])
         cos_theta = mean_pairwise_cosine([all_deltas[c] for c in window])
@@ -286,11 +296,13 @@ def plan_allocations(
             "merge": merge,
         }
         plans.append(AllocationPlan(
-            name=f"uniform_{tag}", strategy="uniform",
+            name=_name(f"uniform_{tag}"), strategy="uniform",
             weights=tuple(uniform_weights(k)), **common))
         for d in decays:
+            # Percent-precision decay tag: two decays rounding alike at one
+            # decimal (0.95 and 1.0 both gave "ema10") must not share a name.
             plans.append(AllocationPlan(
-                name=f"ema{int(round(d * 10))}_{tag}", strategy="ema_window",
+                name=_name(f"ema{int(round(d * 100)):02d}_{tag}"), strategy="ema_window",
                 weights=tuple(ema_window_weights(k, d)),
                 extra={"decay": d}, **common))
     return plans
@@ -480,10 +492,11 @@ def select_on_holdout(
     }
 
     rows: list[dict[str, Any]] = []
-    best: dict[str, Any] | None = None
+    best_idx: int | None = None
+    best_val: float = 0.0
     p_name, p_dir = primary
-    for plan in plans:
-        row: dict[str, Any] = {"plan": plan.as_dict()}
+    for idx, plan in enumerate(plans):
+        row: dict[str, Any] = {"index": idx, "plan": plan.as_dict()}
         try:
             sd = materialize(plan, anchor, checkpoints)
             row["metrics"] = dict(eval_fn(sd))
@@ -495,14 +508,17 @@ def select_on_holdout(
         gate = row["gate"]
         if gate.get("eligible"):
             c_val = float(row["metrics"][p_name])
-            if best is None or (c_val > best["_p"] if p_dir == "higher" else c_val < best["_p"]):
-                best = {**row, "_p": c_val}
+            better = (c_val > best_val) if p_dir == "higher" else (c_val < best_val)
+            if best_idx is None or better:
+                best_idx, best_val = idx, c_val
         rows.append(row)
 
+    best = rows[best_idx] if best_idx is not None else None
     return {
         "schema": "soup-allocation/1",
         "decision": "PROMOTE" if best is not None else "HOLD",
         "winner": best["plan"]["name"] if best else None,
+        "winner_index": best_idx,
         "winner_plan": best["plan"] if best else None,
         "winner_metrics": best["metrics"] if best else None,
         "primary_metric": {"name": p_name, "direction": p_dir},
@@ -657,8 +673,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         report = select_on_holdout(
             plans, anchor, checkpoints, eval_fn,
             primary=primary, guards=guards, min_primary_gain=args.min_primary_gain)
-        if args.materialize_winner and report["winner_plan"]:
-            winner = next(p for p in plans if p.name == report["winner"])
+        if args.materialize_winner and report["winner_index"] is not None:
+            # Index into the same plans list the selection ran over — matching
+            # by name could export a different plan when names collide.
+            winner = plans[report["winner_index"]]
             _save_sd(materialize(winner, anchor, checkpoints), args.materialize_winner)
         if tmp is not None:
             tmp.cleanup()

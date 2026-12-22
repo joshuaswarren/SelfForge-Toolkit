@@ -7,7 +7,6 @@ classify/probe_row logic is covered on synthetic rows instead.
 """
 from __future__ import annotations
 
-import json
 import sys
 from pathlib import Path
 

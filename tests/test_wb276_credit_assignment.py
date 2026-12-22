@@ -208,7 +208,11 @@ def test_turn_default_gamma_is_090():
 def test_execution_centering_zero_mean():
     out = eg.center_batch_scores([1, -1, 1, -1])
     assert sum(out) == pytest.approx(0.0)
-    assert out == [0.5, -0.5, 0.5, -0.5]
+    # mean-centered (WB #276: rewards are relative, not absolute), NOT std-normalized:
+    # the group mean is 0, so each score maps to itself.
+    assert out == [1.0, -1.0, 1.0, -1.0]
+    out2 = eg.center_batch_scores([2, 0, 2, 0])  # a shifted group lands on the same relative rewards
+    assert out2 == [1.0, -1.0, 1.0, -1.0]
 
 
 def test_execution_centering_excludes_none_from_mean_and_zeros_it():

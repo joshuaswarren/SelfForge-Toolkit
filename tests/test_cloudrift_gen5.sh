@@ -43,8 +43,11 @@ case "$1 $2" in
     fi
     ;;
   "instance ssh")
-    # consume any stdin push; then obey STUB_SSH_MODE
-    cat >/dev/null 2>&1 || true
+    # consume any stdin push; capture the env-file push for assertions
+    case "$*" in
+      *"cat > /tmp/sf-env.sh"*) cat > "$RIFT_STATE.env" ;;
+      *)                        cat >/dev/null 2>&1 || true ;;
+    esac
     case "${STUB_SSH_MODE:-ok}" in
       hang) sleep 60 ;;
       fail) exit 1 ;;
@@ -56,6 +59,7 @@ esac
 exit 0
 STUB
 chmod +x "$T/bin/rift"
+cp "$T/bin/rift" "$T/bin/rift.full"  # test 9 swaps in a mini-stub; restore for later tests
 
 run() {
   RIFT_CALLS="$T/calls" RIFT_STATE="$T/state" PATH="$T/bin:$PATH" \
@@ -155,6 +159,29 @@ check "auto-detect picks gen5_rl.sh" $?
 grep -q 'RL_CMD=echo hi' "$T/det2"
 check "SF_EXTRA_CMD overrides auto-detect" $?
 cd - >/dev/null
+
+# 13. SF_REPLAY_SRC uploads the pool + forwards SF_REPLAY_POOL, so the vm
+# dataset stage takes the gen6 anchor path (the Gen-5 forgetting fix)
+cp "$T/bin/rift.full" "$T/bin/rift"
+mkdir -p "$T/pooldir" && echo '{"messages":[]}' > "$T/pooldir/pool.jsonl"
+: > "$T/calls"; rm -f "$T/state.env"
+SF_REPLAY_SRC="$T/pooldir/pool.jsonl" run --image img://cuda --stages dataset \
+  --out "$T/out2" >/dev/null 2>&1
+check "replay-src run exits 0" $?
+grep -q 'SF_REPLAY_POOL=/root/replay-pool-in/pool.jsonl' "$T/state.env"
+check "SF_REPLAY_POOL forwarded to vm env" $?
+grep -q 'replay-pool-in' "$T/calls"
+check "replay pool upload ran" $?
+grep -q 'gen6_dataset.py' scripts/cloudrift_vm_run.sh \
+  && grep -q 'SF_REPLAY_FRAC:-0.30' scripts/cloudrift_vm_run.sh
+check "vm dataset stage has gen6 anchor path" $?
+
+# 14. no SF_REPLAY_* -> legacy gen5 path, no pool in the vm env
+: > "$T/calls"; rm -f "$T/state.env"
+run --image img://cuda --stages dataset --out "$T/out3" >/dev/null 2>&1
+check "no-replay run exits 0" $?
+grep -q 'SF_REPLAY_POOL' "$T/state.env" 2>/dev/null && rc=1 || rc=0
+check "no pool forwarded without SF_REPLAY_*" $?
 
 if [ "$fails" -gt 0 ]; then echo "$fails FAILURES"; exit 1; fi
 echo "all checks passed"

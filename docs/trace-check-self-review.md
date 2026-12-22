@@ -37,6 +37,11 @@ python3 scripts/trace_check.py --junit report.xml
 | `duplicate_id` | two requirements share an ID |
 | `malformed` | a missing document, a damaged table row, or no table at all |
 
+A requirement may have several verify rows, one per criterion. All of them must pass.
+
+Only visible tables with an `ID` column are read. A table inside a code fence or an HTML comment
+is an example, not a requirement, and a list item is not a requirement either.
+
 Without `--junit`, the verdict column is only the author's statement. With it, a skipped, failed or
 absent test overrules the column. The tool cannot tell whether a JUnit report is from the current
 revision, so produce it in the same job.

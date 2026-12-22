@@ -14,11 +14,14 @@ tables carry it, matched by column name (extra columns are ignored):
   Verdict  exactly ``pass``
 
 The gate fails on a requirement without a verify row, a verify row without a
-requirement, a duplicate ID, a row that is not a pass, and a test or commit
-that does not resolve. A document it cannot parse is a failure, not an empty
-result. The verdict column is the author's own statement; ``--junit REPORT``
-also requires each named test to have run and passed in that pytest report, so
-a skipped or absent test cannot count.
+requirement, a duplicate requirement ID, a row that is not a pass, and a test
+or commit that does not resolve. One requirement may have several verify rows,
+one per criterion; all of them must pass. A document it cannot parse is a
+failure, not an empty result.
+
+The verdict column is the author's own statement; ``--junit REPORT`` also
+requires each named test to have run and passed in that pytest report, so a
+skipped or absent test cannot count.
 
     python3 scripts/trace_check.py --root .
     python3 -m pytest --junitxml=report.xml && \\

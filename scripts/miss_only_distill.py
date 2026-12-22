@@ -24,7 +24,7 @@ Row shape::
     {"task_id": str,
      "student": <program>,
      "teachers": [{"teacher": <id>, "program": <program>}, ...],
-     "inputs": <opaque, passed through to execute>,
+     "inputs": <opaque; every execution gets its own deep copy>,
      "expected": <output, optional>}
 
 Returns ``distill_verdict(...)``:
@@ -37,6 +37,7 @@ Returns ``distill_verdict(...)``:
 from __future__ import annotations
 
 import argparse
+import copy
 import sys
 from collections import Counter
 from typing import Any, Callable, Iterable, Mapping
@@ -63,6 +64,7 @@ def _blank(value: Any) -> bool:
 
 
 def _run(execute: Callable, program: Any, inputs: Any) -> tuple[bool, Any]:
+    inputs = copy.deepcopy(inputs)  # a program may mutate its inputs in place
     try:
         out = execute(program, inputs)
     except Exception:

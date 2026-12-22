@@ -154,6 +154,22 @@ def test_unordered_outputs_agree_in_any_order(one, other):
     assert v["keep"] is True
 
 
+def test_each_program_gets_its_own_inputs():
+    """A program that mutates its input must not change what others see."""
+    def run(program, inputs):
+        if program == "mutate":
+            inputs["xs"].append(9)
+        return list(inputs["xs"])
+    row = {"student": "read", "inputs": {"xs": [1]},
+           "teachers": [{"teacher": "a", "program": "mutate"},
+                        {"teacher": "b", "program": "read"}]}
+    assert md.distill_verdict(row, run)["reason"] == "no_teacher_consensus"
+    assert row["inputs"] == {"xs": [1]}
+    row["teachers"][1]["program"] = "mutate"
+    v = md.distill_verdict(row, run)
+    assert v["keep"] is True and v["output"] == [1, 9]
+
+
 def test_split_consensus_dropped():
     row = _row(teachers=[{"teacher": "a", "program": "x * 2"},
                          {"teacher": "b", "program": "x * 3"}],

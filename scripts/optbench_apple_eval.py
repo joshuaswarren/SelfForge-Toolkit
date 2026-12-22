@@ -38,6 +38,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import os
 import re
 import sys
 import time
@@ -202,6 +203,7 @@ def load_public_tasks(source: str | Path) -> list[v5.TaskApple]:
 def chat_with_usage(
     endpoint: str, model: str, messages: list[dict[str, str]],
     max_tokens: int = 8192,
+    api_key: str = "",
 ) -> tuple[str, ta.TokenSample, float]:
     """OpenAI chat returning (text, TokenSample, gen_s)."""
     body = json.dumps({
@@ -210,10 +212,13 @@ def chat_with_usage(
         "temperature": 0,
         "max_tokens": max_tokens,
     }).encode()
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     req = urllib.request.Request(
         endpoint.rstrip("/") + "/chat/completions",
         data=body,
-        headers={"Content-Type": "application/json"},
+        headers=headers,
     )
     t0 = time.monotonic()
     with urllib.request.urlopen(req, timeout=1800) as r:
@@ -377,6 +382,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--device", default="mps")
     ap.add_argument("--timing-iters", type=int, default=16,
                     help="ABBA timing iterations per task (0 = parity only)")
+    ap.add_argument("--api-key", default=os.environ.get("OPTBENCH_API_KEY", ""),
+                    help="Bearer token for authenticated endpoints "
+                    "(or set OPTBENCH_API_KEY)")
     args = ap.parse_args(argv)
 
     tasks = load_public_tasks(args.source)
@@ -389,7 +397,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         tasks = tasks[: args.tasks]
 
     def chat_fn(messages, max_tokens):
-        return chat_with_usage(args.endpoint, args.model, messages, max_tokens)
+        return chat_with_usage(args.endpoint, args.model, messages,
+                               max_tokens, api_key=args.api_key)
 
     def verify_fn(src, task):
         return v5.verify_apple_pair(

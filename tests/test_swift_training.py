@@ -110,7 +110,12 @@ def test_real_qwen4_step_updates_only_experts_and_attention_adapters():
     torch.manual_seed(266)
     model = tiny_model()
     policy = swift.attach_qwen4(model, rank=4)
-    trainer = swift.SwiftTrainer(policy)
+    # One step at the default rates (2e-5, 5e-6) moves the logits by less than float32
+    # resolves, so the base_kl read below is rounding noise there (CI saw about -1e-8).
+    # AdamW's first step moves each adapter weight by about the learning rate, so 1000x
+    # the rates lift that KL about 1e6x, clear of the floor: the read below is then drift,
+    # not rounding.
+    trainer = swift.SwiftTrainer(policy, mlp_lr=2e-2, attention_lr=5e-3)
     assert trainer.optimizer.param_groups[0]["lr"] > trainer.optimizer.param_groups[1]["lr"] > 0
     before = {name: p.detach().clone() for name, p in policy.named_parameters()}
     assert not trainer.step(TASK, [WRONG], verify)["updated"]
@@ -124,7 +129,9 @@ def test_real_qwen4_step_updates_only_experts_and_attention_adapters():
     assert policy.training
     assert first["base_kl"] == pytest.approx(0, abs=1e-6)
     second = trainer.step(TASK, [SHORT, LONG], verify)
-    assert second["base_kl"] > 0
+    # The float32 readout moves about +-1e-7 with no drift at all, so 1e-6 is above
+    # rounding and below what one of these steps produces.
+    assert second["base_kl"] > 1e-6
     changed = {n for n, p in policy.named_parameters() if not torch.equal(p, before[n])}
     assert all(".lora_" in n and ".gate." not in n for n in changed)
     for kind in (".mlp.experts.", ".mlp.shared_expert.", ".self_attn.", ".linear_attn."):

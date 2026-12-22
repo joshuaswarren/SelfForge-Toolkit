@@ -188,6 +188,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.names and len(args.names) != len(args.traces):
         raise SystemExit("--names must match --traces count")
     names = args.names or [p.stem for p in args.traces]
+    if len(set(names)) != len(names):
+        raise SystemExit("run names must be unique; pass --names")
 
     rows: list[dict[str, Any]] = []
     skipped_no_trace = 0

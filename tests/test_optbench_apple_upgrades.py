@@ -384,3 +384,19 @@ def test_eval_main_completion_cap_zero_uncaps(tmp_path, monkeypatch):
                     "--completion-cap", "0",
                     "--tasks", "1", "--timing-iters", "0"]) == 0
     assert seen == [8192]
+
+
+def test_harvest_main_rejects_duplicate_basename_runs(tmp_path):
+    """35b/trace.jsonl + 30b/trace.jsonl with no --names would alias both
+    runs to 'trace' and fabricate a unique_winner; refuse instead."""
+    da, db = tmp_path / "35b", tmp_path / "30b"
+    da.mkdir()
+    db.mkdir()
+    pa, pb = da / "trace.jsonl", db / "trace.jsonl"
+    pa.write_text(json.dumps(_trace_row("oa-pub-040", "a", True)) + "\n")
+    pb.write_text(json.dumps(_trace_row("oa-pub-040", "b", False,
+                                        body=LOSE_BODY, verdict="fail")) + "\n")
+    import pytest
+    with pytest.raises(SystemExit, match="run names must be unique"):
+        hv.main(["--traces", str(pa), str(pb),
+                 "--out", str(tmp_path / "gen8.jsonl")])

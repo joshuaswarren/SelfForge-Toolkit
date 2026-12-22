@@ -306,7 +306,13 @@ def run_task_eval(
         gen_s_total += gen_s
         any_est = any_est or sample.estimated
         src = extract_candidate_source(body)
-        verdict = dict(verify_fn(src, task))
+        try:
+            verdict = dict(verify_fn(src, task))
+        except Exception as exc:  # noqa: BLE001
+            # A candidate kernel can fault the device backend (e.g. corrupt
+            # MPS tensor state) — that is a failed task, not a dead run.
+            verdict = {"verdict": "fail",
+                       "reason": f"verify error: {type(exc).__name__}: {exc}"}
         if verdict.get("verdict") == "pass":
             break
         if turn + 1 < turns:

@@ -5,6 +5,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 import optbench_v5 as v5  # noqa: E402
@@ -91,6 +93,82 @@ def test_eval_receipt_rows_normalize():
     recs, counts = rg.graft([row], TASKS)
     assert counts["grafted"] == 1 and counts["receipt_provenance"] == 1
     assert recs[0]["variant"] == 2
+
+
+def test_recovery_rl_prefills_flagged_crime_scene_before_decision():
+    grafted = rg.graft([_neg_trace(PUB.task_id)], TASKS)[0][0]
+    rec = rg.cut_recovery_record(grafted)
+    assert rec["schema"] == "gen8-rte-recovery-rl/1"
+    assert [m["role"] for m in rec["messages"]] == ["user", "assistant", "user"]
+    assert rec["recovery"]["prefilled"] is True
+    assert rec["recovery"]["flagged"] is True
+    assert rec["recovery"]["obstacle_injected"] is True
+    assert rec["recovery"]["decision_point"] == 3
+    assert PUB.bench_impl not in json.dumps(rec)
+
+
+def test_recovery_rl_refuses_heldout_eval_rows():
+    row = {
+        "schema": "optbench-v5-eval/1", "task_id": "v5-hld-001",
+        "family": "heldout", "tier": PUB.tier, "variant": 0,
+        "verdict": "fail", "reason": "uniform: non-tensor output",
+    }
+    records, counts = rg.recovery_rl([row], TASKS)
+    assert records == []
+    assert counts["skipped_heldout"] == 1 and counts["rl_cut"] == 0
+
+
+def test_recovery_rl_rejects_an_uncut_or_malformed_record():
+    with pytest.raises(ValueError, match="four-turn"):
+        rg.cut_recovery_record({"schema": rg.SCHEMA, "messages": []})
+
+
+def test_confirmed_env_failures_quarantine_with_cot_hidden():
+    secret = "private chain of thought must never be exported"
+    findings = [
+        {"env_id": "env-b", "failure_type": "shortcut", "confirmed": True,
+         "evidence_ref": "sha256:shortcut", "cot": secret},
+        {"env_id": "env-a", "failure_type": "reward_hacking", "confirmed": False},
+        {"env_id": "env-b", "failure_type": "reward_hacking", "confirmed": True,
+         "evidence_ref": "sha256:hack", "reasoning": secret},
+    ]
+    records, counts = rg.quarantine_environments(findings)
+    assert counts == {"confirmed_failures": 2, "quarantined_environments": 1,
+                      "skipped_unconfirmed": 1}
+    assert len(records) == 1
+    rec = records[0]
+    assert rec["env_id"] == "env-b" and rec["quarantined"] is True
+    assert rec["cot_hidden"] is True
+    assert rec["reasons"] == ["reward_hacking", "shortcut"]
+    assert rec["evidence_refs"] == ["sha256:hack", "sha256:shortcut"]
+    assert secret not in json.dumps(rec)
+
+
+def test_unconfirmed_env_finding_does_not_quarantine():
+    records, counts = rg.quarantine_environments([
+        {"env_id": "env-a", "failure_type": "shortcut", "confirmed": False},
+    ])
+    assert records == [] and counts["quarantined_environments"] == 0
+
+
+def test_rl_cut_and_quarantine_cli_modes(tmp_path):
+    traces = tmp_path / "neg.jsonl"
+    traces.write_text(json.dumps(_neg_trace(PUB.task_id)) + "\n")
+    rl_out = tmp_path / "recovery.jsonl"
+    assert rg.main(["--traces", str(traces), "--out", str(rl_out), "--rl-cut"]) == 0
+    rl = json.loads(rl_out.read_text())
+    assert rl["schema"] == rg.RL_SCHEMA and len(rl["messages"]) == 3
+
+    audits = tmp_path / "audits.jsonl"
+    audits.write_text(json.dumps({
+        "env_id": "env-a", "failure_type": "reward_hacking", "confirmed": True,
+        "evidence_ref": "receipt-7", "cot": "private reasoning text",
+    }) + "\n")
+    quarantine = tmp_path / "quarantine.jsonl"
+    assert rg.main(["--env-audits", str(audits), "--quarantine-out", str(quarantine)]) == 0
+    rec = json.loads(quarantine.read_text())
+    assert rec["quarantined"] is True and rec["cot_hidden"] is True
+    assert "private reasoning text" not in json.dumps(rec)
 
 
 def test_cli_end_to_end(tmp_path):

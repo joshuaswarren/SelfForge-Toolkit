@@ -164,6 +164,59 @@ promotes only when its held-out score strictly beats the base's on the
 same split, with zero safety/format regressions — the same gate
 SelfForge-35B ships under.
 
+## Experimental BF16 checkpoint deltas
+
+`scripts/bf16_delta.py` losslessly encodes raw, little-endian BF16 tensor bytes
+against a frozen base with the same length and tensor layout. It does not parse
+safetensors, optimizer state, or checkpoint manifests, or update a running server.
+Extract matching BF16 tensors first; retain their names, shapes, and dtype in the
+caller's manifest. Inputs must not change during compression or restoration.
+NumPy is the codec's only non-standard-library dependency.
+
+```bash
+python3 scripts/bf16_delta.py compress --base base.bf16 --input next.bf16 --out delta.bin
+python3 scripts/bf16_delta.py restore --base base.bf16 --input delta.bin --out restored.bf16
+python3 -m pytest -q tests/test_bf16_delta.py
+python3 scripts/bench_bf16_delta.py --words 1048576 --repeats 5
+python3 scripts/bench_bf16_delta.py --base base.bf16 --target next.bf16
+```
+
+The CLI memory-maps inputs, processes bounded blocks, and publishes a temporary
+output only after validation. Existing outputs are never replaced. Buffer APIs
+are `compress_delta` and `restore_delta`; streaming APIs are `iter_compressed`
+and `iter_restored`. Restored chunks are provisional: exhaust the iterator and
+verify its final digest before publishing or applying any weights.
+
+Format v1 starts with little-endian `<8sQHI32s32s`: magic `SFBF16D1`, word count,
+stripe count, block word count, base SHA-256, and target SHA-256. Each block
+(default 65,536 words) has round-robin stripes (default 32), each prefixed by a
+little-endian uint32 payload length. A word maps to `(~w & 0xffff)` if negative,
+otherwise `w ^ 0x8000`. Target-minus-base ordered-word deltas are signed integers,
+not floating-point subtraction; inversion preserves signed zero and NaN payloads.
+Nonzero deltas use ZigZag (`2*d` for positive, `-2*d-1` for negative), then unsigned
+LEB128. Token zero introduces a positive zero-run length in unsigned LEB128.
+The decoder rejects invalid lengths, noncanonical varints, out-of-range results,
+wrong bases, trailing data, and target hash mismatches. Digests detect accidental
+mismatches; they are not authentication. No reference implementation was copied.
+
+**Not a fast-sync default.** The [committed synthetic benchmark](docs/bf16-delta-benchmark.json)
+uses 1,048,576 words, seed 19, and ten warmed restore samples per method in
+palindromic order on x86_64. For the synthetic 25%-updated SFT case:
+
+| Method | Raw/payload ratio | Restore MiB/s |
+|---|---:|---:|
+| Raw BF16 copy | 1.00 | 11,902.1 |
+| XOR + zstd level 3 | 5.18 | 454.5 |
+| ord16 + striped zero-run | 3.18 | 11.5 |
+
+This prototype loses to XOR+zstd on both measures in that case. Codec timing
+includes base/target digest validation; baseline digests are checked after timing.
+All payload bytes, including the codec header, count toward the ratio. Raw and
+XOR baselines carry no identity metadata. The benchmark uses installed `libzstd`
+in-process, excludes disk/network costs, and records uncontrolled host load and
+all samples. No real RLVR/SFT checkpoints, GPU training, or end-to-end serving
+speedup have been measured. Nothing enables this codec in a training/sync path.
+
 ## CloudRift launcher (Gen-5 35B)
 
 `scripts/cloudrift_gen5.sh` rents a CloudRift GPU VM (auto-picks 2x

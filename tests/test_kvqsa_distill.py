@@ -1,19 +1,31 @@
 """KVQSA routing-head distillation: shapes, causal masking, annealing, mass@k."""
+import math
 import sys
 from pathlib import Path
 
+import pytest
 import torch
 
 sys.path.insert(0, str(Path(__file__).absolute().parents[1] / "scripts"))
 from kvqsa_distill import (
+    KVBridge,
+    KVBridgeConfig,
+    KVBridgeDoc,
     KVQSAConfig,
+    LayerKVBridge,
     QSARoutingHead,
     block_pool,
     causal_block_mask,
+    distill_kv_bridge,
+    distill_kv_bridges,
     distill_layer,
+    forward_kl_loss,
+    kv_bridge_loss,
     layer_kl_loss,
     lr_at,
     mass_at_topk,
+    normalized_mse,
+    row_cosine_mean,
     select_distill_layers,
 )
 
@@ -162,3 +174,142 @@ def test_distill_respects_topk_index_bounds():
     idx = head.topk_blocks(x, 4)
     assert idx.shape == (10, 3)  # min(4, n_blk=3)
     assert (idx >= 0).all() and (idx < 3).all()
+
+
+# --- KV bridge (Halo winner transfer #5) --------------------------------
+
+
+def _bridge_cfg(**kw):
+    base = dict(d_in=16, d_out=8, rank=4)
+    base.update(kw)
+    return KVBridgeConfig(**base)
+
+
+def _bridge_docs(cfg, n_docs, t_len, vocab, seed=0):
+    """Synthetic task: draft K/V are low-rank linear maps of verifier K/V."""
+    g = torch.Generator().manual_seed(seed)
+    r = min(cfg.rank, 3)
+    w_k = torch.randn(cfg.d_in, r, generator=g) @ torch.randn(r, cfg.d_out, generator=g) / math.sqrt(cfg.d_in)
+    w_v = torch.randn(cfg.d_in, r, generator=g) @ torch.randn(r, cfg.d_out, generator=g) / math.sqrt(cfg.d_in)
+    w_out = torch.randn(cfg.d_out, vocab, generator=g) / math.sqrt(vocab)
+    docs, held = [], []
+    for i in range(n_docs * 2):
+        k_ver = torch.randn(t_len, cfg.d_in, generator=g)
+        v_ver = torch.randn(t_len, cfg.d_in, generator=g)
+        k_draft = k_ver @ w_k
+        v_draft = v_ver @ w_v
+        doc = KVBridgeDoc(
+            k_ver=k_ver,
+            v_ver=v_ver,
+            k_draft=k_draft,
+            v_draft=v_draft,
+            p_target=torch.softmax(k_draft @ w_out, dim=-1),
+            draft_input=k_ver,
+        )
+        (docs if i < n_docs else held).append(doc)
+
+    def fwd(k_hat, v_hat, doc):
+        return k_hat @ w_out  # frozen draft readout
+
+    return docs, held, fwd, w_out
+
+
+def test_kv_bridge_shapes_and_rank_cap():
+    cfg = _bridge_cfg()
+    b = KVBridge(cfg)
+    x = torch.randn(10, cfg.d_in)
+    assert b(x).shape == (10, cfg.d_out)
+    assert b.effective_matrix().shape == (cfg.d_out, cfg.d_in)
+    assert b.effective_rank() <= cfg.rank
+
+
+def test_layer_kv_bridge_splits_k_and_v():
+    cfg = _bridge_cfg()
+    lb = LayerKVBridge(cfg)
+    k_hat, v_hat = lb(torch.randn(9, cfg.d_in), torch.randn(9, cfg.d_in))
+    assert k_hat.shape == v_hat.shape == (9, cfg.d_out)
+    assert lb.k.down.weight.data_ptr() != lb.v.down.weight.data_ptr()
+
+
+def test_normalized_mse_is_scale_free_not_sign_free():
+    t = torch.randn(7, 8)
+    assert normalized_mse(5 * t, t) < 1e-10
+    assert normalized_mse(-t, t) > 0.4
+    assert normalized_mse(t, t) == 0
+
+
+def test_row_cosine_mean():
+    t = torch.randn(6, 4)
+    assert row_cosine_mean(3 * t, t) == pytest.approx(1.0)
+    assert row_cosine_mean(-t, t) == pytest.approx(-1.0)
+
+
+def test_forward_kl_zero_at_teacher_logits():
+    z = torch.randn(9, 5)
+    p = torch.softmax(z, dim=-1)
+    assert float(forward_kl_loss(p, z)) < 1e-5
+
+
+def test_forward_kl_mask_restricts_rows():
+    z = torch.randn(4, 6)
+    p = torch.softmax(torch.randn(4, 6), dim=-1)
+    log_q = torch.log_softmax(z, dim=-1)
+    rows = (p * (torch.log(p.clamp_min(1e-12)) - log_q)).sum(dim=-1)
+    masked = forward_kl_loss(p, z, mask=torch.tensor([1.0, 1.0, 0.0, 0.0]))
+    assert torch.isclose(masked, rows[:2].mean())
+    assert torch.isclose(forward_kl_loss(p, z), rows.mean())
+
+
+def test_kv_bridge_loss_combines_terms():
+    cfg = _bridge_cfg()
+    docs, _, fwd, _ = _bridge_docs(cfg, 1, 8, 6)
+    doc = docs[0]
+    bridge = LayerKVBridge(cfg)
+    k_hat, v_hat = bridge(doc.k_ver, doc.v_ver)
+    total, stats = kv_bridge_loss(k_hat, v_hat, doc, fwd(k_hat, v_hat, doc), cfg)
+    assert stats["loss"] == pytest.approx(stats["kl"] + stats["kv_mse"])
+    assert torch.isclose(total, torch.tensor(stats["loss"]))
+    assert stats["kl"] >= 0 and stats["kv_mse"] >= 0
+
+
+def test_distill_kv_bridge_recovers_map_and_frees_trunk():
+    torch.manual_seed(0)
+    cfg = _bridge_cfg(total_steps=2000, warmup_steps=50, lr=8e-3)
+    docs, held, _, w_out = _bridge_docs(cfg, 4, 16, 10)
+    w_out = w_out.clone().requires_grad_()  # frozen trunk stand-in
+
+    def fwd(k_hat, v_hat, doc):
+        return k_hat @ w_out
+
+    w_out_snapshot = w_out.detach().clone()
+    bridge = LayerKVBridge(cfg)
+    rep = distill_kv_bridge(2, 36, bridge, docs, draft_forward=fwd, held_out=held, cfg=cfg)
+    assert rep.draft_layer == 2 and rep.tap_layer == 36
+    assert rep.cos_k > 0.95 and rep.cos_v > 0.95
+    assert rep.passed
+    assert rep.loss_trace[-1] < rep.loss_trace[0]
+    assert torch.equal(w_out_snapshot, w_out.detach())  # trunk never stepped
+
+
+def test_distill_kv_bridges_bank_state_dicts():
+    cfg = _bridge_cfg(total_steps=60, warmup_steps=5)
+    docs, _, fwd, _ = _bridge_docs(cfg, 1, 8, 6)
+    captures = {(0, 4): docs, (1, 20): docs}
+    heads, reports = distill_kv_bridges(
+        [(0, 4), (1, 20)], captures, cfg,
+        draft_forwards={(0, 4): fwd, (1, 20): fwd},
+    )
+    assert set(heads) == {(0, 4), (1, 20)}
+    assert len(reports) == 2
+    assert "k.down.weight" in heads[(0, 4)]
+    assert heads[(0, 4)]["k.down.weight"].shape == (4, 16)
+
+
+def test_distill_kv_bridges_single_forward_for_all_pairs():
+    cfg = _bridge_cfg(total_steps=30, warmup_steps=5)
+    docs, _, fwd, _ = _bridge_docs(cfg, 1, 8, 6)
+    heads, reports = distill_kv_bridges(
+        [(0, 4)], {(0, 4): docs}, cfg, draft_forwards=fwd
+    )
+    assert len(reports) == 1 and reports[0].tap_layer == 4
+    assert (0, 4) in heads

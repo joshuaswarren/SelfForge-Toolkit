@@ -8,7 +8,8 @@ A distillation example earns its place only when BOTH hold:
      Distilling what the student already solves teaches nothing and
      imports teacher style drift for free.
   2. **Multi-teacher execution-verified consensus** — at least ``quorum``
-     (default 2) distinct teachers each produce a trace that EXECUTES
+     (default 2) DISTINCT teachers (counted by teacher id, so the same
+     teacher listed twice is one vote) each produce a trace that EXECUTES
      successfully, and their outputs agree (the modal verified output).
      A single confident teacher error never enters the corpus; when an
      ``expected`` output is pinned in the row, the consensus must match it.
@@ -92,7 +93,12 @@ def distill_verdict(
             verified.append((tid, t.get("program"), out))
         else:
             failed += 1
-    counts = Counter(_canon(o) for _, _, o in verified)
+    # Quorum is over DISTINCT teachers (one teacher sampled twice is one
+    # vote), so count unique teacher ids per output, never rows.
+    voters: dict[Any, set] = {}
+    for tid, _, o in verified:
+        voters.setdefault(_canon(o), set()).add(tid)
+    counts = Counter({k: len(v) for k, v in voters.items()})
     if not counts or counts.most_common(1)[0][1] < quorum:
         return {"keep": False, "reason": "no_teacher_consensus",
                 "teacher": None, "program": None, "output": None,
@@ -102,6 +108,10 @@ def distill_verdict(
     winner_key = counts.most_common(1)[0][0]
     winners = [(tid, prog, o) for tid, prog, o in verified
                if _canon(o) == winner_key]
+    # One trace per distinct teacher, so a duplicate row cannot be the
+    # "shortest agreeing trace" twice or inflate the agreeing count.
+    seen_ids: set = set()
+    winners = [w for w in winners if not (w[0] in seen_ids or seen_ids.add(w[0]))]
     output = winners[0][2]
     if has_expected and _canon(output) != _canon(expected):
         return {"keep": False, "reason": "consensus_neq_expected",

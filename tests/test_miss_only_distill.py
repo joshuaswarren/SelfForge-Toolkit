@@ -56,6 +56,43 @@ def test_no_consensus_dropped():
     assert v["keep"] is False and v["reason"] == "no_teacher_consensus"
 
 
+def test_one_teacher_duplicated_does_not_reach_quorum():
+    # Regression: quorum is over DISTINCT teachers. A single wrong teacher
+    # listed twice used to satisfy quorum=2 and be distilled into the student.
+    row = _row(teachers=[{"teacher": "a", "program": "x * 3"},
+                         {"teacher": "a", "program": "x * 3"}])
+    row.pop("expected")
+    v = md.distill_verdict(row, execute)
+    assert v["keep"] is False and v["reason"] == "no_teacher_consensus"
+    assert v["output"] is None and v["receipt"]["verified"] == 2
+
+
+def test_two_distinct_teachers_still_reach_quorum():
+    # The fix must not break the normal path: two different teachers agree.
+    row = _row(teachers=[{"teacher": "a", "program": "x * 2"},
+                         {"teacher": "b", "program": "x + x"}])
+    v = md.distill_verdict(row, execute)
+    assert v["keep"] is True and v["receipt"]["agreeing"] == 2
+
+
+def test_duplicate_rows_do_not_inflate_agreeing():
+    row = _row(teachers=[{"teacher": "a", "program": "x * 2"},
+                         {"teacher": "a", "program": "x + x"},
+                         {"teacher": "b", "program": "x + x"},
+                         {"teacher": "b", "program": "x * 2"}])
+    v = md.distill_verdict(row, execute)
+    assert v["keep"] is True
+    assert v["receipt"]["agreeing"] == 2, "4 rows but only 2 distinct teachers"
+
+
+def test_quorum_of_three_needs_three_distinct_teachers():
+    row = _row(teachers=[{"teacher": "a", "program": "x * 2"},
+                         {"teacher": "a", "program": "x * 2"},
+                         {"teacher": "b", "program": "x + x"}])
+    v = md.distill_verdict(row, execute, quorum=3)
+    assert v["keep"] is False and v["reason"] == "no_teacher_consensus"
+
+
 def test_split_consensus_dropped():
     row = _row(teachers=[{"teacher": "a", "program": "x * 2"},
                          {"teacher": "b", "program": "x * 3"}],

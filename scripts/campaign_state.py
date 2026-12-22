@@ -199,14 +199,20 @@ def fingerprint(hypothesis: str) -> str:
 
 
 def add_deadend(root: Path, cid: str, hypothesis: str, falsified_by: str,
-                evidence: str | None = None, memory: Path | None = None) -> dict[str, Any]:
+                evidence: str | None = None, memory: Path | None = None,
+                closure: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """`closure` is the measured or physical proof that self_review.py validates;
+    a proof that differs from the recorded one is a new row, not a duplicate."""
     fp = fingerprint(hypothesis)
     for row in _jsonl_rows(deadends_path(root)):
-        if row["fingerprint"] == fp and row["campaign"] == cid:
+        if row["fingerprint"] == fp and row["campaign"] == cid \
+                and closure in (None, row.get("closure")):
             return {**row, "duplicate": True}
     row = {"id": f"de_{fp}", "ts": _now(), "campaign": cid, "fingerprint": fp,
            "hypothesis": hypothesis, "falsified_by": falsified_by,
            "evidence": evidence, "kind": "dead_end"}
+    if closure is not None:
+        row["closure"] = dict(closure)
     _jsonl_append(deadends_path(root), row)
     emit_memory(root, "dead_end", cid,
                 f"falsified: {hypothesis} ({falsified_by})", row, memory)

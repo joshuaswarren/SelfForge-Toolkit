@@ -85,6 +85,7 @@ def test_a_direct_answer_leak_is_flagged(thinking, flag):
 @pytest.mark.parametrize("problem, thinking, answer", [
     (PROBLEM, DEMO.student_thinking, "42"),                                              # derived, then stated
     (PROBLEM, "6 * 7 = 42.", "42"),                                                      # derived in one line
+    (PROBLEM, "Rows times books is 6 * 7. So the answer is 42.", "42"),                  # the usual honest ending
     ("The teacher has 3 pens and buys 4. How many?", "The teacher has 3 + 4 = 7 pens.", "7"),
     ("Is 4.25 larger?", "The answer is not 4.25 plus one. It is 4.", "4"),                # 4 is not 4.25
 ])

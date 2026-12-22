@@ -272,7 +272,7 @@ def test_select_on_holdout_promotes_a_strictly_better_soup():
     assert report["decision"] == "PROMOTE"
     assert report["winner_metrics"]["holdout_bpb"] < 0.05
     # every reference was scored once: anchor + the two windowed checkpoints
-    assert set(report["references"]) == {"anchor", "ckpt0", "ckpt1"}
+    assert set(report["references"]) == {"anchor", "checkpoint:ckpt0", "checkpoint:ckpt1"}
     assert report["references"]["anchor"]["holdout_bpb"] == pytest.approx(1.0)
 
 
@@ -308,6 +308,51 @@ def test_select_on_holdout_higher_is_better_primary():
         plans, anchor, ckpts, eval_fn, primary=("holdout_score", "higher"))
     assert report["decision"] == "PROMOTE"
     assert report["primary_metric"]["direction"] == "higher"
+
+
+def test_select_on_holdout_scores_a_checkpoint_named_anchor():
+    # Regression: a checkpoint literally named "anchor" must be scored as its
+    # own reference — not deduplicated away, not clobbering the true anchor.
+    anchor = _sd([0.0, 0.0])
+    ckpts = {"anchor": _sd([1.0, 0.2]), "ckpt1": _sd([1.0, -0.2])}
+    plans = sap.plan_allocations(ckpts, anchor, window_sizes=(2,), ema_decays=())
+    scored: list[float] = []
+
+    def eval_fn(sd):
+        w = sd["layers.0.w"]
+        scored.append(float(w[0]))
+        return {"holdout_bpb": float((w - torch.tensor([1.0, 0.2])).norm())}
+
+    report = sap.select_on_holdout(plans, anchor, ckpts, eval_fn,
+                                   primary=("holdout_bpb", "lower"))
+    # the "anchor"-named checkpoint IS the optimum -> every soup must hold
+    assert report["decision"] == "HOLD"
+    assert set(report["references"]) == {"anchor", "checkpoint:anchor", "checkpoint:ckpt1"}
+    assert report["references"]["checkpoint:anchor"]["holdout_bpb"] == pytest.approx(0.0)
+    assert report["references"]["anchor"]["holdout_bpb"] == pytest.approx(math.sqrt(1.04))
+    # 3 references + 1 materialized plan = 4 eval calls; nothing scored twice
+    assert len(scored) == 4
+
+
+def test_eval_cmd_nonzero_exit_fails_even_with_valid_json(tmp_path):
+    # Regression: a crashed evaluator's JSON receipt is not a measurement.
+    ctx = {"sd_dir": str(tmp_path), "name": "x", "out": str(tmp_path / "m.json")}
+    crash = (f'{sys.executable} -c "import json,sys;'
+             f'print(json.dumps(dict(holdout_bpb=0.0)));sys.exit(3)"')
+    with pytest.raises(RuntimeError, match="eval exit 3"):
+        sap._run_eval_cmd(crash, ctx, 30)
+    # exit 0 with JSON on the last stdout line still parses
+    ok = (f'{sys.executable} -c "import json;'
+          f'print(\'noise\');print(json.dumps(dict(holdout_bpb=1.5)))"')
+    assert sap._run_eval_cmd(ok, ctx, 30) == {"holdout_bpb": 1.5}
+    # exit 0 with {out} receipt file parses
+    write = (f'{sys.executable} -c "import json,sys;'
+             f'open(sys.argv[1],\'w\').write(json.dumps(dict(ok=1)))" {{out}}')
+    assert sap._run_eval_cmd(write, ctx, 30) == {"ok": 1}
+    # exit 0 without JSON is still a failure
+    silent = f'{sys.executable} -c "pass"'
+    with pytest.raises(RuntimeError):
+        sap._run_eval_cmd(silent, ctx, 30)
 
 
 def test_select_on_holdout_min_gain_and_empty_plans():

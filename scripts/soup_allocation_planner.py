@@ -466,18 +466,18 @@ def select_on_holdout(
     """
     if not plans:
         raise ValueError("select_on_holdout needs at least one plan")
-    ref_names = ["anchor"]
+    # Reference labels are namespaced so a checkpoint literally named "anchor"
+    # can neither be deduplicated away nor clobber the real anchor's entry.
+    ref_sds: dict[str, StateDict] = {"anchor": anchor}
     for plan in plans:
         for c in plan.window:
             if c not in checkpoints:
                 raise ValueError(f"plan {plan.name!r} references unknown checkpoint {c!r}")
-            if c not in ref_names:
-                ref_names.append(c)
+            ref_sds.setdefault(f"checkpoint:{c}", checkpoints[c])
 
-    references: dict[str, Mapping[str, Any]] = {}
-    ref_sds = {"anchor": anchor, **{c: checkpoints[c] for c in ref_names[1:]}}
-    for name in ref_names:
-        references[name] = dict(eval_fn(ref_sds[name]))
+    references: dict[str, Mapping[str, Any]] = {
+        label: dict(eval_fn(sd)) for label, sd in ref_sds.items()
+    }
 
     rows: list[dict[str, Any]] = []
     best: dict[str, Any] | None = None
@@ -542,7 +542,13 @@ def _save_sd(sd: StateDict, out_dir: Path) -> None:
 
 
 def _run_eval_cmd(template: str, ctx: Mapping[str, str], timeout: float) -> dict[str, Any]:
-    """One eval leg: metrics JSON from ``{out}`` file or last stdout line."""
+    """One eval leg: metrics JSON from ``{out}`` file or last stdout line.
+
+    Fail-closed: a nonzero exit is a failed leg even when the harness also
+    emitted a parseable metrics JSON — a crashed evaluator's partial receipt
+    must never count as a measurement (unlike ``soup_grid_eval``, which
+    documents accepting any exit status when a receipt lands).
+    """
     wants_out = "{out}" in template
     if wants_out:
         Path(ctx["out"]).unlink(missing_ok=True)
@@ -551,6 +557,10 @@ def _run_eval_cmd(template: str, ctx: Mapping[str, str], timeout: float) -> dict
                               capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         raise RuntimeError("eval command timed out") from None
+    if proc.returncode != 0:
+        tail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        detail = f": {tail[-1][:300]}" if tail else ""
+        raise RuntimeError(f"eval exit {proc.returncode}{detail}")
     parsed: dict[str, Any] | None = None
     if wants_out:
         out_path = Path(ctx["out"])

@@ -18,7 +18,8 @@ Scoring for ``mutant_killing_score(reference, mutants, test, inputs)``:
 
 ``make_python_mutants`` + ``load_fn`` give a deterministic stdlib path for
 Python candidates: single-site flips over arithmetic, comparisons and
-constants — one mutant per site, AST order, so the set is reproducible.
+constants — one mutant per site (each operator of a chained comparison is
+its own site), AST order, so the set is reproducible.
 
 ``test`` contract: ``test(candidate_fn) -> bool``; returning falsy or
 raising means the candidate failed the test.
@@ -31,7 +32,7 @@ import argparse
 import ast
 import copy
 import sys
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable, Iterable, Iterator, Sequence
 
 SCHEMA = "mutant-killing-reward/1"
 MAX_MUTANTS = 64
@@ -45,34 +46,18 @@ _CMPOP_SWAP = {ast.Eq: ast.NotEq, ast.NotEq: ast.Eq,
 
 # ------------------------------------------------------------- mutagenesis
 
-def _mutate(tree: ast.AST, site: int) -> ast.AST | None:
-    """Return a copy of ``tree`` with exactly AST-walk site #``site`` flipped."""
-    counter = [0]
-    hit = [None]
-
-    class Flip(ast.NodeTransformer):
-        def generic_visit(self, node):  # noqa: N802 — ast API name
-            node = super().generic_visit(node)
-            if counter[0] == site and hit[0] is None:
-                for key, val in ast.iter_fields(node):
-                    if key == "op" and type(val) in _BINOP_SWAP:
-                        hit[0] = node
-                        setattr(node, key, _BINOP_SWAP[type(val)]())
-                    elif key == "ops" and isinstance(val, list) and any(
-                            type(o) in _CMPOP_SWAP for o in val):
-                        hit[0] = node
-                        setattr(node, key, [_CMPOP_SWAP[type(o)]()
-                                            if type(o) in _CMPOP_SWAP else o
-                                            for o in val])
-                    elif key == "value" and isinstance(node, ast.Constant) \
-                            and isinstance(val, int) and not isinstance(val, bool):
-                        hit[0] = node
-                        node.value = val + 1
-            counter[0] += 1
-            return node
-
-    out = Flip().visit(copy.deepcopy(tree))
-    return out if hit[0] is not None else None
+def _flips(node: ast.AST) -> Iterator[tuple[str, Any]]:
+    """Every single flip ``node`` allows, as (field, mutated value)."""
+    if isinstance(node, (ast.BinOp, ast.AugAssign)):
+        if type(node.op) in _BINOP_SWAP:
+            yield "op", _BINOP_SWAP[type(node.op)]()
+    elif isinstance(node, ast.Compare):
+        for i, op in enumerate(node.ops):    # ``a < b < c`` is two sites
+            if type(op) in _CMPOP_SWAP:
+                yield "ops", [*node.ops[:i], _CMPOP_SWAP[type(op)](),
+                              *node.ops[i + 1:]]
+    elif isinstance(node, ast.Constant) and type(node.value) is int:
+        yield "value", node.value + 1
 
 
 def make_python_mutants(source: str, *, max_mutants: int = MAX_MUTANTS
@@ -81,15 +66,18 @@ def make_python_mutants(source: str, *, max_mutants: int = MAX_MUTANTS
     tree = ast.parse(source)
     mutants: list[tuple[str, ast.AST]] = []
     seen: set[str] = set()
-    for site in range(len(list(ast.walk(tree)))):
+    sites = [(node, *flip) for node in ast.walk(tree) for flip in _flips(node)]
+    for site, (node, name, value) in enumerate(sites):
         if len(mutants) >= max_mutants:
             break
-        mut = _mutate(tree, site)
-        if mut is not None:
-            key = ast.dump(mut)
-            if key not in seen:
-                seen.add(key)
-                mutants.append((f"site{site}", mut))
+        original = getattr(node, name)
+        setattr(node, name, value)
+        mut = copy.deepcopy(tree)
+        setattr(node, name, original)
+        key = ast.dump(mut)
+        if key not in seen:
+            seen.add(key)
+            mutants.append((f"site{site}", mut))
     return mutants
 
 
@@ -108,6 +96,7 @@ def load_fn(tree_or_source: ast.AST | str, fn_name: str) -> Callable:
 # ---------------------------------------------------------------- scoring
 
 def _run(fn: Callable, args: tuple) -> Any:
+    args = copy.deepcopy(args)  # a candidate may mutate its inputs in place
     try:
         return fn(*args)
     except Exception as exc:  # noqa: BLE001 — any failure is data, not fatal
@@ -132,8 +121,8 @@ def mutant_killing_score(
     ``reference`` — known-correct callable. ``mutants`` — ``(tag, fn)``
     defect candidates. ``test`` — the proposed test ``fn -> bool``.
     ``inputs`` — arg tuples used to prove each mutant is distinguishable
-    (mutant output differs from reference on >= 1 case); with no inputs,
-    every mutant is counted as distinguishing.
+    (mutant output differs from reference on >= 1 case); with no inputs
+    nothing is proven, so the verdict is ``no_distinguishing_mutants``.
     """
     mutants = list(mutants)
     if not mutants:
@@ -143,7 +132,7 @@ def mutant_killing_score(
                 "killed": [], "survived": [], "equivalent": []}
     valid, equivalent = [], []
     for tag, m in mutants:
-        if inputs and all(_run(m, a) == _run(reference, a) for a in inputs):
+        if all(_run(m, a) == _run(reference, a) for a in inputs):
             equivalent.append(tag)
         else:
             valid.append((tag, m))

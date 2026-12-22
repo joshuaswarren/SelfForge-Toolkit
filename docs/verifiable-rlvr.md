@@ -17,6 +17,8 @@ Reshapes GRPO advantages from rollout metadata (`reward`, `n_tokens`,
   was wasteful.
 - Only correct rollouts earn the boost; a wrong answer never profits from
   being short. The boost favors the shortest confident correct sibling.
+- `n_tokens` must be an explicit non-negative integer; a missing count is
+  refused, never read as 0. Shaping parameters must be finite.
 
 Receipt schema: `prob-weighted-grpo/1`.
 
@@ -27,11 +29,12 @@ Rewards a proposed unit test by the mutants it kills:
 1. The test must pass on the reference — any failure is a false positive
    → reward 0.0 (the zero-FP contract).
 2. Mutants must be *distinguishable* (different output than the reference
-   on ≥1 input case); equivalent mutants leave the denominator.
+   on ≥1 input case); equivalent mutants leave the denominator. Without
+   input cases nothing is proven and the reward is 0.0.
 3. `reward = killed / n_distinguishing`.
 
 `make_python_mutants` generates deterministic single-site flips (arithmetic,
-comparisons, constants); `load_fn` compiles source/AST into a fresh
+each operator of a comparison chain, constants); `load_fn` compiles source/AST into a fresh
 namespace. Receipt schema: `mutant-killing-reward/1`.
 
 ## `scripts/miss_only_distill.py` — execution-verified distillation filter
@@ -39,11 +42,14 @@ namespace. Receipt schema: `mutant-killing-reward/1`.
 A distillation row is kept only when:
 
 1. **Miss-only** — the student's own answer fails execution verification
-   (crash, or output ≠ consensus). Distilling hits teaches nothing.
+   (crash, or output ≠ consensus). Distilling hits teaches nothing. A row
+   with no student program is dropped as `missing_student`.
 2. **Multi-teacher consensus** — ≥ `quorum` (2) distinct teachers each
    execute successfully AND agree on the modal output; when `expected` is
    pinned the consensus must equal it. One confident teacher error never
-   enters the corpus.
+   enters the corpus. Each non-blank string id has one vote, and none if its
+   own verified outputs disagree. Outputs of different types never agree
+   (`[1]` is not `"[1]"`, `1` is not `1.0`).
 
 Kept rows carry the shortest agreeing teacher trace (compression-aligned).
 Receipt schema: `miss-only-distill/1`.
@@ -51,7 +57,7 @@ Receipt schema: `miss-only-distill/1`.
 ## Tests
 
 `tests/test_prob_weighted_grpo.py`, `tests/test_mutant_killing_reward.py`,
-`tests/test_miss_only_distill.py` — 34 synthetic CPU tests (~1 s): gate
+`tests/test_miss_only_distill.py` — synthetic CPU tests (~1 s): gate
 ramp + floor semantics, confidence flooring, no-short-wrong, FP rejection,
 equivalent-mutant exclusion, consensus/quorum rules, deterministic replays,
 selftests.

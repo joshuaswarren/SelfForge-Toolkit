@@ -109,5 +109,29 @@ def test_validation():
         g.compression_gate(0.5, accuracy_floor=1.0)
 
 
+@pytest.mark.parametrize("bad", [None, -0.5, 1.0, False, True, "5", -1])
+def test_token_counts_must_be_explicit_nonnegative_integers(bad):
+    with pytest.raises(ValueError, match="n_tokens"):
+        g.prob_weighted_advantages([_row(1, bad), _row(1, 100)])
+
+
+def test_missing_token_count_is_refused():
+    with pytest.raises(ValueError, match="n_tokens"):
+        g.prob_weighted_advantages([{"reward": 1, "mean_log_prob": 0.0},
+                                    _row(1, 100)])
+
+
+@pytest.mark.parametrize("name,bad", [
+    ("eps", 0), ("eps", -1e-8), ("eps", math.nan), ("eps", math.inf),
+    ("length_coef", -1), ("length_coef", math.inf), ("length_coef", math.nan),
+    ("min_log_prob", math.nan), ("min_log_prob", -math.inf),
+    ("min_log_prob", 0.0), ("accuracy_floor", math.nan)])
+@pytest.mark.parametrize("reward", [0, 1])     # also with no correct rollout
+def test_shaping_parameters_are_validated(name, bad, reward):
+    with pytest.raises(ValueError, match=name):
+        g.prob_weighted_advantages([_row(reward, 5), _row(reward, 9)],
+                                   **{name: bad})
+
+
 def test_selftest_passes():
     assert g.main(["--selftest"]) == 0

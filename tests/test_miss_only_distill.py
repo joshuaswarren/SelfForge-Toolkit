@@ -85,12 +85,73 @@ def test_duplicate_rows_do_not_inflate_agreeing():
     assert v["receipt"]["agreeing"] == 2, "4 rows but only 2 distinct teachers"
 
 
+@pytest.mark.parametrize("flip", [False, True])
+def test_shortest_trace_wins_wherever_it_is_listed(flip):
+    own = [("a", "x + x + 0"), ("a", "x+x")]
+    row = _unpinned(*(own[::-1] if flip else own), ("b", "x * 2"), student="x")
+    v = md.distill_verdict(row, execute)
+    assert v["program"] == "x+x" and v["teacher"] == "a"
+    assert v["receipt"]["agreeing"] == 2
+
+
 def test_quorum_of_three_needs_three_distinct_teachers():
     row = _row(teachers=[{"teacher": "a", "program": "x * 2"},
                          {"teacher": "a", "program": "x * 2"},
                          {"teacher": "b", "program": "x + x"}])
     v = md.distill_verdict(row, execute, quorum=3)
     assert v["keep"] is False and v["reason"] == "no_teacher_consensus"
+
+
+def _unpinned(*teachers, **kw):
+    row = _row(teachers=[{"teacher": t, "program": p} for t, p in teachers], **kw)
+    row.pop("expected")
+    return row
+
+
+@pytest.mark.parametrize("bad_id", [None, "", "  ", 7])
+def test_teachers_without_a_valid_id_have_no_vote(bad_id):
+    row = _unpinned((bad_id, "x * 3"), (bad_id, "x * 3"), ("a", "x * 3"))
+    v = md.distill_verdict(row, execute)
+    assert v["keep"] is False and v["reason"] == "no_teacher_consensus"
+    assert v["receipt"]["unidentified"] == 2
+
+
+@pytest.mark.parametrize("flip", [False, True])
+def test_a_teacher_that_contradicts_itself_has_no_vote(flip):
+    own = [("a", "x * 2"), ("a", "x * 3")]
+    row = _unpinned(*(own[::-1] if flip else own), ("b", "x * 3"))
+    v = md.distill_verdict(row, execute)
+    assert v["keep"] is False and v["reason"] == "no_teacher_consensus"
+
+
+@pytest.mark.parametrize("student", [None, "", "  "])
+def test_no_student_attempt_is_not_a_miss(student):
+    v = md.distill_verdict(_row(student=student), execute)
+    assert v["keep"] is False and v["reason"] == "missing_student"
+    row = _row()
+    row.pop("student")
+    assert md.distill_verdict(row, execute)["reason"] == "missing_student"
+
+
+@pytest.mark.parametrize("one,other", [
+    ("[1]", "'[1]'"), ("1", "True"), ("1", "1.0"), ("[1]", "[True]"),
+    ("{1: 2}", "{'1': 2}"), ("[1]", "(1,)")])
+def test_outputs_of_different_types_never_agree(one, other):
+    v = md.distill_verdict(_unpinned(("a", one), ("b", other)), execute)
+    assert v["keep"] is False and v["reason"] == "no_teacher_consensus"
+    # the same distinction holds against the pinned output and the student
+    both = [{"teacher": t, "program": one} for t in "ab"]
+    pinned = _row(teachers=both, expected=execute(other, {}))
+    assert md.distill_verdict(pinned, execute)["reason"] == "consensus_neq_expected"
+    miss = _row(teachers=both, expected=execute(one, {}), student=other)
+    assert md.distill_verdict(miss, execute)["keep"] is True
+
+
+@pytest.mark.parametrize("one,other", [
+    ("{'a': 1, 'b': [2]}", "{'b': [2], 'a': 1}"), ("{1, 2}", "{2, 1}")])
+def test_unordered_outputs_agree_in_any_order(one, other):
+    v = md.distill_verdict(_unpinned(("a", one), ("b", other)), execute)
+    assert v["keep"] is True
 
 
 def test_split_consensus_dropped():

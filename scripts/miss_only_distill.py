@@ -37,7 +37,6 @@ Returns ``distill_verdict(...)``:
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from collections import Counter
 from typing import Any, Callable, Iterable, Mapping
@@ -48,12 +47,19 @@ FAIL = object()        # sentinel: execute() signals failure with this
 
 
 def _canon(output: Any) -> Any:
-    """Hashable canonical form for agreement comparisons."""
+    """Hashable, type-preserving key: ``[1]`` != ``"[1]"`` and ``1`` != ``True``."""
+    kind = type(output)
     if isinstance(output, (list, tuple)):
-        return json.dumps(output)
+        return kind, tuple(_canon(v) for v in output)
     if isinstance(output, dict):
-        return json.dumps(output, sort_keys=True)
-    return output
+        return kind, frozenset((_canon(k), _canon(v)) for k, v in output.items())
+    if isinstance(output, (set, frozenset)):
+        return kind, frozenset(_canon(v) for v in output)
+    return kind, output
+
+
+def _blank(value: Any) -> bool:
+    return value is None or isinstance(value, str) and not value.strip()
 
 
 def _run(execute: Callable, program: Any, inputs: Any) -> tuple[bool, Any]:
@@ -83,62 +89,52 @@ def distill_verdict(
     expected = row.get("expected", None)
     has_expected = "expected" in row
 
+    receipt: dict[str, Any] = {
+        "task_id": task_id, "teachers": len(teachers), "verified": 0,
+        "failed": 0, "unidentified": 0, "quorum": quorum}
+
+    def drop(reason: str, output: Any = None) -> dict[str, Any]:
+        return {"keep": False, "reason": reason, "teacher": None,
+                "program": None, "output": output, "receipt": receipt}
+
+    if _blank(row.get("student")):      # no attempt is not a miss
+        return drop("missing_student")
+
     # -- teachers: execution-verified, then consensus ------------------
-    verified: list[tuple[str, Any, Any]] = []   # (teacher, program, output)
-    failed = 0
+    verified: dict[str, list[tuple[Any, Any]]] = {}  # id -> [(program, output)]
     for t in teachers:
         tid = t.get("teacher")
+        if not isinstance(tid, str) or _blank(tid):
+            receipt["unidentified"] += 1
+            continue
         ok, out = _run(execute, t.get("program"), inputs)
+        receipt["verified" if ok else "failed"] += 1
         if ok:
-            verified.append((tid, t.get("program"), out))
-        else:
-            failed += 1
-    # Quorum is over DISTINCT teachers (one teacher sampled twice is one
-    # vote), so count unique teacher ids per output, never rows.
-    voters: dict[Any, set] = {}
-    for tid, _, o in verified:
-        voters.setdefault(_canon(o), set()).add(tid)
-    counts = Counter({k: len(v) for k, v in voters.items()})
-    if not counts or counts.most_common(1)[0][1] < quorum:
-        return {"keep": False, "reason": "no_teacher_consensus",
-                "teacher": None, "program": None, "output": None,
-                "receipt": {"task_id": task_id, "teachers": len(teachers),
-                            "verified": len(verified), "failed": failed,
-                            "quorum": quorum}}
-    winner_key = counts.most_common(1)[0][0]
-    winners = [(tid, prog, o) for tid, prog, o in verified
-               if _canon(o) == winner_key]
-    # One trace per distinct teacher, so a duplicate row cannot be the
-    # "shortest agreeing trace" twice or inflate the agreeing count.
-    seen_ids: set = set()
-    winners = [w for w in winners if not (w[0] in seen_ids or seen_ids.add(w[0]))]
+            verified.setdefault(tid, []).append((t.get("program"), out))
+    # Quorum is over DISTINCT teachers: each id casts one vote however often
+    # it is listed, and none when its own verified outputs disagree.
+    votes = {tid: _canon(runs[0][1]) for tid, runs in verified.items()
+             if len({_canon(out) for _, out in runs}) == 1}
+    modal = Counter(votes.values()).most_common(1)
+    if not modal or modal[0][1] < quorum:
+        return drop("no_teacher_consensus")
+    winner_key, receipt["agreeing"] = modal[0]
+    winners = [(tid, prog, out) for tid, key in votes.items()
+               if key == winner_key for prog, out in verified[tid]]
     output = winners[0][2]
-    if has_expected and _canon(output) != _canon(expected):
-        return {"keep": False, "reason": "consensus_neq_expected",
-                "teacher": None, "program": None, "output": output,
-                "receipt": {"task_id": task_id, "teachers": len(teachers),
-                            "verified": len(verified), "failed": failed,
-                            "quorum": quorum,
-                            "agreeing": len(winners)}}
+    if has_expected and winner_key != _canon(expected):
+        return drop("consensus_neq_expected", output)
 
     # -- student: miss-only --------------------------------------------
     s_ok, s_out = _run(execute, row.get("student"), inputs)
     if s_ok and _canon(s_out) == winner_key:
-        return {"keep": False, "reason": "student_hit",
-                "teacher": None, "program": None, "output": output,
-                "receipt": {"task_id": task_id, "teachers": len(teachers),
-                            "verified": len(verified), "failed": failed,
-                            "quorum": quorum,
-                            "agreeing": len(winners)}}
+        return drop("student_hit", output)
 
     # keep: pick the shortest agreeing trace (compression-aligned)
-    tid, prog, _ = min(winners, key=lambda w: len(str(w[1])))
+    tid, prog, output = min(winners, key=lambda w: len(str(w[1])))
     return {"keep": True, "reason": "student_miss_teacher_consensus",
             "teacher": tid, "program": prog, "output": output,
-            "receipt": {"task_id": task_id, "teachers": len(teachers),
-                        "verified": len(verified), "failed": failed,
-                        "quorum": quorum, "agreeing": len(winners),
-                        "student_executed": s_ok}}
+            "receipt": {**receipt, "student_executed": s_ok}}
 
 
 def filter_rows(rows: Iterable[Mapping[str, Any]], execute: Callable,

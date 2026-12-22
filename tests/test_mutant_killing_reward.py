@@ -43,7 +43,38 @@ def test_mutants_actually_mutate():
     assert any(m(2, 3) != ref(2, 3) for m in muts)
 
 
+def test_chained_comparison_operators_mutate_one_at_a_time():
+    src = "def f(lo, x, hi):\n    return lo < x < hi\n"
+    trees = [t for _, t in mk.make_python_mutants(src)]
+    assert sorted(mk.ast.unparse(t).split("return ")[1] for t in trees) == [
+        "lo < x <= hi", "lo <= x < hi"]
+    ref = mk.load_fn(src, "f")
+    muts = [(tag, mk.load_fn(t, "f")) for tag, t in mk.make_python_mutants(src)]
+    assert len({tag for tag, _ in muts}) == 2
+    v = mk.mutant_killing_score(ref, muts, lambda f: f(0, 0, 1) is False,
+                                [(0, 0, 1), (0, 1, 1)])
+    assert v["reward"] == 0.5          # a lower-bound-only test is half a test
+
+
 # ----------------------------------------------------------------- scoring
+
+def test_mutating_candidate_cannot_corrupt_the_shared_inputs():
+    def sorts_in_place(xs):
+        xs.sort()
+        return xs
+    inputs = [([2, 1],)]
+    v = mk.mutant_killing_score(list, [("sort", sorts_in_place)],
+                                lambda f: f([2, 1]) == [2, 1], inputs)
+    assert v["equivalent"] == [] and v["reward"] == 1.0
+    assert inputs == [([2, 1],)]
+
+
+def test_without_inputs_nothing_is_proven_distinguishing():
+    ref, muts = _fixture()
+    v = mk.mutant_killing_score(ref, [("ref", ref), *muts],
+                                lambda f: f(2, 3) == 10)
+    assert v["verdict"] == "no_distinguishing_mutants" and v["reward"] == 0.0
+
 
 def test_perfect_test_scores_one():
     ref, muts = _fixture()

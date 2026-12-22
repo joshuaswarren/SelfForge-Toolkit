@@ -59,9 +59,10 @@ def _rollout(row: Mapping[str, Any], i: int) -> tuple[float, int, float]:
     if "reward" not in row:
         raise ValueError(f"rollout {i}: missing 'reward'")
     r = _float(row["reward"], f"rollout {i} reward")
-    n = int(row.get("n_tokens", 0))
-    if n < 0:
-        raise ValueError(f"rollout {i}: n_tokens {n} < 0")
+    n = row.get("n_tokens")
+    if type(n) is not int or n < 0:     # a guessed 0 would earn the full boost
+        raise ValueError(f"rollout {i}: n_tokens must be an explicit "
+                         f"non-negative integer, got {n!r}")
     lp = _float(row.get("mean_log_prob", -math.inf),
                 f"rollout {i} mean_log_prob")
     if lp > 0:
@@ -95,8 +96,9 @@ def confidence_weight(mean_log_prob: float, *,
     most ``exp(min_log_prob)`` of the compression weight — self-damping by
     the policy's own assignment of probability.
     """
-    if min_log_prob >= 0:
-        raise ValueError(f"min_log_prob must be negative, got {min_log_prob}")
+    if not -math.inf < min_log_prob < 0:
+        raise ValueError("min_log_prob must be finite and negative, "
+                         f"got {min_log_prob}")
     if not math.isfinite(mean_log_prob):
         return math.exp(min_log_prob)
     return min(1.0, max(math.exp(min_log_prob), math.exp(mean_log_prob)))
@@ -106,6 +108,8 @@ def grpo_advantages(rewards: list[float], *, eps: float = _EPS) -> list[float]:
     """Plain group-relative advantages: zero-mean, unit-std."""
     if not rewards:
         raise ValueError("empty group")
+    if not 0 < eps < math.inf:
+        raise ValueError(f"eps must be finite and positive, got {eps}")
     mean = sum(rewards) / len(rewards)
     var = sum((r - mean) ** 2 for r in rewards) / len(rewards)
     std = math.sqrt(var)
@@ -127,8 +131,9 @@ def prob_weighted_advantages(
     Returns ``(advantages, receipt)``; the receipt is a
     ``prob-weighted-grpo/1`` record of the gating for the run log.
     """
-    if not 0.0 <= length_coef:
-        raise ValueError(f"length_coef must be non-negative, got {length_coef}")
+    if not 0.0 <= length_coef < math.inf:
+        raise ValueError("length_coef must be finite and non-negative, "
+                         f"got {length_coef}")
     rows = [_rollout(r, i) for i, r in enumerate(group)]
     if not rows:
         raise ValueError("empty group")
@@ -137,13 +142,14 @@ def prob_weighted_advantages(
     acc = group_accuracy(rewards)
     gate = compression_gate(acc, accuracy_floor=accuracy_floor)
 
-    correct = [(i, n, lp) for i, (r, n, lp) in enumerate(rows) if r > 0]
-    max_len = max((n for _, n, _ in correct), default=1) or 1
+    confs = [confidence_weight(lp, min_log_prob=min_log_prob)
+             for _, _, lp in rows]
+    correct = [(i, n) for i, (r, n, _) in enumerate(rows) if r > 0]
+    max_len = max((n for _, n in correct), default=1) or 1
     boosted = 0
-    for i, n, lp in correct:
-        conf = confidence_weight(lp, min_log_prob=min_log_prob)
+    for i, n in correct:
         rel_len = min(1.0, n / max_len)
-        boost = gate * length_coef * conf * (1.0 - rel_len)
+        boost = gate * length_coef * confs[i] * (1.0 - rel_len)
         adv[i] += boost
         boosted += boost > 0
 

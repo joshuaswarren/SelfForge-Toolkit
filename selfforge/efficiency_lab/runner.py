@@ -9,6 +9,7 @@ diagnostics (nightly consolidation log, halting histogram, clustering).
 """
 from __future__ import annotations
 
+import hashlib
 import math
 import random
 import time
@@ -124,7 +125,8 @@ def _tokens(traces: Sequence[VerifiedTrace], vocab: int, seq_len: int) -> torch.
     for t in traces:
         ids = list(t.token_ids) if t.token_ids else tokenize(t.completion or t.prompt, vocab)
         if len(ids) < 2:
-            ids = [hash(t.id) % vocab, (hash(t.id) + 1) % vocab]
+            h = int(hashlib.sha256(t.id.encode()).hexdigest(), 16)
+            ids = [h % vocab, (h + 1) % vocab]
         while len(ids) < seq_len:
             ids = ids + ids[: seq_len - len(ids)]
         rows.append(ids[:seq_len])

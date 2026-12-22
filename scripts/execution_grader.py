@@ -64,6 +64,23 @@ def _check_candidate(candidate, inputs, expected, atol, rtol):
         return -1
 
 
+def center_batch_scores(scores) -> list[float]:
+    """Zero-mean batch centering over one rollout group (WB #276).
+
+    ``scores`` mixes +1/-1/None grades; the batch mean over SCORABLE turns
+    is subtracted so the group's rewards are relative, not absolute — a
+    group where everything passed carries no gradient and a group where
+    everything failed likewise. Unscorable turns (None) are excluded from
+    the mean and map to 0.0: an infrastructure error contributes no credit
+    signal in either direction.
+    """
+    vals = [float(s) for s in scores if s is not None]
+    if not vals:
+        return [0.0 for _ in scores]
+    mean = sum(vals) / len(vals)
+    return [float(s) - mean if s is not None else 0.0 for s in scores]
+
+
 @torch.no_grad()
 def grade(reference, candidate, inputs, *, atol=1e-5, rtol=1e-5):
     """Return +1 on parity, -1 for a candidate failure, None for an unscorable turn."""

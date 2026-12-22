@@ -284,12 +284,26 @@ def score_recorded_row(row: dict,
     return Grade(False, reason)
 
 
+def batch_center_rewards(rewards) -> list[float]:
+    """Zero-mean batch centering over one rollout group's rewards (WB #276).
+
+    Subtracts the group mean so each candidate's reward is relative to its
+    siblings — identical outcomes collapse to zero credit in both directions.
+    """
+    vals = [float(r) for r in rewards]
+    if not vals:
+        return []
+    mean = sum(vals) / len(vals)
+    return [v - mean for v in vals]
+
+
 def coverage(grades: list[Grade], thresholds=THRESHOLDS) -> dict:
     """Pass rate P, speedup coverage F_p, suite score S (Dragstrip §3.4)."""
     n = len(grades)
     if not n:
         return {"n": 0}
     passing = [g for g in grades if g.correct]
+    rewards = [g.reward for g in grades]
     return {
         "n": n,
         "pass_rate": len(passing) / n,
@@ -299,7 +313,9 @@ def coverage(grades: list[Grade], thresholds=THRESHOLDS) -> dict:
         "score_mean": sum(g.score for g in grades) / n,
         "score_valid_mean": (sum(g.score for g in passing) / len(passing)
                              if passing else 0.0),
-        "reward_mean": sum(g.reward for g in grades) / n,
+        "reward_mean": sum(rewards) / n,
+        "reward_std": statistics.pstdev(rewards) if n > 1 else 0.0,
+        "reward_centered": batch_center_rewards(rewards),
         "speedup_median_valid": (statistics.median(g.speedup for g in passing)
                                  if passing else None),
     }

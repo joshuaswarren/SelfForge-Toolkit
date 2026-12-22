@@ -309,6 +309,13 @@ licenses + provenance beside each tree):
   scatter + fixed-axis-sum combine so a token's bits do not depend on its
   batch; and a train-k=3 / infer-k=4 `top_k` ablation. CPU tests only, no
   GPU measurement; see `docs/moe-souping-determinism.md` for the limits
+- `selfforge/efficiency_lab/` — the Sample-Efficiency Breakthrough Lab: a
+  fixed-budget (100 / 500 / 2,000 verified traces) ablation harness comparing
+  raw SFT, Coreglass-diff causal credit (register-spill delta → minimal fix),
+  surprise-gated nightly fast-weight LoRA consolidation guarded by the unseen
+  OptBench-v5h + OptBench-Apple holdouts, and looped depth with marginal-NLL
+  halting and orthogonal-cluster budget allocation; identical traces and
+  optimizer steps per cell, CPU-simulable; see `docs/efficiency-lab.md`
 - `scripts/export_gguf.sh` — merged → Q4_K_M GGUF (gates included)
 - `tests/` — pytest suite covering DPG, GSQ-RCO quantization, whole-program
   speedup-coverage grading, ArtRL + RSI-Audit, DPG A/B eval, and GGUF

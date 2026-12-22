@@ -15,6 +15,24 @@ and ship it.
 Everything below targets **SelfForge-9B**: the sibling that both *runs*
 and *trains* on a 24 GB RTX 3090 or a 32 GB Mac.
 
+## Verification suite
+
+`tests/` is a pytest suite that runs without weights or services —
+tests that need a GPU skip or fail closed without one — backing every
+recipe and gate in this repo:
+
+```bash
+python3 -m pytest tests/ -q                          # whole suite (~2,500 tests)
+python3 -m pytest tests/test_optbench_v5_eval.py -q  # one file
+```
+
+Coverage follows the pipeline end to end: corpus builders and hygiene
+gates, training recipes (gen5–gen8, RSI-3, MoE souping), eval harnesses
+(OptBench v5, Apple-Silicon held-out, agent-injection bench), and the
+export/promotion gates. CI runs ruff on `scripts/` and `tests/`, a
+byte-compare regeneration of the committed lxe corpus, and the pytest
+files Squeal selects for the diff — the full suite on pushes to `main`.
+
 ## What you need
 
 | Piece | 24 GB RTX 3090 | 32 GB Mac |

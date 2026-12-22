@@ -4,9 +4,12 @@ Run: python3 -m pytest tests/test_efficiency_lab.py -q
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -24,7 +27,7 @@ from selfforge.efficiency_lab.budgets import nested_plan as _np  # noqa: E402, F
 from selfforge.efficiency_lab.clustering import allocate, max_abs_cosine, orthogonal_kmeans, select_budgeted  # noqa: E402
 from selfforge.efficiency_lab.fast_weights import HoldoutGuard, NightlyConsolidator  # noqa: E402
 from selfforge.efficiency_lab.report import render_markdown, to_json  # noqa: E402
-from selfforge.efficiency_lab.runner import cell_seed, default_student_factory, sample_efficiency  # noqa: E402
+from selfforge.efficiency_lab.runner import arm_weights, cell_seed, default_student_factory, sample_efficiency  # noqa: E402
 from selfforge.efficiency_lab.student import LoRA, ToyStudent  # noqa: E402
 from selfforge.efficiency_lab.traces import CoreglassCounters, VerifiedTrace, load_pool, synthetic_pool, tokenize  # noqa: E402
 
@@ -252,6 +255,10 @@ def test_holdout_guard_rolls_back_a_regression():
     # tolerance lets a sub-threshold dip through; several evaluators are all checked
     assert HoldoutGuard({"a": lambda m: 1.0, "b": lambda m: 1.0}, tolerance=0.1).ok({"a": 1.0, "b": 1.0}, {"a": 0.95, "b": 1.0})
     assert HoldoutGuard({"a": lambda m: 1.0}, tolerance=0.1).regressions({"a": 1.0}, {"a": 0.5}) == ["a"]
+    # a gain on one holdout never pays for a loss on another: each holdout is checked on its own
+    two = HoldoutGuard({"v5h": lambda m: 1.0, "apple": lambda m: 1.0}, tolerance=0.1)
+    after = {"v5h": 0.5, "apple": 2.0}
+    assert two.regressions({"v5h": 1.0, "apple": 1.0}, after) == ["v5h"] and not two.ok({"v5h": 1.0, "apple": 1.0}, after)
     with pytest.raises(ValueError):
         HoldoutGuard({})
 
@@ -319,6 +326,22 @@ def test_every_arm_at_a_budget_starts_from_identical_weights():
         assert all(torch.equal(s.state_dict()[k], v) for k, v in ref.items())
 
 
+def test_arm_weights_are_one_everywhere_except_normalised_credit():
+    assert arm_weights(Arm.RAW_SFT, POOL) == [1.0] * len(POOL) and arm_weights(Arm.COREGLASS_CREDIT, []) == []
+    mixed = [_trace(0, "task", 0, 0, 3), _trace(1, "task", 8, 2, 3), _trace(2, "other", 4, 0, 5)]
+    w = arm_weights(Arm.COREGLASS_CREDIT, mixed)
+    assert w[0] == 1.0 and w[1] > 1.0 and w[2] > w[1]          # no spills removed / some / all
+    assert sum(w) / len(w) == pytest.approx(1.0)               # same loss scale as the baseline
+    for arm in (Arm.FAST_WEIGHT, Arm.LOOPED_CLUSTER):
+        assert arm_weights(arm, mixed) == [1.0] * 3
+
+
+def test_tokenize_is_sha256_per_whitespace_token():
+    h = lambda tok: int(hashlib.sha256(tok.encode()).hexdigest(), 16) % 32  # noqa: E731
+    assert tokenize("", 32) == [] and tokenize("a b a", 32) == [h("a"), h("b"), h("a")]
+    assert all(0 <= i < 7 for i in tokenize("x y z w", 7)) and tokenize("k1t1 k1t2", 32) != tokenize("k1t2 k1t1", 32)
+
+
 def test_coreglass_arm_changes_only_the_weights_not_the_traces():
     factory, holdout = default_student_factory(CFG), lambda m: {"dev": 0.5}
     raw = run_arm(Arm.RAW_SFT, 16, PLANS, POOL, CFG, factory, holdout)
@@ -366,6 +389,47 @@ def test_run_ablation_is_deterministic_and_json_round_trips():
     assert a.schema == "selfforge-efficiency-lab/1" and a.pool_size == 48
     assert json.loads(to_json(a)) == a.to_dict()
     assert [(r.arm, r.budget) for r in a.results] == [(arm.value, b) for b in CFG.budgets for arm in ARMS]
+
+
+def _text_only_pool(n: int = 16):
+    """Traces with no token ids and an empty completion: the text fallback of the tokeniser."""
+    return [VerifiedTrace(id=f"t{i}", task_id=f"task{i % 3}", op="op", family="f", backend="b",
+                          reward=1.0, speedup=1.0, prompt="p", completion="", tokens=0) for i in range(n)]
+
+
+def test_short_text_fallback_ids_do_not_depend_on_the_process_hash_seed():
+    """Regression: the fallback once seeded a short sequence with hash(trace.id), which Python
+    salts per process. It must derive from sha256(id), i.e. be the same in every process."""
+    from selfforge.efficiency_lab.runner import _tokens
+
+    pool = _text_only_pool()
+    ids = _tokens(pool, CFG.vocab, CFG.seq_len)
+    h = int(hashlib.sha256(b"t0").hexdigest(), 16)
+    assert ids[0, :2].tolist() == [h % CFG.vocab, (h + 1) % CFG.vocab]
+
+
+def test_reruns_are_identical_across_processes_and_hash_seeds():
+    """The same cell run in separate processes under different PYTHONHASHSEED values
+    must produce byte-identical results and metrics (the harness's determinism claim
+    is about reruns, which are always separate processes)."""
+    script = textwrap.dedent("""
+        import json, sys, torch
+        torch.set_num_threads(1)
+        sys.path.insert(0, sys.argv[1])
+        from selfforge.efficiency_lab import LabConfig, VerifiedTrace, run_ablation
+        pool = [VerifiedTrace(id=f"t{i}", task_id=f"task{i % 3}", op="op", family="f", backend="b",
+                              reward=1.0, speedup=1.0, prompt="p", completion="", tokens=0)
+                for i in range(16)]
+        res = run_ablation(LabConfig(budgets=(8,), nights=1, epochs=1, target=0.0), pool)
+        rows = [{k: v for k, v in r.items() if k != "wall_s"} for r in res.to_dict()["results"]]
+        print(json.dumps([rows, res.metrics], sort_keys=True))
+    """)
+    outs = set()
+    for seed in ("0", "1"):                       # two separately salted processes, the same cell
+        proc = subprocess.run([sys.executable, "-c", script, str(ROOT)], capture_output=True, text=True,
+                              check=True, timeout=1800, env={**os.environ, "PYTHONHASHSEED": seed})
+        outs.add(proc.stdout.strip())
+    assert len(outs) == 1
 
 
 def test_sample_efficiency_metrics():

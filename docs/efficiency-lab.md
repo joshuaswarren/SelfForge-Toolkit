@@ -81,9 +81,13 @@ pytest tests/test_efficiency_lab.py -q
 ruff check scripts tests selfforge
 ```
 
-26 tests: nested budgets and the guard, identical initial weights across arms, Coreglass parsing and credit
-monotonicity (spills removed, minimality, the minimal fix), pool loading,
-LoRA exactness and truncation, snapshot/restore, halting bounds, the surprise
-gate, the holdout-guard rollback (weights restored bit-exact), centroid
-orthogonality and exact allocation, per-arm budget exactness and identical
-steps, arm isolation, determinism, metrics, the report, and the CLI.
+30 tests: nested budgets and the guard, identical initial weights across arms, Coreglass parsing and credit
+monotonicity (spills removed, minimality, the minimal fix), credit weights
+normalised to mean 1, pool loading, the sha256 tokeniser, LoRA exactness and
+truncation, snapshot/restore, halting bounds, the surprise gate, the
+holdout-guard rollback (weights restored bit-exact; a gain on one holdout
+never pays for a loss on another), centroid orthogonality and exact
+allocation, per-arm budget exactness and identical steps, arm isolation,
+determinism - in-process and byte-identical across separate processes under
+different `PYTHONHASHSEED` values (Python salts `hash()` per process, so
+nothing may derive from it), metrics, the report, and the CLI.

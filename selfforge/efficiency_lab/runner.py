@@ -111,6 +111,17 @@ def default_student_factory(cfg: LabConfig) -> StudentFactory:
     return factory
 
 
+def arm_weights(arm: Arm, traces: Sequence[VerifiedTrace]) -> list[float]:
+    """Per-trace loss weights of an arm: 1.0 everywhere except for the credit arm, whose
+    weights are normalised to mean 1 so that it trains at the same loss scale as the baseline
+    (the control for "the arm only re-weights samples")."""
+    if arm != Arm.COREGLASS_CREDIT or not traces:
+        return [1.0] * len(traces)
+    weights = assign_coreglass_credit(traces)
+    mean_w = sum(weights) / len(weights)
+    return [w / mean_w for w in weights]
+
+
 def cell_seed(cfg: LabConfig, budget: int) -> int:
     """Seed of one (budget) cell. Deliberately arm-independent: every arm at a budget
     starts from the same initial weights and the same batch order, so a difference
@@ -188,12 +199,7 @@ def run_arm(arm: Arm, budget: int, plans: dict[int, list[int]], pool: Sequence[V
     else:
         indices = list(plan)
     traces = [pool[i] for i in indices]
-
-    weights = [1.0] * len(traces)
-    if arm == Arm.COREGLASS_CREDIT:
-        weights = assign_coreglass_credit(traces)
-        mean_w = sum(weights) / len(weights)
-        weights = [w / mean_w for w in weights]            # same loss scale as the baseline
+    weights = arm_weights(arm, traces)
 
     steps_total = cfg.steps_for(budget)
     pos = {idx: j for j, idx in enumerate(indices)}

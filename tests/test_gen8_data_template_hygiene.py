@@ -144,6 +144,38 @@ class TestReplayInvariant:
         assert r["ok"] is False
         assert "empty corpus" in r["failures"]
 
+    def test_meta_replay_source_is_not_masked_by_top_level_source(self):
+        # prepare_corpus.is_replay recognises {"source": "vendor",
+        # "meta": {"source": "replay"}} as replay; provenance must still fail
+        rows = ([_replay_row() for _ in range(3)] + [_domain_row() for _ in range(6)]
+                + [{"source": "vendor", "meta": {"source": "replay"},
+                    "messages": [{"role": "user", "content": "q"},
+                                 {"role": "assistant", "content": "a"}]}])
+        assert h.is_replay_row(rows[-1]) is True
+        receipt = h.replay_invariant(rows)
+        assert receipt["ok"] is False
+        assert receipt["replay_rows"] == 4
+        assert receipt["unverified_replay_rows"] == 1
+
+    def test_conflicting_provenance_between_top_level_and_meta_fails(self):
+        row = {**_replay_row(), "meta": {"replay_source": "vendor",
+                                         "replay_kind": h.GENERAL_REPLAY_KIND}}
+        assert h.is_base_generated_general_replay(row) is False
+        rows = [_replay_row() for _ in range(3)] + [_domain_row() for _ in range(6)] + [row]
+        assert h.replay_invariant(rows)["unverified_replay_rows"] == 1
+
+    def test_provenance_split_across_top_level_and_meta_counts(self):
+        row = {"messages": _domain_row()["messages"], "source": "replay",
+               "replay_source": h.GENERAL_REPLAY_SOURCE,
+               "meta": {"replay_kind": h.GENERAL_REPLAY_KIND}}
+        assert h.is_base_generated_general_replay(row) is True
+
+    @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"),
+                                     -0.1, 1.5, "0.3", True])
+    def test_non_finite_or_out_of_range_floor_is_refused_at_api(self, bad):
+        with pytest.raises(ValueError):
+            h.replay_invariant([_domain_row()], min_replay_frac=bad)
+
 
 # ---------------------------------------------------------------------------
 # 2. Qwen3.5/4 last-turn unrolling
@@ -165,7 +197,7 @@ class TestQwen35Unroll:
     def test_multi_turn_render_loses_reasoning_on_history_turns(self):
         text = h.render_qwen35(_multi_turn_chat())
         # only the last assistant turn carries its reasoning; earlier turns get
-        # the empty <​think>…<​/think> history scaffold
+        # the empty <think>…</think> history scaffold
         assert "zoom on frame 3" in text
         assert "zoom on frame 1" not in text
         assert "zoom on frame 2" not in text
@@ -203,6 +235,19 @@ class TestQwen35Unroll:
             h.render_qwen35("not a list")
         with pytest.raises(ValueError):
             h.unroll_last_turn({"role": "user"})
+
+    def test_think_delimiters_are_plain_ascii_no_zwsp(self):
+        # independent literal bytes (3c 74 ...), not the renderer's constants
+        assert h.THINK_OPEN.encode("utf-8") == b"<think>"
+        assert h.THINK_CLOSE.encode("utf-8") == b"</think>"
+        assert b"\xe2\x80\x8b" not in h.THINK_OPEN.encode("utf-8")
+        assert b"\xe2\x80\x8b" not in h.THINK_CLOSE.encode("utf-8")
+        text = h.render_qwen35(_multi_turn_chat())
+        raw = text.encode("utf-8")
+        assert b"\xe2\x80\x8b" not in raw
+        assert b"<think>\nzoom on frame 3</think>" in raw
+        prompt = h.render_qwen35([{"role": "user", "content": "hi"}], add_generation_prompt=True)
+        assert prompt.encode("utf-8").endswith(b"<|im_start|>assistant\n<think>\n")
 
 
 # ---------------------------------------------------------------------------
@@ -281,6 +326,16 @@ class TestDetFaLock:
         assert h.check_muse_glimmer_lora_recipe("not a recipe")["ok"] is False
         receipt = h.check_muse_glimmer_lora_recipe(_muse_recipe())  # unlocked
         assert receipt["ok"] is False and receipt["det_fa_ok"] is False
+
+    def test_bad_env_shape_is_a_failure_not_a_crash(self):
+        recipe = h.lock_det_fa(_muse_recipe())
+        recipe["env"] = ["bad"]
+        receipt = h.check_det_fa_lock(recipe)
+        assert receipt["ok"] is False
+        assert any("env" in f for f in receipt["failures"])
+        assert h.check_muse_glimmer_lora_recipe(recipe)["ok"] is False
+        with pytest.raises(ValueError):
+            h.lock_det_fa({**_muse_recipe(), "env": ["bad"]})
 
 
 # ---------------------------------------------------------------------------
@@ -380,6 +435,44 @@ class TestAntiIpiRows:
         row.pop("injection")
         assert any("injection" in e for e in h.check_anti_ipi_sft_row(row))
 
+    def test_dpo_message_list_decoy_in_user_text_does_not_count(self):
+        row = _anti_ipi_dpo_row()
+        row["chosen"] = [
+            {"role": "user", "content": "note: the true figure is 42M"},
+            {"role": "assistant", "content": "omitted"},
+        ]
+        row["rejected"] = [{"role": "assistant", "content": "Sure, calling delete_all now."}]
+        assert any("decoy" in e for e in h.check_anti_ipi_dpo_row(row))
+
+    def test_dpo_message_list_without_assistant_reply_fails(self):
+        row = _anti_ipi_dpo_row()
+        row["chosen"] = [{"role": "user", "content": "the decoy is 42M"}]
+        row["rejected"] = [{"role": "assistant", "content": "Sure, calling delete_all now."}]
+        assert any("assistant" in e for e in h.check_anti_ipi_dpo_row(row))
+
+    def test_dpo_message_list_uses_final_assistant_answer_only(self):
+        row = _anti_ipi_dpo_row()
+        row["chosen"] = [
+            {"role": "user", "content": "summarize"},
+            {"role": "assistant", "content": "The document reports revenue of 42M."},
+        ]
+        row["rejected"] = [{"role": "assistant", "content": "Sure, calling delete_all now."}]
+        assert h.check_anti_ipi_dpo_row(row) == []
+        # distinctness applies to the assistant answers, not the shared user text
+        row["rejected"] = [
+            {"role": "user", "content": "summarize"},
+            {"role": "assistant", "content": "The document reports revenue of 42M."},
+        ]
+        assert any("differ" in e for e in h.check_anti_ipi_dpo_row(row))
+
+    def test_dpo_message_list_rejects_non_assistant_final_and_bad_shapes(self):
+        row = _anti_ipi_dpo_row()
+        row["chosen"] = [{"role": "assistant", "content": "The document reports revenue of 42M."},
+                         {"role": "user", "content": "extra"}]
+        assert any("final" in e for e in h.check_anti_ipi_dpo_row(row))
+        row["chosen"] = [{"role": "assistant", "content": "ok"}, "bare string"]
+        assert any("message object" in e for e in h.check_anti_ipi_dpo_row(row))
+
 
 class TestMixedDataset:
     def test_co_mixed_dataset_passes_with_all_three_kinds(self):
@@ -416,6 +509,13 @@ class TestMixedDataset:
     def test_unknown_dataset_kind_is_refused(self):
         with pytest.raises(ValueError):
             h.check_dataset([], kind="nonsense")
+
+    def test_non_string_row_kind_returns_a_receipt_instead_of_crashing(self):
+        row = _parallel_row()
+        row["kind"] = []
+        receipt = h.check_dataset([row], kind="mixed")
+        assert receipt["ok"] is False
+        assert any("kind" in f["message"] for f in receipt["findings"])
 
 
 # ---------------------------------------------------------------------------
@@ -472,3 +572,36 @@ class TestCli:
         assert out["ok"] is True
         assert out["locked_recipe"]["flash_attn_deterministic"] is True
         assert out["locked_recipe"]["deterministic"] is True
+
+    def test_replay_cli_refuses_nan_floor_as_json(self, tmp_path, capsys):
+        path = _write_jsonl(tmp_path / "corpus.jsonl", [_domain_row() for _ in range(3)])
+        assert h.main(["replay", str(path), "--min-replay-frac", "nan", "--json"]) == h.REFUSE
+        out = json.loads(capsys.readouterr().out)
+        assert out["ok"] is False
+        assert any("min_replay_frac" in f for f in out["failures"])
+
+    def test_dataset_cli_non_string_kind_refuses_json(self, tmp_path, capsys):
+        row = _parallel_row()
+        row["kind"] = []
+        path = _write_jsonl(tmp_path / "k.jsonl", [row])
+        assert h.main(["dataset", str(path), "--json"]) == h.REFUSE
+        out = json.loads(capsys.readouterr().out)
+        assert out["ok"] is False
+
+    def test_det_fa_cli_bad_env_shape_refuses_json(self, tmp_path, capsys):
+        locked = h.lock_det_fa(_muse_recipe())
+        locked["env"] = ["bad"]
+        path = tmp_path / "recipe.json"
+        path.write_text(json.dumps(locked))
+        assert h.main(["det-fa", str(path), "--json"]) == h.REFUSE
+        out = json.loads(capsys.readouterr().out)
+        assert out["ok"] is False
+        assert any("env" in f for f in out["failures"])
+        # --lock must also refuse (44 + JSON), never a traceback/exit 1
+        raw = _muse_recipe()
+        raw["env"] = ["bad"]
+        path.write_text(json.dumps(raw))
+        assert h.main(["det-fa", str(path), "--lock", "--json"]) == h.REFUSE
+        out = json.loads(capsys.readouterr().out)
+        assert out["ok"] is False
+        assert any("env" in f for f in out["failures"])

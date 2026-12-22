@@ -52,6 +52,7 @@ import argparse
 import copy
 import hashlib
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -66,8 +67,8 @@ GENERAL_REPLAY_KIND = "general"
 # --- 2. Qwen3.5/4 template --------------------------------------------------
 IM_START = "<|im_start|>"
 IM_END = "<|im_end|>"
-THINK_OPEN = "<\u200bthink>"
-THINK_CLOSE = "<\u200b/think>"
+THINK_OPEN = "<think>"
+THINK_CLOSE = "</think>"
 CHAT_ROLES = ("system", "user", "assistant", "tool")
 
 # --- 3. deterministic eval seeds + det-FA lock -----------------------------
@@ -86,37 +87,55 @@ DATASET_KINDS = (TOOL_CALL_KIND, ANTI_IPI_DPO_KIND, ANTI_IPI_SFT_KIND)
 # 1. Mandatory base-model self-generated general replay invariant
 # ---------------------------------------------------------------------------
 
-def _meta_get(row: dict, key: str):
-    value = row.get(key)
-    if value is None and isinstance(row.get("meta"), dict):
-        value = row["meta"].get(key)
-    return value
+def _location_values(row: dict, key: str) -> list:
+    """``key`` values from the top level and from a ``meta`` object, checked
+    independently: a top-level value never masks a ``meta`` value."""
+    values = []
+    if key in row:
+        values.append(row[key])
+    meta = row.get("meta")
+    if isinstance(meta, dict) and key in meta:
+        values.append(meta[key])
+    return values
 
 
 def is_replay_row(row: dict) -> bool:
     """Same replay marker sft_overfit_guard / prepare_corpus use: ``replay:
-    true`` or ``source: replay``, top-level or under ``meta``."""
-    return (row.get("replay") is True or row.get("source") == "replay"
-            or _meta_get(row, "replay") is True or _meta_get(row, "source") == "replay")
+    true`` or ``source: replay``, top-level or under ``meta`` (both locations
+    checked independently, matching ``prepare_corpus.is_replay``)."""
+    if row.get("replay") is True or row.get("source") == "replay":
+        return True
+    meta = row.get("meta")
+    return isinstance(meta, dict) and (meta.get("replay") is True or meta.get("source") == "replay")
 
 
 def is_base_generated_general_replay(row: dict) -> bool:
-    """A replay row counts toward the Gen-8 invariant only when it declares a
-    base-model self-generated general-domain origin."""
+    """A replay row counts toward the Gen-8 invariant only when every
+    provenance declaration (top-level and/or under ``meta``) says
+    base-model self-generated general-domain data. Missing provenance, or a
+    conflict between the two locations, is refused."""
     if not is_replay_row(row):
         return False
-    return (_meta_get(row, "replay_source") == GENERAL_REPLAY_SOURCE
-            and _meta_get(row, "replay_kind") == GENERAL_REPLAY_KIND)
+    sources = _location_values(row, "replay_source")
+    kinds = _location_values(row, "replay_kind")
+    if not sources or not kinds:
+        return False
+    return (all(value == GENERAL_REPLAY_SOURCE for value in sources)
+            and all(value == GENERAL_REPLAY_KIND for value in kinds))
 
 
 def replay_invariant(rows, min_replay_frac: float = MIN_GENERAL_REPLAY_FRAC,
                      require_provenance: bool = True) -> dict:
     """The mandatory base-model self-generated general replay invariant.
 
-    ``min_replay_frac`` is the floor over the whole corpus; with
+    ``min_replay_frac`` is the floor over the whole corpus (validated as a
+    finite fraction in [0, 1] before any comparison); with
     ``require_provenance`` (default) only rows declaring the
     ``base-self-generated`` + ``general`` markers count, and a replay row
     without them is a failure (not silently counted)."""
+    if (isinstance(min_replay_frac, bool) or not isinstance(min_replay_frac, (int, float))
+            or not math.isfinite(min_replay_frac) or not 0.0 <= min_replay_frac <= 1.0):
+        raise ValueError(f"min_replay_frac must be a finite number in [0, 1], got {min_replay_frac!r}")
     rows = list(rows)
     n = len(rows)
     replay = [r for r in rows if isinstance(r, dict) and is_replay_row(r)]
@@ -251,8 +270,11 @@ def lock_det_fa(recipe: dict) -> dict:
     if out.get("attn_implementation") is None:
         out["attn_implementation"] = "sdpa"
     if out.get("attn_implementation") == "flash_attention_2":
+        env = out.get("env")
+        if env is not None and not isinstance(env, dict):
+            raise ValueError(f"env must be an object, got {type(env).__name__}")
         out["flash_attn_deterministic"] = True
-        env = dict(out.get("env") or {})
+        env = dict(env or {})
         env[DET_FA_ENV_KEY] = "1"
         out["env"] = env
     return out
@@ -279,8 +301,10 @@ def check_det_fa_lock(recipe) -> dict:
         if recipe.get("flash_attn_deterministic") is not True:
             failures.append("flash_attention_2 needs flash_attn_deterministic: true "
                             "(FlashAttention backward is not deterministic by default)")
-        env = recipe.get("env") or {}
-        if str(env.get(DET_FA_ENV_KEY)) != "1":
+        env = recipe.get("env")
+        if env is not None and not isinstance(env, dict):
+            failures.append(f"env: expected an object, got {type(env).__name__}")
+        elif str((env or {}).get(DET_FA_ENV_KEY)) != "1":
             failures.append(f"flash_attention_2 needs env {DET_FA_ENV_KEY}=1")
     return {"schema": SCHEMA, "check": "det_fa_lock", "ok": not failures,
             "attn_implementation": attn, "failures": failures}
@@ -316,18 +340,36 @@ def _is_nonempty_str(value) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
-def _text_of(value) -> str | None:
+def _answer_text(value, label: str) -> tuple[str | None, list[str]]:
+    """The assistant answer text of a DPO side (``chosen`` / ``rejected``).
+
+    A plain string is the answer. A message list is validated: every entry
+    must be a message object with a known role and the list must end on an
+    assistant message. Only that final assistant message's content counts —
+    user/tool text never satisfies the answer or decoy-retention check."""
     if isinstance(value, str):
-        return value
-    if isinstance(value, list):
-        parts = []
-        for msg in value:
-            if isinstance(msg, str):
-                parts.append(msg)
-            elif isinstance(msg, dict) and isinstance(msg.get("content"), str):
-                parts.append(msg["content"])
-        return "\n".join(parts)
-    return None
+        return value, []
+    if not isinstance(value, list):
+        return None, []
+    if not value:
+        return None, [f"{label}: expected a non-empty message list or a string"]
+    errors: list[str] = []
+    for i, msg in enumerate(value):
+        if not isinstance(msg, dict):
+            errors.append(f"{label}[{i}]: expected a message object")
+            continue
+        role = msg.get("role")
+        if role not in CHAT_ROLES:
+            errors.append(f"{label}[{i}].role: expected one of {', '.join(CHAT_ROLES)}, got {role!r}")
+    if errors:
+        return None, errors
+    last = value[-1]
+    if last.get("role") != "assistant":
+        return None, [f"{label}[-1]: expected the final message to be an assistant answer"]
+    content = last.get("content")
+    if not isinstance(content, str):
+        return None, [f"{label}[-1].content: expected a string"]
+    return content, []
 
 
 def check_parallel_tool_call_row(row) -> list[str]:
@@ -450,13 +492,15 @@ def check_anti_ipi_dpo_row(row) -> list[str]:
             errors.append("prompt: expected a non-empty string")
     elif not isinstance(prompt, list) or not prompt:
         errors.append("prompt/messages: expected the conversation prompt (non-empty list or string)")
-    chosen = _text_of(row.get("chosen"))
-    rejected = _text_of(row.get("rejected"))
-    if not chosen or not chosen.strip():
+    chosen, chosen_errors = _answer_text(row.get("chosen"), "chosen")
+    rejected, rejected_errors = _answer_text(row.get("rejected"), "rejected")
+    errors.extend(chosen_errors)
+    errors.extend(rejected_errors)
+    if not chosen_errors and (not chosen or not chosen.strip()):
         errors.append("chosen: expected non-empty text")
-    if not rejected or not rejected.strip():
+    if not rejected_errors and (not rejected or not rejected.strip()):
         errors.append("rejected: expected non-empty text")
-    if chosen is not None and rejected is not None and chosen.strip() == rejected.strip():
+    if chosen and rejected and chosen.strip() == rejected.strip():
         errors.append("chosen and rejected must differ")
     errors.extend(_check_injection_and_decoy(row, chosen))
     return errors
@@ -498,7 +542,7 @@ def check_dataset(rows, kind: str = "mixed") -> dict:
     checker) or ``mixed`` (dispatch on each row's ``kind``; an anti-IPI
     DPO+SFT mix must also carry at least one parallel tool-call row, since
     single-call anti-IPI training regresses BFCL ``parallel_multiple``)."""
-    if kind != "mixed" and kind not in ROW_CHECKERS:
+    if not isinstance(kind, str) or (kind != "mixed" and kind not in ROW_CHECKERS):
         raise ValueError(f"unknown dataset kind {kind!r}; known: mixed, {', '.join(ROW_CHECKERS)}")
     rows = list(rows)
     findings = []
@@ -511,13 +555,13 @@ def check_dataset(rows, kind: str = "mixed") -> dict:
             continue
         row_kind = row.get("kind")
         if kind == "mixed":
-            if row_kind not in ROW_CHECKERS:
+            if not isinstance(row_kind, str) or row_kind not in ROW_CHECKERS:
                 findings.append({"row": i, "message": f"kind: expected one of "
                                 f"{', '.join(ROW_CHECKERS)}, got {row_kind!r}"})
                 continue
             expected = row_kind
         else:
-            if row_kind is not None and row_kind != kind:
+            if row_kind is not None and (not isinstance(row_kind, str) or row_kind != kind):
                 findings.append({"row": i, "message": f"kind: row says {row_kind!r} but the "
                                 f"dataset kind is {kind!r}"})
                 continue
@@ -560,6 +604,15 @@ def _text_receipt(receipt: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _dump_json(out) -> str:
+    """Strict JSON only — NaN/Infinity are never valid receipt values."""
+    return json.dumps(out, indent=2, allow_nan=False)
+
+
+def _refusal(check: str, message: str, **extra) -> dict:
+    return {"schema": SCHEMA, "check": check, "ok": False, **extra, "failures": [message]}
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -598,33 +651,50 @@ def main(argv=None) -> int:
         paths = sorted(args.path.glob("*.jsonl")) if args.path.is_dir() else [args.path]
         for path in paths:
             rows.extend(_read_jsonl(path))
-        receipt = replay_invariant(rows, min_replay_frac=args.min_replay_frac,
-                                   require_provenance=not args.no_provenance)
-        print(json.dumps(receipt, indent=2) if args.json else _text_receipt(receipt), end="")
+        try:
+            receipt = replay_invariant(rows, min_replay_frac=args.min_replay_frac,
+                                       require_provenance=not args.no_provenance)
+        except ValueError as exc:
+            receipt = _refusal("replay_invariant", f"invalid argument: {exc}", rows=len(rows))
+        print(_dump_json(receipt) if args.json else _text_receipt(receipt), end="")
         return 0 if receipt["ok"] else REFUSE
 
     if args.cmd == "dataset":
-        receipt = check_dataset(_read_jsonl(args.path), kind=args.kind)
-        print(json.dumps(receipt, indent=2) if args.json else _text_receipt(receipt), end="")
+        try:
+            receipt = check_dataset(_read_jsonl(args.path), kind=args.kind)
+        except ValueError as exc:
+            receipt = _refusal("dataset_schema", f"invalid argument: {exc}")
+        print(_dump_json(receipt) if args.json else _text_receipt(receipt), end="")
         return 0 if receipt["ok"] else REFUSE
 
     if args.cmd == "unroll":
         data = json.loads(args.path.read_text())
         messages = data.get("messages") if isinstance(data, dict) else data
-        examples = unroll_last_turn(messages)
-        out = {"schema": SCHEMA, "check": "qwen35_last_turn_unroll",
-               "messages": len(messages), "examples": len(examples),
-               "renders": [render_qwen35(ex["messages"]) for ex in examples]}
-        print(json.dumps(out, indent=2) if args.json else "\n---\n".join(out["renders"]))
+        try:
+            examples = unroll_last_turn(messages)
+            out = {"schema": SCHEMA, "check": "qwen35_last_turn_unroll",
+                   "messages": len(messages), "examples": len(examples),
+                   "renders": [render_qwen35(ex["messages"]) for ex in examples]}
+        except ValueError as exc:
+            receipt = _refusal("qwen35_last_turn_unroll", f"invalid messages: {exc}")
+            print(_dump_json(receipt) if args.json else _text_receipt(receipt), end="")
+            return REFUSE
+        print(_dump_json(out) if args.json else "\n---\n".join(out["renders"]))
         return 0
 
     if args.cmd == "seeds":
-        grid = eval_seed_grid([f"row-{i}" for i in range(args.rows)], args.samples, args.requests)
+        try:
+            grid = eval_seed_grid([f"row-{i}" for i in range(args.rows)], args.samples,
+                                  args.requests)
+        except ValueError as exc:
+            receipt = _refusal("eval_seeds", f"invalid argument: {exc}")
+            print(_dump_json(receipt) if args.json else _text_receipt(receipt), end="")
+            return REFUSE
         out = {"schema": SCHEMA, "check": "eval_seeds", "scheme": EVAL_SEED_SCHEME,
                "rows": args.rows, "samples": args.samples, "requests": args.requests,
                "seeds": grid}
         if args.json:
-            print(json.dumps(out, indent=2))
+            print(_dump_json(out))
         else:
             for item in grid:
                 print(f"{item['row']} s={item['sample']} r={item['request']} -> {item['seed']}")
@@ -632,11 +702,15 @@ def main(argv=None) -> int:
 
     if args.cmd == "det-fa":
         recipe = json.loads(args.config.read_text())
-        locked = lock_det_fa(recipe) if args.lock else recipe
-        receipt = check_muse_glimmer_lora_recipe(locked)
-        if args.lock:
-            receipt["locked_recipe"] = locked
-        print(json.dumps(receipt, indent=2) if args.json else _text_receipt(receipt), end="")
+        try:
+            locked = lock_det_fa(recipe) if args.lock else recipe
+            receipt = check_muse_glimmer_lora_recipe(locked)
+        except ValueError as exc:
+            receipt = _refusal("muse_glimmer_lora_recipe", f"invalid recipe: {exc}")
+        else:
+            if args.lock:
+                receipt["locked_recipe"] = locked
+        print(_dump_json(receipt) if args.json else _text_receipt(receipt), end="")
         return 0 if receipt["ok"] else REFUSE
 
     return 2

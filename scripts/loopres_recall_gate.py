@@ -101,6 +101,10 @@ def build_multi_needle_ntk4k_fixture(
     tokens = [rng.randrange(3, vocab_hi) for _ in range(ctx_len)]
     span_lo, span_hi = 64, ctx_len - 128
     positions = sorted(rng.sample(range(span_lo, span_hi), n_keys))
+    # A needle is two tokens, key then value: a key right after another key
+    # would overwrite that key's value and make it impossible to recall.
+    while any(b - a < 2 for a, b in zip(positions, positions[1:], strict=False)):
+        positions = sorted(rng.sample(range(span_lo, span_hi), n_keys))
     needles = []
     for i, pos in enumerate(positions):
         key_id = key_base + i

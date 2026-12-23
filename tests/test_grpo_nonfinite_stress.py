@@ -28,8 +28,10 @@ import esc_skip as es  # noqa: E402
 import gated_erl as erl  # noqa: E402
 import gen7_qwen4 as g7  # noqa: E402
 import prob_weighted_grpo as pwg  # noqa: E402
+import reinforce_k  # noqa: E402
 import reverse_kl_grpo as rkl  # noqa: E402
 import sid1_rlvr_guards as sid1  # noqa: E402
+import team_rl  # noqa: E402
 from test_esc_skip import LoopedLM  # noqa: E402
 
 NAN, INF = math.nan, math.inf
@@ -99,6 +101,18 @@ def test_finite_rewards_give_finite_advantages_or_a_refusal(name):
         assert finite(advantages) and len(advantages) == len(rewards), rewards
         accepted += 1
     assert accepted > 100 and refused > 0
+
+
+@pytest.mark.parametrize("name", STANDARDIZED)
+def test_a_group_with_a_spread_never_comes_out_as_all_zeros(name):
+    """Zeros are finite, so the test above passes them. At 1e154 the squares are finite and their
+    sum is not: the scale was infinite and a group with winners and losers trained nothing."""
+    for size in (1e30, 1e100, 1e153, 1e154, 1.3e154, 1e160):
+        for rewards in ([size, -size] * 2, [size, 0.0, 0.0, size, 0.0], [size] + [0.0] * 15):
+            try:
+                assert any(NORMALIZERS[name](rewards)), rewards
+            except ValueError:
+                pass
 
 
 @pytest.mark.parametrize("name", STANDARDIZED)
@@ -216,6 +230,64 @@ def test_the_reverse_kl_loss_and_its_gradient_are_finite_or_it_refuses():
         assert rkl.ReverseKLGuard().check(receipt["mean_kl"]).scale in (0.0, rkl.DEFAULT_DAMPEN, 1.0)
         outcomes["finite"] += 1
     assert min(outcomes.values()) > 50, outcomes
+
+
+@pytest.mark.parametrize("name", ["policy_logp", "old_logp", "ref_logp"])
+def test_the_reverse_kl_loss_refuses_a_log_prob_of_plus_infinity(name):
+    """The clamp made a finite loss of it. In old_logp mean_kl was normal too, so the guard passed it."""
+    fields, mask = reverse_kl_batch(torch.Generator().manual_seed(12))
+    row, column = mask.nonzero()[0].tolist()
+    with torch.no_grad():
+        fields[name][row, column] = INF
+    with pytest.raises(ValueError, match=f"{name} is not finite"):
+        rkl.grpo_reverse_kl_loss(**fields, mask=mask)
+
+
+@pytest.mark.parametrize("name", ["logp", "old_logp"])
+@pytest.mark.parametrize("rollout", [0, 1])  # one that passed and one that failed
+def test_the_gen7_loss_refuses_a_log_prob_of_plus_infinity(name, rollout):
+    """In old_logp it gave a ratio of 0, and a loss that looks like any other."""
+    shape = (len(g7.EFFORTS), 8, 4)
+    fields = {"logp": torch.full(shape, -1.0), "old_logp": torch.full(shape, -1.0)}
+    passed = torch.zeros(shape[:2], dtype=torch.bool)
+    passed[:, 0] = True
+    mask, tools = torch.ones(shape, dtype=torch.bool), torch.ones(shape[:2])
+    assert finite(g7.grpo_loss(gen7_config(), "capability", **fields, mask=mask, passed=passed, tools=tools))
+    fields[name][0, rollout, 0] = INF
+    with pytest.raises(ValueError, match="non-finite probability ratio"):
+        g7.grpo_loss(gen7_config(), "capability", **fields, mask=mask, passed=passed, tools=tools)
+    mask[0, rollout, 0] = False  # the same value in padding is not read
+    assert finite(g7.grpo_loss(gen7_config(), "capability", **fields, mask=mask, passed=passed, tools=tools))
+
+
+@pytest.mark.parametrize("count", ["tokens", "tools"])
+@pytest.mark.parametrize("bad", [NAN, -INF, -1.0])
+def test_the_gen7_rewards_refuse_a_count_that_is_nan_or_negative(count, bad):
+    counts = {name: torch.ones(len(g7.EFFORTS), 8) for name in ("tokens", "tools")}
+    counts[count][1, 3] = bad
+    with pytest.raises(ValueError, match="counts must be at least 0"):
+        g7.rewards(gen7_config(), "capability", torch.ones(len(g7.EFFORTS), 8, dtype=torch.bool), **counts)
+
+
+POLICY_LOSSES = {
+    "delight": delight.pg_loss,
+    "delight-gated": lambda logp, adv, keep_mask=None: delight.dg_pg_loss(logp, adv, keep_mask=keep_mask),
+    "cispo": lambda logp, adv, keep_mask=None: team_rl.cispo_pg_loss(logp, logp, adv, keep_mask=keep_mask),
+    "reinforce-k": lambda logp, adv, keep_mask=None: reinforce_k.reinforce_k_loss(logp, logp.detach(), adv, keep_mask),
+}
+
+
+@pytest.mark.parametrize("name", POLICY_LOSSES)
+@pytest.mark.parametrize("bad_advantage, bad_logp", [(NAN, -1.0), (INF, -1.0), (-INF, -1.0), (0.0, -INF), (0.5, NAN)])
+@pytest.mark.parametrize("dropped", [False, True])
+def test_a_policy_loss_is_finite_or_it_refuses(name, bad_advantage, bad_logp, dropped):
+    """These returned NaN or inf. Dropping the rollout does not help: 0 * nan is nan."""
+    keep = torch.tensor([True, True, False]) if dropped else None
+    advantages = torch.tensor([0.5, -0.5, 0.25])
+    assert finite(POLICY_LOSSES[name](torch.full((3,), -1.0), advantages, keep_mask=keep))
+    advantages[2] = bad_advantage
+    with pytest.raises(ValueError, match="loss is not finite"):
+        POLICY_LOSSES[name](torch.tensor([-1.0, -1.0, bad_logp]), advantages, keep_mask=keep)
 
 
 def test_the_reverse_kl_loss_reads_nothing_under_the_mask():

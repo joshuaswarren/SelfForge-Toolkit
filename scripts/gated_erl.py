@@ -429,9 +429,10 @@ def group_relative_advantages(
         scale = math.sqrt(sum((v - mean) ** 2 for v in values) / len(values))
         advantages = tuple((v - mean) / (scale + eps) for v in values)
     except OverflowError:
-        advantages = (math.nan,)
-    # Finite rewards near the float limit overflow the sum or the square.
-    if not all(map(math.isfinite, advantages)):
+        scale, advantages = math.inf, ()
+    # Finite rewards near the float limit overflow the sum or the square. An infinite
+    # scale turns every advantage into 0: finite, but the group trains nothing.
+    if not all(map(math.isfinite, (scale, *advantages))):
         raise GatedErlError("rewards are too large to normalize")
     return advantages
 

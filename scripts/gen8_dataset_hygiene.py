@@ -58,13 +58,16 @@ DEFAULT_NGRAM = 13
 DEFAULT_JACCARD = 0.85
 NEAR_SHINGLE_N = 5
 
-# Text-bearing row fields, in preference order. Anything not listed still
-# reaches the whole-row fallback, so unknown row shapes are still checked.
+# Text-bearing row fields. A row with none of them is checked whole. A row with
+# one is checked on these fields alone, so every field that the packager reads
+# for a prompt or an answer must be here: a GRPO shard row keeps its answer in
+# ``completion``, and an Apple trace its baseline in ``baseline_source``.
 _TEXT_KEYS = (
     "prompt", "spec", "expect", "response", "text", "title", "summary",
-    "prompt_md", "instruction", "problem",
+    "prompt_md", "instruction", "problem", "completion",
     "candidate_source", "optimized_code", "source", "code",
-    "ref_impl", "bench_impl", "baseline_code", "solution",
+    "ref_impl", "bench_impl", "baseline_code", "baseline_source",
+    "ref_impl_code", "ref_source", "solution",
 )
 _ID_KEYS = ("task_id", "task", "id")
 

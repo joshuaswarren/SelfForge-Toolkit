@@ -186,6 +186,14 @@ def test_two_round_loss_rejects_a_missing_round_or_half_a_head():
         fs.two_round_loss([a, b], **LAYOUTS[0])
 
 
+@pytest.mark.parametrize("mask_token_id", [-1, 9, 10])
+def test_draft_tail_carry_refuses_a_mask_token_outside_the_vocab(mask_token_id):
+    """-1 is what a tokenizer without a mask token reports; it used to hide the last token."""
+    args = torch.randn(1, 3, 9), torch.tensor([1]), torch.randn(9, 4), torch.zeros(4)
+    with pytest.raises(ValueError, match="mask_token_id"):
+        fs.draft_tail_carry(*args, mask_token_id=mask_token_id)
+
+
 # --- options -----------------------------------------------------------------
 
 
@@ -201,6 +209,15 @@ def test_defaults_are_the_paper_values():
 def test_draft_lora_rank_outside_32_to_64_is_refused(rank):
     with pytest.raises(ValueError, match="draft_lora_rank must be 32-64"):
         fs.FuseSpecOptions(draft_lora_rank=rank).validate()
+
+
+@pytest.mark.parametrize("change", [
+    {"draft_lora_rank": 48.5}, {"draft_lora_rank": True}, {"bigram_top_k": 2.5},
+    {"draft_tail_top_k": 64.0}, {"draft_tail_top_k": True}])
+def test_a_count_that_is_not_a_whole_number_is_refused(change):
+    """A trainer would truncate it or fail on the flag; the card must not carry it."""
+    with pytest.raises(ValueError, match="whole number"):
+        fs.FuseSpecOptions(**change).cli_argv()
 
 
 @pytest.mark.parametrize("rank", [32, 64])

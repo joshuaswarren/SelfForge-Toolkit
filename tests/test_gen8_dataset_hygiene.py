@@ -320,6 +320,31 @@ def test_held_out_code_in_an_eval_trace_reply_is_caught(tmp_path):
     assert rep["counts"]["contaminated"] == len(rows) == 27
 
 
+def _grpo_row(trace, completion):
+    """The shape ``gen8_shard_packager`` writes: one prompt, several graded answers."""
+    return {"schema": "selfforge-gen8-grpo/1", "id": f"rsi3:cuda:gemv:{trace}", "group_id": "9f2c",
+            "prompt": "Write a verified cuda kernel for op `gemv`.", "completion": completion, "reward": 1.0}
+
+
+def test_grpo_answers_to_one_prompt_are_checked_and_kept_apart(tmp_path):
+    rows = [_grpo_row("w1", "@triton.jit\ndef gemv_rows(a_ptr, x_ptr):\n    pass"),
+            _grpo_row("w2", "@triton.jit\ndef gemv_tiled(a_ptr, x_ptr, block):\n    return block"),
+            _grpo_row("w3", f"# {SECRET_PHRASE}\n@triton.jit\ndef gemv_copied(a_ptr):\n    pass")]
+    rep = hy.run_hygiene([_traces(tmp_path, rows)], _benches(tmp_path), near_dedup=False)
+    assert rep["counts"]["exact_duplicates"] == 0
+    assert [r["id"][-2:] for r in rep["clean"]] == ["w1", "w2"]
+    assert [q["reason"] for q in rep["quarantine"]] == ["contamination"]
+
+
+@pytest.mark.parametrize("key", ["completion", "baseline_source", "ref_impl_code", "ref_source"])
+def test_a_leak_beside_a_clean_named_field_is_caught(tmp_path, key):
+    """Every field the packager reads for a prompt or an answer is a field a leak can sit in."""
+    rows = [{"trace_id": "t1", "candidate_source": "void main() { gl_Position = vec4(0.0); }",
+             key: f"// {SECRET_PHRASE}"}]
+    rep = hy.run_hygiene([_traces(tmp_path, rows)], _benches(tmp_path))
+    assert rep["counts"]["contaminated"] == 1 and rep["counts"]["clean"] == 0
+
+
 def test_rows_that_differ_only_in_a_number_are_not_duplicates(tmp_path):
     rows = [{"op": "x", "speedup": 1.5}, {"op": "x", "speedup": 2.0}]
     rep = hy.run_hygiene([_traces(tmp_path, rows)], _heldout_benches(), near_dedup=False)

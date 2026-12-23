@@ -93,6 +93,19 @@ def test_untrustworthy_traces_are_dropped_and_counted(tmp_path):
     assert {"another role", "no verified_by", "exact-duplicate"} <= set(report["dropped"])
 
 
+def test_near_twins_stay_when_their_answers_differ(tmp_path):
+    rows = []
+    for n in range(4):
+        body = " ".join(f"task{n}step{i} checked file{i}" for i in range(80))
+        wrong, fixed = f"{body} and all tests pass", f"{body} and two tests fail"
+        rows += [trace(f"{n}a", "sentinel", wrong, FLAG, task_id=f"pr-{n}"), trace(f"{n}b", "sentinel", fixed, FINE, task_id=f"pr-{n}"),
+                 trace(f"{n}c", "sentinel", wrong + " again", FLAG, task_id=f"pr-{n}")]
+    report = build(tmp_path, "sentinel", ("trace", jsonl(tmp_path / "t.jsonl", rows)))
+    verdicts = [json.loads(r["messages"][-1]["content"])["verdict"] for r in rows_of(tmp_path)]
+    assert sorted(verdicts) == ["flag"] * 4 + ["ok"] * 4
+    assert report["dropped"] == {"near-duplicate": 4}
+
+
 def test_secrets_are_redacted_and_the_evidence_still_matches(tmp_path):
     line = "deploy failed for ops@example.com from /home/alice/build"
     rows = [trace(n, context=line, target={**TRIAGE, "evidence": line}) for n in range(4)]

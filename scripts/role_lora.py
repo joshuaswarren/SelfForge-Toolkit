@@ -313,13 +313,27 @@ def _collect(role: str, sources: Sequence[tuple[str, str | Path]], max_chars: in
     return rows, dropped, redacted
 
 
-def _clean(rows: Sequence[Mapping[str, Any]], dropped: Counter) -> list[dict]:
+def _decision(row: Mapping[str, Any]) -> tuple:
+    if row["role"] not in CHOICES:
+        return ()
+    answer = json.loads(row["messages"][-1]["content"])
+    return tuple(answer[field] for field in CHOICES[row["role"]])
+
+
+def _clean(rows: Sequence[dict], dropped: Counter) -> list[dict]:
+    """Dedup and the benchmark firewall. Rows are compared only with rows that give the same decision: a wrong
+    input and its corrected twin look almost the same, and that pair is what teaches the difference."""
+    benches = {"optbench-v5h": hygiene.bench_v5h(), "optbench-apple-heldout": hygiene.bench_apple_heldout()}
+    groups, kept = defaultdict(list), set()
+    for row in rows:
+        groups[_decision(row)].append(row)
     with tempfile.TemporaryDirectory() as tmp:
-        write_jsonl(Path(tmp) / "rows.jsonl", rows)
-        report = hygiene.run_hygiene([Path(tmp) / "rows.jsonl"], {
-            "optbench-v5h": hygiene.bench_v5h(), "optbench-apple-heldout": hygiene.bench_apple_heldout()})
-    dropped.update(q["reason"] for q in report["quarantine"])
-    return report["clean"]
+        for group in groups.values():
+            write_jsonl(Path(tmp) / "rows.jsonl", group)
+            report = hygiene.run_hygiene([Path(tmp) / "rows.jsonl"], benches)
+            dropped.update(q["reason"] for q in report["quarantine"])
+            kept |= {r["id"] for r in report["clean"]}
+    return [row for key, row in {r["id"]: r for r in rows}.items() if key in kept]
 
 
 def _split(rows: list[dict], heldout_frac: float, seed: int) -> dict[str, list[dict]]:

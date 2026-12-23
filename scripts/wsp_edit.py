@@ -19,6 +19,18 @@ claim, like QAD before it):
   (>= 5,000 tokens): one contract in the first eighth of the context, asked
   for by the last token. Same fixture convention as loopres_recall_gate
   (Gen-6 LoopRes/LT2, Workbook #71).
+- ``stratified accuracy`` of that slice: the solve rate per DEPTH STRATUM.
+  The range a contract may sit in is cut into ``CLOSED_SLICE_STRATA`` equal
+  quarters, stratum 0 the farthest from the question, and tasks fill them
+  round-robin. The gate holds in every stratum, not only on the total.
+- ``weight-outlier ratio`` of a tensor: ``max|w| / median|w|``. The dispatch
+  names it the Coreglass max/median weight-outlier metric; Coreglass itself
+  defines no such ratio, so this is the definition. The largest weight sets
+  the range a max-scaled uniform grid must cover and the median is the
+  typical weight, so a ratio that doubles costs the typical weight one bit.
+  An edit may not raise the ratio of a tensor it touches past
+  ``OUTLIER_GROWTH_LIMIT`` times its base value. The limit is this module's
+  choice, not a measured threshold.
 
 The edits are training-free:
 
@@ -61,6 +73,9 @@ DEFAULT_BUDGET_BYTES = 100 * 1024
 DEFAULT_DT_MAX_OFFSET = 0.25
 DEFAULT_DT_POINTS = 5
 CLOSED_SLICE_MIN_CONTEXT = 5120
+CLOSED_SLICE_FLOOR = 5000  # below this a slice is not "Closed 5k+"
+CLOSED_SLICE_STRATA = 4
+OUTLIER_GROWTH_LIMIT = 2.0  # one bit of dynamic range
 CLOSED_SLICE_MARKER = 205
 HOLDOUT_SEED_BASE = 326_000
 DEFAULT_TARGETS = ("looped.block.mlp.0", "looped.block.mlp.2")
@@ -486,7 +501,9 @@ def build_closed_slice(
     Each task hides one contract (a marker token, then its value) in the first
     eighth of ``min_context`` tokens of filler code. The last token repeats
     the marker: that is the question, and the value is the answer. The value
-    appears nowhere else in the context.
+    appears nowhere else in the context. Task ``i`` draws its position from
+    depth stratum ``i % CLOSED_SLICE_STRATA``, so four or more tasks fill
+    every stratum.
     """
     if min_context < 512:
         raise Refused("this slice is defined as >= 512 tokens; use the "
@@ -495,16 +512,19 @@ def build_closed_slice(
         raise Refused("n_tasks must be >= 1")
     rng = random.Random(seed)
     vocab_hi, value_base = 200, 210  # filler stays below the marker and the values
+    lo, span = min_context // 64, min_context // 8 - min_context // 64
     tasks = []
     for i in range(n_tasks):
         tokens = [rng.randrange(3, vocab_hi) for _ in range(min_context)]
-        pos = rng.randrange(min_context // 64, min_context // 8)
+        stratum = i % CLOSED_SLICE_STRATA
+        pos = lo + rng.randrange(stratum * span // CLOSED_SLICE_STRATA,
+                                 (stratum + 1) * span // CLOSED_SLICE_STRATA)
         value = value_base + rng.randrange(60)
         tokens[pos], tokens[pos + 1] = CLOSED_SLICE_MARKER, value
         tokens[-1] = CLOSED_SLICE_MARKER
         tasks.append({"task_id": f"closed5k-{i}", "tokens": tokens,
                       "answer": value, "ctx_len": min_context,
-                      "contract_position": pos})
+                      "contract_position": pos, "stratum": stratum})
     return tasks
 
 
@@ -523,11 +543,68 @@ def lt2_policy(model: torch.nn.Module, n_loops: int | None = None):
 
 
 def score_closed_slice(policy: Callable[[Sequence[int]], int], tasks: Sequence[dict]) -> dict:
-    """Solve fraction over the slice; effort = one answer token per task."""
+    """Solve fraction over the slice, and the count per depth stratum;
+    effort = one answer token per task."""
     hits = [policy(task["tokens"]) == task["answer"] for task in tasks]
+    strata = [{"n": 0, "solved": 0} for _ in range(CLOSED_SLICE_STRATA)]
+    for task, hit in zip(tasks, hits):
+        strata[task["stratum"]]["n"] += 1
+        strata[task["stratum"]]["solved"] += hit
     return {"n": len(tasks), "solved": sum(hits),
             "solve_rate": sum(hits) / len(hits) if hits else 0.0,
-            "effort": float(len(tasks))}
+            "effort": float(len(tasks)), "strata": strata}
+
+
+def closed_slice_gate(base: Mapping, edit: Mapping) -> dict:
+    """Closed-slice non-regression on two scores of the SAME tasks, stratified
+    by contract depth: the edit may not solve fewer tasks in any stratum. A
+    total can hide far contracts lost for near ones gained. 0 against 0 is
+    not a pass."""
+    pairs = list(zip(base["strata"], edit["strata"], strict=True))
+    if any(b["n"] == 0 for b, _e in pairs):
+        raise Refused(f"the stratified check needs a task in each of the "
+                      f"{CLOSED_SLICE_STRATA} depth strata: build the slice with "
+                      f"n_tasks >= {CLOSED_SLICE_STRATA}")
+    regressed = [k for k, (b, e) in enumerate(pairs) if e["solved"] < b["solved"]]
+    return {
+        "base": base["solve_rate"], "edit": edit["solve_rate"],
+        "strata": [{"n": b["n"], "base": b["solved"] / b["n"], "edit": e["solved"] / b["n"]}
+                   for b, e in pairs],
+        "regressed_strata": regressed,
+        # shortcut: a trade inside one stratum still passes, go per-task (as
+        # NIAH does per key) when a real model shows one
+        "pass": edit["solved"] >= 1 and not regressed,
+    }
+
+
+def weight_outlier_ratio(weight: torch.Tensor) -> float | None:
+    """``max|w| / median|w|`` of one tensor. None when the median is 0: more
+    than half the tensor is exactly zero, so it has no typical weight."""
+    magnitude = weight.detach().abs().flatten().double()
+    median = float(magnitude.median())
+    return float(magnitude.max()) / median if median > 0.0 else None
+
+
+def weight_outlier_gate(
+    base: torch.nn.Module,
+    edited: torch.nn.Module,
+    tensors: Sequence[str],
+    *,
+    limit: float = OUTLIER_GROWTH_LIMIT,
+) -> dict:
+    """The edit may not raise a named parameter's weight-outlier ratio past
+    ``limit`` times its base value. A tensor whose base has no ratio is
+    reported as unmeasured (``base: None``) and does not fail; ``measured``
+    counts the tensors the gate did judge."""
+    base_params, edit_params = dict(base.named_parameters()), dict(edited.named_parameters())
+    rows = {}
+    for name in tensors:
+        b, e = weight_outlier_ratio(base_params[name]), weight_outlier_ratio(edit_params[name])
+        rows[name] = {"base": b, "edit": e,
+                      "pass": b is None or (e is not None and e <= limit * b)}
+    return {"limit": limit, "per_tensor": rows,
+            "measured": sum(row["base"] is not None for row in rows.values()),
+            "pass": all(row["pass"] for row in rows.values())}
 
 
 def score_niah_recall(model: torch.nn.Module, *, ctx_len: int = 4096,
@@ -573,6 +650,15 @@ def paired_seed_gate(
     }
 
 
+def gate_verdict(gates: Mapping[str, Mapping | None], ctx_len: int) -> str:
+    """``fail`` when an active gate fails. Otherwise ``pass``, but only on a
+    slice whose shortest task has ``CLOSED_SLICE_FLOOR`` tokens: below that
+    the Closed 5k+ gate never ran, and the word is ``pass-below-5k``."""
+    if not all(gate["pass"] for gate in gates.values() if gate is not None):
+        return "fail"
+    return "pass" if ctx_len >= CLOSED_SLICE_FLOOR else "pass-below-5k"
+
+
 def delta_norm(patch: Mapping) -> float:
     """Frobenius norm of the whole rank-1 patch, over all of its targets."""
     return math.sqrt(sum(
@@ -596,7 +682,11 @@ def run_gates(
     - paired seeds: the LoRA edit beats its norm-matched orthogonal placebo
       at every seed, on a slice drawn for that seed alone (Concept Country
       control);
-    - closed slice: the edit does not regress the Closed 5k+ slice;
+    - closed slice: the edit does not regress the Closed 5k+ slice in any
+      depth stratum, and only a slice of 5,000+ tokens earns ``pass``: a
+      clean run on a shorter one is ``pass-below-5k``;
+    - weight outliers: the LoRA edit does not raise the max/median ratio of
+      a weight it touches past ``OUTLIER_GROWTH_LIMIT`` times its base;
     - NIAH recall: the edit loses no key the base model recalls;
     - dt monotonicity: judged again here from the sweep's own curve.
 
@@ -628,14 +718,17 @@ def run_gates(
 
     work = copy.deepcopy(model)
     touched = []
+    outlier = None
     if patch is not None:
         touched += apply_lora_patch(work, patch)
+        outlier = weight_outlier_gate(model, work, [f"{name}.weight" for name in touched])
     if dt_patch is not None:
         touched += apply_dt_patch(work, dt_patch)
 
     slice_tasks = slice_tasks if slice_tasks is not None else build_closed_slice(n_tasks=12)
-    base_slice = score_closed_slice(lt2_policy(model, n_loops), slice_tasks)
-    edit_slice = score_closed_slice(lt2_policy(work, n_loops), slice_tasks)
+    closed = closed_slice_gate(score_closed_slice(lt2_policy(model, n_loops), slice_tasks),
+                               score_closed_slice(lt2_policy(work, n_loops), slice_tasks))
+    ctx_len = min(task["ctx_len"] for task in slice_tasks)
     niah = lrg.recall_regression_gate(
         score_niah_recall(model, ctx_len=niah_ctx, n_loops=n_loops),
         score_niah_recall(work, ctx_len=niah_ctx, n_loops=n_loops), min_keys=1)
@@ -644,7 +737,7 @@ def run_gates(
         """Edit vs placebo on the same tasks, which no other seed and no
         calibration set shares. The placebo is the orthogonal direction's own
         first-order patch, applied to its own copy of the base model."""
-        tasks = build_closed_slice(len(slice_tasks), min_context=slice_tasks[0]["ctx_len"],
+        tasks = build_closed_slice(len(slice_tasks), min_context=ctx_len,
                                    seed=HOLDOUT_SEED_BASE + seed)
         placebo_patch = build_lora_patch(model, placebo_directions(directions, seed),
                                          scale=patch["scale"], targets=_patch_targets(patch))
@@ -660,23 +753,20 @@ def run_gates(
     paired = paired_seed_gate(effect, seeds=seeds) if patch is not None else None
     gates = {
         "paired_seed_placebo": paired,
-        "closed_slice_nonregression": {
-            "base": base_slice["solve_rate"], "edit": edit_slice["solve_rate"],
-            "ctx_len": slice_tasks[0]["ctx_len"],
-            "pass": edit_slice["solved"] >= max(base_slice["solved"], 1)},
+        "closed_slice_nonregression": {**closed, "ctx_len": ctx_len},
         "niah_recall_nonregression": {
             "base": niah["baseline_hit_rate"], "edit": niah["candidate_hit_rate"],
             "ctx_len": niah_ctx, "lost_keys": [r["key"] for r in niah["regressions"]],
             "pass": niah["ok"]},
         "dt_monotonic": dt_gate,
+        "weight_outlier": outlier,
     }
     return {
         "schema": "wsp-gate-report/1",
         "touched": sorted(set(touched)),
         "directions_digest": directions.digest() if directions is not None else None,
         "gates": gates,
-        "verdict": "pass" if all(g["pass"] for g in gates.values() if g is not None)
-                   else "fail",
+        "verdict": gate_verdict(gates, ctx_len),
     }
 
 

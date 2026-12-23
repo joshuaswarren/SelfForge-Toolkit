@@ -421,10 +421,19 @@ def group_relative_advantages(
         raise GatedErlError("rewards must not be empty")
     if not all(math.isfinite(value) for value in values):
         raise GatedErlError(f"rewards must be finite, got {values}")
-    mean = sum(values) / len(values)
-    var = sum((v - mean) ** 2 for v in values) / len(values)
-    scale = math.sqrt(var)
-    return tuple((v - mean) / (scale + eps) for v in values)
+    # A NaN eps gives NaN advantages, a negative one flips their sign, and 0 divides a tie by 0.
+    if not 0 < eps < math.inf:
+        raise GatedErlError(f"eps must be finite and positive, got {eps}")
+    try:
+        mean = sum(values) / len(values)
+        scale = math.sqrt(sum((v - mean) ** 2 for v in values) / len(values))
+        advantages = tuple((v - mean) / (scale + eps) for v in values)
+    except OverflowError:
+        advantages = (math.nan,)
+    # Finite rewards near the float limit overflow the sum or the square.
+    if not all(map(math.isfinite, advantages)):
+        raise GatedErlError("rewards are too large to normalize")
+    return advantages
 
 
 def masked_grpo_loss(
@@ -484,7 +493,11 @@ def masked_grpo_loss(
         if not bool(torch.isfinite(adv).all()):
             raise GatedErlError("advantages must be finite")
         nll = nll * adv.reshape(-1, 1).expand(labels_b.shape)[active]
-    return nll.sum() / max(1, nll.numel())
+    loss = nll.sum() / max(1, nll.numel())
+    # Finite advantages near the float32 limit overflow the product or the sum.
+    if not bool(torch.isfinite(loss)):
+        raise GatedErlError("the loss is not finite: the advantages are too large")
+    return loss
 
 
 # ------------------------------------------------------------- sparse STIRs

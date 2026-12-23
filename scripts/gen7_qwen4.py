@@ -136,6 +136,10 @@ def rollout_plan(cfg: dict, mode: str, tasks: list[dict], seed: int) -> list[dic
 def rewards(cfg, mode, passed, tokens, tools):
     """Shape verified passes only. Rows are low, high, xhigh, respectively."""
     limits = torch.tensor([cfg[mode]["budgets"][e] for e in EFFORTS], device=passed.device)
+    # `validate` checks this, but a config can skip it. A negative budget pays for more
+    # tokens and more tool calls; a tool budget of 0 gives 0 / 0.
+    if not (limits > 0).all():
+        raise ValueError(f"{mode} budgets must be positive")
     length, calls = limits.T.unsqueeze(-1).unbind()
     return passed.float() * (1 + .2 * (1 - tools / calls).clamp_min(0) - .2 * (tokens / length).clamp_max(1))
 

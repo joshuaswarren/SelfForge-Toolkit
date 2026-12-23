@@ -110,10 +110,17 @@ def grpo_advantages(rewards: list[float], *, eps: float = _EPS) -> list[float]:
         raise ValueError("empty group")
     if not 0 < eps < math.inf:
         raise ValueError(f"eps must be finite and positive, got {eps}")
-    mean = sum(rewards) / len(rewards)
-    var = sum((r - mean) ** 2 for r in rewards) / len(rewards)
-    std = math.sqrt(var)
-    return [(r - mean) / (std + eps) for r in rewards]
+    rewards = [_float(r, f"reward {i}") for i, r in enumerate(rewards)]
+    try:
+        mean = sum(rewards) / len(rewards)
+        std = math.sqrt(sum((r - mean) ** 2 for r in rewards) / len(rewards))
+        adv = [(r - mean) / (std + eps) for r in rewards]
+    except OverflowError:
+        adv = [math.nan]
+    # Finite rewards near the float limit overflow the sum or the square.
+    if not all(map(math.isfinite, adv)):
+        raise ValueError("rewards are too large to normalize")
+    return adv
 
 
 def prob_weighted_advantages(

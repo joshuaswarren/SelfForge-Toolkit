@@ -457,7 +457,7 @@ class LiteTreeSpeculatorRecipe:
 
     verifier: str = "joshuaswarren/SelfForge-35B-Gen7"
     verifier_num_hidden_layers: int = 40
-    verifier_hidden_size: int = 4096
+    verifier_hidden_size: int = 2048
     speculator_type: str = DEFAULT_SPECULATOR_TYPE
     draft_num_layers: int = DEFAULT_DRAFT_NUM_LAYERS
     draft_param_budget: int = DEFAULT_DRAFT_PARAM_BUDGET
@@ -469,7 +469,7 @@ class LiteTreeSpeculatorRecipe:
     temperature: float = DEFAULT_TEMPERATURE
     max_anchors: int = 1024
     total_seq_len: int = 8192
-    vocab_size: int = 151936
+    vocab_size: int = 248320
     tap_layer_ids: list[int] | None = None
     include_last_layer: bool = True
     w_ce: float = 0.1
@@ -628,21 +628,21 @@ def _recipe_for_target(name: str) -> LiteTreeSpeculatorRecipe:
     if name in ("gen7-35b-spark", "spark", "gen7"):
         base.verifier = "joshuaswarren/SelfForge-35B-Gen7"
         base.verifier_num_hidden_layers = 40
-        base.verifier_hidden_size = 4096
+        base.verifier_hidden_size = 2048
         base.tap_layer_ids = [4, 20, 36]
         base.batch_anchors = 64
     elif name in ("gen7-35b-m5", "m5"):
         # M5 unified memory: smaller anchor batch keeps 17 GiB honest.
         base.verifier = "joshuaswarren/SelfForge-35B-Gen7"
         base.verifier_num_hidden_layers = 40
-        base.verifier_hidden_size = 4096
+        base.verifier_hidden_size = 2048
         base.tap_layer_ids = [4, 20, 36]
         base.batch_anchors = 48
     elif name in ("gen7-9b", "9b"):
         base.verifier = "joshuaswarren/SelfForge-9B-Gen7"
-        base.verifier_num_hidden_layers = 36
-        base.verifier_hidden_size = 2560
-        base.tap_layer_ids = [2, 18, 33]
+        base.verifier_num_hidden_layers = 32
+        base.verifier_hidden_size = 4096
+        base.tap_layer_ids = [2, 16, 29]
         base.draft_num_layers = 4
         base.draft_param_budget = 300_000_000
         base.batch_anchors = 96

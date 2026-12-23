@@ -31,15 +31,15 @@ python3 scripts/litetree_speculator_recipe.py --demo-loss --demo-tree
 | Draft layers / budget | 3 / 450M | 3 / 450M | 4 / 300M |
 | Block / tree | 8 (anchor+7) / 8 nodes | same | same |
 | `batch_anchors` | 64 | **48** | 96 |
-| Estimated total | **7.48 GiB** | 7.41 GiB | ~7.5 GiB |
+| Estimated total | **7.96 GiB** | 7.64 GiB | 6.36 GiB |
 
 Loss pair: `0.1·CE(dflash_decay β=2.0) + 0.9·TV(T=1 acceptance)` —
 CE teaches the marginals, the TV term prices exactly what temperature-1
 serving accepts.
 
 Memory receipt (spark preset): params+grads 1.68, optimizer trio 5.03,
-cached hidden states 0.001, activations 0.014, logits buffers 0.76,
-resident target **0.0** → 7.48 GiB. The `capture_mode="resident"` knob
+cached hidden states 0.001, activations 0.007, logits buffers 1.24,
+resident target **0.0** → 7.96 GiB. The `capture_mode="resident"` knob
 adds `target_weight_gib` honestly for small verifiers.
 
 ## LiteTree serving contract
@@ -56,5 +56,5 @@ Static card: `configs/litetree-gen7-35b-spark.yaml` (emitted by the script).
 ## Tests
 
 ```bash
-pytest tests/test_litetree_speculator_recipe.py   # 27 tests, CPU only
+pytest tests/test_litetree_speculator_recipe.py   # CPU only
 ```

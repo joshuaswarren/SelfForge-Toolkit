@@ -39,8 +39,8 @@ budget:
   draft_params_grads_gib: 1.676
   optimizer_states_gib: 5.029
   cached_hidden_states_gib: 0.001
-  activations_gib: 0.014
-  logits_buffers_gib: 0.761
+  activations_gib: 0.007
+  logits_buffers_gib: 1.243
   resident_target_gib: 0.0
-  total_gib: 7.481
+  total_gib: 7.956
 seed: 42

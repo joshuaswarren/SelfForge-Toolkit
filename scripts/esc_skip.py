@@ -207,6 +207,7 @@ class EmbeddingSkip(torch.nn.Module):
                             if plan.embedding_scale else None)
         self._handles: list = []
         self._normed: torch.Tensor | None = None
+        self._last_runs = 0  # runs of the last layer since the stored embedding was looked up
         self._enabled = True
         self._probe: dict[int, dict[str, Any]] | None = None
 
@@ -239,6 +240,7 @@ class EmbeddingSkip(torch.nn.Module):
             handle.remove()
         self._handles = []
         self._normed = None
+        self._last_runs = 0
         for model, owner in list(_ATTACHED.items()):
             if owner is self:
                 del _ATTACHED[model]
@@ -247,12 +249,23 @@ class EmbeddingSkip(torch.nn.Module):
 
     def _reset(self, _module, _args, _kwargs) -> None:
         self._normed = None
+        self._last_runs = 0
+
+    def _finish(self, _module, _args, _output) -> None:
+        self._last_runs += 1
 
     def _capture(self, _module, _inputs, output) -> None:
         # The first embedding lookup of a forward is the token embedding; a
         # later call (a per-layer embedding table sharing the module) is not.
-        if not self._enabled or self._normed is not None or not isinstance(output, torch.Tensor):
+        # Once the last layer has run its full count the forward is over, and
+        # the next lookup starts a new one. A caller that enters below the
+        # attached module (``model.model(ids)``) never fires ``_reset``, and
+        # would otherwise get the previous prompt's embedding in its shortcuts.
+        if not self._enabled or not isinstance(output, torch.Tensor):
             return
+        if self._normed is not None and self._last_runs < self.plan.invocations[-1]:
+            return
+        self._last_runs = 0
         # Half-precision embeddings are normalized in FP32; FP32 and FP64 keep their own width.
         u = output.detach().to(torch.promote_types(output.dtype, torch.float32))
         self._normed = u * torch.rsqrt(u.square().mean(-1, keepdim=True) + self.eps)
@@ -386,6 +399,7 @@ def attach(model: torch.nn.Module, *, layers: str | None = None, embedding: str 
                     table.register_forward_hook(esc._capture)]
     esc._handles += [module.register_forward_pre_hook(esc._layer_hook(index), with_kwargs=True)
                      for index, module in enumerate(modules)]
+    esc._handles.append(modules[-1].register_forward_hook(esc._finish))
     _ATTACHED[model] = esc
     return esc
 
@@ -471,7 +485,8 @@ def diagnose(model: torch.nn.Module, esc: EmbeddingSkip, examples: Sequence[Mapp
                     f"example {position}: the zero-init loss {float(attached)!r} differs from "
                     f"the base model's {float(bare)!r}. A forward that is not deterministic "
                     "(dropout in train mode) also causes this; run in eval mode")
-        identity = {"examples": len(checked), "equal": True}
+        # Nothing checked is nothing proven: no claim, as for a trained ESC.
+        identity = {"examples": len(checked), "equal": True} if checked else None
     sums = {name: torch.zeros_like(p, dtype=torch.float64) for name, p in parameters.items()}
     probe: dict[int, dict[str, Any]] = {}
     tokens = 0.0

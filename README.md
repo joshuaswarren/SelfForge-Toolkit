@@ -473,6 +473,12 @@ licenses + provenance beside each tree):
 - `scripts/loop_quant.py`: keeps a looped model's most sensitive tensors at 8
   bits inside the same size budget (`rco_recipe.py --loop-config`), and checks
   that an imatrix was collected at full loop depth; see `docs/looped-models.md`
+- `scripts/role_lora.py`: role-specialist LoRAs (triage, sentinel, compaction,
+  kernel proposals) that stay unmerged next to one base model. Turns verified
+  traces and OpenTeam event logs into per-role SFT rows, prints the training
+  command, scores the adapter against the base on held-out tasks, and writes a
+  manifest for request-time serving. No adapter is trained yet; see
+  `docs/role-lora.md`
 - `scripts/export_gguf.sh` — merged → Q4_K_M GGUF (gates included)
 - `tests/` — pytest suite covering DPG, GSQ-RCO quantization, whole-program
   speedup-coverage grading, ArtRL + RSI-Audit, DPG A/B eval, and GGUF

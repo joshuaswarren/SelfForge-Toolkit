@@ -466,6 +466,13 @@ licenses + provenance beside each tree):
   conflicting stage rewards, rows lost between corpus prep and the trainer, an
   editable verifier, or reasoning text reaching a rubric grader; see
   `docs/cascade-rl-gate.md`
+- `scripts/depth_distill.py`: a looped model at full depth teaches itself at
+  fewer loops, after NVIDIA's Dory2.0. The frozen teacher costs one copy of the
+  trainable weights. Tested on the LT2 prototype only; see
+  `docs/looped-models.md`
+- `scripts/loop_quant.py`: keeps a looped model's most sensitive tensors at 8
+  bits inside the same size budget (`rco_recipe.py --loop-config`), and checks
+  that an imatrix was collected at full loop depth; see `docs/looped-models.md`
 - `scripts/export_gguf.sh` — merged → Q4_K_M GGUF (gates included)
 - `tests/` — pytest suite covering DPG, GSQ-RCO quantization, whole-program
   speedup-coverage grading, ArtRL + RSI-Audit, DPG A/B eval, and GGUF

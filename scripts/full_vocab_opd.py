@@ -1438,7 +1438,7 @@ class _BlockwiseTargetLogpFunction(torch.autograd.Function):
         return (out_h, None, out_w, out_b, None, None, None, None, None)
 
 
-def blockwise_per_example_logp(
+def blockwise_target_logp(
     student_hidden: torch.Tensor,
     labels: torch.Tensor,
     student_weight: torch.Tensor,
@@ -1446,11 +1446,10 @@ def blockwise_per_example_logp(
     *,
     config: OPDConfig = OPDConfig(),
 ) -> torch.Tensor:
-    """Drop-in hidden-state equivalent of ``delight.per_example_logp(logits, labels)``.
+    """Log-probability ``[B, T-1]`` of each labeled next token, 0 where the label is ``-100``.
 
-    Computes the mean per-example log-probability of labeled (non ``-100``)
-    next tokens directly from ``student_hidden`` ``[B, T, d_S]`` and
-    ``student_weight`` ``[V, d_S]`` without materializing ``[B, T, V]`` logits.
+    Works from ``student_hidden`` ``[B, T, d_S]`` and ``student_weight``
+    ``[V, d_S]`` without materializing ``[B, T, V]`` logits.
     """
     config.validate()
     if student_hidden.ndim != 3:
@@ -1462,20 +1461,13 @@ def blockwise_per_example_logp(
         raise ValueError(
             f"labels shape {tuple(labels.shape)} != ({bsz}, {seq_len})"
         )
-    if seq_len < 2:
-        work_dtype = (
-            torch.float64 if student_hidden.dtype == torch.float64 else torch.float32
-        )
-        return (student_hidden.sum() * 0.0).to(work_dtype).expand(bsz)
-
     h_shift = student_hidden[:, :-1, :].reshape(-1, d_model)
     tgt_shift = labels[:, 1:].reshape(-1)
-    mask = tgt_shift != -100
-    active_idx = torch.nonzero(mask, as_tuple=False).squeeze(-1)
+    active_idx = torch.nonzero(tgt_shift != -100, as_tuple=False).squeeze(-1)
     work_dtype = torch.float64 if student_hidden.dtype == torch.float64 else torch.float32
 
     if active_idx.numel() == 0:
-        return (student_hidden[:1, :1, :1].sum() * 0.0).to(work_dtype).expand(bsz)
+        return (student_hidden[:1, :1, :1].sum() * 0.0).to(work_dtype).expand(bsz, seq_len - 1)
 
     active_lp = _BlockwiseTargetLogpFunction.apply(
         h_shift.index_select(0, active_idx),
@@ -1489,8 +1481,23 @@ def blockwise_per_example_logp(
         config.student_softcap,
     )
     tok_lp = torch.zeros((bsz * (seq_len - 1),), dtype=active_lp.dtype, device=active_lp.device)
-    tok_lp = tok_lp.index_copy(0, active_idx, active_lp).reshape(bsz, seq_len - 1)
-    denom = mask.reshape(bsz, seq_len - 1).to(tok_lp.dtype).sum(dim=-1).clamp(min=1.0)
+    return tok_lp.index_copy(0, active_idx, active_lp).reshape(bsz, seq_len - 1)
+
+
+def blockwise_per_example_logp(
+    student_hidden: torch.Tensor,
+    labels: torch.Tensor,
+    student_weight: torch.Tensor,
+    student_bias: torch.Tensor | None = None,
+    *,
+    config: OPDConfig = OPDConfig(),
+) -> torch.Tensor:
+    """Drop-in hidden-state equivalent of ``delight.per_example_logp(logits, labels)``:
+    the mean of :func:`blockwise_target_logp` over each example's labeled tokens.
+    """
+    tok_lp = blockwise_target_logp(
+        student_hidden, labels, student_weight, student_bias, config=config)
+    denom = (labels[:, 1:] != -100).to(tok_lp.dtype).sum(dim=-1).clamp(min=1.0)
     return tok_lp.sum(dim=-1) / denom
 
 

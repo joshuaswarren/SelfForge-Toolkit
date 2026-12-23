@@ -25,6 +25,26 @@ JSONL files with one trace per line, of either shape:
 `--base-model` must be the model that will be trained, exactly as the traces name it. A name that matches nothing is
 refused, and the message lists the names in the files.
 
+### Making the general log
+
+`scripts/general_replay_log.py` makes the second kind of file. The model that will be trained must answer the prompts.
+
+```bash
+python3 scripts/general_replay_log.py prompts --oasst2 2023-11-05_oasst2_ready.messages.jsonl.gz --count 400 \
+    --avoid eval-prompts.jsonl --out prompts.jsonl
+python3 scripts/general_replay_log.py run --prompts prompts.jsonl --endpoint http://127.0.0.1:8080/v1 \
+    --model NAME --out general-log.jsonl
+```
+
+`prompts` picks reviewed, human-written English first turns from
+[OpenAssistant/oasst2](https://huggingface.co/datasets/OpenAssistant/oasst2) (Apache-2.0), spread evenly over coding,
+reasoning and instruction. It leaves out kernel work, private data, copies, and text from OptBench, the general battery
+and the `--avoid` files. A larger `--count` with the same seed keeps the prompts that were picked before.
+
+`run` sends one request at a time. `model` and `finish_reason` are copied from the reply, never filled in, and failed
+requests are logged too. It stops when another model answers, or after five failures in a row. Start it again to go on:
+answers that were cut off are not asked again, because that would leave only short answers.
+
 ## Labels
 
 Every kept row gets `replay: true` and `replay_source: base-self-generated`. `replay_kind` is one of:

@@ -35,6 +35,8 @@ import math
 
 import torch
 
+from delight import finite_loss
+
 BETA = 1e-3
 
 # Algorithmic IS cap: past |log w| > LOGW_MAX the weight is pinned and only
@@ -80,7 +82,7 @@ def reinforce_k_loss(logp: torch.Tensor, logp_old: torch.Tensor,
         logw_c = logw.clamp(-LOGW_MAX, LOGW_MAX)
         terms = -logw_c.exp() * adv + (beta / 2) * logw ** 2
         n = mask.sum().clamp(min=1)
-        return terms.sum() / n
+        return finite_loss(terms.sum() / n)
     logw_c = logw.clamp(-LOGW_MAX, LOGW_MAX)
     terms = -logw_c.exp() * adv + (beta / 2) * logw ** 2
-    return terms.mean()
+    return finite_loss(terms.mean())

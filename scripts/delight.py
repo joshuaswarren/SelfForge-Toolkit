@@ -58,6 +58,14 @@ def dg_weights(log_probs, advantages, config: DelightConfig = DelightConfig()):
     return dg_gate(chi, config.eta), chi
 
 
+def finite_loss(loss):
+    """Refuse a NaN or infinite loss: one optimizer step on it destroys the weights."""
+    if not loss.isfinite():
+        raise ValueError("the loss is not finite: check the log-probs and advantages, also of "
+                         "rollouts that keep_mask drops (0 * nan is nan)")
+    return loss
+
+
 def dg_pg_loss(log_probs, advantages, config: DelightConfig = DelightConfig(),
                keep_mask=None):
     """DG policy-gradient loss: -mean(w * U * log pi), the negative of the
@@ -69,8 +77,8 @@ def dg_pg_loss(log_probs, advantages, config: DelightConfig = DelightConfig(),
         keep_mask = chi >= config.filter_threshold
     if keep_mask is not None:
         n = keep_mask.sum().clamp(min=1)
-        return -(terms * keep_mask).sum() / n
-    return -terms.mean()
+        return finite_loss(-(terms * keep_mask).sum() / n)
+    return finite_loss(-terms.mean())
 
 
 def pg_loss(log_probs, advantages, keep_mask=None):
@@ -81,8 +89,8 @@ def pg_loss(log_probs, advantages, keep_mask=None):
     terms = advantages.detach() * log_probs
     if keep_mask is not None:
         n = keep_mask.sum().clamp(min=1)
-        return -(terms * keep_mask).sum() / n
-    return -terms.mean()
+        return finite_loss(-(terms * keep_mask).sum() / n)
+    return finite_loss(-terms.mean())
 
 
 def delight_diagnostics(log_probs, advantages,

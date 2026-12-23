@@ -116,9 +116,10 @@ def grpo_advantages(rewards: list[float], *, eps: float = _EPS) -> list[float]:
         std = math.sqrt(sum((r - mean) ** 2 for r in rewards) / len(rewards))
         adv = [(r - mean) / (std + eps) for r in rewards]
     except OverflowError:
-        adv = [math.nan]
-    # Finite rewards near the float limit overflow the sum or the square.
-    if not all(map(math.isfinite, adv)):
+        std, adv = math.inf, []
+    # Finite rewards near the float limit overflow the sum or the square. An infinite
+    # std turns every advantage into 0: finite, but the group trains nothing.
+    if not all(map(math.isfinite, (std, *adv))):
         raise ValueError("rewards are too large to normalize")
     return adv
 

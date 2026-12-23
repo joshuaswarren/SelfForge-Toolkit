@@ -140,6 +140,9 @@ def rewards(cfg, mode, passed, tokens, tools):
     # tokens and more tool calls; a tool budget of 0 gives 0 / 0.
     if not (limits > 0).all():
         raise ValueError(f"{mode} budgets must be positive")
+    # NaN fails both tests. A negative count would earn more than the largest reward.
+    if not ((tokens >= 0).all() and (tools >= 0).all()):
+        raise ValueError("token and tool counts must be at least 0")
     length, calls = limits.T.unsqueeze(-1).unbind()
     return passed.float() * (1 + .2 * (1 - tools / calls).clamp_min(0) - .2 * (tokens / length).clamp_max(1))
 
@@ -190,8 +193,9 @@ def grpo_loss(cfg, mode, logp, old_logp, mask, passed, tools, clip=0.2, step_tok
     adv = advantages.unsqueeze(-1)
     # A ratio past float32 (the rollout log-prob was near -inf) gives a finite loss with NaN
     # gradients when the advantage is positive. Padding has ratio 1, so this reads trained tokens only.
+    # A rollout log-prob of +inf is no probability, but its ratio of 0 looks like a token the policy dropped.
     unclipped = ratio * adv
-    if not torch.isfinite(unclipped).all():
+    if not torch.isfinite(unclipped).all() or ((old_logp == float("inf")) & mask).any():
         raise ValueError("non-finite probability ratio on a trained token")
     surrogate = torch.minimum(unclipped, ratio.clamp(1 - clip, 1 + clip) * adv)
     return -surrogate.masked_fill(~mask, 0).sum() / step.sum()

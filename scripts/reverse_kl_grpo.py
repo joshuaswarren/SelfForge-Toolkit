@@ -135,6 +135,12 @@ def grpo_reverse_kl_loss(
     # -inf - -inf. Zeroed inputs give ratio 1, advantage 0 and KL 0, with no gradient.
     pl, old_logp, ref_logp, adv = (
         t.float().masked_fill(~mask, 0.0) for t in (policy_logp, old_logp, ref_logp, advantages))
+    # No probability has a log of +inf, but the log-ratio clamp makes a finite loss of it. For
+    # old_logp mean_kl stays normal too, so neither the check on the loss nor ReverseKLGuard would
+    # see it. -inf is a probability that underflowed, which the clamp is there for.
+    for name, t in (("policy_logp", pl), ("old_logp", old_logp), ("ref_logp", ref_logp)):
+        if (t == math.inf).any():
+            raise ValueError(f"{name} is not finite: +inf on a counted token")
     ratio = torch.exp((pl - old_logp).clamp(-max_logratio, max_logratio))
     unclipped = -adv * ratio
     clipped = -adv * ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps)

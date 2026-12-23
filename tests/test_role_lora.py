@@ -67,6 +67,13 @@ def test_good_answers_are_accepted():
     assert rl.check_answer("compaction", "job 17", LOG) == "job 17"
 
 
+@pytest.mark.parametrize("role", rl.CHOICES)
+def test_the_prompt_shows_the_exact_answer_shape(role):
+    shape = json.loads(rl.SYSTEM[role][rl.SYSTEM[role].index("{"):])
+    assert list(shape) == [*rl.CHOICES[role], "evidence"]
+    assert all(shape[name].split(" or ") == list(values) for name, values in rl.CHOICES[role].items())
+
+
 # ---- dataset ----------------------------------------------------------------------------------
 
 def test_labelled_traces_become_role_rows_with_disjoint_tasks(tmp_path):

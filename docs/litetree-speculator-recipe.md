@@ -42,6 +42,10 @@ cached hidden states 0.001, activations 0.007, logits buffers 1.24,
 resident target **0.0** → 7.96 GiB. The `capture_mode="resident"` knob
 adds `target_weight_gib` honestly for small verifiers.
 
+Resident capture needs the verifier's size in `resident_target_gib`; the recipe
+refuses to run without it. `--fusespec` switches to FuseSpec's two-round training:
+see [fusespec-components.md](fusespec-components.md).
+
 ## LiteTree serving contract
 
 `build_litetree` is best-first over per-row top-K candidates scored by

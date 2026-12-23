@@ -24,6 +24,10 @@ from typing import Any, Iterable, Mapping, Sequence
 import torch
 import torch.nn.functional as F
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import fusespec_components as fusespec_lib  # noqa: E402
+
 SCHEMA = "dflash2-speculator-recipe/1"
 
 DEFAULT_SPECULATOR_TYPE = "dflash2"
@@ -41,6 +45,9 @@ FP8_BLOCK_BF16_IGNORE_PATTERNS: tuple[str, ...] = (
     r"(^|\.)(input_layernorm|post_attention_layernorm|hidden_norm|norm)(\.|$)",
     r"(^|\.)(embed_tokens|lm_head)(\.|$)",
 )
+
+# The bigram head trains in FP32, so FP8_BLOCK must leave it alone too.
+FUSESPEC_HEAD_PATTERN = r"(^|\.)bigram_head(\.|$)"
 
 _COMPILED_IGNORE = tuple(re.compile(p) for p in FP8_BLOCK_BF16_IGNORE_PATTERNS)
 
@@ -320,6 +327,8 @@ class DFlash2TrainRecipe:
     kv_bridge_mse_weight: float = DEFAULT_KV_BRIDGE_MSE_WEIGHT
     # None: bridge every resolved hidden-state tap layer.
     kv_bridge_tap_layer_ids: list[int] | None = None
+    # FuseSpec (Workbook #328): its two-round TV+CE loss replaces D-PACE CE.
+    fusespec: fusespec_lib.FuseSpecOptions | None = None
     seed: int = 42
     schema: str = SCHEMA
 
@@ -337,6 +346,10 @@ class DFlash2TrainRecipe:
             self.kv_bridge_tap_layer_ids,
             self.verifier_num_hidden_layers,
         )
+
+    def block_layout(self) -> dict[str, int]:
+        """Slot layout for ``fusespec_components``: each row block starts with its anchor."""
+        return {"positions_per_block": self.block_size, "anchor_slots": 1}
 
     def validate(self) -> None:
         if self.speculator_type != "dflash2":
@@ -367,11 +380,15 @@ class DFlash2TrainRecipe:
             if self.kv_bridge_kl_weight == 0 and self.kv_bridge_mse_weight == 0:
                 raise ValueError("at least one kv-bridge loss weight must be > 0")
             self.resolved_kv_bridge_tap_layers()
+        if self.fusespec is not None:
+            self.fusespec.validate()
         self.resolved_tap_layers()
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d["resolved_tap_layer_ids"] = self.resolved_tap_layers()
+        if self.fusespec is None:
+            del d["fusespec"]
         if self.kv_bridge:
             d["resolved_kv_bridge_tap_layer_ids"] = self.resolved_kv_bridge_tap_layers()
         return d
@@ -388,11 +405,15 @@ class DFlash2TrainRecipe:
                 "max_anchors": self.max_anchors,
                 "hidden_states_dtype": self.hidden_states_dtype,
             },
-            "loss": {
-                "loss_fn": self.loss_fn,
-                "per_position_loss_weight": self.per_position_loss_weight,
-                "dpace_alpha": self.dpace_alpha,
-            },
+            "loss": (
+                {
+                    "loss_fn": self.loss_fn,
+                    "per_position_loss_weight": self.per_position_loss_weight,
+                    "dpace_alpha": self.dpace_alpha,
+                }
+                if self.fusespec is None
+                else {"loss_fn": "fusespec"}
+            ),
             "optimizer": {
                 "optimizer": self.optimizer,
                 "lr": self.lr,
@@ -410,8 +431,16 @@ class DFlash2TrainRecipe:
             },
             "selfforge_extensions": {
                 "draft_quantization": self.draft_quantization,
-                "fp8_block_bf16_ignore": self.fp8_bf16_ignore,
+                "fp8_block_bf16_ignore": [
+                    *self.fp8_bf16_ignore,
+                    *([FUSESPEC_HEAD_PATTERN] if self.fusespec is not None else []),
+                ],
                 "draft_param_budget": self.draft_param_budget,
+                **(
+                    {"fusespec": self.fusespec.to_yaml_dict()}
+                    if self.fusespec is not None
+                    else {}
+                ),
                 **(
                     {
                         "kv_bridge": {
@@ -441,9 +470,15 @@ class DFlash2TrainRecipe:
             "--block-size", str(self.block_size),
             "--max-anchors", str(self.max_anchors),
             "--total-seq-len", str(self.total_seq_len),
-            "--loss-fn", self.loss_fn,
-            "--per-position-loss-weight", self.per_position_loss_weight,
-            "--dpace-alpha", str(self.dpace_alpha),
+            *(
+                [
+                    "--loss-fn", self.loss_fn,
+                    "--per-position-loss-weight", self.per_position_loss_weight,
+                    "--dpace-alpha", str(self.dpace_alpha),
+                ]
+                if self.fusespec is None
+                else ["--loss-fn", "fusespec", *self.fusespec.cli_argv()]
+            ),
             "--optimizer", self.optimizer,
             "--lr", str(self.lr),
             "--muon-lr", str(self.muon_lr),
@@ -573,9 +608,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--emit-json", type=Path)
     ap.add_argument("--emit-yaml", type=Path)
     ap.add_argument("--demo-loss", action="store_true")
+    ap.add_argument("--fusespec", action="store_true", help="two-round FuseSpec training")
     args = ap.parse_args(argv)
 
     recipe = _recipe_for_target(args.preset)
+    if args.fusespec:
+        recipe.fusespec = fusespec_lib.FuseSpecOptions()
     recipe.validate()
     receipt = recipe.to_dict()
     print(json.dumps({k: receipt[k] for k in sorted(receipt) if k != "fp8_bf16_ignore"}, indent=2))
@@ -585,7 +623,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.emit_yaml:
         _write_yaml(args.emit_yaml, recipe.to_speculators_yaml_dict())
 
-    if args.demo_loss:
+    if args.demo_loss and recipe.fusespec is not None:
+        print("demo_loss", fusespec_lib.demo_two_rounds(recipe.fusespec, **recipe.block_layout()))
+    elif args.demo_loss:
         torch.manual_seed(0)
         b, seq, vocab = 1, 16, 32
         logits = torch.randn(b, seq, vocab)

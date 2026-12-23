@@ -327,3 +327,60 @@ def test_demo_flags_run(capsys):
     assert lt.main(["--demo-loss", "--demo-tree"]) == 0
     out = capsys.readouterr().out
     assert "demo_loss" in out and "demo_tree" in out
+
+
+# --- FuseSpec (Workbook #328) -------------------------------------------------
+
+
+def _fusespec_recipe(**kw):
+    r = lt._recipe_for_target("gen7-35b-spark")
+    r.fusespec = lt.fusespec_lib.FuseSpecOptions(**kw)
+    return r
+
+
+def test_fusespec_replaces_the_old_loss_knobs_and_fits_the_budget():
+    r = _fusespec_recipe()
+    r.validate()
+    y = r.to_modelopt_yaml_dict()
+    assert y["fusespec"]["loss"]["w_tv"] == 2.7
+    old = {"dflash_ce_loss_alpha", "dflash_lilicorr_w_tv", "dflash_loss_decay_factor"}
+    assert not old & set(y["dflash"])
+    argv = r.train_cli_argv(data_path="d", save_path="s")
+    assert "--fusespec-tv-weight" in argv
+    assert not {"--ce-loss-alpha", "--lilicorr-tv-alpha", "--loss-decay-beta"} & set(argv)
+
+
+@pytest.mark.parametrize("preset", ["gen7-35b-spark", "gen7-35b-m5", "gen7-9b"])
+def test_every_preset_fits_the_budget_with_fusespec(preset):
+    r = lt._recipe_for_target(preset)
+    r.fusespec = lt.fusespec_lib.FuseSpecOptions()
+    r.validate()
+
+
+def test_fusespec_memory_counts_both_rounds_and_the_head():
+    plain = lt._recipe_for_target("gen7-35b-spark").memory_receipt()
+    fused = _fusespec_recipe().memory_receipt()
+    assert fused["logits_buffers_gib"] == pytest.approx(2 * plain["logits_buffers_gib"], abs=2e-3)
+    parts = sum(v for k, v in fused.items() if k != "total_gib")
+    assert fused["total_gib"] == pytest.approx(parts, abs=5e-3)
+    assert fused["fusespec_aux_gib"] > 0
+    assert fused["total_gib"] <= 17.0
+
+
+def test_draft_lora_needs_the_verifier_resident_and_budgeted():
+    r = _fusespec_recipe(draft_lora_rank=64)
+    with pytest.raises(ValueError, match="trains through the verifier"):
+        r.validate()
+    r.capture_mode = "resident"
+    with pytest.raises(ValueError, match="resident_target_gib"):
+        r.validate()
+    r.resident_target_gib = 65.0  # 35B in BF16
+    with pytest.raises(ValueError, match="exceeds"):
+        r.validate()  # not on a 17 GiB card
+    r.memory_budget_gib = 110.0  # DGX Spark / M5 Max class
+    r.validate()
+
+
+def test_fusespec_demo_uses_the_recipe_block_layout(capsys):
+    assert lt.main(["--fusespec", "--demo-loss"]) == 0
+    assert "'supervised_slots': 56.0" in capsys.readouterr().out  # 2 rounds * 4 blocks * 7

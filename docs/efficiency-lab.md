@@ -105,18 +105,19 @@ task, with alpha corrected for the number of comparisons.
    prove nothing. More attempts per task would help.
    `optbench_apple_eval.py` samples at temperature 0, so repeat runs of one model
    add no new traces.
-2. A GPU and a policy with `train(steps, credit)`. `step.context` is the chat so
-   far, `step.action` is the reply and `credit` multiplies its log-probability:
+2. A CUDA GPU. `scripts/ablation_lora_policy.py` is the real policy: a fresh LoRA
+   per run on one shared base model, trained with the clipped PPO objective and
+   graded by the benchmarks' own verifiers:
 
-```python
-from sample_efficiency_ablation import load_pool, run_ablation
-
-report = run_ablation(
-    load_pool("traces.jsonl"),
-    lambda seed: MyPolicy(seed),                    # fresh copy of the same base model
-    lambda policy: {**solve_v5h(policy), **solve_apple(policy)},   # {task_id: solved}
-)
+```bash
+python3 scripts/ablation_lora_policy.py --model Qwen/Qwen3-4B \
+    --pool all-attempts.jsonl --budgets 100 500 --output report.json
 ```
+
+It trains 3 arms x budgets x seeds (27 runs by default). Finished runs are saved
+in `report.json.cells.jsonl`, and the same command resumes after a lost session.
+"Solved" means correct output; speed is not graded. The learning rate and LoRA
+size are untuned defaults.
 
 `--synthetic` runs all of it on CPU with a toy policy and perfect verdicts:
 
@@ -134,7 +135,8 @@ which each report lists as `verdicts_used`.
 ## Tests
 
 ```sh
-pytest tests/test_efficiency_lab.py tests/test_sample_efficiency_ablation.py -q
+pytest tests/test_efficiency_lab.py tests/test_sample_efficiency_ablation.py \
+    tests/test_ablation_lora_policy.py -q
 ruff check scripts tests selfforge
 ```
 

@@ -16,7 +16,7 @@ Reads two ``optbench_apple_eval.py --out`` receipt JSONLs (one task per line,
 Usage::
 
     python3 scripts/optbench_apple_compare.py run_a.jsonl run_b.jsonl \
-        [--label-a NAME] [--label-b NAME]
+        [--label-a NAME] [--label-b NAME] [--audit report.json]
 """
 
 from __future__ import annotations
@@ -27,6 +27,9 @@ import math
 import sys
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import optbench_apple_diagnostics as diag  # noqa: E402
 
 COST_FIELDS = (
     "prompt_tokens",
@@ -153,12 +156,24 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("receipt_b", type=Path)
     ap.add_argument("--label-a", default=None)
     ap.add_argument("--label-b", default=None)
+    ap.add_argument("--audit", type=Path, default=None,
+                    help="contamination audit report.json; drop tasks that are not clean")
     args = ap.parse_args(argv)
 
     label_a = args.label_a or args.receipt_a.stem
     label_b = args.label_b or args.receipt_b.stem
-    report = compare(load_rows(args.receipt_a), load_rows(args.receipt_b),
-                     label_a, label_b)
+    a_rows, b_rows = load_rows(args.receipt_a), load_rows(args.receipt_b)
+    excluded = None
+    if args.audit:
+        try:
+            excluded = diag.audit_exclusions([*a_rows, *b_rows], diag.load_audit(args.audit))
+        except (OSError, ValueError) as e:
+            ap.error(str(e))
+        a_rows = {t: r for t, r in a_rows.items() if t not in excluded}
+        b_rows = {t: r for t, r in b_rows.items() if t not in excluded}
+    report = compare(a_rows, b_rows, label_a, label_b)
+    if excluded is not None:
+        report["audit_excluded"] = excluded
     print(json.dumps(report, indent=2))
     return 0
 

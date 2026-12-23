@@ -49,6 +49,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import optbench_apple as v5  # noqa: E402
+import optbench_apple_diagnostics as diag  # noqa: E402
 import optbench_apple_hf as hf_export  # noqa: E402
 import token_accounting as ta  # noqa: E402
 
@@ -430,6 +431,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     help="also write per-task trace rows (prompt messages, "
                     "raw responses, per-turn verdicts) for "
                     "optbench_trace_harvest.py")
+    ap.add_argument("--audit", type=Path, default=None,
+                    help="checkpoint_contamination_audit.py report.json; "
+                    "adds the solve rate over clean tasks only")
     ap.add_argument("--device", default="mps")
     ap.add_argument("--timing-iters", type=int, default=16,
                     help="ABBA timing iterations per task (0 = parity only)")
@@ -446,6 +450,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         tasks = [t for t in tasks if t.family in keep]
     if args.tasks:
         tasks = tasks[: args.tasks]
+    audit = None
+    if args.audit:
+        try:  # fail before any tokens are spent
+            audit = diag.load_audit(args.audit)
+            diag.audit_exclusions([t.task_id for t in tasks], audit)
+        except (OSError, ValueError) as e:
+            ap.error(str(e))
 
     def chat_fn(messages, max_tokens):
         return chat_with_usage(args.endpoint, args.model, messages,
@@ -507,6 +518,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "max_tokens": budget,
         "completion_cap": cap,
         "timing_iters": args.timing_iters,
+        "diagnostics": diag.diagnose(rows, audit),
     })
     args.out.with_suffix(".summary.json").write_text(
         json.dumps(summary, indent=2) + "\n")

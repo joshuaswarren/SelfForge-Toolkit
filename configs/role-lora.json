@@ -7,6 +7,7 @@
   "roles": {
     "triage": {"seq_len": 4096, "lora_r": 16, "lora_alpha": 32},
     "sentinel": {"seq_len": 8192, "lora_r": 16, "lora_alpha": 32},
+    "code_review": {"seq_len": 8192, "lora_r": 32, "lora_alpha": 64},
     "compaction": {"seq_len": 16384, "lora_r": 32, "lora_alpha": 64},
     "kernel_proposal": {"seq_len": 8192, "lora_r": 32, "lora_alpha": 64}
   }

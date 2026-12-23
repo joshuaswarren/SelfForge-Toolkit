@@ -409,3 +409,38 @@ def test_cli_diff_refuses_a_single_group_file(tmp_path, capsys):
     path.write_text(json.dumps({"group": "a", "actions": [{"name": "ls"}]}) + "\n")
     assert scope.main(["diff", str(path)]) == 44
     assert "at least 2 groups" in capsys.readouterr().err
+
+
+def test_load_actions_refuses_malformed_rows(tmp_path):
+    good = json.dumps({"group": "a", "actions": [{"name": "ls"}]})
+    path = tmp_path / "bad.jsonl"
+    for lines, match in (
+        ((good, "[1, 2]"), "not a JSON object"),
+        ((good, "42"), "not a JSON object"),
+        ((good, '{"group": "b", "action": '), "not JSON"),
+        ((good, json.dumps({"group": "b", "actions": "ls -la"})), "'actions' must be a list"),
+        ((good, json.dumps({"group": "b", "action": 5})), "not an object or a string"),
+        ((good, json.dumps({"group": "b", "actions": [{"name": "ls"}, None]})),
+         "not an object or a string"),
+        ((good, json.dumps({"group": "b", "action": ["ls"]})), "not an object or a string"),
+    ):
+        path.write_text("\n".join(lines) + "\n")
+        with pytest.raises(scope.Refused, match=match):
+            scope.load_actions(path)
+
+
+def test_cli_diff_refuses_malformed_files_with_44(tmp_path, capsys):
+    good = json.dumps({"group": "a", "actions": [{"name": "ls"}]})
+    path = tmp_path / "bad.jsonl"
+    for row in (json.dumps({"group": "b", "action": 5}),
+                "[1, 2]",
+                '{"group": "b", "action": '):
+        path.write_text(good + "\n" + row + "\n")
+        assert scope.main(["diff", str(path)]) == 44
+        assert json.loads(capsys.readouterr().err)["refused"]
+
+
+def test_summarize_refuses_a_non_object_non_string_action():
+    for bad in (5, None, ["ls"], 1.5):
+        with pytest.raises(scope.Refused, match="object or a string"):
+            scope.summarize(bad)

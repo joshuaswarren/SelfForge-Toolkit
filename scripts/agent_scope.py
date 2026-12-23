@@ -85,6 +85,8 @@ def summarize(action: dict | str, summarize_fn: Callable | None = None) -> str:
         if not isinstance(out, str) or not out.strip():
             raise Refused("the plugged-in summarizer returned no summary text")
         return out.strip()
+    if not isinstance(action, (dict, str)):
+        raise Refused("each action must be an object or a string")
     if isinstance(action, str):
         text, verb = action, "run"
     else:
@@ -267,10 +269,15 @@ def load_actions(path: Path) -> list[dict]:
     """Read {group, actions|action, trajectory?} jsonl rows into action records."""
     records: list[dict] = []
     with open(path, encoding="utf-8") as handle:
-        for line in handle:
+        for lineno, line in enumerate(handle, 1):
             if not line.strip():
                 continue
-            row = json.loads(line)
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as error:
+                raise Refused(f"line {lineno} is not JSON: {error.msg}") from None
+            if not isinstance(row, dict):
+                raise Refused(f"line {lineno} is not a JSON object")
             group = str(row.get("group") or "").strip()
             if not group:
                 raise Refused("every row needs a non-empty 'group'")
@@ -280,8 +287,12 @@ def load_actions(path: Path) -> list[dict]:
                 if one is None:
                     raise Refused("rows carry either 'actions': [...] or one 'action'")
                 actions = [one]
+            if not isinstance(actions, list):
+                raise Refused(f"line {lineno}: 'actions' must be a list")
             label = str(row.get("trajectory") or row.get("task") or "")
             for index, action in enumerate(actions):
+                if not isinstance(action, (dict, str)):
+                    raise Refused(f"line {lineno} action {index} is not an object or a string")
                 records.append({"group": group, "trajectory": label,
                                 "index": index, "action": action})
     if not records:

@@ -137,6 +137,18 @@ def test_verify_kernel_isolates_a_fault_that_needs_the_real_input(fault):
     assert [(g["gate"], g["pass"]) for g in rep["gates"]] == [("bounds", False), ("parity", False)]
 
 
+def test_verify_kernel_fails_a_candidate_that_is_wrong_on_its_first_call_only():
+    """The first call is the warm-up. Its wrong answer used to be thrown away."""
+    rep = _run_gate_in_subprocess("""\
+        calls = []
+        def candidate(x):  # pragma: no cover - child body
+            calls.append(x)
+            return x.upper() if len(calls) > 1 else b"JUNK"
+        report = verify_kernel(candidate, b"boom", b"BOOM")
+    """)
+    assert rep["pass"] is False
+
+
 def test_verify_kernel_never_runs_the_candidate_in_the_grader():
     rep = _run_gate_in_subprocess("""\
         import os

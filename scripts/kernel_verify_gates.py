@@ -199,10 +199,12 @@ def verify_kernel(candidate, input_bytes: bytes, expected: bytes,
         buf = (ctypes.c_char * length).from_address(addr)
         buf.raw = input_bytes
         data = buf.raw
-        candidate(data)  # warm-up, so the timed run is not the first
+        warm = bytes(candidate(data))  # warm-up, so the timed run is not the first
         t0 = time.perf_counter()
         out = bytes(candidate(data))
         dt = time.perf_counter() - t0
+        if warm != out:
+            raise ValueError("candidate output changes between two calls on one input")
         if len(out) > length:
             raise ValueError("candidate output exceeds the guarded page")
         buf[: len(out)] = out

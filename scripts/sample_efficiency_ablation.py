@@ -1,29 +1,32 @@
 #!/usr/bin/env python3
-"""Fixed-budget causal-localization versus sparse-reward ablation (#16160/#16167).
+"""Does step-level credit need fewer verified traces than outcome reward? (#16160/#16167)
 
-Each training cell consumes exactly 100, 500, or 2,000 traces. Both arms use
-identical nested trace selections and fresh learners; only credit assignment
-changes. Sparse outcome reward copies the terminal binary outcome to every
-step. Causal error localization targets only the annotated faulty steps as
-errors and leaves correct steps with positive targets.
+Trains one policy per (seed, budget, arm) on exactly 100, 500 or 2,000 verified
+traces of public tasks and scores it by solve rate on tasks it never saw: the 42
+OptBench-v5h and 20 OptBench-Apple held-out tasks. All arms get the same nested
+traces, policy seed and order. Only the credit of each step differs:
 
-Input is JSONL containing OptBench-v5h (``v5-hld-*``) or OptBench-Apple
-(``oa-*``) eval rows augmented with a ``steps`` list. Each step has a reusable
-``action_id`` and a boolean ``causal_error``. Failed traces must contain at
-least one causal error; successful traces cannot contain one. This clean-room
-harness does not infer missing causal labels.
+* ``sparse_outcome``         every step gets the final outcome (+1 / -1).
+* ``causal_localization``    every step gets its own verifier verdict (+1 / -1);
+                             a step the verifier did not judge gets 0.
+* ``shuffled_localization``  the control: the same verdicts, randomly reassigned
+                             to steps of the same trace. If causal beats sparse
+                             but not this arm, location was not what helped.
 
-The default learner is a deterministic online action-value estimator, not a
-neural benchmark. Metrics explicitly measure step-label recovery, not downstream
-OptBench gains. Synthetic runs are CPU-only, download no weights, and exist to
-validate the harness rather than claim a real OptBench improvement. Eval-row
-``schema`` is optional because the emitters store it in run summaries; the
-per-row ``dataset`` is required. Real JSONL runs require task-disjoint holdouts.
+Credit is then centred and scaled to unit size over the cell, the same way for
+every arm, so no arm wins by taking larger steps. Localization does use more
+verifier verdicts per trace; ``verdicts_used`` reports that cost.
+
+A real pool is ``optbench_apple_eval.py --turns N --trace-out`` JSONL, N > 1. A
+step is one attempt and its verdict is already in the file. A pool of only
+single-attempt traces is refused: both signals are then the same number.
 
 Usage:
-    python3 scripts/sample_efficiency_ablation.py --synthetic
-    python3 scripts/sample_efficiency_ablation.py \
-        --train train.jsonl --holdout holdout.jsonl --output report.json
+    python3 scripts/sample_efficiency_ablation.py --synthetic      # CPU toy, seconds
+    python3 scripts/sample_efficiency_ablation.py --pool t.jsonl   # check a real pool
+
+A real run calls ``run_ablation(pool, policy_factory, evaluate)``: see
+``docs/efficiency-lab.md``.
 """
 
 from __future__ import annotations
@@ -32,347 +35,357 @@ import argparse
 import hashlib
 import json
 import math
-import re
-from collections.abc import Mapping, Sequence
+import random
+import statistics
+import sys
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
-SCHEMA = "selfforge-causal-sample-efficiency/1"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import winners_curse as wc  # noqa: E402
+
+SCHEMA = "selfforge-causal-sample-efficiency/2"
 BUDGETS = (100, 500, 2000)
-ARMS = ("causal_localization", "sparse_outcome")
-V5H = "optbench-v5h"
-APPLE = "optbench-apple"
-V5H_TASK_ID = re.compile(r"^v5-hld-\d{3}$")
-APPLE_TASK_ID = re.compile(r"^oa-(?:pub|hld|cfm)-\d{3}$")
+CAUSAL, SHUFFLED, SPARSE = ARMS = (
+    "causal_localization",
+    "shuffled_localization",
+    "sparse_outcome",
+)
+HELD_OUT_PREFIXES = ("v5-hld-", "v5-cfm-", "oa-cfm-", "apl-hld-", "apl-knw-")
 
 
 @dataclass(frozen=True)
 class Step:
-    action_id: str
-    causal_error: bool
+    context: Any  # what the policy saw before acting
+    action: Any
+    ok: bool | None  # verifier verdict; None = not judged
 
 
 @dataclass(frozen=True)
 class Trace:
     trace_id: str
     task_id: str
-    benchmark: str
-    outcome: float
+    solved: bool
     steps: tuple[Step, ...]
 
-
-def _benchmark(row: Mapping[str, Any]) -> str:
-    task_id = row.get("task_id")
-    if not isinstance(task_id, str):
-        raise ValueError("task_id must be a string")
-    if V5H_TASK_ID.fullmatch(task_id):
-        if row.get("schema") not in (None, "optbench-v5-eval/1"):
-            raise ValueError(f"{task_id}: wrong OptBench-v5h eval schema")
-        if row.get("dataset") != "joshuaswarren/OptBench-v5":
-            raise ValueError(f"{task_id}: OptBench-v5h row has the wrong dataset")
-        return V5H
-    if APPLE_TASK_ID.fullmatch(task_id):
-        if row.get("schema") not in (None, "optbench-apple-eval/1"):
-            raise ValueError(f"{task_id}: wrong OptBench-Apple eval schema")
-        if row.get("dataset") != "joshuaswarren/OptBench-Apple":
-            raise ValueError(f"{task_id}: OptBench-Apple row has the wrong dataset")
-        return APPLE
-    raise ValueError(f"{task_id!r}: not an OptBench-v5h or OptBench-Apple task id")
+    def __post_init__(self) -> None:
+        if not self.steps or (self.steps[-1].ok is True) != self.solved:
+            raise ValueError(f"{self.trace_id}: solved must match the last step's verdict")
+        if not self.solved and all(step.ok is not False for step in self.steps):
+            raise ValueError(f"{self.trace_id}: unsolved but no failed step to blame")
 
 
-def _outcome(row: Mapping[str, Any]) -> float:
-    value = row.get("outcome", row.get("reward"))
-    if value is None:
-        if isinstance(row.get("solved"), bool):
-            value = row["solved"]
-        elif row.get("verdict") in ("pass", "fail"):
-            value = row["verdict"] == "pass"
-    if isinstance(value, bool):
-        return float(value)
-    if isinstance(value, (int, float)) and math.isfinite(value) and value in (0, 1):
-        return float(value)
-    raise ValueError(
-        "outcome must be a binary reward, solved bool, or pass/fail verdict"
-    )
+class Policy(Protocol):
+    def train(self, steps: Sequence[Step], credit: Sequence[float]) -> None:
+        """Policy gradient: raise log p(action | context) in proportion to credit."""
 
 
-def trace_from_row(row: Mapping[str, Any], fallback_id: str) -> Trace:
-    benchmark = _benchmark(row)
-    outcome = _outcome(row)
-    raw_steps = row.get("steps")
-    if not isinstance(raw_steps, list) or not raw_steps:
-        raise ValueError(f"{fallback_id}: steps must be a non-empty list")
-    steps = []
-    for index, raw in enumerate(raw_steps):
-        if not isinstance(raw, Mapping):
-            raise ValueError(f"{fallback_id}: step {index} must be an object")
-        action_id = raw.get("action_id", raw.get("action"))
-        if not isinstance(action_id, str) or not action_id.strip():
-            raise ValueError(f"{fallback_id}: step {index} needs a non-empty action_id")
-        if "causal_error" not in raw or not isinstance(raw["causal_error"], bool):
-            raise ValueError(
-                f"{fallback_id}: step {index} causal_error must be an explicit bool"
-            )
-        causal_error = raw["causal_error"]
-        steps.append(Step(action_id.strip(), causal_error))
-    if outcome == 0 and not any(step.causal_error for step in steps):
-        raise ValueError(f"{fallback_id}: failed trace lacks a causal error step")
-    if outcome == 1 and any(step.causal_error for step in steps):
-        raise ValueError(
-            f"{fallback_id}: successful trace cannot have a causal error step"
-        )
-    trace_id = row.get("trace_id", row.get("id", fallback_id))
-    if not isinstance(trace_id, str) or not trace_id.strip():
-        raise ValueError(f"{fallback_id}: trace_id must be a non-empty string")
+# --- held-out tasks and the training pool -----------------------------------
+
+
+def _heldout() -> Sequence[tuple[str, Any]]:
+    import optbench_apple_heldout
+    import optbench_v5h
+
+    return [("optbench-v5h", t) for t in optbench_v5h.load_tasks_v5h()] + [
+        ("optbench-apple-heldout", t) for t in optbench_apple_heldout.load_tasks_apple()
+    ]
+
+
+def heldout_tasks() -> dict[str, str]:
+    """task id -> benchmark for every real held-out task."""
+    return {task.task_id: benchmark for benchmark, task in _heldout()}
+
+
+def _flat(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _trace(row: Mapping[str, Any], heldout_texts: set[str]) -> Trace:
+    task_id = str(row["task_id"])
+    messages = row["trace"]["prompt_messages"]
+    turns = row["trace"]["turns_detail"]
+    text = _flat(" ".join([m["content"] for m in messages] + [t["response"] for t in turns]))
+    # gen8_dataset_hygiene's n-gram gate flags every public prompt here (shared
+    # boilerplate), so match only a held-out task's own spec or reference.
+    if task_id.startswith(HELD_OUT_PREFIXES) or any(t in text for t in heldout_texts):
+        raise ValueError(f"{task_id}: held-out or private task in the training pool")
+    if len(messages) != 2 * len(turns) - 1:
+        raise ValueError(f"{task_id}: {len(messages)} messages do not fit {len(turns)} attempts")
+    verdicts = [turn["verdict"] for turn in turns]
+    if not set(verdicts) <= {"pass", "fail"}:
+        raise ValueError(f"{task_id}: verdict must be pass or fail, got {verdicts}")
     return Trace(
-        trace_id.strip(), str(row["task_id"]), benchmark, outcome, tuple(steps)
-    )
-
-
-def load_traces(path: str | Path) -> list[Trace]:
-    traces = []
-    seen = set()
-    for line_number, line in enumerate(
-        Path(path).read_text(encoding="utf-8").splitlines(), 1
-    ):
-        if not line.strip():
-            continue
-        fallback = f"{path}:{line_number}"
-        try:
-            row = json.loads(line)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"{fallback}: invalid JSON: {exc.msg}") from exc
-        if not isinstance(row, dict):
-            raise ValueError(f"{fallback}: expected a JSON object")
-        trace = trace_from_row(row, fallback)
-        if trace.trace_id in seen:
-            raise ValueError(f"{fallback}: duplicate trace_id {trace.trace_id!r}")
-        seen.add(trace.trace_id)
-        traces.append(trace)
-    if not traces:
-        raise ValueError(f"{path}: no traces")
-    return traces
-
-
-def nested_plan(
-    traces: Sequence[Trace], budgets: Sequence[int] = BUDGETS, seed: int = 0
-) -> dict[int, list[int]]:
-    ordered_budgets = tuple(sorted(set(budgets)))
-    if not ordered_budgets or any(budget <= 0 for budget in ordered_budgets):
-        raise ValueError("budgets must be positive")
-    if ordered_budgets[-1] > len(traces):
-        raise ValueError(
-            f"pool of {len(traces)} traces cannot fill budget {ordered_budgets[-1]}"
-        )
-    order = sorted(
-        range(len(traces)),
-        key=lambda index: (
-            hashlib.sha256(f"{seed}:{traces[index].trace_id}".encode()).hexdigest(),
-            traces[index].trace_id,
+        trace_id=hashlib.sha256(json.dumps([task_id, [t["response"] for t in turns]]).encode()).hexdigest()[:16],
+        task_id=task_id,
+        solved=row["trace"]["solved"],
+        steps=tuple(
+            Step(messages[: 2 * i + 1], turn["response"], turn["verdict"] == "pass")
+            for i, turn in enumerate(turns)
         ),
     )
-    return {budget: order[:budget] for budget in ordered_budgets}
 
 
-def credit_targets(trace: Trace, arm: str) -> list[tuple[str, str, float]]:
-    if arm == "sparse_outcome":
-        return [
-            (trace.benchmark, step.action_id, trace.outcome) for step in trace.steps
-        ]
-    if arm == "causal_localization":
-        return [
-            (trace.benchmark, step.action_id, float(not step.causal_error))
-            for step in trace.steps
-        ]
-    raise ValueError(f"unknown ablation arm {arm!r}")
+def load_pool(path: str | Path) -> list[Trace]:
+    """Training traces from ``optbench_apple_eval.py --trace-out`` JSONL."""
+    heldout_texts = {_flat(text) for _, t in _heldout() for text in (t.spec, t.ref_impl)}
+    pool: dict[str, Trace] = {}
+    for number, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            trace = _trace(json.loads(line), heldout_texts)
+        except (KeyError, TypeError) as exc:
+            raise ValueError(f"{path}:{number}: not a --trace-out row with a trace ({exc!r})") from exc
+        except ValueError as exc:
+            raise ValueError(f"{path}:{number}: {exc}") from exc
+        if trace.trace_id in pool:
+            raise ValueError(f"{path}:{number}: duplicate trace; it would waste budget")
+        pool[trace.trace_id] = trace
+    return list(pool.values())
 
 
-class ActionValueLearner:
-    """Deterministic running-mean action values; no model or weight downloads."""
-
-    def __init__(self) -> None:
-        self._values: dict[tuple[str, str], tuple[int, float]] = {}
-
-    def update(self, benchmark: str, action_id: str, target: float) -> None:
-        key = (benchmark, action_id)
-        count, mean = self._values.get(key, (0, 0.0))
-        self._values[key] = (count + 1, mean + (target - mean) / (count + 1))
-
-    def predict(self, benchmark: str, action_id: str) -> float:
-        return self._values.get((benchmark, action_id), (0, 0.5))[1]
+def nested_plan(pool: Sequence[Trace], budgets: Sequence[int], seed: int) -> dict[int, list[Trace]]:
+    """Seeded selection where each budget contains the smaller ones."""
+    if min(budgets) <= 0 or max(budgets) > len(pool):
+        raise ValueError(f"pool of {len(pool)} traces cannot fill budgets {list(budgets)}")
+    order = sorted(pool, key=lambda t: hashlib.sha256(f"{seed}:{t.trace_id}".encode()).digest())
+    plan = {budget: order[:budget] for budget in sorted(set(budgets))}
+    for budget, traces in plan.items():
+        if not credited_differently(traces):
+            raise ValueError(f"budget {budget}: every step gets the same credit in both arms")
+    return plan
 
 
-def _evaluate(learner: ActionValueLearner, holdout: Sequence[Trace]) -> dict[str, Any]:
-    totals: dict[str, dict[str, float]] = {}
-    for trace in holdout:
-        for step in trace.steps:
-            target = float(not step.causal_error)
-            prediction = learner.predict(trace.benchmark, step.action_id)
-            bucket = totals.setdefault(
-                trace.benchmark, {"steps": 0, "correct": 0, "brier": 0.0}
-            )
-            bucket["steps"] += 1
-            bucket["correct"] += float((prediction >= 0.5) == bool(target))
-            bucket["brier"] += (prediction - target) ** 2
-    if not totals:
-        raise ValueError("holdout must contain steps")
-    by_benchmark = {
-        benchmark: {
-            "steps": int(values["steps"]),
-            "step_label_accuracy": values["correct"] / values["steps"],
-            "step_label_brier": values["brier"] / values["steps"],
-        }
-        for benchmark, values in sorted(totals.items())
-    }
-    return {
-        "by_benchmark": by_benchmark,
-        "macro_step_label_accuracy": sum(
-            row["step_label_accuracy"] for row in by_benchmark.values()
-        )
-        / len(by_benchmark),
-        "macro_step_label_brier": sum(
-            row["step_label_brier"] for row in by_benchmark.values()
-        )
-        / len(by_benchmark),
-    }
+# --- credit -----------------------------------------------------------------
+
+
+def raw_credit(trace: Trace, arm: str, seed: int) -> list[float]:
+    if arm == SPARSE:
+        return [1.0 if trace.solved else -1.0] * len(trace.steps)
+    credit = [0.0 if step.ok is None else 1.0 if step.ok else -1.0 for step in trace.steps]
+    if arm == SHUFFLED:
+        random.Random(f"{seed}:{trace.trace_id}").shuffle(credit)
+    elif arm != CAUSAL:
+        raise ValueError(f"unknown arm {arm!r}")
+    return credit
+
+
+def advantages(traces: Sequence[Trace], arm: str, seed: int) -> list[float]:
+    """Raw credit centred and scaled over the judged steps; unjudged steps stay 0."""
+    raw = [c for trace in traces for c in raw_credit(trace, arm, seed)]
+    judged = [c for c in raw if c]
+    mean, spread = statistics.fmean(judged), statistics.pstdev(judged)
+    # No spread (e.g. nothing solved yet) means this arm has learned nothing to act on.
+    return [(c - mean) / spread if c and spread else 0.0 for c in raw]
+
+
+def credited_differently(traces: Sequence[Trace]) -> int:
+    """Steps where localization and outcome disagree: the ablation's only signal."""
+    return sum(
+        a != b for t in traces for a, b in zip(raw_credit(t, CAUSAL, 0), raw_credit(t, SPARSE, 0), strict=True)
+    )
+
+
+# --- the run ----------------------------------------------------------------
 
 
 def run_ablation(
-    train: Sequence[Trace],
-    holdout: Sequence[Trace],
+    pool: Sequence[Trace],
+    policy_factory: Callable[[int], Policy],
+    evaluate: Callable[[Any], Mapping[str, bool]],
     *,
+    holdout: Mapping[str, str] | None = None,
     budgets: Sequence[int] = BUDGETS,
-    seed: int = 0,
-    source: str = "jsonl",
+    seeds: Sequence[int] = (0, 1, 2),
+    source: str = "real",
 ) -> dict[str, Any]:
-    if source not in ("jsonl", "synthetic"):
-        raise ValueError("source must be 'jsonl' or 'synthetic'")
-    trace_overlap = {trace.trace_id for trace in train} & {
-        trace.trace_id for trace in holdout
-    }
-    if trace_overlap:
-        raise ValueError(f"train/holdout trace_id overlap: {sorted(trace_overlap)[:3]}")
-    if source == "jsonl":
-        task_overlap = {trace.task_id for trace in train} & {
-            trace.task_id for trace in holdout
+    """``evaluate(policy)`` returns {held-out task id: solved} for every held-out task."""
+    holdout = heldout_tasks() if holdout is None else holdout
+    if leaked := {t.task_id for t in pool} & set(holdout):
+        raise ValueError(f"held-out tasks in the training pool: {sorted(leaked)[:3]}")
+    if len(seeds) % 2 == 0 or len(set(seeds)) != len(seeds):
+        raise ValueError("use an odd number of distinct seeds, so each task has a majority result")
+    solved: dict[tuple[int, str], list[Mapping[str, bool]]] = {}
+    costs: dict[tuple[int, str], list[int]] = {}
+    for seed in seeds:
+        for budget, traces in nested_plan(pool, budgets, seed).items():
+            steps = [step for trace in traces for step in trace.steps]
+            for arm in ARMS:
+                policy = policy_factory(seed)
+                policy.train(steps, advantages(traces, arm, seed))
+                result = dict(evaluate(policy))
+                if set(result) != set(holdout):
+                    raise ValueError(f"held-out results cover {len(result)} tasks, expected all {len(holdout)}")
+                solved.setdefault((budget, arm), []).append(result)
+                judged = budget if arm == SPARSE else sum(step.ok is not None for step in steps)
+                costs.setdefault((budget, arm), []).append(judged)
+
+    def rate(runs: Sequence[Mapping[str, bool]], tasks: Sequence[str]) -> float:
+        return statistics.fmean(run[task] for run in runs for task in tasks)
+
+    tasks = list(holdout)
+    rates = {cell: rate(runs, tasks) for cell, runs in solved.items()}
+    ordered = sorted(set(budgets))
+    alpha = wc.sidak_alpha(0.05, 2 * len(ordered))
+    comparisons = []
+    for budget in ordered:
+        # One vote per task: seeds of the same task are not independent samples.
+        wins = {
+            arm: {t: 2 * sum(run[t] for run in solved[budget, arm]) > len(seeds) for t in tasks} for arm in ARMS
         }
-        if task_overlap:
-            raise ValueError(
-                f"train/holdout task_id overlap: {sorted(task_overlap)[:3]}"
-            )
-    plans = nested_plan(train, budgets, seed)
-    results = []
-    for budget, indices in plans.items():
-        for arm in ARMS:
-            learner = ActionValueLearner()
-            for index in indices:
-                for benchmark, action_id, target in credit_targets(train[index], arm):
-                    learner.update(benchmark, action_id, target)
-            results.append(
+        for other in (SPARSE, SHUFFLED):
+            b = sum(wins[CAUSAL][t] and not wins[other][t] for t in tasks)
+            c = sum(wins[other][t] and not wins[CAUSAL][t] for t in tasks)
+            p = wc.mcnemar_exact_two_sided(b, c)
+            comparisons.append(
                 {
-                    "arm": arm,
                     "budget": budget,
-                    "traces_used": len(indices),
-                    "steps_seen": sum(len(train[index].steps) for index in indices),
-                    **_evaluate(learner, holdout),
+                    "against": other,
+                    "solve_rate_gain": rates[budget, CAUSAL] - rates[budget, other],
+                    "causal_only": b,
+                    "other_only": c,
+                    "p_value": p,
+                    "significant": p < alpha,
                 }
             )
-    winners = {}
-    for budget in plans:
-        cells = [row for row in results if row["budget"] == budget]
-        best = min(row["macro_step_label_brier"] for row in cells)
-        winners[str(budget)] = sorted(
-            row["arm"] for row in cells if row["macro_step_label_brier"] == best
-        )
+    bar = rates[ordered[-1], SPARSE]
     return {
         "schema": SCHEMA,
         "source": source,
-        "seed": seed,
-        "budgets": list(plans),
-        "arms": list(ARMS),
-        "train_pool": len(train),
-        "holdout_traces": len(holdout),
-        "results": results,
-        "lowest_step_label_brier_by_budget": winners,
-        "note": (
-            "Synthetic step-label recovery validates the harness; it is not a real OptBench result."
-            if source == "synthetic"
-            else "Step-label recovery on supplied JSONL traces; no downstream OptBench claim."
-        ),
+        "seeds": list(seeds),
+        "pool": len(pool),
+        "holdout_tasks": len(holdout),
+        "alpha_per_comparison": alpha,
+        "results": [
+            {
+                "budget": budget,
+                "arm": arm,
+                "solve_rate": rates[budget, arm],
+                "solve_rate_by_seed": [rate([run], tasks) for run in solved[budget, arm]],
+                "solve_rate_by_benchmark": {
+                    name: rate(solved[budget, arm], [t for t in tasks if holdout[t] == name])
+                    for name in sorted(set(holdout.values()))
+                },
+                "verdicts_used": statistics.fmean(costs[budget, arm]),
+            }
+            for budget in ordered
+            for arm in ARMS
+        ],
+        "comparisons": comparisons,
+        # Smallest budget at which each arm reaches sparse reward's best-budget score.
+        "budget_to_match_sparse_max": {
+            arm: next((b for b in ordered if rates[b, arm] >= bar), None) for arm in ARMS
+        },
+        "note": "Toy policy on synthetic tasks; not an OptBench result." if source == "synthetic" else "",
     }
 
 
-def synthetic_traces(
-    n: int = 2000, *, seed: int = 0, holdout: bool = False
-) -> list[Trace]:
-    """Balanced deterministic traces over both task schemas and three action types."""
-    if n <= 0:
-        raise ValueError("synthetic trace count must be positive")
-    traces = []
-    prefix = "holdout" if holdout else "train"
-    for index in range(n):
-        benchmark = V5H if index % 2 == 0 else APPLE
-        task_number = index % 42 + 1 if benchmark == V5H else index % 93 + 1
-        task_id = (
-            f"v5-hld-{task_number:03d}"
-            if benchmark == V5H
-            else f"oa-hld-{task_number:03d}"
-        )
-        failed = (index + seed) % 3 == 0
-        error_action = ("unsafe_math", "unsafe_memory")[(index // 2 + seed) % 2]
-        steps = tuple(
-            Step(action, causal_error=failed and action == error_action)
-            for action in ("setup", "unsafe_math", "unsafe_memory", "writeback")
-        )
-        traces.append(
-            Trace(
-                f"{prefix}-{seed}-{index}", task_id, benchmark, float(not failed), steps
-            )
-        )
-    return traces
+# --- synthetic task family and toy policy (CPU, stdlib) ---------------------
+# A task is SLOTS decisions. Each has one of KINDS contexts and one right action,
+# fixed per kind, so an unseen task is a new combination of known decisions. The
+# traces act uniformly at random: copying them teaches nothing, only credit does.
+
+SLOTS, KINDS, ACTIONS = 4, 32, 2
+_RIGHT = [random.Random(f"right:{kind}").randrange(ACTIONS) for kind in range(KINDS)]
+
+
+def _task_id(kinds: Sequence[int]) -> str:
+    return "syn-" + "-".join(map(str, kinds))
+
+
+def synthetic_holdout(n: int = 62) -> dict[str, str]:
+    rng = random.Random("holdout")
+    tasks: dict[str, str] = {}
+    while len(tasks) < n:
+        tasks[_task_id([rng.randrange(KINDS) for _ in range(SLOTS)])] = "synthetic"
+    return tasks
+
+
+def synthetic_pool(n: int, seed: int) -> list[Trace]:
+    """Steps are verified in order; after the first error the rest cannot be judged."""
+    rng, holdout, pool = random.Random(f"pool:{seed}"), synthetic_holdout(), []
+    while len(pool) < n:
+        kinds = [rng.randrange(KINDS) for _ in range(SLOTS)]
+        if _task_id(kinds) in holdout:
+            continue
+        steps, alive = [], True
+        for kind in kinds:
+            action = rng.randrange(ACTIONS)
+            right = action == _RIGHT[kind]
+            steps.append(Step(kind, action, right if alive else None))
+            alive = alive and right
+        pool.append(Trace(f"syn-{seed}-{len(pool)}", _task_id(kinds), alive, tuple(steps)))
+    return pool
+
+
+class ToyPolicy:
+    """Softmax over actions per context, trained by one pass of policy gradient."""
+
+    def __init__(self, seed: int, lr: float = 0.3) -> None:
+        rng = random.Random(f"init:{seed}")
+        self.lr = lr
+        self.logits = [[rng.gauss(0, 1e-3) for _ in range(ACTIONS)] for _ in range(KINDS)]
+
+    def train(self, steps: Sequence[Step], credit: Sequence[float]) -> None:
+        for step, advantage in zip(steps, credit, strict=True):
+            row = self.logits[step.context]
+            weights = [math.exp(v - max(row)) for v in row]
+            for action, weight in enumerate(weights):
+                row[action] += self.lr * advantage * ((action == step.action) - weight / sum(weights))
+
+    def solve(self, task_id: str) -> bool:
+        kinds = map(int, task_id.split("-")[1:])
+        return all(max(range(ACTIONS), key=self.logits[k].__getitem__) == _RIGHT[k] for k in kinds)
+
+
+def run_synthetic(seeds: Sequence[int]) -> dict[str, Any]:
+    holdout = synthetic_holdout()
+    return run_ablation(
+        synthetic_pool(max(BUDGETS), seed=0),
+        ToyPolicy,
+        lambda policy: {task: policy.solve(task) for task in holdout},
+        holdout=holdout,
+        seeds=seeds,
+        source="synthetic",
+    )
+
+
+def describe_pool(pool: Sequence[Trace]) -> dict[str, Any]:
+    """Can this pool fill the budgets and tell the arms apart? Trains nothing."""
+    return {
+        "schema": SCHEMA,
+        "traces": len(pool),
+        "tasks": len({t.task_id for t in pool}),
+        "budgets": [
+            {
+                "budget": budget,
+                "solved": sum(t.solved for t in traces),
+                "steps": sum(len(t.steps) for t in traces),
+                "steps_credited_differently": credited_differently(traces),
+            }
+            for budget, traces in nested_plan(pool, BUDGETS, 0).items()
+        ],
+    }
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--train", type=Path, help="training trace JSONL")
-    source.add_argument(
-        "--synthetic",
-        action="store_true",
-        help="use 2,000 deterministic synthetic traces",
-    )
-    parser.add_argument(
-        "--holdout", type=Path, help="holdout trace JSONL (required with --train)"
-    )
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--output", type=Path)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--synthetic", action="store_true", help="run the CPU toy end to end")
+    mode.add_argument("--pool", type=Path, help="check a real trace pool; trains nothing")
+    parser.add_argument("--seeds", type=int, default=9, help="number of seeds for --synthetic (odd)")
+    parser.add_argument("--output", type=Path, help="also write the JSON report here")
     args = parser.parse_args(argv)
-    if args.synthetic:
-        if args.holdout:
-            parser.error("--holdout is only used with --train")
-        train = synthetic_traces(2000, seed=args.seed)
-        holdout = synthetic_traces(128, seed=args.seed + 1, holdout=True)
-    else:
-        if not args.holdout:
-            parser.error("--train requires --holdout")
-        try:
-            train = load_traces(args.train)
-            holdout = load_traces(args.holdout)
-        except (OSError, ValueError) as exc:
-            parser.error(str(exc))
     try:
-        report = run_ablation(
-            train,
-            holdout,
-            seed=args.seed,
-            source="synthetic" if args.synthetic else "jsonl",
-        )
-    except ValueError as exc:
+        report = run_synthetic(range(args.seeds)) if args.synthetic else describe_pool(load_pool(args.pool))
+    except (OSError, ValueError) as exc:
         parser.error(str(exc))
-    rendered = json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    rendered = json.dumps(report, indent=2, allow_nan=False) + "\n"
     if args.output:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(rendered, encoding="utf-8")
     print(rendered, end="")
     return 0

@@ -1,10 +1,8 @@
-"""Deterministic synthetic CPU tests for the causal sample-efficiency ablation."""
+"""CPU tests for the held-out causal-localization vs sparse-outcome ablation."""
 
 from __future__ import annotations
 
-import importlib.util
 import json
-import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -12,237 +10,251 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
-SCRIPT = ROOT / "scripts" / "sample_efficiency_ablation.py"
-SPEC = importlib.util.spec_from_file_location("sample_efficiency_ablation", SCRIPT)
-assert SPEC and SPEC.loader
-ablation = importlib.util.module_from_spec(SPEC)
-sys.modules[SPEC.name] = ablation
-SPEC.loader.exec_module(ablation)
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import optbench_apple  # noqa: E402
+import optbench_apple_eval  # noqa: E402
+import optbench_apple_heldout  # noqa: E402
+import optbench_v5  # noqa: E402
+import optbench_v5h  # noqa: E402
+import sample_efficiency_ablation as ablation  # noqa: E402
+from token_accounting import TokenSample  # noqa: E402
+
+Step, Trace = ablation.Step, ablation.Trace
 
 
-def _row(task_id: str, schema: str, dataset: str, solved: bool = False):
+def _row(task_id="oa-pub-001", verdicts=("fail", "pass"), prompt="write a kernel", tag=""):
+    """One ``optbench_apple_eval.py --trace-out`` row."""
+    messages = [{"role": "user", "content": prompt}]
+    turns = []
+    for i, verdict in enumerate(verdicts):
+        turns.append({"turn": i + 1, "response": f"try {i}{tag}", "verdict": verdict, "reason": None})
+        if i + 1 < len(verdicts):
+            messages += [
+                {"role": "assistant", "content": f"try {i}{tag}"},
+                {"role": "user", "content": "it failed"},
+            ]
+    solved = verdicts[-1] == "pass"
     return {
-        "schema": schema,
-        "dataset": dataset,
-        "trace_id": f"trace-{task_id}",
         "task_id": task_id,
         "solved": solved,
-        "steps": [
-            {"action_id": "setup", "causal_error": False},
-            {"action_id": "unsafe_math", "causal_error": not solved},
-            {"action_id": "writeback", "causal_error": False},
-        ],
+        "trace": {"prompt_messages": messages, "turns_detail": turns, "solved": solved},
     }
 
 
-def test_default_budgets_are_exact_and_nested():
-    traces = ablation.synthetic_traces(2000)
-    plans = ablation.nested_plan(traces)
-    assert ablation.BUDGETS == (100, 500, 2000)
-    assert {budget: len(indices) for budget, indices in plans.items()} == {
-        100: 100,
-        500: 500,
-        2000: 2000,
-    }
-    assert set(plans[100]) < set(plans[500]) < set(plans[2000])
-    assert plans == ablation.nested_plan(traces, seed=0)
-    assert plans != ablation.nested_plan(traces, seed=1)
+def _write(path, rows):
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    return path
 
 
-def test_schema_adapters_accept_v5h_and_apple_eval_rows():
-    v5h = ablation.trace_from_row(
-        _row("v5-hld-001", "optbench-v5-eval/1", "joshuaswarren/OptBench-v5"),
-        "fallback",
+# --- what may be trained on, and what is scored -----------------------------
+
+
+def test_holdout_is_every_v5h_and_apple_heldout_task():
+    holdout = ablation.heldout_tasks()
+    assert sorted(holdout) == sorted(
+        [f"v5-hld-{i:03d}" for i in range(1, 43)] + [f"apl-hld-{i:03d}" for i in range(1, 21)]
     )
-    apple = ablation.trace_from_row(
-        _row(
-            "oa-hld-001", "optbench-apple-eval/1", "joshuaswarren/OptBench-Apple", True
-        ),
-        "fallback",
-    )
-    assert v5h.benchmark == ablation.V5H and v5h.outcome == 0
-    assert apple.benchmark == ablation.APPLE and apple.outcome == 1
-    assert [step.causal_error for step in v5h.steps] == [False, True, False]
-    assert not any(step.causal_error for step in apple.steps)
+    assert set(holdout.values()) == {"optbench-v5h", "optbench-apple-heldout"}
 
 
 @pytest.mark.parametrize(
-    "row",
-    [
-        _row("v5-hld-001", "optbench-apple-eval/1", "joshuaswarren/OptBench-v5"),
-        _row("oa-hld-001", "optbench-apple-eval/1", "joshuaswarren/OptBench-v5"),
-        _row("v5-pub-001", "optbench-v5-eval/1", "joshuaswarren/OptBench-v5"),
-    ],
+    "task_id", ["v5-hld-001", "v5-cfm-001", "oa-cfm-001", "apl-hld-001", "apl-knw-001"]
 )
-def test_schema_adapters_reject_mismatched_task_and_dataset(row):
-    with pytest.raises(ValueError):
-        ablation.trace_from_row(row, "bad")
+def test_pool_refuses_held_out_and_private_task_ids(tmp_path, task_id):
+    with pytest.raises(ValueError, match="held-out"):
+        ablation.load_pool(_write(tmp_path / "p.jsonl", [_row(task_id)]))
 
 
-def test_schema_adapter_requires_dataset():
-    row = _row("v5-hld-001", "optbench-v5-eval/1", "joshuaswarren/OptBench-v5")
-    del row["dataset"]
-    with pytest.raises(ValueError, match="wrong dataset"):
-        ablation.trace_from_row(row, "missing-dataset")
+def test_pool_refuses_held_out_text_under_another_id(tmp_path):
+    for prompt in (
+        optbench_v5.task_prompt_v5(optbench_v5h.load_tasks_v5h()[0]),
+        optbench_apple_heldout.task_prompt(optbench_apple_heldout.load_tasks_apple()[0]),
+    ):
+        with pytest.raises(ValueError, match="held-out"):
+            ablation.load_pool(_write(tmp_path / "p.jsonl", [_row(prompt=prompt)]))
 
 
-def test_only_credit_assignment_changes_between_arms():
-    failed = ablation.trace_from_row(
-        _row("v5-hld-001", "optbench-v5-eval/1", "joshuaswarren/OptBench-v5"),
-        "fallback",
+def test_pool_accepts_every_public_task_prompt(tmp_path):
+    rows = [_row(t.task_id, prompt=optbench_apple.task_prompt_apple(t)) for t in optbench_apple.load_tasks_apple()]
+    rows += [_row(t.task_id, prompt=optbench_v5.task_prompt_v5(t)) for t in optbench_v5.load_tasks_v5()]
+    assert len(ablation.load_pool(_write(tmp_path / "p.jsonl", rows))) == len(rows) == 273
+
+
+def test_pool_reads_what_the_apple_eval_really_writes(tmp_path):
+    task = optbench_apple.load_tasks_apple()[0]
+    replies = iter(["```python\nbad\n```", "```python\ngood\n```"])
+    sample = TokenSample(1, 1, 0, 2, False)
+    row = optbench_apple_eval.run_task_eval(
+        task,
+        lambda messages, max_tokens: (next(replies), sample, 0.0),
+        lambda source, _task: {"verdict": "pass" if "good" in source else "fail", "speedup": 99.0},
+        turns=3,
+        include_trace=True,
     )
-    sparse = ablation.credit_targets(failed, "sparse_outcome")
-    causal = ablation.credit_targets(failed, "causal_localization")
-    assert [target for _, _, target in sparse] == [0.0, 0.0, 0.0]
-    assert [target for _, _, target in causal] == [1.0, 0.0, 1.0]
-    assert [(b, a) for b, a, _ in sparse] == [(b, a) for b, a, _ in causal]
+    (trace,) = ablation.load_pool(_write(tmp_path / "p.jsonl", [row]))
+    assert trace.task_id == task.task_id and trace.solved
+    assert [s.ok for s in trace.steps] == [False, True]
+    assert [len(s.context) for s in trace.steps] == [1, 3]  # each attempt sees only what came before it
+    assert "bad" in trace.steps[0].action and "good" in trace.steps[1].action
 
 
-def test_missing_step_label_is_not_inferred_as_correct():
-    row = _row("v5-hld-001", "optbench-v5-eval/1", "joshuaswarren/OptBench-v5")
-    del row["steps"][0]["causal_error"]
-    with pytest.raises(ValueError, match="explicit bool"):
-        ablation.trace_from_row(row, "missing-label")
+def test_pool_refuses_duplicates_and_malformed_rows(tmp_path):
+    with pytest.raises(ValueError, match="duplicate"):
+        ablation.load_pool(_write(tmp_path / "p.jsonl", [_row(), _row()]))
+    with pytest.raises(ValueError, match="trace"):
+        ablation.load_pool(_write(tmp_path / "p.jsonl", [{"task_id": "oa-pub-001", "solved": True}]))
+    odd = _row()
+    odd["trace"]["turns_detail"][0]["verdict"] = "timeout"
+    with pytest.raises(ValueError, match="verdict"):
+        ablation.load_pool(_write(tmp_path / "p.jsonl", [odd]))
+    short = _row()
+    short["trace"]["prompt_messages"].pop()
+    with pytest.raises(ValueError, match="messages"):
+        ablation.load_pool(_write(tmp_path / "p.jsonl", [short]))
 
 
-def test_failed_trace_without_causal_annotation_fails_closed():
-    row = _row("v5-hld-001", "optbench-v5-eval/1", "joshuaswarren/OptBench-v5")
-    for step in row["steps"]:
-        step["causal_error"] = False
-    with pytest.raises(ValueError, match="lacks a causal error"):
-        ablation.trace_from_row(row, "missing-label")
+def test_trace_outcome_must_match_its_steps():
+    with pytest.raises(ValueError, match="solved"):
+        Trace("t", "a", True, (Step(0, 0, False),))
+    with pytest.raises(ValueError, match="solved"):
+        Trace("t", "a", False, (Step(0, 0, True),))
+    with pytest.raises(ValueError, match="no failed step"):
+        Trace("t", "a", False, (Step(0, 0, True), Step(0, 0, None)))
 
 
-def test_train_holdout_trace_and_task_leakage_are_rejected():
-    train = ablation.synthetic_traces(100)
-    trace_overlap = [
-        ablation.Trace(
-            train[0].trace_id,
-            "v5-hld-042",
-            ablation.V5H,
-            1.0,
-            (ablation.Step("setup", False),),
-        )
-    ]
-    with pytest.raises(ValueError, match="trace_id overlap"):
-        ablation.run_ablation(train, trace_overlap)
-    task_overlap = [
-        ablation.Trace(
-            "new-trace",
-            train[0].task_id,
-            train[0].benchmark,
-            1.0,
-            (ablation.Step("setup", False),),
-        )
-    ]
-    with pytest.raises(ValueError, match="task_id overlap"):
-        ablation.run_ablation(train, task_overlap)
+# --- the arms ---------------------------------------------------------------
 
 
-def test_full_default_budget_ablation_is_deterministic_cpu_and_offline(monkeypatch):
-    def no_network(*args, **kwargs):
-        raise AssertionError("synthetic ablation must not use the network")
-
-    monkeypatch.setattr(socket, "create_connection", no_network)
-    train = ablation.synthetic_traces(2000)
-    holdout = ablation.synthetic_traces(64, seed=1, holdout=True)
-    first = ablation.run_ablation(train, holdout, source="synthetic")
-    second = ablation.run_ablation(train, holdout, source="synthetic")
-    assert first == second
-    assert len(first["results"]) == 6
-    assert {
-        (row["arm"], row["budget"], row["traces_used"]) for row in first["results"]
-    } == {(arm, budget, budget) for arm in ablation.ARMS for budget in ablation.BUDGETS}
-    assert first["source"] == "synthetic"
-    for row in first["results"]:
-        assert set(row["by_benchmark"]) == {ablation.V5H, ablation.APPLE}
-        assert row["steps_seen"] == row["budget"] * 4
-        assert "macro_step_label_brier" in row
-        assert "brier_score" not in row
+def test_only_credit_differs_between_arms():
+    trace = Trace("t", "a", False, (Step(0, 0, True), Step(1, 0, False), Step(2, 0, None)))
+    assert ablation.raw_credit(trace, "sparse_outcome", 0) == [-1.0, -1.0, -1.0]
+    assert ablation.raw_credit(trace, "causal_localization", 0) == [1.0, -1.0, 0.0]
+    shuffles = {tuple(ablation.raw_credit(trace, "shuffled_localization", s)) for s in range(50)}
+    assert all(sorted(s) == [-1.0, 0.0, 1.0] for s in shuffles)
+    assert len(shuffles) == 6  # every placement occurs, so location carries no information
 
 
-def _write_real_rows(path: Path, traces, task_number: int):
-    rows = []
-    for trace in traces:
-        is_v5h = trace.benchmark == ablation.V5H
-        rows.append(
-            {
-                "schema": "optbench-v5-eval/1" if is_v5h else "optbench-apple-eval/1",
-                "dataset": "joshuaswarren/OptBench-v5"
-                if is_v5h
-                else "joshuaswarren/OptBench-Apple",
-                "trace_id": trace.trace_id,
-                "task_id": f"v5-hld-{task_number:03d}"
-                if is_v5h
-                else f"oa-hld-{task_number:03d}",
-                "outcome": trace.outcome,
-                "steps": [
-                    {"action_id": step.action_id, "causal_error": step.causal_error}
-                    for step in trace.steps
-                ],
-            }
-        )
-    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+def test_credit_is_centred_and_scaled_the_same_way_for_every_arm():
+    pool = ablation.synthetic_pool(300, seed=0)
+    for arm in ablation.ARMS:
+        used = [c for c in ablation.advantages(pool, arm, 0) if c]
+        assert sum(used) / len(used) == pytest.approx(0, abs=1e-9)
+        assert sum(c * c for c in used) / len(used) == pytest.approx(1)
 
 
-def test_default_jsonl_loader_to_runner_rejects_task_overlap(tmp_path):
-    train_path = tmp_path / "overlap-train.jsonl"
-    holdout_path = tmp_path / "overlap-holdout.jsonl"
-    _write_real_rows(train_path, ablation.synthetic_traces(2000), 1)
-    _write_real_rows(
-        holdout_path, ablation.synthetic_traces(1, seed=1, holdout=True), 1
+def test_all_failed_sparse_cell_gives_no_signal_instead_of_crashing():
+    pool = [Trace(str(i), "a", False, (Step(0, 0, True), Step(1, 0, False))) for i in range(3)]
+    assert ablation.advantages(pool, "sparse_outcome", 0) == [0.0] * 6
+
+
+# --- the run ----------------------------------------------------------------
+
+
+class Recorder:
+    """A policy that records what it was trained on."""
+
+    def __init__(self, seed):
+        self.seed = seed
+
+    def train(self, steps, credit):
+        self.steps, self.credit = list(steps), list(credit)
+
+
+def test_arms_share_traces_seed_and_exact_budget():
+    pool = ablation.synthetic_pool(60, seed=0)
+    seen = []
+
+    def evaluate(policy):
+        seen.append(policy)
+        return {"h1": True}
+
+    ablation.run_ablation(pool, Recorder, evaluate, holdout={"h1": "x"}, budgets=(10, 50), seeds=(3,))
+    assert len(seen) == 2 * len(ablation.ARMS)
+    for cells, budget in ((seen[:3], 10), (seen[3:], 50)):
+        assert {p.seed for p in cells} == {3}
+        assert cells[0].steps == cells[1].steps == cells[2].steps
+        assert len(cells[0].steps) == budget * ablation.SLOTS
+        assert cells[0].credit != cells[1].credit
+    assert seen[3].steps[: 10 * ablation.SLOTS] == seen[0].steps  # the 10 are among the 50
+
+
+def test_run_refuses_incomplete_or_leaky_evaluation():
+    pool = ablation.synthetic_pool(20, seed=0)
+    run = ablation.run_ablation
+    with pytest.raises(ValueError, match="held-out results"):
+        run(pool, Recorder, lambda p: {"h1": True}, holdout={"h1": "x", "h2": "x"}, budgets=(10,), seeds=(0,))
+    with pytest.raises(ValueError, match="held-out results"):  # the default is all 62 real tasks
+        run(pool, Recorder, lambda p: {"v5-hld-001": True}, budgets=(10,), seeds=(0,))
+    with pytest.raises(ValueError, match="in the training pool"):
+        run(pool, Recorder, lambda p: {}, holdout={pool[0].task_id: "x"}, budgets=(10,), seeds=(0,))
+    with pytest.raises(ValueError, match="cannot fill"):
+        run(pool, Recorder, lambda p: {}, holdout={"h": "x"}, budgets=(21,), seeds=(0,))
+    with pytest.raises(ValueError, match="odd"):
+        run(pool, Recorder, lambda p: {}, holdout={"h": "x"}, budgets=(10,), seeds=(0, 1))
+
+
+def test_pool_where_the_arms_agree_is_refused():
+    # One attempt per trace: localization and outcome are the same signal.
+    pool = [Trace(str(i), "a", bool(i % 2), (Step(i, 0, bool(i % 2)),)) for i in range(10)]
+    with pytest.raises(ValueError, match="same credit"):
+        ablation.run_ablation(pool, Recorder, lambda p: {}, holdout={"h": "x"}, budgets=(10,), seeds=(0,))
+
+
+def test_comparison_uses_tasks_not_seeds_as_the_sample():
+    pool = ablation.synthetic_pool(20, seed=0)
+    holdout = {f"h{i}": "x" for i in range(10)}
+    calls = iter(range(99))
+
+    def evaluate(policy):  # causal is the first arm of each seed and solves everything
+        return dict.fromkeys(holdout, next(calls) % 3 == 0)
+
+    report = ablation.run_ablation(pool, Recorder, evaluate, holdout=holdout, budgets=(10,), seeds=(0, 1, 2))
+    vs_sparse = next(c for c in report["comparisons"] if c["against"] == "sparse_outcome")
+    assert (vs_sparse["causal_only"], vs_sparse["other_only"]) == (10, 0)  # 10 tasks, not 30 task-seeds
+    assert vs_sparse["p_value"] == pytest.approx(2 / 2**10)
+    assert vs_sparse["significant"] is True
+    assert report["budget_to_match_sparse_max"]["causal_localization"] == 10
+
+
+def test_synthetic_run_is_deterministic_and_scored_on_unseen_tasks():
+    pool = ablation.synthetic_pool(2000, seed=0)
+    holdout = ablation.synthetic_holdout()
+    assert not {t.task_id for t in pool} & set(holdout)
+    first = ablation.run_synthetic(seeds=(0, 1, 2))
+    assert first == ablation.run_synthetic(seeds=(0, 1, 2))
+    rate = {(r["budget"], r["arm"]): r["solve_rate"] for r in first["results"]}
+    assert set(rate) == {(b, a) for b in (100, 500, 2000) for a in ablation.ARMS}
+    assert rate[2000, "sparse_outcome"] > rate[100, "sparse_outcome"]  # the toy policy really learns
+    assert first["source"] == "synthetic" and "not an OptBench result" in first["note"]
+
+
+# --- CLI --------------------------------------------------------------------
+
+
+def _cli(*args):
+    return subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "sample_efficiency_ablation.py"), *map(str, args)],
+        capture_output=True, text=True, timeout=120, check=False,
     )
-    train = ablation.load_traces(train_path)
-    holdout = ablation.load_traces(holdout_path)
-    with pytest.raises(ValueError, match="task_id overlap"):
-        ablation.run_ablation(train, holdout)
 
 
-def test_cli_real_jsonl_enforces_disjoint_tasks_and_marks_source(tmp_path):
-    train_path = tmp_path / "train.jsonl"
-    holdout_path = tmp_path / "holdout.jsonl"
-    _write_real_rows(train_path, ablation.synthetic_traces(2000), 1)
-    _write_real_rows(
-        holdout_path, ablation.synthetic_traces(8, seed=1, holdout=True), 2
-    )
-    output = tmp_path / "real-report.json"
-    result = subprocess.run(
-        [
-            sys.executable,
-            str(SCRIPT),
-            "--train",
-            str(train_path),
-            "--holdout",
-            str(holdout_path),
-            "--output",
-            str(output),
-        ],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
+def test_cli_checks_a_real_pool_without_training(tmp_path):
+    rows = [_row(verdicts=("fail", "pass") if i % 2 else ("fail", "fail"), tag=f" {i}") for i in range(2000)]
+    result = _cli("--pool", _write(tmp_path / "p.jsonl", rows))
     assert result.returncode == 0, result.stderr
-    report = json.loads(output.read_text(encoding="utf-8"))
-    assert report["source"] == "jsonl"
-    assert "supplied JSONL" in report["note"]
-    assert len(report["results"]) == 6
+    report = json.loads(result.stdout)
+    assert report["traces"] == 2000 and [b["budget"] for b in report["budgets"]] == [100, 500, 2000]
+    last = report["budgets"][-1]
+    assert (last["solved"], last["steps"], last["steps_credited_differently"]) == (1000, 4000, 1000)
+    small = _cli("--pool", _write(tmp_path / "small.jsonl", rows[:50]))
+    assert small.returncode == 2 and "cannot fill" in small.stderr
+    single = _cli("--pool", _write(tmp_path / "single.jsonl", [_row(verdicts=("pass",), tag=f" {i}") for i in range(2000)]))
+    assert single.returncode == 2 and "same credit" in single.stderr
 
 
-def test_cli_synthetic_writes_strict_json_without_weight_downloads(tmp_path):
-    output = tmp_path / "report.json"
-    result = subprocess.run(
-        [sys.executable, str(SCRIPT), "--synthetic", "--output", str(output)],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
+def test_cli_synthetic_writes_the_report(tmp_path):
+    out = tmp_path / "r.json"
+    result = _cli("--synthetic", "--seeds", 1, "--output", out)
     assert result.returncode == 0, result.stderr
-    report = json.loads(output.read_text(encoding="utf-8"))
-    assert report["schema"] == ablation.SCHEMA
-    assert report["train_pool"] == 2000
-    assert report["source"] == "synthetic"
-    assert json.loads(result.stdout) == report
+    assert json.loads(out.read_text(encoding="utf-8")) == json.loads(result.stdout)

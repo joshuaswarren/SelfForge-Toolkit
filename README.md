@@ -457,6 +457,10 @@ licenses + provenance beside each tree):
   OptBench-v5h + OptBench-Apple holdouts, and looped depth with marginal-NLL
   halting and orthogonal-cluster budget allocation; identical traces and
   optimizer steps per cell, CPU-simulable; see `docs/efficiency-lab.md`
+- `scripts/sample_efficiency_ablation.py`: does step-level credit need fewer
+  verified traces than outcome reward? Same three budgets, scored by solve rate
+  on the OptBench-v5h and OptBench-Apple held-out tasks, with a shuffled-credit
+  control. CPU toy only so far, no model result; see `docs/efficiency-lab.md`
 - `scripts/export_gguf.sh` — merged → Q4_K_M GGUF (gates included)
 - `tests/` — pytest suite covering DPG, GSQ-RCO quantization, whole-program
   speedup-coverage grading, ArtRL + RSI-Audit, DPG A/B eval, and GGUF

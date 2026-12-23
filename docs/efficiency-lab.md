@@ -74,14 +74,66 @@ The fast-weight arm's guard then refuses any consolidation that would lower
 either holdout score. `--plan --pool FILE` validates a real pool against the
 budgets (nesting, cluster allocation) without training.
 
+## Step credit vs outcome reward (`scripts/sample_efficiency_ablation.py`)
+
+A separate, narrower question (Joshua #16160/#16167): does telling the policy
+*which step* failed need fewer verified traces than telling it only whether the
+task was solved? Every arm trains on the same 100, 500 or 2,000 traces with the
+same seed. Only the credit of each step differs:
+
+| arm | credit of a step |
+|---|---|
+| `sparse_outcome` | the final outcome, +1 or -1, copied to every step |
+| `causal_localization` | the step's own verifier verdict, +1 or -1; 0 if it was not judged |
+| `shuffled_localization` | control: the same verdicts, shuffled within the trace |
+
+The score is the solve rate on all 42 OptBench-v5h and 20 OptBench-Apple
+held-out tasks. A run that scores fewer tasks is refused, and so is a training
+pool with a held-out or private task ID or a held-out task's spec or reference
+code. Arms are compared with an exact McNemar test on one majority vote per
+task, with alpha corrected for the number of comparisons.
+
+**There is no real result yet.** A real run still needs:
+
+1. At least 2,000 distinct traces with more than one attempt each, from
+   `optbench_apple_eval.py --turns 3 --trace-out`. The 56 verified traces in
+   `data/receipts/` are single successes, so they cannot separate the arms.
+   `--pool FILE` checks a pool without training. `optbench_v5_eval.py` has no
+   `--trace-out` yet, so a pool from the evals has no CUDA tasks.
+2. A GPU and a policy with `train(steps, credit)`. `step.context` is the chat so
+   far, `step.action` is the reply and `credit` multiplies its log-probability:
+
+```python
+from sample_efficiency_ablation import load_pool, run_ablation
+
+report = run_ablation(
+    load_pool("traces.jsonl"),
+    lambda seed: MyPolicy(seed),                    # fresh copy of the same base model
+    lambda policy: {**solve_v5h(policy), **solve_apple(policy)},   # {task_id: solved}
+)
+```
+
+`--synthetic` runs all of it on CPU with a toy policy and perfect verdicts:
+
+| traces | sparse | shuffled | causal |
+|---|---|---|---|
+| 100 | 45% | 31% | 100% |
+| 500 | 96% | 80% | 100% |
+| 2,000 | 100% | 97% | 100% |
+
+This only shows that the harness can detect a difference and that the control
+works. The size of the gap comes from the toy's settings. It says nothing about
+OptBench. The causal arm also reads more verdicts per trace (1.9 here against 1),
+which each report lists as `verdicts_used`.
+
 ## Tests
 
 ```sh
-pytest tests/test_efficiency_lab.py -q
+pytest tests/test_efficiency_lab.py tests/test_sample_efficiency_ablation.py -q
 ruff check scripts tests selfforge
 ```
 
-26 tests: nested budgets and the guard, identical initial weights across arms, Coreglass parsing and credit
+The 26 lab tests: nested budgets and the guard, identical initial weights across arms, Coreglass parsing and credit
 monotonicity (spills removed, minimality, the minimal fix), pool loading,
 LoRA exactness and truncation, snapshot/restore, halting bounds, the surprise
 gate, the holdout-guard rollback (weights restored bit-exact), centroid

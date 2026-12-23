@@ -141,6 +141,7 @@
  },
  "drafter": {
   "aux_hidden_state_layer_ids": [82, 88, 94, 100, 106],
-  "block_size": 8
+  "block_size": 8,
+  "speculative_tokens": 7
  }
 }

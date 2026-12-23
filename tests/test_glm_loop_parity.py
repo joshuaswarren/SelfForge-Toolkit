@@ -18,6 +18,7 @@ torch = pytest.importorskip("torch")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 import dflash2_speculator_recipe as d2
+import fusespec_components as fs
 import helixloop_ltb as hx
 import loop_quant as lq
 import loop_routing as lr
@@ -71,6 +72,17 @@ def test_drafter_taps_run_from_the_loop_exit_to_the_last_executed_layer():
     assert d2.glm_loop_taps(recipe.effective_layers, recipe.loop_coda_layers) == taps
     assert recipe.resolved_tap_layers() == taps
     assert (taps[0], taps[-1]) == (NEURALSPLICE["loop_span"][1], NEURALSPLICE["n_layers"])
+
+
+def test_fusespec_trains_the_published_drafter_shape():
+    recipe, drafter = _recipe(fusespec=fs.FuseSpecOptions()), GLM["drafter"]
+    recipe.validate()
+    layout = recipe.block_layout()
+    assert layout["positions_per_block"] == drafter["block_size"]
+    assert layout["positions_per_block"] - layout["anchor_slots"] == drafter["speculative_tokens"]
+    card = recipe.to_speculators_yaml_dict()
+    assert card["draft"]["target_layer_ids"] == [str(t) for t in drafter["aux_hidden_state_layer_ids"]]
+    assert card["loss"] == {"loss_fn": "fusespec"}
 
 
 @pytest.mark.parametrize("config", [

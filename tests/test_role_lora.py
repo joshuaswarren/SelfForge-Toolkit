@@ -93,6 +93,19 @@ def test_untrustworthy_traces_are_dropped_and_counted(tmp_path):
     assert {"another role", "no verified_by", "exact-duplicate"} <= set(report["dropped"])
 
 
+def test_near_twins_stay_when_their_answers_differ(tmp_path):
+    rows = []
+    for n in range(4):
+        body = " ".join(f"task{n}step{i} checked file{i}" for i in range(80))
+        wrong, fixed = f"{body} and all tests pass", f"{body} and two tests fail"
+        rows += [trace(f"{n}a", "sentinel", wrong, FLAG, task_id=f"pr-{n}"), trace(f"{n}b", "sentinel", fixed, FINE, task_id=f"pr-{n}"),
+                 trace(f"{n}c", "sentinel", wrong + " again", FLAG, task_id=f"pr-{n}")]
+    report = build(tmp_path, "sentinel", ("trace", jsonl(tmp_path / "t.jsonl", rows)))
+    verdicts = [json.loads(r["messages"][-1]["content"])["verdict"] for r in rows_of(tmp_path)]
+    assert sorted(verdicts) == ["flag"] * 4 + ["ok"] * 4
+    assert report["dropped"] == {"near-duplicate": 4}
+
+
 def test_secrets_are_redacted_and_the_evidence_still_matches(tmp_path):
     line = "deploy failed for ops@example.com from /home/alice/build"
     rows = [trace(n, context=line, target={**TRIAGE, "evidence": line}) for n in range(4)]
@@ -312,6 +325,32 @@ def test_sentinel_reports_precision_recall_and_false_alarms(tmp_path):
     result = score("sentinel", tmp_path / "data", tmp_path, json.dumps(FLAG), gold)
     assert result["base"]["recall"] == 1 and result["base"]["false_alarm_rate"] == 1 and result["base"]["precision"] < 1
     assert result["adapter"]["precision"] == result["adapter"]["recall"] == 1 and result["adapter"]["false_alarm_rate"] == 0
+
+
+def review_rows(count=16):
+    code = "def load(path):\n    data = open(path).read()\n    return data or None"
+    bug = {"verdict": "bug", "evidence": "return data or None"}
+    clear = {"verdict": "ok", "evidence": ""}
+    return [trace(n, "code_review", f"file{n}.py\n{code}", bug if n % 2 else clear,
+                  **({"accept": ["return data or None", "data = open(path).read()"]} if n % 2 else {})) for n in range(count)]
+
+
+def test_code_review_needs_the_right_place_as_well_as_the_right_verdict(tmp_path):
+    build(tmp_path, "code_review", ("trace", jsonl(tmp_path / "r.jsonl", review_rows())), heldout_frac=0.75)
+    data = tmp_path / "data"
+    elsewhere = json.dumps({"verdict": "bug", "evidence": "def load(path):"})
+    near = json.dumps({"verdict": "bug", "evidence": "data = open(path).read()"})
+    result = score("code_review", data, tmp_path, elsewhere, lambda r: near if json.loads(gold(r))["verdict"] == "bug" else gold(r))
+    assert result["base"]["verdict_correct"] > 0 and result["base"]["located"] == 0 and result["base"]["score"] == 0
+    assert result["base"]["recall"] == 1 and result["base"]["false_alarm_rate"] == 1
+    assert result["adapter"]["located"] == 1 and result["adapter"]["score"] == 1 and result["adapter"]["precision"] == 1
+
+
+def test_an_accepted_line_that_the_input_does_not_show_drops_the_row(tmp_path):
+    rows = review_rows(8)
+    rows[1]["accept"] = ["never in the diff"]
+    report = build(tmp_path, "code_review", ("trace", jsonl(tmp_path / "r.jsonl", rows)))
+    assert report["dropped"] == {"an accepted line is not in the input": 1}
 
 
 def test_compaction_scores_recall_minus_inventions_and_rejects_copies(tmp_path):

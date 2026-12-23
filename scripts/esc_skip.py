@@ -481,7 +481,7 @@ def diagnose(model: torch.nn.Module, esc: EmbeddingSkip, examples: Sequence[Mapp
             loss, count = loss_fn(model, example)
         count = float(count)
         if not torch.isfinite(loss) or not count > 0:
-            raise Refused(f"example {position}: loss {float(loss)!r} over {count:g} tokens")
+            raise Refused(f"example {position}: loss {float(loss.detach())!r} over {count:g} tokens")
         grads = torch.autograd.grad(loss, list(parameters.values()), allow_unused=True)
         for name, grad in zip(parameters, grads):
             if grad is not None:

@@ -71,8 +71,12 @@ python3 scripts/esc_skip.py plan --config MODEL/config.json
 
 | Model | Layer modules | Streams | Runs of a layer per token | Shortcut scalars | All parameters |
 |---|---:|---:|---:|---:|---:|
-| Qwen4 (`Qwen4MoeTextConfig` defaults: 40 layers, `hc_count` 4, width 2048) | 40 | 4 | 40 | 156 | 2,208 |
+| Qwen4-35B-A3B (40 layers, `hc_count` 4, width 2048) | 40 | 4 | 40 | 156 | 2,208 |
+| Qwen4-27B dense, community upcycle `gxunda/Qwen4-27B-Upcycle-PLE` (64 layers, `hc_count` 4, width 5120) | 64 | 4 | 64 | 252 | 5,376 |
 | GLM-5.4 (`glm_loop`: 26 prelude, 28 looped twice, 24 coda, width 6144) | 78 | 1 | 106 | 77 | 6,222 |
+
+There is no official Qwen4-27B release. The pruned community model
+`ManniX-ITA/Qwen4-27B-A3B-Coder` keeps the 35B-A3B trunk, so its plan is the 35B row.
 
 ## The diagnostic
 
@@ -168,7 +172,9 @@ not a weight difference (see Limits).
 
 ## Tests
 
-- `pytest tests/test_esc_skip.py`: the plan for Qwen4 and GLM-5.4, zero-init
+- `pytest tests/test_esc_skip.py`: the plan for the published Qwen4-35B-A3B,
+  27B and GLM-5.4 configs, tiny Qwen4 models with full-attention and PLE layers
+  and without experts, zero-init
   identity, the hooks against the paper's equations and their gradients
   (including central differences in FP64), looped layers, gradient
   checkpointing, save and load, the diagnostic and both commands.

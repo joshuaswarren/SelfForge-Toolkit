@@ -831,3 +831,163 @@ def test_cli_diagnose_on_a_saved_qwen4_checkpoint(qwen4, tmp_path, capsys):
                     "--out", str(out), "--max-examples", "0"]) == es.REFUSE
     assert es.main(["diagnose", "--model", str(checkpoint), "--out", str(out),
                     "--corpus", str(tmp_path / "absent.jsonl")]) == es.REFUSE
+
+
+# ---- published configs and the layer kinds they use -----------------------------------------
+
+# The fields ESC reads, copied from each repository's config.json at the revision named.
+# There is no official Qwen4-27B: the two 27B entries are community models.
+PUBLISHED = {
+    # Qwen/Qwen4-35B-A3B @ c93e56b8: 10 full-attention and 30 linear-attention layers, PLE at layer 2.
+    "qwen4-35b-a3b": ({"model_type": "qwen4_moe", "text_config": {
+        "num_hidden_layers": 40, "hidden_size": 2048, "hc_count": 4, "ple_layer_ids": [2]}},
+        {"modules": 40, "streams": 4, "steps": 40, "shortcut_scalars": 156,
+         "embedding_scale_scalars": 4, "parameters": 2208}),
+    # ManniX-ITA/Qwen4-27B-A3B-Coder @ 512b51a9: the 35B trunk with experts pruned to 192.
+    "qwen4-27b-a3b": ({"model_type": "qwen4_moe", "text_config": {
+        "num_hidden_layers": 40, "hidden_size": 2048, "hc_count": 4, "num_experts": 192}},
+        {"modules": 40, "streams": 4, "steps": 40, "shortcut_scalars": 156,
+         "embedding_scale_scalars": 4, "parameters": 2208}),
+    # gxunda/Qwen4-27B-Upcycle-PLE @ 18511726: a dense model with a flat config.
+    "qwen4-27b-dense": ({"model_type": "dense_qwen4_exp", "num_hidden_layers": 64,
+                         "hidden_size": 5120, "hc_count": 4, "ple_layer_ids": [13, 25, 37, 53]},
+                        {"modules": 64, "streams": 4, "steps": 64, "shortcut_scalars": 252,
+                         "embedding_scale_scalars": 4, "parameters": 5376}),
+    # zai-org/GLM-5.4 @ e123c583.
+    "glm-5.4": ({"model_type": "glm_loop", "text_config": GLM_5_4},
+                {"modules": 78, "streams": 1, "steps": 106, "shortcut_scalars": 77,
+                 "embedding_scale_scalars": 1, "parameters": 6222,
+                 "shortcut_additions_per_token": 105, "looped_modules": 28}),
+}
+
+
+@pytest.mark.parametrize("name", sorted(PUBLISHED))
+def test_plan_for_each_published_config(name):
+    config, expected = PUBLISHED[name]
+    summary = es.plan_from_config(config).summary()
+    assert {key: summary[key] for key in expected} == expected
+    assert summary["parameters"] == (summary["shortcut_scalars"]
+                                     + summary["embedding_scale_scalars"] + summary["norm_gain"])
+
+
+QWEN4_COMMON = dict(
+    hidden_size=128, intermediate_size=256, num_hidden_layers=4, num_attention_heads=4,
+    num_key_value_heads=2, vocab_size=512, max_position_embeddings=256, linear_num_key_heads=2,
+    linear_num_value_heads=2, linear_key_head_dim=32, linear_value_head_dim=32)
+
+
+def build_qwen4_release_shape():
+    """A tiny Qwen4 MoE with the layer kinds the 35B-A3B release uses and the
+    default test model lacks: full-attention layers and a PLE layer, which
+    adds hashed n-gram embeddings to the streams inside layer 2."""
+    transformers = pytest.importorskip("transformers")
+    if not hasattr(transformers, "Qwen4MoeConfig"):
+        pytest.skip("this transformers has no Qwen4")
+    text = transformers.Qwen4MoeTextConfig(
+        moe_intermediate_size=64, shared_expert_intermediate_size=128, num_experts=4,
+        num_experts_per_tok=2, ple_layer_ids=[2], eos_token_id=511,
+        layer_types=["full_attention", "linear_attention", "linear_attention", "full_attention"],
+        **QWEN4_COMMON)
+    vision = transformers.Qwen4MoeVisionConfig(depth=1, hidden_size=64, out_hidden_size=128)
+    torch.manual_seed(0)
+    model = transformers.AutoModelForImageTextToText.from_config(
+        transformers.Qwen4MoeConfig(text_config=text, vision_config=vision)).eval()
+    assert model.model.language_model.layers[1].ple is not None
+    return model
+
+
+def build_qwen4_dense():
+    """A tiny dense Qwen4 (``Qwen4ForCausalLM``): no experts, layers at ``model.layers``."""
+    transformers = pytest.importorskip("transformers")
+    if not hasattr(transformers, "Qwen4ForCausalLM"):
+        pytest.skip("this transformers has no dense Qwen4")
+    torch.manual_seed(0)
+    return transformers.Qwen4ForCausalLM(transformers.Qwen4TextConfig(**QWEN4_COMMON)).eval()
+
+
+@pytest.mark.parametrize("build,layers_path", [
+    (build_qwen4_release_shape, "model.language_model.layers"),
+    (build_qwen4_dense, "model.layers"),
+], ids=["moe-ple-full-attention", "dense"])
+def test_identity_gradients_and_cached_decode_on_other_qwen4_shapes(build, layers_path):
+    model = build()
+    ids = torch.randint(0, 500, (2, 9), generator=torch.Generator().manual_seed(1))
+    with torch.no_grad():
+        base = model(input_ids=ids).logits
+    esc = es.attach(model)
+    assert esc.layers_path == layers_path and esc.plan.streams == 4
+
+    # Zero-init is the base model, with and without gradients.
+    with torch.no_grad():
+        assert torch.equal(model(input_ids=ids).logits, base)
+    logits = model(input_ids=ids).logits
+    assert torch.equal(logits.detach(), base)
+
+    # Every shortcut scalar and every embedding scale has gradient at zero; the gain has none.
+    alpha, gain, scale = torch.autograd.grad(nll(logits, ids), list(esc.parameters()))
+    assert alpha.ne(0).all() and scale.ne(0).all()
+    assert torch.equal(gain, torch.zeros_like(gain))
+
+    # The gradient is right, not only present: a small step down it and one up it change the
+    # loss by the predicted amount (the difference of the two cancels the curvature).
+    step = 1e-3 / float(alpha.abs().max())
+    with torch.no_grad():
+        esc.alpha.copy_(-step * alpha)
+        down = float(nll(model(input_ids=ids).logits, ids))
+        esc.alpha.copy_(step * alpha)
+        up = float(nll(model(input_ids=ids).logits, ids))
+    assert down < up
+    assert (down - up) / 2 == pytest.approx(-step * float(alpha.square().sum()), rel=0.05)
+
+    # A trained shortcut gives the cached decode the logits of a full forward.
+    randomize(esc, size=0.2)
+    with torch.no_grad():
+        decoded = model.generate(input_ids=ids[:1], max_new_tokens=4, do_sample=False,
+                                 output_logits=True, return_dict_in_generate=True)
+        full = model(input_ids=decoded.sequences).logits
+    assert torch.allclose(torch.stack(decoded.logits, dim=1), full[:, ids.shape[1] - 1:-1],
+                          atol=1e-4)
+
+
+def test_batched_rows_do_not_see_each_others_embeddings():
+    """The stored embedding is per row and position: a row's logits must not
+    depend on what else is in the batch."""
+    model = LoopedLM(streams=2).double()
+    esc = es.attach(model).double()
+    randomize(esc)
+    ids = ids_for(model, batch=3)
+    with torch.no_grad():
+        together = model(input_ids=ids).logits
+        alone = torch.cat([model(input_ids=ids[i:i + 1]).logits for i in range(3)])
+    assert torch.allclose(together, alone, rtol=0, atol=1e-12)
+
+
+def test_a_shortcut_does_not_leak_later_tokens_into_earlier_positions():
+    model = LoopedLM(streams=2).double()
+    esc = es.attach(model).double()
+    randomize(esc)
+    ids = ids_for(model, batch=1, length=8)
+    changed = ids.clone()
+    changed[0, 5:] = (changed[0, 5:] + 1) % model.config.vocab_size
+    with torch.no_grad():
+        a, b = model(input_ids=ids).logits, model(input_ids=changed).logits
+    assert torch.equal(a[:, :5], b[:, :5]) and not torch.equal(a[:, 5:], b[:, 5:])
+
+
+def test_a_forward_that_fails_midway_does_not_poison_the_next_one():
+    model = LoopedLM()
+    esc = es.attach(model)
+    randomize(esc)
+    ids = ids_for(model)
+    with torch.no_grad():
+        expected = model(input_ids=ids).logits
+
+    def fail(_module, _args):
+        raise RuntimeError("out of memory, say")
+
+    handle = model.layers[2].register_forward_pre_hook(fail)
+    with pytest.raises(RuntimeError, match="out of memory"), torch.no_grad():
+        model(input_ids=torch.flip(ids, dims=(1,))[:, :3])
+    handle.remove()
+    with torch.no_grad():
+        assert torch.equal(model(input_ids=ids).logits, expected)

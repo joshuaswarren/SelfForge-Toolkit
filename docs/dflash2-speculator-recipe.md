@@ -39,6 +39,9 @@ print(' '.join(r.speculators_cli_argv(data_path='./output', save_path='./ckpt'))
 
 Static card: `configs/dflash2-selfforge-35b-3l.yaml`.
 
+`--fusespec` switches to FuseSpec's two-round training: see
+[fusespec-components.md](fusespec-components.md).
+
 ## FP8_BLOCK BF16 ignore list
 
 Regex patterns in `fp8_block_bf16_ignore_patterns()` keep dynamic conv

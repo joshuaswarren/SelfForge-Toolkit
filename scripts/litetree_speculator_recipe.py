@@ -50,6 +50,10 @@ from typing import Any, Iterable, Mapping, Sequence
 import torch
 import torch.nn.functional as F
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import fusespec_components as fusespec_lib  # noqa: E402
+
 SCHEMA = "litetree-speculator-recipe/1"
 
 DEFAULT_SPECULATOR_TYPE = "lilicorr"
@@ -484,6 +488,10 @@ class LiteTreeSpeculatorRecipe:
     memory_budget_gib: float = DEFAULT_MEMORY_BUDGET_GIB
     hidden_states_dtype: str = "bfloat16"
     batch_anchors: int = 64
+    # Verifier weights on the training GPU; needed when capture_mode is "resident".
+    resident_target_gib: float = 0.0
+    # FuseSpec (Workbook #328): its two-round TV+CE loss replaces w_ce/w_tv/beta.
+    fusespec: fusespec_lib.FuseSpecOptions | None = None
     seed: int = 42
     schema: str = SCHEMA
 
@@ -502,16 +510,31 @@ class LiteTreeSpeculatorRecipe:
             raise ValueError(f"tap layers must lie in [0, {n}], got {taps}")
         return taps
 
+    def block_layout(self) -> dict[str, int]:
+        """Slot layout for ``fusespec_components``: rows hold draft slots, no anchors."""
+        return {"positions_per_block": self.block_size - 1, "anchor_slots": 0}
+
     def memory_receipt(self) -> dict[str, float]:
-        return estimate_train_memory_gib(
+        rounds = 1 if self.fusespec is None else fusespec_lib.ROUNDS
+        receipt = estimate_train_memory_gib(
             draft_params=self.draft_param_budget,
             vocab=self.vocab_size,
-            batch_anchors=self.batch_anchors,
+            batch_anchors=self.batch_anchors * rounds,
             block_size=self.block_size,
             taps=len(self.resolved_tap_layers()),
             hidden=self.verifier_hidden_size,
             capture_mode=self.capture_mode,
+            target_weight_gib=self.resident_target_gib,
         )
+        if self.fusespec is not None:
+            aux = self.fusespec.aux_memory_gib(
+                hidden_size=self.verifier_hidden_size,
+                slots_per_round=self.batch_anchors * (self.block_size - 1),
+            )
+            total = receipt.pop("total_gib") + aux
+            receipt["fusespec_aux_gib"] = round(aux, 3)
+            receipt["total_gib"] = round(total, 3)
+        return receipt
 
     def validate(self) -> None:
         if self.speculator_type not in ("lilicorr", "dspark", "dflash2"):
@@ -534,6 +557,15 @@ class LiteTreeSpeculatorRecipe:
             raise ValueError("ema_decay must lie in [0, 1)")
         if self.swa_tail_steps < 1:
             raise ValueError("swa_tail_steps must be >= 1")
+        if self.capture_mode == "resident" and self.resident_target_gib <= 0:
+            raise ValueError("resident capture needs resident_target_gib, the verifier's size")
+        if self.fusespec is not None:
+            self.fusespec.validate()
+            if self.fusespec.draft_lora_rank is not None and self.capture_mode == "cached":
+                raise ValueError(
+                    "a draft LoRA trains through the verifier: set capture_mode "
+                    "'resident', resident_target_gib and a matching memory_budget_gib"
+                )
         receipt = self.memory_receipt()
         if receipt["total_gib"] > self.memory_budget_gib:
             raise ValueError(
@@ -546,6 +578,8 @@ class LiteTreeSpeculatorRecipe:
         d = asdict(self)
         d["resolved_tap_layer_ids"] = self.resolved_tap_layers()
         d["memory_receipt"] = self.memory_receipt()
+        if self.fusespec is None:
+            del d["fusespec"]
         d["context_layout"] = cached_context_layout(self.total_seq_len, self.block_size)
         return d
 
@@ -561,12 +595,19 @@ class LiteTreeSpeculatorRecipe:
                 "num_layers": self.draft_num_layers,
                 "target_layer_ids": taps,
                 "dflash_self_logit_distillation": True,
-                "dflash_ce_loss_alpha": self.w_ce,
-                "dflash_lilicorr_w_tv": self.w_tv,
-                "dflash_lilicorr_w_reranker": self.w_reranker,
-                "dflash_loss_decay_factor": self.loss_decay_beta,
+                **(
+                    {
+                        "dflash_ce_loss_alpha": self.w_ce,
+                        "dflash_lilicorr_w_tv": self.w_tv,
+                        "dflash_lilicorr_w_reranker": self.w_reranker,
+                        "dflash_loss_decay_factor": self.loss_decay_beta,
+                    }
+                    if self.fusespec is None
+                    else {"dflash_lilicorr_w_reranker": self.w_reranker}
+                ),
                 "temperature": self.temperature,
             },
+            **({"fusespec": self.fusespec.to_yaml_dict()} if self.fusespec is not None else {}),
             "data": {
                 "online": True,
                 "sample_temperature": self.temperature,
@@ -609,9 +650,15 @@ class LiteTreeSpeculatorRecipe:
             "--litetree-scorer", self.litetree_scorer,
             "--litetree-nodes", str(self.tree_nodes),
             "--litetree-top-k", str(self.tree_top_k),
-            "--ce-loss-alpha", str(self.w_ce),
-            "--lilicorr-tv-alpha", str(self.w_tv),
-            "--loss-decay-beta", str(self.loss_decay_beta),
+            *(
+                [
+                    "--ce-loss-alpha", str(self.w_ce),
+                    "--lilicorr-tv-alpha", str(self.w_tv),
+                    "--loss-decay-beta", str(self.loss_decay_beta),
+                ]
+                if self.fusespec is None
+                else self.fusespec.cli_argv()
+            ),
             "--ema-decay", str(self.ema_decay),
             "--swa-tail-steps", str(self.swa_tail_steps),
             "--optimizer", self.optimizer,
@@ -670,9 +717,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--emit-yaml", type=Path)
     ap.add_argument("--demo-loss", action="store_true")
     ap.add_argument("--demo-tree", action="store_true")
+    ap.add_argument("--fusespec", action="store_true", help="two-round FuseSpec training")
     args = ap.parse_args(argv)
 
     recipe = _recipe_for_target(args.preset)
+    if args.fusespec:
+        recipe.fusespec = fusespec_lib.FuseSpecOptions()
     recipe.validate()
     receipt = recipe.to_dict()
     print(json.dumps(receipt, indent=2))
@@ -682,7 +732,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.emit_yaml:
         _write_yaml(args.emit_yaml, recipe.to_modelopt_yaml_dict())
 
-    if args.demo_loss:
+    if args.demo_loss and recipe.fusespec is not None:
+        print("demo_loss", fusespec_lib.demo_two_rounds(recipe.fusespec, **recipe.block_layout()))
+    elif args.demo_loss:
         torch.manual_seed(0)
         b, slots, vocab = 1, 14, 64
         dl = torch.randn(b, slots, vocab)

@@ -1,4 +1,5 @@
 """Unit tests for scripts/dflash2_speculator_recipe.py (Workbook #76)."""
+import re
 import sys
 from pathlib import Path
 
@@ -294,3 +295,30 @@ def test_kv_bridge_tensor_names_auxiliary_not_draft():
     ]
     draft_names = set(d2.mtp_draft_tensor_names())
     assert not draft_names.intersection(names)
+
+
+def test_fusespec_replaces_dpace_and_keeps_the_head_out_of_fp8():
+    r = d2._recipe_for_target("selfforge-35b")
+    r.fusespec = d2.fusespec_lib.FuseSpecOptions()
+    y = r.to_speculators_yaml_dict()
+    assert y["loss"] == {"loss_fn": "fusespec"}
+    ext = y["selfforge_extensions"]
+    assert ext["fusespec"]["bigram_head"]["dtype"] == "float32"
+    patterns = [re.compile(p) for p in ext["fp8_block_bf16_ignore"]]
+    assert d2.module_keeps_bf16("bigram_head.proj_out.weight", patterns)
+    assert not d2.module_keeps_bf16("bigram_head.proj_out.weight")
+    argv = r.speculators_cli_argv(data_path="d", save_path="s")
+    assert argv[argv.index("--loss-fn") + 1] == "fusespec"
+    assert not {"--dpace-alpha", "--per-position-loss-weight"} & set(argv)
+
+
+def test_fusespec_options_are_validated_by_the_recipe():
+    r = d2._recipe_for_target("selfforge-35b")
+    r.fusespec = d2.fusespec_lib.FuseSpecOptions(draft_lora_rank=512)
+    with pytest.raises(ValueError, match="draft_lora_rank"):
+        r.validate()
+
+
+def test_fusespec_demo_skips_the_anchor_slot(capsys):
+    assert d2.main(["--fusespec", "--demo-loss"]) == 0
+    assert "'supervised_slots': 56.0" in capsys.readouterr().out  # 8-wide blocks, 7 drafts

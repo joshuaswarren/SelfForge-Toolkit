@@ -66,6 +66,10 @@ frozen. AdamW still applies weight decay and momentum to the shared experts.
 - It works on transformers blocks whose `gate(x)` returns `(logits, weights, ids)` and whose `experts` takes
   `(x, ids, weights)`. Routers that choose groups of experts first are refused.
 - Every layer keeps the same number of experts.
+- The Gen-7 GRPO recipe (`gen7_qwen4.attach`) freezes the experts, so the "All" mask has nothing to act on and
+  `paired_backward` refuses it. That policy can still train inside one budget: call `grpo_loss` and its backward pass
+  under `restrict_routing`. Take the rollouts and their log-probs from the same budget, because `grpo_loss` clips the
+  ratio between the two.
 - There is no export yet. `restrict_routing` gives the same logits as a checkpoint with only the kept rows (tested),
   but it does not save memory.
 - An order can keep the average and still lose hard reasoning: in the paper, the trained 64-expert model keeps 83% of

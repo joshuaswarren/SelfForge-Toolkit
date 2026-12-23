@@ -291,15 +291,29 @@ def paired_backward(model: torch.nn.Module, small: Pools, large: Pools,
 
     ``loss_fn(model)`` is the distillation loss on one batch; both budgets must see the same teacher response. The two
     backward passes are separate because the mask would also drop the smaller budget's gradient from a summed loss.
+
+    If either budget fails, the gradients are as they were before the call, so the caller can skip the step.
     """
     if any(not set(s) < set(b) for s, b in zip(small, large, strict=True)):
         raise ValueError("each small pool must be a strict subset of its large pool")
+    params = list(model.parameters())
+    before = [p.grad for p in params]
+    for p in params:
+        p.grad = None
     losses = []
-    for pools, mask in ((small, contextlib.nullcontext()), (large, mask_shared_experts(model, small))):
-        with restrict_routing(model, pools), mask:
-            loss = loss_fn(model)
-            if not bool(torch.isfinite(loss)):
-                raise ValueError(f"the loss is not finite: {loss.item()}")
-            (loss / 2).backward()
-        losses.append(loss.item())
+    try:
+        for pools, mask in ((small, contextlib.nullcontext()), (large, mask_shared_experts(model, small))):
+            with restrict_routing(model, pools), mask:
+                loss = loss_fn(model)
+                if not bool(torch.isfinite(loss)):
+                    raise ValueError(f"the loss is not finite: {loss.item()}")
+                (loss / 2).backward()
+            losses.append(loss.item())
+    except BaseException:
+        for p, grad in zip(params, before):
+            p.grad = grad
+        raise
+    for p, grad in zip(params, before):
+        if grad is not None:
+            p.grad = grad if p.grad is None else grad.add_(p.grad)
     return losses[0], losses[1]

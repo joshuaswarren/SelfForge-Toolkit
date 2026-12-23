@@ -39,6 +39,13 @@ print(' '.join(r.speculators_cli_argv(data_path='./output', save_path='./ckpt'))
 
 Static card: `configs/dflash2-selfforge-35b-3l.yaml`.
 
+A looped verifier (`glm_loop`: `loop_prelude_layers`, `loop_layers`,
+`loop_cycles`, `loop_coda_layers`) takes taps as execution slots after the loop,
+not physical layers. GLM-5.4: 26 + 2*28 = 82 slots before the coda, so the taps
+run 82..106 - 82 is the committed loop output entering the coda, 106 the
+residual stream before the final norm (`Inferact/GLM-5.4-DFlash2`,
+`glm_loop_taps(82, 24)` gives the five DFlash-2 streams).
+
 `--fusespec` switches to FuseSpec's two-round training: see
 [fusespec-components.md](fusespec-components.md).
 

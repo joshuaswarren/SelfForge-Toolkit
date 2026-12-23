@@ -322,3 +322,59 @@ def test_fusespec_options_are_validated_by_the_recipe():
 def test_fusespec_demo_skips_the_anchor_slot(capsys):
     assert d2.main(["--fusespec", "--demo-loss"]) == 0
     assert "'supervised_slots': 56.0" in capsys.readouterr().out  # 8-wide blocks, 7 drafts
+
+
+# ------------------------------------------------------- looped-verifier taps
+
+GLM_54 = dict(loop_prelude_layers=26, loop_layers=28, loop_cycles=2, loop_coda_layers=24)
+
+
+def _looped(**kw):
+    r = d2.DFlash2TrainRecipe(verifier_num_hidden_layers=78, tap_layer_ids=[82, 88, 94, 100, 106], **kw)
+    r.validate()
+    return r
+
+
+def test_glm_54_taps_are_execution_slots():
+    r = _looped(**GLM_54)
+    assert r.effective_layers == 82
+    assert r.resolved_tap_layers() == [82, 88, 94, 100, 106]
+    assert r.to_dict()["resolved_tap_layer_ids"] == [82, 88, 94, 100, 106]
+
+
+def test_glm_loop_taps_span_coda_to_pre_norm():
+    assert d2.glm_loop_taps(82, 24) == [82, 88, 94, 100, 106]
+    with pytest.raises(ValueError, match="4 coda layers"):
+        d2.glm_loop_taps(82, 3)
+
+
+@pytest.mark.parametrize("tap", [81, 107])
+def test_a_tap_outside_the_coda_is_refused(tap):
+    r = d2.DFlash2TrainRecipe(verifier_num_hidden_layers=78, tap_layer_ids=[82, tap], **GLM_54)
+    with pytest.raises(ValueError, match="must run from"):
+        r.validate()
+
+
+def test_looped_regions_must_add_up_to_the_physical_layers():
+    r = d2.DFlash2TrainRecipe(verifier_num_hidden_layers=77, tap_layer_ids=[82], **GLM_54)
+    with pytest.raises(ValueError, match="add up"):
+        r.validate()
+
+
+def test_partial_loop_regions_are_refused():
+    r = d2.DFlash2TrainRecipe(verifier_num_hidden_layers=78, tap_layer_ids=[82], loop_cycles=2)
+    with pytest.raises(ValueError, match="or none"):
+        r.effective_layers
+
+
+def test_a_looped_verifier_needs_explicit_taps():
+    r = d2.DFlash2TrainRecipe(verifier_num_hidden_layers=78, **GLM_54)
+    with pytest.raises(ValueError, match="82, 88, 94, 100, 106"):
+        r.resolved_tap_layers()
+
+
+def test_physical_taps_are_unchanged_when_no_loop_is_declared():
+    r = d2._recipe_for_target("selfforge-35b")
+    r.validate()
+    assert r.effective_layers is None
+    assert r.resolved_tap_layers() == [4, 20, 36]

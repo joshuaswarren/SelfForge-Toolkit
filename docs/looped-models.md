@@ -81,7 +81,10 @@ python3 scripts/rco_recipe.py plan --gguf model-bf16.gguf --bpw 3.25 \
 
 `--loop-config` is the model's `config.json` with `n_input_layers`,
 `n_recurrent_layers`, `n_output_layers` and `n_recurrent_loops`. Without it no
-loop rule applies.
+loop rule applies. A `glm_loop` config (GLM-5.4: `loop_prelude_layers`,
+`loop_layers`, `loop_cycles`, `loop_coda_layers`) is read the same way; its
+damp gates, indexer norms and noaux_tc router are then protected, matching the
+quantization_config z.ai ships.
 
 On Dory2.0's tensor shapes at 3.25 bits per weight, both plans come to 1.344 GB.
 The loop-aware one holds 263 tensors at `Q8_0` and pays by moving 44 others down

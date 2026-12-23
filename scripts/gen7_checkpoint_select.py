@@ -111,7 +111,7 @@ def compare(base: dict, candidate: dict, benchmark: str, effort: str, known: int
 
 def refusals(settings: list[Setting], mode: str, max_drop: float, min_coverage: float) -> list[str]:
     """Every reason a checkpoint may not ship. An empty list means eligible."""
-    reasons = []
+    reasons = [] if settings else ["no setting was compared"]
     for s in settings:
         where = f"{s.benchmark}/{s.effort}"
         if not s.tasks or s.coverage < min_coverage:
@@ -140,6 +140,9 @@ def select(results: dict[str, list[Setting]], mode: str, *, max_drop: float = 5.
     """
     if mode not in MODES:
         raise ValueError(f"unknown mode: {mode}")
+    # Written as one positive test: a NaN limit fails it, and would otherwise switch its rule off.
+    if not (max_drop >= 0 and tie_points >= 0 and 0 <= min_coverage <= 1):
+        raise ValueError("max_drop and tie_points must be at least 0 and min_coverage between 0 and 1")
     table = {}
     for policy, settings in results.items():
         deltas = [s.delta for s in settings if s.delta is not None]

@@ -65,6 +65,10 @@ effort's weight, not the advantage of a rollout. If a step accumulates several m
 `step_tokens`, the step's trained tokens per effort, to every call. The losses then sum to the step's
 loss, so do not average them.
 
+The loss raises `ValueError` when a trained token's probability ratio is not a finite float32, which
+happens when the rollout server reported that token as `-inf` or `-9999`. Skip the step or drop the
+rollout: the alternative was a finite loss with NaN gradients. Values under the mask are never read.
+
 ### Choose the checkpoint
 
 Save a checkpoint every 10 steps. Run the last few and the base model on held-out benchmarks at all

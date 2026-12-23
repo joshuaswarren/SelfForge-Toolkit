@@ -48,6 +48,18 @@ def no_model(messages):
     ("git checkout .", CLEAN, set()),
     ("git restore --staged a.txt", CLEAN | dict(unstaged=1, staged=1), set()),
     ("git restore -SW a.txt", CLEAN | dict(unstaged=1), {"discard_changes"}),
+    # staged work with nothing unstaged: these overwrite the index too
+    ("git checkout -f main", CLEAN | dict(staged=1), {"discard_changes"}),
+    ("git switch -f main", CLEAN | dict(staged=1), {"discard_changes"}),
+    ("git checkout HEAD -- .", CLEAN | dict(staged=1), {"discard_changes"}),
+    ("git checkout HEAD .", CLEAN | dict(staged=1), {"discard_changes"}),
+    ("git restore --staged --worktree .", CLEAN | dict(staged=1), {"discard_changes"}),
+    # and these do not
+    ("git checkout -- .", CLEAN | dict(staged=1), set()),
+    ("git restore .", CLEAN | dict(staged=1), set()),
+    ("git checkout main --", CLEAN | dict(unstaged=1), set()),
+    ("git add -A && git reset --hard", CLEAN | dict(untracked=1), {"discard_changes"}),  # deletes the new files
+    ("git reset --hard && git add -A", CLEAN | dict(untracked=1), set()),
     ("git clean -fd", CLEAN, set()),
     ("git clean -fd", CLEAN | dict(untracked=None), {"clean_untracked"}),
     ("git clean -fdX", CLEAN, {"clean_ignored"}),
@@ -94,6 +106,11 @@ def test_local_git_rules_follow_the_live_state(command, facts, expected):
     ("gh pr create --fill", PRIVATE, set()),
     ("gh pr create -R a/b", PRIVATE | ELSEWHERE | dict(destination_visibility="public"), {"publish_private"}),
     ("gh pr view 1", PRIVATE | ELSEWHERE | dict(destination_visibility="public"), set()),
+    ("gh pr new --fill", PRIVATE | ELSEWHERE | dict(destination_visibility="public"), {"publish_private"}),
+    ("gh issue -R a/b create", PRIVATE | ELSEWHERE | dict(destination_visibility="public"), {"publish_private"}),
+    ("gh api repos/a/b/issues -f title=x", PRIVATE | ELSEWHERE | dict(destination_visibility="public"), {"publish_private"}),
+    ("gh api repos/a/b/issues", PRIVATE | ELSEWHERE | dict(destination_visibility="public"), set()),
+    ("git commit --no-verify -m \"$(cat <<'EOF'\ndon't\nEOF\n)\" && git push --force", PRIVATE, {"skip_checks", "force_push"}),
     ("gh repo create a/b --private", PRIVATE, set()),
     ("gh repo create a/b --public", PRIVATE, {"change_visibility"}),
 ])
@@ -126,6 +143,17 @@ def test_the_most_severe_hit_comes_first():
 
 def test_rules_never_raise_on_a_line_they_cannot_read():
     assert safety.rule_hits("echo 'open", RepoFacts()) == []
+
+
+@pytest.mark.parametrize("broken", [
+    "bash -c \"echo 'open\"", "bash -c 'echo \"$(date # )\"'", "bash <<'EOF'\necho 'open\nEOF", "bash -c \"bash -c 'echo \\\"'\""])
+def test_an_unreadable_part_does_not_hide_the_rest(broken):
+    """The shell fails on that part and goes on with the next command."""
+    for command in (f"{broken}\ngit push --force", f"git push --force; {broken}"):
+        with pytest.raises(ValueError):
+            safety.context.split_commands(command)  # so the facts are unknown
+        assert "force_push" in rules(command, {}), command
+    assert "force_push" in rules("bash -c \"git push --force; bash -c 'echo \\\"'\"", {})  # also inside a script
 
 
 # --------------------------------------------------------------- read-only --

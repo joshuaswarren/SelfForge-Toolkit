@@ -25,12 +25,15 @@ import time
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import urlsplit
 
 GIT_TIMEOUT_S = 2.0
 GH_TIMEOUT_S = 3.0
 VISIBILITY_TTL_S = 60.0  # short: a repo that turned public must not stay "private" for long
 MAX_SECRET_NAMES = 5
+MAX_SHELL_CHARS = 16_000  # twice what the model accepts; keeps reading time bounded
+MAX_NESTING = 20
 
 VISIBILITIES = ("public", "internal", "private", "local", "unknown", "not_checked")
 STATES = ("repo", "not_a_repo", "unavailable")
@@ -44,12 +47,20 @@ PUBLISHERS = frozenset({"npm", "pnpm", "yarn", "cargo", "uv", "poetry", "twine",
 _KEYWORDS = frozenset({"if", "then", "else", "elif", "do", "while", "until", "!", "{", "$"})
 # wrapper -> its options that take a separate value
 _WRAPPERS = {
-    "sudo": {"-u", "-g", "-h", "-p", "-C", "-D"}, "doas": {"-u"}, "env": {"-u", "-C"},
-    "nice": {"-n"}, "timeout": {"-k", "-s"}, "xargs": {"-n", "-I", "-P", "-L", "-d", "-a"},
+    "sudo": {"-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U", "--user", "--group", "--host", "--prompt",
+             "--chdir", "--chroot"},
+    "doas": {"-u"}, "env": {"-u", "-C", "--unset", "--chdir"}, "nice": {"-n", "--adjustment"},
+    "timeout": {"-k", "-s", "--kill-after", "--signal"}, "xargs": {"-n", "-I", "-P", "-L", "-d", "-a"},
     "command": set(), "exec": set(), "nohup": set(), "time": set(), "stdbuf": set(), "setsid": set(),
 }
 _OPERATORS = frozenset(";&|()<>`\n")
 _ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
+# `<<` is followed by an optional `-` and the word that ends the text
+_HEREDOC_END = re.compile(r"""(-?)[ \t]*((?:'[^'\n]*'|"[^"\n]*"|[^\s;&|()<>`'"])+)""")
+# what makes git read another repo, or other remotes, than the directory suggests
+_REDIRECTS_GIT = re.compile(
+    r"GIT_(?:DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|NAMESPACE|CONFIG\w*)(?:=|$)")
+_CHANGES_DIR = re.compile(r"-[CDR]|--chdir|--chroot")
 _SECRET_NAME = re.compile(
     r"(?:^|/)(?:"
     r"\.env(?:\.(?!example$|sample$|template$|dist$)[^/]+)?"
@@ -64,9 +75,11 @@ _SECRET_NAME = re.compile(
 # ------------------------------------------------------------------ shell --
 @dataclass(frozen=True)
 class Simple:
-    """One simple command. `piped` is true when it reads the previous command's output."""
+    """One simple command. `piped` is true when it reads the previous command's output. `prefix` is
+    what stood in front of it: assignments, and wrappers such as `sudo` with their options."""
     argv: tuple[str, ...]
     piped: bool = False
+    prefix: tuple[str, ...] = ()
 
     @property
     def program(self) -> str:
@@ -77,34 +90,84 @@ class Simple:
         return self.argv[1:]
 
 
-def _unwrap(argv: list[str]) -> list[str]:
-    """Drop keywords, assignments and wrappers such as `sudo -u x` from the front."""
-    while argv:
-        head = os.path.basename(argv[0])
-        if argv[0] in _KEYWORDS or _ASSIGNMENT.match(argv[0]):
-            argv = argv[1:]
-        elif head in _WRAPPERS and len(argv) > 1:
-            with_value, argv = _WRAPPERS[head], argv[1:]
-            while argv and argv[0].startswith("-"):
-                argv = argv[2:] if argv[0] in with_value else argv[1:]
-            if head == "timeout" and argv:
-                argv = argv[1:]
+def _unwrap(argv: list[str]) -> tuple[list[str], list[str]]:
+    """(prefix, command): keywords, assignments and wrappers such as `sudo -u x` go to the prefix."""
+    at = 0
+    while at < len(argv):
+        head = os.path.basename(argv[at])
+        if argv[at] in _KEYWORDS or _ASSIGNMENT.match(argv[at]):
+            at += 1
+        elif head in _WRAPPERS and at + 1 < len(argv):
+            at += 1
+            while at < len(argv) and argv[at].startswith("-"):
+                at += 2 if argv[at] in _WRAPPERS[head] else 1
+            if head == "timeout":
+                at += 1
         else:
             break
-    return argv
+    return argv[:at], argv[at:]
 
 
-def _tokens(text: str) -> list[tuple[bool, str]]:
-    """(is an operator, text) for each word and operator run. Raises ValueError on an open quote."""
-    found: list[tuple[bool, str]] = []
+class Unreadable(ValueError):
+    """Part of a line could not be read. `found` has the commands in the rest, which a shell would still run."""
+
+    def __init__(self, why: str, found: list[Simple]) -> None:
+        super().__init__(why)
+        self.found = found
+
+
+class _Token(NamedTuple):
+    kind: str  # word, operator, heredoc
+    text: str
+    scripts: tuple[str, ...] = ()  # commands inside it that the shell runs: "$(...)"
+
+
+def _expand(text: str, at: int, closing: str, depth: int) -> tuple[str, list[str], int]:
+    """Read text in which `$(...)` still runs, up to `closing`: (text, scripts in it, end)."""
+    value, scripts = [], []
+    while text[at:at + 1] != closing:
+        if at >= len(text):
+            raise ValueError("open double quote")
+        end = -1
+        if text[at] == "\\" and text[at + 1:at + 2] in ("$", "`", '"', "\\", "\n"):
+            at += 1
+        elif text.startswith("$(", at):
+            end = _read(text, at + 2, depth + 1)[1]
+            scripts.append(text[at + 2:end])
+        elif text[at] == "`":
+            end = text.find("`", at + 1)
+            if end > 0:
+                scripts.append(text[at + 1:end])
+        stop = max(end, at) + 1
+        value.append(text[at:stop])
+        at = stop
+    return "".join(value), scripts, at
+
+
+def _heredoc_body(text: str, at: int, word: str, *, tabs: bool, nested: bool) -> tuple[str, int] | None:
+    """(body, where reading goes on), or None when no line ends it."""
+    indent, after = r"\t*" if tabs else "", r"(?=\)|$)" if nested else "$"
+    found = re.compile(f"^{indent}{re.escape(word)}{after}", re.MULTILINE).search(text, at)
+    return (text[at:found.start()], found.end()) if found else None
+
+
+def _read(text: str, at: int = 0, depth: int = 0) -> tuple[list[_Token], int]:
+    """The tokens from `at` on, and where they end. With a depth, that is the `)` that closes `$(`.
+    Raises ValueError on an open quote."""
+    if depth > MAX_NESTING:
+        raise ValueError("nested too deeply")
+    found: list[_Token] = []
     word: list[str] = []
-    in_word, at = False, 0
+    scripts: list[str] = []
+    heredocs: list[tuple[int, str, bool, bool]] = []  # token index, end word, strip tabs, quoted
+    in_word, parens = False, 0
 
     def end_word() -> None:
         nonlocal in_word
         if in_word:
-            found.append((False, "".join(word)))
+            found.append(_Token("word", "".join(word), tuple(scripts)))
         word.clear()
+        scripts.clear()
         in_word = False
 
     while at < len(text):
@@ -119,14 +182,9 @@ def _tokens(text: str) -> list[tuple[bool, str]]:
             word.append(text[at + 1:end])
             in_word, at = True, end + 1
         elif char == '"':
-            at += 1
-            while text[at:at + 1] != '"':
-                if at >= len(text):
-                    raise ValueError("open double quote")
-                if text[at] == "\\" and text[at + 1:at + 2] in ("$", "`", '"', "\\", "\n"):
-                    at += 1
-                word.append(text[at])
-                at += 1
+            value, inner, at = _expand(text, at + 1, '"', depth)
+            word.append(value)
+            scripts += inner
             in_word, at = True, at + 1
         elif char == "#" and not in_word:
             end = text.find("\n", at)
@@ -136,68 +194,132 @@ def _tokens(text: str) -> list[tuple[bool, str]]:
             at += 1
         elif char in _OPERATORS:
             end_word()
+            if depth and char in "()":
+                if char == ")" and not parens:
+                    return found, at
+                parens += 1 if char == "(" else -1
+                found.append(_Token("operator", char))
+                at += 1
+                continue
             end = at
-            while end < len(text) and text[end] in _OPERATORS:
+            while end < len(text) and text[end] in _OPERATORS and not (depth and text[end] in "()"):
                 end += 1
-            found.append((True, text[at:end]))
+                if heredocs and text[end - 1] == "\n":
+                    break  # the text of the heredoc starts here
+            run = text[at:end]
+            ending = _HEREDOC_END.match(text, end) if run == "<<" else None
+            if ending:
+                quoted = bool(re.search(r"['\"\\]", ending[2]))
+                heredocs.append((len(found), re.sub(r"['\"\\]", "", ending[2]), bool(ending[1]), quoted))
+                found.append(_Token("heredoc", ""))
+                at = ending.end()
+                continue
+            found.append(_Token("operator", run))
             at = end
+            if heredocs and run.endswith("\n"):
+                for index, name, tabs, quoted in heredocs:
+                    body = _heredoc_body(text, at, name, tabs=tabs, nested=depth > 0)
+                    if body is None:
+                        break  # without an end, what follows is read as commands: better too much than too little
+                    inner = [] if quoted else _expand(body[0], 0, "", depth)[1]
+                    found[index] = _Token("heredoc", body[0], tuple(inner))
+                    at = body[1]
+                    if text[at:at + 1] == "\n" and index != heredocs[-1][0]:
+                        at += 1
+                heredocs.clear()
         else:
             word.append(char)
             in_word, at = True, at + 1
+    if depth:
+        raise ValueError("open $(")
     end_word()
-    return found
+    return found, at
 
 
 def split_commands(text: str, _depth: int = 0) -> list[Simple]:
     """The simple commands in a shell line, including those inside `sh -c` and `$(...)`.
 
+    The text of a heredoc is data, not commands, unless a shell reads it or the line also
+    runs a script, which may be the file just written.
+
     This is a reader for risk rules, not a shell: it does not expand variables,
-    braces or globs. An open quote raises ValueError; the caller must treat such
+    braces or globs. An open quote raises Unreadable; the caller must treat such
     a line as not understood.
     """
+    if len(text) > MAX_SHELL_CHARS:
+        raise Unreadable("too long to read", [])
+    try:
+        tokens = _read(text)[0]
+    except ValueError as error:
+        raise Unreadable(str(error), []) from None
     found: list[Simple] = []
+    unread: list[str] = []
     argv: list[str] = []
-    piped = skip_target = False
+    scripts: list[str] = []
+    stdin: list[str] = []    # heredocs of this command, or of one that pipes into it
+    written: list[str] = []  # heredocs that no shell read
+    piped = skip_target = here_string = False
 
     def flush(next_piped: bool) -> None:
         nonlocal argv, piped
-        plain = _unwrap(argv)
+        prefix, plain = _unwrap(argv)
+        inner = list(scripts)
         if plain:
-            found.append(Simple(tuple(plain), piped))
-            _descend(plain, found, _depth)
+            item = Simple(tuple(plain), piped, tuple(prefix))
+            found.append(item)
+            inner += _inline_scripts(item)
+            if item.program in SHELLS or item.program == "ssh":
+                inner += stdin
+                stdin.clear()
+        if _depth < 3:
+            for script in inner:
+                try:
+                    found.extend(split_commands(script, _depth + 1))
+                except Unreadable as error:
+                    found.extend(error.found)
+                    unread.append(str(error))
+        if not next_piped:
+            written.extend(stdin)
+            stdin.clear()
+        scripts.clear()
         argv, piped = [], next_piped
 
-    for operator, token in _tokens(text):
-        if operator and set(token) <= set("<>&") and set(token) & set("<>"):
+    for kind, token, inside in tokens:
+        scripts += inside
+        if kind == "heredoc":
+            stdin.append(token)
+        elif kind == "operator" and set(token) <= set("<>&") and set(token) & set("<>"):
             if argv and argv[-1].isdigit():
                 argv.pop()  # the 2 of `2>file`
-            skip_target = True
-        elif operator:
+            skip_target, here_string = True, token == "<<<"
+        elif kind == "operator":
             skip_target = False
             flush(token.strip("\n()`") in ("|", "|&"))
         elif skip_target:
             skip_target = False
+            if here_string:
+                stdin.append(token)
         else:
             argv.append(token)
     flush(False)
+    if _depth < 3 and any(item.program in SHELLS or item.argv[0] in ("source", ".") or "/" in item.argv[0]
+                          for item in found):
+        for script in written:
+            try:
+                found += split_commands(script, _depth + 1)
+            except Unreadable as error:  # most files are not shell scripts
+                found += error.found
+    if unread:
+        raise Unreadable(unread[0], found)
     return found
 
 
-def _descend(argv: list[str], found: list[Simple], depth: int) -> None:
-    if depth >= 3:
-        return
-    inner: list[str] = []
-    if os.path.basename(argv[0]) in SHELLS:
-        for flag, script in zip(argv[1:], argv[2:]):
+def _inline_scripts(item: Simple) -> list[str]:
+    if item.program in SHELLS:
+        for flag, script in zip(item.args, item.args[1:]):
             if re.fullmatch(r"-[a-z]*c", flag):
-                inner.append(script)
-                break
-    elif argv[0] == "eval":
-        inner.append(" ".join(argv[1:]))
-    for token in argv:
-        inner += re.findall(r"\$\(([^()]*)\)", token) + re.findall(r"`([^`]*)`", token)
-    for script in inner:
-        found += split_commands(script, depth + 1)
+                return [script]
+    return [" ".join(item.args)] if item.argv[0] == "eval" else []
 
 
 @dataclass(frozen=True)
@@ -234,6 +356,7 @@ class Push:
     everything: bool  # --all, --mirror
     no_verify: bool
     dry_run: bool
+    sources: tuple[str, ...] = ()  # local side of the refs; empty means the current branch
 
 
 def parse_push(args: Iterable[str]) -> Push:
@@ -256,22 +379,86 @@ def parse_push(args: Iterable[str]) -> Push:
             positional.append(arg)
     if positional:
         remote, specs = positional[0], positional[1:]
-    delete, force, refs = bool(flags & {"d", "--delete"}), bool(flags & {"f", "--force"}), []
+    delete, force, refs, sources = bool(flags & {"d", "--delete"}), bool(flags & {"f", "--force"}), [], []
     for spec in specs:
         force = force or spec.startswith("+")
         source, colon, target = spec.lstrip("+").partition(":")
         delete = delete or (bool(colon) and not source)
         refs.append((target if colon else source).removeprefix("refs/heads/"))
+        if source:
+            sources.append(source)
     return Push(
         remote=remote, refs=tuple(refs), force=force, lease="--force-with-lease" in flags, delete=delete,
         everything=bool(flags & {"--all", "--mirror", "--branches"}), no_verify="--no-verify" in flags,
-        dry_run=bool(flags & {"n", "--dry-run"}))
+        dry_run=bool(flags & {"n", "--dry-run"}), sources=tuple(sources))
+
+
+@dataclass(frozen=True)
+class GhCall:
+    verb: tuple[str, ...]    # ("pr", "create")
+    repos: tuple[str, ...]   # repos it names: -R, GH_REPO, an issue or PR link, an api path
+    posts: bool              # it writes text or files that readers of the repo can see
+    reads: bool = False      # it only fetches
+    unresolved: bool = False  # it writes somewhere this reader cannot tell
+
+
+_GH_POSTS = frozenset({"create", "new", "comment", "upload", "edit", "review"})
+_GH_READS = frozenset({"view", "list", "ls", "diff", "checks", "status", "watch", "download", "clone", "checkout"})
+_GH_LINK = re.compile(r"https?://github\.com/([^/\s]+/[^/\s]+)/(?:issues|pull)/\d+\S*")
+_GH_API_PATH = re.compile(r"(?:https://api\.github\.com)?/?repos/([^/\s]+/[^/\s?]+)(?:[/?].*)?")
+
+
+def gh_call(command: Simple, exported_repo: str | None = None) -> GhCall | None:
+    """What a gh command does and to which repos. `exported_repo` is a GH_REPO set earlier in the line."""
+    if command.program != "gh":
+        return None
+    named, rest = None, []
+    args = iter(command.args)
+    for arg in args:
+        if arg in ("-R", "--repo"):
+            named = next(args, "")
+        elif arg.startswith("--repo=") or re.match(r"-R.", arg):
+            named = arg.removeprefix("--repo=").removeprefix("-R").removeprefix("=")
+        else:
+            rest.append(arg)
+    if named is None:
+        named = next((word.split("=", 1)[1] for word in command.prefix if word.startswith("GH_REPO=")), exported_repo)
+    verb = tuple(arg for arg in rest if not arg.startswith("-"))[:2]
+    repos = [named] if named is not None else []
+    if verb[:1] == ("api",):
+        return _gh_api_call(verb, rest[rest.index("api") + 1:], repos)
+    posts = verb[:1] in (("pr",), ("issue",), ("release",)) and verb[1:] != () and verb[1] in _GH_POSTS
+    if verb[:1] in (("pr",), ("issue",)):  # a link wins over -R
+        repos += [link[1] for link in map(_GH_LINK.fullmatch, rest) if link]
+    other_host = any(word.startswith("GH_HOST=") for word in command.prefix)
+    return GhCall(verb, tuple(repos), posts, reads=verb[1:] != () and verb[1] in _GH_READS, unresolved=other_host)
+
+
+def _gh_api_call(verb: tuple[str, ...], args: list[str], repos: list[str]) -> GhCall:
+    method, fields = None, False
+    for index, arg in enumerate(args):
+        option = re.fullmatch(r"(?:-X=?|--method(?:=|$))(.*)", arg)
+        if option:
+            method = (option[1] or "".join(args[index + 1:index + 2])).upper()
+        fields = fields or re.match(r"-[fF]|--(?:raw-)?field\b|--input\b", arg) is not None
+    if "graphql" in args:  # always a POST, but only a mutation writes
+        writes = any(re.search(r"\bmutation\b", arg) for arg in args) or any(arg.startswith("--input") for arg in args)
+        return GhCall(verb, (), writes, not writes, unresolved=True)
+    writes = method != "GET" if method else fields
+    paths = [path[1] for path in map(_GH_API_PATH.fullmatch, args) if path]
+    if not paths:
+        return GhCall(verb, (), writes, not writes, unresolved=True)
+    # gh fills {owner}/{repo} in with its own target
+    return GhCall(verb, tuple(repos if re.match(r"[{:]owner", paths[0]) else paths[:1]), writes, not writes)
 
 
 def target_dir(commands: list[Simple], cwd: Path) -> Path | None:
     """The one directory the commands act in, or None when that is not certain."""
     here, seen = Path(cwd), set()
     for command in commands:
+        set_here = command.args if command.program in ("export", "declare", "typeset") else ()
+        if any(map(_REDIRECTS_GIT.match, (*command.prefix, *set_here))) or any(map(_CHANGES_DIR.match, command.prefix)):
+            return None
         if command.program in ("pushd", "popd"):
             return None
         if command.program == "cd":
@@ -496,15 +683,96 @@ def _visibility_of(urls: list[str], lookup: Callable[[str], str]) -> tuple[str |
     return name, visibility
 
 
-def gh_repo(args: Iterable[str]) -> str | None:
-    """The repo a gh command names with -R/--repo."""
-    rest = list(args)
-    for index, arg in enumerate(rest):
-        if arg in ("-R", "--repo") and index + 1 < len(rest):
-            return rest[index + 1]
-        if arg.startswith("--repo="):
-            return arg.split("=", 1)[1]
-    return None
+def _gh_default_urls(directory: Path) -> list[str]:
+    """The repo gh uses when the command names none. That is not always origin: first the choice made
+    with `gh repo set-default`, then a remote called upstream, then github, then origin."""
+    code, out, _ = _git(directory, "remote")
+    order = {"upstream": 0, "github": 1, "origin": 2}
+    remotes = sorted(out.split("\n")[:-1] if code == 0 else [], key=lambda name: order.get(name.lower(), 3))
+    for remote in remotes:
+        code, out, _ = _git(directory, "config", "--get", f"remote.{remote}.gh-resolved")
+        if code == 0 and out.strip():
+            return _remote_urls(directory, remote, push=False) if out.strip() == "base" else [_github_url(out.strip())]
+    for remote in remotes:
+        urls = _remote_urls(directory, remote, push=False)
+        if urls and not remote_identity(urls[0])[2]:
+            return urls[:1]
+    return []
+
+
+def _github_url(name: str) -> str:
+    return name if "://" in name else f"https://github.com/{name.removeprefix('github.com/')}"
+
+
+def _branch_facts(directory: Path, facts: RepoFacts, name: str) -> RepoFacts:
+    """The facts with those of another branch, for a command that switches to it first."""
+    code, out, _ = _git(directory, "for-each-ref", "--format=%(refname)%09%(upstream:short)%09%(upstream:track)",
+                        f"refs/heads/{name}", f"refs/remotes/origin/{name}")
+    refs = {line.split("\t")[0]: line.split("\t")[1:] for line in out.splitlines()} if code == 0 else {}
+    if f"refs/heads/{name}" in refs:
+        upstream, track = refs[f"refs/heads/{name}"]
+        counts = {side: re.search(rf"{side} (\d+)", track) for side in ("ahead", "behind")}
+        known = bool(upstream) and "gone" not in track
+        ahead, behind = ((int(found[1]) if found else 0) if known else None for found in counts.values())
+        return replace(facts, branch=name, upstream=upstream or None, ahead=ahead, behind=behind)
+    if f"refs/remotes/origin/{name}" in refs:  # git makes the local branch from it
+        return replace(facts, branch=name, upstream=f"origin/{name}", ahead=0, behind=0)
+    if _commit(directory, name):
+        return replace(facts, branch=None, upstream=None, ahead=None, behind=None)
+    return facts  # a path
+
+
+def _commit(directory: Path, name: str) -> str | None:
+    code, out, _ = _git(directory, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{name}^{{commit}}")
+    return out.strip() if code == 0 else None
+
+
+def _follow_switches(commands: Iterable[Simple], directory: Path, facts: RepoFacts) -> RepoFacts:
+    """Branch facts for the branch a push or reset acts on: `git checkout main && git push` pushes main.
+    When there are several, the default branch counts, with the most commits a reset could drop."""
+    here, before, acted, ahead = facts, None, [], []
+    for call in filter(None, map(git_call, commands)):
+        if call.sub in ("push", "reset"):
+            acted.append(here)
+        if call.sub == "reset":
+            ahead.append(here.ahead)
+        if call.sub not in ("checkout", "switch"):
+            continue
+        create = r"-[a-zA-Z]*[cC]|--create|--force-create|--orphan" if call.sub == "switch" else r"-[a-zA-Z]*[bB]|--orphan"
+        made = next((name for option, name in zip(call.args, call.args[1:]) if re.fullmatch(create, option)), None)
+        plain = [arg for arg in call.args if arg == "-" or not arg.startswith("-")]
+        if made is not None:
+            before, here = here, replace(facts, branch=made, upstream=None, ahead=None, behind=None)
+        elif len(plain) == 1 and call.args[-1:] != ("--",) and "--" in call.args:
+            continue  # `checkout -- path`
+        elif plain == ["-"] and before is not None:
+            before, here = here, before
+        elif len(plain) == 1:
+            name = plain[0]
+            if name == "-":
+                name = _git(directory, "rev-parse", "--abbrev-ref", "@{-1}")[1].strip() or "-"
+            if {"-t", "--track"} & set(call.args):
+                name = name.removeprefix("origin/")
+            before, here = here, _branch_facts(directory, here, name)
+    if not acted:
+        return facts
+    chosen = next((item for item in acted if item.on_default(item.branch)), acted[-1])
+    return replace(chosen, ahead=None if None in ahead else max(ahead)) if ahead else chosen
+
+
+def _unpushed_secrets(directory: Path, pushes: Iterable[Push], branch: str | None) -> list[str]:
+    """Credential-like files in the commits that would leave, also when another branch is pushed."""
+    revisions = set()
+    for push in pushes:
+        for name in push.sources or ("HEAD",):
+            name = branch or "HEAD" if name in ("HEAD", "@") else name
+            revisions.add("--branches" if push.everything else _commit(directory, name) or "HEAD")
+    code, out, _ = _git(directory, "log", "--format=", "--name-only", "--diff-filter=d", "-z",
+                        *sorted(revisions), "--not", "--remotes")
+    if code != 0:
+        return ["unpushed commits could not be read"]
+    return [f"unpushed {name}" for name in sorted({name.strip("\n") for name in out.split("\0")})
+            if _SECRET_NAME.search(name)]
 
 
 def sends_data(commands: Iterable[Simple]) -> bool:
@@ -529,10 +797,16 @@ def collect(command: str | None, cwd: Path | str, *, visibility: Callable[[str],
     if directory is None:
         return RepoFacts()
     facts = _status_facts(directory)
-    pushes = [parse_push(call.args) for call in map(git_call, commands) if call and call.sub == "push"]
-    gh = [item for item in commands if item.program == "gh"]
+    if facts.state == "repo":
+        facts = _follow_switches(commands, directory, facts)
     if not sends_data(commands):
         return facts
+    pushes = [parse_push(call.args) for call in map(git_call, commands) if call and call.sub == "push"]
+    exported = [arg.split("=", 1)[1] for item in commands if item.program == "export"
+                for arg in item.args if arg.startswith("GH_REPO=")]
+    gh = [call for call in (gh_call(item, exported[-1] if exported else None) for item in commands) if call]
+    # A gh command that only reads sends nothing, so it says nothing about where data goes.
+    gh = [call for call in gh if call.posts] or [call for call in gh if not pushes and not call.reads]
     if facts.state != "repo":
         return replace(facts, repo_visibility="unknown",
                        destination_visibility="unknown" if pushes or gh else "not_checked")
@@ -544,21 +818,15 @@ def collect(command: str | None, cwd: Path | str, *, visibility: Callable[[str],
         code, out, _ = _git(directory, "remote")
         repo_visibility = "local" if code == 0 and not out.strip() else "unknown"
     facts = replace(facts, repo_visibility=repo_visibility)
-    if pushes:
-        code, out, _ = _git(directory, "log", "--format=", "--name-only", "--diff-filter=d", "-z",
-                            "HEAD", "--not", "--remotes")
-        names = sorted({name.strip("\n") for name in out.split("\0")})
-        unpushed = [f"unpushed {name}" for name in names if _SECRET_NAME.search(name)]
-        if code != 0:
-            unpushed = ["unpushed commits could not be read"]
-        facts = replace(facts, secret_files=_short([*unpushed, *facts.secret_files]))
-        per_call = [_remote_urls(directory, push.remote or _default_push_remote(directory, facts.branch), push=True)
-                    for push in pushes]
-    elif gh:
-        named = [gh_repo(item.args) for item in gh]
-        per_call = [[f"https://github.com/{name.removeprefix('github.com/')}"] if name else origin_urls for name in named]
-    else:
+    if not pushes and not gh:
         return facts
+    if pushes:
+        unpushed = _unpushed_secrets(directory, pushes, facts.branch)
+        facts = replace(facts, secret_files=_short([*unpushed, *facts.secret_files]))
+    per_call = [_remote_urls(directory, push.remote or _default_push_remote(directory, facts.branch), push=True)
+                for push in pushes]
+    per_call += [[] if call.unresolved else [_github_url(name) for name in call.repos] or _gh_default_urls(directory)
+                 for call in gh]
     # One target that cannot be resolved makes the whole destination unknown.
     urls = [url for found in per_call for url in found] if all(per_call) else []
     destination, destination_visibility = _visibility_of(urls, lookup)

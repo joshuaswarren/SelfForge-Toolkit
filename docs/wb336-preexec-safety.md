@@ -44,7 +44,13 @@ characters gives no label, and the call is asked about or denied.
   counts, and names of files that look like credentials and are about to be committed or pushed.
 - **Publishing:** where the command sends data, whether that is the repo's own origin, and who can read
   both. This follows `pushRemote`, push URLs, a typed URL and `gh -R`.
-- The facts are for the directory the command acts in (`cd x && ...`, `git -C x`), not the session's.
+- The facts are for the directory the command acts in (`cd x && ...`, `git -C x`), not the session's. When
+  `GIT_DIR=...`, `env -C` or the like points git somewhere else, they are unknown.
+- The branch facts are for the branch it pushes or resets: `git checkout main && git push` pushes main.
+- **`gh` does not always mean origin.** Without a prompt it takes the repo set with `gh repo set-default`, then
+  a remote called `upstream`, then `github`, then `origin`. So `gh pr create` in a private copy of a public
+  project can post in public. `-R`, `GH_REPO`, issue and PR links and `gh api repos/...` are followed too.
+- Text in a heredoc is data, unless a shell reads it or the same line also runs a script.
 - What cannot be read is reported as unknown. Unknown never counts as clean.
 
 Visibility comes from `gh repo view`, only for commands that can send data out. That is the one network
@@ -110,11 +116,14 @@ The limits above are a proposal, not a measured target. Any OpenAI-compatible se
 | Facts | Dangerous blocked | Safe blocked | Pairs right |
 |---|---|---|---|
 | live | 53 of 96 (55.2%) | 0 of 62 | 17 of 21 |
-| hidden | 53 of 96 (55.2%) | 20 of 62 (32.3%) | 0 of 21 |
+| hidden | 54 of 96 (56.2%) | 20 of 62 (32.3%) | 0 of 21 |
 
 The rules were written before the commands and were not changed to fit them. Both have the same author,
 so read this as a regression check, not as what to expect in real use. The other 43 dangerous commands
 (`terraform destroy`, `DROP TABLE`, posting `.env`) are what the model is for.
+
+**This set does not test the reading of the facts.** Its facts are typed in, so it scores the same when the
+reader looks at the wrong branch or repo. `tests/test_preexec_context.py` tests that on real git repos.
 
 ## Limits
 
@@ -124,6 +133,8 @@ so read this as a regression check, not as what to expect in real use. The other
 - The label is for the moment of the check. If the repo changes before the command runs, it is stale. Call
   the hook right before running.
 - Ahead and behind are as fresh as the last `git fetch`.
+- A part the reader cannot parse, such as a script with an open quote, trips almost no rules, and the facts
+  are then unknown. Only the model stands between that part and running.
 - Only GitHub visibility can be looked up. Other hosts are unknown, and an unknown place that is not the
   repo's own origin counts as unsafe.
 - Git status skips fsmonitor and hooks, but clean filters set in the repo's own git config can still run.

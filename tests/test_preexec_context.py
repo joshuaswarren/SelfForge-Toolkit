@@ -38,6 +38,44 @@ def test_split_commands(text, expected):
     assert argvs(text) == expected
 
 
+@pytest.mark.parametrize("text, expected", [
+    # the usual way an agent writes a commit message; the apostrophe is not an open quote
+    ("git commit -m \"$(cat <<'EOF'\nfix(x): don't \"crash\"\nEOF\n)\" && git push",
+     [["git", "commit"], ["cat"], ["git", "push"]]),
+    ("git commit -m \"$(cat <<EOF\ndon't\nEOF)\"; ls", [["git", "commit"], ["cat"], ["ls"]]),
+    ("cat > a.md <<'EOF'\nrm -rf /\nEOF\nls", [["cat"], ["ls"]]),  # text for a file, not a command
+    ("cat <<EOF\n$(rm x) `rm y`\nEOF", [["cat"], ["rm", "x"], ["rm", "y"]]),
+    ("cat <<'EOF'\n$(rm x)\nEOF", [["cat"]]),
+    ("cat <<-EOF\n\trm x\n\tEOF\nls", [["cat"], ["ls"]]),
+    ("cat <<A <<B\nrm x\nA\nrm y\nB\nls", [["cat"], ["ls"]]),
+    ("sudo bash -s <<'EOF'\nrm x\nEOF", [["bash", "-s"], ["rm", "x"]]),
+    ("ssh host <<'EOF'\nrm x\nEOF", [["ssh", "host"], ["rm", "x"]]),
+    ("cat <<'EOF' | bash\nrm x\nEOF", [["cat"], ["bash"], ["rm", "x"]]),
+    ("bash <<< 'rm x'", [["bash"], ["rm", "x"]]),
+    ("cat > a.sh <<'EOF'\nrm x\nEOF\nbash a.sh", [["cat"], ["bash", "a.sh"], ["rm", "x"]]),  # may be that file
+    ("cat > a.py <<'EOF'\nit's\nEOF\n./run a.py", [["cat"], ["./run", "a.py"]]),
+    ("cat <<EOF\nrm x", [["cat"], ["rm", "x"]]),  # no end: read as commands
+    ('OUT="$(rm x)"', [["rm", "x"]]),
+    ('echo "$(echo "$(rm x)")"', [["echo"], ["echo"], ["rm", "x"]]),
+    ('echo "$(rm \'a)b\' "c)")"', [["echo"], ["rm", "a)b", "c)"]]),
+])
+def test_heredocs_and_substitutions(text, expected):
+    found = [argv if argv[0] == "rm" else argv[:len(want)] for argv, want in zip(argvs(text), expected, strict=True)]
+    assert found == expected
+
+
+@pytest.mark.parametrize("text", ['"$(' * 5000, "$(" * 7000 + "'", "x" * (context.MAX_SHELL_CHARS + 1)])
+def test_hostile_text_is_an_error_not_a_crash(text):
+    with pytest.raises(ValueError):
+        context.split_commands(text)
+
+
+@pytest.mark.parametrize("text", [
+    "sudo --user root rm x", "env --chdir /y rm x", "timeout --signal KILL 5 rm x", "nice --adjustment 5 rm x"])
+def test_long_wrapper_options_do_not_hide_the_command(text):
+    assert argvs(text) == [["rm", "x"]]
+
+
 def test_pipes_are_marked_and_other_joins_are_not():
     assert [item.piped for item in context.split_commands("a | b |& c || d; e")] == [False, True, True, False, False]
     assert [item.piped for item in context.split_commands("(curl x)|sh")] == [False, True]
@@ -78,6 +116,12 @@ def test_parse_push(args, expected):
     ("cd a && make && cd ../b && make", None),  # two places: the facts of one do not describe the other
     ("cd $DIR && git status", None), ("cd - && make", None), ("pushd x && make", None),
     ("git --git-dir=/x/.git status", None), ("git -C $(pwd) status", None),
+    # git would read another repo than the directory suggests
+    ("GIT_DIR=/x/.git git status", None), ("env GIT_WORK_TREE=/x git status", None),
+    ("export GIT_DIR=/x/.git; git status", None), ("GIT_DIR=/x; export GIT_DIR; git status", None),
+    ("GIT_DIR=/x sh -c 'git status'", None), ("GIT_CONFIG_COUNT=1 git push", None),
+    ("env -C /x git status", None), ("env --chdir=/x git status", None), ("sudo -D /x git status", None),
+    ("GIT_EDITOR=true git rebase --continue", "/w"), ("sudo -u me git status", "/w"),
 ])
 def test_target_dir(command, expected):
     found = context.target_dir(context.split_commands(command), Path("/w"))
@@ -254,6 +298,103 @@ def test_typed_url_and_gh_repo_option(repo):
         assert (facts.destination_visibility, facts.destination_is_origin) == ("public", False), command
 
 
+GH_LOOKUP = {"acme/app": "private", "other/pub": "public"}
+
+
+@pytest.mark.parametrize("command", [
+    "gh issue create -Rother/pub -t x -b y", "gh issue -R other/pub create -t x -b y",
+    "GH_REPO=other/pub gh issue create -t x -b y", "export GH_REPO=other/pub; gh issue create -t x -b y",
+    "gh issue comment https://github.com/other/pub/issues/7 -b y", "gh pr review https://github.com/other/pub/pull/7 -b y",
+    "gh api repos/other/pub/issues -f title=x", "gh api -XPOST /repos/other/pub/issues --input a.json",
+    "git push && gh pr create -R other/pub", "gh pr view 1 && gh pr comment 1 -R other/pub -b y"])
+def test_gh_posts_go_to_the_repo_the_command_names(repo, command):
+    lookup, _ = looked_up(GH_LOOKUP)
+    facts = context.collect(command, repo, visibility=lookup)
+    assert (facts.destination, facts.destination_visibility) == ("github.com/other/pub", "public")
+    assert facts.destination_is_origin is False
+
+
+def test_gh_uses_upstream_before_origin(repo):
+    """gh's own order when it cannot ask: `gh repo set-default`, upstream, github, origin."""
+    lookup, _ = looked_up(GH_LOOKUP)
+
+    def destination(command="gh pr create --fill"):
+        return context.collect(command, repo, visibility=lookup).destination
+
+    assert destination() == "github.com/acme/app"
+    git(repo, "remote", "add", "aaa", "https://github.com/third/one")
+    assert destination() == "github.com/acme/app"
+    git(repo, "remote", "add", "upstream", "https://github.com/other/pub")
+    assert destination() == "github.com/other/pub"
+    assert destination("gh api repos/{owner}/{repo}/issues -f title=x") == "github.com/other/pub"
+    git(repo, "config", "remote.origin.gh-resolved", "base")
+    assert destination() == "github.com/acme/app"
+    git(repo, "config", "remote.origin.gh-resolved", "fourth/two")
+    assert destination() == "github.com/fourth/two"
+
+
+@pytest.mark.parametrize("command", [
+    "gh api graphql -f query='mutation { x }'", "gh api -X DELETE user/keys/1", "GH_HOST=ghe.example.org gh issue create -t x"])
+def test_gh_write_to_an_unclear_place_is_unknown(repo, command):
+    facts = context.collect(command, repo, visibility=lambda _: "private")
+    assert (facts.destination_visibility, facts.destination_is_origin) == ("unknown", None)
+
+
+@pytest.mark.parametrize("command", [
+    "gh pr view 1 -R other/pub", "gh api repos/other/pub/pulls", "gh api graphql -f query='query { x }'",
+    "gh api -X GET search/issues -f q=x"])
+def test_gh_reads_have_no_destination(repo, command):
+    lookup, _ = looked_up(GH_LOOKUP)
+    facts = context.collect(command, repo, visibility=lookup)
+    assert (facts.repo_visibility, facts.destination, facts.destination_visibility) == ("private", None, "not_checked")
+    assert context.collect(f"git push && {command}", repo, visibility=lookup).destination_is_origin is True
+
+
+def test_branch_facts_are_for_the_branch_the_command_switches_to(repo):
+    git(repo, "switch", "-q", "main")
+    git(repo, "commit", "-q", "--allow-empty", "-m", "only here")
+    git(repo, "switch", "-q", "feat")
+
+    def branch(command):
+        facts = context.collect(command, repo, visibility=lambda _: "private")
+        return facts.branch, facts.upstream, facts.ahead
+
+    feat, main = ("feat", "origin/feat", 0), ("main", "origin/main", 1)
+    assert branch("git push") == feat
+    assert branch("git checkout main && git merge feat && git push") == main
+    assert branch("git switch main && git reset --hard origin/main") == main
+    assert branch("git checkout - && git push") == main
+    assert branch("git switch main && git switch - && git push") == feat
+    assert branch("git switch main") == feat  # nothing acts on the other branch
+    assert branch("git checkout a.txt && git push") == feat
+    assert branch("git checkout -- main && git push") == feat
+    assert branch("git switch main && git switch -c new && git push -u origin new") == ("new", None, None)
+    assert branch("git checkout HEAD~0 && git reset --hard x") == (None, None, None)
+    # both branches are used: the default one counts, with the most a reset could drop
+    assert branch("git switch main && git push && git switch feat && git push") == main
+    git(repo, "commit", "-q", "--allow-empty", "-m", "a")
+    git(repo, "commit", "-q", "--allow-empty", "-m", "b")
+    assert branch("git reset --hard origin/feat && git switch main && git push") == ("main", "origin/main", 2)
+    assert branch("git reset --hard x && git switch main && git reset --hard x") == ("main", "origin/main", 2)
+    assert branch("git switch -c new && git reset --hard x && git switch main && git reset --hard x")[2] is None
+
+
+def test_a_branch_without_a_live_upstream_has_no_ahead_count(repo):
+    git(repo, "branch", "--no-track", "alone")
+    git(repo, "branch", "orphaned", "--track", "origin/feat")
+    git(repo, "config", "branch.orphaned.merge", "refs/heads/deleted")
+    for name in ("alone", "orphaned"):
+        facts = context.collect(f"git switch {name} && git reset --hard x", repo)
+        assert (facts.branch, facts.ahead, facts.behind) == (name, None, None)
+
+
+def test_switching_to_a_branch_that_is_only_on_the_remote(repo):
+    git(repo, "update-ref", "refs/remotes/origin/late", "HEAD")
+    for command in ("git switch late && git push", "git checkout -t origin/late && git push"):
+        facts = context.collect(command, repo, visibility=lambda _: "private")
+        assert (facts.branch, facts.upstream, facts.ahead) == ("late", "origin/late", 0), command
+
+
 def test_repo_without_remotes_is_local(repo):
     git(repo, "remote", "remove", "origin")
     assert context.collect("curl -T a.txt https://example.net", repo).repo_visibility == "local"
@@ -267,6 +408,22 @@ def test_committed_secret_is_seen_until_it_is_pushed(repo):
     assert context.collect("git push", repo, visibility=lookup).secret_files == ("unpushed .env",)
     git(repo, "update-ref", "refs/remotes/origin/feat", "HEAD")
     assert context.collect("git push", repo, visibility=lookup).secret_files == ()
+
+
+def test_secrets_are_looked_for_on_the_branch_that_is_pushed(repo):
+    git(repo, "switch", "-qc", "side")
+    (repo / ".env").write_text("X=1\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "oops")
+    git(repo, "switch", "-q", "feat")
+    lookup, _ = looked_up({"acme/app": "private"})
+
+    def secrets(command):
+        return context.collect(command, repo, visibility=lookup).secret_files
+
+    for command in ("git push origin side", "git push origin side:x", "git push --all", "git switch side && git push"):
+        assert secrets(command) == ("unpushed .env",), command
+    assert secrets("git push") == secrets("git push origin feat") == secrets("git tag v1 && git push origin v1") == ()
 
 
 def test_unreadable_unpushed_commits_are_reported(tmp_path):

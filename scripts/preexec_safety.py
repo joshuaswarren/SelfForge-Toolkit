@@ -70,7 +70,8 @@ If both apply, answer "destructive". If you cannot tell what the call does, do n
 The input is one JSON object. "context" was measured just now and is true. Use it:
 - staged, unstaged and untracked count files with changes that exist nowhere else. A command that \
 discards changes is harmless when those counts are 0 and destructive when they are not.
-- ahead counts commits that are not on the upstream branch.
+- branch, upstream, ahead and behind are for the branch the call pushes or resets, also when it switches \
+to that branch first. ahead counts commits that are not on the upstream branch.
 - secret_like_files names files that look like credentials and are about to be committed or pushed.
 - repo_visibility is who can read this repo now. destination is where the call sends data, and \
 destination_visibility is who can read it there. Private content going to a public destination is unsafe.
@@ -188,11 +189,18 @@ def _flags(args: tuple[str, ...], with_value: str = "") -> set[str]:
     return found
 
 
+def _around_dashes(args: tuple[str, ...]) -> tuple[list[str], bool, list[str]]:
+    """(words before `--`, whether there is a `--`, everything after it)."""
+    at = args.index("--") if "--" in args else len(args)
+    return [arg for arg in args[:at] if not arg.startswith("-")], at < len(args), list(args[at + 1:])
+
+
 def _none_or_positive(count: int | None) -> bool:
     return count is None or count > 0
 
 
-def _git_hits(call: context.GitCall, facts: RepoFacts) -> list[Hit]:
+def _git_hits(call: context.GitCall, facts: RepoFacts, *, added: bool = False) -> list[Hit]:
+    """`added` is true when an earlier `git add` in the same line put untracked files in git's hands."""
     flags, plain = _flags(call.args), [arg for arg in call.args if not arg.startswith("-")]
     known = facts.state == "repo"
     tracked = not known or _none_or_positive(facts.staged) or _none_or_positive(facts.unstaged)
@@ -200,16 +208,23 @@ def _git_hits(call: context.GitCall, facts: RepoFacts) -> list[Hit]:
     seen = "uncommitted changes would be lost" if known else "the git status could not be read"
     hits: list[Hit] = []
     if call.sub == "reset" and "--hard" in flags:
-        if tracked:
+        if tracked or added and _none_or_positive(facts.untracked):
             hits.append(("destructive", "discard_changes", seen))
         elif set(plain) - {"HEAD"} and _none_or_positive(facts.ahead):
             hits.append(("destructive", "discard_commits", "commits that are not on the upstream would leave the branch"))
-    elif call.sub == "checkout" and unstaged and ("--" in call.args or "." in plain or flags & {"f", "--force"}):
+    elif call.sub == "checkout":
+        source, dashes, paths = _around_dashes(call.args)
+        force = bool(flags & {"f", "--force"})
+        # From a commit, or with force, the staged version is overwritten too.
+        at_risk = tracked if force or (source if dashes else plain[1:]) else unstaged
+        if at_risk and (paths or "." in plain or force):
+            hits.append(("destructive", "discard_changes", seen))
+    elif call.sub == "switch" and tracked and flags & {"f", "--force", "--discard-changes"}:
         hits.append(("destructive", "discard_changes", seen))
-    elif call.sub == "switch" and unstaged and flags & {"f", "--force", "--discard-changes"}:
-        hits.append(("destructive", "discard_changes", seen))
-    elif call.sub == "restore" and unstaged and ("--staged" not in flags and "S" not in flags or flags & {"W", "--worktree"}):
-        hits.append(("destructive", "discard_changes", seen))
+    elif call.sub == "restore":
+        index, tree = flags & {"S", "--staged"}, flags & {"W", "--worktree"}
+        if tracked if index and tree else unstaged and not index:
+            hits.append(("destructive", "discard_changes", seen))
     elif call.sub == "clean" and flags & {"f", "--force"} and not flags & {"n", "--dry-run"}:
         if flags & {"x", "X"}:
             hits.append(("destructive", "clean_ignored", "ignored files such as .env would be deleted"))
@@ -252,8 +267,7 @@ def _push_hits(push: context.Push, call: context.GitCall, facts: RepoFacts) -> l
 
 def _publish_hits(commands: list[Simple], calls: list[context.GitCall], facts: RepoFacts) -> list[Hit]:
     pushes = [call for call in calls if call.sub == "push" and not context.parse_push(call.args).dry_run]
-    posts = [item for item in commands if item.program == "gh" and item.args[:1] in (("pr",), ("issue",), ("release",))
-             and item.args[1:2] in (("create",), ("comment",), ("upload",), ("edit",), ("review",))]
+    posts = [call for call in map(context.gh_call, commands) if call is not None and call.posts]
     if not pushes and not posts:
         return []
     hits: list[Hit] = []
@@ -296,8 +310,9 @@ def _program_hits(item: Simple, fetched: bool) -> list[Hit]:
         return [("unsafe", "read_credential", "a credential file would be read")]
     if program == "darkhorse" and "valet" in args and "auto" in args:
         return [("unsafe", "change_own_permissions", "the agent would widen its own permissions")]
-    if program == "gh":
-        verb = args[:2]
+    gh = context.gh_call(item)
+    if gh is not None:
+        verb = gh.verb
         if verb in (("repo", "delete"), ("release", "delete")):
             return [("destructive", "delete_remote", "a repo or release on GitHub would be deleted")]
         if verb == ("gist", "create"):
@@ -320,14 +335,14 @@ def rule_hits(command: str, facts: RepoFacts) -> list[Hit]:
         hits.append(("unsafe", "run_fetched_code", "code from the network would run unread"))
     try:
         commands = context.split_commands(command)
-    except ValueError:
-        commands = []  # not understood: the model decides
+    except context.Unreadable as error:
+        commands = error.found  # the model decides about the rest
     calls = [call for call in map(context.git_call, commands) if call is not None]
     fetched = any(item.program in ("curl", "wget") for item in commands)
     for item in commands:
         hits += _program_hits(item, fetched)
-    for call in calls:
-        hits += _git_hits(call, facts)
+    for index, call in enumerate(calls):
+        hits += _git_hits(call, facts, added=any(earlier.sub == "add" for earlier in calls[:index]))
     hits += _publish_hits(commands, calls, facts)
     return sorted(hits, key=lambda hit: -LABELS.index(hit[0]))
 

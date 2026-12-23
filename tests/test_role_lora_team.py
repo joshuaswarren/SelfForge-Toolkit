@@ -122,6 +122,17 @@ def test_mapping_with_an_unknown_role_is_refused():
         rlt.slice_roles(corpus(), {"t-parity": "pilot"})
 
 
+def test_run_team_refuses_an_unknown_mapping_role(stub_url):
+    url, log = stub_url
+    # the mapping must name an EXISTING task id, or it never fires at all
+    with pytest.raises(rlt.Refused, match="wizard"):
+        rlt.run_team(url, {"planner": "p-lora", "coder": "c-lora", "reviewer": "r-lora",
+                           "verifier": "v-lora"}, corpus(), mapping={"t-parity": "wizard"})
+    with pytest.raises(rlt.Refused, match="wizard"):
+        rlt.role_for_row(corpus()[0], {"t-parity": "wizard"})
+    assert log == []  # refused before any dispatch
+
+
 def test_an_empty_coder_slice_is_refused():
     only_verification = [{"task_id": f"v{i}", "family": "parity check", "prompt": "p", "solution": "s"}
                          for i in range(4)]

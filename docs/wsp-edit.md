@@ -19,7 +19,9 @@ never as modified base weights:
    The injection is first-order: for a Linear `L` and a block-width
    direction `d`, the delta is `scale * outer(L.weight @ d, d/|d|)` when the
    layer reads block-width activations, symmetrically when it writes them.
-   Targets matching neither side are refused.
+   Targets matching neither side are refused. So are the projections inside
+   `nn.MultiheadAttention`: that module reads the weight directly, so a PEFT
+   adapter there has no effect at runtime.
 
 2. **GDN `dt_bias` sweeps** — a bounded lattice of uniform offsets on every
    decay-bias parameter (`dt_bias` / `ssm_dt.bias` names; the GGUF export
@@ -33,7 +35,9 @@ whole adapter). They are **never merged** into base weights: a delta this
 size washes out inside a merged 4-bit quant (WB #322 kept the looped block
 at Q8_0 for the same class of reason). At runtime the adapter rides on the
 FP16/dequantized base through peft; `wsp_metadata.json` in every exported
-adapter records `merged: false` and the rule itself.
+adapter records `merged: false` and the rule itself. The patch is rounded to
+FP16 when it is built, so the gates score the values that ship. `lora_B`
+carries the scale and `lora_alpha` equals `r`, so PEFT applies it once.
 
 ## The gates
 
@@ -43,12 +47,48 @@ dispatch and defined here:
 | gate | definition | mechanism |
 |---|---|---|
 | Concept Country control | a concept is a region of activation space; the placebo is a **norm-matched orthogonal** direction (same L2 norm, orthogonal complement, seed-fixed Gram-Schmidt) | `placebo_directions`; the edit must beat its placebo on the same eval set |
-| paired-seed holdouts | the edit-vs-placebo win must replicate at every extraction seed, positive mean paired delta | `paired_seed_gate` |
-| Closed 5k+ deep-coding slice | closed-book long-context fixtures (>= 5,000 tokens): one early contract hidden in filler code, asked for at the end; non-regression | `build_closed_slice` / `score_closed_slice` |
-| long-context NIAH recall | the 4-key needle fixture and scorer **reused from** `loopres_recall_gate` (WB #71/#239), each needle asked at its own query depth; non-regression | `score_niah_recall` |
+| paired-seed holdouts | the edit-vs-placebo win must replicate at every seed (two or more, distinct), positive mean paired delta; each seed draws its own placebo and its own slice, which calibration never sees | `paired_seed_gate` |
+| Closed 5k+ deep-coding slice | closed-book long-context fixtures (>= 5,000 tokens): one contract in the first eighth of the filler code, asked for by the last token; non-regression | `build_closed_slice` / `score_closed_slice` |
+| long-context NIAH recall | the 4-key needle fixture, probe and scorer **reused from** `loopres_recall_gate` (WB #71/#239), each needle asked at its own query depth; losing any key the base recalls fails | `score_niah_recall` |
 | monotonic effort | the sweep's quality curve must rise monotonically up to the chosen offset, the chosen offset must not sit at the range boundary (the bound would be doing the work), and no point with strictly more deviation may outscore the chosen one | `monotonic_effort_gate` |
 
-A failed gate means the edit does not ship, whatever its headline number.
+A failed gate means the edit does not ship, whatever its headline number. A
+retention gate also fails when the edited model solves nothing: 0 against 0
+cannot show a regression. The dt gate is judged again from the sweep's curve,
+not from the verdict stored in the patch.
+
+`placebo_delta_ratio` in the report is the size of the placebo's weight delta
+over the edit's. The placebo matches the norm of the direction, not of the
+delta, so a ratio far below 1 means the placebo barely changed the model.
+
+## Checking the gates
+
+`scripts/bench_wsp_gates.py` runs every gate on an LT2 model built by hand. It
+retrieves perfectly at any context length and carries one planted defect, a
+drift that suppresses every even answer. The right result of each edit is
+known before the gate runs. It needs no network and no checkpoint.
+
+```sh
+python3 scripts/bench_wsp_gates.py                     # 5,120-token slice, 4,096-token NIAH
+python3 scripts/bench_wsp_gates.py --negative-control  # break each gate, expect a failure
+```
+
+| suite | an edit that must pass | what must fail |
+|---|---|---|
+| orthogonal | removing the extracted closing direction | the orthogonal placebo submitted as the edit |
+| export | the saved adapter, loaded by PEFT, equals the gated model | targets PEFT cannot reach, FP16 overflow |
+| closed_5k | healthy model solves every task | one loop, a context without its first eighth, an edit that breaks the question token |
+| niah | healthy model recalls 4 of 4 | an edit that loses one key, or trades two keys for two others |
+| monotonic | sweep whose best offset is inside the range | best offset at either bound, a dip, a non-finite score, a patch that does not match its curve |
+
+Exit code 44 means a gate gave the wrong answer.
+
+### What to copy
+
+| golden file | copy for | carries |
+|---|---|---|
+| `scripts/bench_wsp_gates.py` | a benchmark for another edit gate | planted model, expected value per check, sabotage list |
+| `tests/test_bench_wsp_gates.py` | its CI coverage | one test per suite and one per sabotage, at 512 tokens |
 
 ## Definitions claimed by this module
 
@@ -60,11 +100,9 @@ directions, and the Closed 5k+ slice as specified above.
 
 ## Honest scope
 
-Everything here is verified on CPU with the LT2 prototype and tiny stand-ins
-(22 tests: extraction against an unrolled manual capture, delta math against
-the first-order formula, budget/FP16 gates, sweep mechanics on a toy GDN,
-gate logic on stubs, and the end-to-end battery on a random-init LT2 — which
-is allowed to honestly fail its paired gate). Measured effects on real
+Everything here is verified on CPU with the LT2 prototype and tiny stand-ins.
+The benchmark proves that the gates work, not that WSP edits help a trained
+model. Measured effects on real
 looped models and real Qwen4-GDN checkpoints (upper DLA window, layers
 28..38 per `qwen4_dla.py`) are the follow-up lane, on the machine that owns
 them; the gates run unchanged there.

@@ -74,8 +74,9 @@ CHOICES = {
 
 
 def _json_prompt(task: str, role: str) -> str:
-    fields = "; ".join(f"{name}: {', '.join(values)}" for name, values in CHOICES[role].items())
-    return f"{task} Reply with one JSON object and nothing else. Fields: {fields}; evidence: an exact quote from the input."
+    # The shape is shown, not described: from "Fields: verdict: ok, bug" a model made a field named bug.
+    shape = {name: " or ".join(values) for name, values in CHOICES[role].items()} | {"evidence": "exact quote from the input"}
+    return f"{task} Reply with one JSON object in this shape and nothing else: {json.dumps(shape)}"
 
 
 SYSTEM = {

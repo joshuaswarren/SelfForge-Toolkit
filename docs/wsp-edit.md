@@ -55,8 +55,9 @@ dispatch and defined here:
 
 A failed gate means the edit does not ship, whatever its headline number. A
 retention gate also fails when the edited model solves nothing: 0 against 0
-cannot show a regression. The dt gate is judged again from the sweep's curve,
-not from the verdict stored in the patch.
+cannot show a regression. Both arms must answer the same number of tasks in
+every stratum; a different count is refused. The dt gate is judged again from
+the sweep's curve, not from the verdict stored in the patch.
 
 The verdict is `pass` only when the shortest task in the slice has 5,000 or
 more tokens. Every gate passing on a shorter slice is `pass-below-5k`: good

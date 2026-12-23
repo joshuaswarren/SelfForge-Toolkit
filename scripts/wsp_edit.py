@@ -561,6 +561,9 @@ def closed_slice_gate(base: Mapping, edit: Mapping) -> dict:
     total can hide far contracts lost for near ones gained. 0 against 0 is
     not a pass."""
     pairs = list(zip(base["strata"], edit["strata"], strict=True))
+    if any(b["n"] != e["n"] for b, e in pairs):
+        raise Refused("base and edit were scored on different task counts: solving "
+                      "4 of 8 is not a match for 4 of 4")
     if any(b["n"] == 0 for b, _e in pairs):
         raise Refused(f"the stratified check needs a task in each of the "
                       f"{CLOSED_SLICE_STRATA} depth strata: build the slice with "

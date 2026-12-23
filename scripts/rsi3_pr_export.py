@@ -403,7 +403,7 @@ def export_candidates(
             skipped.append({"source": source, "candidate_id": candidate_id,
                             "reason": "unmapped_target"})
             continue
-        cand_src = _promote.extract_candidate_source(row) or str(row.get("candidate_source") or "")
+        cand_src = _promote.extract_candidate_source(row)
         baseline_src = _stager.extract_baseline_source(row)
         backend = receipt.get("backend") or _backend_of(row)
         if baseline_src.strip() and cand_src.strip():

@@ -194,6 +194,9 @@ class ReverseKLGuard:
 
     def check(self, mean_kl: float) -> GuardVerdict:
         """Scale to apply to the update for a batch with this mean KL."""
+        # The limits can be reassigned, for example by a schedule. NaN fails both comparisons
+        # below, and the guard would then pass every batch.
+        self.__post_init__()
         if not math.isfinite(mean_kl) or mean_kl < 0:
             raise ValueError(f"mean_kl must be finite and >= 0, got {mean_kl}")
         if mean_kl >= self.kl_hard:

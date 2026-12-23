@@ -16,6 +16,7 @@ between hard gating (eta -> 0) and standard PG (eta -> inf, w -> 1/2).
 from __future__ import annotations
 
 import argparse
+import math
 from dataclasses import dataclass
 
 
@@ -122,11 +123,17 @@ def group_advantages(rewards, eps: float = 1e-6):
     r = torch.as_tensor(rewards, dtype=torch.float32)
     if not torch.isfinite(r).all():
         raise ValueError("rewards must be finite")
+    # A NaN eps gives NaN advantages and a negative one flips their sign.
+    if not 0 <= eps < math.inf:
+        raise ValueError(f"eps must be finite and at least 0, got {eps}")
     std = r.std(dim=-1, unbiased=False, keepdim=True)
     # Equal rewards above about 10 can miss eps: their float32 mean is rounded.
     flat = (std.squeeze(-1) <= eps) | (r.amax(-1) == r.amin(-1))
     adv = (r - r.mean(dim=-1, keepdim=True)) / (std + eps)
     adv = torch.where(flat.unsqueeze(-1), torch.zeros_like(adv), adv)
+    # Finite rewards near the float32 limit overflow the mean.
+    if not torch.isfinite(adv).all():
+        raise ValueError("rewards are too large to normalize in float32")
     return adv, flat
 
 

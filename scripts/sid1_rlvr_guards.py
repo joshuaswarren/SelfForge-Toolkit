@@ -89,12 +89,18 @@ def dr_grpo_advantages(rewards, eps: float = 1e-6):
         r = r.view(1, 1)
     if not torch.isfinite(r).all():
         raise ValueError("rewards must be finite")
+    # An infinite eps calls every group a tie, and nothing trains.
+    if not 0 <= eps < float("inf"):
+        raise ValueError(f"eps must be finite and at least 0, got {eps}")
     mean = r.mean(dim=-1, keepdim=True)
     std = r.std(dim=-1, unbiased=False)
     # Equal rewards above about 10 can miss eps: their float32 mean is rounded.
     flat = (std <= eps) | (r.amax(-1) == r.amin(-1))
     adv = r - mean
     adv = torch.where(flat.unsqueeze(-1), torch.zeros_like(adv), adv)
+    # Finite rewards near the float32 limit overflow the mean.
+    if not torch.isfinite(adv).all():
+        raise ValueError("rewards are too large to center in float32")
     return adv, flat
 
 

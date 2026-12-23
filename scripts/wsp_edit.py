@@ -559,6 +559,9 @@ def paired_seed_gate(
         if "edit" not in effect or "placebo" not in effect:
             raise Refused("effect_fn must return {'edit': ..., 'placebo': ...}")
         effect["delta"] = effect["edit"] - effect["placebo"]
+        if not math.isfinite(effect["delta"]):
+            raise Refused(f"seed {seed} has a non-finite score: a failed evaluation "
+                          "is not a win")
         rows.append(effect)
     deltas = [row["delta"] for row in rows]
     return {

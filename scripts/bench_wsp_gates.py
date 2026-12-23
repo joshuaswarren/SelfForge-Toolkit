@@ -194,6 +194,9 @@ def orthogonal_suite(closed_ctx: int, niah_ctx: int, n_tasks: int) -> Suite:
                 lambda: wsp.paired_seed_gate(lambda _: {"edit": 1.0, "placebo": 0.0}, seeds=(0,)))
     out.refuses("a repeated seed is not a replication",
                 lambda: wsp.paired_seed_gate(lambda _: {"edit": 1.0, "placebo": 0.0}, seeds=(0, 0)))
+    for edit, placebo in ((math.inf, 0.0), (math.nan, 0.0), (1.0, -math.inf)):
+        out.refuses(f"edit {edit} against placebo {placebo}", lambda e=edit, p=placebo:
+                    wsp.paired_seed_gate(lambda _: {"edit": e, "placebo": p}))
     out.refuses("directions that did not build the patch",
                 lambda: wsp.run_gates(model, directions=fake, patch=patch, **gates))
     return out

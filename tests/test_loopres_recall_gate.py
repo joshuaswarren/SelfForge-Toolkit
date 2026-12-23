@@ -40,6 +40,12 @@ def test_default_prompt_is_unchanged():
         "169babd96b6aabfdd42af2f64b9ca8c4362e1c30034ef8add91bfc79525e6e60")
 
 
+def test_a_redrawn_prompt_is_stable():
+    """Seed 23 draws adjacent keys first, so this pins the second draw."""
+    fix = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(23), ctx_len=512)
+    assert [n.position for n in fix.needles] == [73, 87, 135, 279]
+
+
 def test_two_needles_back_to_back_are_kept():
     """Key, value, key, value is a valid prompt. Drawing it again would change
     the hash of prompts that old receipts name."""

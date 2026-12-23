@@ -8,10 +8,11 @@ adapter against the base on held-out tasks, and writes the manifest.
 |---|---|---|
 | `triage` | JSON: `action`, `severity`, `evidence` | labelled `role-trace/1` rows |
 | `sentinel` | JSON: `verdict`, `kind`, `evidence` | labelled `role-trace/1` rows |
+| `code_review` | JSON: `verdict`, `evidence` | labelled `role-trace/1` rows |
 | `compaction` | handoff notes | OpenTeam event logs, or labelled rows |
 | `kernel_proposal` | code | RSI-3 attempts that the verifier passed, or labelled rows |
 
-This repo ships no training data for `triage` or `sentinel`, and no trained adapter. The numbers in
+This repo ships no training data for `triage`, `sentinel` or `code_review`, and no trained adapter. The numbers in
 `configs/role-lora.json` are starting points that no training run has tested yet.
 
 ## 1. Build the data
@@ -30,6 +31,9 @@ the label. The allowed values are in `CHOICES` in the script.
  "messages": [{"role": "user", "content": "job 17 failed: disk full"}],
  "target": {"action": "fix", "severity": "p1", "evidence": "disk full"}, "verified_by": "fix merged"}
 ```
+
+A `code_review` row can add `accept`: every line that counts as the right place for the bug, for example the lines the fix
+changed. Without it, only the quoted evidence line counts.
 
 Each build redacts secrets, removes near-duplicates and rows that overlap the held-out benchmarks, and keeps each task in
 one split only. Two rows that look alike but have different decisions both stay, because that pair teaches the difference.
@@ -80,6 +84,7 @@ python3 scripts/role_lora.py score --role compaction --heldout data/compaction/h
 |---|---|---|
 | `triage` | action and severity both right, evidence quoted | each field alone |
 | `sentinel` | verdict and kind both right, evidence quoted | precision, recall, false alarm rate |
+| `code_review` | verdict right, and for a bug the quote is on an accepted line | precision, recall, false alarm rate, share located |
 | `compaction` | fact recall × (1 − invented facts); 0 for an answer over a quarter of the input | recall, invented rate |
 | `kernel_proposal` | the verifier passed the code | valid rate |
 

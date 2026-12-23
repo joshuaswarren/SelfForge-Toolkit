@@ -466,8 +466,8 @@ licenses + provenance beside each tree):
   conflicting stage rewards, rows lost between corpus prep and the trainer, an
   editable verifier, or reasoning text reaching a rubric grader; see
   `docs/cascade-rl-gate.md`
-- `scripts/role_lora.py`: role-specialist LoRAs (triage, sentinel, compaction,
-  kernel proposals) that stay unmerged next to one base model. Turns verified
+- `scripts/role_lora.py`: role-specialist LoRAs (triage, sentinel, code review,
+  compaction, kernel proposals) that stay unmerged next to one base model. Turns verified
   traces and OpenTeam event logs into per-role SFT rows, prints the training
   command, scores the adapter against the base on held-out tasks, and writes a
   manifest for request-time serving. No adapter is trained yet; see

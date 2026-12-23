@@ -327,6 +327,32 @@ def test_sentinel_reports_precision_recall_and_false_alarms(tmp_path):
     assert result["adapter"]["precision"] == result["adapter"]["recall"] == 1 and result["adapter"]["false_alarm_rate"] == 0
 
 
+def review_rows(count=16):
+    code = "def load(path):\n    data = open(path).read()\n    return data or None"
+    bug = {"verdict": "bug", "evidence": "return data or None"}
+    clear = {"verdict": "ok", "evidence": ""}
+    return [trace(n, "code_review", f"file{n}.py\n{code}", bug if n % 2 else clear,
+                  **({"accept": ["return data or None", "data = open(path).read()"]} if n % 2 else {})) for n in range(count)]
+
+
+def test_code_review_needs_the_right_place_as_well_as_the_right_verdict(tmp_path):
+    build(tmp_path, "code_review", ("trace", jsonl(tmp_path / "r.jsonl", review_rows())), heldout_frac=0.75)
+    data = tmp_path / "data"
+    elsewhere = json.dumps({"verdict": "bug", "evidence": "def load(path):"})
+    near = json.dumps({"verdict": "bug", "evidence": "data = open(path).read()"})
+    result = score("code_review", data, tmp_path, elsewhere, lambda r: near if json.loads(gold(r))["verdict"] == "bug" else gold(r))
+    assert result["base"]["verdict_correct"] > 0 and result["base"]["located"] == 0 and result["base"]["score"] == 0
+    assert result["base"]["recall"] == 1 and result["base"]["false_alarm_rate"] == 1
+    assert result["adapter"]["located"] == 1 and result["adapter"]["score"] == 1 and result["adapter"]["precision"] == 1
+
+
+def test_an_accepted_line_that_the_input_does_not_show_drops_the_row(tmp_path):
+    rows = review_rows(8)
+    rows[1]["accept"] = ["never in the diff"]
+    report = build(tmp_path, "code_review", ("trace", jsonl(tmp_path / "r.jsonl", rows)))
+    assert report["dropped"] == {"an accepted line is not in the input": 1}
+
+
 def test_compaction_scores_recall_minus_inventions_and_rejects_copies(tmp_path):
     logs = [("openteam", jsonl(tmp_path / f"{r}.jsonl", openteam_log(r, NOTES))) for r in ("run-a", "run-b")]
     build(tmp_path, "compaction", *logs, max_chars=9000)

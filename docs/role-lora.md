@@ -32,7 +32,8 @@ the label. The allowed values are in `CHOICES` in the script.
 ```
 
 Each build redacts secrets, removes near-duplicates and rows that overlap the held-out benchmarks, and keeps each task in
-one split only. `report.json` counts every dropped row with its reason.
+one split only. Two rows that look alike but have different decisions both stay, because that pair teaches the difference.
+`report.json` counts every dropped row with its reason.
 
 **The output of private traces is private.** Redaction finds keys, tokens, e-mail addresses and home paths. It does not
 find host names or project names. Never commit these files.

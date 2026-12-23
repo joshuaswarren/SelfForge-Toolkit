@@ -26,8 +26,9 @@ fails is dropped and counted in report.json. Rows built from private traces are 
   python3 scripts/role_lora.py ask --heldout data/c/heldout.jsonl --endpoint URL/v1 --base BASE --adapter compaction --out eval/answers.jsonl
   python3 scripts/role_lora.py score --role compaction --heldout data/c/heldout.jsonl --answers eval/answers.jsonl --out eval/score.json
   python3 scripts/role_lora.py manifest --base BASE --adapter compaction=runs/c/adapter --score compaction=eval/score.json --out roles.json
+  python3 scripts/role_lora.py verify --manifest roles.json
 
-Exit 0 when written, 44 when refused. Guide: docs/role-lora.md. Tests: tests/test_role_lora.py.
+Exit 0 when written or verified, 44 when refused. Guide: docs/role-lora.md. Tests: tests/test_role_lora.py.
 """
 from __future__ import annotations
 
@@ -579,6 +580,35 @@ def manifest(base: str, adapters: Mapping[str, str | Path], data: Mapping[str, s
             "mlx_serve_args": [arg for role, a in made.items() if a["gate"] == "pass" for arg in ("--lora-module", f"{role}={a['path']}")]}
 
 
+def verify(path: str | Path) -> str:
+    """Compare each adapter file with its hash in the manifest. The same bytes still pass every check manifest() made."""
+    try:
+        made = json.loads(Path(path).read_text())
+        schema = made["schema"]
+        listed = {role: {Path(a["path"]) / name: recorded for name, recorded in a["files"].items()}
+                  for role, a in made["adapters"].items()}
+    except (OSError, ValueError) as why:
+        raise Refused(f"{path} cannot be read: {why}") from why
+    except (KeyError, TypeError, AttributeError):
+        schema, listed = None, {}
+    if schema != MANIFEST_SCHEMA:
+        raise Refused(f"{path} is not a {MANIFEST_SCHEMA} manifest")
+    if not listed:
+        raise Refused(f"{path} lists no adapters")
+    bad = []
+    for role, files in listed.items():
+        if not any(file.suffix == ".safetensors" for file in files):
+            bad.append(f"{role}: the manifest has no hash for its weights")
+        for file, recorded in files.items():
+            if not file.is_file():
+                bad.append(f"{role}: {file} is missing")
+            elif sha256(file) != recorded:
+                bad.append(f"{role}: {file} has changed")
+    if bad:
+        raise Refused("; ".join(bad))
+    return f"{len(listed)} adapters match {path}"
+
+
 # ---- command line -------------------------------------------------------------------------------
 
 def _pair(text: str) -> tuple[str, str]:
@@ -612,10 +642,13 @@ def _parser() -> argparse.ArgumentParser:
     commands["manifest"].add_argument("--adapter", type=_pair, action="append", required=True, metavar="ROLE=DIR")
     commands["manifest"].add_argument("--data", type=_pair, action="append", default=[], metavar="ROLE=DIR")
     commands["manifest"].add_argument("--score", type=_pair, action="append", default=[], metavar="ROLE=FILE")
+    sub.add_parser("verify").add_argument("--manifest", required=True)
     return ap
 
 
 def _run(args: argparse.Namespace) -> str:
+    if args.command == "verify":
+        return verify(args.manifest)
     if args.command == "build":
         return json.dumps(build(args.role, args.sources, args.out, heldout_frac=args.heldout_frac), indent=2)
     if args.command == "recipe":

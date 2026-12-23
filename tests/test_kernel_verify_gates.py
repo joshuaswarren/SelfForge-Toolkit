@@ -121,6 +121,62 @@ def test_verify_kernel_end_to_end():
     assert {g["gate"] for g in rep["gates"]} >= {"bounds", "parity"}
 
 
+@pytest.mark.parametrize("fault", ["ctypes.string_at(0)", "raise ValueError('bad input')", "os._exit(0)"])
+def test_verify_kernel_isolates_a_fault_that_needs_the_real_input(fault):
+    """The isolated run once saw only zeros, so these passed the bounds gate
+    and then took the grader down on the real input."""
+    rep = _run_gate_in_subprocess(f"""\
+        import os
+        def candidate(x):  # pragma: no cover - child body
+            if x == b"boom":
+                {fault}
+            return x.upper()
+        report = verify_kernel(candidate, b"boom", b"BOOM")
+    """)
+    assert rep["pass"] is False
+    assert [(g["gate"], g["pass"]) for g in rep["gates"]] == [("bounds", False), ("parity", False)]
+
+
+def test_verify_kernel_never_runs_the_candidate_in_the_grader():
+    rep = _run_gate_in_subprocess("""\
+        import os
+        grader = os.getpid()
+        def candidate(x):
+            if os.getpid() == grader:
+                os._exit(3)
+            return x.upper()
+        report = verify_kernel(candidate, b"boom", b"BOOM")
+    """)
+    assert rep["pass"] is True and rep["achieved_bytes_per_s"] > 0
+
+
+def test_verify_kernel_refuses_output_longer_than_its_input():
+    rep = _run_gate_in_subprocess('report = verify_kernel(lambda x: x + b"!", b"boom", b"boom!")')
+    assert rep["pass"] is False and rep["gates"][0]["pass"] is False
+
+
+def test_check_bounds_fails_a_child_that_exits_before_finishing():
+    report = _run_gate_in_subprocess("""\
+        import os
+        report = check_bounds(lambda addr, length: os._exit(0), user_len=64, timeout=15.0)
+    """)
+    assert report["pass"] is False and report["detail"] == "child wrote no result"
+
+
+def test_verify_kernel_fails_a_wrong_answer_and_takes_an_empty_input():
+    rep = _run_gate_in_subprocess("""\
+        wrong = verify_kernel(bytes.lower, b"Ab", b"AB")
+        empty = verify_kernel(bytes.upper, b"", b"")
+        report = {"wrong": wrong["pass"], "bounds": wrong["gates"][0]["pass"], "empty": empty["pass"]}
+    """)
+    assert rep == {"wrong": False, "bounds": True, "empty": True}
+
+
+def test_parity_over_no_payloads_is_not_a_pass():
+    assert sha256_parity(bytes.upper, bytes.lower, []) == {
+        "gate": "parity", "pass": False, "payloads": 0, "mismatches": []}
+
+
 def test_verify_kernel_bounds_gate_catches_faulting_candidate():
     """wA regression: the bounds gate must run the CANDIDATE, not an
     internal safe helper. A candidate that memsets far past its own small

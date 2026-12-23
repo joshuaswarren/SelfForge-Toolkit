@@ -502,15 +502,37 @@ def test_cli_returns_44_on_bad_corpus(tmp_path):
     assert rc == gt.REFUSE
 
 
-def test_cli_refuses_bad_rho(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("flags", "why"), [
+    (["--rho", "0"], "rho"), (["--rho", "1.01"], "rho"), (["--rho", "nan"], "rho"),
+    (["--lambdas", "0.5", "0.5"], "lambdas"), (["--lambdas", "1.5"], "lambdas"),
+    (["--fisher-file", "missing.safetensors"], "no such Fisher file"),
+])
+def test_bad_post_step_arguments_are_refused_before_any_model_work(tmp_path, monkeypatch, capsys, flags, why):
     corpus = tmp_path / "corpus.jsonl"
     corpus.write_text(json.dumps({"text": "1 2 3"}) + "\n")
     adapter = tmp_path / "adapter"
     adapter.mkdir()
+    monkeypatch.setattr(gt, "simulate_dir", lambda *_: pytest.fail("model work started"))
+    source = [] if "--fisher-file" in flags else ["--retained", str(corpus)]
     rc = gt.main(["task", "--post", str(tmp_path), "--corpus", str(corpus),
-                  "--catalyst-adapter", str(adapter), "--retained", str(corpus),
-                  "--rho", "0", "--out", str(tmp_path / "out")])
+                  "--catalyst-adapter", str(adapter), *source, *flags, "--out", str(tmp_path / "out")])
     assert rc == gt.REFUSE
+    assert why in json.loads(capsys.readouterr().out)["refused"]
+
+
+def test_rho_of_one_is_allowed(tmp_path, monkeypatch, capsys):
+    corpus = tmp_path / "corpus.jsonl"
+    corpus.write_text(json.dumps({"text": "1 2 3"}) + "\n")
+    (tmp_path / "adapter").mkdir()
+
+    def started(*_):
+        raise gt.Refused("model work started")
+
+    monkeypatch.setattr(gt, "simulate_dir", started)
+    assert gt.main(["task", "--post", str(tmp_path), "--corpus", str(corpus), "--retained", str(corpus),
+                    "--catalyst-adapter", str(tmp_path / "adapter"), "--rho", "1",
+                    "--out", str(tmp_path / "out")]) == gt.REFUSE
+    assert "model work started" in capsys.readouterr().out
 
 
 # ---- end to end on the real stack -----------------------------------------------------------

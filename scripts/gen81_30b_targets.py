@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -127,35 +128,47 @@ def read_rows(path: Path) -> list[dict]:
     return rows
 
 
+def _task(row: dict) -> str | None:
+    return row.get("task_id") or row.get("pair_id") or row.get("id")
+
+
+def _reward(row: dict) -> float | None:
+    """The row's score, or None when it is not a finite number."""
+    value = row.get("reward", row.get("score"))
+    return value if isinstance(value, (int, float)) and math.isfinite(value) else None
+
+
 def clean_rows(rows: list[dict]) -> list[dict]:
     """A row is clean when it passed the hygiene screens: it has a suite and
-    task id, a numeric reward, and is not flagged contaminated or errored."""
-    clean = []
-    for row in rows:
-        suite = row.get("suite")
-        task = row.get("task_id") or row.get("pair_id") or row.get("id")
-        reward = row.get("reward", row.get("score"))
-        if suite and task and isinstance(reward, (int, float)) \
-                and not row.get("contaminated") and not row.get("error"):
-            clean.append(row)
-    return clean
+    task id, a finite reward, and is not flagged contaminated or errored."""
+    return [row for row in rows if row.get("suite") and _task(row) and _reward(row) is not None
+            and not row.get("contaminated") and not row.get("error")]
+
+
+def deepswe_scores(rows: list[dict]) -> dict[str, list[float]]:
+    """Every usable DeepSWE score, by task."""
+    scores: dict[str, list[float]] = {}
+    for row in clean_rows(rows):
+        if row["suite"] == DEEPSWE:
+            scores.setdefault(_task(row), []).append(_reward(row))
+    return scores
 
 
 def deepswe_regressions(candidate_rows: list[dict], baseline_rows: list[dict]) -> list[str]:
-    """One attempt per task, paired by task id: any DeepSWE task where the
-    candidate scores below the baseline is a regression. Tasks only the
-    candidate ran are reported, not regressed."""
-    baseline = {}
-    for row in clean_rows(baseline_rows):
-        if row.get("suite") == DEEPSWE:
-            baseline[row.get("task_id") or row.get("pair_id") or row.get("id")] = row["reward"]
+    """Paired by task id: a DeepSWE task regresses when the candidate scores
+    below the baseline, or ran it and never got a usable score. A contaminated
+    row is not an attempt. Tasks only one side ran are not regressions."""
+    candidate, baseline = deepswe_scores(candidate_rows), deepswe_scores(baseline_rows)
+    attempted = {_task(row) for row in candidate_rows
+                 if row.get("suite") == DEEPSWE and not row.get("contaminated")}
     regressions = []
-    for row in clean_rows(candidate_rows):
-        if row.get("suite") != DEEPSWE:
-            continue
-        task = row.get("task_id") or row.get("pair_id") or row.get("id")
-        if task in baseline and row["reward"] < baseline[task]:
-            regressions.append(f"{task}: {row['reward']} < baseline {baseline[task]}")
+    for task, scores in baseline.items():
+        best = max(scores)
+        if task in candidate:
+            if min(candidate[task]) < best:
+                regressions.append(f"{task}: {min(candidate[task])} < baseline {best}")
+        elif task in attempted:
+            regressions.append(f"{task}: ran without a usable score, baseline {best}")
     return regressions
 
 
@@ -170,12 +183,17 @@ def cmd_gate(rows_path: Path, baseline_path: Path, min_rows: int) -> int:
     if regressions:
         return _fail(f"{len(regressions)} DeepSWE regression(s) vs baseline: "
                      + "; ".join(regressions[:6]))
-    deepswe_clean = sum(1 for row in clean if row.get("suite") == DEEPSWE)
+    ran, reference = deepswe_scores(candidate), deepswe_scores(baseline)
+    compared = ran.keys() & reference.keys()
+    if not compared:
+        return _fail("no DeepSWE task has a usable score in both ledgers, so nothing shows 0 regressions")
     print(json.dumps({
         "gate": "pass",
         "clean_rows": len(clean),
         "min_rows": min_rows,
-        "deepswe_rows": deepswe_clean,
+        "deepswe_rows": sum(map(len, ran.values())),
+        "deepswe_compared": len(compared),
+        "deepswe_not_run": len(reference) - len(compared),
         "deepswe_regressions": 0,
         "hygiene_screened": len(candidate) - len(clean),
     }))

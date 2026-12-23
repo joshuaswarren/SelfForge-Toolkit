@@ -5,6 +5,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import gen81_30b_targets as t  # noqa: E402
 
@@ -133,6 +135,65 @@ def test_gate_ties_and_new_tasks_are_not_regressions(tmp_path):
     write_rows(tmp_path / "c.jsonl", candidate)
     write_rows(tmp_path / "b.jsonl", baseline)
     assert t.cmd_gate(tmp_path / "c.jsonl", tmp_path / "b.jsonl", 1200) == 0
+
+
+FILL = [row("ple", f"p{i}", 1) for i in range(1200)]
+BASE = [row("deep-swe", f"t{i}", 1) for i in range(3)]
+
+
+def run_gate(tmp_path, capsys, candidate, baseline):
+    write_rows(tmp_path / "c.jsonl", candidate)
+    write_rows(tmp_path / "b.jsonl", baseline)
+    code = t.cmd_gate(tmp_path / "c.jsonl", tmp_path / "b.jsonl", 1200)
+    return code, json.loads(capsys.readouterr().out)
+
+
+@pytest.mark.parametrize("bad", [
+    row("deep-swe", "t1", 0, error="crash"), row("deep-swe", "t1", float("nan")),
+    row("deep-swe", "t1", None), {"suite": "deep-swe", "task_id": "t1"},
+])
+def test_gate_refuses_a_deepswe_task_that_ran_without_a_score(tmp_path, capsys, bad):
+    code, report = run_gate(tmp_path, capsys, FILL + [BASE[0], bad, BASE[2]], BASE)
+    assert code == t.REFUSE
+    assert "1 DeepSWE regression(s)" in report["refused"] and "t1: ran without a usable score" in report["refused"]
+
+
+def test_gate_accepts_a_rerun_after_an_errored_attempt(tmp_path, capsys):
+    code, report = run_gate(tmp_path, capsys, FILL + [row("deep-swe", "t1", 0, error="crash"), *BASE], BASE)
+    assert code == 0 and report["deepswe_compared"] == 3
+
+
+@pytest.mark.parametrize(("candidate", "baseline"), [
+    (FILL, BASE), (FILL + BASE, []), (FILL + BASE, [row("ple", "t0", 1)]),
+    (FILL + [{**r, "contaminated": True} for r in BASE], BASE),
+])
+def test_gate_refuses_when_no_deepswe_task_was_compared(tmp_path, capsys, candidate, baseline):
+    code, report = run_gate(tmp_path, capsys, candidate, baseline)
+    assert code == t.REFUSE and "no DeepSWE task" in report["refused"]
+
+
+def test_gate_reports_baseline_tasks_the_candidate_never_ran(tmp_path, capsys):
+    contaminated = {**BASE[1], "contaminated": True}
+    code, report = run_gate(tmp_path, capsys, FILL + [BASE[0], contaminated], BASE)
+    assert code == 0
+    assert (report["deepswe_rows"], report["deepswe_compared"], report["deepswe_not_run"]) == (1, 1, 2)
+
+
+def test_an_errored_row_in_another_suite_is_not_a_deepswe_attempt():
+    assert t.deepswe_regressions([row("ple", "a", 0, error="crash")], [row("deep-swe", "a", 1)]) == []
+
+
+def test_gate_reads_the_score_field_and_any_id_field():
+    candidate = [{"suite": "deep-swe", "pair_id": "a", "score": 0}, {"suite": "deep-swe", "id": "b", "score": 1}]
+    baseline = [row("deep-swe", "a", 1), row("deep-swe", "b", 1)]
+    assert t.deepswe_regressions(candidate, baseline) == ["a: 0 < baseline 1"]
+
+
+def test_the_verdict_does_not_depend_on_row_order():
+    scores = [row("deep-swe", "a", 1), row("deep-swe", "a", 0)]
+    for rows in (scores, scores[::-1]):
+        assert t.deepswe_regressions(rows, [row("deep-swe", "a", 1)]) == ["a: 0 < baseline 1"]
+        assert t.deepswe_regressions([row("deep-swe", "a", 0)], rows) == ["a: 0 < baseline 1"]
 
 
 def test_clean_rows_needs_suite_task_and_numeric_reward():

@@ -40,6 +40,52 @@ def test_default_prompt_is_unchanged():
         "169babd96b6aabfdd42af2f64b9ca8c4362e1c30034ef8add91bfc79525e6e60")
 
 
+def test_a_redrawn_prompt_is_stable():
+    """Seed 23 draws adjacent keys first, so this pins the second draw."""
+    fix = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(23), ctx_len=512)
+    assert [n.position for n in fix.needles] == [73, 87, 135, 279]
+
+
+def test_two_needles_back_to_back_are_kept():
+    """Key, value, key, value is a valid prompt. Drawing it again would change
+    the hash of prompts that old receipts name."""
+    fix = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(22), ctx_len=512)
+    assert [n.position for n in fix.needles] == [125, 151, 153, 307]
+    for n in fix.needles:
+        assert fix.tokens[n.position:n.position + 2] == [n.key_id, n.value_id]
+
+
+@pytest.mark.parametrize("ids", [
+    {"vocab_hi": 211}, {"vocab_hi": 211, "key_base": 220, "value_base": 210},
+    {"value_base": 213}, {"key_base": 223}, {"value_base": 210},
+])
+def test_overlapping_token_ids_are_refused(ids):
+    with pytest.raises(ValueError, match="must not overlap"):
+        lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(1), **ids)
+
+
+@pytest.mark.parametrize(("keys", "values"), [(210, 214), (214, 210), (220, 210)])
+def test_token_ranges_that_only_touch_are_allowed(keys, values):
+    fix = lrg.build_multi_needle_ntk4k_fixture(
+        rng=random.Random(1), vocab_hi=210, key_base=keys, value_base=values)
+    for n in fix.needles:
+        assert fix.tokens.count(n.key_id) == 2 and fix.tokens.count(n.value_id) == 1
+
+
+def test_zero_recall_against_zero_recall_is_not_a_pass(tmp_path):
+    fix = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(1))
+    none = lrg.score_needle_hits(fix, {}, seed=1)
+    one = lrg.score_needle_hits(fix, {"k0": fix.needles[0].value_id}, seed=1)
+    assert not lrg.recall_regression_gate(none, none)["ok"]
+    assert lrg.recall_regression_gate(one, one)["ok"]
+    assert lrg.recall_regression_gate(none, none, min_keys=0)["ok"]
+    path = tmp_path / "none.json"
+    path.write_text(json.dumps(none))
+    check = ["check", "--baseline", str(path), "--candidate", str(path)]
+    assert lrg.main(check) == lrg.REFUSE
+    assert lrg.main([*check, "--min-keys", "0"]) == 0
+
+
 def test_perfect_lookup_scores_four_of_four():
     fix = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(2))
     scores = lrg.eval_fixture_with_lookup(

@@ -79,8 +79,11 @@ The gate refuses when either arm fails:
   campaign's runs, not a single server run.
 - **0 DeepSWE regressions** — paired by task id against the baseline ledger
   (`--baseline`, the Gen-7 reference rows), one attempt per task: any DeepSWE
-  task scoring below baseline is a regression and refuses the gate. Tasks the
-  baseline never ran are reported, not regressed.
+  task scoring below baseline is a regression and refuses the gate. So is a
+  task that ran and never got a usable score (an error, or a reward that is
+  not a finite number). The gate also refuses when no task was scored in both
+  ledgers. Tasks only one side ran are not regressions; `deepswe_not_run`
+  counts the baseline tasks the candidate has no score for.
 
 A candidate that fails the gate does not ship, whatever its aggregate score:
 the recipe optimizes for "no target-tier got worse" before "the mean went up".

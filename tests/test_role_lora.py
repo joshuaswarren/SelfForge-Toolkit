@@ -542,6 +542,37 @@ def test_verify_reads_the_manifest_back_and_names_every_changed_file(tmp_path, c
     assert str(triage / "adapter_config.json") not in err
 
 
+def test_verify_covers_the_config_and_what_the_server_is_told_to_load(tmp_path):
+    made = rl.manifest("base/9b", {"triage": peft(tmp_path / "t"), "sentinel": peft(tmp_path / "s")}, {}, {})
+    made["adapters"]["triage"]["gate"] = "pass"
+    out, served = tmp_path / "roles.json", ["--lora-module", f"triage={tmp_path / 't'}"]
+
+    def check(**change):
+        out.write_text(json.dumps(made | change))
+        return rl.verify(out)
+
+    assert "2 adapters match" in check(mlx_serve_args=served) and "2 adapters match" in check(mlx_serve_args=[])
+    # An adapter from another folder, one that did not pass its gate, and an argument nobody recorded.
+    for args in (["--lora-module", "triage=elsewhere"], ["--lora-module", f"sentinel={tmp_path / 's'}"], [*served, "--merge"]):
+        with pytest.raises(rl.Refused, match="mlx_serve_args has " + re.escape(args[-1])):
+            check(mlx_serve_args=args)
+    # The config sets r and alpha, so without its hash the adapter's strength is unchecked.
+    del made["adapters"]["triage"]["files"]["adapter_config.json"]
+    with pytest.raises(rl.Refused, match="triage: the manifest has no hash for its config"):
+        check(mlx_serve_args=served)
+
+
+def test_verify_refuses_a_file_it_cannot_read(tmp_path, monkeypatch, capsys):
+    made = rl.manifest("base/9b", {"triage": peft(tmp_path / "t")}, {}, {})
+    (tmp_path / "roles.json").write_text(json.dumps(made))
+
+    def denied(path):
+        raise PermissionError(13, "Permission denied", str(path))
+    monkeypatch.setattr(rl, "sha256", denied)
+    assert rl.main(["verify", "--manifest", str(tmp_path / "roles.json")]) == rl.REFUSE
+    assert "adapter_model.safetensors cannot be read: Permission denied" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("text, why", [
     ('{"schema": "role-adap', "cannot be read"),
     ('["role-adapters/1"]', "not a role-adapters/1 manifest"),

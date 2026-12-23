@@ -116,7 +116,8 @@ manifest, because relative paths stay relative:
 python3 scripts/role_lora.py verify --manifest roles.json
 ```
 
-It names every file that is missing or has changed, and exits 44.
+It names every file that is missing or has changed, and exits 44. It also refuses an entry in `mlx_serve_args` that is
+not a listed adapter with a passed gate.
 
 | Server | Status |
 |---|---|

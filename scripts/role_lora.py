@@ -604,23 +604,30 @@ def verify(path: str | Path) -> str:
         schema = made["schema"]
         listed = {role: {Path(a["path"]) / name: recorded for name, recorded in a["files"].items()}
                   for role, a in made["adapters"].items()}
+        may_serve = {"--lora-module", *(f"{role}={a['path']}" for role, a in made["adapters"].items() if a.get("gate") == "pass")}
+        unproven = [str(arg) for arg in made.get("mlx_serve_args", []) if arg not in may_serve]
     except (OSError, ValueError) as why:
         raise Refused(f"{path} cannot be read: {why}") from why
     except (KeyError, TypeError, AttributeError):
-        schema, listed = None, {}
+        schema, listed, unproven = None, {}, []
     if schema != MANIFEST_SCHEMA:
         raise Refused(f"{path} is not a {MANIFEST_SCHEMA} manifest")
     if not listed:
         raise Refused(f"{path} lists no adapters")
-    bad = []
+    bad = [f"mlx_serve_args has {arg}, which is no listed adapter that passed its gate" for arg in unproven]
     for role, files in listed.items():
-        if not any(file.suffix == ".safetensors" for file in files):
-            bad.append(f"{role}: the manifest has no hash for its weights")
+        for what, found in (("weights", any(file.suffix == ".safetensors" for file in files)),
+                            ("config", any(file.name == "adapter_config.json" for file in files))):
+            if not found:
+                bad.append(f"{role}: the manifest has no hash for its {what}")
         for file, recorded in files.items():
-            if not file.is_file():
-                bad.append(f"{role}: {file} is missing")
-            elif sha256(file) != recorded:
-                bad.append(f"{role}: {file} has changed")
+            try:
+                if not file.is_file():
+                    bad.append(f"{role}: {file} is missing")
+                elif sha256(file) != recorded:
+                    bad.append(f"{role}: {file} has changed")
+            except OSError as why:
+                bad.append(f"{role}: {file} cannot be read: {why.strerror}")
     if bad:
         raise Refused("; ".join(bad))
     return f"{len(listed)} adapters match {path}"

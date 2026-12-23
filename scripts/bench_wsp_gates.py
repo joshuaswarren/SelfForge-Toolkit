@@ -325,6 +325,10 @@ def monotonic_suite(closed_ctx: int, niah_ctx: int, n_tasks: int) -> Suite:
             out.refuses(f"{bad} at point {at}", lambda r=recall: wsp.judge_dt_curve(
                 [{"offset": o, "recall": v} for o, v in zip(offsets, r)]))
 
+    peak_at_bound = [{"offset": o, "recall": r} for o, r in zip(offsets, CURVES[3][1])]
+    out.refuses("a shuffled curve that hides a peak at the bound", lambda: wsp.judge_dt_curve(
+        [peak_at_bound[i] for i in (0, 1, 4, 3, 2)]))
+
     probe = wsp.build_closed_slice(12, min_context=512, seed=23)
 
     def recall(work, _offset):

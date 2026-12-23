@@ -365,6 +365,7 @@ class EndpointSwapper:
         self.endpoint = endpoint.rstrip("/")
         self.timeout = timeout
         self.current: str | None = None
+        self._known = False  # llama-server starts with every --lora on, and a failed swap may have landed
 
     def _call(self, method: str, payload: list | None = None) -> dict | list:
         request = urllib.request.Request(
@@ -381,17 +382,22 @@ class EndpointSwapper:
         return body
 
     def _adapter_id(self, name: str) -> int:
-        ids = [entry["id"] for entry in self._call("GET") if Path(entry["path"]).stem == name]
+        listed = self._call("GET")
+        if not isinstance(listed, list) or not all(
+                isinstance(entry, dict) and "id" in entry and "path" in entry for entry in listed):
+            raise Refused(f"server did not list its adapters: {str(listed)[:200]}")
+        ids = [entry["id"] for entry in listed if Path(entry["path"]).stem == name]
         if len(ids) != 1:
             raise Refused(f"server has {len(ids)} adapters named {name!r}, need exactly one")
         return ids[0]
 
     def attach(self, role: str, adapter_name: str | None) -> None:
-        if adapter_name == self.current:
+        if self._known and adapter_name == self.current:
             return
-        self._call("POST", [] if adapter_name is None else
-                   [{"id": self._adapter_id(adapter_name), "scale": 1.0}])
-        self.current = adapter_name
+        active = [] if adapter_name is None else [{"id": self._adapter_id(adapter_name), "scale": 1.0}]
+        self.current, self._known = None, False
+        self._call("POST", active)
+        self.current, self._known = adapter_name, True
 
 
 def run_team(endpoint: str, adapters: dict[str, str], rows: list[dict],
@@ -432,8 +438,12 @@ def run_team(endpoint: str, adapters: dict[str, str], rows: list[dict],
                 answer = json.loads(response.read())
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
             raise Refused(f"completion for {row.get('task_id')!r} failed: {exc}") from exc
+        try:
+            text = answer["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError):
+            raise Refused(f"completion for {row.get('task_id')!r} has no answer: {str(answer)[:200]}") from None
         ledger.append({"task_id": row.get("task_id"), "role": role, "adapter": want,
-                       "swapped": swapped, "text": (answer.get("choices") or [{}])[0].get("message", {}).get("content", "")})
+                       "swapped": swapped, "text": text})
     return {"schema": SCHEMA, "kind": "team-run", "rows": ledger, "swaps": swaps,
             "endpoint": endpoint, "adapters": {**adapters}}
 
@@ -475,7 +485,6 @@ def main(argv: list[str] | None = None) -> int:
                     raise Refused(f"unknown role {role!r}")
                 swapper.attach(role, name)
                 swapper.attach(role, None)
-                swapper.current = None
             print(json.dumps({"checked": [s.split("=", 1)[0] for s in args.adapters]}))
         elif args.command == "run":
             rows = _read_jsonl(args.rows)

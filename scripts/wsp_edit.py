@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import functools
 import hashlib
 import json
 import math
@@ -111,6 +112,22 @@ def _looped_pair(model: torch.nn.Module) -> tuple[torch.nn.Module, torch.nn.Modu
     return looped, block
 
 
+def _keeps_training_mode(fn):
+    """Scoring switches the model to eval; hand every module back in the mode
+    it came in, so a gate run in the middle of training does not end dropout."""
+    @functools.wraps(fn)
+    def wrapped(model: torch.nn.Module, *args, **kwargs):
+        modes = [(module, module.training) for module in model.modules()]
+        try:
+            return fn(model, *args, **kwargs)
+        finally:
+            for module, mode in modes:
+                module.training = mode
+
+    return wrapped
+
+
+@_keeps_training_mode
 def extract_loop_directions(
     model: torch.nn.Module,
     batches: Sequence[torch.Tensor],
@@ -130,12 +147,22 @@ def extract_loop_directions(
     if any(int(batch.shape[1]) != seq_len for batch in batches):
         raise Refused("calibration batches must share one sequence length")
 
+    rows = sum(int(batch.shape[0]) for batch in batches)
+    positions = rows * seq_len
+    if not positions:
+        raise Refused("the calibration batches are empty")
+
     looped, block = _looped_pair(model)
+    residual = getattr(looped, "residual", True)
+    moved = 0.0  # what the loop adds to the residual stream, summed over every pass
     open_pass: list[torch.Tensor] = []
     completed: list[list[torch.Tensor]] = []
     calls = {"n": 0}
 
-    def hook(_module, _inputs, output):
+    def hook(_module, inputs, output):
+        nonlocal moved
+        step = output if residual else output - inputs[0]
+        moved = moved + step.detach().sum(dim=(0, 1)).double()
         index = calls["n"]
         calls["n"] += 1
         if index == len(open_pass):
@@ -151,7 +178,6 @@ def extract_loop_directions(
 
     handle_out = block.register_forward_hook(hook)
     handle_reset = looped.register_forward_pre_hook(reset)
-    was_training = model.training
     model.eval()
     try:
         with torch.no_grad():
@@ -162,7 +188,6 @@ def extract_loop_directions(
     finally:
         handle_out.remove()
         handle_reset.remove()
-        model.train(was_training)
 
     if not completed:
         raise Refused("the looped block never ran; nothing to extract from")
@@ -182,14 +207,12 @@ def extract_loop_directions(
     for pass_ in completed[1:]:
         for k, part in enumerate(pass_):
             per_loop_sums[k] += part
-    positions = len(batches) * int(batches[0].shape[0]) * seq_len
     closing = (per_loop_sums[-1] - per_loop_sums[0]) / positions
-    loop = sum((b - a) for a, b in zip(per_loop_sums, per_loop_sums[1:]))
-    loop = loop / (positions * (n_loops - 1))
+    loop = moved / (positions * n_loops)
     return DirectionSet(closing.float(), loop.float(), {
         "seed": seed,
         "n_batches": len(batches),
-        "batch_size": int(batches[0].shape[0]),
+        "rows": rows,
         "seq_len": seq_len,
         "n_loops": n_loops,
         "model_digest": model_digest(model),
@@ -202,6 +225,10 @@ def placebo_directions(directions: DirectionSet, seed: int) -> DirectionSet:
     parts = []
     for vec in (directions.closing, directions.loop):
         norm = float(vec.norm())
+        if not math.isfinite(norm):
+            raise Refused("a direction is not finite: there is nothing to placebo against")
+        if vec.shape[0] < 2:
+            raise Refused("a direction of width 1 has no orthogonal placebo")
         if not norm > 0.0:
             raise Refused("a direction is identically zero: the extraction saw "
                           "no loop contrast, so there is nothing to placebo against")
@@ -273,9 +300,8 @@ def build_lora_patch(
     used = _budget_bytes(plan)
     if used > budget_bytes:
         raise Refused(f"the patch needs {used} bytes, over the {budget_bytes} "
-                      "budget: raise --budget-bytes or drop a target. Do NOT "
-                      "widen the budget to sneak past it — the whole point is a "
-                      "patch small enough to never merge into a 4-bit build")
+                      "budget: drop a target. The whole point is a patch small "
+                      "enough to never merge into a 4-bit build")
     return {
         "schema": SCHEMA,
         "scale": scale,
@@ -339,37 +365,57 @@ def apply_lora_patch(model: torch.nn.Module, patch: Mapping) -> list[str]:
     """Add the delta to the live weights, in memory, for measurement.
 
     Only for evaluation on a copy — the saved artifact stays unmerged, and the
-    caller must not save the resulting model as base weights.
+    caller must not save the resulting model as base weights. Every target is
+    checked before the first weight changes: a refusal leaves the model as is.
     """
-    modules = dict(model.named_modules())
-    touched = []
-    a_keys = [key for key in patch["tensors"] if key.endswith("lora_A.weight")]
-    for key in a_keys:
-        a = patch["tensors"][key]
-        name = key.removeprefix("base_model.model.").removesuffix(".lora_A.weight")
-        b = patch["tensors"][f"base_model.model.{name}.lora_B.weight"]
+    modules, tensors = dict(model.named_modules()), patch["tensors"]
+    names = sorted({key.removeprefix("base_model.model.").removesuffix(".weight")
+                    .removesuffix(".lora_A").removesuffix(".lora_B") for key in tensors})
+    deltas = []
+    for name in names:
+        a = tensors.get(f"base_model.model.{name}.lora_A.weight")
+        b = tensors.get(f"base_model.model.{name}.lora_B.weight")
+        if a is None or b is None:
+            raise Refused(f"patch target {name!r} does not have both LoRA factors")
         linear = modules.get(name)
         if not isinstance(linear, torch.nn.Linear):
             raise Refused(f"patch target {name!r} is not in this model")
+        if (b.shape[0], a.shape[1]) != linear.weight.shape or b.shape[1] != a.shape[0]:
+            raise Refused(f"patch target {name!r} is {b.shape[0]}x{a.shape[1]} but the "
+                          f"layer is {'x'.join(map(str, linear.weight.shape))}")
         delta = (b.to(a.dtype) @ a).to(linear.weight.dtype)
-        with torch.no_grad():
+        if not delta.isfinite().all():
+            raise Refused(f"the delta for {name!r} is not finite")
+        deltas.append((linear, delta))
+    with torch.no_grad():
+        for linear, delta in deltas:
             linear.weight.add_(delta)
-        touched.append(name)
-    return sorted(touched)
+    return names
+
+
+def patch_digest(patch: Mapping) -> str:
+    """A short content hash of the adapter's weights; the same before and
+    after ``save_lora_patch`` / ``load_lora_patch``."""
+    digest = hashlib.sha256()
+    for key, value in sorted(patch["tensors"].items()):
+        digest.update(key.encode())
+        digest.update(value.detach().cpu().to(torch.float16).contiguous().numpy().tobytes())
+    return digest.hexdigest()[:16]
 
 
 # ---------------------------------------------------------------------------
 # GDN dt_bias sweeps
 
 
+def _is_dt_bias(name: str) -> bool:
+    return (name.endswith("dt_bias") or name.endswith(".dt.bias")
+            or ("ssm_dt" in name and name.endswith(".bias")))
+
+
 def gdn_dt_params(model: torch.nn.Module) -> list[str]:
     """Every decay-bias parameter: names ending ``dt_bias`` or carrying an
     ``ssm_dt``/``dt`` bias inside a GDN/linear-attention block."""
-    names = []
-    for name, _param in model.named_parameters():
-        if (name.endswith("dt_bias") or name.endswith(".dt.bias")
-                or ("ssm_dt" in name and name.endswith(".bias"))):
-            names.append(name)
+    names = [name for name, _param in model.named_parameters() if _is_dt_bias(name)]
     if not names:
         raise Refused("no GDN dt_bias parameter found: this sweep is for "
                       "gated-delta-net blocks, and this model exposes none")
@@ -407,9 +453,18 @@ def monotonic_effort_gate(quality: Sequence[float], chosen: int,
 
 def judge_dt_curve(curve: Sequence[Mapping[str, float]]) -> tuple[int, dict]:
     """(chosen index, monotonic gate) of a sweep curve. Best recall wins; a
-    tie goes to the smallest offset, so a flat curve chooses no edit."""
+    tie goes to the smallest offset, so a flat curve chooses no edit.
+
+    The gate reads the bounds and the rise from the row order, so the rows must
+    run from the lowest offset to the highest, with 0 (no edit) among them."""
+    if any("recall" not in row for row in curve):
+        raise Refused("every point of a sweep needs a 'recall' score")
+    offsets = [row["offset"] for row in curve]
+    if 0.0 not in offsets or not all(a < b for a, b in zip(offsets, offsets[1:])):
+        raise Refused(f"a sweep curve runs from its lowest offset to its highest "
+                      f"through 0, got {offsets}")
     recall = [row["recall"] for row in curve]
-    effort = [abs(row["offset"]) for row in curve]
+    effort = [abs(offset) for offset in offsets]
     chosen = max(range(len(curve)), key=lambda i: (recall[i], -effort[i]))
     return chosen, monotonic_effort_gate(recall, chosen, effort)
 
@@ -442,7 +497,9 @@ def gdn_dt_sweep(
         with torch.no_grad():
             for n in names:
                 named[n].copy_(original[n] + offset)
-        curve.append({"offset": offset, **dict(score_fn(work, offset))})
+        curve.append({**dict(score_fn(work, offset)), "offset": offset})
+        if "recall" not in curve[-1]:
+            raise Refused("score_fn must return a 'recall' score")
     chosen, gate = judge_dt_curve(curve)
     return {
         "schema": "wsp-dt-sweep/1",
@@ -459,16 +516,22 @@ def gdn_dt_sweep(
 
 
 def apply_dt_patch(model: torch.nn.Module, patch: Mapping) -> list[str]:
-    """Apply the exported JSON config patch to a live model (loader-time)."""
+    """Apply the exported JSON config patch to a live model (loader-time).
+    Every entry is checked before the first one lands: a refusal leaves the
+    model as is."""
     named = dict(model.named_parameters())
-    touched = []
-    for name, offset in patch["per_param_offsets"].items():
+    offsets = {name: float(offset) for name, offset in patch["per_param_offsets"].items()}
+    for name, offset in offsets.items():
         if name not in named:
             raise Refused(f"dt patch names {name!r}, which this model does not have")
-        with torch.no_grad():
-            named[name].add_(float(offset))
-        touched.append(name)
-    return sorted(touched)
+        if not _is_dt_bias(name):
+            raise Refused(f"dt patch names {name!r}, which is not a dt_bias parameter")
+        if not math.isfinite(offset):
+            raise Refused(f"dt patch offset for {name!r} is not finite")
+    with torch.no_grad():
+        for name, offset in offsets.items():
+            named[name].add_(offset)
+    return sorted(offsets)
 
 
 # ---------------------------------------------------------------------------
@@ -580,6 +643,7 @@ def delta_norm(patch: Mapping) -> float:
         for key, a in patch["tensors"].items() if key.endswith("lora_A.weight")))
 
 
+@_keeps_training_mode
 def run_gates(
     model: torch.nn.Module,
     *,
@@ -625,6 +689,9 @@ def run_gates(
                           "on its own sweep curve")
         if offset == 0.0:
             raise Refused("run_gates needs something to gate: the sweep chose offset 0")
+        if set(dt_patch["per_param_offsets"]) != set(gdn_dt_params(model)):
+            raise Refused("the dt patch does not name every parameter its sweep moved, "
+                          "so its curve does not describe it")
 
     work = copy.deepcopy(model)
     touched = []
@@ -647,7 +714,8 @@ def run_gates(
         tasks = build_closed_slice(len(slice_tasks), min_context=slice_tasks[0]["ctx_len"],
                                    seed=HOLDOUT_SEED_BASE + seed)
         placebo_patch = build_lora_patch(model, placebo_directions(directions, seed),
-                                         scale=patch["scale"], targets=_patch_targets(patch))
+                                         scale=patch["scale"], targets=_patch_targets(patch),
+                                         budget_bytes=patch["budget_bytes"])
         placebo_model = copy.deepcopy(model)
         apply_lora_patch(placebo_model, placebo_patch)
         return {
@@ -672,6 +740,11 @@ def run_gates(
     }
     return {
         "schema": "wsp-gate-report/1",
+        "model_digest": model_digest(model),
+        "adapter_digest": patch_digest(patch) if patch is not None else None,
+        "directions_model_digest": (directions.provenance.get("model_digest")
+                                    if directions is not None else None),
+        "dt_offsets": dict(dt_patch["per_param_offsets"]) if dt_patch is not None else None,
         "touched": sorted(set(touched)),
         "directions_digest": directions.digest() if directions is not None else None,
         "gates": gates,

@@ -107,6 +107,34 @@ def test_regression_gate_rejects_per_key_set_mismatch():
     assert rec["regressions"][0]["reason"] == "key_set_mismatch"
 
 
+@pytest.mark.parametrize("value", ["false", "true", float("nan"), -1, 2, None])
+@pytest.mark.parametrize("side", ["baseline", "candidate"])
+def test_regression_gate_refuses_a_hit_that_is_not_true_or_false(side, value):
+    """A receipt that says "false" in quotes used to count as a recalled key."""
+    fix = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(15), ctx_len=512)
+    good = lrg.eval_fixture_with_lookup(fix, lrg.perfect_table_from_fixture(fix), seed=15)
+    bad = {**good, "per_key": {**good["per_key"], "k2": value}}
+    pair = {"baseline": good, "candidate": good, side: bad}
+    rec = lrg.recall_regression_gate(**pair)
+    assert rec["ok"] is False and rec[f"{side}_hits"] == 3
+    assert {"key": "k2", "reason": "not_true_or_false", "receipt": side} in rec["regressions"]
+
+
+def test_regression_gate_accepts_zero_and_one():
+    fix = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(16), ctx_len=512)
+    good = lrg.eval_fixture_with_lookup(fix, lrg.perfect_table_from_fixture(fix), seed=16)
+    ones = {**good, "per_key": dict.fromkeys(good["per_key"], 1)}
+    assert lrg.recall_regression_gate(good, ones)["ok"] is True
+    zero = {**ones, "per_key": {**ones["per_key"], "k0": 0}}
+    assert lrg.recall_regression_gate(good, zero)["regressions"] == [{"key": "k0", "reason": "regressed"}]
+
+
+@pytest.mark.parametrize("ids", [{"vocab_hi": 211}, {"key_base": 218}, {"value_base": 212}, {"value_base": 150}])
+def test_fixture_refuses_overlapping_ids(ids):
+    with pytest.raises(ValueError, match="must not overlap"):
+        lrg.build_multi_needle_ntk4k_fixture(ctx_len=512, **ids)
+
+
 def test_cli_demo_json():
     proc = subprocess.run(
         [sys.executable, str(ROOT / "scripts" / "loopres_recall_gate.py"), "demo"],

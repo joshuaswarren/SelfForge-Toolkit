@@ -373,6 +373,45 @@ def test_endpoint_swapper_refuses_a_missing_or_ambiguous_name(stub_url, name):
     assert log == []
 
 
+def test_endpoint_swapper_detaches_what_the_server_started_with(stub_url):
+    """llama-server starts with every --lora active, so "no adapter" must be asked for."""
+    url, log = stub_url
+    swapper = rlt.EndpointSwapper(url)
+    swapper.attach("coder", None)
+    swapper.attach("coder", None)
+    assert log == [("swap", [])]
+
+
+def test_endpoint_swapper_asks_again_after_a_failed_swap(stub_url):
+    """The server may have switched before it failed: going back must be a real swap."""
+    url, log = stub_url
+    swapper = rlt.EndpointSwapper(url)
+    swapper.attach("coder", "c-lora")
+    with pytest.raises(rlt.Refused, match="failed"):
+        swapper.attach("planner", "boom")
+    swapper.attach("coder", "c-lora")
+    assert log[-1] == ("swap", [{"id": ADAPTERS.index("c-lora"), "scale": 1.0}])
+
+
+@pytest.mark.parametrize("listed", [{}, {"error": "loading"}, ["c-lora"], [{"id": 0}], [{"path": "/c-lora.gguf"}]])
+def test_endpoint_swapper_refuses_a_malformed_adapter_list(monkeypatch, listed):
+    swapper = rlt.EndpointSwapper("http://127.0.0.1:9")
+    monkeypatch.setattr(swapper, "_call", lambda method, payload=None: listed)
+    with pytest.raises(rlt.Refused, match="did not list its adapters"):
+        swapper.attach("coder", "c-lora")
+
+
+@pytest.mark.parametrize("answer", [{"error": {"message": "context overflow"}}, {"choices": []}, {"choices": [{}]}, []])
+def test_run_team_refuses_a_completion_without_an_answer(stub_url, monkeypatch, answer):
+    """It used to be recorded as an empty answer from that adapter."""
+    url, _ = stub_url
+    reply = StubHandler._reply
+    monkeypatch.setattr(StubHandler, "_reply", lambda self, body: reply(
+        self, answer if self.path == "/v1/chat/completions" else body))
+    with pytest.raises(rlt.Refused, match="has no answer"):
+        rlt.run_team(url, {}, corpus(), generalist="one-lora")
+
+
 # ------------------------------------------------------------- team runs --
 def test_run_team_swaps_per_role_and_records_provenance(stub_url):
     url, log = stub_url

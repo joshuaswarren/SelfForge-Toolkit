@@ -15,7 +15,8 @@ never as modified base weights:
    directions captured at the looped block:
    - the **closing direction**: mean block-output difference between the
      final loop and the first loop (what consolidating adds);
-   - the **loop direction**: the mean per-loop residual increment.
+   - the **loop direction**: the mean per-loop residual increment, i.e. how far
+     one pass moves the residual stream on average.
    The injection is first-order: for a Linear `L` and a block-width
    direction `d`, the delta is `scale * outer(L.weight @ d, d/|d|)` when the
    layer reads block-width activations, symmetrically when it writes them.
@@ -60,6 +61,14 @@ not from the verdict stored in the patch.
 `placebo_delta_ratio` in the report is the size of the placebo's weight delta
 over the edit's. The placebo matches the norm of the direction, not of the
 delta, so a ratio far below 1 means the placebo barely changed the model.
+
+The report names what it judged: `model_digest` for the model, `adapter_digest`
+for the LoRA weights (the same before and after saving), `dt_offsets` for the
+sweep, and `directions_model_digest` for the model the directions came from.
+If that one differs from `model_digest`, the directions were reused.
+
+A patch is checked in full before it changes any weight, so a refused patch
+leaves the model as it was.
 
 ## Checking the gates
 

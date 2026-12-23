@@ -120,8 +120,11 @@ def group_advantages(rewards, eps: float = 1e-6):
     on them."""
     import torch
     r = torch.as_tensor(rewards, dtype=torch.float32)
+    if not torch.isfinite(r).all():
+        raise ValueError("rewards must be finite")
     std = r.std(dim=-1, unbiased=False, keepdim=True)
-    flat = std.squeeze(-1) <= eps
+    # Equal rewards above about 10 can miss eps: their float32 mean is rounded.
+    flat = (std.squeeze(-1) <= eps) | (r.amax(-1) == r.amin(-1))
     adv = (r - r.mean(dim=-1, keepdim=True)) / (std + eps)
     adv = torch.where(flat.unsqueeze(-1), torch.zeros_like(adv), adv)
     return adv, flat

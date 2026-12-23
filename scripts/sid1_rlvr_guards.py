@@ -87,9 +87,12 @@ def dr_grpo_advantages(rewards, eps: float = 1e-6):
     r = torch.as_tensor(rewards, dtype=torch.float32)
     if r.dim() == 0:
         r = r.view(1, 1)
+    if not torch.isfinite(r).all():
+        raise ValueError("rewards must be finite")
     mean = r.mean(dim=-1, keepdim=True)
     std = r.std(dim=-1, unbiased=False)
-    flat = std.squeeze(-1) <= eps
+    # Equal rewards above about 10 can miss eps: their float32 mean is rounded.
+    flat = (std <= eps) | (r.amax(-1) == r.amin(-1))
     adv = r - mean
     adv = torch.where(flat.unsqueeze(-1), torch.zeros_like(adv), adv)
     return adv, flat

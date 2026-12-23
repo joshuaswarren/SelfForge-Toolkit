@@ -155,6 +155,11 @@ not a weight difference (see Limits).
   embedding table would not get the gradient the paper's shortcut gives it.
 - The model must be called with `input_ids`. A call with `inputs_embeds` is
   refused, because there is no token embedding to normalize.
+- Call the model you attached to. A call that enters below it, such as
+  `model.model(input_ids)`, still gets its own embedding: the next lookup
+  after the last layer has finished starts a new forward. The same call with
+  `inputs_embeds` is not detected and reuses the previous forward's embedding
+  when the shapes match.
 - With gradient checkpointing on, the backward has to run before the next
   forward, as it does in `gen81_train.fit`: a checkpointed layer replays its
   shortcut from the embedding of the latest forward.

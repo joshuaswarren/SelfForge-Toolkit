@@ -544,6 +544,74 @@ def test_only_the_first_embedding_lookup_of_a_forward_is_the_token_embedding():
             handle.remove()
 
 
+class Nested(torch.nn.Module):
+    """A decoder inside an outer model, the way transformers nests ``model.model``."""
+
+    def __init__(self, **kwargs):
+        super().__init__()
+        self.model = LoopedLM(**kwargs)
+        self.config = self.model.config
+
+    def get_input_embeddings(self):
+        return self.model.embed_tokens
+
+    def forward(self, input_ids=None, **kwargs):
+        return self.model(input_ids=input_ids, **kwargs)
+
+
+@pytest.mark.parametrize("coda", [1, 0])
+def test_a_call_below_the_attached_module_reads_its_own_embedding(coda):
+    """``outer.model(ids)`` never fires the reset hook on ``outer``. With the
+    same prompt shape it used to add the previous prompt's embedding."""
+    outer = Nested(coda=coda).double()
+    ids = ids_for(outer.model)
+    other = torch.flip(ids, dims=(1,))
+    assert not torch.equal(ids, other)
+    esc = es.attach(outer).double()
+    randomize(esc)
+    with torch.no_grad():
+        expected = {name: outer(input_ids=tokens).logits for name, tokens in (("ids", ids), ("other", other))}
+        assert not torch.allclose(expected["ids"], expected["other"])
+        outer(input_ids=ids)
+        assert torch.equal(outer.model(input_ids=other).logits, expected["other"])
+        assert torch.equal(outer.model(input_ids=ids).logits, expected["ids"])
+        assert torch.equal(outer(input_ids=other).logits, expected["other"])
+        with esc.disabled():
+            bare = outer.model(input_ids=ids).logits
+        assert torch.equal(outer.model(input_ids=other).logits, expected["other"])
+    esc.remove()
+    with torch.no_grad():
+        assert torch.equal(outer.model(input_ids=ids).logits, bare)
+
+
+def test_a_lookup_between_the_cycles_of_a_looped_last_layer_is_still_not_the_token_embedding():
+    """The forward is over when the last layer has run once per cycle, not when it first runs."""
+    model = LoopedLM(coda=0).double()
+    ids = ids_for(model)
+    esc = es.attach(model).double()
+    assert esc.plan.invocations[-1] == 2
+    randomize(esc)
+    def second_lookup(_module, _args, _output):
+        model.embed_tokens(torch.flip(ids, dims=(1,)))
+
+    with torch.no_grad():
+        expected = model(input_ids=ids).logits
+        handle = model.layers[-1].register_forward_hook(second_lookup)
+        try:
+            assert torch.equal(model(input_ids=ids).logits, expected)
+        finally:
+            handle.remove()
+
+
+def test_diagnose_claims_no_identity_it_did_not_check():
+    model = LoopedLM()
+    esc = es.attach(model)
+    receipt = es.diagnose(model, esc, examples_for(model), loss_fn, identity_examples=0)
+    assert receipt["zero_init"] is True and receipt["identity"] is None
+    assert es.diagnose(model, esc, examples_for(model), loss_fn, identity_examples=1)["identity"] == {
+        "examples": 1, "equal": True}
+
+
 # ---- save and load --------------------------------------------------------------------------
 
 def test_save_and_load_round_trip(tmp_path):

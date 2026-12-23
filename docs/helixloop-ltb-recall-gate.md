@@ -11,6 +11,11 @@ LoopRes and LT2 eval loops.
   so `out == loop_out` before training (`out = loop_out + proj([prev, out]) * delta`).
 - `HelixLoopedLayer` — wraps `lt2.TransformerBlock` with a gate after each loop.
 - `HelixLoopedTransformerHybrid` — stem/head hybrid matching `lt2.py`.
+- `GlmLoopDampGate` — GLM-5.4's per-cycle scalar gate over a parameterless
+  RMSNorm; `HelixLoopedLayer(..., damp_cycles=K)` blends `1/K` of each cycle in.
+- `two_bank_view` + `LoopBank`/`WindowBank` — GLM-5.4's two-bank single softmax:
+  cycle 0's full KV as the global bank, each cycle's own last `window` rows
+  (`HelixLoopedLayer(..., window=128)`).
 
 ## 4-key Multi-Needle / NTK-4k regression gate
 

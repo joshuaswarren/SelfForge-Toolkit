@@ -206,3 +206,69 @@ def test_cli_reads_the_model_config(tmp_path):
                             "--loop-config", str(tmp_path / "config.json"),
                             "--plan-json", str(out)]) == 0
     assert len(json.loads(out.read_text())["loop_protected"]) == 24
+
+
+# ------------------------------------------------------------------ glm_loop
+
+GLM = {"model_type": "glm_loop", "text_config": {
+    "model_type": "glm_loop_text", "num_hidden_layers": 78,
+    "loop_prelude_layers": 26, "loop_layers": 28, "loop_cycles": 2,
+    "loop_coda_layers": 24}}
+GLM_LAYOUT = lq.LoopLayout.from_config(GLM)
+
+
+def test_glm_loop_config_names_the_regions():
+    assert GLM_LAYOUT.input_layers == 26 and GLM_LAYOUT.recurrent_layers == 28
+    assert GLM_LAYOUT.output_layers == 24 and GLM_LAYOUT.loops == 2
+    assert GLM_LAYOUT.block("model.language_model.layers.25.input_layernorm.weight") == "input"
+    assert GLM_LAYOUT.block("model.language_model.layers.26.input_layernorm.weight") == "recurrent"
+    assert GLM_LAYOUT.block("model.language_model.layers.53.mlp.experts.0.down_proj.weight") == "recurrent"
+    assert GLM_LAYOUT.block("model.language_model.layers.54.input_layernorm.weight") == "output"
+
+
+@pytest.mark.parametrize("config", [
+    {"model_type": "glm_loop", "text_config": {k: v for k, v in GLM["text_config"].items() if k != "loop_cycles"}},
+    {"model_type": "glm_loop", "text_config": {**GLM["text_config"], "loop_cycles": 0}},
+    {"model_type": "glm_loop", "text_config": {**GLM["text_config"], "num_hidden_layers": 77}},
+    {"model_type": "glm_loop", "text_config": {k: v for k, v in GLM["text_config"].items() if k != "loop_layers"}},
+])
+def test_glm_loop_config_is_validated(config):
+    with pytest.raises(ValueError):
+        lq.LoopLayout.from_config(config)
+
+
+def test_gate_names_with_digits_are_control():
+    # zai-org/GLM-5.4 model.safetensors.index.json; loop_[a-z_]+ missed these
+    for name in ("loop_region_gate_1_0.weight", "loop_region_gate_1_1.bias",
+                 "model.language_model.loop_damp_gates.0.weight"):
+        assert lq.protection(name, GLM_LAYOUT) == "control"
+
+
+def test_indexer_norm_and_router_bias_are_control():
+    steer = [
+        "model.language_model.layers.30.self_attn.indexer.k_norm.weight",
+        "model.language_model.layers.30.self_attn.indexer.k_norm.bias",
+        "model.language_model.layers.30.self_attn.indexer.weights_proj.weight",
+        "model.language_model.layers.30.mlp.gate.e_score_correction_bias",
+        "model.language_model.layers.30.mlp.gate.weight",
+        "model.language_model.layers.0.mlp.gate.e_score_correction_bias",  # prelude too
+    ]
+    for name in steer:
+        assert lq.protection(name, GLM_LAYOUT) == "control", name
+    # the experts' own projections stay with the planner
+    assert lq.protection("model.language_model.layers.30.mlp.experts.0.gate_proj.weight", GLM_LAYOUT) is None
+    assert lq.protection("model.language_model.layers.30.mlp.shared_experts.gate_proj.weight", GLM_LAYOUT) is None
+
+
+def test_control_counts_leave_the_depth_comparison():
+    data = {f"model.language_model.layers.{i}.self_attn.q_a_proj.weight": 2.0 * 1000
+            for i in range(26, 54)}
+    data.update({f"model.language_model.layers.{i}.self_attn.q_a_proj.weight": 1000.0
+                 for i in (*range(26), *range(54, 78))})
+    data["model.language_model.layers.30.mlp.gate.e_score_correction_bias"] = 5.0
+    data["loop_region_gate_1_0.weight"] = 6.0
+    assert lq.imatrix_problems(data, GLM_LAYOUT) == []
+
+
+def test_dory_layout_still_works():
+    assert lq.LoopLayout.from_config(DORY).block("blk.20.attn_q.weight") == "recurrent"

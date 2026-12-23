@@ -329,18 +329,44 @@ class DFlash2TrainRecipe:
     kv_bridge_tap_layer_ids: list[int] | None = None
     # FuseSpec (Workbook #328): its two-round TV+CE loss replaces D-PACE CE.
     fusespec: fusespec_lib.FuseSpecOptions | None = None
+    # Looped verifier (model_type glm_loop_text): taps are execution slots, not
+    # physical layers. GLM-5.4 runs 26 + 2*28 = 82 slots before its coda, so its
+    # post-loop taps run 82..106 (Inferact/GLM-5.4-DFlash2, vllm #77269).
+    loop_prelude_layers: int | None = None
+    loop_layers: int | None = None
+    loop_cycles: int | None = None
+    loop_coda_layers: int | None = None
     seed: int = 42
     schema: str = SCHEMA
 
     def resolved_tap_layers(self) -> list[int]:
-        return resolve_tap_layer_ids(
-            self.tap_layer_ids,
-            self.verifier_num_hidden_layers,
-            include_last_layer=self.include_last_layer,
-        )
+        effective = self.effective_layers
+        if effective is None:
+            return resolve_tap_layer_ids(
+                self.tap_layer_ids,
+                self.verifier_num_hidden_layers,
+                include_last_layer=self.include_last_layer,
+            )
+        if not self.tap_layer_ids:
+            raise ValueError(
+                "a looped verifier needs explicit tap_layer_ids as execution slots; "
+                f"for GLM-5.4: {glm_loop_taps(effective, self.loop_coda_layers)}"
+            )
+        taps = sorted(set(self.tap_layer_ids))
+        last = effective + self.loop_coda_layers
+        if not (effective <= taps[0] and taps[-1] <= last):
+            raise ValueError(
+                f"looped taps must run from the coda's first slot {effective} to the "
+                f"last pre-norm residual {last}, got {taps}"
+            )
+        return taps
 
     def resolved_kv_bridge_tap_layers(self) -> list[int]:
         if self.kv_bridge_tap_layer_ids is None:
+            if self.effective_layers is not None:
+                raise ValueError(
+                    "kv_bridge on a looped verifier needs explicit kv_bridge_tap_layer_ids: a "
+                    "bridge reads a stored layer, and the draft's taps are execution slots")
             return self.resolved_tap_layers()
         return resolve_tap_layer_ids(
             self.kv_bridge_tap_layer_ids,
@@ -350,6 +376,26 @@ class DFlash2TrainRecipe:
     def block_layout(self) -> dict[str, int]:
         """Slot layout for ``fusespec_components``: each row block starts with its anchor."""
         return {"positions_per_block": self.block_size, "anchor_slots": 1}
+
+    @property
+    def effective_layers(self) -> int | None:
+        """Execution slots before the coda, or None when the verifier is not looped."""
+        regions = (self.loop_prelude_layers, self.loop_layers, self.loop_cycles, self.loop_coda_layers)
+        if all(r is None for r in regions):
+            return None
+        if any(r is None for r in regions):
+            raise ValueError("set all four loop_* regions, or none of them")
+        for name, r in zip(("loop_prelude_layers", "loop_layers", "loop_cycles", "loop_coda_layers"), regions):
+            if not 1 <= r:
+                raise ValueError(f"{name} must be >= 1, got {r}")
+        shared = self.loop_prelude_layers + self.loop_layers + self.loop_coda_layers
+        if self.verifier_num_hidden_layers != shared:
+            raise ValueError(
+                f"loop regions (prelude {self.loop_prelude_layers} + loop "
+                f"{self.loop_layers} + coda {self.loop_coda_layers}) add up to {shared}, "
+                f"but verifier_num_hidden_layers is {self.verifier_num_hidden_layers}"
+            )
+        return self.loop_prelude_layers + self.loop_cycles * self.loop_layers
 
     def validate(self) -> None:
         if self.speculator_type != "dflash2":
@@ -571,6 +617,22 @@ def kv_bridge_tensor_names(
         for draft_layer, tap_layer in pairs
         for mod in KV_BRIDGE_MODULES
     ]
+
+
+def glm_loop_taps(effective: int, coda_layers: int, count: int = 5) -> list[int]:
+    """Post-coda tap slots for a looped verifier, first to last.
+
+    Slot ``effective`` is the committed loop output entering the coda; slot
+    ``effective + coda_layers`` is the residual stream before the final norm.
+    DFlash-2 drafts from five aux streams, evenly spaced between the two.
+    """
+    if coda_layers < count - 1:
+        raise ValueError(f"{count} taps need at least {count - 1} coda layers, got {coda_layers}")
+    step = coda_layers / (count - 1)
+    taps = sorted({effective + round(i * step) for i in range(count)})
+    if len(taps) != count:
+        raise ValueError(f"coda_layers {coda_layers} is too short for {count} distinct taps")
+    return taps
 
 
 def _recipe_for_target(name: str) -> DFlash2TrainRecipe:

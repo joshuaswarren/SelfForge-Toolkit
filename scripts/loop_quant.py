@@ -18,7 +18,10 @@ Share of tensors kept at 8 bits or more, by block:
     down_proj       0/6       2/10       0/7
 
 So ``protection`` covers the query and output projections inside the loop, plus
-the small tensors that steer it, and leaves the rest to the planner. See
+the small tensors that steer it, and leaves the rest to the planner. GLM-5.4
+(``model_type: glm_loop``) counts as one: its config names the regions, and its
+own quantization_config keeps the indexer norms, the router bias and the damp
+gates out of MXFP8. See
 ``docs/looped-models.md`` for how well this matches NVIDIA's choices.
 
     loop_quant.py --config config.json --imatrix model.imatrix.gguf
@@ -39,13 +42,22 @@ from typing import Any
 FLOOR_TYPE, FLOOR_UNITS = "Q8_0", 136
 
 _LAYER = re.compile(r"(?:^|\.)(?:blk|layers)\.(\d+)\.")
-# llama.cpp names first, then Hugging Face names.
+# llama.cpp names first, then Hugging Face names. Digits matter: GLM-5.4 ships
+# loop_region_gate_1_0 (zai-org/GLM-5.4, model.safetensors.index.json).
 _CONTROL = re.compile(
-    r"(?:^|\.)(?:loop_[a-z_]+|state_update|state_alpha)\."
+    r"(?:^|\.)(?:loop_[a-z0-9_]+|state_update|state_alpha)\."
     r"|\.(?:loop_conditioning|loop_conditioner|loop_seam|state_update)\.")
+# Tensors the official GLM-5.4 quantization_config keeps out of MXFP8: the DSA
+# indexer's norm and projection (``indexer.proj`` in GGUF), and the noaux_tc
+# router with its bias.
+_FP32_STEERING = re.compile(
+    r"\.indexer\.(?:k_norm|weights_proj|proj)(?:\.|$)"
+    r"|\.gate\.(?:weight|e_score_correction_bias)(?:\.|$)")
+# MLA splits the query projection in two: q_a_proj and q_b_proj. The indexer has
+# an attn_q_b of its own in GGUF, which is not the layer's query.
 _QUERY_OR_OUTPUT = re.compile(
-    r"\.(?:attn_q|attn_output|ssm_out"
-    r"|(?:mixer|self_attn|linear_attn)\.(?:q_proj|o_proj|out_proj))\.weight$")
+    r"(?<!\.indexer)\.(?:attn_q(?:_[ab])?|attn_output|ssm_out"
+    r"|(?:mixer|self_attn|linear_attn)\.(?:q_(?:[ab]_)?proj|o_proj|out_proj))\.weight$")
 
 
 @dataclass(frozen=True)
@@ -56,9 +68,13 @@ class LoopLayout:
     recurrent_layers: int
     output_layers: int
     loops: int
+    mtp_layers: int = 0  # stored after the output layers
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any]) -> LoopLayout:
+        text = config.get("text_config", config)
+        if text.get("model_type") in ("glm_loop", "glm_loop_text"):
+            return cls.from_glm_loop(text)
         values = []
         for key, least in (("n_input_layers", 0), ("n_recurrent_layers", 1),
                            ("n_output_layers", 0), ("n_recurrent_loops", 1)):
@@ -70,6 +86,25 @@ class LoopLayout:
             values.append(value)
         return cls(*values)
 
+    @classmethod
+    def from_glm_loop(cls, text: Mapping[str, Any]) -> LoopLayout:
+        """``glm_loop``: a prelude and a coda around ``cycles`` passes over the loop."""
+        regions = {}
+        for key in ("loop_prelude_layers", "loop_layers", "loop_cycles", "loop_coda_layers"):
+            value = text.get(key)
+            if type(value) is not int or value < 1:
+                raise ValueError(f"glm_loop config needs a positive integer {key}, got {value!r}")
+            regions[key] = value
+        physical = text.get("num_hidden_layers")
+        shared = regions["loop_prelude_layers"] + regions["loop_layers"] + regions["loop_coda_layers"]
+        if type(physical) is int and physical != shared:
+            raise ValueError(f"loop regions add up to {shared}, num_hidden_layers is {physical}")
+        mtp = text.get("num_nextn_predict_layers", 0)
+        if type(mtp) is not int or mtp < 0:
+            raise ValueError(f"num_nextn_predict_layers must be an integer >= 0, got {mtp!r}")
+        return cls(regions["loop_prelude_layers"], regions["loop_layers"],
+                   regions["loop_coda_layers"], regions["loop_cycles"], mtp)
+
     @property
     def recurrent(self) -> range:
         return range(self.input_layers, self.input_layers + self.recurrent_layers)
@@ -79,7 +114,7 @@ class LoopLayout:
         if match is None:
             return None
         layer = int(match[1])
-        if layer >= self.recurrent.stop + self.output_layers:
+        if layer >= self.recurrent.stop + self.output_layers + self.mtp_layers:
             raise ValueError(f"{name}: layer {layer} is outside this layout")
         return layer
 
@@ -89,12 +124,14 @@ class LoopLayout:
             return None
         if layer in self.recurrent:
             return "recurrent"
+        if layer >= self.recurrent.stop + self.output_layers:
+            return None  # an MTP layer: stored after the trunk, not run with it
         return "input" if layer < self.input_layers else "output"
 
 
 def protection(name: str, layout: LoopLayout) -> str | None:
     """``control``, ``recurrent``, or None when the planner may choose freely."""
-    if _CONTROL.search(name):
+    if _CONTROL.search(name) or _FP32_STEERING.search(name):
         return "control"
     if layout.block(name) == "recurrent" and _QUERY_OR_OUTPUT.search(name):
         return "recurrent"
@@ -125,8 +162,11 @@ def imatrix_problems(counts: Mapping[str, float], layout: LoopLayout, *,
     """
     expected = layout.loops if passes is None else passes
     # Experts see only the tokens routed to them, and control tensors do not run
-    # once per token, so neither can be compared.
-    usable = {n: c for n, c in counts.items() if "_exps" not in n and not _CONTROL.search(n)}
+    # once per token, so neither can be compared. GLM-5.4's indexer runs in the
+    # first cycle only: later cycles reuse the tokens it picked.
+    usable = {n: c for n, c in counts.items()
+              if "_exps" not in n and ".indexer." not in n
+              and protection(n, layout) != "control"}
     outside = [c for n, c in usable.items() if layout.block(n) in ("input", "output")]
     inside = {n: c for n, c in usable.items() if layout.block(n) == "recurrent"}
     problems = []

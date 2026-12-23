@@ -503,6 +503,11 @@ def test_verify_reads_the_manifest_back_and_names_every_changed_file(tmp_path, c
     ('{"schema": "role-adap', "cannot be read"),
     ('["role-adapters/1"]', "not a role-adapters/1 manifest"),
     ('{"schema": "role-score/1", "adapters": {}}', "not a role-adapters/1 manifest"),
+    ('{"schema": "role-adapters/1"}', "not a role-adapters/1 manifest"),
+    ('{"schema": "role-adapters/1", "adapters": ["triage"]}', "not a role-adapters/1 manifest"),
+    ('{"schema": "role-adapters/1", "adapters": {"triage": "x"}}', "not a role-adapters/1 manifest"),
+    ('{"schema": "role-adapters/1", "adapters": {"triage": {"path": "x", "files": ["w.safetensors"]}}}', "not a role-adapters/1 manifest"),
+    ('{"schema": "role-adapters/1", "adapters": {"triage": {"files": {"w.safetensors": "0"}}}}', "not a role-adapters/1 manifest"),
     ('{"schema": "role-adapters/1", "adapters": {}}', "lists no adapters"),
     ('{"schema": "role-adapters/1", "adapters": {"triage": {"path": "x", "files": {}}}}', "no hash for its weights"),
 ])

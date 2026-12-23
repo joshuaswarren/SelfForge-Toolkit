@@ -584,25 +584,29 @@ def verify(path: str | Path) -> str:
     """Compare each adapter file with its hash in the manifest. The same bytes still pass every check manifest() made."""
     try:
         made = json.loads(Path(path).read_text())
+        schema = made["schema"]
+        listed = {role: {Path(a["path"]) / name: recorded for name, recorded in a["files"].items()}
+                  for role, a in made["adapters"].items()}
     except (OSError, ValueError) as why:
         raise Refused(f"{path} cannot be read: {why}") from why
-    if not isinstance(made, dict) or made.get("schema") != MANIFEST_SCHEMA:
+    except (KeyError, TypeError, AttributeError):
+        schema, listed = None, {}
+    if schema != MANIFEST_SCHEMA:
         raise Refused(f"{path} is not a {MANIFEST_SCHEMA} manifest")
-    if not made["adapters"]:
+    if not listed:
         raise Refused(f"{path} lists no adapters")
     bad = []
-    for role, adapter in made["adapters"].items():
-        if not any(name.endswith(".safetensors") for name in adapter["files"]):
+    for role, files in listed.items():
+        if not any(file.suffix == ".safetensors" for file in files):
             bad.append(f"{role}: the manifest has no hash for its weights")
-        for name, recorded in adapter["files"].items():
-            file = Path(adapter["path"]) / name
+        for file, recorded in files.items():
             if not file.is_file():
                 bad.append(f"{role}: {file} is missing")
             elif sha256(file) != recorded:
                 bad.append(f"{role}: {file} has changed")
     if bad:
         raise Refused("; ".join(bad))
-    return f"{len(made['adapters'])} adapters match {path}"
+    return f"{len(listed)} adapters match {path}"
 
 
 # ---- command line -------------------------------------------------------------------------------

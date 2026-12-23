@@ -50,12 +50,23 @@ def validate(cfg: dict) -> None:
     # Weights average 1 over the step's tokens, so a cap below 1 would only shrink the loss.
     if type(cap) not in (int, float) or not math.isfinite(cap) or cap < 1:
         raise ValueError("Qwen4 needs a finite effort_weight_cap of at least 1")
+    lr = cfg.get("lr")
+    if type(lr) not in (int, float) or not 0 < lr < math.inf:
+        raise ValueError(f"Qwen4 needs a positive lr, got {lr!r} (YAML reads 2e-5 as text: write 2.0e-5)")
     for mode in MODES:
         budgets = cfg[mode]["budgets"]
         if set(budgets) != set(EFFORTS) or any(
             len(pair) != 2 or any(type(n) is not int or n <= 0 for n in pair) for pair in budgets.values()
         ):
             raise ValueError(f"{mode} needs positive token and tool budgets for {EFFORTS}")
+        pairs = [budgets[effort] for effort in EFFORTS]
+        if any(tools >= tokens for tokens, tools in pairs) or any(
+            small > large for lower, higher in zip(pairs, pairs[1:]) for small, large in zip(lower, higher)
+        ):
+            raise ValueError(f"{mode} budgets are [tokens, tool calls] and must not fall from low to xhigh")
+        steps = cfg[mode].get("steps")
+        if type(steps) is not int or steps < 1:
+            raise ValueError(f"{mode} needs steps, a whole number of at least 1")
 
 
 def targets(config: dict) -> tuple[str, ...]:

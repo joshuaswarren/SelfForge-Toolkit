@@ -71,7 +71,9 @@ rollout: the alternative was a finite loss with NaN gradients. Values under the 
 
 ### Choose the checkpoint
 
-Save a checkpoint every 10 steps. Run the last few and the base model on held-out benchmarks at all
+Do not take the last step by default. A group where every rollout passes still rewards the shorter
+ones, and a group where every rollout fails has no gradient, so a long run can get shorter than its
+hard tasks allow. Save a checkpoint every 10 steps. Run the last few and the base model on held-out benchmarks at all
 three efforts, three attempts per task. Write one JSON line per attempt; the script's docstring shows the fields.
 
 ```sh

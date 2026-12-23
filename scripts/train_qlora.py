@@ -76,6 +76,23 @@ def to_sft(rows: list[dict], tokenizer, delight: bool = False) -> list[dict]:
     return out
 
 
+def answer_only(rows: list[dict], tokenizer, seq_len: int) -> list[dict]:
+    """Prompt/completion rows: TRL puts loss on the completion only, here the
+    final assistant turn. A row over seq_len is refused, because truncation
+    cuts the end, which is the answer."""
+    out = []
+    for n, r in enumerate(rows):
+        msgs = r["messages"]
+        if msgs[-1]["role"] != "assistant":
+            raise SystemExit(f"row {n}: --answer-only needs a final assistant turn")
+        size = len(tokenizer(tokenizer.apply_chat_template(
+            msgs, tokenize=False, add_generation_prompt=False))["input_ids"])
+        if size > seq_len:
+            raise SystemExit(f"row {n}: {size} tokens, over --seq-len {seq_len}")
+        out.append({"prompt": msgs[:-1], "completion": msgs[-1:]})
+    return out
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
@@ -89,6 +106,9 @@ def main() -> int:
     ap.add_argument("--merge", action="store_true",
                     help="also write a merged BF16 checkpoint under OUT/merged")
     ap.add_argument("--seed", type=int, default=10815)
+    ap.add_argument("--answer-only", action="store_true",
+                    help="loss on the final assistant turn only; refuses a "
+                    "row longer than --seq-len")
     # Overfit guard (scripts/sft_overfit_guard.py): Gen-5 run 5 hit 97%
     # token accuracy on a zero-replay corpus and forgot general coding —
     # canary 13/50, OptBench 0/240. --no-overfit-guard restores run-5
@@ -112,6 +132,8 @@ def main() -> int:
     args = ap.parse_args()
     if args.opd and not args.opd_teacher_packets:
         ap.error("--opd requires --opd-teacher-packets (pre-transported .sfopd hidden states)")
+    if args.answer_only and (args.opd or args.delight_gate):
+        ap.error("--answer-only is plain SFT; it does not combine with --opd or --delight-gate")
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -282,6 +304,8 @@ def main() -> int:
             )
         else:
             data = Dataset.from_list(feats)
+    elif args.answer_only:
+        data = Dataset.from_list(answer_only(rows, tok, args.seq_len))
     else:
         data = Dataset.from_list(to_sft(rows, tok))
     if not len(data):

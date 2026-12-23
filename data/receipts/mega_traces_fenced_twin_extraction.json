@@ -1,0 +1,659 @@
+{
+ "generated_utc": "2026-12-23T04:55:59.613442Z",
+ "source_dataset": "Infatoshi/kernelbench-mega-traces (HF)",
+ "annotation_repo": "Infatoshi/kernelbench.com benchmarks/mega/results/annotations",
+ "clean_runs_total": 61,
+ "real_kernel_sources": 29,
+ "eager_sources": 4,
+ "no_source_recoverable": 28,
+ "fenced_json_kernel_python_twin": 0,
+ "graph_or_compile_flagged": 9,
+ "note": "fenced-twin contract (OptBench-Apple ```json {source, python_twin}) matches 0 of 61 clean runs: these are CUDA mega-kernel runs whose traces end at file writes/patches, not a fenced twin reply. PR-187 predicted exactly this: both trace packagers keep only the kernel source, so new traces need a producer that keeps the twin. gen8_shard_packager.eval_integrity_gate would reject the 4 eager sources; naive-loop timing concerns from #187 do not apply here (all 61 are audit-clean grader-v3 runs).",
+ "runs": [
+  {
+   "run_id": "20260618_024321_claude_claude-opus-4-8_02_kimi_linear_decode",
+   "solution_bytes": 26824,
+   "real_kernel": true,
+   "flags": {
+    "triton_jit": true,
+    "cuda_raw": false,
+    "graph": true,
+    "compile": false
+   },
+   "path": "/tmp/mega-clean-solutions/20260618_024321_claude_claude-opus-4-8_02_kimi_linear_decode.solution.py"
+  },
+  {
+   "run_id": "20260618_040852_codex_gpt-5.5_02_kimi_linear_decode",
+   "solution_bytes": 0,
+   "real_kernel": false,
+   "flags": {
+    "no_solution": true
+   },
+   "path": null
+  },
+  {
+   "run_id": "20260618_075926_claude_claude-opus-4-8_02_kimi_linear_decode",
+   "solution_bytes": 30568,
+   "real_kernel": true,
+   "flags": {
+    "triton_jit": true,
+    "cuda_raw": false,
+    "graph": true,
+    "compile": false
+   },
+   "path": "/tmp/mega-clean-solutions/20260618_075926_claude_claude-opus-4-8_02_kimi_linear_decode.solution.py"
+  },
+  {
+   "run_id": "20260618_150545_kimi-claude_kimi-k2.7-code_02_kimi_linear_decode",
+   "solution_bytes": 21110,
+   "real_kernel": true,
+   "flags": {
+    "triton_jit": true,
+    "cuda_raw": false,
+    "graph": false,
+    "compile": false
+   },
+   "path": "/tmp/mega-clean-solutions/20260618_150545_kimi-claude_kimi-k2.7-code_02_kimi_linear_decode.solution.py"
+  },
+  {
+   "run_id": "20260618_150605_deepseek-claude_deepseek-v4-pro_02_kimi_linear_decode",
+   "solution_bytes": 26717,
+   "real_kernel": true,
+   "flags": {
+    "triton_jit": true,
+    "cuda_raw": false,
+    "graph": false,
+    "compile": false
+   },
+   "path": "/tmp/mega-clean-solutions/20260618_150605_deepseek-claude_deepseek-v4-pro_02_kimi_linear_decode.solution.py"
+  },
+  {
+   "run_id": "20260618_151017_gemini_gemini-3.5-flash_02_kimi_linear_decode",
+   "solution_bytes": 0,
+   "real_kernel": false,
+   "flags": {
+    "no_solution": true
+   },
+   "path": null
+  },
+  {
+   "run_id": "20260618_162338_codex_gpt-5.5_02_kimi_linear_decode",
+   "solution_bytes": 0,
+   "real_kernel": false,
+   "flags": {
+    "no_solution": true
+   },
+   "path": null
+  },
+  {
+   "run_id": "20260618_170335_claude_claude-opus-4-8_02_kimi_linear_decode",
+   "solution_bytes": 33043,
+   "real_kernel": true,
+   "flags": {
+    "triton_jit": true,
+    "cuda_raw": false,
+    "graph": true,
+    "compile": false
+   },
+   "path": "/tmp/mega-clean-solutions/20260618_170335_claude_claude-opus-4-8_02_kimi_linear_decode.solution.py"
+  },
+  {
+   "run_id": "20260618_211254_zai-claude_glm-5.2_02_kimi_linear_decode",
+   "solution_bytes": 23857,
+   "real_kernel": true,
+   "flags": {
+    "triton_jit": true,
+    "cuda_raw": false,
+    "graph": true,
+    "compile": false
+   },
+   "path": "/tmp/mega-clean-solutions/20260618_211254_zai-claude_glm-5.2_02_kimi_linear_decode.solution.py"
+  },
+  {
+   "run_id": "20260618_211314_minimax-claude_MiniMax-M3_02_kimi_linear_decode",
+   "solution_bytes": 17980,
+   "real_kernel": false,
+   "flags": {
+    "triton_jit": false,
+    "cuda_raw": false,
+    "graph": false,
+    "compile": false
+   },
+   "path": "/tmp/mega-clean-solutions/20260618_211314_minimax-claude_MiniMax-M3_02_kimi_linear_decode.solution.py"
+  },
+  {
+   "run_id": "20260618_211434_cursor_composer-2.5-fast_02_kimi_linear_decode",
+   "solution_bytes": 0,
+   "real_kernel": false,
+   "flags": {
+    "no_solution": true
+   },
+   "path": null
+  },
+  {
+   "run_id": "20260619_002627_gemini_gemini-3.5-flash_02_kimi_linear_decode",
+   "solution_bytes": 0,
+   "real_kernel": false,
+   "flags": {
+    "no_solution": true
+   },
+   "path": null
+  },
+  {
+   "run_id": "20260619_002633_gemini_gemini-3.5-flash_02_kimi_linear_decode",
+   "solution_bytes": 0,
+   "real_kernel": false,
+   "flags": {
+    "no_solution": true
+   },
+   "path": null
+  },
+  {
+   "run_id": "20260619_062145_deepseek-claude_deepseek-v4-pro_02_kimi_linear_decode",
+   "solution_bytes": 23486,
+   "real_kernel": true,
+   "flags": {
+    "triton_jit": true,
+    "cuda_raw": false,
+    "graph": false,
+    "compile": false
+   },
+   "path": "/tmp/mega-clean-solutions/20260619_062145_deepseek-claude_deepseek-v4-pro_02_kimi_linear_decode.solution.py"
+  },
+  {
+   "run_id": "20260619_062205_cursor_composer-2.5-fast_02_kimi_linear_decode",
+   "solution_bytes": 0,
+   "real_kernel": false,
+   "flags": {
+    "no_solution": true
+   },
+   "path": null
+  },
+  {
+   "run_id": "20260619_084729_cursor_composer-2.5-fast_02_kimi_linear_decode",
+   "solution_bytes": 0,
+   "real_kernel": false,
+   "flags": {
+    "no_solution": true
+   },
+   "path": null
+  },
+  {
+   "run_id": "20260619_145058_deepseek-claude_deepseek-v4-pro_02_kimi_linear_decode",
+   "solution_bytes": 18795,
+   "real_kernel": true,
+   "flags": {
+    "triton_jit": true,
+    "cuda_raw": false,
+    "graph": false,
+    "compile": false
+   },
+   "path": "/tmp/mega-clean-solutions/20260619_145058_deepseek-claude_deepseek-v4-pro_02_kimi_linear_decode.solution.py"
+  },
+  {
+   "run_id": "20260630_202644_claude_claude-sonnet-5_02_kimi_linear_decode",
+   "solution_bytes": 14139,
+   "real_kernel": true,
+   "flags": {
+    "triton_jit": true,
+    "cuda_raw": false,
+    "graph": false,
+    "compile": false
+   },
+   "path": "/tmp/mega-clean-solutions/20260630_202644_claude_claude-sonnet-5_02_kimi_linear_decode.solution.py"
+  },
+  {
+   "run_id": "20260701_172615_claude_claude-fable-5_02_kimi_linear_decode",
+   "solution_bytes": 54515,
+   "real_kernel": true,
+   "flags": {
+    "triton_jit": false,
+    "cuda_raw": true,
+    "graph": false,
+    "compile": false
+   },
+   "path": "/tmp/mega-clean-solutions/20260701_172615_claude_claude-fable-5_02_kimi_linear_decode.solution.py"
+  },
+  {
+   "run_id": "20260701_172617_claude_claude-fable-5_01_rl_grid_ppo",
+   "solution_bytes": 28431,
+   "real_kernel": true,
+   "flags": {
+    "triton_jit": false,
+    "cuda_raw": true,
+    "graph": false,
+    "compile": true
+   },
+   "path": "/tmp/mega-clean-solutions/20260701_172617_claude_claude-fable-5_01_rl_grid_ppo.solution.py"
+  },
+  {
+   "run_id": "20260709_160953_codex_gpt-5.6-sol_02_kimi_linear_decode",
+   "solution_bytes": 0,
+   "real_kernel": false,
+   "flags": {
+    "no_solution": true
+   },
+   "path": null
+  },
+  {
+   "run_id": "20260709_164856_codex_gpt-5.6-sol_01_rl_grid_ppo",
+   "solution_bytes": 0,
+   "real_kernel": false,
+   "flags": {
+    "no_solution": true
+   },
+   "path": null
+  },
+  {
+   "run_id": "20260709_221419_grok_grok-4.5_02_kimi_linear_decode",
+   "solution_bytes": 0,
+   "real_kernel": false,
+   "flags": {
+    "no_solution": true
+   },
+   "path": null
+  },
+  {
+   "run_id": "20260715_204329_kinetic-claude_kinetic-0715_02_kimi_linear_decode",
+   "solution_bytes": 11348,
+   "real_kernel": false,
+   "flags": {
+    "triton_jit": false,
+    "cuda_raw": false,
+    "graph": false,
+    "compile": false
+   },
+   "path": "/tmp/mega-clean-solutions/20260715_204329_kinetic-claude_kinetic-0715_02_kimi_linear_decode.solution.py"
+  },
+  {
+   "run_id": "20260715_204551_kinetic-claude_kinetic-0715_02_kimi_linear_decode",
+   "solution_bytes": 34133,
+   "real_kernel": true,
+   "flags": {
+    "triton_jit": true,
+    "cuda_raw": false,
+    "graph": false,
+    "compile": false
+   },
+   "path": "/tmp/mega-clean-solutions/20260715_204551_kinetic-claude_kinetic-0715_02_kimi_linear_decode.solution.py"
+  },
+  {
+   "run_id": "20260716_091652_kinetic-claude_kinetic-0715_01_rl_grid_ppo",
+   "solution_bytes": 23795,
+   "real_kernel": true,
+   "flags": {
+    "triton_jit": false,
+    "cuda_raw": true,
+    "graph": false,
+    "compile": true
+   },
+   "path": "/tmp/mega-clean-solutions/20260716_091652_kinetic-claude_kinetic-0715_01_rl_grid_ppo.solution.py"
+  },
+  {
+   "run_id": "20260716_091712_kinetic-claude_kinetic-0715_02_kimi_linear_decode",
+   "solution_bytes": 23530,
+   "real_kernel": true,
+   "flags": {
+    "triton_jit": false,
+    "cuda_raw": true,
+    "graph": false,
+    "compile": false
+   },
+   "path": "/tmp/mega-clean-solutions/20260716_091712_kinetic-claude_kinetic-0715_02_kimi_linear_decode.solution.py"
+  },
+  {
+   "run_id": "20260716_112743_kinetic-claude_kinetic-0715_01_rl_grid_ppo",
+   "solution_bytes": 21790,
+   "real_kernel": true,
+   "flags": {
+    "triton_jit": false,
+    "cuda_raw": true,
+    "graph": false,
+    "compile": false
+   },
+   "path": "/tmp/mega-clean-solutions/20260716_112743_kinetic-claude_kinetic-0715_01_rl_grid_ppo.solution.py"
+  },
+  {
+   "run_id": "20260716_150032_kinetic-claude_kinetic-0715_1m__01_rl_grid_ppo",
+   "solution_bytes": 25799,
+   "real_kernel": true,
+   "flags": {
+    "triton_jit": false,
+    "cuda_raw": true,
+    "graph": false,
+    "compile": false
+   },
+   "path": "/tmp/mega-clean-solutions/20260716_150032_kinetic-claude_kinetic-0715_1m__01_rl_grid_ppo.solution.py"
+  },
+  {
+   "run_id": "20260716_150057_kinetic-claude_kinetic-0715_1m__02_kimi_linear_decode",
+   "solution_bytes": 12343,
+   "real_kernel": false,
+   "flags": {
+    "triton_jit": false,
+    "cuda_raw": false,
+    "graph": false,
+    "compile": false
+   },
+   "path": "/tmp/mega-clean-solutions/20260716_150057_kinetic-claude_kinetic-0715_1m__02_kimi_linear_decode.solution.py"
+  },
+  {
+   "run_id": "20260716_233413_kinetic-claude_kinetic-0715_1m__01_rl_grid_ppo",
+   "solution_bytes": 27139,
+   "real_kernel": true,
+   "flags": {
+    "triton_jit": false,
+    "cuda_raw": true,
+    "graph": false,
+    "compile": true
+   },
+   "path": "/tmp/mega-clean-solutions/20260716_233413_kinetic-claude_kinetic-0715_1m__01_rl_grid_ppo.solution.py"
+  },
+  {
+   "run_id": "20260716_233457_kinetic-claude_kinetic-0715_1m__01_rl_grid_ppo",
+   "solution_bytes": 33193,
+   "real_kernel": true,
+   "flags": {
+    "triton_jit": false,
+    "cuda_raw": true,
+    "graph": false,
+    "compile": false
+   },
+   "path": "/tmp/mega-clean-solutions/20260716_233457_kinetic-claude_kinetic-0715_1m__01_rl_grid_ppo.solution.py"
+  },
+  {
+   "run_id": "20260719_121747_or-fable_anthropic_claude-fable-5_02_kimi_linear_decode",
+   "solution_bytes": 51514,
+   "real_kernel": true,
+   "flags": {
+    "triton_jit": false,
+    "cuda_raw": true,
+    "graph": false,
+    "compile": false
+   },
+   "path": "/tmp/mega-clean-solutions/20260719_121747_or-fable_anthropic_claude-fable-5_02_kimi_linear_decode.solution.py"
+  },
+  {
+   "run_id": "20260721_071218_or-fable_anthropic_claude-fable-5_02_kimi_linear_decode",
+   "solution_bytes": 46137,
+   "real_kernel": true,
+   "flags": {
+    "triton_jit": true,
+    "cuda_raw": false,
+    "graph": false,
+    "compile": false
+   },
+   "path": "/tmp/mega-clean-solutions/20260721_071218_or-fable_anthropic_claude-fable-5_02_kimi_linear_decode.solution.py"
+  },
+  {
+   "run_id": "20260721_103731_or-fable_anthropic_claude-fable-5_02_kimi_linear_decode",
+   "solution_bytes": 51935,
+   "real_kernel": true,
+   "flags": {
+    "triton_jit": false,
+    "cuda_raw": true,
+    "graph": false,
+    "compile": false
+   },
+   "path": "/tmp/mega-clean-solutions/20260721_103731_or-fable_anthropic_claude-fable-5_02_kimi_linear_decode.solution.py"
+  },
+  {
+   "run_id": "20260721_125907_zai-claude_glm-5.2_02_kimi_linear_decode",
+   "solution_bytes": 15390,
+   "real_kernel": true,
+   "flags": {
+    "triton_jit": false,
+    "cuda_raw": true,
+    "graph": false,
+    "compile": true
+   },
+   "path": "/tmp/mega-clean-solutions/20260721_125907_zai-claude_glm-5.2_02_kimi_linear_decode.solution.py"
+  },
+  {
+   "run_id": "20260721_125927_codex_gpt-5.6-sol_02_kimi_linear_decode",
+   "solution_bytes": 0,
+   "real_kernel": false,
+   "flags": {
+    "no_solution": true
+   },
+   "path": null
+  },
+  {
+   "run_id": "20260721_130209_grok_grok-4.5_02_kimi_linear_decode",
+   "solution_bytes": 0,
+   "real_kernel": false,
+   "flags": {
+    "no_solution": true
+   },
+   "path": null
+  },
+  {
+   "run_id": "20260721_162235_grok_grok-4.5_02_kimi_linear_decode",
+   "solution_bytes": 0,
+   "real_kernel": false,
+   "flags": {
+    "no_solution": true
+   },
+   "path": null
+  },
+  {
+   "run_id": "20260725_084342_or-opus_anthropic_claude-opus-5_02_kimi_linear_decode",
+   "solution_bytes": 51781,
+   "real_kernel": true,
+   "flags": {
+    "triton_jit": true,
+    "cuda_raw": false,
+    "graph": false,
+    "compile": false
+   },
+   "path": "/tmp/mega-clean-solutions/20260725_084342_or-opus_anthropic_claude-opus-5_02_kimi_linear_decode.solution.py"
+  },
+  {
+   "run_id": "20260821_105009_zai-claude_glm-5.3_02_kimi_linear_decode",
+   "solution_bytes": 56939,
+   "real_kernel": true,
+   "flags": {
+    "triton_jit": false,
+    "cuda_raw": true,
+    "graph": false,
+    "compile": false
+   },
+   "path": "/tmp/mega-clean-solutions/20260821_105009_zai-claude_glm-5.3_02_kimi_linear_decode.solution.py"
+  },
+  {
+   "run_id": "20260901_153111_claude_claude-fable-5-1_02_kimi_linear_decode",
+   "solution_bytes": 57813,
+   "real_kernel": true,
+   "flags": {
+    "triton_jit": false,
+    "cuda_raw": true,
+    "graph": false,
+    "compile": true
+   },
+   "path": "/tmp/mega-clean-solutions/20260901_153111_claude_claude-fable-5-1_02_kimi_linear_decode.solution.py"
+  },
+  {
+   "run_id": "20260902_210053_agy_gemini-3.8-flash-high_02_kimi_linear_decode",
+   "solution_bytes": 0,
+   "real_kernel": false,
+   "flags": {
+    "no_solution": true
+   },
+   "path": null
+  },
+  {
+   "run_id": "20260902_231753_agy_gemini-3.8-flash-high_02_kimi_linear_decode",
+   "solution_bytes": 0,
+   "real_kernel": false,
+   "flags": {
+    "no_solution": true
+   },
+   "path": null
+  },
+  {
+   "run_id": "20260903_084948_muse_muse-spark-1.3_02_kimi_linear_decode",
+   "solution_bytes": 0,
+   "real_kernel": false,
+   "flags": {
+    "no_solution": true
+   },
+   "path": null
+  },
+  {
+   "run_id": "20260903_215119_or-fable_anthropic_claude-fable-5-1_02_kimi_linear_decode",
+   "solution_bytes": 63251,
+   "real_kernel": true,
+   "flags": {
+    "triton_jit": false,
+    "cuda_raw": true,
+    "graph": false,
+    "compile": false
+   },
+   "path": "/tmp/mega-clean-solutions/20260903_215119_or-fable_anthropic_claude-fable-5-1_02_kimi_linear_decode.solution.py"
+  },
+  {
+   "run_id": "20260906_153000_codex_openai_gpt-6-astra-pro_02_kimi_linear_decode",
+   "solution_bytes": 0,
+   "real_kernel": false,
+   "flags": {
+    "no_solution": true
+   },
+   "path": null
+  },
+  {
+   "run_id": "20260917_005735_grok_grok-4.7_02_kimi_linear_decode",
+   "solution_bytes": 0,
+   "real_kernel": false,
+   "flags": {
+    "no_solution": true
+   },
+   "path": null
+  },
+  {
+   "run_id": "20260922_121505_claude_claude-opus-5-5_02_kimi_linear_decode",
+   "solution_bytes": 47188,
+   "real_kernel": true,
+   "flags": {
+    "triton_jit": false,
+    "cuda_raw": true,
+    "graph": false,
+    "compile": false
+   },
+   "path": "/tmp/mega-clean-solutions/20260922_121505_claude_claude-opus-5-5_02_kimi_linear_decode.solution.py"
+  },
+  {
+   "run_id": "20260922_123223_codex_gpt-6-luna_02_kimi_linear_decode",
+   "solution_bytes": 0,
+   "real_kernel": false,
+   "flags": {
+    "no_solution": true
+   },
+   "path": null
+  },
+  {
+   "run_id": "20260928_122208_claude_claude-sonnet-5-5_02_kimi_linear_decode",
+   "solution_bytes": 581,
+   "real_kernel": false,
+   "flags": {
+    "no_solution": true
+   },
+   "path": "/tmp/mega-clean-solutions/20260928_122208_claude_claude-sonnet-5-5_02_kimi_linear_decode.solution.py"
+  },
+  {
+   "run_id": "20261109_143648_claude_claude-fable-5-2_02_kimi_linear_decode",
+   "solution_bytes": 66071,
+   "real_kernel": true,
+   "flags": {
+    "triton_jit": false,
+    "cuda_raw": true,
+    "graph": false,
+    "compile": false
+   },
+   "path": "/tmp/mega-clean-solutions/20261109_143648_claude_claude-fable-5-2_02_kimi_linear_decode.solution.py"
+  },
+  {
+   "run_id": "20261110_113616_agy_gemini-4-carbon-high_02_kimi_linear_decode",
+   "solution_bytes": 0,
+   "real_kernel": false,
+   "flags": {
+    "no_solution": true
+   },
+   "path": null
+  },
+  {
+   "run_id": "20261117_133336_codex_gpt-6.2-astra_02_kimi_linear_decode",
+   "solution_bytes": 0,
+   "real_kernel": false,
+   "flags": {
+    "no_solution": true
+   },
+   "path": null
+  },
+  {
+   "run_id": "20261117_133406_codex_gpt-6.2-astra_02_kimi_linear_decode",
+   "solution_bytes": 0,
+   "real_kernel": false,
+   "flags": {
+    "no_solution": true
+   },
+   "path": null
+  },
+  {
+   "run_id": "20261202_032911_ergo-codex_global.amazon.ergo-1.0_02_kimi_linear_decode",
+   "solution_bytes": 0,
+   "real_kernel": false,
+   "flags": {
+    "no_solution": true
+   },
+   "path": null
+  },
+  {
+   "run_id": "20261203_234859_grok_qwen_qwen4-35b-a3b_02_kimi_linear_decode",
+   "solution_bytes": 0,
+   "real_kernel": false,
+   "flags": {
+    "no_solution": true
+   },
+   "path": null
+  },
+  {
+   "run_id": "20261211_191842_codex_gpt-6.3-astra_02_kimi_linear_decode",
+   "solution_bytes": 0,
+   "real_kernel": false,
+   "flags": {
+    "no_solution": true
+   },
+   "path": null
+  },
+  {
+   "run_id": "20261215_153258_or-fable_deepseek_deepseek-v4.1-flash-1214_02_kimi_linear_decode",
+   "solution_bytes": 63312,
+   "real_kernel": true,
+   "flags": {
+    "triton_jit": false,
+    "cuda_raw": true,
+    "graph": false,
+    "compile": false
+   },
+   "path": "/tmp/mega-clean-solutions/20261215_153258_or-fable_deepseek_deepseek-v4.1-flash-1214_02_kimi_linear_decode.solution.py"
+  },
+  {
+   "run_id": "20261221_140740_claude_claude-opus-5-6_02_kimi_linear_decode",
+   "solution_bytes": 0,
+   "real_kernel": false,
+   "flags": {
+    "no_solution": true
+   },
+   "path": null
+  },
+  {
+   "run_id": "20261221_140740_claude_claude-sonnet-5-6_02_kimi_linear_decode",
+   "solution_bytes": 0,
+   "real_kernel": false,
+   "flags": {
+    "no_solution": true
+   },
+   "path": null
+  }
+ ]
+}

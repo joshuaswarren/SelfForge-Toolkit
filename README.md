@@ -450,6 +450,12 @@ licenses + provenance beside each tree):
   scatter + fixed-axis-sum combine so a token's bits do not depend on its
   batch; and a train-k=3 / infer-k=4 `top_k` ablation. CPU tests only, no
   GPU measurement; see `docs/moe-souping-determinism.md` for the limits
+- `scripts/nested_moe.py`: orders a MoE's experts so that every memory budget
+  is a prefix (Nested-MoE). Removal costs come from the signed Gram matrix of
+  the expert outputs, with a floor that protects the positions before
+  `</think>` and the end of the turn. Also trains two budgets together with
+  the probe-free "All" gradient mask. CPU tests only, no trained model yet;
+  see `docs/nested-moe-ordering.md`
 - `selfforge/efficiency_lab/` — the Sample-Efficiency Breakthrough Lab: a
   fixed-budget (100 / 500 / 2,000 verified traces) ablation harness comparing
   raw SFT, Coreglass-diff causal credit (register-spill delta → minimal fix),

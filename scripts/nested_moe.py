@@ -1,0 +1,305 @@
+"""Order a MoE's experts so that every memory budget is a prefix (Nested-MoE, arXiv:2612.37744, WB #333).
+
+One expert order per layer gives a family of smaller models: the budget ``b`` keeps the first ``b`` routed experts
+and their router rows. This module has the two parts of the method that need no probe rollouts:
+
+* **Signed-Gram order with an ending floor** (stage 1, no training). ``order_experts`` removes experts greedily.
+  Removing ``e`` after the set ``D`` adds ``G[e,e] + 2 * sum(G[e,d] for d in D)`` to the squared error of the
+  layer's routed output, where ``G`` is the Gram matrix of the weighted expert outputs. The products keep their
+  sign, so an expert that cancelled an already removed one gets cheap, also below zero. ``R_end >= R_response`` is
+  the floor: a removal may not hurt the positions that predict ``</think>`` or the end of the turn more than it
+  hurts the whole response. Those positions are under 1% of the tokens, so the total error alone does not show it.
+* **The "All" mask** (stage 2). ``mask_shared_experts`` stops the larger budget's direct weight gradient on the
+  experts that the smaller budget also has. The paper's default masks a prompt only after a probe of the smaller
+  model passes a verifier. "All" masks every prompt and needs no probe. In the paper it costs 0.42 to 0.46 times as
+  much training, and on Qwen3.5-35B-A3B it keeps 67% of the default's gain over no mask.
+
+``restrict_routing`` runs a budget without an export: it gives the router's own ``forward`` only the kept rows, so
+softmax, sigmoid and biased routers all follow their native rule. It works on transformers MoE blocks whose
+``gate(x)`` returns ``(logits, weights, ids)`` and whose ``experts`` takes ``(x, ids, weights)``.
+
+This is an independent implementation from the paper's equations. Nothing here measures quality: whether an order or
+a mask helps a model is a question for a held-out eval.
+"""
+from __future__ import annotations
+
+import contextlib
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+
+import torch
+
+Pools = Sequence[Sequence[int]]
+
+
+class LayerStats:
+    """Gram matrices of one layer's weighted expert outputs, over all, response and ending positions."""
+
+    def __init__(self, experts: int) -> None:
+        self.experts = experts
+        self.all, self.response, self.ending = (torch.zeros(experts, experts, dtype=torch.float64) for _ in range(3))
+
+    def add(self, outputs: torch.Tensor, ids: torch.Tensor, response: torch.Tensor, ending: torch.Tensor) -> None:
+        """Add ``[N, k, d]`` weighted outputs of the experts ``ids`` ``[N, k]``; the masks are ``[N]`` bools."""
+        if outputs.ndim != 3 or ids.shape != outputs.shape[:2] or not response.shape == ending.shape == ids.shape[:1]:
+            raise ValueError("expected outputs [N, k, d], ids [N, k] and two masks [N]")
+        if bool((ending & ~response).any()):
+            raise ValueError("every ending position must be a response position")
+        values = outputs.float()
+        blocks = (values @ values.transpose(1, 2)).double().cpu()
+        ids, response, ending = ids.cpu(), response.cpu(), ending.cpu()
+        cells = ids[:, :, None] * self.experts + ids[:, None, :]
+        for gram, mask in ((self.all, slice(None)), (self.response, response), (self.ending, ending)):
+            gram.view(-1).index_add_(0, cells[mask].reshape(-1), blocks[mask].reshape(-1))
+
+
+@dataclass(frozen=True)
+class Removal:
+    expert: int
+    cost: float        # change of the squared error over all positions; negative when it repairs an earlier removal
+    r_ending: float    # share of the output kept at ending positions after this removal
+    r_response: float  # the floor for r_ending
+    fallback: bool     # no expert met the floor, so this one keeps r_ending highest
+
+
+def remove_experts(stats: LayerStats, count: int, removed: Sequence[int] = ()) -> list[Removal]:
+    """The next ``count`` removals after ``removed``, whose costs are worked out again on these statistics."""
+    grams = torch.stack([stats.all, stats.response, stats.ending])
+    energy = grams.sum(dim=(1, 2))
+    if not bool(torch.isfinite(grams).all()):
+        raise ValueError("the Gram matrices have a value that is not finite")
+    if not bool((energy > 0).all()):
+        raise ValueError("no output energy on all, response or ending positions; the floor needs calibration traces "
+                         f"that end (energies {energy.tolist()})")
+    if len(set(removed)) != len(removed) or not 0 <= count <= stats.experts - len(removed):
+        raise ValueError(f"cannot remove {count} of {stats.experts} experts after {len(removed)}")
+    alone = grams.diagonal(dim1=1, dim2=2)
+    cross, error = torch.zeros_like(alone), torch.zeros_like(energy)
+    left = set(range(stats.experts))
+
+    def remove(expert: int) -> None:
+        error.add_(alone[:, expert] + 2 * cross[:, expert])
+        cross.add_(grams[:, :, expert])
+        left.remove(expert)
+
+    for expert in removed:
+        remove(expert)
+    out = []
+    for _ in range(count):
+        margin = alone + 2 * cross
+        cost = margin[0].tolist()
+        _, response, ending = (1 - (error[:, None] + margin) / energy[:, None]).tolist()
+        admissible = [e for e in left if ending[e] >= response[e]]
+        if admissible:
+            pick = min(admissible, key=lambda e: (cost[e], e))
+        else:
+            pick = min(left, key=lambda e: (-ending[e], e))
+        out.append(Removal(pick, cost[pick], ending[pick], response[pick], not admissible))
+        remove(pick)
+    return out
+
+
+@dataclass(frozen=True)
+class NestedOrder:
+    budgets: tuple[int, ...]              # experts per layer, largest first
+    order: tuple[tuple[int, ...], ...]    # per layer, the expert to keep longest first
+    removals: tuple[tuple[Removal, ...], ...]
+
+    def pools(self, budget: int) -> list[list[int]]:
+        """The kept expert ids of each layer, ascending as in an exported checkpoint."""
+        if budget not in self.budgets:
+            raise ValueError(f"budget {budget} is not one of {self.budgets}")
+        return [sorted(layer[:budget]) for layer in self.order]
+
+
+def order_experts(collect: Callable[[list[list[int]]], Sequence[LayerStats]], *, layers: int, experts: int,
+                  budgets: Iterable[int], top_k: int) -> NestedOrder:
+    """Order the experts of every layer. ``collect(pools)`` measures the model that has only ``pools`` left.
+
+    It is called once per step from one budget to the next, because removals in early layers change what later layers
+    read. Each call must use the same calibration traces and let the full router pick the experts to measure
+    (``collect_stats`` does both).
+    """
+    sizes = tuple(sorted(set(budgets), reverse=True))
+    if len(sizes) < 2 or sizes[0] != experts or sizes[-1] < top_k:
+        raise ValueError(f"budgets must start at all {experts} experts and stay at or above top_k {top_k}, got {sizes}")
+    done: list[list[Removal]] = [[] for _ in range(layers)]
+    for wide, narrow in zip(sizes, sizes[1:]):
+        gone = [[r.expert for r in layer] for layer in done]
+        stats = collect([[e for e in range(experts) if e not in set(g)] for g in gone])
+        if len(stats) != layers or any(s.experts != experts for s in stats):
+            raise ValueError(f"collect must return the statistics of {layers} layers with {experts} experts")
+        # The last statistics also rank the experts that every budget keeps.
+        last = narrow == sizes[-1]
+        for layer, s in enumerate(stats):
+            done[layer] += remove_experts(s, wide if last else wide - narrow, gone[layer])
+    return NestedOrder(sizes, tuple(tuple(r.expert for r in reversed(layer)) for layer in done),
+                       tuple(map(tuple, done)))
+
+
+def moe_blocks(model: torch.nn.Module) -> list[torch.nn.Module]:
+    """The model's MoE blocks in layer order."""
+    blocks = [m for m in model.modules()
+              if all(hasattr(getattr(m, "gate", None), a) for a in ("top_k", "num_experts", "weight"))
+              and isinstance(getattr(m, "experts", None), torch.nn.Module)]
+    if not blocks:
+        raise ValueError("no MoE block with a gate (top_k, num_experts, weight) and experts")
+    for block in blocks:
+        if getattr(block.gate, "num_group", 1) != 1:
+            raise ValueError("the router picks expert groups first; a prefix of the experts breaks the groups")
+    return blocks
+
+
+def _on_pool(gate: torch.nn.Module, forward: Callable, pool: Sequence[int]) -> Callable:
+    full, keep = gate.num_experts, torch.tensor(pool)
+
+    def run(x: torch.Tensor):
+        ids = keep.to(x.device)
+        rows = [(store, name, t) for store in (gate._parameters, gate._buffers) for name, t in store.items()
+                if t is not None and t.ndim and t.shape[0] == full]
+        try:
+            for store, name, t in rows:
+                store[name] = t[ids]
+            gate.num_experts = len(pool)
+            logits, weights, picked = forward(x)
+        finally:
+            for store, name, t in rows:
+                store[name] = t
+            gate.num_experts = full
+        return logits, weights, ids[picked]
+
+    run.nested_pool = tuple(pool)
+    return run
+
+
+@contextlib.contextmanager
+def restrict_routing(model: torch.nn.Module, pools: Pools) -> Generator[None]:
+    """Route every MoE block within its pool, as an exported model with only those experts would.
+
+    Run the backward pass inside the context too when the model uses gradient checkpointing.
+    """
+    gates = [block.gate for block in moe_blocks(model)]
+    if len(pools) != len(gates):
+        raise ValueError(f"{len(pools)} pools for {len(gates)} MoE blocks")
+    for gate, pool in zip(gates, pools):
+        if list(pool) != sorted(set(pool)) or not gate.top_k <= len(pool) or pool[0] < 0 or pool[-1] >= gate.num_experts:
+            raise ValueError(f"a pool must be ascending ids of {gate.top_k} to {gate.num_experts} experts, got {pool}")
+        if hasattr(gate.forward, "nested_pool"):
+            raise ValueError("the routing is already restricted")
+    before = [(gate, gate.__dict__.get("forward")) for gate in gates]
+    try:
+        for gate, pool in zip(gates, pools):
+            gate.forward = _on_pool(gate, gate.forward, pool)
+        yield
+    finally:
+        for gate, forward in before:
+            gate.__dict__.pop("forward", None)
+            if forward is not None:
+                gate.forward = forward
+
+
+def calibration_masks(input_ids: torch.Tensor, response: torch.Tensor, end_ids: Iterable[int], *,
+                      attention_mask: torch.Tensor | None = None,
+                      stride: int = 4) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``(sampled, response, ending)`` masks ``[B, S]``: every ``stride``-th token, and its two subsets.
+
+    ``response`` marks the assistant's tokens. A position is an ending when the *next* token is in ``end_ids``: give
+    the ids of ``</think>`` and of the end-of-turn tokens. The paper samples endings on the same grid.
+    """
+    valid = torch.ones_like(input_ids, dtype=torch.bool) if attention_mask is None else attention_mask.bool()
+    sampled = valid & ((valid.cumsum(-1) - 1) % stride == 0)
+    ending = torch.zeros_like(valid)
+    ends = torch.tensor(sorted(end_ids), device=input_ids.device)
+    ending[:, :-1] = torch.isin(input_ids[:, 1:], ends) & valid[:, 1:]
+    response = sampled & response.bool()
+    return sampled, response, ending & response
+
+
+@torch.no_grad()
+def collect_stats(model: torch.nn.Module, batches: Iterable[tuple[Mapping, tuple[torch.Tensor, ...]]], pools: Pools, *,
+                  chunk: int = 1024) -> list[LayerStats]:
+    """Run ``(inputs, calibration_masks(...))`` batches through the budget ``pools`` and measure every layer.
+
+    The layer inputs come from the restricted model. On them the full router picks the experts, so the statistics
+    also hold the interactions with experts that are already removed. Shared experts are not part of the output.
+    """
+    if model.training:
+        raise ValueError("call model.eval() first: dropout would change the statistics")
+    blocks = moe_blocks(model)
+    stats = [LayerStats(block.gate.num_experts) for block in blocks]
+    masks: tuple[torch.Tensor, ...] = ()
+
+    def observe(block: torch.nn.Module, layer: LayerStats):
+        route = block.gate.forward  # the full router, taken before restrict_routing replaces it
+
+        def hook(_gate, args):
+            sampled, response, ending = (m.reshape(-1).to(args[0].device) for m in masks)
+            rows = args[0].reshape(-1, args[0].shape[-1])[sampled]
+            for x, r, e in zip(rows.split(chunk), response[sampled].split(chunk), ending[sampled].split(chunk)):
+                _, weights, ids = route(x)
+                slots = [block.experts(x, ids[:, s:s + 1], weights[:, s:s + 1]) for s in range(ids.shape[1])]
+                layer.add(torch.stack(slots, dim=1), ids, r, e)
+
+        return hook
+
+    seen = 0
+    handles = [b.gate.register_forward_pre_hook(observe(b, s)) for b, s in zip(blocks, stats)]
+    try:
+        with restrict_routing(model, pools):
+            for inputs, masks in batches:
+                seen += int(masks[0].sum())
+                model(**inputs)
+    finally:
+        for handle in handles:
+            handle.remove()
+    if not seen:
+        raise ValueError("no calibration position; batches must be a list, not a generator that is used up")
+    return stats
+
+
+def order_model(model: torch.nn.Module, batches: Sequence, budgets: Iterable[int]) -> NestedOrder:
+    """``order_experts`` on a model and a list of ``(inputs, calibration_masks(...))`` batches."""
+    gates = [block.gate for block in moe_blocks(model)]
+    if len({(g.num_experts, g.top_k) for g in gates}) != 1:
+        raise ValueError("the MoE blocks differ in their number of experts or top_k")
+    return order_experts(lambda pools: collect_stats(model, batches, pools), layers=len(gates),
+                         experts=gates[0].num_experts, budgets=budgets, top_k=gates[0].top_k)
+
+
+@contextlib.contextmanager
+def mask_shared_experts(model: torch.nn.Module, small: Pools) -> Generator[None]:
+    """The "All" mask. Hold it only around the backward pass of the larger budget."""
+    handles = []
+    try:
+        for block, pool in zip(moe_blocks(model), small, strict=True):
+            for p in (p for p in block.experts.parameters() if p.requires_grad):
+                if p.shape[0] != block.gate.num_experts:
+                    raise ValueError(f"expert parameter {tuple(p.shape)} has no row per expert (an adapter?)")
+                handles.append(p.register_hook(
+                    lambda grad, ids=torch.tensor(pool): grad.index_fill(0, ids.to(grad.device), 0)))
+        if not handles:
+            raise ValueError("no expert parameter is trainable, so there is nothing to mask")
+        yield
+    finally:
+        for handle in handles:
+            handle.remove()
+
+
+def paired_backward(model: torch.nn.Module, small: Pools, large: Pools,
+                    loss_fn: Callable[[torch.nn.Module], torch.Tensor]) -> tuple[float, float]:
+    """Add the gradients of both budgets, at half weight each, with the "All" mask on the larger one.
+
+    ``loss_fn(model)`` is the distillation loss on one batch; both budgets must see the same teacher response. The two
+    backward passes are separate because the mask would also drop the smaller budget's gradient from a summed loss.
+    """
+    if any(not set(s) < set(b) for s, b in zip(small, large, strict=True)):
+        raise ValueError("each small pool must be a strict subset of its large pool")
+    losses = []
+    for pools, mask in ((small, contextlib.nullcontext()), (large, mask_shared_experts(model, small))):
+        with restrict_routing(model, pools), mask:
+            loss = loss_fn(model)
+            if not bool(torch.isfinite(loss)):
+                raise ValueError(f"the loss is not finite: {loss.item()}")
+            (loss / 2).backward()
+        losses.append(loss.item())
+    return losses[0], losses[1]

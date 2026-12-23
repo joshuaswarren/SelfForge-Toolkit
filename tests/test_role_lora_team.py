@@ -48,22 +48,37 @@ def featurize(row: dict) -> tuple[torch.Tensor, torch.Tensor]:
             torch.randn(8, generator=gen).to(torch.bfloat16))
 
 
+ADAPTERS = ["coder-lora", "p-lora", "c-lora", "r-lora", "v-lora", "one-lora", "nope", "boom", "twin", "twin"]
+
+
 class StubHandler(BaseHTTPRequestHandler):
+    """llama-server's contract: GET /lora-adapters lists adapters, POST replaces the active list."""
+
+    def do_GET(self):  # noqa: N802 - stdlib naming
+        if self.path != "/lora-adapters":
+            self.send_error(404)
+            return
+        self._reply([{"id": index, "path": f"/loras/{index}/{name}.gguf", "scale": 0.0}
+                     for index, name in enumerate(ADAPTERS)])
+
     def do_POST(self):  # noqa: N802 - stdlib naming
         length = int(self.headers.get("Content-Length", 0))
         body = json.loads(self.rfile.read(length) or b"{}")
         log = self.server.log
-        if self.path == rlt.SWAP_ENDPOINT:
+        if self.path == "/lora-adapters":
             log.append(("swap", body))
-            if body.get("adapter") == "boom":
+            active = [ADAPTERS[entry["id"]] for entry in body]
+            if "boom" in active:
                 self.send_error(500)
                 return
-            answer = {"success": body.get("adapter") != "nope"}
+            self._reply({"success": "nope" not in active})
         elif self.path == "/v1/chat/completions":
             log.append(("chat", body))
-            answer = {"choices": [{"message": {"content": "stub-answer"}}]}
+            self._reply({"choices": [{"message": {"content": "stub-answer"}}]})
         else:
-            answer = {"success": False}
+            self.send_error(404)
+
+    def _reply(self, answer):
         payload = json.dumps(answer).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(payload)))
@@ -339,15 +354,23 @@ def test_endpoint_swapper_posts_and_fails_closed(stub_url):
     url, log = stub_url
     swapper = rlt.EndpointSwapper(url)
     swapper.attach("coder", "coder-lora")
-    assert log[-1] == ("swap", {"adapter": "coder-lora", "scale": 1.0})
+    assert log[-1] == ("swap", [{"id": ADAPTERS.index("coder-lora"), "scale": 1.0}])
     swapper.attach("coder", "coder-lora")  # no redundant POST
     assert sum(1 for kind, _ in log if kind == "swap") == 1
     swapper.attach("coder", None)
-    assert log[-1] == ("swap", {"adapter": None, "scale": 0.0})
+    assert log[-1] == ("swap", [])
     with pytest.raises(rlt.Refused, match="failed"):
         swapper.attach("coder", "boom")
     with pytest.raises(rlt.Refused, match="failed"):
         rlt.EndpointSwapper("http://127.0.0.1:9").attach("coder", "x")
+
+
+@pytest.mark.parametrize("name", ["missing", "twin"])
+def test_endpoint_swapper_refuses_a_missing_or_ambiguous_name(stub_url, name):
+    url, log = stub_url
+    with pytest.raises(rlt.Refused, match="need exactly one"):
+        rlt.EndpointSwapper(url).attach("coder", name)
+    assert log == []
 
 
 # ------------------------------------------------------------- team runs --

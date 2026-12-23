@@ -478,7 +478,8 @@ def test_a_half_copied_adapter_is_refused_not_hashed(tmp_path):
 @pytest.mark.parametrize("raw", [
     b"", b"\0" * 7, struct.pack("<Q", 9) + b"[1, 2]", struct.pack("<Q", 8) + b"not json", struct.pack("<Q", 2) + b"[]",
     struct.pack("<Q", 8) + b'{"a": 1}', struct.pack("<Q", 9) + b'{"a": {}}', struct.pack("<Q", 4) + b"\xff\xfe\xfd\xfc",
-], ids=["empty", "short-size", "short-header", "text", "list", "number", "no-offsets", "not-utf8"])
+    struct.pack("<Q", 100_000) + b"[" * 100_000,
+], ids=["empty", "short-size", "short-header", "text", "list", "number", "no-offsets", "not-utf8", "nested"])
 def test_a_damaged_weight_file_is_refused_by_the_command(tmp_path, capsys, raw):
     folder = peft(tmp_path / "p")
     (folder / "adapter_model.safetensors").write_bytes(raw)
@@ -487,7 +488,8 @@ def test_a_damaged_weight_file_is_refused_by_the_command(tmp_path, capsys, raw):
     assert not (tmp_path / "roles.json").exists()
 
 
-@pytest.mark.parametrize("text", ["", '{"peft_type": "LO', "[]", "3"])
+@pytest.mark.parametrize("text", ["", '{"peft_type": "LO', "[]", "3", "[" * 100_000],
+                         ids=["empty", "cut", "list", "number", "nested"])
 def test_a_damaged_adapter_config_is_refused_by_the_command(tmp_path, capsys, text):
     folder = peft(tmp_path / "p")
     (folder / "adapter_config.json").write_text(text)
@@ -589,3 +591,29 @@ def test_verify_never_passes_a_manifest_that_proves_nothing(tmp_path, text, why)
     (tmp_path / "roles.json").write_text(text)
     with pytest.raises(rl.Refused, match=why):
         rl.verify(tmp_path / "roles.json")
+
+
+def test_verify_refuses_with_44_what_it_cannot_read(tmp_path, capsys, monkeypatch):
+    """Both used to end in a traceback and exit 1, outside the 0-or-44 contract."""
+    out = tmp_path / "roles.json"
+    out.write_text("[" * 100_000 + "]" * 100_000)
+    assert rl.main(["verify", "--manifest", str(out)]) == rl.REFUSE
+    assert "cannot be read" in capsys.readouterr().err
+
+    triage, sentinel = peft(tmp_path / "t"), peft(tmp_path / "s", r=8)
+    assert rl.main(["manifest", "--base", "base/9b", "--adapter", f"triage={triage}", "--adapter", f"sentinel={sentinel}", "--out", str(out)]) == 0
+    weights, hash_file = triage / "adapter_model.safetensors", rl.sha256
+
+    def no_permission(path):
+        if Path(path) == weights:
+            raise PermissionError(13, "Permission denied", str(path))
+        return hash_file(path)
+
+    monkeypatch.setattr(rl, "sha256", no_permission)
+    (sentinel / "adapter_config.json").unlink()
+    capsys.readouterr()
+    assert rl.main(["verify", "--manifest", str(out)]) == rl.REFUSE
+    err = capsys.readouterr().err
+    # The unreadable file does not hide the other findings.
+    assert f"triage: {weights} cannot be read: Permission denied" in err
+    assert f"sentinel: {sentinel / 'adapter_config.json'} is missing" in err

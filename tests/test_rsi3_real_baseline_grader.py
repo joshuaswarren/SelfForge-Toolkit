@@ -120,6 +120,38 @@ def test_python_baseline_source_downgrades_claim():
     assert out["grade"] == "ungradeable"
 
 
+def colab_r3_row(**kw):
+    """The shape of the Colab r3 traces: a Python baseline that ran through torch.compile."""
+    row = {"trace_id": "r3", "op": "gemv", "gpu": "NVIDIA L4", "ref_impl": "torch.compile(mode='default')",
+           "optimized_code": "import triton\n@triton.jit\ndef k(x):\n    pass\n",
+           "baseline_code": "        def ref_fn():\n            return torch.matmul(a, x)\n",
+           "parity": {"ok": True, "finite": True}, "speedup_vs_eager": 9.98, "speedup_vs_ref_impl": 2.8763,
+           "timing": {"do_bench_eager_ms": 0.476318, "do_bench_ref_impl_ms": 0.137275, "do_bench_opt_ms": 0.047726}}
+    return {**row, **kw}
+
+
+def test_python_baseline_timed_under_torch_compile_is_a_win():
+    out = g.grade_proposal(colab_r3_row())
+    assert (out["grade"], out["speedup_vs_compiled_baseline"], out["baseline_kind"]) == ("win", 2.8763, "compiled")
+
+
+def test_a_compiled_python_baseline_still_has_to_be_beaten():
+    assert g.grade_proposal(colab_r3_row(speedup_vs_ref_impl=1.016))["grade"] == "tie"
+
+
+@pytest.mark.parametrize("change", [
+    {"ref_impl": None}, {"ref_impl": "eager"}, {"ref_impl": "out = torch.compile(f)(x)"}, {"timing": None},
+    {"timing": {"do_bench_ref_impl_ms": 0.1}}, {"timing": {"do_bench_eager_ms": 0.4}},
+    {"timing": {"do_bench_eager_ms": "0.4", "do_bench_ref_impl_ms": 0.1}},
+    # No faster than eager: the compiler may have fallen back to eager.
+    {"timing": {"do_bench_eager_ms": 0.4, "do_bench_ref_impl_ms": 0.4}},
+    {"timing": {"do_bench_eager_ms": 0.4, "do_bench_ref_impl_ms": 0.5}},
+    {"timing": {"do_bench_eager_ms": 0.4, "do_bench_ref_impl_ms": 0}}])
+def test_the_torch_compile_label_alone_is_not_enough(change):
+    assert g.baseline_source_is_eager(colab_r3_row(**change))
+    assert g.grade_proposal(colab_r3_row(**change))["grade"] == "ungradeable"
+
+
 # --- grade_proposal: compiled evidence -------------------------------------------
 
 

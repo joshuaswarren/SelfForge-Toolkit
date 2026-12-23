@@ -19,6 +19,8 @@ Baseline contract:
   case ``speedup_vs_compiled = cand_vs_eager / compiled_vs_eager``.
 * A ``baseline_source`` that is Python/torch code (not a compiled shader or
   contract artifact) means the "baseline" itself is eager — ungradeable.
+  One exception: the row names ``torch.compile(...)`` in ``ref_impl`` and
+  timed that run apart from the eager run of the same code.
 
 Grades: ``win`` (>= min_speedup with parity), ``tie`` (inside tie_band),
 ``regression`` (below), ``ungradeable`` (no compiled evidence), ``reject``
@@ -128,11 +130,25 @@ def baseline_kind(row: dict[str, Any]) -> str:
     return "unknown"
 
 
+def python_baseline_was_compiled(row: dict[str, Any]) -> bool:
+    """True when the harness ran the Python baseline through ``torch.compile``.
+
+    The label alone is not enough. The row must also have both timings, and the
+    compiled run must be faster than the eager one, or nothing shows that the
+    compiler did anything."""
+    timing = row.get("timing")
+    if not str(row.get("ref_impl") or "").startswith("torch.compile(") or not isinstance(timing, dict):
+        return False
+    eager, compiled = timing.get("do_bench_eager_ms"), timing.get("do_bench_ref_impl_ms")
+    return all(isinstance(v, (int, float)) for v in (eager, compiled)) and 0 < compiled < eager
+
+
 def baseline_source_is_eager(row: dict[str, Any]) -> bool:
     """True when the row's baseline source is Python — an eager baseline
-    regardless of how the row labels it."""
+    regardless of how the row labels it, unless the timings show that
+    ``torch.compile`` ran it."""
     src = str(row.get("baseline_source") or row.get("baseline_code") or "")
-    return bool(_PY_SOURCE.search(src)) if src.strip() else False
+    return bool(_PY_SOURCE.search(src)) and not python_baseline_was_compiled(row)
 
 
 def rebase_speedup(cand_speedup_vs_eager: float, compiled_speedup_vs_eager: float) -> float:

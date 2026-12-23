@@ -1,6 +1,7 @@
-"""Gen-7 Qwen4 harness adapters (workbook #125)."""
+"""Gen-7 Qwen4 harness adapters (workbook #125, #331)."""
 from __future__ import annotations
 
+import math
 import random
 import re
 
@@ -45,6 +46,10 @@ def qsa_geometry(config: dict) -> dict:
 def validate(cfg: dict) -> None:
     if (cfg["rank"], cfg["alpha"], cfg["group_size"]) != (32, 64, 8):
         raise ValueError("Qwen4 requires rank 32, alpha 64 and 8 rollouts per effort")
+    cap = cfg.get("effort_weight_cap")
+    # Weights average 1 over the step's tokens, so a cap below 1 would only shrink the loss.
+    if type(cap) not in (int, float) or not math.isfinite(cap) or cap < 1:
+        raise ValueError("Qwen4 needs a finite effort_weight_cap of at least 1")
     for mode in MODES:
         budgets = cfg[mode]["budgets"]
         if set(budgets) != set(EFFORTS) or any(
@@ -124,8 +129,29 @@ def rewards(cfg, mode, passed, tokens, tools):
     return passed.float() * (1 + .2 * (1 - tools / calls).clamp_min(0) - .2 * (tokens / length).clamp_max(1))
 
 
-def grpo_loss(cfg, mode, logp, old_logp, mask, passed, tools, clip=0.2):
-    """One group per effort. Mask only generated tokens, not prompts, tool results or padding."""
+def effort_weights(tokens: torch.Tensor, cap: float) -> torch.Tensor:
+    """Advantage scale of each effort, from its trained tokens in one optimizer step.
+
+    ``N / (K * N_e)``, with N the step's tokens and K the efforts present, turns
+    the step's token mean into the mean of one token mean per effort, so long
+    xhigh rollouts do not dominate. An effort at the cap weighs less than 1/K;
+    the others keep their weight. An absent effort gets 0. Same rule as
+    ``loss_group_max_weight`` in the trl-recipes Qwen4-35B-A3B patch.
+    """
+    present = tokens > 0
+    if (tokens < 0).any() or not present.any():
+        raise ValueError("an optimizer step needs trained tokens")
+    fair = tokens.sum() / (present.sum() * tokens.clamp_min(1))
+    return torch.where(present, fair.clamp_max(cap), 0.)
+
+
+def grpo_loss(cfg, mode, logp, old_logp, mask, passed, tools, clip=0.2, step_tokens=None):
+    """One group per effort. Mask only generated tokens, not prompts, tool results or padding.
+
+    With gradient accumulation, pass ``step_tokens``: the trained tokens of
+    each effort over the whole step. The losses then sum to the step's loss,
+    so do not divide them by the number of micro-batches.
+    """
     shape = (len(EFFORTS), cfg["group_size"])
     if (passed.shape != shape or tools.shape != shape or passed.dtype != torch.bool or mask.dtype != torch.bool
             or logp.ndim != 3 or logp.shape[:2] != shape or mask.shape != logp.shape or old_logp.shape != logp.shape):
@@ -133,8 +159,13 @@ def grpo_loss(cfg, mode, logp, old_logp, mask, passed, tools, clip=0.2):
     counts = mask.sum(-1)
     if (counts == 0).any() or (tools < 0).any():
         raise ValueError("empty rollout or negative tool count")
+    trained = counts.sum(-1)
+    step = trained if step_tokens is None else step_tokens
+    if step.shape != trained.shape or (step < trained).any():
+        raise ValueError("step_tokens must count each effort's tokens over the whole step")
     advantages, _ = group_advantages(rewards(cfg, mode, passed, counts, tools))
+    advantages = advantages * effort_weights(step, cfg["effort_weight_cap"]).unsqueeze(-1)
     ratio = (logp.float() - old_logp.detach().float()).masked_fill(~mask, 0).exp()
     adv = advantages.unsqueeze(-1)
     surrogate = torch.minimum(ratio * adv, ratio.clamp(1 - clip, 1 + clip) * adv)
-    return -(surrogate.masked_fill(~mask, 0).sum(-1) / counts).mean()
+    return -surrogate.masked_fill(~mask, 0).sum() / step.sum()

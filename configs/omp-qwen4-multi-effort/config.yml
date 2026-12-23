@@ -1,0 +1,10 @@
+# Oh My Pi preset: one adapter, one effort per role. Start with
+#   omp --config configs/omp-qwen4-multi-effort/config.yml --preset qwen4-multi-effort
+modelPresets:
+  qwen4-multi-effort:
+    modelRoles:
+      smol: qwen4-vllm/qwen4-omp:low
+      default: qwen4-vllm/qwen4-omp:high
+      slow: qwen4-vllm/qwen4-omp:xhigh
+      plan: qwen4-vllm/qwen4-omp:xhigh
+    defaultThinkingLevel: high

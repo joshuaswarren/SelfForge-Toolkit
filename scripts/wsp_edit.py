@@ -12,8 +12,9 @@ claim, like QAD before it):
 - ``loop direction``: the mean per-loop residual increment — the recurrent
   movement the shared block applies every pass.
 - ``Concept Country`` control: a concept is a region (country) of activation
-  space. The placebo arm for any direction is a NORM-MATCHED ORTHOGONAL
-  vector — same L2 norm, orthogonal complement, seed-fixed. An edit that does
+  space. The placebo arm for any direction is an ORTHOGONAL vector, seed-fixed,
+  whose weight change is SIZE-MATCHED: in every target it has the Frobenius
+  norm of the edit's own change (``placebo_lora_patch``). An edit that does
   not beat its placebo is geometry, not mechanism.
 - ``Closed 5k+ deep-coding slice``: closed-book long-context coding fixtures
   (>= 5,000 tokens): one contract in the first eighth of the context, asked
@@ -395,8 +396,9 @@ def monotonic_effort_gate(quality: Sequence[float], chosen: int,
                           effort: Sequence[float] | None = None) -> dict:
     """The sweep's monotonicity checks, stated plainly:
 
-    - the quality curve must not decrease on the way up to the chosen offset
-      (a chosen point behind a dip is noise, not mechanism);
+    - the curve must have a single peak, at the chosen offset: it must not
+      decrease on the way up to it, nor increase again after it (a second
+      bump on either side is noise, not mechanism);
     - the chosen offset must not be either boundary of the searched range (a
       maximum at a bound means the bound is doing the work);
     - with an effort curve (for the dt sweep, the deviation |offset|), no
@@ -409,15 +411,17 @@ def monotonic_effort_gate(quality: Sequence[float], chosen: int,
         raise Refused("the quality curve has a non-finite point: a failed "
                       "evaluation is not a score")
     rising = all(quality[i + 1] >= quality[i] - 1e-12 for i in range(chosen))
+    falling = all(quality[i + 1] <= quality[i] + 1e-12
+                  for i in range(chosen, len(quality) - 1))
     boundary = chosen in (0, len(quality) - 1)
     effort_ok = True
     if effort is not None:
         effort_ok = not any(q > quality[chosen] + 1e-12
                             for q, e in zip(quality, effort, strict=True)
                             if e > effort[chosen] + 1e-12)
-    return {"monotone_rise": rising, "at_boundary": boundary,
+    return {"monotone_rise": rising, "monotone_fall": falling, "at_boundary": boundary,
             "effort_dominates": effort_ok,
-            "pass": rising and not boundary and effort_ok}
+            "pass": rising and falling and not boundary and effort_ok}
 
 
 def judge_dt_curve(curve: Sequence[Mapping[str, float]]) -> tuple[int, dict]:
@@ -559,7 +563,8 @@ def closed_slice_gate(base: Mapping, edit: Mapping) -> dict:
     """Closed-slice non-regression on two scores of the SAME tasks, stratified
     by contract depth: the edit may not solve fewer tasks in any stratum. A
     total can hide far contracts lost for near ones gained. 0 against 0 is
-    not a pass."""
+    not a pass: in one stratum it is listed as unmeasured, which costs the
+    battery its plain ``pass`` (``gate_verdict``), and over all it fails."""
     pairs = list(zip(base["strata"], edit["strata"], strict=True))
     if any(b["n"] != e["n"] for b, e in pairs):
         raise Refused("base and edit were scored on different task counts: solving "
@@ -574,6 +579,8 @@ def closed_slice_gate(base: Mapping, edit: Mapping) -> dict:
         "strata": [{"n": b["n"], "base": b["solved"] / b["n"], "edit": e["solved"] / b["n"]}
                    for b, e in pairs],
         "regressed_strata": regressed,
+        "unmeasured_strata": [k for k, (b, e) in enumerate(pairs)
+                              if b["solved"] == e["solved"] == 0],
         # shortcut: a trade inside one stratum still passes, go per-task (as
         # NIAH does per key) when a real model shows one
         "pass": edit["solved"] >= 1 and not regressed,
@@ -629,7 +636,7 @@ def paired_seed_gate(
     seeds: Sequence[int] = (0, 1),
 ) -> dict:
     """Paired-seed holdout replication: on every seed the edit must beat its
-    norm-matched orthogonal placebo on the SAME eval set, with a positive
+    size-matched orthogonal placebo on the SAME eval set, with a positive
     mean paired delta across seeds."""
     if len(seeds) < 2 or len(set(seeds)) != len(seeds):
         raise Refused(f"replication needs two or more distinct seeds, got {list(seeds)}")
@@ -654,19 +661,50 @@ def paired_seed_gate(
 
 
 def gate_verdict(gates: Mapping[str, Mapping | None], ctx_len: int) -> str:
-    """``fail`` when an active gate fails. Otherwise ``pass``, but only on a
-    slice whose shortest task has ``CLOSED_SLICE_FLOOR`` tokens: below that
-    the Closed 5k+ gate never ran, and the word is ``pass-below-5k``."""
-    if not all(gate["pass"] for gate in gates.values() if gate is not None):
+    """``fail`` when an active gate fails. Otherwise ``pass``, with two
+    exceptions. On a slice whose shortest task has fewer than
+    ``CLOSED_SLICE_FLOOR`` tokens the Closed 5k+ gate never ran, and the word
+    is ``pass-below-5k``. With a depth stratum that neither model solves, no
+    regression could show there, and it is ``pass-unmeasured-depth``."""
+    active = [gate for gate in gates.values() if gate is not None]
+    if not all(gate["pass"] for gate in active):
         return "fail"
-    return "pass" if ctx_len >= CLOSED_SLICE_FLOOR else "pass-below-5k"
+    if ctx_len < CLOSED_SLICE_FLOOR:
+        return "pass-below-5k"
+    return "pass-unmeasured-depth" if any(
+        gate.get("unmeasured_strata") for gate in active) else "pass"
 
 
-def delta_norm(patch: Mapping) -> float:
-    """Frobenius norm of the whole rank-1 patch, over all of its targets."""
-    return math.sqrt(sum(
-        float(a.norm() * patch["tensors"][key.replace("lora_A", "lora_B")].norm()) ** 2
-        for key, a in patch["tensors"].items() if key.endswith("lora_A.weight")))
+def delta_norms(patch: Mapping) -> dict[str, float]:
+    """Frobenius norm of the rank-1 weight change, per target."""
+    tensors = patch["tensors"]
+    return {name: float(tensors[f"base_model.model.{name}.lora_A.weight"].norm()
+                        * tensors[f"base_model.model.{name}.lora_B.weight"].norm())
+            for name in _patch_targets(patch)}
+
+
+def placebo_lora_patch(
+    model: torch.nn.Module, directions: DirectionSet, patch: Mapping, seed: int
+) -> dict:
+    """The Concept Country control for ``patch``: the orthogonal direction's
+    own first-order patch, resized to change every target weight by exactly as
+    much as the edit does.
+
+    Equal direction norms are not enough. The change is ``L.weight`` times the
+    direction, so a layer that responds to the edit's direction and not to the
+    placebo's gives a far smaller placebo, which is easy to beat.
+    """
+    placebo = build_lora_patch(model, placebo_directions(directions, seed),
+                               scale=patch["scale"], targets=_patch_targets(patch),
+                               budget_bytes=patch["budget_bytes"])
+    size = delta_norms(placebo)
+    for name, want in delta_norms(patch).items():
+        if size[name] == 0.0 and want > 0.0:
+            raise Refused(f"the placebo for seed {seed} does not change {name!r} at all, "
+                          "so it cannot be made as large as the edit there")
+        placebo["tensors"][f"base_model.model.{name}.lora_B.weight"] *= (
+            want / size[name] if want > 0.0 else 0.0)
+    return placebo
 
 
 def run_gates(
@@ -682,12 +720,13 @@ def run_gates(
 ) -> dict:
     """The strict gate battery; every active gate must pass for a pass verdict.
 
-    - paired seeds: the LoRA edit beats its norm-matched orthogonal placebo
-      at every seed, on a slice drawn for that seed alone (Concept Country
-      control);
+    - paired seeds: the LoRA edit beats an orthogonal placebo that changes
+      each weight as much as it does, at every seed, on a slice drawn for
+      that seed alone (Concept Country control);
     - closed slice: the edit does not regress the Closed 5k+ slice in any
-      depth stratum, and only a slice of 5,000+ tokens earns ``pass``: a
-      clean run on a shorter one is ``pass-below-5k``;
+      depth stratum. Only a slice of 5,000+ tokens earns ``pass``: a clean
+      run on a shorter one is ``pass-below-5k``, and one with a stratum that
+      neither model solves is ``pass-unmeasured-depth``;
     - weight outliers: the LoRA edit does not raise the max/median ratio of
       a weight it touches past ``OUTLIER_GROWTH_LIMIT`` times its base;
     - NIAH recall: the edit loses no key the base model recalls;
@@ -705,7 +744,7 @@ def run_gates(
                               or directions.digest() != patch["directions_digest"]):
         raise Refused("pass directions= with the DirectionSet this patch was built "
                       "from: its placebo must be orthogonal to that direction")
-    if patch is not None and delta_norm(patch) == 0.0:
+    if patch is not None and not any(delta_norms(patch).values()):
         raise Refused("run_gates needs something to gate: every delta in the patch is 0")
     dt_gate = None
     if dt_patch is not None:
@@ -739,19 +778,19 @@ def run_gates(
 
     def effect(seed: int) -> dict:
         """Edit vs placebo on the same tasks, which no other seed and no
-        calibration set shares. The placebo is the orthogonal direction's own
-        first-order patch, applied to its own copy of the base model."""
+        calibration set shares. The placebo goes on its own copy of the base
+        model."""
         tasks = build_closed_slice(len(slice_tasks), min_context=ctx_len,
                                    seed=HOLDOUT_SEED_BASE + seed)
-        placebo_patch = build_lora_patch(model, placebo_directions(directions, seed),
-                                         scale=patch["scale"], targets=_patch_targets(patch))
+        placebo_patch = placebo_lora_patch(model, directions, patch, seed)
         placebo_model = copy.deepcopy(model)
         apply_lora_patch(placebo_model, placebo_patch)
         return {
             "edit": score_closed_slice(lt2_policy(work, n_loops), tasks)["solve_rate"],
             "placebo": score_closed_slice(lt2_policy(placebo_model, n_loops),
                                           tasks)["solve_rate"],
-            "placebo_delta_ratio": delta_norm(placebo_patch) / delta_norm(patch),
+            "placebo_delta_ratio": (math.hypot(*delta_norms(placebo_patch).values())
+                                    / math.hypot(*delta_norms(patch).values())),
         }
 
     paired = paired_seed_gate(effect, seeds=seeds) if patch is not None else None

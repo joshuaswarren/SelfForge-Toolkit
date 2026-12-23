@@ -46,11 +46,11 @@ dispatch and defined here:
 
 | gate | definition | mechanism |
 |---|---|---|
-| Concept Country control | a concept is a region of activation space; the placebo is a **norm-matched orthogonal** direction (same L2 norm, orthogonal complement, seed-fixed Gram-Schmidt) | `placebo_directions`; the edit must beat its placebo on the same eval set |
+| Concept Country control | a concept is a region of activation space; the placebo is an **orthogonal** direction (seed-fixed Gram-Schmidt) whose patch is **size-matched**: it changes every target weight by the same Frobenius norm as the edit | `placebo_directions` / `placebo_lora_patch`; the edit must beat its placebo on the same eval set |
 | paired-seed holdouts | the edit-vs-placebo win must replicate at every seed (two or more, distinct), positive mean paired delta; each seed draws its own placebo and its own slice, which calibration never sees | `paired_seed_gate` |
 | Closed 5k+ deep-coding slice | closed-book long-context fixtures (>= 5,000 tokens): one contract in the first eighth of the filler code, asked for by the last token; non-regression in each of four depth strata (stratified accuracy), so a total cannot hide far contracts lost for near ones gained | `build_closed_slice` / `score_closed_slice` / `closed_slice_gate` |
 | long-context NIAH recall | the 4-key needle fixture, probe and scorer **reused from** `loopres_recall_gate` (WB #71/#239), each needle asked at its own query depth; losing any key the base recalls fails | `score_niah_recall` |
-| monotonic effort | the sweep's quality curve must rise monotonically up to the chosen offset, the chosen offset must not sit at the range boundary (the bound would be doing the work), and no point with strictly more deviation may outscore the chosen one | `monotonic_effort_gate` |
+| monotonic effort | the sweep's quality curve must have a single peak: it rises up to the chosen offset and does not rise again after it (flat steps are allowed); the chosen offset must not sit at the range boundary (the bound would be doing the work), and no point with strictly more deviation may outscore the chosen one | `monotonic_effort_gate` |
 | weight outliers | `max\|w\| / median\|w\|` of every weight the LoRA edit touches may not grow past 2x its base value: a doubled ratio costs the typical weight one bit on a max-scaled grid | `weight_outlier_ratio` / `weight_outlier_gate` |
 
 A failed gate means the edit does not ship, whatever its headline number. A
@@ -64,14 +64,21 @@ more tokens. Every gate passing on a shorter slice is `pass-below-5k`: good
 for a unit test, not for shipping. The slice needs a task in each depth
 stratum, so four or more tasks; fewer is refused.
 
+A depth stratum where base and edit both solve nothing is listed in
+`unmeasured_strata`: a regression could not show there. If every gate passes
+otherwise, the verdict is `pass-unmeasured-depth`, not `pass`. On a slice
+below 5,000 tokens the verdict stays `pass-below-5k`; check the list there.
+
 The outlier gate has two limits. The 2x bound is a choice, not a measurement.
 A weight that is more than half exact zeros has no median to divide by: it is
 reported with `base: null` and not judged, and `measured` counts the weights
 that were. Trained weights are dense, so this only affects hand-built models.
 
-`placebo_delta_ratio` in the report is the size of the placebo's weight delta
-over the edit's. The placebo matches the norm of the direction, not of the
-delta, so a ratio far below 1 means the placebo barely changed the model.
+`placebo_delta_ratio` in the report is the size of the placebo's weight change
+over the edit's, and is 1 up to rounding. Reports made before the size match
+show less, often far less: their placebo barely changed the model, so their
+paired gate was easier to pass. If the placebo cannot change a weight that the
+edit changes, `run_gates` refuses.
 
 ## Checking the gates
 
@@ -87,11 +94,11 @@ python3 scripts/bench_wsp_gates.py --negative-control  # break each gate, expect
 
 | suite | an edit that must pass | what must fail |
 |---|---|---|
-| orthogonal | removing the extracted closing direction | the orthogonal placebo submitted as the edit |
+| orthogonal | removing the extracted closing direction, against placebos of the same size | the orthogonal placebo submitted as the edit |
 | export | the saved adapter, loaded by PEFT, equals the gated model | targets PEFT cannot reach, FP16 overflow |
-| closed_5k | healthy model solves every task | one loop, a context without its first eighth, an edit that breaks the question token, a stratum lost at an equal or better total |
+| closed_5k | healthy model solves every task | one loop, a context without its first eighth, an edit that breaks the question token, a stratum lost at an equal or better total, a plain pass over a stratum neither arm solves |
 | niah | healthy model recalls 4 of 4 | an edit that loses one key, or trades two keys for two others |
-| monotonic | sweep whose best offset is inside the range | best offset at either bound, a dip, a non-finite score, a patch that does not match its curve |
+| monotonic | sweep whose best offset is inside the range | best offset at either bound, a dip, a second bump on either side, a non-finite score, a patch that does not match its curve |
 | outlier | a one-hot edit that scales the largest column by 1.5 | the same edit at 2.5 |
 
 Exit code 44 means a gate gave the wrong answer.
@@ -108,7 +115,7 @@ Exit code 44 means a gate gave the wrong answer.
 These terms have no earlier in-repo definition; flagged to the coordinator
 on claim (the "WB #326" number is likewise not in the cross-pollination
 workbook). The module docstring is normative: WSP = Weight-Space Patch,
-Concept Country and its norm-matched orthogonal placebo, the closing/loop
+Concept Country and its size-matched orthogonal placebo, the closing/loop
 directions, and the Closed 5k+ slice as specified above. The same holds for
 "stratified accuracy" and the "Coreglass max/median weight-outlier" metric:
 neither name appears in Coreglass, in this repo or in the workbook, so the

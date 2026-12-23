@@ -156,8 +156,8 @@ def closing_edit(model: torch.nn.Module, strength: float = 1.0) -> tuple[wsp.Dir
 
 
 def orthogonal_suite(closed_ctx: int, niah_ctx: int, n_tasks: int) -> Suite:
-    """The closing edit wins, its orthogonal placebo changes nothing, and the
-    exported adapter does what the gates measured."""
+    """The closing edit wins against orthogonal placebos that change every
+    weight as much as it does, and a placebo submitted as the edit does not."""
     out = Suite()
     model = planted_model()
     dirs, patch = closing_edit(model)
@@ -167,6 +167,10 @@ def orthogonal_suite(closed_ctx: int, niah_ctx: int, n_tasks: int) -> Suite:
                all(abs(float(p @ unit) / float(p.norm())) < 1e-6 for p in placebos), True)
     out.expect("placebo norm matches, 32 seeds",
                all(abs(float(p.norm() / dirs.closing.norm()) - 1) < 1e-6 for p in placebos), True)
+    want = wsp.delta_norms(patch)
+    out.expect("placebo changes each weight as much as the edit, 32 seeds",
+               all(abs(size / want[name] - 1) < 1e-5 for seed in range(32) for name, size in
+                   wsp.delta_norms(wsp.placebo_lora_patch(model, dirs, patch, seed)).items()), True)
 
     tensors = {key.split(".")[-3] + key[-9:-7]: value for key, value in patch["tensors"].items()}
     others = torch.stack([p / p.norm() for p in placebos])
@@ -276,6 +280,9 @@ def closed_suite(closed_ctx: int, niah_ctx: int, n_tasks: int) -> Suite:
             lambda tokens: -1 if stratum_of[id(tokens)] == stratum else reader(tokens), tasks)
 
     trade = wsp.closed_slice_gate(blind_to(0), blind_to(1))
+    same = wsp.closed_slice_gate(blind_to(0), blind_to(0))
+    out.expect("a stratum that neither arm solves is unmeasured, not regressed",
+               [same["unmeasured_strata"], same["regressed_strata"], same["pass"]], [[0], [], True])
     out.expect("an edit that buys the farthest stratum with the next, total not lower",
                [trade["edit"] >= trade["base"], trade["regressed_strata"], trade["pass"]],
                [True, [1], False])
@@ -338,7 +345,10 @@ CURVES = (
     ("peak behind a dip", (0.5, 0.1, 0.4, 0.9, 0.3), 3, False),
     ("flat curve chooses no edit", (0.5,) * 5, 2, True),
     ("tie goes to the smaller offset", (0.1, 0.2, 0.3, 0.9, 0.9), 3, True),
-    ("tie across zero, dip between", (0.1, 0.9, 0.2, 0.9, 0.1), 1, True),
+    ("tie across zero, dip between", (0.1, 0.9, 0.2, 0.9, 0.1), 1, False),
+    ("second bump above the peak", (0.1, 0.9, 0.3, 0.7, 0.2), 1, False),
+    ("second bump below the peak", (0.2, 0.7, 0.3, 0.9, 0.1), 3, False),
+    ("a flat step is not a bump", (0.1, 0.5, 0.9, 0.5, 0.5), 2, True),
 )
 
 
@@ -379,6 +389,17 @@ def monotonic_suite(closed_ctx: int, niah_ctx: int, n_tasks: int) -> Suite:
                [report["verdict"], report["gates"]["closed_slice_nonregression"]["edit"],
                 report["gates"]["niah_recall_nonregression"]["edit"]],
                [clean_verdict(closed_ctx), 1.0, 1.0])
+    blind = planted_model()
+    lo, span = closed_ctx // 64, closed_ctx // 8 - closed_ctx // 64
+    with torch.no_grad():  # no position code, so nothing in the farthest stratum can be read
+        blind.pos.weight[lo:lo + span // wsp.CLOSED_SLICE_STRATA] = 0.0
+    report = wsp.run_gates(blind, dt_patch=wsp.gdn_dt_sweep(blind, recall),
+                           slice_tasks=tasks, niah_ctx=niah_ctx)
+    out.expect("dt patch that repairs every depth but one that neither model reads",
+               [report["verdict"],
+                report["gates"]["closed_slice_nonregression"]["unmeasured_strata"]],
+               ["pass-unmeasured-depth" if closed_ctx >= wsp.CLOSED_SLICE_FLOOR
+                else "pass-below-5k", [0]])
     out.refuses("a sweep that chose no edit", lambda: wsp.run_gates(
         planted_model(1.0), dt_patch=sweeps["optimum out of range"], slice_tasks=tasks))
     out.refuses("a dt patch from another model", lambda: wsp.run_gates(
@@ -465,7 +486,20 @@ def _sabotages() -> dict[str, tuple[str, object, str, Callable]]:
         gate = monotonic(quality, chosen, effort)
         at_top = chosen == len(quality) - 1
         return {**gate, "at_boundary": at_top,
-                "pass": gate["monotone_rise"] and not at_top and gate["effort_dominates"]}
+                "pass": gate["monotone_rise"] and gate["monotone_fall"] and not at_top
+                        and gate["effort_dominates"]}
+
+    def rising_side_only(quality, chosen, effort=None):
+        gate = monotonic(quality, chosen, effort)
+        return {**gate, "pass": gate["monotone_rise"] and not gate["at_boundary"]
+                                and gate["effort_dominates"]}
+
+    def blind_depth_hidden(base, edit):
+        return {**closed_gate(base, edit), "unmeasured_strata": []}
+
+    def direction_norm_only(model, directions, patch, seed):
+        return wsp.build_lora_patch(model, wsp.placebo_directions(directions, seed),
+                                    scale=patch["scale"], targets=patch["targets"])
 
     def scale_twice(patch, out):
         save(patch, out)
@@ -477,13 +511,18 @@ def _sabotages() -> dict[str, tuple[str, object, str, Callable]]:
     return {
         "closed slice without a question": ("closed_5k", wsp, "build_closed_slice", no_question),
         "closed gate on the total alone": ("closed_5k", wsp, "closed_slice_gate", total_only),
+        "blind depth not reported": ("closed_5k", wsp, "closed_slice_gate", blind_depth_hidden),
         "outlier gate without a limit": ("outlier", wsp, "weight_outlier_gate", no_limit),
         "NIAH prompt without its key": ("niah", wsp, "score_niah_recall", key_cut_off),
         "NIAH gate on the rate alone": ("niah", lrg, "recall_regression_gate", rate_only),
         "only the upper bound checked": ("monotonic", wsp, "monotonic_effort_gate",
                                          upper_bound_only),
+        "only the rising side checked": ("monotonic", wsp, "monotonic_effort_gate",
+                                         rising_side_only),
         "placebo that is the edit itself": ("orthogonal", wsp, "placebo_directions",
                                             lambda directions, seed: directions),
+        "placebo matched on the direction alone": ("orthogonal", wsp, "placebo_lora_patch",
+                                                   direction_norm_only),
         "paired gate that always passes": ("orthogonal", wsp, "paired_seed_gate",
                                            lambda effect_fn, seeds=(0, 1): {"pass": True}),
         "adapter that applies scale twice": ("export", wsp, "save_lora_patch", scale_twice),

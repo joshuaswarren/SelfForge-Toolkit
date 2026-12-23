@@ -587,7 +587,7 @@ def verify(path: str | Path) -> str:
         schema = made["schema"]
         listed = {role: {Path(a["path"]) / name: recorded for name, recorded in a["files"].items()}
                   for role, a in made["adapters"].items()}
-    except (OSError, ValueError) as why:
+    except (OSError, ValueError, RecursionError) as why:  # JSON nested too deep is a RecursionError
         raise Refused(f"{path} cannot be read: {why}") from why
     except (KeyError, TypeError, AttributeError):
         schema, listed = None, {}
@@ -602,7 +602,13 @@ def verify(path: str | Path) -> str:
         for file, recorded in files.items():
             if not file.is_file():
                 bad.append(f"{role}: {file} is missing")
-            elif sha256(file) != recorded:
+                continue
+            try:
+                same = sha256(file) == recorded
+            except OSError as why:  # no permission, or a disk error: not verified, so not served
+                bad.append(f"{role}: {file} cannot be read: {why.strerror or why}")
+                continue
+            if not same:
                 bad.append(f"{role}: {file} has changed")
     if bad:
         raise Refused("; ".join(bad))

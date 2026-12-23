@@ -164,6 +164,47 @@ promotes only when its held-out score strictly beats the base's on the
 same split, with zero safety/format regressions — the same gate
 SelfForge-35B ships under.
 
+## Checks before RL and before trusting an eval
+
+**Base-coverage screen.** A task that the starting policy never solves gives RL
+no signal, so its rollouts are wasted. Run the starting policy at least `k`
+times per task, then split the task file:
+
+```bash
+python3 scripts/pre_rl_coverage_screen.py --tasks tasks.jsonl \
+    --rollouts base-rollouts.jsonl --k 8 --out-dir runs/coverage
+```
+
+| Output | Rule |
+|---|---|
+| `rl.jsonl` | at least one pass |
+| `sft_cold_start.jsonl` | zero passes in `k` or more graded attempts |
+| `needs_rollouts.jsonl` | zero passes, fewer than `k` graded attempts |
+
+Zero passes are weak evidence at small `k`: 0 of 8 only shows that the true pass
+rate is below about 31% (95% bound), 0 of 32 below about 9%. `report.json` gives
+the bound for each task. Attempts that were not graded never count as failures.
+
+**Contamination audit.** Flags held-out documents that the model may have trained
+on. It needs the loss of every eval document at every saved checkpoint:
+
+```bash
+python3 scripts/checkpoint_contamination_audit.py --losses losses.jsonl \
+    --eval-docs eval.jsonl --train corpus/*.jsonl --out-dir runs/contamination
+```
+
+A document is excluded if either signal fires, and the report says which one:
+
+- its loss falls 5% or more between consecutive checkpoints, relative to the
+  median change in its category; or
+- 10% or more of its word 13-grams appear in the training text.
+
+`clean_doc_ids.txt` lists what is left. Documents in a category with fewer than
+five members are reported as `unscreened`, not clean. The loss method follows
+Prime Intellect's [INTELLECT-5-mini report](https://www.primeintellect.ai/pretraining);
+the 10% overlap limit is our own choice. Neither tool has been run on a real
+SelfForge checkpoint series yet.
+
 ## Experimental BF16 checkpoint deltas
 
 `scripts/bf16_delta.py` losslessly encodes raw, little-endian BF16 tensor bytes

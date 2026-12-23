@@ -512,11 +512,23 @@ def score(role: str, heldout: str | Path, answers: str | Path, verdicts: str | P
 # ---- adapter manifest ---------------------------------------------------------------------------
 
 def _tensor_names(path: Path) -> list[str]:
-    with path.open("rb") as fh:
-        size = struct.unpack("<Q", fh.read(8))[0]
-        if size > path.stat().st_size:
-            raise Refused(f"{path} is not a safetensors file")
-        return [name for name in json.loads(fh.read(size)) if name != "__metadata__"]
+    """The names in the header, once the data after it is as long as the header says.
+
+    The header comes first, so a half-copied file still names every tensor.
+    """
+    held = path.stat().st_size - 8
+    try:
+        with path.open("rb") as fh:
+            size = struct.unpack("<Q", fh.read(8))[0]
+            if size > held:
+                raise ValueError("the header is cut off")
+            tensors = {name: entry for name, entry in json.loads(fh.read(size)).items() if name != "__metadata__"}
+        wanted = max((entry["data_offsets"][1] for entry in tensors.values()), default=0)
+    except (struct.error, ValueError, KeyError, IndexError, TypeError, AttributeError) as why:
+        raise Refused(f"{path} is not a safetensors file") from why
+    if held - size != wanted:
+        raise Refused(f"{path} has {held - size} bytes of tensor data, not {wanted}; copy it again")
+    return list(tensors)
 
 
 def _check_weights(path: Path) -> None:
@@ -543,7 +555,12 @@ def _adapter(folder: Path, base: str) -> dict:
     config_path = folder / "adapter_config.json"
     if not config_path.is_file():
         raise Refused(f"{folder} has no adapter_config.json")
-    config = json.loads(config_path.read_text())
+    try:
+        config = json.loads(config_path.read_text())
+    except ValueError:
+        config = None
+    if not isinstance(config, dict):
+        raise Refused(f"{config_path} is not a JSON object")
     peft = "peft_type" in config
     _check_config(folder, config, config.get("peft_type" if peft else "fine_tune_type"))
     trained_on = config.get("base_model_name_or_path" if peft else "model")

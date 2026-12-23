@@ -452,6 +452,49 @@ def test_manifest_accepts_peft_and_mlx_adapters_and_serves_only_gated_ones(tmp_p
     assert made["adapters"]["triage"]["gate"] == "not run" and made["mlx_serve_args"] == []
 
 
+def whole_adapter(folder):
+    """An adapter as PEFT saves it, with real tensor data."""
+    torch, st = pytest.importorskip("torch"), pytest.importorskip("safetensors.torch")
+    weights = peft(folder) / "adapter_model.safetensors"
+    st.save_file({f"m.q_proj.lora_{side}.weight": torch.ones(4, 4) for side in "AB"}, weights, metadata={"format": "pt"})
+    return weights
+
+
+def test_a_half_copied_adapter_is_refused_not_hashed(tmp_path):
+    weights = whole_adapter(tmp_path / "p")
+    whole = weights.read_bytes()
+    assert rl.manifest("base/9b", {"triage": tmp_path / "p"}, {}, {})["adapters"]["triage"]["files"][weights.name]
+    data = len(whole) - 128  # two float32 tensors of 4 x 4
+    # The header comes first, so a copy that stops anywhere after it still names every tensor.
+    for size in (len(whole) - 1, len(whole) - 64, data):
+        weights.write_bytes(whole[:size])
+        with pytest.raises(rl.Refused, match=f"{size - data} bytes of tensor data, not 128"):
+            rl.manifest("base/9b", {"triage": tmp_path / "p"}, {}, {})
+    weights.write_bytes(whole + b"\0")
+    with pytest.raises(rl.Refused, match="129 bytes of tensor data, not 128"):
+        rl.manifest("base/9b", {"triage": tmp_path / "p"}, {}, {})
+
+
+@pytest.mark.parametrize("raw", [
+    b"", b"\0" * 7, struct.pack("<Q", 9) + b"[1, 2]", struct.pack("<Q", 8) + b"not json", struct.pack("<Q", 2) + b"[]",
+    struct.pack("<Q", 8) + b'{"a": 1}', struct.pack("<Q", 9) + b'{"a": {}}', struct.pack("<Q", 4) + b"\xff\xfe\xfd\xfc",
+], ids=["empty", "short-size", "short-header", "text", "list", "number", "no-offsets", "not-utf8"])
+def test_a_damaged_weight_file_is_refused_by_the_command(tmp_path, capsys, raw):
+    folder = peft(tmp_path / "p")
+    (folder / "adapter_model.safetensors").write_bytes(raw)
+    args = ["manifest", "--base", "base/9b", "--adapter", f"triage={folder}", "--out", str(tmp_path / "roles.json")]
+    assert rl.main(args) == rl.REFUSE and "is not a safetensors file" in capsys.readouterr().err
+    assert not (tmp_path / "roles.json").exists()
+
+
+@pytest.mark.parametrize("text", ["", '{"peft_type": "LO', "[]", "3"])
+def test_a_damaged_adapter_config_is_refused_by_the_command(tmp_path, capsys, text):
+    folder = peft(tmp_path / "p")
+    (folder / "adapter_config.json").write_text(text)
+    args = ["manifest", "--base", "base/9b", "--adapter", f"triage={folder}", "--out", str(tmp_path / "roles.json")]
+    assert rl.main(args) == rl.REFUSE and "adapter_config.json is not a JSON object" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("kw, why", [
     ({"names": ("m.q_proj.weight",)}, "merged"),
     ({"names": ("m.q_proj.lora_A.weight",)}, "pair"),

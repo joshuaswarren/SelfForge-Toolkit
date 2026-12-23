@@ -260,6 +260,37 @@ def test_missing_candidate_source_rejected(tmp_path):
         "eval_integrity: missing_source")
 
 
+# What the CUDA loops log when the proposer wrote plain PyTorch: its answer is in ``source``, and
+# ``candidate_source`` holds the code that torch.compile made from it.
+COMPILER_OUTPUT = (
+    "# AOT ID: ['226_inference']\nimport torch\nfrom torch._inductor.runtime.triton_helpers import tl_math\n"
+    + TRITON_KERNEL)
+PLAIN_ANSWER = "def forward(q, s):\n    return (q.view(q.shape[0], -1, 64) * s).view(q.shape[0], -1)"
+
+
+@pytest.mark.parametrize("answer, reason", [
+    ({"source": PLAIN_ANSWER}, "eval_integrity: eager_wrapper"), ({}, "eval_integrity: missing_source")])
+def test_compiler_output_never_enters_a_shard(tmp_path, answer, reason):
+    traces = _jsonl(tmp_path / "h.jsonl", [_row("w1", src=COMPILER_OUTPUT, **answer), _row("w2")])
+    manifest = pkg.package([traces], tmp_path / "o")
+    assert manifest["counts"]["sft_rows"] == manifest["counts"]["grpo_rows"] == 1
+    assert [(s["trace_id"], s["reason"]) for s in manifest["skipped_rows"]] == [("w1", reason)]
+    assert "AOT ID" not in "".join(p.read_text() for p in (tmp_path / "o").glob("*.jsonl"))
+
+
+def test_the_proposers_own_triton_is_trained_on_beside_compiler_output(tmp_path):
+    traces = _jsonl(tmp_path / "h.jsonl", [_row("w1", src=COMPILER_OUTPUT, source=TRITON_KERNEL)])
+    pkg.package([traces], tmp_path / "o")
+    [row] = [json.loads(line) for p in (tmp_path / "o").glob("sft-*.jsonl") for line in p.read_text().splitlines()]
+    assert row["messages"][-1]["content"] == TRITON_KERNEL
+
+
+def test_a_kernel_that_imports_inductor_helpers_is_kept(tmp_path):
+    kernel = "from torch._inductor.runtime.triton_helpers import tl_math\n" + TRITON_KERNEL
+    manifest = pkg.package([_jsonl(tmp_path / "h.jsonl", [_row("w1", src=kernel)])], tmp_path / "o")
+    assert manifest["counts"]["sft_rows"] == 1
+
+
 def test_staging_dir_cross_check(tmp_path):
     traces = _jsonl(tmp_path / "h.jsonl", [_row("w-staged"), _row("w-missing")])
     staging = tmp_path / "staged"

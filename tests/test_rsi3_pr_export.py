@@ -210,6 +210,14 @@ def test_validator_rejects_each_broken_contract(tmp_path):
     assert receipt["schema"] == "selfforge-rsi3-abba-receipt/1"
 
 
+def test_compiler_output_is_not_exported(tmp_path):
+    generated = f"# AOT ID: ['4_inference']\n{CU_CAND}"
+    queue = _write_jsonl(tmp_path / "q.jsonl", [_queue_row(candidate_source=generated)])
+    manifest = exp.export_candidates(tmp_path / "out", queue_paths=[queue])
+    assert manifest["counts"] == {"exported": 0, "skipped": 1}
+    assert manifest["skipped"][0]["reason"] == "missing_candidate_source"
+
+
 def test_missing_source_and_duplicate_ids_skip_without_bundles(tmp_path):
     rows = [
         _queue_row(candidate_id="rsi3-nosrc", candidate_source="", baseline_source=""),

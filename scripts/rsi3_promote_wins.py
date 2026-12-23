@@ -350,10 +350,20 @@ def normalize_family(row: dict[str, Any]) -> str:
     return cands[0]
 
 
+# The header above the code that torch.compile generates. The name "torch._inductor" is no sign of that:
+# kernels written by a model import helpers from there too.
+_COMPILER_OUTPUT = re.compile(r"^# AOT ID: \[", re.MULTILINE)
+
+
 def extract_candidate_source(row: dict[str, Any]) -> str:
+    """The kernel that the proposer wrote.
+
+    The CUDA loops put the output of ``torch.compile`` in ``candidate_source`` when the proposer wrote plain
+    PyTorch. Nobody proposed that code, so it is skipped and the proposer's own ``source`` is judged.
+    """
     for key in ("candidate_source", "optimized_code", "source", "code"):
         val = row.get(key)
-        if isinstance(val, str) and val.strip():
+        if isinstance(val, str) and val.strip() and not _COMPILER_OUTPUT.search(val):
             return val
     return ""
 

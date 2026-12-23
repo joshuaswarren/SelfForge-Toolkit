@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from bisect import bisect_right
 from collections import defaultdict
@@ -29,6 +30,9 @@ from gated_erl import paired_bootstrap_gate  # noqa: E402
 from gen7_qwen4 import EFFORTS, MODES  # noqa: E402
 
 SCHEMA = "gen7-checkpoint-select/1"
+# Solve-rate points or token ratios this close are equal. One attempt moves a setting's rate by
+# 100 / (tasks * attempts) points; sums of thirds differ by about 1e-14 with the tasks they fall on.
+LEVEL = 1e-9
 
 
 @dataclass(frozen=True)
@@ -117,15 +121,26 @@ def refusals(settings: list[Setting], mode: str, max_drop: float, min_coverage: 
         if not s.tasks or s.coverage < min_coverage:
             reasons.append(f"{where}: {s.coverage:.0%} of tasks graded for both models")
             continue
-        if s.delta < -max_drop:
+        if s.delta < -max_drop - LEVEL:
             reasons.append(f"{where}: solve rate {s.delta:+.1f} points")
-        if s.hi < 0:
+        if s.hi < -LEVEL:
             reasons.append(f"{where}: solve rate interval [{s.lo:+.1f}, {s.hi:+.1f}] is below zero")
         if mode == "compression":
             for name, ratio in (("output tokens", s.token_ratio), ("tool calls", s.tool_ratio)):
-                if ratio is None or ratio >= 1:
+                if ratio is None or ratio >= 1 - LEVEL:
                     reasons.append(f"{where}: no saving in {name} per solved attempt")
     return reasons
+
+
+def _best(policies: list[str], value, sign: int = 1) -> list[str]:
+    """The policies level with the largest ``sign * value``."""
+    top = max(sign * value(p) for p in policies)
+    return [p for p in policies if sign * value(p) >= top - LEVEL]
+
+
+def _step_order(policy: str) -> list:
+    """Sort key that reads numbers as numbers: step-90 comes before step-100."""
+    return [int(part) if i % 2 else part for i, part in enumerate(re.split(r"(\d+)", policy))]
 
 
 def select(results: dict[str, list[Setting]], mode: str, *, max_drop: float = 5.0,
@@ -137,6 +152,10 @@ def select(results: dict[str, list[Setting]], mode: str, *, max_drop: float = 5.
     setting, then takes the fewest tokens within ``tie_points`` of the best
     mean. The three limits are our choice, set so that the published results
     of the Pi and OpenCode adapters lead to the released step 140 in both.
+
+    Checkpoints still level after that go to the earliest step, and the rest
+    are listed under ``tied``. Two values are level within ``LEVEL``, so
+    neither rounding nor the order of ``results`` decides.
     """
     if mode not in MODES:
         raise ValueError(f"unknown mode: {mode}")
@@ -154,18 +173,17 @@ def select(results: dict[str, list[Setting]], mode: str, *, max_drop: float = 5.
             "refused": refusals(settings, mode, max_drop, min_coverage),
             "settings": [asdict(s) for s in settings],
         }
-    eligible = {p: row for p, row in table.items() if not row["refused"]}
-
-    def quality(policy):
-        row = eligible[policy]
-        return row["mean_delta"], row["worst_delta"]
-
-    chosen = max(eligible, key=quality, default=None)
-    if chosen and mode == "compression":
-        bar = eligible[chosen]["mean_delta"] - tie_points
-        tied = [p for p in eligible if eligible[p]["mean_delta"] >= bar]
-        chosen = min(tied, key=lambda p: (eligible[p]["mean_token_ratio"], *(-q for q in quality(p))))
-    return {"chosen": chosen, "candidates": table}
+    level = [p for p, row in table.items() if not row["refused"]]
+    if not level:
+        return {"chosen": None, "tied": [], "candidates": table}
+    if mode == "compression":
+        bar = max(table[p]["mean_delta"] for p in level) - tie_points
+        level = [p for p in level if table[p]["mean_delta"] >= bar - LEVEL]
+        level = _best(level, lambda p: table[p]["mean_token_ratio"], -1)
+    for key in ("mean_delta", "worst_delta"):
+        level = _best(level, lambda p: table[p][key])
+    chosen, *tied = sorted(level, key=_step_order)
+    return {"chosen": chosen, "tied": tied, "candidates": table}
 
 
 def budget_curve(attempts: list[Attempt], budgets: list[int]) -> dict:

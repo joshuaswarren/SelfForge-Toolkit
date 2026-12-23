@@ -1,0 +1,599 @@
+#!/usr/bin/env python3
+"""Zero-init Embedding Skip Connections for a pretrained model, and a diagnostic (WB #330).
+
+Embedding Skip Connections (ESC; Abreu, Pagnoni, Fazel-Zarandi, Lewis,
+Bhosale, Gonugondla, Rajput, *Residual Stream Expansion in Practice: Costs,
+Trade-offs, and Embedding Skip Connections*, arXiv:2612.36000v1, FAIR at
+Meta; written from the paper alone, no code was released) add the normalized
+token embedding to the residual stream before every layer after the first,
+through one learned scalar per layer::
+
+    e = RMSNorm_E(u)                     u = the token embedding, one norm for all layers
+    h(0) = alpha_0 * u
+    h(l) <- h(l) + alpha_l * e           l = 1 .. L-1, before the layer's sublayers
+
+and, for a model with n residual streams (the paper's mHC and Gated Residual
+sections), one scalar per layer and stream: ``h_i <- h_i + alpha_{l,i} * e``.
+
+The paper trains from scratch and starts every ``alpha`` at 1. This toolkit
+post-trains models that already work, so everything here starts at **zero**
+and zero is the pretrained model:
+
+* ``alpha`` (``[L-1, n]``) starts at 0: no shortcut.
+* ``scale_delta`` (``[n]``): the embedding scale is ``1 + scale_delta``.
+* ``gain_delta`` (``[d]``): the shortcut norm's gain is ``1 + gain_delta``.
+
+So an untrained ESC leaves every logit equal to the base model's, weight
+decay pulls toward the pretrained function instead of away from it, and the
+gradient of ``alpha`` at zero says, before any training, how much each layer
+would gain from seeing the embedding again. ``diagnose`` measures that.
+
+Attached through forward hooks, like the LoRA in ``scripts/gen81_train.py``:
+the model's own modules and state dict are untouched, and the parameters go
+to any optimizer next to an adapter's (``gen81_train.fit`` takes them as is).
+
+What a reader should know before relying on it:
+
+* The shortcut reads the embedding with a stop-gradient. Every trainer here
+  freezes the base, so nothing changes for them; it is also what lets one
+  stored embedding serve every layer under gradient checkpointing.
+* A scalar belongs to a layer *module*. A looped model (GLM-5.4's
+  ``glm_loop``) runs a module once per cycle and adds its shortcut each time,
+  with the same scalar, as it reuses every other weight of that layer.
+* The embedding scale multiplies the first layer's input. That is the token
+  embedding in a rotary model (Qwen4, GLM-5.4); a model that adds position
+  embeddings before the first layer has those scaled too. Pass
+  ``embedding_scale=False`` to leave it out.
+* A trained ESC cannot be merged into checkpoint weights: it is a new term in
+  the forward pass. ``catalyst_merge``, GGUF and MLX export do not carry it,
+  which is why ``gen81_train`` has no flag for it.
+* With gradient checkpointing on, a backward must run before the next
+  forward, as it does in ``gen81_train.fit``: a checkpointed layer replays its
+  shortcut from the embedding of the latest forward.
+
+Usage::
+
+    python3 scripts/esc_skip.py plan --config MODEL/config.json
+    python3 scripts/esc_skip.py diagnose --model MODEL --corpus ROWS.jsonl --out receipt.json
+
+Exit 0 when written, 44 when an input is refused.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import math
+import os
+import sys
+import weakref
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import torch
+
+SCHEMA = "selfforge-esc/1"
+PLAN_SCHEMA = "selfforge-esc-plan/1"
+DIAGNOSTIC_SCHEMA = "selfforge-esc-diagnostic/1"
+REFUSE = 44
+EPS = 1e-6
+# Where a decoder's layer list lives, tried in order when ``layers`` is not given.
+LAYER_PATHS = ("model.language_model.layers", "language_model.layers", "model.layers",
+               "transformer.h", "layers")
+# (prelude, loop, coda, cycles) under the two published namings: GLM-5.4's glm_loop and Dory2.0's.
+LOOP_KEYS = (("loop_prelude_layers", "loop_layers", "loop_coda_layers", "loop_cycles"),
+             ("n_input_layers", "n_recurrent_layers", "n_output_layers", "n_recurrent_loops"))
+_ATTACHED: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+class Refused(ValueError):
+    """An input this module will not work on; the CLI exits 44."""
+
+
+# ---- the plan: what ESC adds to a model, from its config alone -----------------------------
+
+def _count(value: Any, name: str, minimum: int) -> int:
+    if type(value) is not int or value < minimum:
+        raise Refused(f"{name} must be an integer of at least {minimum}, got {value!r}")
+    return value
+
+
+def loop_invocations(config: Mapping[str, Any], modules: int) -> tuple[int, ...]:
+    """How many times each layer module runs per token: all ones unless the
+    config describes a looped model, in which case the loop region runs once
+    per cycle. A config naming only some of the loop keys is refused."""
+    for keys in LOOP_KEYS:
+        present = [k for k in keys if config.get(k) is not None]
+        if not present:
+            continue
+        if len(present) != len(keys):
+            raise Refused(f"loop config names {present} but not {sorted(set(keys) - set(present))}")
+        prelude, loop, coda = (_count(config[k], k, 0) for k in keys[:3])
+        cycles = _count(config[keys[3]], keys[3], 1)
+        if prelude + loop + coda != modules:
+            raise Refused(f"loop regions (prelude {prelude} + loop {loop} + coda {coda}) do not "
+                          f"add up to the {modules} layers")
+        return (1,) * prelude + (cycles,) * loop + (1,) * coda
+    return (1,) * modules
+
+
+@dataclass(frozen=True)
+class EscPlan:
+    """What ESC adds to one model. ``invocations[l]`` is how often layer
+    module ``l`` runs per token."""
+
+    modules: int
+    streams: int
+    hidden: int
+    invocations: tuple[int, ...]
+    embedding_scale: bool = True
+
+    def __post_init__(self) -> None:
+        _count(self.modules, "modules", 2)
+        _count(self.streams, "streams", 1)
+        _count(self.hidden, "hidden", 1)
+        if len(self.invocations) != self.modules:
+            raise Refused(f"{len(self.invocations)} invocation counts for {self.modules} layers")
+        if self.embedding_scale and self.invocations[0] != 1:
+            raise Refused("the first layer is inside the loop, so the embedding scale would be "
+                          "applied on every cycle; pass embedding_scale=False")
+
+    def summary(self) -> dict[str, Any]:
+        scalars = (self.modules - 1) * self.streams
+        scale = self.streams if self.embedding_scale else 0
+        return {
+            "schema": PLAN_SCHEMA, "modules": self.modules, "streams": self.streams,
+            "hidden": self.hidden, "steps": sum(self.invocations),
+            "looped_modules": sum(1 for n in self.invocations if n > 1),
+            "shortcut_scalars": scalars, "embedding_scale_scalars": scale,
+            "norm_gain": self.hidden, "parameters": scalars + scale + self.hidden,
+            "shortcut_additions_per_token": sum(self.invocations[1:]),
+        }
+
+
+def plan_from_config(config: Mapping[str, Any], *, embedding_scale: bool = True) -> EscPlan:
+    """Read a Hugging Face ``config.json`` (the text tower's, when nested)."""
+    text = config.get("text_config")
+    if text is None:
+        text = config
+    if not isinstance(text, Mapping):
+        raise Refused("text_config is not a mapping")
+    modules = _count(text.get("num_hidden_layers"), "num_hidden_layers", 2)
+    return EscPlan(modules=modules, streams=_count(text.get("hc_count", 1), "hc_count", 1),
+                   hidden=_count(text.get("hidden_size"), "hidden_size", 1),
+                   invocations=loop_invocations(text, modules), embedding_scale=embedding_scale)
+
+
+# ---- the shortcut itself --------------------------------------------------------------------
+
+def _resolve(model: torch.nn.Module, path: str) -> torch.nn.Module | None:
+    node: Any = model
+    for part in path.split("."):
+        node = getattr(node, part, None)
+        if node is None:
+            return None
+    return node if isinstance(node, torch.nn.Module) else None
+
+
+def _config_dict(model: torch.nn.Module) -> dict[str, Any]:
+    config = getattr(model, "config", None)
+    if config is None:
+        return {}
+    data = config.to_dict() if hasattr(config, "to_dict") else dict(config)
+    text = data.get("text_config")
+    return dict(text) if isinstance(text, Mapping) else data
+
+
+class EmbeddingSkip(torch.nn.Module):
+    """The ESC parameters of one model and the hooks that apply them.
+
+    Build it with ``attach``. All three parameters start at zero, which is the
+    base model. ``remove()`` takes the hooks off again.
+    """
+
+    def __init__(self, plan: EscPlan, *, layers: str, embedding: str | None, eps: float = EPS):
+        super().__init__()
+        if not 0 < eps < math.inf:
+            raise Refused(f"eps must be finite and positive, got {eps}")
+        self.plan = plan
+        self.layers_path = layers
+        self.embedding_path = embedding
+        self.eps = float(eps)
+        self.alpha = torch.nn.Parameter(torch.zeros(plan.modules - 1, plan.streams))
+        self.gain_delta = torch.nn.Parameter(torch.zeros(plan.hidden))
+        self.scale_delta = (torch.nn.Parameter(torch.zeros(plan.streams))
+                            if plan.embedding_scale else None)
+        self._handles: list = []
+        self._normed: torch.Tensor | None = None
+        self._enabled = True
+        self._probe: dict[int, dict[str, Any]] | None = None
+
+    # -- state ------------------------------------------------------------------------------
+
+    def is_zero(self) -> bool:
+        """True while every parameter is exactly zero: the base model."""
+        return all(not bool(p.detach().ne(0).any()) for p in self.parameters())
+
+    @contextlib.contextmanager
+    def disabled(self):
+        """Run the model as if nothing were attached."""
+        before, self._enabled = self._enabled, False
+        try:
+            yield self
+        finally:
+            self._enabled = before
+
+    @contextlib.contextmanager
+    def probing(self, store: dict[int, dict[str, Any]]):
+        """Collect per-layer stream statistics into ``store`` (see ``diagnose``)."""
+        before, self._probe = self._probe, store
+        try:
+            yield store
+        finally:
+            self._probe = before
+
+    def remove(self) -> None:
+        for handle in self._handles:
+            handle.remove()
+        self._handles = []
+        self._normed = None
+        for model, owner in list(_ATTACHED.items()):
+            if owner is self:
+                del _ATTACHED[model]
+
+    # -- hooks ------------------------------------------------------------------------------
+
+    def _reset(self, _module, _args, _kwargs) -> None:
+        self._normed = None
+
+    def _capture(self, _module, _inputs, output) -> None:
+        # The first embedding lookup of a forward is the token embedding; a
+        # later call (a per-layer embedding table sharing the module) is not.
+        if not self._enabled or self._normed is not None or not isinstance(output, torch.Tensor):
+            return
+        # Half-precision embeddings are normalized in FP32; FP32 and FP64 keep their own width.
+        u = output.detach().to(torch.promote_types(output.dtype, torch.float32))
+        self._normed = u * torch.rsqrt(u.square().mean(-1, keepdim=True) + self.eps)
+
+    def _layer_hook(self, index: int):
+        streams, hidden = self.plan.streams, self.plan.hidden
+
+        def pre(_module, args, kwargs):
+            if not self._enabled:
+                return None
+            if args and isinstance(args[0], torch.Tensor):
+                h = args[0]
+            elif isinstance(kwargs.get("hidden_states"), torch.Tensor):
+                h = kwargs["hidden_states"]
+            else:
+                raise Refused(f"layer {index} was called without a hidden-state tensor")
+            normed = self._normed
+            if normed is None:
+                raise Refused(f"layer {index} ran before any token embedding was looked up; ESC "
+                              "needs input_ids, not inputs_embeds")
+            if h.shape[-1] != streams * hidden or h.shape[:-1] != normed.shape[:-1]:
+                raise Refused(f"layer {index} got a stream of shape {tuple(h.shape)} for an "
+                              f"embedding of shape {tuple(normed.shape)} and {streams} stream(s) "
+                              f"of width {hidden}")
+            normed = normed.to(h.device)
+            if self._probe is not None:
+                self._record(index, h, normed)
+            if index == 0:
+                if self.scale_delta is None:
+                    return None
+                factor = (1.0 + self.scale_delta).to(device=h.device, dtype=h.dtype)
+                out = (h.unflatten(-1, (streams, hidden)) * factor.unsqueeze(-1)).flatten(-2)
+            else:
+                coefficient = self.alpha[index - 1].unsqueeze(-1) * (1.0 + self.gain_delta)
+                shortcut = normed.unsqueeze(-2) * coefficient.to(h.device)
+                out = h + shortcut.flatten(-2).to(h.dtype)
+            if args and isinstance(args[0], torch.Tensor):
+                return (out, *args[1:]), kwargs
+            return args, {**kwargs, "hidden_states": out}
+
+        return pre
+
+    def _record(self, index: int, h: torch.Tensor, normed: torch.Tensor) -> None:
+        with torch.no_grad():
+            streams = h.detach().to(normed.dtype).unflatten(-1, (self.plan.streams, self.plan.hidden))
+            reduce = tuple(i for i in range(streams.dim()) if i != streams.dim() - 2)
+            rms = streams.square().mean(reduce).sqrt()
+            cosine = torch.nn.functional.cosine_similarity(
+                streams, normed.unsqueeze(-2), dim=-1, eps=1e-12)
+            cosine = cosine.mean(tuple(range(cosine.dim() - 1)))
+        slot = self._probe.setdefault(  # type: ignore[union-attr]
+            index, {"calls": 0, "rms": torch.zeros_like(rms), "cosine": torch.zeros_like(cosine)})
+        slot["calls"] += 1
+        slot["rms"] += rms
+        slot["cosine"] += cosine
+
+    # -- save and load ----------------------------------------------------------------------
+
+    def config(self) -> dict[str, Any]:
+        return {"schema": SCHEMA, "layers": self.layers_path, "embedding": self.embedding_path,
+                "modules": self.plan.modules, "streams": self.plan.streams,
+                "hidden": self.plan.hidden, "embedding_scale": self.plan.embedding_scale,
+                "eps": self.eps}
+
+    def save(self, out: Path) -> Path:
+        from safetensors.torch import save_file
+
+        tensors = {f"esc.{name}": p.detach().cpu().contiguous()
+                   for name, p in self.named_parameters()}
+        for name, tensor in tensors.items():
+            if not bool(torch.isfinite(tensor).all()):
+                raise Refused(f"{name} is not finite; not saving it")
+        out.mkdir(parents=True, exist_ok=True)
+        _replace(out / "esc_model.safetensors",
+                 lambda tmp: save_file(tensors, str(tmp), metadata={"format": "pt"}))
+        _replace(out / "esc_config.json",
+                 lambda tmp: tmp.write_text(json.dumps(self.config(), indent=2) + "\n"))
+        return out
+
+
+def _replace(path: Path, write: Callable[[Path], Any]) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        write(tmp)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def attach(model: torch.nn.Module, *, layers: str | None = None, embedding: str | None = None,
+           streams: int | None = None, embedding_scale: bool = True,
+           eps: float = EPS) -> EmbeddingSkip:
+    """Attach a zero-init ESC to ``model`` and return it.
+
+    ``layers`` is the dotted path of the decoder's layer list (found among
+    ``LAYER_PATHS`` when omitted), ``embedding`` that of the token embedding
+    (``model.get_input_embeddings()`` when omitted), and ``streams`` the
+    number of residual streams (the config's ``hc_count`` when omitted, else
+    1). The model's own parameters and ``requires_grad`` flags are untouched.
+    """
+    if model in _ATTACHED:
+        raise Refused("this model already has an ESC attached; remove() it first")
+    path = layers
+    if path is None:
+        path = next((p for p in LAYER_PATHS
+                     if isinstance(_resolve(model, p), torch.nn.ModuleList)), None)
+        if path is None:
+            raise Refused(f"no layer list at any of {list(LAYER_PATHS)}; pass layers=")
+    stack = _resolve(model, path)
+    if not isinstance(stack, (torch.nn.ModuleList, torch.nn.Sequential)):
+        raise Refused(f"{path!r} is not a layer list of this model")
+    modules = list(stack)
+    if len({id(m) for m in modules}) != len(modules):
+        raise Refused(f"{path!r} lists the same module twice; a looped model must list each "
+                      "layer once and call it again")
+    if embedding is not None:
+        table = _resolve(model, embedding)
+    else:
+        table = model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else None
+    weight = getattr(table, "weight", None)
+    if table is None or not isinstance(weight, torch.Tensor) or weight.dim() != 2:
+        raise Refused("no token embedding table found; pass embedding=")
+    config = _config_dict(model)
+    if streams is None:
+        streams = config.get("hc_count", 1)
+    plan = EscPlan(modules=len(modules), streams=streams, hidden=int(weight.shape[1]),
+                   invocations=loop_invocations(config, len(modules)),
+                   embedding_scale=embedding_scale)
+    esc = EmbeddingSkip(plan, layers=path, embedding=embedding, eps=eps).to(weight.device)
+    esc._handles = [model.register_forward_pre_hook(esc._reset, with_kwargs=True),
+                    table.register_forward_hook(esc._capture)]
+    esc._handles += [module.register_forward_pre_hook(esc._layer_hook(index), with_kwargs=True)
+                     for index, module in enumerate(modules)]
+    _ATTACHED[model] = esc
+    return esc
+
+
+def load(model: torch.nn.Module, source: Path) -> EmbeddingSkip:
+    """Attach the ESC saved at ``source`` to ``model``. A file written for a
+    model of another shape is refused, and the model is left without hooks."""
+    from safetensors.torch import load_file
+
+    try:
+        saved = json.loads((source / "esc_config.json").read_text())
+    except (OSError, ValueError) as error:
+        raise Refused(f"{source}: cannot read esc_config.json: {error}") from error
+    if not isinstance(saved, dict) or saved.get("schema") != SCHEMA:
+        raise Refused(f"{source}: not a {SCHEMA} record")
+    try:
+        tensors = load_file(str(source / "esc_model.safetensors"))
+    except Exception as error:  # safetensors raises its own error types for a damaged file
+        raise Refused(f"{source}: cannot read esc_model.safetensors: {error}") from error
+    esc = attach(model, layers=saved.get("layers"), embedding=saved.get("embedding"),
+                 streams=saved.get("streams"), embedding_scale=bool(saved.get("embedding_scale")),
+                 eps=saved.get("eps", EPS))
+    try:
+        if (esc.plan.modules, esc.plan.hidden) != (saved.get("modules"), saved.get("hidden")):
+            raise Refused(f"{source}: saved for {saved.get('modules')} layers of width "
+                          f"{saved.get('hidden')}, this model has {esc.plan.modules} of width "
+                          f"{esc.plan.hidden}")
+        wanted = {f"esc.{name}": p for name, p in esc.named_parameters()}
+        if set(tensors) != set(wanted):
+            raise Refused(f"{source}: tensors {sorted(tensors)} do not match {sorted(wanted)}")
+        for name, parameter in wanted.items():
+            tensor = tensors[name]
+            if tensor.shape != parameter.shape or not bool(torch.isfinite(tensor).all()):
+                raise Refused(f"{source}: {name} has shape {tuple(tensor.shape)} or non-finite "
+                              f"values; expected finite {tuple(parameter.shape)}")
+            with torch.no_grad():
+                parameter.copy_(tensor.to(parameter.device, parameter.dtype))
+    except Refused:
+        esc.remove()
+        raise
+    return esc
+
+
+# ---- the diagnostic -------------------------------------------------------------------------
+
+def diagnose(model: torch.nn.Module, esc: EmbeddingSkip, examples: Sequence[Mapping],
+             loss_fn: Callable, *, identity_examples: int = 2) -> dict[str, Any]:
+    """Measure, without training, what each layer would gain from the shortcut.
+
+    ``loss_fn(model, example)`` returns ``(loss, tokens)`` like
+    ``gen81_train.make_loss_fns``'s training loss. For every example this
+    takes one backward and reads the gradient of the mean token loss with
+    respect to each ``alpha`` (averaged over examples by token count), and one
+    probe of the stream entering each layer:
+
+    * ``grad``: the loss change per unit of ``alpha`` (first order).
+    * ``stream_rms``: the stream's RMS. The normalized embedding has RMS 1,
+      so ``alpha = stream_rms`` is a shortcut as large as the stream.
+    * ``sensitivity = grad * stream_rms``: the loss change per stream-sized
+      shortcut, which is what makes layers comparable.
+    * ``cosine``: how much of the embedding direction the stream still holds.
+
+    At zero-init it first proves the identity on ``identity_examples``
+    examples: the loss with the hooks must equal the loss without them
+    exactly. No ``.grad`` of the model or of the ESC is written.
+    """
+    if not examples:
+        raise Refused("no examples to diagnose")
+    parameters = {name: p for name, p in esc.named_parameters() if p.requires_grad}
+    if "alpha" not in parameters:
+        raise Refused("alpha does not require gradients; nothing to measure")
+    zero = esc.is_zero()
+    identity = None
+    if zero:
+        checked = list(examples[:max(int(identity_examples), 0)])
+        for position, example in enumerate(checked):
+            with torch.no_grad():
+                attached, _ = loss_fn(model, example)
+                with esc.disabled():
+                    bare, _ = loss_fn(model, example)
+            if not torch.equal(attached, bare):
+                raise Refused(
+                    f"example {position}: the zero-init loss {float(attached)!r} differs from "
+                    f"the base model's {float(bare)!r}. A forward that is not deterministic "
+                    "(dropout in train mode) also causes this; run in eval mode")
+        identity = {"examples": len(checked), "equal": True}
+    sums = {name: torch.zeros_like(p, dtype=torch.float64) for name, p in parameters.items()}
+    probe: dict[int, dict[str, Any]] = {}
+    tokens = 0.0
+    loss_sum = 0.0
+    for position, example in enumerate(examples):
+        with esc.probing(probe):
+            loss, count = loss_fn(model, example)
+        count = float(count)
+        if not torch.isfinite(loss) or not count > 0:
+            raise Refused(f"example {position}: loss {float(loss)!r} over {count:g} tokens")
+        grads = torch.autograd.grad(loss, list(parameters.values()), allow_unused=True)
+        for name, grad in zip(parameters, grads):
+            if grad is not None:
+                sums[name] += grad.detach().double() * count
+        tokens += count
+        loss_sum += float(loss.detach()) * count
+    grads = {name: total / tokens for name, total in sums.items()}
+    if not all(bool(torch.isfinite(g).all()) for g in grads.values()):
+        raise Refused("a gradient is not finite")
+    layers = []
+    for index in range(1, esc.plan.modules):
+        slot = probe.get(index)
+        if slot is None:
+            raise Refused(f"layer {index} never ran; is {esc.layers_path!r} the layer list the "
+                          "model uses?")
+        rms = (slot["rms"] / slot["calls"]).double().cpu()
+        cosine = (slot["cosine"] / slot["calls"]).double().cpu()
+        grad = grads["alpha"][index - 1].cpu()
+        layers.append({
+            "layer": index, "calls_per_example": slot["calls"] / len(examples),
+            "grad": grad.tolist(), "stream_rms": rms.tolist(), "cosine": cosine.tolist(),
+            "sensitivity": (grad * rms).tolist(),
+        })
+    ranking = sorted(layers, key=lambda row: (-max(abs(s) for s in row["sensitivity"]),
+                                              row["layer"]))
+    return {
+        "schema": DIAGNOSTIC_SCHEMA, "zero_init": zero, "identity": identity,
+        "examples": len(examples), "tokens": tokens, "loss": loss_sum / tokens,
+        "plan": esc.plan.summary(), "layers": layers,
+        "ranking": [row["layer"] for row in ranking],
+        "embedding_scale_grad": (grads["scale_delta"].tolist()
+                                 if "scale_delta" in grads else None),
+        "norm_gain_grad_max_abs": (float(grads["gain_delta"].abs().max())
+                                   if "gain_delta" in grads else None),
+    }
+
+
+# ---- command line ---------------------------------------------------------------------------
+
+def cmd_plan(args) -> int:
+    try:
+        config = json.loads(Path(args.config).read_text())
+    except ValueError as error:
+        raise Refused(f"{args.config}: not JSON: {error}") from error
+    if not isinstance(config, dict):
+        raise Refused(f"{args.config}: not a JSON object")
+    plan = plan_from_config(config, embedding_scale=args.embedding_scale)
+    print(json.dumps(plan.summary(), indent=2))
+    return 0
+
+
+def cmd_diagnose(args) -> int:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import gen81_train
+
+    source = Path(args.model)
+    rows = gen81_train.read_jsonl(Path(args.corpus))
+    if args.max_examples <= 0:
+        raise Refused(f"--max-examples must be above 0, got {args.max_examples}")
+    model = gen81_train.load_model(source, dtype=args.dtype, nf4=False, device=args.device,
+                                   grad_checkpoint=False)
+    model.requires_grad_(False)
+    model.eval()
+    examples = gen81_train.encode_rows(gen81_train._tokenizer(source), rows[:args.max_examples],
+                                       args.seq_len)
+    device = gen81_train._device_of(model)
+    prepared = [{**example, "weight": 1.0, "contrast_coeff": 0.0,
+                 "tensors": gen81_train._example_tensors(example, device)}
+                for example in examples]
+    train_loss, _score = gen81_train.make_loss_fns(device)
+    esc = attach(model, layers=args.layers, streams=args.streams,
+                 embedding_scale=args.embedding_scale)
+    receipt = diagnose(model, esc, prepared, train_loss)
+    receipt["model"] = str(source)
+    receipt["corpus"] = str(args.corpus)
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    _replace(out, lambda tmp: tmp.write_text(json.dumps(receipt, indent=2) + "\n"))
+    print(json.dumps({"written": str(out), "loss": receipt["loss"],
+                      "ranking": receipt["ranking"][:8]}))
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest="command", required=True)
+    shared = argparse.ArgumentParser(add_help=False)
+    shared.add_argument("--no-embedding-scale", dest="embedding_scale", action="store_false",
+                        help="leave out the learned scale on the first layer's input")
+
+    p = sub.add_parser("plan", parents=[shared], help="what ESC adds, from config.json alone")
+    p.add_argument("--config", required=True)
+
+    d = sub.add_parser("diagnose", parents=[shared],
+                       help="per-layer gradient of a zero-init ESC on a corpus")
+    d.add_argument("--model", required=True, help="checkpoint directory")
+    d.add_argument("--corpus", required=True, help="rows as gen81_train reads them")
+    d.add_argument("--out", required=True, help="the receipt to write")
+    d.add_argument("--layers", help="dotted path of the layer list, when not a standard one")
+    d.add_argument("--streams", type=int, help="residual streams (default: the config's hc_count)")
+    d.add_argument("--max-examples", type=int, default=64)
+    d.add_argument("--seq-len", type=int, default=2048)
+    d.add_argument("--dtype", default="bfloat16")
+    d.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+
+    args = ap.parse_args(argv)
+    try:
+        return cmd_plan(args) if args.command == "plan" else cmd_diagnose(args)
+    except (Refused, OSError, ValueError) as error:
+        print(json.dumps({"refused": str(error)}))
+        return REFUSE
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

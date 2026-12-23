@@ -96,6 +96,67 @@ def test_placebo_is_norm_matched_orthogonal():
                            wsp.placebo_directions(dirs, 1).closing)
 
 
+def test_placebo_patch_changes_every_weight_as_much_as_the_edit():
+    model, targets = tiny_lt2(), wsp.DEFAULT_TARGETS
+    dirs = directions_of(model)
+    with torch.no_grad():  # one layer answers the edit's direction far more than any other
+        layer = dict(model.named_modules())[targets[0]]
+        layer.weight += 50.0 * torch.outer(torch.ones(layer.out_features),
+                                           dirs.closing / dirs.closing.norm())
+    patch = wsp.build_lora_patch(model, dirs, scale=-1.5)
+    want = wsp.delta_norms(patch)
+
+    def deltas(p):
+        return {name: p["tensors"][f"base_model.model.{name}.lora_B.weight"]
+                @ p["tensors"][f"base_model.model.{name}.lora_A.weight"] for name in targets}
+
+    plain = wsp.delta_norms(wsp.build_lora_patch(model, wsp.placebo_directions(dirs, 0), scale=-1.5))
+    assert plain[targets[0]] < 0.5 * want[targets[0]]  # an equal direction norm is not enough
+    drawn = [wsp.placebo_lora_patch(model, dirs, patch, seed) for seed in (0, 1, 7)]
+    assert not torch.allclose(deltas(drawn[0])[targets[0]], deltas(drawn[1])[targets[0]])
+    for placebo in drawn:
+        for name, change in deltas(placebo).items():
+            edit = deltas(patch)[name]
+            assert float(change.norm()) == pytest.approx(float(edit.norm()), rel=1e-5)
+            assert want[name] == pytest.approx(float(edit.norm()), rel=1e-5)
+            assert abs(float((change * edit).sum())) < 1e-3 * float(edit.norm()) ** 2
+
+
+def _one_column(column: int, rows: int = 4) -> tuple[torch.nn.Sequential, wsp.DirectionSet]:
+    """A layer that reads only one input, and the direction of input 0."""
+    model = torch.nn.Sequential(torch.nn.Linear(3, rows, bias=False))
+    with torch.no_grad():
+        model[0].weight.zero_()
+        model[0].weight[:, column] = 1.0
+    first = torch.tensor([1.0, 0.0, 0.0])
+    return model, wsp.DirectionSet(first, first.clone(), {})
+
+
+def test_placebo_patch_at_the_edges_of_what_a_layer_reads():
+    model, dirs = _one_column(0)  # only the edit's own direction moves this layer
+    patch = wsp.build_lora_patch(model, dirs, targets=["0"])
+    with pytest.raises(wsp.Refused, match="does not change '0' at all"):
+        wsp.placebo_lora_patch(model, dirs, patch, seed=0)
+    model, dirs = _one_column(1)  # the edit leaves this layer alone, so its placebo does too
+    patch = wsp.build_lora_patch(model, dirs, targets=["0"])
+    assert wsp.delta_norms(patch) == wsp.delta_norms(
+        wsp.placebo_lora_patch(model, dirs, patch, seed=0)) == {"0": 0.0}
+    with torch.no_grad():
+        model[0].weight.zero_()  # nothing moves this layer: 0 matches 0
+    patch = wsp.build_lora_patch(model, dirs, targets=["0"])
+    assert wsp.delta_norms(wsp.placebo_lora_patch(model, dirs, patch, seed=0)) == {"0": 0.0}
+
+
+def test_placebo_patch_gets_the_budget_of_the_edit():
+    model, dirs = _one_column(0, rows=60_000)
+    with torch.no_grad():
+        model[0].weight.fill_(1e-3)
+    patch = wsp.build_lora_patch(model, dirs, targets=["0"], budget_bytes=200_000)
+    assert patch["used_bytes"] > wsp.DEFAULT_BUDGET_BYTES
+    placebo = wsp.placebo_lora_patch(model, dirs, patch, seed=0)
+    assert wsp.delta_norms(placebo)["0"] == pytest.approx(wsp.delta_norms(patch)["0"], rel=1e-5)
+
+
 def test_placebo_refuses_zero_direction():
     dirs = wsp.DirectionSet(torch.zeros(8), torch.zeros(8), {})
     with pytest.raises(wsp.Refused, match="identically zero"):
@@ -283,6 +344,15 @@ def test_monotonic_effort_gate_units():
     lower = wsp.monotonic_effort_gate([0.9, 0.5, 0.3, 0.2, 0.1], chosen=0,
                                       effort=[5, 4, 3, 2, 1])
     assert lower["at_boundary"] is True and lower["pass"] is False
+    # one peak: a second bump fails on either side of it, a flat step does not
+    bump = [0.1, 0.9, 0.3, 0.7, 0.2]
+    after, before = (wsp.monotonic_effort_gate(q, q.index(0.9)) for q in (bump, bump[::-1]))
+    assert (after["monotone_rise"], after["monotone_fall"], after["pass"]) == (True, False, False)
+    assert (before["monotone_rise"], before["monotone_fall"], before["pass"]) == (False, True, False)
+    assert wsp.monotonic_effort_gate([0.1, 0.9, 0.2, 0.2, 0.3], chosen=1)["pass"] is False
+    assert wsp.monotonic_effort_gate([0.1, 0.5, 0.9, 0.5, 0.5], chosen=2)["pass"] is True
+    # the point right after the chosen one counts too
+    assert wsp.monotonic_effort_gate([0.1, 0.5, 0.9, 0.3], chosen=1)["monotone_fall"] is False
     # a farther-out point that outscores the chosen one means the choice is
     # the bound in disguise
     assert wsp.monotonic_effort_gate([0.5, 0.2, 0.3], chosen=2,
@@ -357,7 +427,12 @@ def test_closed_slice_gate_fails_a_stratum_the_total_hides():
     assert [s["edit"] for s in trade["strata"]] == [1.0, 1.0, 1.0, 0.0]
     assert trade["regressed_strata"] == [3] and trade["pass"] is False
     assert wsp.closed_slice_gate(far_blind, oracle)["pass"] is True
-    assert wsp.closed_slice_gate(far_blind, far_blind)["pass"] is True
+    # a stratum that neither solves is unmeasured; one that either solves is not
+    both_blind = wsp.closed_slice_gate(far_blind, far_blind)
+    assert both_blind["pass"] is True and both_blind["unmeasured_strata"] == [0]
+    assert trade["unmeasured_strata"] == []
+    assert wsp.closed_slice_gate(far_blind, oracle)["unmeasured_strata"] == []
+    assert wsp.closed_slice_gate(nothing, nothing)["unmeasured_strata"] == [0, 1, 2, 3]
     assert wsp.closed_slice_gate(nothing, nothing)["pass"] is False  # 0 against 0
     few = wsp.score_closed_slice(lambda _tokens: -1,
                                  wsp.build_closed_slice(3, min_context=512, seed=3))
@@ -411,6 +486,17 @@ def test_gate_verdict_keeps_pass_for_the_5k_slice():
     assert wsp.gate_verdict(failed, 5120) == wsp.gate_verdict(failed, 512) == "fail"
 
 
+def test_gate_verdict_is_not_a_plain_pass_with_an_unmeasured_depth():
+    def gates(unmeasured, passes=True):
+        return {"closed": {"pass": passes, "unmeasured_strata": unmeasured}, "dt": None,
+                "niah": {"pass": True}}
+
+    assert wsp.gate_verdict(gates([]), 5120) == "pass"
+    assert wsp.gate_verdict(gates([0]), 5120) == "pass-unmeasured-depth"
+    assert wsp.gate_verdict(gates([0]), 4999) == "pass-below-5k"  # the 5k slice never ran at all
+    assert wsp.gate_verdict(gates([0], passes=False), 5120) == "fail"
+
+
 def test_run_gates_measures_the_slice_instead_of_trusting_its_label():
     """Only a 5,000-token slice earns ``pass``; a 512-token slice that says 5,120 is still 512."""
     model = tiny_lt2(d=16, loops=2, seed=1)
@@ -420,6 +506,25 @@ def test_run_gates_measures_the_slice_instead_of_trusting_its_label():
     report = wsp.run_gates(model, directions=dirs, patch=wsp.build_lora_patch(model, dirs, scale=1.0),
                            slice_tasks=tasks, niah_ctx=512, n_loops=2)
     assert report["gates"]["closed_slice_nonregression"]["ctx_len"] == 512
+
+
+def test_run_gates_draws_a_size_matched_placebo_for_every_seed(monkeypatch):
+    model = tiny_lt2(d=16, loops=2, seed=1)
+    tasks = wsp.build_closed_slice(4, min_context=512, seed=5)
+    dirs = wsp.directions_from_tasks(model, tasks)
+    patch = wsp.build_lora_patch(model, dirs)
+    real, seeds = wsp.placebo_lora_patch, []
+
+    def record(model, directions, patch, seed):
+        seeds.append(seed)
+        return real(model, directions, patch, seed)
+
+    monkeypatch.setattr(wsp, "placebo_lora_patch", record)
+    report = wsp.run_gates(model, directions=dirs, patch=patch, seeds=(3, 5),
+                           slice_tasks=tasks, niah_ctx=512, n_loops=2)
+    assert seeds == [3, 5]
+    rows = report["gates"]["paired_seed_placebo"]["per_seed"]
+    assert [row["placebo_delta_ratio"] for row in rows] == pytest.approx([1.0, 1.0], rel=1e-5)
 
 
 def test_run_gates_fails_a_model_that_solves_nothing():

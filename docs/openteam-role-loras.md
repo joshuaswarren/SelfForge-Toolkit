@@ -37,9 +37,11 @@ fills that gap on our harness.
    - *In-process* (`AdapterHost`): adapters load into a resident base;
      detaching is structural — the delta term is skipped and its tensors
      zeroed — so the base round trip is **bit-exact** (asserted in tests).
-   - *llama.cpp* (`EndpointSwapper`): `POST /lora {"adapter": name,
-     "scale": 1}` per dispatch; every failed or refused swap is a hard stop,
-     because a row must never be answered by the wrong role silently.
+   - *llama-server* (`EndpointSwapper`): `GET /lora-adapters` finds the id of
+     the adapter whose file stem is the requested name, then
+     `POST /lora-adapters [{"id": id, "scale": 1}]` makes it the only active
+     one. Every failed or refused swap is a hard stop, because a row must
+     never be answered by the wrong role silently.
      `swap-check` walks all four adapters (attach → detach) before a run.
 4. **Compare** (`run --generalist NAME`): the team arm swaps adapters per
    row's role; the generalist arm attaches one adapter and never swaps.
@@ -59,7 +61,7 @@ Launch one `llama-server` per crew role, each with the shared base plus its
 role adapter:
 
 ```sh
-llama-server -m <base.gguf> --adapter-name planner --adapter artifacts/role-lora/planner.gguf ...
+llama-server -m <base.gguf> --lora artifacts/role-lora/planner.gguf ...
 ```
 
 The crew lane's manifest entry points at its role's port. No runtime swaps,
@@ -67,23 +69,22 @@ so concurrent lanes never race on adapter state; cost is one base resident
 per role in use.
 
 **Pattern B — one shared server, swap per dispatch (the memory win).**
-One base in memory; adapters registered at launch:
+One base in memory; adapters registered at launch in one comma-separated
+`--lora` (a repeated flag keeps only the last file):
 
 ```sh
-llama-server -m <base.gguf> \
-  --adapter planner=artifacts/role-lora/planner.gguf \
-  --adapter coder=artifacts/role-lora/coder.gguf \
-  --adapter reviewer=artifacts/role-lora/reviewer.gguf \
-  --adapter verifier=artifacts/role-lora/verifier.gguf
+cd artifacts/role-lora
+llama-server -m <base.gguf> --lora planner.gguf,coder.gguf,reviewer.gguf,verifier.gguf
 ```
 
-Before dispatching to a lane, the dispatch layer swaps:
+Before dispatching to a lane, the dispatch layer swaps (ids follow launch
+order; here 2 is `reviewer`):
 
 ```sh
-curl -s http://127.0.0.1:8220/lora -d '{"adapter": "reviewer", "scale": 1}'
+curl -s http://127.0.0.1:8220/lora-adapters -d '[{"id": 2, "scale": 1}]'
 ```
 
-Serialization is mandatory in this pattern — `POST /lora` is server-global,
+Serialization is mandatory in this pattern — `POST /lora-adapters` is server-global,
 so two lanes dispatching concurrently would race. Run `role_lora_team.py
 swap-check` before long runs; a failed swap must abort the dispatch, never
 fall through to the wrong role. An adapter that can't attach is an incident

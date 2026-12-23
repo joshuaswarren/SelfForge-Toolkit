@@ -20,9 +20,11 @@ Usage:
     python3 scripts/build_kernelbench_cuda_corpus.py \
         --out data/kernelbench_cuda_corpus.jsonl
 """
+
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import sys
@@ -36,10 +38,26 @@ def load_runs(receipt: Path) -> list[dict]:
     if doc.get("fenced_json_kernel_python_twin") != 0:
         # The receipt pins the negative result that justifies this
         # corpus existing at all; a changed contract needs a re-look.
-        raise ValueError("receipt no longer reports the fenced-twin negative; re-review before packaging")
+        raise ValueError(
+            "receipt no longer reports the fenced-twin negative; re-review before packaging"
+        )
     if doc.get("source_dataset") != "Infatoshi/kernelbench-mega-traces (HF)":
         raise ValueError(f"unexpected source dataset: {doc.get('source_dataset')!r}")
     return [r for r in doc["runs"] if r.get("real_kernel")]
+
+
+def validate_source_text(run_id: str, text: str) -> None:
+    """Fail closed on unusable extractions: an audited corpus row must
+    be runnable Python. Upstream audit redactions (w12, PR #192) leave
+    a literal marker where a statement used to be, and any truncated
+    or mangled extraction fails ast.parse -- both must never ship.
+    """
+    if "[REDACTED" in text:
+        raise ValueError(f"run {run_id}: upstream redaction marker in extracted source")
+    try:
+        ast.parse(text)
+    except SyntaxError as e:
+        raise ValueError(f"run {run_id}: extracted source fails ast.parse: {e}") from e
 
 
 def build_row(run: dict) -> dict:
@@ -48,6 +66,7 @@ def build_row(run: dict) -> dict:
         text = path.read_text()
     except FileNotFoundError as e:
         raise FileNotFoundError(f"extracted solution missing: {path}") from e
+    validate_source_text(run["run_id"], text)
     n = len(text.encode())
     if n != run["solution_bytes"]:
         # The extraction receipt's byte count disagrees with its own
@@ -77,10 +96,17 @@ def build_row(run: dict) -> dict:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--receipt", type=Path,
-                    default=Path("data/receipts/mega_traces_fenced_twin_extraction.json"))
-    ap.add_argument("--solution-root", type=Path, default=Path("/tmp/mega-clean-solutions"))
-    ap.add_argument("--out", type=Path, default=Path("data/kernelbench_cuda_corpus.jsonl"))
+    ap.add_argument(
+        "--receipt",
+        type=Path,
+        default=Path("data/receipts/mega_traces_fenced_twin_extraction.json"),
+    )
+    ap.add_argument(
+        "--solution-root", type=Path, default=Path("/tmp/mega-clean-solutions")
+    )
+    ap.add_argument(
+        "--out", type=Path, default=Path("data/kernelbench_cuda_corpus.jsonl")
+    )
     args = ap.parse_args()
     out: Path = args.out
 

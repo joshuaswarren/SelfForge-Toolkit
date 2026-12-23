@@ -5,6 +5,7 @@ reference written here from the formula, not against the code under test.
 """
 import contextlib
 import io
+import itertools
 import json
 import math
 import random
@@ -420,3 +421,120 @@ def test_report_does_not_depend_on_the_order_of_the_attempt_lines():
         random.Random(seed).shuffle(rows)
         assert _report(rows, "compression") == first
     assert first["candidates"]["step-10"]["refused"]
+
+
+# --- checkpoint selector: ties ---------------------------------------------------------------
+
+
+def _solved_rows(policy, solved_per_task):
+    """Three attempts per task at every effort; ``solved_per_task[t]`` of them solved."""
+    return [dict(policy=policy, benchmark="tb", effort=effort, task_id=f"t{t}", attempt=a, solved=a < k,
+                 output_tokens=8000, tool_calls=10)
+            for effort in qwen.EFFORTS for t, k in enumerate(solved_per_task) for a in range(3)]
+
+
+def test_checkpoints_with_the_same_result_tie_instead_of_being_ranked_by_rounding():
+    # Each checkpoint solves one attempt of twelve more than the base, on different tasks: +8.33 points.
+    # Summed in task order that is 8.333333333333336, ...334 and ...332, and the largest float used to win.
+    solved = {"step-90": (0, 0, 1, 2), "step-100": (0, 3, 0, 0), "step-110": (0, 0, 0, 3)}
+    rows = _solved_rows("base", (0, 0, 1, 1)) + [r for p, k in solved.items() for r in _solved_rows(p, k)]
+    out = _report(rows)
+    means = {p: out["candidates"][p]["mean_delta"] for p in solved}
+    assert len(set(means.values())) == 3 and max(means, key=means.get) == "step-110"
+    assert all(m == pytest.approx(100 / 12) for m in means.values())
+    assert (out["chosen"], out["tied"]) == ("step-90", ["step-100", "step-110"])
+    # The names do not matter, only the order they give: the earliest step.
+    renamed = {"step-90": "step-110", "step-110": "step-90"}
+    swapped = [{**r, "policy": renamed.get(r["policy"], r["policy"])} for r in rows]
+    assert (_report(swapped)["chosen"], _report(swapped)["tied"]) == ("step-90", ["step-100", "step-110"])
+
+
+@pytest.mark.parametrize("mode", qwen.MODES)
+def test_a_tie_goes_to_the_earliest_step_whatever_the_listing_order(mode):
+    def settings(delta, ratio=0.8):
+        return [select.Setting("tb", e, 20, 1.0, d, d - 2, d + 2, 15, ratio, 0.9)
+                for e, d in zip(qwen.EFFORTS, delta)]
+
+    # [0.1, 0.2, 0.3] and [0.2, 0.2, 0.2] have the same mean; fmean gives 0.19999999999999998 and 0.20000000000000004.
+    level = {"step-100": settings([0.3, 0.2, 0.1]), "step-20": settings([0.2, 0.2, 0.2]),
+             "step-9": settings([0.1, 0.2, 0.3]), "step-30": settings([0.1, 0.1, 0.1])}
+    names = list(level)
+    for order in (names, names[::-1], sorted(names)):
+        out = select.select({p: level[p] for p in order}, mode)
+        # step-20 has the best worst setting (0.2 against 0.1), so it wins before the step is asked.
+        assert (out["chosen"], out["tied"]) == ("step-20", [])
+        out = select.select({p: level[p] for p in order if p != "step-20"}, mode)
+        assert (out["chosen"], out["tied"]) == ("step-9", ["step-100"])
+    assert sorted(["step-100", "step-9", "step-20", "ckpt", "step-9b"], key=select._step_order) == [
+        "ckpt", "step-9", "step-9b", "step-20", "step-100"]
+    # A real difference still decides, however small against the tolerance's scale.
+    out = select.select({"step-10": settings([1.0, 1.0, 1.0]), "step-20": settings([1.0, 1.0, 1.001])}, "capability")
+    assert (out["chosen"], out["tied"]) == ("step-20", [])
+    assert select.select({"step-10": settings([-9, -9, -9])}, mode) | {"candidates": 0} == {
+        "chosen": None, "tied": [], "candidates": 0}
+
+
+def test_compression_breaks_a_token_tie_by_quality_before_the_step():
+    def settings(delta, ratio):
+        return [select.Setting("tb", e, 20, 1.0, delta, delta - 2, delta + 2, 15, ratio, 0.9) for e in qwen.EFFORTS]
+
+    runs = {"step-10": settings(1.0, 0.7), "step-20": settings(2.0, 0.7 + 1e-13), "step-30": settings(2.0, 0.7),
+            "step-40": settings(3.0, 0.9)}
+    out = select.select(runs, "compression")
+    assert (out["chosen"], out["tied"]) == ("step-20", ["step-30"])
+    # At exactly tie_points below the best mean a checkpoint is still in: 3.1 - 1.5 is 1.6 in floats or not.
+    edge = {"hi": settings(3.1, 0.9), "lo": settings(1.6, 0.5), "below": settings(1.59, 0.4)}
+    assert select.select(edge, "compression")["chosen"] == "lo"
+
+
+@pytest.mark.parametrize("mode", qwen.MODES)
+def test_names_that_give_the_same_step_number_do_not_tie_on_the_listing_order(mode):
+    level = [select.Setting("tb", e, 20, 1.0, 1.0, -1.0, 3.0, 15, 0.8, 0.9) for e in qwen.EFFORTS]
+    names = ["step-100", "step-90", "step-090", "step-0090"]
+    results = [select.select(dict.fromkeys(order, level), mode) for order in itertools.permutations(names)]
+    assert {(r["chosen"], *r["tied"]) for r in results} == {("step-0090", "step-090", "step-90", "step-100")}
+
+
+def test_a_limit_met_exactly_is_not_failed_by_rounding():
+    def setting(**change):
+        fields = dict(benchmark="tb", effort="low", tasks=20, coverage=1.0, delta=1.0, lo=-1.0, hi=3.0, shared=15,
+                      token_ratio=0.8, tool_ratio=0.8) | change
+        return [select.Setting(**fields)]
+
+    noise = 1e-13
+    assert not select.refusals(setting(delta=-5.0 - noise, lo=-9.0, hi=0.0), "capability", 5.0, 0.9)
+    assert not select.refusals(setting(hi=-noise), "capability", 5.0, 0.9)
+    assert select.refusals(setting(delta=-5.01, lo=-9.0), "capability", 5.0, 0.9)
+    assert select.refusals(setting(hi=-0.01), "capability", 5.0, 0.9)
+    # Spending the same is not a saving, also when the quotient comes out one ulp under 1.
+    for name in ("token_ratio", "tool_ratio"):
+        assert select.refusals(setting(**{name: 1.0 - 1e-16}), "compression", 5.0, 0.9)
+        assert not select.refusals(setting(**{name: 0.999}), "compression", 5.0, 0.9)
+
+
+# --- Oh My Pi preset -------------------------------------------------------------------------
+
+
+def test_every_role_of_the_preset_asks_for_a_trained_effort_and_the_serve_command_matches():
+    import yaml
+
+    preset = ROOT / "configs/omp-qwen4-multi-effort"
+    (provider, spec), = yaml.safe_load((preset / "models.yml").read_text())["providers"].items()
+    model, = spec["models"]
+    (_, roles), = yaml.safe_load((preset / "config.yml").read_text())["modelPresets"].items()
+    # `plan` too: an effort outside the trained three reaches the adapter as a value it never saw.
+    for role, selector in roles["modelRoles"].items():
+        target, effort = selector.rsplit(":", 1)
+        assert target == f"{provider}/{model['id']}" and effort in qwen.EFFORTS, role
+    assert {"smol", "default", "slow", "plan"} <= set(roles["modelRoles"])
+    assert set(model["thinking"]["efforts"]) == set(qwen.EFFORTS)
+    # The documented server must serve this adapter name, rank and context.
+    doc = (ROOT / "docs/gated-erl-gen7.md").read_text()
+    serve = doc[doc.index("vllm serve"):doc.index("omp --config")]
+    assert f"--lora-modules {model['id']}=" in serve
+    assert f"--max-lora-rank {CFG['rank']} " in serve
+    assert f"--max-model-len {model['contextWindow']}" in serve
+    assert f"--preset {next(iter(yaml.safe_load((preset / 'config.yml').read_text())['modelPresets']))}" in doc
+    # A reply may use the largest trained token budget and still fit the window.
+    largest = max(tokens for mode in qwen.MODES for tokens, _ in CFG[mode]["budgets"].values())
+    assert largest <= model["maxTokens"] < model["contextWindow"]

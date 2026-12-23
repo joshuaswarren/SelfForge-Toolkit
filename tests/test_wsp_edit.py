@@ -328,16 +328,108 @@ def test_score_closed_slice_and_paired_gate_units():
         wsp.paired_seed_gate(lambda seed: {"only_edit": 1.0})
 
 
+def test_closed_slice_is_stratified_by_contract_depth():
+    tasks = wsp.build_closed_slice(8, min_context=512, seed=11)
+    assert [task["stratum"] for task in tasks] == [0, 1, 2, 3] * 2
+    lo, span = 512 // 64, 512 // 8 - 512 // 64
+    for task in tasks:  # each stratum is its own quarter of the allowed range
+        k = task["stratum"]
+        assert lo + k * span // 4 <= task["contract_position"] < lo + (k + 1) * span // 4
+    answers = {id(t["tokens"]): t["answer"] for t in tasks}
+    score = wsp.score_closed_slice(lambda tokens: answers[id(tokens)], tasks)
+    assert score["strata"] == [{"n": 2, "solved": 2}] * 4
+
+
+def _blind_to(tasks, stratum):
+    """An oracle that cannot read one depth stratum (None: reads them all)."""
+    known = {id(t["tokens"]): t["answer"] for t in tasks if t["stratum"] != stratum}
+    return lambda tokens: known.get(id(tokens), -1)
+
+
+def test_closed_slice_gate_fails_a_stratum_the_total_hides():
+    tasks = wsp.build_closed_slice(8, min_context=512, seed=3)
+    far_blind, near_blind, oracle = (
+        wsp.score_closed_slice(_blind_to(tasks, k), tasks) for k in (0, 3, None))
+    nothing = wsp.score_closed_slice(lambda _tokens: -1, tasks)
+    trade = wsp.closed_slice_gate(far_blind, near_blind)
+    assert trade["base"] == trade["edit"] == 0.75  # the total cannot see the trade
+    assert [s["base"] for s in trade["strata"]] == [0.0, 1.0, 1.0, 1.0]
+    assert [s["edit"] for s in trade["strata"]] == [1.0, 1.0, 1.0, 0.0]
+    assert trade["regressed_strata"] == [3] and trade["pass"] is False
+    assert wsp.closed_slice_gate(far_blind, oracle)["pass"] is True
+    assert wsp.closed_slice_gate(far_blind, far_blind)["pass"] is True
+    assert wsp.closed_slice_gate(nothing, nothing)["pass"] is False  # 0 against 0
+    few = wsp.score_closed_slice(lambda _tokens: -1,
+                                 wsp.build_closed_slice(3, min_context=512, seed=3))
+    with pytest.raises(wsp.Refused, match="each of the 4 depth strata"):
+        wsp.closed_slice_gate(few, few)
+
+
+def test_weight_outlier_ratio_is_max_over_median():
+    # |w| sorted: 1, 1, 2, 8 -> median 1 (the lower middle), max 8
+    assert wsp.weight_outlier_ratio(torch.tensor([[1.0, -1.0], [2.0, -8.0]])) == 8.0
+    # more than half exact zeros: there is no typical weight to compare against
+    assert wsp.weight_outlier_ratio(torch.tensor([0.0, 0.0, 0.0, 5.0])) is None
+
+
+def test_weight_outlier_gate_fails_a_spike_past_the_limit():
+    def linear(spike: float, fill: float = 1.0) -> torch.nn.Linear:
+        layer = torch.nn.Linear(4, 4, bias=False)
+        with torch.no_grad():
+            layer.weight.fill_(fill)
+            layer.weight[0, 0] = spike
+        return layer
+
+    flat = linear(1.0)
+    at_limit = wsp.weight_outlier_gate(flat, linear(2.0), ["weight"])
+    assert at_limit["per_tensor"]["weight"] == {"base": 1.0, "edit": 2.0, "pass": True}
+    assert at_limit["limit"] == wsp.OUTLIER_GROWTH_LIMIT == 2.0 and at_limit["pass"] is True
+    spiked = wsp.weight_outlier_gate(flat, linear(2.5), ["weight"])
+    assert spiked["per_tensor"]["weight"]["pass"] is False and spiked["pass"] is False
+    assert wsp.weight_outlier_gate(flat, linear(-2.5), ["weight"])["pass"] is False  # magnitude
+    assert wsp.weight_outlier_gate(flat, linear(2.5), ["weight"], limit=3.0)["pass"] is True
+    # a sparse base has no ratio: reported as unmeasured, never as a pass on a number
+    sparse = wsp.weight_outlier_gate(linear(5.0, fill=0.0), linear(50.0, fill=0.0), ["weight"])
+    assert sparse["per_tensor"]["weight"] == {"base": None, "edit": None, "pass": True}
+    assert sparse["measured"] == 0 and at_limit["measured"] == 1
+    # an edit that zeroes a measured tensor's median is not a pass
+    assert wsp.weight_outlier_gate(flat, linear(5.0, fill=0.0), ["weight"])["pass"] is False
+    # one spiked tensor fails the edit however many others stay flat
+    mixed = wsp.weight_outlier_gate(torch.nn.Sequential(linear(1.0), linear(1.0)),
+                                    torch.nn.Sequential(linear(1.0), linear(2.5)),
+                                    ["0.weight", "1.weight"])
+    assert [row["pass"] for row in mixed["per_tensor"].values()] == [True, False]
+    assert mixed["measured"] == 2 and mixed["pass"] is False
+
+
+def test_gate_verdict_keeps_pass_for_the_5k_slice():
+    clean = {"closed": {"pass": True}, "dt": None}  # None: gate not active
+    assert wsp.CLOSED_SLICE_FLOOR == 5000
+    assert wsp.gate_verdict(clean, 5000) == "pass"
+    assert wsp.gate_verdict(clean, 4999) == "pass-below-5k"
+    failed = {**clean, "weight_outlier": {"pass": False}}
+    assert wsp.gate_verdict(failed, 5120) == wsp.gate_verdict(failed, 512) == "fail"
+
+
 def test_run_gates_fails_a_model_that_solves_nothing():
     model = tiny_lt2(d=16, loops=2, seed=1)
-    tasks = wsp.build_closed_slice(4, min_context=512, seed=5)
+    # the longer tasks come first: the gate must report the SHORTEST context
+    tasks = (wsp.build_closed_slice(4, min_context=576, seed=6)
+             + wsp.build_closed_slice(4, min_context=512, seed=5))
     dirs = wsp.directions_from_tasks(model, tasks)
     patch = wsp.build_lora_patch(model, dirs, scale=1.0)
     report = wsp.run_gates(model, directions=dirs, patch=patch, slice_tasks=tasks,
                            niah_ctx=512, n_loops=2)
     assert json.loads(json.dumps(report))["schema"] == "wsp-gate-report/1"
     assert set(report["gates"]) == {"paired_seed_placebo", "closed_slice_nonregression",
-                                    "niah_recall_nonregression", "dt_monotonic"}
+                                    "niah_recall_nonregression", "dt_monotonic",
+                                    "weight_outlier"}
+    closed = report["gates"]["closed_slice_nonregression"]
+    assert closed["ctx_len"] == 512
+    assert [s["n"] for s in closed["strata"]] == [2, 2, 2, 2]
+    outlier = report["gates"]["weight_outlier"]["per_tensor"]
+    assert sorted(outlier) == sorted(f"{name}.weight" for name in patch["targets"])
+    assert all(row["base"] > 1.0 and row["edit"] > 1.0 for row in outlier.values())
     assert report["touched"] == sorted(patch["targets"])
     assert report["gates"]["dt_monotonic"] is None  # no dt patch, not active
     assert report["gates"]["closed_slice_nonregression"]["edit"] == 0.0

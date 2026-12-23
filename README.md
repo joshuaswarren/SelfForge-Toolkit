@@ -373,6 +373,17 @@ licenses + provenance beside each tree):
   split, graded by static rules and a pure-Python oracle on any host), and
   the gate that composes it with OptBench-v5h, Coding Canary-50 and
   General-5 into one fail-closed decision; see `docs/optbench-apple-heldout.md`
+- `scripts/optbench_apple_diagnostics.py` — deterministic diagnostics for
+  public OptBench-Apple runs. The eval's `<out>.summary.json` now carries
+  failure clusters (by verifier failure signature) and a family-bootstrap 95%
+  CI on the solve rate; `--audit report.json` (from
+  `checkpoint_contamination_audit.py`, run with one document per `task_id`)
+  adds the rate over clean tasks, and `optbench_apple_compare.py --audit`
+  scores both runs on those tasks only.
+  `hodoscope-export trace.jsonl --out-dir DIR` turns `--trace-out` rows into
+  [Hodoscope](https://github.com/AR-FORUM/hodoscope) trajectories for
+  `hodoscope analyze DIR` (that step sends prompts and replies to the LLM and
+  embedding APIs you configure)
 - `scripts/fineenvs.py` — FineEnvs RL sources (SmolDataEnvs multi-harness,
   repo2rlenv pr-runtime + equivalence-tests, openai-math Lean) and the
   Qwen3.8-27B multi-harness teacher rollouts → Gen-5 `gen5-task/1` /

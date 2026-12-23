@@ -99,9 +99,55 @@ def test_pool_reads_what_the_apple_eval_really_writes(tmp_path):
     assert "bad" in trace.steps[0].action and "good" in trace.steps[1].action
 
 
-def test_pool_refuses_duplicates_and_malformed_rows(tmp_path):
-    with pytest.raises(ValueError, match="duplicate"):
-        ablation.load_pool(_write(tmp_path / "p.jsonl", [_row(), _row()]))
+def _attempt(turn, verdict, source, *, sample=0, minute=0, reason=None, task_id="rsi3-train-001"):
+    """One row of the RSI-3 runner's ``all-attempts-*.jsonl``."""
+    return {
+        "ts": f"2026-12-22T00:{minute:02d}:{turn:02d}+00:00", "task_id": task_id, "sample": sample, "turn": turn,
+        "verdict": verdict, "reason": reason, "prompt": "write a kernel", "source": source,
+    }
+
+
+def test_pool_rebuilds_episodes_from_the_rsi_attempt_log(tmp_path):
+    rows = [  # interleaved samples, and the same (task, sample) again in a later epoch
+        _attempt(1, "fail", "a1", reason="uniform: output mismatch"),
+        _attempt(1, "pass", "b1", sample=1),
+        _attempt(2, "pass", "a2"),
+        _attempt(1, "fail", "c1", minute=9, reason="no"),
+        _attempt(2, "fail", "c2", minute=9, reason="no"),
+    ]
+    pool = ablation.load_pool(_write(tmp_path / "p.jsonl", rows[::-1]))  # file order does not matter
+    assert sorted(([s.action for s in t.steps], [s.ok for s in t.steps], t.solved) for t in pool) == [
+        (["a1", "a2"], [False, True], True),
+        (["b1"], [True], True),
+        (["c1", "c2"], [False, False], False),
+    ]
+    second = next(t for t in pool if t.steps[0].action == "a1").steps[1]
+    assert [m["role"] for m in second.context] == ["user", "assistant", "user"]
+    assert second.context[1]["content"] == "a1"
+    assert second.context[2]["content"] == (  # what the runner's feedback_msg sent
+        "Verification failed: uniform: output mismatch. Rewrite forward() completely to fix it — output ONLY "
+        "the function, no explanation, no markdown fences."
+    )
+
+
+def test_rsi_episodes_that_would_mislead_training_are_left_out(tmp_path, capsys):
+    gpu = "RuntimeError: Unexpected error from cudaGetDeviceCount(). Error 101: invalid device ordinal"
+    rows = [
+        _attempt(1, "fail", "good code", minute=1, reason=gpu),  # the verifier's fault, not the model's
+        _attempt(1, "fail", "", minute=2, reason="no_forward"),  # the reply was not kept
+        _attempt(1, "fail", "slow", minute=3, reason="speedup 0.9x"),  # its feedback cannot be rebuilt
+        _attempt(2, "pass", "faster", minute=3),
+        _attempt(2, "pass", "orphan", minute=4, sample=7),  # first attempt missing
+        _attempt(1, "pass", "kept", minute=5),
+        _attempt(1, "pass", "kept", minute=6),  # duplicate
+    ]
+    (trace,) = ablation.load_pool(_write(tmp_path / "p.jsonl", rows))
+    assert trace.steps[0].action == "kept"
+    assert "kept 1 of 6 traces (1 duplicate, 4 unusable)" in capsys.readouterr().err
+
+
+def test_pool_drops_duplicates_and_refuses_malformed_rows(tmp_path):
+    assert len(ablation.load_pool(_write(tmp_path / "p.jsonl", [_row(), _row()]))) == 1
     with pytest.raises(ValueError, match="trace"):
         ablation.load_pool(_write(tmp_path / "p.jsonl", [{"task_id": "oa-pub-001", "solved": True}]))
     odd = _row()
@@ -249,6 +295,9 @@ def test_cli_checks_a_real_pool_without_training(tmp_path):
     assert (last["solved"], last["steps"], last["steps_credited_differently"]) == (1000, 4000, 1000)
     small = _cli("--pool", _write(tmp_path / "small.jsonl", rows[:50]))
     assert small.returncode == 2 and "cannot fill" in small.stderr
+    smaller = _cli("--pool", tmp_path / "small.jsonl", "--budgets", 10, 50)
+    assert smaller.returncode == 0, smaller.stderr
+    assert [b["budget"] for b in json.loads(smaller.stdout)["budgets"]] == [10, 50]
     single = _cli("--pool", _write(tmp_path / "single.jsonl", [_row(verdicts=("pass",), tag=f" {i}") for i in range(2000)]))
     assert single.returncode == 2 and "same credit" in single.stderr
 

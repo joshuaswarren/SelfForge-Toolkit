@@ -95,11 +95,16 @@ task, with alpha corrected for the number of comparisons.
 
 **There is no real result yet.** A real run still needs:
 
-1. At least 2,000 distinct traces with more than one attempt each, from
-   `optbench_apple_eval.py --turns 3 --trace-out`. The 56 verified traces in
-   `data/receipts/` are single successes, so they cannot separate the arms.
-   `--pool FILE` checks a pool without training. `optbench_v5_eval.py` has no
-   `--trace-out` yet, so a pool from the evals has no CUDA tasks.
+1. A pool where the arms disagree more often. `--pool FILE` checks a pool without
+   training. The best one so far is the RSI-3 runner's Gen-7 attempt log
+   (`all-attempts-selfforge-30b-dense-gen7-jw16.jsonl`, real CUDA verdicts). On
+   2026-12-23 it held 1,324 usable distinct traces of 30 tasks: enough for the
+   100 and 500 budgets, not for 2,000. The arms credit only 49 of 802 steps
+   differently at budget 500. The runner allows two attempts, and only a retry
+   that succeeds separates the arms. With so little signal, "no difference" would
+   prove nothing. More attempts per task would help.
+   `optbench_apple_eval.py` samples at temperature 0, so repeat runs of one model
+   add no new traces.
 2. A GPU and a policy with `train(steps, credit)`. `step.context` is the chat so
    far, `step.action` is the reply and `credit` multiplies its log-probability:
 

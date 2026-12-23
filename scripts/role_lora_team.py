@@ -26,7 +26,7 @@ half, on our stack:
     persistent state; fp32 parameters are refused.
   - Hot-swap: adapters attach and detach in place.  In-process evaluation
     swaps adapters on the loaded base (a bit-exact base round trip is
-    asserted by the suite); llama.cpp serving swaps through ``POST /lora``
+    asserted by the suite); llama-server swaps through ``/lora-adapters``
     and every swap failure is a hard stop, because a row must never be
     answered by the wrong role silently.
 
@@ -64,7 +64,7 @@ from kahan_bf16_adamw import KahanBF16AdamW  # noqa: E402
 
 SCHEMA = "selfforge-role-lora-team/1"
 ROLES = ("planner", "coder", "reviewer", "verifier")
-SWAP_ENDPOINT = "/lora"
+SWAP_ENDPOINT = "/lora-adapters"
 
 ROLE_OPENINGS = {
     "planner": "You are the planner of an agent team. Decompose the task, set interfaces, sequence the work.",
@@ -356,30 +356,41 @@ class AdapterHost:
 
 
 class EndpointSwapper:
-    """llama.cpp ``POST /lora`` swap client.  Every failure is a hard stop."""
+    """llama-server ``/lora-adapters`` swap client.  Every failure is a hard stop.
+
+    An adapter's name is its file stem: ``--lora runs/planner.gguf`` is ``planner``.
+    """
 
     def __init__(self, endpoint: str, timeout: float = 30.0):
         self.endpoint = endpoint.rstrip("/")
         self.timeout = timeout
         self.current: str | None = None
 
-    def _post(self, payload: dict) -> dict:
+    def _call(self, method: str, payload: list | None = None) -> dict | list:
         request = urllib.request.Request(
-            self.endpoint + SWAP_ENDPOINT, data=json.dumps(payload).encode(),
-            headers={"Content-Type": "application/json"}, method="POST")
+            self.endpoint + SWAP_ENDPOINT,
+            data=None if payload is None else json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"}, method=method)
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 body = json.loads(response.read() or b"{}")
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
-            raise Refused(f"swap POST to {self.endpoint}{SWAP_ENDPOINT} failed: {exc}") from exc
+            raise Refused(f"swap {method} to {self.endpoint}{SWAP_ENDPOINT} failed: {exc}") from exc
         if isinstance(body, dict) and str(body.get("success", True)).lower() == "false":
             raise Refused(f"server refused the swap: {body}")
         return body
 
+    def _adapter_id(self, name: str) -> int:
+        ids = [entry["id"] for entry in self._call("GET") if Path(entry["path"]).stem == name]
+        if len(ids) != 1:
+            raise Refused(f"server has {len(ids)} adapters named {name!r}, need exactly one")
+        return ids[0]
+
     def attach(self, role: str, adapter_name: str | None) -> None:
         if adapter_name == self.current:
             return
-        self._post({"adapter": adapter_name, "scale": 0.0 if adapter_name is None else 1.0})
+        self._call("POST", [] if adapter_name is None else
+                   [{"id": self._adapter_id(adapter_name), "scale": 1.0}])
         self.current = adapter_name
 
 
@@ -388,8 +399,8 @@ def run_team(endpoint: str, adapters: dict[str, str], rows: list[dict],
              timeout: float = 120.0) -> dict:
     """Evaluate rows through a role-swapping endpoint and return the run receipt.
 
-    ``adapters`` maps role -> registered llama.cpp adapter name (the
-    ``--adapter NAME=PATH`` registrations); ``generalist`` names the adapter
+    ``adapters`` maps role -> llama-server adapter name (the file stem of its
+    ``--lora`` GGUF); ``generalist`` names the adapter
     used for every row when the caller wants the single-generalist arm of the
     comparison.  Each row records which adapter was attached at call time and
     whether the row triggered a swap, so the receipt is a provenance ledger,
@@ -439,7 +450,7 @@ def main(argv: list[str] | None = None) -> int:
 
     swap = sub.add_parser("swap-check", help="verify every adapter attaches and detaches on a live server")
     swap.add_argument("--endpoint", required=True)
-    swap.add_argument("--adapters", nargs="+", required=True, help="role=NAME registered on the server")
+    swap.add_argument("--adapters", nargs="+", required=True, help="role=NAME, NAME = file stem of its --lora GGUF")
 
     run = sub.add_parser("run", help="evaluate rows through the role-swapping endpoint")
     run.add_argument("--endpoint", required=True)

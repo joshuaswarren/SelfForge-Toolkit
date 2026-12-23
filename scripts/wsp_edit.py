@@ -16,8 +16,9 @@ claim, like QAD before it):
   vector — same L2 norm, orthogonal complement, seed-fixed. An edit that does
   not beat its placebo is geometry, not mechanism.
 - ``Closed 5k+ deep-coding slice``: closed-book long-context coding fixtures
-  (>= 5,000 tokens), synthetic and self-contained, in the fixture convention
-  of loopres_recall_gate (Gen-6 LoopRes/LT2, Workbook #71).
+  (>= 5,000 tokens): one contract in the first eighth of the context, asked
+  for by the last token. Same fixture convention as loopres_recall_gate
+  (Gen-6 LoopRes/LT2, Workbook #71).
 
 The edits are training-free:
 
@@ -36,8 +37,8 @@ The edits are training-free:
    as a JSON config patch for the loader — never as weights.
 
 All gates are synthetic fixtures. Nothing here trains and nothing touches the
-network. Real looped-model and Qwen4-GDN checkpoints are the follow-up lane;
-the tests run on LT2 and tiny stand-ins on CPU.
+network. ``bench_wsp_gates.py`` proves each gate on a model with known
+answers. Real looped-model and Qwen4-GDN checkpoints are the follow-up lane.
 """
 from __future__ import annotations
 
@@ -45,6 +46,7 @@ import argparse
 import copy
 import hashlib
 import json
+import math
 import random
 import statistics
 import sys
@@ -59,7 +61,9 @@ DEFAULT_BUDGET_BYTES = 100 * 1024
 DEFAULT_DT_MAX_OFFSET = 0.25
 DEFAULT_DT_POINTS = 5
 CLOSED_SLICE_MIN_CONTEXT = 5120
-DEFAULT_TARGETS = ("looped.block.mlp.0", "looped.block.attn.out_proj")
+CLOSED_SLICE_MARKER = 205
+HOLDOUT_SEED_BASE = 326_000
+DEFAULT_TARGETS = ("looped.block.mlp.0", "looped.block.mlp.2")
 
 Refused = ValueError  # a refusal is a ValueError with an actionable message
 
@@ -234,8 +238,8 @@ def build_lora_patch(
 ) -> dict:
     """Build the rank-1 PEFT LoRA delta for each target Linear (first-order
     injection, see the module docstring). Refuses over budget with the needed
-    size. The returned dict is the in-memory patch; ``save_lora_patch`` writes
-    it as a PEFT-compatible directory.
+    size. The returned dict is the in-memory patch, already rounded to FP16 so
+    the gates score exactly the values ``save_lora_patch`` ships.
     """
     modules = dict(model.named_modules())
     d = directions.width
@@ -246,6 +250,10 @@ def build_lora_patch(
         linear = modules.get(name)
         if not isinstance(linear, torch.nn.Linear):
             raise Refused(f"target {name!r} is not an nn.Linear in this model")
+        if isinstance(modules.get(name.rpartition(".")[0]), torch.nn.MultiheadAttention):
+            raise Refused(f"target {name!r} belongs to nn.MultiheadAttention, which reads "
+                          "the weight directly and skips the LoRA forward: the shipped "
+                          "adapter would do nothing there")
         weight = linear.weight.detach().to(torch.float32)
         if linear.in_features == d:
             a, b = unit, scale * (weight @ directions.closing)
@@ -255,6 +263,10 @@ def build_lora_patch(
             raise Refused(f"target {name!r} is {linear.in_features}->{linear.out_features} "
                           f"but the direction width is {d}: neither side matches, so "
                           "the first-order injection is undefined here")
+        a, b = (v.to(torch.float16).to(torch.float32) for v in (a, b))
+        if not (a.isfinite().all() and b.isfinite().all()):
+            raise Refused(f"the delta for {name!r} is not finite in FP16: the direction "
+                          "is zero or not finite, or the scale overflows")
         tensors[f"base_model.model.{name}.lora_A.weight"] = a.unsqueeze(0)
         tensors[f"base_model.model.{name}.lora_B.weight"] = b.unsqueeze(1)
         plan.append((name, a.numel() + b.numel()))
@@ -277,8 +289,9 @@ def build_lora_patch(
 
 
 def save_lora_patch(patch: dict, out: Path) -> Path:
-    """Write the PEFT-compatible adapter directory: FP16 safetensors, config,
-    and the WSP metadata that records the never-merge rule."""
+    """Write the PEFT adapter directory: FP16 safetensors, config, and the WSP
+    metadata that records the never-merge rule. ``lora_B`` already carries the
+    scale, so ``lora_alpha`` equals ``r``: PEFT multiplies by their ratio."""
     from safetensors.torch import save_file
 
     out.mkdir(parents=True, exist_ok=True)
@@ -286,7 +299,7 @@ def save_lora_patch(patch: dict, out: Path) -> Path:
                for key, value in patch["tensors"].items()}
     save_file(payload, str(out / "adapter_model.safetensors"), metadata={"format": "pt"})
     (out / "adapter_config.json").write_text(json.dumps({
-        "r": 1, "lora_alpha": patch["scale"], "lora_dropout": 0.0,
+        "peft_type": "LORA", "r": 1, "lora_alpha": 1, "lora_dropout": 0.0,
         "target_modules": patch["targets"], "bias": "none", "task_type": None,
     }, indent=2) + "\n")
     (out / "wsp_metadata.json").write_text(json.dumps({
@@ -377,16 +390,28 @@ def monotonic_effort_gate(quality: Sequence[float], chosen: int,
     """
     if not 0 <= chosen < len(quality):
         raise Refused("chosen index outside the sweep")
+    if not all(math.isfinite(q) for q in quality):
+        raise Refused("the quality curve has a non-finite point: a failed "
+                      "evaluation is not a score")
     rising = all(quality[i + 1] >= quality[i] - 1e-12 for i in range(chosen))
     boundary = chosen in (0, len(quality) - 1)
     effort_ok = True
     if effort is not None:
-        effort_ok = not any(quality[i] > quality[chosen] + 1e-12
-                            for i in range(len(quality))
-                            if effort[i] > effort[chosen] + 1e-12)
+        effort_ok = not any(q > quality[chosen] + 1e-12
+                            for q, e in zip(quality, effort, strict=True)
+                            if e > effort[chosen] + 1e-12)
     return {"monotone_rise": rising, "at_boundary": boundary,
             "effort_dominates": effort_ok,
             "pass": rising and not boundary and effort_ok}
+
+
+def judge_dt_curve(curve: Sequence[Mapping[str, float]]) -> tuple[int, dict]:
+    """(chosen index, monotonic gate) of a sweep curve. Best recall wins; a
+    tie goes to the smallest offset, so a flat curve chooses no edit."""
+    recall = [row["recall"] for row in curve]
+    effort = [abs(row["offset"]) for row in curve]
+    chosen = max(range(len(curve)), key=lambda i: (recall[i], -effort[i]))
+    return chosen, monotonic_effort_gate(recall, chosen, effort)
 
 
 def gdn_dt_sweep(
@@ -411,27 +436,14 @@ def gdn_dt_sweep(
     names = gdn_dt_params(model)
     offsets = [max_offset * (2 * i / (points - 1) - 1) for i in range(points)]
     work = copy.deepcopy(model)
-    named = dict(work.named_parameters())
-    saved = {n: named[n].detach().clone() for n in names}
+    original, named = dict(model.named_parameters()), dict(work.named_parameters())
     curve = []
-    try:
-        for offset in offsets:
-            # score the lattice point in isolation: add, score, subtract, so
-            # points never accumulate on top of each other
-            with torch.no_grad():
-                for n in names:
-                    named[n].add_(offset)
-            curve.append({"offset": offset, **dict(score_fn(work, offset))})
-            with torch.no_grad():
-                for n in names:
-                    named[n].sub_(offset)
-    finally:
+    for offset in offsets:
         with torch.no_grad():
-            for n, value in saved.items():
-                named[n].copy_(value)
-    recall = [row["recall"] for row in curve]
-    effort = [abs(row["offset"]) for row in curve]
-    chosen = max(range(points), key=lambda i: (recall[i], -offsets[i]))
+            for n in names:
+                named[n].copy_(original[n] + offset)
+        curve.append({"offset": offset, **dict(score_fn(work, offset))})
+    chosen, gate = judge_dt_curve(curve)
     return {
         "schema": "wsp-dt-sweep/1",
         "params": names,
@@ -441,7 +453,7 @@ def gdn_dt_sweep(
         "chosen_index": chosen,
         "chosen_offset": offsets[chosen],
         "per_param_offsets": {n: offsets[chosen] for n in names},
-        "monotonic_gate": monotonic_effort_gate(recall, chosen, effort),
+        "monotonic_gate": gate,
         "model_digest": model_digest(model),
     }
 
@@ -471,10 +483,10 @@ def build_closed_slice(
 ) -> list[dict]:
     """Closed 5k+ deep-coding slice: closed-book long-context fixtures.
 
-    Each task hides one contract early (a constant named by a unique marker
-    pair, never repeated) inside >= ``min_context`` tokens of filler code,
-    and asks for it at the very end: answering requires having read the early
-    contract, and nothing else in the context carries it.
+    Each task hides one contract (a marker token, then its value) in the first
+    eighth of ``min_context`` tokens of filler code. The last token repeats
+    the marker: that is the question, and the value is the answer. The value
+    appears nowhere else in the context.
     """
     if min_context < 512:
         raise Refused("this slice is defined as >= 512 tokens; use the "
@@ -482,14 +494,14 @@ def build_closed_slice(
     if n_tasks < 1:
         raise Refused("n_tasks must be >= 1")
     rng = random.Random(seed)
-    vocab_hi, marker, value_base = 200, 205, 210
+    vocab_hi, value_base = 200, 210  # filler stays below the marker and the values
     tasks = []
     for i in range(n_tasks):
-        tokens = [3 if t == marker else t
-                  for t in (rng.randrange(3, vocab_hi) for _ in range(min_context))]
-        pos = rng.randrange(64, min_context - 128)
+        tokens = [rng.randrange(3, vocab_hi) for _ in range(min_context)]
+        pos = rng.randrange(min_context // 64, min_context // 8)
         value = value_base + rng.randrange(60)
-        tokens[pos], tokens[pos + 1] = marker, value  # the early contract
+        tokens[pos], tokens[pos + 1] = CLOSED_SLICE_MARKER, value
+        tokens[-1] = CLOSED_SLICE_MARKER
         tasks.append({"task_id": f"closed5k-{i}", "tokens": tokens,
                       "answer": value, "ctx_len": min_context,
                       "contract_position": pos})
@@ -520,18 +532,15 @@ def score_closed_slice(policy: Callable[[Sequence[int]], int], tasks: Sequence[d
 
 def score_niah_recall(model: torch.nn.Module, *, ctx_len: int = 4096,
                       n_loops: int | None = None, seed: int = 10815) -> dict:
-    """4-key needle recall through loopres_recall_gate's own fixture and
-    scorer (Workbook #71/#239 lineage). Non-regression gate for any patch:
-    each needle is asked at its own query depth, like the paired probe."""
+    """4-key needle recall through loopres_recall_gate's own fixture, probe
+    and scorer (Workbook #71/#239 lineage). Each needle is read at the
+    position of its own key, so the key is part of the prompt."""
     import loopres_recall_gate as lrg
 
     fixture = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(seed), ctx_len=ctx_len)
-    policy = lt2_policy(model, n_loops=n_loops)
-    predicted = {needle.label: policy(fixture.tokens[:query])
-                 for needle, query in zip(fixture.needles, fixture.query_positions)}
-    result = lrg.score_needle_hits(fixture, predicted, seed=seed)
-    return {"recall": result["hit_rate"], "hits": result["hits"],
-            "n_keys": result["n_keys"], "ctx_len": result["ctx_len"]}
+    model.eval()
+    return lrg.probe_lt2_model(
+        lambda ids: model.head(model.forward_hidden(ids, n_loops=n_loops)), fixture, seed=seed)
 
 
 def paired_seed_gate(
@@ -542,6 +551,8 @@ def paired_seed_gate(
     """Paired-seed holdout replication: on every seed the edit must beat its
     norm-matched orthogonal placebo on the SAME eval set, with a positive
     mean paired delta across seeds."""
+    if len(seeds) < 2 or len(set(seeds)) != len(seeds):
+        raise Refused(f"replication needs two or more distinct seeds, got {list(seeds)}")
     rows = []
     for seed in seeds:
         effect = dict(effect_fn(seed))
@@ -559,35 +570,58 @@ def paired_seed_gate(
     }
 
 
+def delta_norm(patch: Mapping) -> float:
+    """Frobenius norm of the whole rank-1 patch, over all of its targets."""
+    return math.sqrt(sum(
+        float(a.norm() * patch["tensors"][key.replace("lora_A", "lora_B")].norm()) ** 2
+        for key, a in patch["tensors"].items() if key.endswith("lora_A.weight")))
+
+
 def run_gates(
     model: torch.nn.Module,
     *,
     directions: DirectionSet | None = None,
-    calibration: Sequence[dict] | None = None,
     patch: dict | None = None,
     dt_patch: Mapping | None = None,
     seeds: Sequence[int] = (0, 1),
     slice_tasks: Sequence[dict] | None = None,
-    niah_ctx: int = 512,
+    niah_ctx: int = 4096,
     n_loops: int | None = None,
 ) -> dict:
     """The strict gate battery; every active gate must pass for a pass verdict.
 
     - paired seeds: the LoRA edit beats its norm-matched orthogonal placebo
-      on the same eval slice at every seed (Concept Country control);
+      at every seed, on a slice drawn for that seed alone (Concept Country
+      control);
     - closed slice: the edit does not regress the Closed 5k+ slice;
-    - NIAH recall: the edit does not regress the 4-key needle fixture;
-    - dt monotonicity: the sweep's chosen offset passes the monotonic gate.
+    - NIAH recall: the edit loses no key the base model recalls;
+    - dt monotonicity: judged again here from the sweep's own curve.
+
+    A retention gate also needs the edited model to solve something: 0 against
+    0 cannot show a regression, so it is not a pass.
     """
+    import loopres_recall_gate as lrg
+
     if patch is None and dt_patch is None:
         raise Refused("run_gates needs something to gate: pass a LoRA patch "
                       "and/or a dt patch")
-    if directions is None:
-        calibration = calibration if calibration is not None else (slice_tasks or [])
-        if not calibration:
-            raise Refused("no directions and no calibration fixtures: pass "
-                          "directions= or calibration=")
-        directions = directions_from_tasks(model, calibration)
+    if patch is not None and (directions is None
+                              or directions.digest() != patch["directions_digest"]):
+        raise Refused("pass directions= with the DirectionSet this patch was built "
+                      "from: its placebo must be orthogonal to that direction")
+    if patch is not None and delta_norm(patch) == 0.0:
+        raise Refused("run_gates needs something to gate: every delta in the patch is 0")
+    dt_gate = None
+    if dt_patch is not None:
+        chosen, dt_gate = judge_dt_curve(dt_patch["curve"])
+        offset = dt_patch["curve"][chosen]["offset"]
+        if dt_patch["model_digest"] != model_digest(model):
+            raise Refused("this dt patch was swept on a different model")
+        if set(dt_patch["per_param_offsets"].values()) != {offset}:
+            raise Refused(f"the dt patch does not apply {offset}, the best offset "
+                          "on its own sweep curve")
+        if offset == 0.0:
+            raise Refused("run_gates needs something to gate: the sweep chose offset 0")
 
     work = copy.deepcopy(model)
     touched = []
@@ -599,43 +633,47 @@ def run_gates(
     slice_tasks = slice_tasks if slice_tasks is not None else build_closed_slice(n_tasks=12)
     base_slice = score_closed_slice(lt2_policy(model, n_loops), slice_tasks)
     edit_slice = score_closed_slice(lt2_policy(work, n_loops), slice_tasks)
-    base_niah = score_niah_recall(model, ctx_len=niah_ctx, n_loops=n_loops)
-    edit_niah = score_niah_recall(work, ctx_len=niah_ctx, n_loops=n_loops)
+    niah = lrg.recall_regression_gate(
+        score_niah_recall(model, ctx_len=niah_ctx, n_loops=n_loops),
+        score_niah_recall(work, ctx_len=niah_ctx, n_loops=n_loops), min_keys=1)
 
     def effect(seed: int) -> dict:
-        """Edit vs placebo on the SAME slice tasks at this seed. The placebo
-        patch is the norm-matched orthogonal direction's own first-order
-        patch, applied to its own copy of the base model."""
+        """Edit vs placebo on the same tasks, which no other seed and no
+        calibration set shares. The placebo is the orthogonal direction's own
+        first-order patch, applied to its own copy of the base model."""
+        tasks = build_closed_slice(len(slice_tasks), min_context=slice_tasks[0]["ctx_len"],
+                                   seed=HOLDOUT_SEED_BASE + seed)
         placebo_patch = build_lora_patch(model, placebo_directions(directions, seed),
-                                         scale=patch["scale"] if patch else 1.0,
-                                         targets=_patch_targets(patch) if patch else None
-                                         or DEFAULT_TARGETS)
+                                         scale=patch["scale"], targets=_patch_targets(patch))
         placebo_model = copy.deepcopy(model)
         apply_lora_patch(placebo_model, placebo_patch)
-        placebo = score_closed_slice(lt2_policy(placebo_model, n_loops), slice_tasks)
-        return {"edit": edit_slice["solve_rate"], "placebo": placebo["solve_rate"]}
+        return {
+            "edit": score_closed_slice(lt2_policy(work, n_loops), tasks)["solve_rate"],
+            "placebo": score_closed_slice(lt2_policy(placebo_model, n_loops),
+                                          tasks)["solve_rate"],
+            "placebo_delta_ratio": delta_norm(placebo_patch) / delta_norm(patch),
+        }
 
     paired = paired_seed_gate(effect, seeds=seeds) if patch is not None else None
-    slice_gate = edit_slice["solve_rate"] >= base_slice["solve_rate"]
-    niah_gate = edit_niah["recall"] >= base_niah["recall"]
-    sweep_gate = bool(dt_patch["monotonic_gate"]["pass"]) if dt_patch is not None else None
-    checks = [True if paired is None else paired["pass"], slice_gate, niah_gate,
-              True if sweep_gate is None else sweep_gate]
+    gates = {
+        "paired_seed_placebo": paired,
+        "closed_slice_nonregression": {
+            "base": base_slice["solve_rate"], "edit": edit_slice["solve_rate"],
+            "ctx_len": slice_tasks[0]["ctx_len"],
+            "pass": edit_slice["solved"] >= max(base_slice["solved"], 1)},
+        "niah_recall_nonregression": {
+            "base": niah["baseline_hit_rate"], "edit": niah["candidate_hit_rate"],
+            "ctx_len": niah_ctx, "lost_keys": [r["key"] for r in niah["regressions"]],
+            "pass": niah["ok"]},
+        "dt_monotonic": dt_gate,
+    }
     return {
         "schema": "wsp-gate-report/1",
         "touched": sorted(set(touched)),
-        "directions_digest": directions.digest(),
-        "gates": {
-            "paired_seed_placebo": paired,
-            "closed_slice_nonregression": {"base": base_slice["solve_rate"],
-                                           "edit": edit_slice["solve_rate"],
-                                           "pass": slice_gate},
-            "niah_recall_nonregression": {"base": base_niah["recall"],
-                                          "edit": edit_niah["recall"],
-                                          "pass": niah_gate},
-            "dt_monotonic": {"pass": sweep_gate},
-        },
-        "verdict": "pass" if all(checks) else "fail",
+        "directions_digest": directions.digest() if directions is not None else None,
+        "gates": gates,
+        "verdict": "pass" if all(g["pass"] for g in gates.values() if g is not None)
+                   else "fail",
     }
 
 
@@ -657,34 +695,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("definitions", help="print the term definitions")
-    gates = sub.add_parser("gates", help="run the strict gate battery on a tiny LT2")
-    gates.add_argument("--out", type=Path, default=Path("receipts/wsp-gates.json"))
-    gates.add_argument("--n-loops", type=int, default=4)
-    gates.add_argument("--seeds", type=int, nargs="+", default=[0, 1])
-    gates.add_argument("--slice-tasks", type=int, default=12)
-    gates.add_argument("--niah-ctx", type=int, default=512)
-
-    args = parser.parse_args(argv)
-    if args.cmd == "definitions":
-        print(__doc__)
-        return 0
-    if args.cmd == "gates":
-        import lt2
-
-        torch.manual_seed(0)
-        model = lt2.LoopedTransformerHybrid(vocab_size=320, d_model=32, n_heads=4,
-                                            n_loops=args.n_loops, max_len=6144)
-        tasks = build_closed_slice(args.slice_tasks, seed=7)
-        dirs = directions_from_tasks(model, tasks)
-        patch = build_lora_patch(model, dirs)
-        report = run_gates(model, directions=dirs, patch=patch, seeds=args.seeds,
-                           slice_tasks=tasks, niah_ctx=args.niah_ctx,
-                           n_loops=args.n_loops)
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(json.dumps(report, indent=2, default=str) + "\n")
-        print(json.dumps({"verdict": report["verdict"], "out": str(args.out)}))
-        return 0 if report["verdict"] == "pass" else 44
-    parser.error(f"unknown command {args.cmd!r}")
+    parser.parse_args(argv)
+    print(__doc__)
+    return 0
 
 
 if __name__ == "__main__":

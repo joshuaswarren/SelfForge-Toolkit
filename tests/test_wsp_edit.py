@@ -2,8 +2,9 @@
 
 Mechanics are checked against manual computations: loop capture against an
 explicit unrolled forward, the rank-1 delta against its formula, the sweep
-against a crafted recall curve. Gate logic runs on stubs; the end-to-end
-battery runs on a real random-init LT2 and is allowed to honestly fail.
+against a crafted recall curve. Gate logic runs on stubs, and a random-init
+LT2 must fail the whole battery. test_bench_wsp_gates.py covers the gates on
+a model with known answers.
 """
 from __future__ import annotations
 
@@ -17,7 +18,6 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 import lt2
-import loopres_recall_gate as lrg
 import wsp_edit as wsp
 
 
@@ -109,14 +109,13 @@ def test_placebo_refuses_zero_direction():
 def test_lora_delta_matches_the_first_order_formula():
     model = tiny_lt2(d=16, loops=2)
     dirs = directions_of(model)
-    # mlp.2 is 64 -> 16: non-square, so it can only take the writing side
-    targets = (*wsp.DEFAULT_TARGETS, "looped.block.mlp.2")
-    patch = wsp.build_lora_patch(model, dirs, scale=1.5, targets=targets)
-    assert patch["targets"] == sorted(targets)
+    # mlp.0 reads the block width and mlp.2 (64 -> 16) writes it
+    patch = wsp.build_lora_patch(model, dirs, scale=1.5)
+    assert patch["targets"] == sorted(wsp.DEFAULT_TARGETS)
 
     modules = dict(model.named_modules())
     d_hat = dirs.closing / dirs.closing.norm()
-    for name in targets:
+    for name in wsp.DEFAULT_TARGETS:
         linear = modules[name]
         weight = linear.weight.detach()
         if linear.in_features == 16:
@@ -125,7 +124,7 @@ def test_lora_delta_matches_the_first_order_formula():
             want = 1.5 * torch.outer(dirs.closing, weight.T @ d_hat)
         key = f"base_model.model.{name}.lora_A.weight"
         a, b = patch["tensors"][key], patch["tensors"][f"base_model.model.{name}.lora_B.weight"]
-        assert torch.allclose(b @ a, want, atol=1e-4)
+        assert torch.allclose(b @ a, want, atol=1e-3)  # FP16 factors
 
 
 def test_patched_linear_shifts_output_by_the_delta():
@@ -190,7 +189,7 @@ def test_save_roundtrip_fp16_and_under_budget(tmp_path: Path):
     assert loaded["targets"] == patch["targets"]
     assert loaded["directions_digest"] == patch["directions_digest"]
     for key, value in patch["tensors"].items():
-        assert torch.allclose(loaded["tensors"][key], value, atol=1e-2)
+        assert torch.equal(loaded["tensors"][key], value)  # the gated values are the shipped ones
 
 
 # ---------------------------------------------------------------------------
@@ -298,11 +297,11 @@ def test_closed_slice_contract_and_bounds():
     tasks = wsp.build_closed_slice(3, min_context=512, seed=11)
     for task in tasks:
         assert task["ctx_len"] == 512 and len(task["tokens"]) == 512
-        marker = 205
-        assert task["tokens"].count(marker) == 1  # the contract is unique
         pos = task["contract_position"]
-        assert task["tokens"][pos] == marker
-        assert task["answer"] == task["tokens"][pos + 1]
+        assert pos < 512 // 8  # early
+        asked = [i for i, t in enumerate(task["tokens"]) if t == wsp.CLOSED_SLICE_MARKER]
+        assert asked == [pos, 511]  # the contract, then the question
+        assert [i for i, t in enumerate(task["tokens"]) if t == task["answer"]] == [pos + 1]
     big = wsp.build_closed_slice(1)  # the default is the real 5k+ slice
     assert wsp.CLOSED_SLICE_MIN_CONTEXT == 5120
     assert len(big[0]["tokens"]) == 5120
@@ -329,46 +328,30 @@ def test_score_closed_slice_and_paired_gate_units():
         wsp.paired_seed_gate(lambda seed: {"only_edit": 1.0})
 
 
-def test_niah_recall_runs_the_gate_fixture():
-    assert lrg.NTK_4K_CTX == 4096  # the default gate is the real 4k fixture
-    report = wsp.score_niah_recall(tiny_lt2(d=16, loops=2), ctx_len=512, seed=2)
-    assert report["n_keys"] == 4 and report["ctx_len"] == 512
-    assert 0.0 <= report["recall"] <= 1.0
-
-
-def test_run_gates_end_to_end_honest_battery(tmp_path: Path):
+def test_run_gates_fails_a_model_that_solves_nothing():
     model = tiny_lt2(d=16, loops=2, seed=1)
     tasks = wsp.build_closed_slice(4, min_context=512, seed=5)
     dirs = wsp.directions_from_tasks(model, tasks)
     patch = wsp.build_lora_patch(model, dirs, scale=1.0)
-    report = wsp.run_gates(model, directions=dirs, patch=patch, seeds=(0,),
-                           slice_tasks=tasks, niah_ctx=512, n_loops=2)
-    assert report["schema"] == "wsp-gate-report/1"
+    report = wsp.run_gates(model, directions=dirs, patch=patch, slice_tasks=tasks,
+                           niah_ctx=512, n_loops=2)
+    assert json.loads(json.dumps(report))["schema"] == "wsp-gate-report/1"
     assert set(report["gates"]) == {"paired_seed_placebo", "closed_slice_nonregression",
                                     "niah_recall_nonregression", "dt_monotonic"}
     assert report["touched"] == sorted(patch["targets"])
-    assert report["gates"]["dt_monotonic"]["pass"] is None  # no dt patch, not active
-    assert report["verdict"] in ("pass", "fail")  # honest on a random-init model
+    assert report["gates"]["dt_monotonic"] is None  # no dt patch, not active
+    assert report["gates"]["closed_slice_nonregression"]["edit"] == 0.0
+    assert report["gates"]["closed_slice_nonregression"]["pass"] is False
+    assert report["verdict"] == "fail"
     # the base model is untouched by the whole battery
     assert wsp.model_digest(model) == dirs.provenance["model_digest"]
 
     with pytest.raises(wsp.Refused, match="needs something to gate"):
         wsp.run_gates(model)
-    with pytest.raises(wsp.Refused, match="no directions"):
-        wsp.run_gates(model, patch=patch)  # no directions, no calibration either
-
-    (tmp_path / "report.json").write_text(json.dumps(report))
-    assert json.loads((tmp_path / "report.json").read_text())["schema"] == "wsp-gate-report/1"
-
-
-def test_cli_gates_runs_and_writes_report(tmp_path: Path):
-    out = tmp_path / "receipts" / "wsp-gates.json"
-    rc = wsp.main(["gates", "--out", str(out), "--n-loops", "2", "--slice-tasks", "4",
-                   "--niah-ctx", "512", "--seeds", "0"])
-    assert rc in (0, 44)  # honest verdict either way
-    report = json.loads(out.read_text())
-    assert report["schema"] == "wsp-gate-report/1"
-    assert "Weight-Space Patch" in wsp.__doc__
+    with pytest.raises(wsp.Refused, match="directions="):
+        wsp.run_gates(model, patch=patch)
+    with pytest.raises(wsp.Refused, match="every delta in the patch is 0"):
+        wsp.run_gates(model, directions=dirs, patch=wsp.build_lora_patch(model, dirs, scale=0.0))
 
 
 def test_cli_definitions_prints_schema_terms(capsys):

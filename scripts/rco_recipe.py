@@ -27,9 +27,11 @@ import json
 import math
 import re
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from loop_quant import FLOOR_TYPE, FLOOR_UNITS, LoopLayout, protection  # noqa: E402
 
 SCHEMA = "selfforge-rco-recipe/1"
 
@@ -76,8 +78,9 @@ def sensitivity(name: str) -> float:
 def quantizable(name: str, shape: list[int] | None, numel: int) -> bool:
     """A K-quant block needs a whole number of 256-element blocks and the
     tensor must not be a pinned name. 1-D tensors (norms, biases) stay in
-    source precision — they are not matrix weights."""
-    if name in PINNED_NAMES:
+    source precision — they are not matrix weights. llama-quantize never
+    quantizes conv1d weights, whatever type a plan gives them."""
+    if name in PINNED_NAMES or "conv1d" in name:
         return False
     if shape is not None and len(shape) < 2:
         return False
@@ -118,24 +121,34 @@ def manifest_from_gguf(gguf_path: Path, gguf_py: str | None) -> list[dict]:
             for n, (info, _) in tensors.items()]
 
 
-def budget_units(tensors: list[dict], bpw: float) -> int:
+def budget_units(tensors: list[dict], bpw: float, reserved: Sequence[dict] = ()) -> int:
     """Sixteenth-bit budget snapped onto the lattice the sizes can reach —
     every cost is size * bits16 and every quantizable size is a multiple of
-    BLOCK, so a budget not divisible by gcd(sizes) is unreachable."""
+    BLOCK, so a budget not divisible by gcd(sizes) is unreachable.
+
+    ``reserved`` tensors are already fixed at the loop floor: they count
+    towards ``bpw``, and what they cost is taken off the budget."""
     q = [t["numel"] for t in tensors]
+    held = sum(t["numel"] for t in reserved)
     total = sum(q)
-    raw = bpw * 16 * total
+    raw = bpw * 16 * (total + held) - held * FLOOR_UNITS
     g = math.gcd(*q)
     budget = int(round(raw / g)) * g
+    if reserved and budget <= 0:
+        raise ValueError(f"{len(reserved)} loop tensors at {FLOOR_TYPE} alone exceed bpw {bpw}")
     if budget <= 0 or abs(budget - raw) > g:
         raise ValueError(f"bpw {bpw} snaps to an unreachable budget")
     return budget
 
 
 def make_plan(tensors: list[dict], bpw: float, tier: int = 0,
-              scores: dict | None = None) -> dict:
+              scores: dict | None = None, layout: LoopLayout | None = None) -> dict:
     """RCO assignment over the 2-bit/3-bit menu at an exact bpw budget.
-    Returns the recipe dict; raises ValueError on infeasible budgets."""
+    Returns the recipe dict; raises ValueError on infeasible budgets.
+
+    With ``layout`` (a looped model) the tensors ``loop_quant.protection``
+    names are fixed at the 8-bit floor first and the rest pay for it, so the
+    file stays the same size."""
     menu = MENUS[tier]
     types = sorted(menu, key=menu.get)
     bits = [menu[t] for t in types]
@@ -144,12 +157,22 @@ def make_plan(tensors: list[dict], bpw: float, tier: int = 0,
     pinned = {t["name"]: "F16" for t in tensors if id(t) not in row_ids}
     if not rows:
         raise ValueError("the manifest has no quantizable tensors")
-    budget = budget_units(rows, bpw)
+    roles = {t["name"]: protection(t["name"], layout) for t in rows} if layout else {}
+    reserved = [t for t in rows if roles.get(t["name"])]
+    if layout and not reserved:
+        raise ValueError("no loop tensors matched; check the layout and the tensor names")
+    rows = [t for t in rows if not roles.get(t["name"])]
+    if not rows:
+        raise ValueError("every quantizable tensor is protected; nothing is left to plan")
+    budget = budget_units(rows, bpw, reserved)
     q_elems = sum(t["numel"] for t in rows)
     lo, hi = min(bits) * q_elems, max(bits) * q_elems
     if not lo < budget < hi:
-        raise ValueError(f"bpw {bpw} is outside the menu's reach "
-                         f"({lo / 16 / q_elems:.4f}–{hi / 16 / q_elems:.4f} bpw)")
+        held = sum(t["numel"] for t in reserved)
+        reach = [(units + held * FLOOR_UNITS) / 16 / (q_elems + held) for units in (lo, hi)]
+        fixed = f" with {len(reserved)} loop tensors at {FLOOR_TYPE}" if reserved else ""
+        raise ValueError(f"bpw {bpw} is outside the menu's reach{fixed} "
+                         f"({reach[0]:.4f}–{reach[1]:.4f} bpw)")
 
     import torch
     from rco import RCO
@@ -166,6 +189,10 @@ def make_plan(tensors: list[dict], bpw: float, tier: int = 0,
     spent = sum(t["numel"] * menu[assignment[t["name"]]] for t in rows)
     if spent != budget:  # the knapsack contract — louder than a silent slip
         raise ArithmeticError(f"RCO spent {spent}, budget was {budget}")
+    for t in reserved:
+        assignment[t["name"]] = FLOOR_TYPE
+        spent += t["numel"] * FLOOR_UNITS
+        q_elems += t["numel"]
 
     counts: dict[str, int] = {}
     for typ in assignment.values():
@@ -176,7 +203,7 @@ def make_plan(tensors: list[dict], bpw: float, tier: int = 0,
         "bpw_target": bpw,
         "bpw_actual": round(spent / 16 / q_elems, 4),
         "quantizable_elements": q_elems,
-        "quantizable_tensors": len(rows),
+        "quantizable_tensors": len(rows) + len(reserved),
         "counts": dict(sorted(counts.items())),
         "assignment": assignment,
         "pinned": pinned,
@@ -184,6 +211,7 @@ def make_plan(tensors: list[dict], bpw: float, tier: int = 0,
                                     if assignment[t["name"]] in IMATRIX_TYPES
                                     and t["name"] not in PINNED_NAMES}),
         "estimated_tensor_bytes": spent // 128,
+        **({"loop_protected": {t["name"]: roles[t["name"]] for t in reserved}} if layout else {}),
     }
 
 
@@ -209,6 +237,9 @@ def main(argv: list[str] | None = None) -> int:
                    help="restrict the menu to one bit tier (default: both)")
     p.add_argument("--scores", type=Path,
                    help="optional measured per-type scores JSON")
+    p.add_argument("--loop-config", type=Path,
+                   help="a looped model's config.json: keep its loop-critical tensors at "
+                        f"{FLOOR_TYPE} within the same --bpw")
     p.add_argument("--plan-json", type=Path)
     p.add_argument("--tensor-type-file", type=Path)
     args = ap.parse_args(argv)
@@ -216,7 +247,9 @@ def main(argv: list[str] | None = None) -> int:
     tensors = (manifest_from_gguf(args.gguf, args.gguf_py) if args.gguf
                else load_manifest(args.manifest))
     scores = json.loads(args.scores.read_text()) if args.scores else None
-    plan = make_plan(tensors, args.bpw, tier=args.tier, scores=scores)
+    layout = (LoopLayout.from_config(json.loads(args.loop_config.read_text()))
+              if args.loop_config else None)
+    plan = make_plan(tensors, args.bpw, tier=args.tier, scores=scores, layout=layout)
     text = json.dumps(plan, indent=2)
     if args.plan_json:
         args.plan_json.write_text(text + "\n")

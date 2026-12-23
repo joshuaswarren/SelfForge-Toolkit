@@ -20,8 +20,11 @@ class LoopedLayer(nn.Module):
         self.n_loops = n_loops
         self.residual = residual
 
-    def forward(self, x: torch.Tensor, **kw) -> torch.Tensor:
-        for _ in range(self.n_loops):
+    def forward(self, x: torch.Tensor, n_loops: int | None = None, **kw) -> torch.Tensor:
+        n_loops = self.n_loops if n_loops is None else n_loops
+        if n_loops < 1:
+            raise ValueError(f"n_loops must be >= 1, got {n_loops}")
+        for _ in range(n_loops):
             x = x + self.block(x, **kw) if self.residual else self.block(x, **kw)
         return x
 
@@ -62,8 +65,12 @@ class LoopedTransformerHybrid(nn.Module):
         self.norm = nn.LayerNorm(d_model)
         self.head = nn.Linear(d_model, vocab_size)
 
-    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+    def forward_hidden(self, tokens: torch.Tensor, n_loops: int | None = None) -> torch.Tensor:
+        """Hidden states before the head, at ``n_loops`` passes (default: the model's own)."""
         seq_len = tokens.shape[1]
         x = self.embed(tokens) + self.pos.weight[:seq_len]
-        x = self.looped(x, attn_mask=causal_mask(seq_len, tokens.device))
-        return self.head(self.norm(x))
+        mask = causal_mask(seq_len, tokens.device).to(x.dtype)
+        return self.norm(self.looped(x, n_loops, attn_mask=mask))
+
+    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+        return self.head(self.forward_hidden(tokens))

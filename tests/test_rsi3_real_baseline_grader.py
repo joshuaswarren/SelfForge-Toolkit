@@ -152,6 +152,22 @@ def test_the_torch_compile_label_alone_is_not_enough(change):
     assert g.grade_proposal(colab_r3_row(**change))["grade"] == "ungradeable"
 
 
+@pytest.mark.parametrize("eager_ms, compiled_ms", [
+    # Two runs of the same eager code differ by noise, so 1% faster shows no compiler at work.
+    (0.4, 0.396), (0.4, 0.393),
+    (True, 0.1), (float("inf"), 0.1)])
+def test_timings_that_show_no_compiler_at_work_are_not_enough(eager_ms, compiled_ms):
+    row = colab_r3_row(timing={"do_bench_eager_ms": eager_ms, "do_bench_ref_impl_ms": compiled_ms})
+    assert g.baseline_source_is_eager(row)
+    assert g.grade_proposal(row)["grade"] == "ungradeable"
+
+
+def test_a_compiled_run_outside_the_tie_band_counts():
+    row = colab_r3_row(timing={"do_bench_eager_ms": 0.4, "do_bench_ref_impl_ms": 0.39})
+    assert 0.4 / 0.39 > 1 + g.TIE_BAND
+    assert g.grade_proposal(row)["baseline_kind"] == "compiled"
+
+
 # --- grade_proposal: compiled evidence -------------------------------------------
 
 

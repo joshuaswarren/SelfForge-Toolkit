@@ -48,13 +48,16 @@ _CONTROL = re.compile(
     r"(?:^|\.)(?:loop_[a-z0-9_]+|state_update|state_alpha)\."
     r"|\.(?:loop_conditioning|loop_conditioner|loop_seam|state_update)\.")
 # Tensors the official GLM-5.4 quantization_config keeps out of MXFP8: the DSA
-# indexer's norm and projection, and the noaux_tc router bias.
+# indexer's norm and projection (``indexer.proj`` in GGUF), and the noaux_tc
+# router with its bias.
 _FP32_STEERING = re.compile(
-    r"\.self_attn\.indexer\.(?:k_norm|weights_proj)(?:\.|$)"
+    r"\.indexer\.(?:k_norm|weights_proj|proj)(?:\.|$)"
     r"|\.gate\.(?:weight|e_score_correction_bias)(?:\.|$)")
+# MLA splits the query projection in two: q_a_proj and q_b_proj. The indexer has
+# an attn_q_b of its own in GGUF, which is not the layer's query.
 _QUERY_OR_OUTPUT = re.compile(
-    r"\.(?:attn_q|attn_output|ssm_out"
-    r"|(?:mixer|self_attn|linear_attn)\.(?:q_proj|o_proj|out_proj))\.weight$")
+    r"(?<!\.indexer)\.(?:attn_q(?:_[ab])?|attn_output|ssm_out"
+    r"|(?:mixer|self_attn|linear_attn)\.(?:q_(?:[ab]_)?proj|o_proj|out_proj))\.weight$")
 
 
 @dataclass(frozen=True)
@@ -65,11 +68,12 @@ class LoopLayout:
     recurrent_layers: int
     output_layers: int
     loops: int
+    mtp_layers: int = 0  # stored after the output layers
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any]) -> LoopLayout:
         text = config.get("text_config", config)
-        if text.get("model_type") == "glm_loop_text":
+        if text.get("model_type") in ("glm_loop", "glm_loop_text"):
             return cls.from_glm_loop(text)
         values = []
         for key, least in (("n_input_layers", 0), ("n_recurrent_layers", 1),
@@ -89,14 +93,17 @@ class LoopLayout:
         for key in ("loop_prelude_layers", "loop_layers", "loop_cycles", "loop_coda_layers"):
             value = text.get(key)
             if type(value) is not int or value < 1:
-                raise ValueError(f"glm_loop_text config needs a positive integer {key}, got {value!r}")
+                raise ValueError(f"glm_loop config needs a positive integer {key}, got {value!r}")
             regions[key] = value
         physical = text.get("num_hidden_layers")
         shared = regions["loop_prelude_layers"] + regions["loop_layers"] + regions["loop_coda_layers"]
         if type(physical) is int and physical != shared:
             raise ValueError(f"loop regions add up to {shared}, num_hidden_layers is {physical}")
+        mtp = text.get("num_nextn_predict_layers", 0)
+        if type(mtp) is not int or mtp < 0:
+            raise ValueError(f"num_nextn_predict_layers must be an integer >= 0, got {mtp!r}")
         return cls(regions["loop_prelude_layers"], regions["loop_layers"],
-                   regions["loop_coda_layers"], regions["loop_cycles"])
+                   regions["loop_coda_layers"], regions["loop_cycles"], mtp)
 
     @property
     def recurrent(self) -> range:
@@ -107,7 +114,7 @@ class LoopLayout:
         if match is None:
             return None
         layer = int(match[1])
-        if layer >= self.recurrent.stop + self.output_layers:
+        if layer >= self.recurrent.stop + self.output_layers + self.mtp_layers:
             raise ValueError(f"{name}: layer {layer} is outside this layout")
         return layer
 
@@ -117,6 +124,8 @@ class LoopLayout:
             return None
         if layer in self.recurrent:
             return "recurrent"
+        if layer >= self.recurrent.stop + self.output_layers:
+            return None  # an MTP layer: stored after the trunk, not run with it
         return "input" if layer < self.input_layers else "output"
 
 
@@ -153,9 +162,11 @@ def imatrix_problems(counts: Mapping[str, float], layout: LoopLayout, *,
     """
     expected = layout.loops if passes is None else passes
     # Experts see only the tokens routed to them, and control tensors do not run
-    # once per token, so neither can be compared.
+    # once per token, so neither can be compared. GLM-5.4's indexer runs in the
+    # first cycle only: later cycles reuse the tokens it picked.
     usable = {n: c for n, c in counts.items()
-              if "_exps" not in n and protection(n, layout) != "control"}
+              if "_exps" not in n and ".indexer." not in n
+              and protection(n, layout) != "control"}
     outside = [c for n, c in usable.items() if layout.block(n) in ("input", "output")]
     inside = {n: c for n, c in usable.items() if layout.block(n) == "recurrent"}
     problems = []

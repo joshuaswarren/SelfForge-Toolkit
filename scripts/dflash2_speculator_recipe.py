@@ -363,6 +363,10 @@ class DFlash2TrainRecipe:
 
     def resolved_kv_bridge_tap_layers(self) -> list[int]:
         if self.kv_bridge_tap_layer_ids is None:
+            if self.effective_layers is not None:
+                raise ValueError(
+                    "kv_bridge on a looped verifier needs explicit kv_bridge_tap_layer_ids: a "
+                    "bridge reads a stored layer, and the draft's taps are execution slots")
             return self.resolved_tap_layers()
         return resolve_tap_layer_ids(
             self.kv_bridge_tap_layer_ids,

@@ -84,7 +84,10 @@ python3 scripts/rco_recipe.py plan --gguf model-bf16.gguf --bpw 3.25 \
 loop rule applies. A `glm_loop` config (GLM-5.4: `loop_prelude_layers`,
 `loop_layers`, `loop_cycles`, `loop_coda_layers`) is read the same way; its
 damp gates, indexer norms and noaux_tc router are then protected, matching the
-quantization_config z.ai ships.
+quantization_config z.ai ships. So are both halves of its query projection
+(`q_a_proj`, `q_b_proj`) inside the loop. The MTP layer after the coda belongs to
+no region, and the indexer runs in the first cycle only, so neither counts in the
+imatrix depth check.
 
 On Dory2.0's tensor shapes at 3.25 bits per weight, both plans come to 1.344 GB.
 The loop-aware one holds 263 tensors at `Q8_0` and pays by moving 44 others down

@@ -12,6 +12,13 @@ traces, policy seed and order. Only the credit of each step differs:
 * ``shuffled_localization``  the control: the same verdicts, randomly reassigned
                              to steps of the same trace. If causal beats sparse
                              but not this arm, location was not what helped.
+* ``fisher_catalyzed``       the outcome credit, scaled per trace by the fresh
+                             policy's Fisher engagement: the squared gradient
+                             norm of that trace's summed action log-probability
+                             over the update directions, mean-normalized over
+                             the cell. The update concentrates on traces the
+                             current policy is most sensitive to, at one extra
+                             backward per trace (``fisher_backward_used``).
 
 Credit is then centred and scaled to unit size over the cell, the same way for
 every arm, so no arm wins by taking larger steps. Localization does use more
@@ -47,13 +54,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import winners_curse as wc  # noqa: E402
 
-SCHEMA = "selfforge-causal-sample-efficiency/2"
+SCHEMA = "selfforge-causal-sample-efficiency/3"
 BUDGETS = (100, 500, 2000)
-CAUSAL, SHUFFLED, SPARSE = ARMS = (
+CAUSAL, FISHER, SHUFFLED, SPARSE = ARMS = (
     "causal_localization",
+    "fisher_catalyzed",
     "shuffled_localization",
     "sparse_outcome",
 )
+# arms whose credit comes from a mechanism other than the bare outcome; each is
+# compared against both controls, so the Sidak alpha must cover all comparisons.
+MECHANISM_ARMS = (CAUSAL, FISHER)
 HELD_OUT_PREFIXES = ("v5-hld-", "v5-cfm-", "oa-cfm-", "apl-hld-", "apl-knw-")
 
 
@@ -81,6 +92,17 @@ class Trace:
 class Policy(Protocol):
     def train(self, steps: Sequence[Step], credit: Sequence[float]) -> None:
         """Policy gradient: raise log p(action | context) in proportion to credit."""
+
+
+class SensitivityPolicy(Protocol):
+    """A policy the fisher_catalyzed arm can measure. ``sensitivity`` runs on
+    the fresh, untrained policy and returns one number per trace: the squared
+    gradient norm of that trace's summed action log-probability over the
+    update directions (the empirical Fisher diagonal the trace estimates).
+    Cost: one extra backward per trace, reported per cell as
+    ``fisher_backward_used`` — the same honesty as causal's verdicts_used."""
+
+    def sensitivity(self, traces: Sequence[Trace]) -> Sequence[float]: ...
 
 
 # --- held-out tasks and the training pool -----------------------------------
@@ -206,7 +228,7 @@ def nested_plan(pool: Sequence[Trace], budgets: Sequence[int], seed: int) -> dic
 
 
 def raw_credit(trace: Trace, arm: str, seed: int) -> list[float]:
-    if arm == SPARSE:
+    if arm in (SPARSE, FISHER):
         return [1.0 if trace.solved else -1.0] * len(trace.steps)
     credit = [0.0 if step.ok is None else 1.0 if step.ok else -1.0 for step in trace.steps]
     if arm == SHUFFLED:
@@ -216,9 +238,31 @@ def raw_credit(trace: Trace, arm: str, seed: int) -> list[float]:
     return credit
 
 
-def advantages(traces: Sequence[Trace], arm: str, seed: int) -> list[float]:
-    """Raw credit centred and scaled over the judged steps; unjudged steps stay 0."""
-    raw = [c for trace in traces for c in raw_credit(trace, arm, seed)]
+def advantages(
+    traces: Sequence[Trace], arm: str, seed: int,
+    engagement: Sequence[float] | None = None,
+) -> list[float]:
+    """Raw credit centred and scaled over the judged steps; unjudged steps stay 0.
+
+    The fisher_catalyzed arm scales the outcome credit per trace by its
+    engagement — the pre-update policy's squared gradient norm on that trace,
+    normalized to mean 1 over the cell so only the relative weights differ
+    from sparse_outcome. Every other cell property is the baseline's."""
+    if arm == FISHER:
+        if engagement is None or len(engagement) != len(traces):
+            raise ValueError(
+                f"{FISHER} needs one engagement number per trace, from "
+                "policy.sensitivity(traces) on the fresh, untrained policy")
+        if any(e < 0 or not math.isfinite(e) for e in engagement):
+            raise ValueError(f"{FISHER} engagement must be finite and non-negative")
+        mean = statistics.fmean(engagement) if engagement else 0.0
+        if mean <= 0.0:
+            raise ValueError(f"{FISHER} engagement is identically zero: the policy "
+                             "has no sensitivity to any trace, so there is nothing to catalyze")
+        scaled = [e / mean for e in engagement]
+        raw = [c * scaled[i] for i, trace in enumerate(traces) for c in raw_credit(trace, arm, seed)]
+    else:
+        raw = [c for trace in traces for c in raw_credit(trace, arm, seed)]
     judged = [c for c in raw if c]
     mean, spread = statistics.fmean(judged), statistics.pstdev(judged)
     # No spread (e.g. nothing solved yet) means this arm has learned nothing to act on.
@@ -260,27 +304,48 @@ def run_ablation(
     done = {}
     if checkpoint and checkpoint.exists():
         rows = map(json.loads, checkpoint.read_text(encoding="utf-8").splitlines())
-        done = {tuple(row["cell"]): row["solved"] for row in rows}
+        done = {tuple(row["cell"]): row for row in rows}
     solved: dict[tuple[int, str], list[Mapping[str, bool]]] = {}
     costs: dict[tuple[int, str], list[int]] = {}
+    fisher_costs: dict[tuple[int, str], list[float]] = {}
     for seed in seeds:
         for budget, traces in nested_plan(pool, budgets, seed).items():
             steps = [step for trace in traces for step in trace.steps]
             for arm in ARMS:
                 cell = (run_id, seed, budget, arm)
-                result = done.get(cell)
+                record = done.get(cell)
+                if record is not None:
+                    result, fisher_backward_used = record["solved"], float(
+                        record.get("fisher_backward_used", 0.0))
+                else:
+                    result = None
+                    fisher_backward_used = 0.0
                 if result is None:
                     policy = policy_factory(seed)
-                    policy.train(steps, advantages(traces, arm, seed))
+                    if arm == FISHER:
+                        measure = getattr(policy, "sensitivity", None)
+                        if measure is None:
+                            raise ValueError(
+                                "the fisher_catalyzed arm needs a policy with a "
+                                "sensitivity(traces) method (see SensitivityPolicy); "
+                                f"{type(policy).__name__} has none")
+                        engagement = list(measure(traces))
+                        policy.train(steps, advantages(traces, arm, seed, engagement))
+                        fisher_backward_used = float(len(traces))
+                    else:
+                        policy.train(steps, advantages(traces, arm, seed))
+                        fisher_backward_used = 0.0
                     result = dict(evaluate(policy))
                 if set(result) != set(holdout):
                     raise ValueError(f"held-out results cover {len(result)} tasks, expected all {len(holdout)}")
-                if checkpoint and cell not in done:
+                if record is None and checkpoint:
                     with checkpoint.open("a", encoding="utf-8") as log:
-                        log.write(json.dumps({"cell": cell, "solved": result}) + "\n")
+                        log.write(json.dumps({"cell": cell, "solved": result,
+                                              "fisher_backward_used": fisher_backward_used}) + "\n")
                 solved.setdefault((budget, arm), []).append(result)
-                judged = budget if arm == SPARSE else sum(step.ok is not None for step in steps)
+                judged = budget if arm in (SPARSE, FISHER) else sum(step.ok is not None for step in steps)
                 costs.setdefault((budget, arm), []).append(judged)
+                fisher_costs.setdefault((budget, arm), []).append(fisher_backward_used)
 
     def rate(runs: Sequence[Mapping[str, bool]], tasks: Sequence[str]) -> float:
         return statistics.fmean(run[task] for run in runs for task in tasks)
@@ -288,23 +353,26 @@ def run_ablation(
     tasks = list(holdout)
     rates = {cell: rate(runs, tasks) for cell, runs in solved.items()}
     ordered = sorted(set(budgets))
-    alpha = wc.sidak_alpha(0.05, 2 * len(ordered))
+    # each mechanism arm is compared against both controls at every budget
+    alpha = wc.sidak_alpha(0.05, 2 * len(MECHANISM_ARMS) * len(ordered))
     comparisons = []
     for budget in ordered:
         # One vote per task: seeds of the same task are not independent samples.
         wins = {
             arm: {t: 2 * sum(run[t] for run in solved[budget, arm]) > len(seeds) for t in tasks} for arm in ARMS
         }
-        for other in (SPARSE, SHUFFLED):
-            b = sum(wins[CAUSAL][t] and not wins[other][t] for t in tasks)
-            c = sum(wins[other][t] and not wins[CAUSAL][t] for t in tasks)
-            p = wc.mcnemar_exact_two_sided(b, c)
-            comparisons.append(
-                {
-                    "budget": budget,
-                    "against": other,
-                    "solve_rate_gain": rates[budget, CAUSAL] - rates[budget, other],
-                    "causal_only": b,
+        for arm, label in ((CAUSAL, "causal_only"), (FISHER, "fisher_only")):
+            for other in (SPARSE, SHUFFLED):
+                b = sum(wins[arm][t] and not wins[other][t] for t in tasks)
+                c = sum(wins[other][t] and not wins[arm][t] for t in tasks)
+                p = wc.mcnemar_exact_two_sided(b, c)
+                comparisons.append(
+                    {
+                        "budget": budget,
+                        "arm": arm,
+                        "against": other,
+                        "solve_rate_gain": rates[budget, arm] - rates[budget, other],
+                        label: b,
                     "other_only": c,
                     "p_value": p,
                     "significant": p < alpha,
@@ -330,9 +398,10 @@ def run_ablation(
                     for name in sorted(set(holdout.values()))
                 },
                 "verdicts_used": statistics.fmean(costs[budget, arm]),
+                "fisher_backward_used": statistics.fmean(fisher_costs[budget, arm]),
             }
             for budget in ordered
-            for arm in ARMS
+                for arm in ARMS
         ],
         "comparisons": comparisons,
         # Smallest budget at which each arm reaches sparse reward's best-budget score.
@@ -395,6 +464,25 @@ class ToyPolicy:
             weights = [math.exp(v - max(row)) for v in row]
             for action, weight in enumerate(weights):
                 row[action] += self.lr * advantage * ((action == step.action) - weight / sum(weights))
+
+    def sensitivity(self, traces: Sequence[Trace]) -> list[float]:
+        """Exact squared gradient norm of each trace's summed action log-prob
+        over the logits, on the untrained policy: d logp(a|row)/d row[a'] is
+        1[a' == a] - softmax(row)[a'], and gradients add across steps of the
+        same context. Pure function of the policy and the traces."""
+        out = []
+        for trace in traces:
+            grads: dict[int, list[float]] = {}
+            for step in trace.steps:
+                row = self.logits[step.context]
+                top = max(row)
+                total = sum(math.exp(v - top) for v in row)
+                probs = [math.exp(v - top) / total for v in row]
+                grad = grads.setdefault(step.context, [0.0] * ACTIONS)
+                for action in range(ACTIONS):
+                    grad[action] += (1.0 if action == step.action else 0.0) - probs[action]
+            out.append(sum(value * value for grad in grads.values() for value in grad))
+        return out
 
     def solve(self, task_id: str) -> bool:
         kinds = map(int, task_id.split("-")[1:])

@@ -135,26 +135,28 @@ def diagnose(rows: Sequence[Mapping[str, Any]],
     return out
 
 
+def _trajectory(row: Mapping[str, Any]) -> dict[str, Any]:
+    task_id = str(row.get("task_id") or "")
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]*", task_id):
+        raise ValueError(f"unsafe task_id for a file name: {task_id!r}")
+    trace = row.get("trace")
+    if not isinstance(trace, Mapping):
+        raise ValueError(f"{task_id}: no trace; export the eval's --trace-out file")
+    # prompt_messages holds every turn except the last reply.
+    messages = list(trace.get("prompt_messages") or [])
+    if detail := trace.get("turns_detail"):
+        messages.append({"role": "assistant", "content": detail[-1]["response"]})
+    solved = bool(row.get("solved"))
+    meta = {k: row.get(k) for k in ("task_id", "tier", "family", "regime", "reason",
+                                    "turns", "total_tokens")}
+    meta |= {"score": float(solved),
+             "cluster": "pass" if solved else failure_signature(row.get("reason"))}
+    return {"id": task_id, "messages": messages, "metadata": meta}
+
+
 def export_hodoscope(rows: Sequence[Mapping[str, Any]], out_dir: Path) -> None:
     """Write one Hodoscope trajectory per trace row. Validates every row first."""
-    files: dict[str, dict[str, Any]] = {}
-    for row in rows:
-        task_id = str(row.get("task_id") or "")
-        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]*", task_id):
-            raise ValueError(f"unsafe task_id for a file name: {task_id!r}")
-        trace = row.get("trace")
-        if not isinstance(trace, Mapping):
-            raise ValueError(f"{task_id}: no trace; export the eval's --trace-out file")
-        # prompt_messages holds every turn except the last reply.
-        messages = list(trace.get("prompt_messages") or [])
-        if detail := trace.get("turns_detail"):
-            messages.append({"role": "assistant", "content": detail[-1]["response"]})
-        solved = bool(row.get("solved"))
-        meta = {k: row.get(k) for k in ("task_id", "tier", "family", "regime", "reason",
-                                        "turns", "total_tokens")}
-        meta |= {"score": float(solved),
-                 "cluster": "pass" if solved else failure_signature(row.get("reason"))}
-        files[f"{task_id}.json"] = {"id": task_id, "messages": messages, "metadata": meta}
+    files = {f"{t['id']}.json": t for t in map(_trajectory, rows)}
     # Hodoscope reads every *.json in the directory, so a leftover would be analyzed too.
     if stale := sorted(p.name for p in out_dir.glob("*.json") if p.name not in files):
         raise ValueError(f"{out_dir} holds other JSON files, e.g. {stale[:3]}; use an empty directory")

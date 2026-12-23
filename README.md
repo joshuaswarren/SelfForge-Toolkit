@@ -205,6 +205,40 @@ Prime Intellect's [INTELLECT-5-mini report](https://www.primeintellect.ai/pretra
 the 10% overlap limit is our own choice. Neither tool has been run on a real
 SelfForge checkpoint series yet.
 
+**Gen-8.1 preflight.** `scripts/gen81_preflight.py` refuses a Gen-8.1 run that
+breaks a standing rule, before anything is allocated on a GPU. It reads only the
+config and the rows file and imports no torch:
+
+```bash
+python3 scripts/gen81_preflight.py --config configs/gen81.yaml --curated data/curated.jsonl
+```
+
+```yaml
+dense:
+  lr: 3.0e-5
+post_step:
+  kind: fisher_catalyzed
+  lambda: 0.25
+  rho: 0.2
+  fisher_on: retained
+```
+
+| Rule | Refused when |
+|---|---|
+| curated rows | fewer than 1,200 rows in the JSONL file |
+| dense `lr` | not above 0, not finite, or above the 3e-5 cap |
+| `post_step` | `kind` is not `fisher_catalyzed`; `lambda` or `rho` is not above 0 and at most 1; `fisher_on` is not `retained` or `new` |
+
+Both sections are required, so a recipe cannot drop a rule by leaving it out. The
+exit status is 0 when the run may start, 1 with every broken rule listed, and 2
+when a file cannot be read or parsed. Write a rate with a decimal point: PyYAML
+reads `3e-5` as the text `"3e-5"`, which is refused. The `post_step` bounds are the
+ones `scripts/catalyst_merge.py` enforces at merge time, and a test holds the two
+together. Rows are counted, not judged; content and duplicates stay with the
+corpus builder (`applesilicon_specialist_corpus.load_pairs`), and the Fisher file
+and catalyst adapter are not looked for. No Gen-8.1 config exists yet, so this
+schema is the script's to change.
+
 ## Experimental BF16 checkpoint deltas
 
 `scripts/bf16_delta.py` losslessly encodes raw, little-endian BF16 tensor bytes

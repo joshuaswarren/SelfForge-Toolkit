@@ -40,6 +40,14 @@
 #
 # --max-steps: GGUF forwards it (default 30), MLX maps it to ITERS, the NF4
 # QLoRA path has no step cap and refuses it rather than ignoring it.
+#
+# --no-overfit-guard: skips the sft_overfit_guard.py corpus gate and the
+# in-train early-stop probes (token-acc cap + replay-drift canary). The
+# guard is on by default; Gen-5 run 5 without it scored canary 13/50 and
+# 0/240 OptBench wins on a zero-replay corpus.
+#
+# --min-replay-frac F: forwards F to the corpus gate's replay floor
+# (default 0.10). Gen-6 Stage-1 launches pass 0.30 (docs/gen6-recipe.md).
 set -euo pipefail
 
 # The CPU-fallback scan below reads what the caller typed; the parser shifts
@@ -56,6 +64,10 @@ SEQ_LEN=""
 DRYRUN=0
 TTSP_GATE=""
 TTSP_GATE_SET=0
+OVERFIT_GUARD=1
+TOKEN_ACC_CAP=""
+ACC_WINDOW=""
+MIN_REPLAY=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -68,6 +80,10 @@ while [ $# -gt 0 ]; do
     --seq-len) SEQ_LEN=$2; shift 2 ;;
     --dryrun) DRYRUN=1; shift ;;
     --ttsp-gate) TTSP_GATE=$2; TTSP_GATE_SET=1; shift 2 ;;
+    --no-overfit-guard) OVERFIT_GUARD=0; shift ;;
+    --token-acc-cap) TOKEN_ACC_CAP=$2; shift 2 ;;
+    --acc-cap-window) ACC_WINDOW=$2; shift 2 ;;
+    --min-replay-frac) MIN_REPLAY=$2; shift 2 ;;
     *) echo "gen5_train: unknown arg $1" >&2; exit 44 ;;
   esac
 done
@@ -104,6 +120,19 @@ detect_backend() {
 }
 
 [ "$BACKEND" = auto ] && BACKEND=$(detect_backend)
+
+# Overfit pre-flight (sft_overfit_guard.py): refuses a corpus whose replay
+# fraction or banned-op share predicts the Gen-5 forgetting failure. The
+# in-process early-stop probes run inside train_qlora.py on the QLoRA path.
+NQG=""
+if [ "$OVERFIT_GUARD" = 1 ]; then
+  python3 "$HERE/sft_overfit_guard.py" check-corpus "$CORPUS" \
+    ${MIN_REPLAY:+--min-replay-frac "$MIN_REPLAY"} >&2 || {
+    echo "gen5_train: refusing - overfit guard rejected corpus $CORPUS" >&2
+    exit 44; }
+else
+  NQG="--no-overfit-guard"
+fi
 
 # ---- CUDA preflight (same contract as spark-gpu-preflight.sh, GPU-shaped) --
 
@@ -180,7 +209,9 @@ run_cuda() {
     input=$(corpus_input train)
     cuda_vram_preflight 16000
     python3 "$HERE/train_qlora.py" --model "$MODEL" --corpus "$input" --out "$OUT" \
-      ${SEQ_LEN:+--seq-len "$SEQ_LEN"}
+      ${SEQ_LEN:+--seq-len "$SEQ_LEN"} ${NQG:+$NQG} \
+      ${TOKEN_ACC_CAP:+--token-acc-cap "$TOKEN_ACC_CAP"} \
+      ${ACC_WINDOW:+--acc-cap-window "$ACC_WINDOW"}
   fi
 }
 

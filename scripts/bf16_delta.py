@@ -1,0 +1,216 @@
+import argparse
+import hashlib
+import mmap
+import os
+import struct
+import tempfile
+from contextlib import ExitStack
+from pathlib import Path
+
+import numpy as np
+
+
+HEADER = struct.Struct("<8sQHI32s32s")
+LENGTH = struct.Struct("<I")
+MAGIC = b"SFBF16D1"
+
+
+def ord16(word):
+    if not 0 <= word <= 65535:
+        raise ValueError("word must be an unsigned 16-bit integer")
+    return (~word & 65535) if word & 32768 else word ^ 32768
+
+
+def unord16(word):
+    if not 0 <= word <= 65535:
+        raise ValueError("ordered word must be an unsigned 16-bit integer")
+    return word ^ 32768 if word & 32768 else ~word & 65535
+
+
+def _ordered(words):
+    return np.where(words & 32768, np.bitwise_not(words), words ^ 32768).astype(np.int32)
+
+
+def _bytes(data):
+    result = memoryview(data).cast("B")
+    if len(result) % 2:
+        raise ValueError("BF16 input contains a partial 16-bit word")
+    return result
+
+
+def _parameters(stripes, block_words):
+    if not isinstance(stripes, int) or not 1 <= stripes <= 256:
+        raise ValueError("stripes must be between 1 and 256")
+    if not isinstance(block_words, int) or not 1 <= block_words <= 1048576:
+        raise ValueError("block_words must be between 1 and 1048576")
+
+
+def _pack(values):
+    values = np.asarray(values, dtype=np.uint32)
+    sizes = 1 + (values >= 128).astype(np.int64) + (values >= 16384)
+    starts = np.cumsum(sizes) - sizes
+    output = np.empty(int(sizes.sum()), dtype=np.uint8)
+    for part in range(3):
+        used = sizes > part
+        output[starts[used] + part] = ((values[used] >> (7 * part)) & 127) | ((sizes[used] > part + 1) * 128)
+    return output.tobytes()
+
+
+def _unpack(payload):
+    raw = np.frombuffer(payload, dtype=np.uint8)
+    if not len(raw) or raw[-1] & 128:
+        raise ValueError("missing or truncated varint")
+    ends = np.flatnonzero(raw < 128)
+    starts = np.concatenate(([0], ends[:-1] + 1))
+    sizes = ends - starts + 1
+    if np.any(sizes > 3) or np.any((sizes > 1) & (raw[ends] == 0)):
+        raise ValueError("invalid or noncanonical varint")
+    shifts = ((np.arange(len(raw)) - np.repeat(starts, sizes)) * 7).astype(np.uint32)
+    return np.bitwise_or.reduceat((raw.astype(np.uint32) & 127) << shifts, starts)
+
+
+def _encode_lane(lane):
+    positions = np.flatnonzero(lane)
+    gaps = np.diff(np.concatenate(([-1], positions))) - 1
+    runs = gaps > 0
+    tail = len(lane) - int(positions[-1]) - 1 if len(positions) else len(lane)
+    codes = np.zeros(len(positions) + 2 * int(runs.sum()) + 2 * bool(tail), dtype=np.uint32)
+    slots = np.arange(len(positions)) + 2 * np.cumsum(runs)
+    values = lane[positions]
+    codes[slots] = ((values << 1) ^ (values >> 31)).astype(np.uint32)
+    codes[slots[runs] - 1] = gaps[runs]
+    if tail:
+        codes[-1] = tail
+    return _pack(codes)
+
+
+def _decode_lane(payload, count):
+    tokens = _unpack(payload)
+    zero = tokens == 0
+    if zero[-1] or np.any(zero[:-1] & zero[1:]):
+        raise ValueError("missing or empty zero run")
+    slots = np.flatnonzero(zero)
+    is_code = np.ones(len(tokens), dtype=bool)
+    is_code[slots + 1] = False
+    code_slots = np.flatnonzero(is_code)
+    codes = tokens[code_slots]
+    widths = np.ones(len(codes), dtype=np.uint64)
+    widths[codes == 0] = tokens[code_slots[codes == 0] + 1]
+    if np.any(widths > count) or int(widths.sum()) != count:
+        raise ValueError("zero runs do not match the stripe length")
+    literal = codes != 0
+    if np.any(codes[literal] > 131070):
+        raise ValueError("signed ULP delta exceeds the BF16 word range")
+    values = codes[literal].astype(np.int32)
+    output = np.zeros(count, dtype=np.int32)
+    output[(np.cumsum(widths)[literal] - 1).astype(np.int64)] = (values >> 1) ^ -(values & 1)
+    return output
+
+
+def iter_compressed(base, target, *, stripes=32, block_words=65536):
+    _parameters(stripes, block_words)
+    base, target = _bytes(base), _bytes(target)
+    if len(base) != len(target):
+        raise ValueError("base and target must contain the same number of BF16 words")
+    yield HEADER.pack(MAGIC, len(base) // 2, stripes, block_words,
+                      hashlib.sha256(base).digest(), hashlib.sha256(target).digest())
+    for offset in range(0, len(base), 2 * block_words):
+        before = np.frombuffer(base[offset:offset + 2 * block_words], dtype="<u2")
+        after = np.frombuffer(target[offset:offset + 2 * block_words], dtype="<u2")
+        deltas = _ordered(after) - _ordered(before)
+        for lane in range(min(stripes, len(deltas))):
+            payload = _encode_lane(deltas[lane::stripes])
+            yield LENGTH.pack(len(payload))
+            yield payload
+
+
+def compress_delta(base, target, *, stripes=32, block_words=65536):
+    return b"".join(iter_compressed(base, target, stripes=stripes, block_words=block_words))
+
+
+def iter_restored(base, patch):
+    base = _bytes(base)
+    patch = memoryview(patch).cast("B")
+    if len(patch) < HEADER.size:
+        raise ValueError("truncated BF16 delta header")
+    magic, count, stripes, block_words, base_hash, target_hash = HEADER.unpack_from(patch)
+    if magic != MAGIC:
+        raise ValueError("unsupported BF16 delta format")
+    _parameters(stripes, block_words)
+    if count != len(base) // 2 or hashlib.sha256(base).digest() != base_hash:
+        raise ValueError("base length or SHA-256 does not match the delta")
+    offset = HEADER.size
+    digest = hashlib.sha256()
+    for start in range(0, len(base), 2 * block_words):
+        before = np.frombuffer(base[start:start + 2 * block_words], dtype="<u2")
+        deltas = np.zeros(len(before), dtype=np.int32)
+        for lane in range(min(stripes, len(before))):
+            if offset + LENGTH.size > len(patch):
+                raise ValueError("truncated stripe length")
+            size = LENGTH.unpack_from(patch, offset)[0]
+            offset += LENGTH.size
+            lane_count = len(deltas[lane::stripes])
+            if not size or size > 3 * lane_count or offset + size > len(patch):
+                raise ValueError("invalid or truncated stripe payload")
+            deltas[lane::stripes] = _decode_lane(patch[offset:offset + size], lane_count)
+            offset += size
+        ordered = _ordered(before) + deltas
+        if np.any(ordered < 0) or np.any(ordered > 65535):
+            raise ValueError("restored ordered word is out of range")
+        words = np.where(ordered & 32768, ordered ^ 32768, ~ordered & 65535).astype("<u2")
+        block = words.tobytes()
+        digest.update(block)
+        yield block
+    if offset != len(patch):
+        raise ValueError("trailing bytes after the final stripe")
+    if digest.digest() != target_hash:
+        raise ValueError("restored target SHA-256 does not match")
+
+
+def restore_delta(base, patch):
+    return b"".join(iter_restored(base, patch))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Lossless, base-relative BF16 word compression; little-endian raw tensor data only.")
+    parser.add_argument("operation", choices=["compress", "restore"])
+    parser.add_argument("--base", type=Path, required=True)
+    parser.add_argument("--input", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--stripes", type=int, default=32)
+    parser.add_argument("--block-words", type=int, default=65536)
+    args = parser.parse_args(argv)
+    temporary = None
+    try:
+        with ExitStack() as stack:
+            buffers = []
+            for path in (args.base, args.input):
+                handle = stack.enter_context(path.open("rb"))
+                buffers.append(stack.enter_context(mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ)) if os.fstat(handle.fileno()).st_size else b"")
+            with tempfile.NamedTemporaryFile(dir=args.out.parent, prefix=".bf16-delta-", delete=False) as output:
+                temporary = Path(output.name)
+                chunks = (iter_compressed(*buffers, stripes=args.stripes, block_words=args.block_words)
+                          if args.operation == "compress" else iter_restored(*buffers))
+                failure = None
+                try:
+                    for chunk in chunks:
+                        output.write(chunk)
+                except (OSError, ValueError) as error:
+                    failure = str(error)
+                finally:
+                    chunks.close()
+                if failure is not None:
+                    raise ValueError(failure)
+                output.flush()
+                os.fsync(output.fileno())
+            os.link(temporary, args.out)
+    except (OSError, ValueError) as error:
+        parser.exit(1, f"bf16-delta: {error}\n")
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

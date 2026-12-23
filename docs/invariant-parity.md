@@ -56,3 +56,32 @@ Not verified here (no B200 / vLLM on the build host):
 - Name clash: upstream's import name is `invariant_kernel`, same as `scripts/invariant_kernel.py`. Run the CLI as its
   own process; `import_upstream` raises a clear error when the local file already shadows the package.
 - Stock vLLM 0.32.0 needs `VLLM_DISABLE_COMPILE_CACHE=1`; `apply_upstream_env()` sets it without overriding.
+
+## The step gate and the fixed-order helper (`rollout_parity_gate.py`, `det_reduce.py`)
+
+`rollout_parity_gate.py` is the portable form of upstream's `rollout_probs_diff_max == 0` contract and now backs the
+`invariant_kernel` audit of both `gen5_recipe.rl_step` and `gen6_recipe.rl_step`. It compares each rollout's
+rollout-side and trainer-side per-token log-probs and passes only if every pair is bit-identical. Compared with the
+bare `(a - b).abs().max() == 0` it replaced:
+
+- a NaN gap cannot hide: `max(0.0, nan)` is `0.0` in Python, so a NaN trainer logit used to leave the audit clean
+  (`tests/test_rollout_parity_gate.py::test_recipe_step_fails_on_a_nan_trainer_logit_that_the_old_audit_missed` fails
+  on the old code); any non-finite logp now fails the gate;
+- shape and dtype must match (no broadcasting, no value-equal bf16 vs float32);
+- equality is by bit pattern, so `-0.0` vs `0.0` is a mismatch;
+- the receipt gains `rollout_probs_diff_max` (probability space, float64) next to `max_gap` (log-prob space); both
+  are `inf` for a pair that cannot be compared;
+- nothing audited, or a rollout with only one side, still fails.
+
+`det_reduce.py` states the property the upstream kernels are built on, from the algorithm and without upstream code:
+`fixed_tree_sum` reduces each row in an order that depends only on the row length (fixed-width blocks from column 0,
+a pairwise tree over adjacent elements inside a block, block partials folded left to right), and
+`triton_fixed_tree_sum` runs the same order in one Triton program per row, so the grid never enters the arithmetic.
+`batch_invariant` checks that a row alone, in a split batch and in the full batch gives the same bits. The Triton
+kernel is verified bit-equal to the torch reference through Triton's CPU interpreter (`TRITON_INTERPRET=1`), so no GPU
+is needed.
+
+Scope limits: this fixes the order of one reduction. It does not make a model forward batch-invariant (matmul,
+attention, norms and MoE routing carry their own orders; that is what Invariant-kernel's SM100 kernels do), the
+upstream `tcgen05` kernels do not run on `sm_120` / `sm_121`, and the Triton kernel has only been run in the
+interpreter here, not compiled for a GPU.

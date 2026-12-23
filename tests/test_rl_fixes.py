@@ -9,7 +9,6 @@ Run: python3 -m pytest tests/test_rl_fixes.py   (needs torch only)
 import sys
 from pathlib import Path
 
-import pytest
 import torch
 import torch.nn.functional as F
 

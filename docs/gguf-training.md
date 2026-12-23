@@ -107,6 +107,32 @@ LoRA trained on a 2-bit file "mostly fixes that file's rounding error".
 If VRAM runs out: lower `--seq-len`, or use the smaller quant. If steps are
 slow: more system RAM keeps layers off the SSD.
 
+## Measuring your own card
+
+`scripts/bench_gguf_packed_lora.py` wall-clocks the same packed-GGUF +
+attention-LoRA path on your hardware and writes a `bench-gguf-packed/1`
+receipt — load seconds, LoRA-attach seconds, per-step times, peak VRAM and
+RSS. GPU identity is read from `torch`, not from a flag, so a receipt is
+self-describing.
+
+```bash
+# the 16 GB profile (seq_len 1024, grad_accum 4, 12 steps)
+python3 scripts/bench_gguf_packed_lora.py --gpu-profile 16gb \
+    --corpus data/run/train.jsonl --out runs/bench-16gb
+
+# the 128 GB profile (seq_len 2048)
+python3 scripts/bench_gguf_packed_lora.py --gpu-profile 128gb \
+    --corpus data/run/train.jsonl --out runs/bench-128gb
+
+# what it would do, without a GPU or any unsloth install
+python3 scripts/bench_gguf_packed_lora.py --plan --gpu-profile 16gb
+```
+
+License rule: the script calls the stock `unsloth` PyPI package's public
+`FastLanguageModel` API only — the same call surface
+`train_gguf_unsloth.py` uses. Nothing is vendored from unsloth-zoo
+(LGPL-3.0); `--install` runs the unmodified `pip install` line.
+
 ## Limits
 
 - **Base model.** The default is stock `unsloth/Qwen4-35B-A3B-GGUF`, the

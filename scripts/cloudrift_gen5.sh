@@ -25,6 +25,14 @@
 #   SF_EXTRA_CMD    optional command run on the VM after train, before
 #                   eval -- where the merged CHORUS-GRAD/Nibbling/ICVL
 #                   wiring plugs in without changing this script
+#   SF_REPLAY_SRC   optional LOCAL .jsonl file or dir of general/coding
+#                   replay rows; uploaded to the VM and forwarded as
+#                   SF_REPLAY_POOL so the dataset stage runs gen6_dataset.py
+#                   (0.30 anchor floor — prevents the Gen-5 forgetting
+#                   regression)
+#   SF_REPLAY_POOL  VM-side path to an already-uploaded replay pool
+#                   (alternative to SF_REPLAY_SRC)
+#   SF_REPLAY_FRAC  replay anchor share (default 0.30)
 #   SF_WATCHDOG_AFTER  watchdog seconds override (tests only)
 set -euo pipefail
 
@@ -122,6 +130,44 @@ fi
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 [ -f "$HERE/cloudrift_vm_run.sh" ] || die "scripts/cloudrift_vm_run.sh missing"
+# Normalize trailing slashes first: 'path/to/pool/' would pass -L against the
+# resolved target and hide a symlinked dir.
+if [ -n "${SF_REPLAY_SRC:-}" ]; then
+  while [ "${#SF_REPLAY_SRC}" -gt 1 ] \
+    && [ "${SF_REPLAY_SRC%/}" != "$SF_REPLAY_SRC" ]; do
+    SF_REPLAY_SRC=${SF_REPLAY_SRC%/}
+  done
+fi
+[ -z "${SF_REPLAY_SRC:-}" ] || [ -e "$SF_REPLAY_SRC" ] \
+  || die "SF_REPLAY_SRC not found: $SF_REPLAY_SRC"
+[ -z "${SF_REPLAY_SRC:-}" ] || [ ! -L "$SF_REPLAY_SRC" ] \
+  || die "SF_REPLAY_SRC must not be a symlink: $SF_REPLAY_SRC"
+if [ -n "${SF_REPLAY_FRAC:-}" ]; then
+  awk -v f="$SF_REPLAY_FRAC" 'BEGIN{exit !(f+0==f && f>=0.30 && f<1.0)}' \
+    || die "SF_REPLAY_FRAC must be a finite fraction in [0.30,1.0): $SF_REPLAY_FRAC"
+fi
+# Validate the replay pool fully before renting: regular non-symlink source,
+# non-empty, and for dirs at least one regular top-level *.jsonl. Only those
+# files are uploaded — never the rest of a directory.
+POOL_MEMBERS=""
+if [ -n "${SF_REPLAY_SRC:-}" ]; then
+  src_parent=$(dirname -- "$SF_REPLAY_SRC")
+  src_base=$(basename -- "$SF_REPLAY_SRC")
+  if [ -d "$SF_REPLAY_SRC" ]; then
+    POOL_MEMBERS=$(find "$SF_REPLAY_SRC" -mindepth 1 -maxdepth 1 -type f \
+                     -name '*.jsonl' -size +0c -printf '%f\n' | sort \
+                   | awk -v b="$src_base" '{print b "/" $0}')
+    [ -n "$POOL_MEMBERS" ] || \
+      die "SF_REPLAY_SRC has no regular *.jsonl files: $SF_REPLAY_SRC"
+  else
+    case $src_base in
+      *.jsonl) ;;
+      *) die "SF_REPLAY_SRC must be a .jsonl file or a dir of them: $SF_REPLAY_SRC" ;;
+    esac
+    [ -s "$SF_REPLAY_SRC" ] || die "SF_REPLAY_SRC is empty: $SF_REPLAY_SRC"
+    POOL_MEMBERS=$src_base
+  fi
+fi
 # The VM-side runner must come from the pinned ref — pushing the sibling file
 # means a stale local checkout silently runs an old orchestrator (Gen-5 run5
 # lost the adapter-early-upload safeguard this way). Fall back loudly.
@@ -215,6 +261,12 @@ ENV_FILE=$(mktemp)
   [ -n "${SF_EXTRA_CMD:-}" ] && printf 'SF_EXTRA_CMD=%q\n' "$SF_EXTRA_CMD"
   [ -n "${SF_TRAIN_ARGS:-}" ] && printf 'SF_TRAIN_ARGS=%q\n' "$SF_TRAIN_ARGS"
   [ -n "${SF_RUN_DIR:-}" ] && printf 'SF_RUN_DIR=%q\n' "$SF_RUN_DIR"
+  POOL=${SF_REPLAY_POOL:-}
+  [ -n "${SF_REPLAY_SRC:-}" ] && \
+    POOL="/root/replay-pool-in/$(basename "$SF_REPLAY_SRC")"
+  [ -n "$POOL" ] && printf 'SF_REPLAY_POOL=%q\n' "$POOL"
+  [ -n "${SF_REPLAY_FRAC:-}" ] && printf 'SF_REPLAY_FRAC=%q\n' "$SF_REPLAY_FRAC"
+  :
 } > "$ENV_FILE"
 "$RIFT" instance ssh "$INSTANCE_ID" -- 'cat > /tmp/sf-env.sh' < "$ENV_FILE"
 rm -f "$ENV_FILE"
@@ -222,6 +274,15 @@ log "vm_run.sh source: $VM_RUN_SRC sha256=$(sha256sum "$VM_RUN_FILE" | cut -c1-1
 "$RIFT" instance ssh "$INSTANCE_ID" -- 'cat > /tmp/sf-run.sh && chmod +x /tmp/sf-run.sh' \
   < "$VM_RUN_FILE"
 rm -f "$VM_RUN_FILE"
+
+# Optional Gen-6+ anchor pool: upload the local replay pool before the run so
+# the dataset stage's gen6_dataset path can read it.
+if [ -n "$POOL_MEMBERS" ]; then
+  log "uploading replay pool: $SF_REPLAY_SRC"
+  printf '%s\n' "$POOL_MEMBERS" | tar czf - --no-recursion -C "$src_parent" -T - | \
+    "$RIFT" instance ssh "$INSTANCE_ID" -- \
+    'mkdir -p /root/replay-pool-in && tar xzf - -C /root/replay-pool-in'
+fi
 
 # --- run ------------------------------------------------------------------------
 mkdir -p "$LOCAL_OUT"

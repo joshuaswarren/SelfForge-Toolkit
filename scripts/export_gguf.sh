@@ -31,6 +31,17 @@ BASE_NAME=$(basename "$RUN")
 OUT_GGUF="$RUN/${BASE_NAME}-Q4_K_M.gguf"
 F16_GGUF="$RUN/${BASE_NAME}-f16.gguf"
 
+# convert_hf_to_gguf.py imports `conversion` from the llama.cpp repo root and
+# needs the repo's own gguf-py package first on sys.path — the released `gguf`
+# wheel lacks recent tensor enums (e.g. MODEL_TENSOR.ATTN_QKV_GATE). LLAMA_BIN
+# is <src>/build/bin, so the repo root is two levels up.
+LLAMA_SRC=${LLAMA_SRC:-$(cd "$LLAMA_BIN/../.." && pwd)}
+if [ -d "$LLAMA_SRC/gguf-py" ]; then
+  export PYTHONPATH="$LLAMA_SRC/gguf-py:$LLAMA_SRC${PYTHONPATH:+:$PYTHONPATH}"
+else
+  echo "[gguf] warn: $LLAMA_SRC/gguf-py not found — relying on installed gguf" >&2
+fi
+
 echo "[gguf] BF16/HF merged -> f16 GGUF"
 "$LLAMA_BIN/convert_hf_to_gguf.py" "$RUN/merged" \
   --outfile "$F16_GGUF" --outtype f16

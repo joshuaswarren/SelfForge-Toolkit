@@ -15,6 +15,24 @@ and ship it.
 Everything below targets **SelfForge-9B**: the sibling that both *runs*
 and *trains* on a 24 GB RTX 3090 or a 32 GB Mac.
 
+## Verification suite
+
+`tests/` is a pytest suite that runs without weights or services —
+tests that need a GPU skip or fail closed without one — backing every
+recipe and gate in this repo:
+
+```bash
+python3 -m pytest tests/ -q                          # whole suite (~2,500 tests)
+python3 -m pytest tests/test_optbench_v5_eval.py -q  # one file
+```
+
+Coverage follows the pipeline end to end: corpus builders and hygiene
+gates, training recipes (gen5–gen8, RSI-3, MoE souping), eval harnesses
+(OptBench v5, Apple-Silicon held-out, agent-injection bench), and the
+export/promotion gates. CI runs ruff on `scripts/` and `tests/`, a
+byte-compare regeneration of the committed lxe corpus, and the pytest
+files Squeal selects for the diff — the full suite on pushes to `main`.
+
 ## What you need
 
 | Piece | 24 GB RTX 3090 | 32 GB Mac |
@@ -146,6 +164,134 @@ promotes only when its held-out score strictly beats the base's on the
 same split, with zero safety/format regressions — the same gate
 SelfForge-35B ships under.
 
+## Checks before RL and before trusting an eval
+
+**Base-coverage screen.** A task that the starting policy never solves gives RL
+no signal, so its rollouts are wasted. Run the starting policy at least `k`
+times per task, then split the task file:
+
+```bash
+python3 scripts/pre_rl_coverage_screen.py --tasks tasks.jsonl \
+    --rollouts base-rollouts.jsonl --k 8 --out-dir runs/coverage
+```
+
+| Output | Rule |
+|---|---|
+| `rl.jsonl` | at least one pass |
+| `sft_cold_start.jsonl` | zero passes in `k` or more graded attempts |
+| `needs_rollouts.jsonl` | zero passes, fewer than `k` graded attempts |
+
+Zero passes are weak evidence at small `k`: 0 of 8 only shows that the true pass
+rate is below about 31% (95% bound), 0 of 32 below about 9%. `report.json` gives
+the bound for each task. Attempts that were not graded never count as failures.
+
+**Contamination audit.** Flags held-out documents that the model may have trained
+on. It needs the loss of every eval document at every saved checkpoint:
+
+```bash
+python3 scripts/checkpoint_contamination_audit.py --losses losses.jsonl \
+    --eval-docs eval.jsonl --train corpus/*.jsonl --out-dir runs/contamination
+```
+
+A document is excluded if either signal fires, and the report says which one:
+
+- its loss falls 5% or more between consecutive checkpoints, relative to the
+  median change in its category; or
+- 10% or more of its word 13-grams appear in the training text.
+
+`clean_doc_ids.txt` lists what is left. Documents in a category with fewer than
+five members are reported as `unscreened`, not clean. The loss method follows
+Prime Intellect's [INTELLECT-5-mini report](https://www.primeintellect.ai/pretraining);
+the 10% overlap limit is our own choice. Neither tool has been run on a real
+SelfForge checkpoint series yet.
+
+**Gen-8.1 preflight.** `scripts/gen81_preflight.py` refuses a Gen-8.1 run that
+breaks a standing rule, before anything is allocated on a GPU. It reads only the
+config and the rows file and imports no torch:
+
+```bash
+python3 scripts/gen81_preflight.py --config configs/gen81.yaml --curated data/curated.jsonl
+```
+
+```yaml
+dense:
+  lr: 3.0e-5
+post_step:
+  kind: fisher_catalyzed
+  lambda: 0.25
+  rho: 0.2
+  fisher_on: retained
+```
+
+| Rule | Refused when |
+|---|---|
+| curated rows | fewer than 1,200 rows in the JSONL file |
+| dense `lr` | not above 0, not finite, or above the 3e-5 cap |
+| `post_step` | `kind` is not `fisher_catalyzed`; `lambda` or `rho` is not above 0 and at most 1; `fisher_on` is not `retained` or `new` |
+
+Both sections are required, so a recipe cannot drop a rule by leaving it out. The
+exit status is 0 when the run may start, 1 with every broken rule listed, and 2
+when a file cannot be read or parsed. Write a rate with a decimal point: PyYAML
+reads `3e-5` as the text `"3e-5"`, which is refused. The `post_step` bounds are the
+ones `scripts/catalyst_merge.py` enforces at merge time, and a test holds the two
+together. Rows are counted, not judged; content and duplicates stay with the
+corpus builder (`applesilicon_specialist_corpus.load_pairs`), and the Fisher file
+and catalyst adapter are not looked for. No Gen-8.1 config exists yet, so this
+schema is the script's to change.
+
+## Experimental BF16 checkpoint deltas
+
+`scripts/bf16_delta.py` losslessly encodes raw, little-endian BF16 tensor bytes
+against a frozen base with the same length and tensor layout. It does not parse
+safetensors, optimizer state, or checkpoint manifests, or update a running server.
+Extract matching BF16 tensors first; retain their names, shapes, and dtype in the
+caller's manifest. Inputs must not change during compression or restoration.
+NumPy is the codec's only non-standard-library dependency.
+
+```bash
+python3 scripts/bf16_delta.py compress --base base.bf16 --input next.bf16 --out delta.bin
+python3 scripts/bf16_delta.py restore --base base.bf16 --input delta.bin --out restored.bf16
+python3 -m pytest -q tests/test_bf16_delta.py
+python3 scripts/bench_bf16_delta.py --words 1048576 --repeats 5
+python3 scripts/bench_bf16_delta.py --base base.bf16 --target next.bf16
+```
+
+The CLI memory-maps inputs, processes bounded blocks, and publishes a temporary
+output only after validation. Existing outputs are never replaced. Buffer APIs
+are `compress_delta` and `restore_delta`; streaming APIs are `iter_compressed`
+and `iter_restored`. Restored chunks are provisional: exhaust the iterator and
+verify its final digest before publishing or applying any weights.
+
+Format v1 starts with little-endian `<8sQHI32s32s`: magic `SFBF16D1`, word count,
+stripe count, block word count, base SHA-256, and target SHA-256. Each block
+(default 65,536 words) has round-robin stripes (default 32), each prefixed by a
+little-endian uint32 payload length. A word maps to `(~w & 0xffff)` if negative,
+otherwise `w ^ 0x8000`. Target-minus-base ordered-word deltas are signed integers,
+not floating-point subtraction; inversion preserves signed zero and NaN payloads.
+Nonzero deltas use ZigZag (`2*d` for positive, `-2*d-1` for negative), then unsigned
+LEB128. Token zero introduces a positive zero-run length in unsigned LEB128.
+The decoder rejects invalid lengths, noncanonical varints, out-of-range results,
+wrong bases, trailing data, and target hash mismatches. Digests detect accidental
+mismatches; they are not authentication. No reference implementation was copied.
+
+**Not a fast-sync default.** The [committed synthetic benchmark](docs/bf16-delta-benchmark.json)
+uses 1,048,576 words, seed 19, and ten warmed restore samples per method in
+palindromic order on x86_64. For the synthetic 25%-updated SFT case:
+
+| Method | Raw/payload ratio | Restore MiB/s |
+|---|---:|---:|
+| Raw BF16 copy | 1.00 | 11,902.1 |
+| XOR + zstd level 3 | 5.18 | 454.5 |
+| ord16 + striped zero-run | 3.18 | 11.5 |
+
+This prototype loses to XOR+zstd on both measures in that case. Codec timing
+includes base/target digest validation; baseline digests are checked after timing.
+All payload bytes, including the codec header, count toward the ratio. Raw and
+XOR baselines carry no identity metadata. The benchmark uses installed `libzstd`
+in-process, excludes disk/network costs, and records uncontrolled host load and
+all samples. No real RLVR/SFT checkpoints, GPU training, or end-to-end serving
+speedup have been measured. Nothing enables this codec in a training/sync path.
+
 ## CloudRift launcher (Gen-5 35B)
 
 `scripts/cloudrift_gen5.sh` rents a CloudRift GPU VM (auto-picks 2x
@@ -173,6 +319,48 @@ SF_EXTRA_CMD='bash scripts/gen5_rl.sh' scripts/cloudrift_gen5.sh ...
 
 `--sweep` is idempotent and safe to run from cron as a zombie guard.
 
+## Quantization, calibration, and safety eval
+
+```bash
+# NVFP4/AWQ MoE calibration on Blackwell (GB10), VRAM-adaptive batching
+# with auto OOM halving via vendored modelopt-fast-moe (Apache-2.0)
+python3 scripts/calibrate_nvfp4_moe.py --model /path/to/bf16-moe \
+    --corpus calib.txt --cfg NVFP4_AWQ_FULL_CFG --out out/ckpt-nvfp4
+
+# interleave an agentic-safety slice into a plain-text calibration corpus
+python3 scripts/safety_calib.py mix --corpus calib.txt --frac 0.10 \
+    --out calib.safety.txt
+
+# nested monotonic bpw-rung gate: a higher-bpw build can never invert a
+# tensor below its lower-bpw sibling, and eval metrics must not regress
+# (rungs are self-ordered by measured matrix bpw)
+python3 scripts/rco_rung_gate.py check-alloc \
+    --rung iq2s=pack-iq2s.gguf --rung q3k=pack-q3k.gguf
+python3 scripts/rco_rung_gate.py check-evals \
+    --eval iq2s=out/iq2s.json --eval q3k=out/q3k.json \
+    --metric safety.pass_rate
+
+# advisory prompt-injection bench against any OpenAI-compatible endpoint
+# (vendored agent-injection-bench, MIT; SPDE #15216)
+python3 scripts/agent_injection_bench.py \
+    --base-url http://127.0.0.1:8220/v1 --model muse-glimmer-1.5 \
+    --receipt out/muse-q4km-injection.json --bpw 4.85
+```
+
+The tensor-type generator (`gen_ad_tensor_types.py`) understands an
+optional `mtp` recipe block for draft-attached sources: tensors past the
+trunk layer count or matching draft patterns route to dedicated MTP
+rules (norms/fusion full-rank, Muon-trained projections at the
+protective default) and `expected_count` fails loud when the head is not
+the declared 31-tensor DFlash-2 layout
+(`dflash2_speculator_recipe.mtp_draft_tensor_names()`).
+
+Vendored sources (`vendor/`, byte-identical to the recorded commits,
+licenses + provenance beside each tree):
+
+- `vendor/modelopt-fast-moe` — AEON-7/modelopt-fast-moe, Apache-2.0
+- `vendor/agent-injection-bench` — sentinelden/agent-injection-bench, MIT
+
 ## Layout
 
 - `scripts/cloudrift_gen5.sh` — CloudRift VM launcher for Gen-5 35B
@@ -188,8 +376,11 @@ SF_EXTRA_CMD='bash scripts/gen5_rl.sh' scripts/cloudrift_gen5.sh ...
 - `scripts/merge_adapter.py` — CPU adapter merge (no GPU needed); casts
   floating-point tensors only, integer buffers pass through bit-exact
 - `scripts/verify_export.py` — pre-upload integer-tensor integrity gate
+- `scripts/promote_flagship.py` — promotes winning generation GGUF, LoRA GGUF, and MLX-4bit weights directly into flagship `joshuaswarren/SelfForge-35B` via server-side `CommitOperationCopy` (refuses to overwrite prior generations by default)
 - `scripts/delight.py` — Delightful Policy Gradient gate, GRPO
   `group_advantages`, `pg_loss`, diagnostics, and trainer
+- `scripts/pedagogical_rl.py` — Pedagogical RL trajectory format, reward (`R * G_jump * G_leak`)
+  and surprisal-gated imitation loss; see `docs/pedagogical-rl.md`
 - `scripts/full_vocab_opd.py` — Full-Vocab Blockwise OPD (hidden-state
   transport, exact chunked/tiled reverse KL / forward KL / JSD with
   recomputed backward, and zero-logit-materialization DPG + OPD fusion);
@@ -209,6 +400,24 @@ SF_EXTRA_CMD='bash scripts/gen5_rl.sh' scripts/cloudrift_gen5.sh ...
   frozen held-out isolation
 - `scripts/eval_dpg_ab.py` — reproducible offline DPG vs Standard PG A/B
   evaluator; measured receipt in `docs/dpg-ab-eval-receipt.md`
+- `scripts/optbench_apple_heldout.py`, `scripts/gen8_promotion_gate.py` —
+  the held-out sibling of the public OptBench-Apple benchmark for the Gen-8
+  promotion gate (20 Metal/MLX, Honeykrisp/Borealis Vulkan and ANE/Core ML
+  tasks plus 24 architecture knowledge items, disjoint from the public
+  split, graded by static rules and a pure-Python oracle on any host), and
+  the gate that composes it with OptBench-v5h, Coding Canary-50 and
+  General-5 into one fail-closed decision; see `docs/optbench-apple-heldout.md`
+- `scripts/optbench_apple_diagnostics.py` — deterministic diagnostics for
+  public OptBench-Apple runs. The eval's `<out>.summary.json` now carries
+  failure clusters (by verifier failure signature) and a family-bootstrap 95%
+  CI on the solve rate; `--audit report.json` (from
+  `checkpoint_contamination_audit.py`, run with one document per `task_id`)
+  adds the rate over clean tasks, and `optbench_apple_compare.py --audit`
+  scores both runs on those tasks only.
+  `hodoscope-export trace.jsonl --out-dir DIR` turns `--trace-out` rows into
+  [Hodoscope](https://github.com/AR-FORUM/hodoscope) trajectories for
+  `hodoscope analyze DIR` (that step sends prompts and replies to the LLM and
+  embedding APIs you configure)
 - `scripts/fineenvs.py` — FineEnvs RL sources (SmolDataEnvs multi-harness,
   repo2rlenv pr-runtime + equivalence-tests, openai-math Lean) and the
   Qwen3.8-27B multi-harness teacher rollouts → Gen-5 `gen5-task/1` /
@@ -235,8 +444,59 @@ SF_EXTRA_CMD='bash scripts/gen5_rl.sh' scripts/cloudrift_gen5.sh ...
   two-scalar LM-head normalization that starts as plain softmax and never
   changes token ranking. llama.cpp does not apply it, so a GGUF samples
   from plain softmax
+- `scripts/moe_soup.py`, `scripts/moe_combine.py`, `scripts/moe_topk_ablate.py`:
+  three PreTrainBench-derived MoE helpers. A `0.80 HQ + 0.20 Broad` WSD
+  checkpoint soup with a strict held-out BPB gate; a stable-argsort +
+  scatter + fixed-axis-sum combine so a token's bits do not depend on its
+  batch; and a train-k=3 / infer-k=4 `top_k` ablation. CPU tests only, no
+  GPU measurement; see `docs/moe-souping-determinism.md` for the limits
+- `selfforge/efficiency_lab/` — the Sample-Efficiency Breakthrough Lab: a
+  fixed-budget (100 / 500 / 2,000 verified traces) ablation harness comparing
+  raw SFT, Coreglass-diff causal credit (register-spill delta → minimal fix),
+  surprise-gated nightly fast-weight LoRA consolidation guarded by the unseen
+  OptBench-v5h + OptBench-Apple holdouts, and looped depth with marginal-NLL
+  halting and orthogonal-cluster budget allocation; identical traces and
+  optimizer steps per cell, CPU-simulable; see `docs/efficiency-lab.md`
 - `scripts/export_gguf.sh` — merged → Q4_K_M GGUF (gates included)
 - `tests/` — pytest suite covering DPG, GSQ-RCO quantization, whole-program
   speedup-coverage grading, ArtRL + RSI-Audit, DPG A/B eval, and GGUF
   LoRA training
 - `configs/` — pinned run configs
+
+## BPB trackers for checkpoint series and code evals
+
+**EMA vs raw domain tracker.** Compares each domain's loss (BPB) on the raw
+checkpoint and its EMA twin, checkpoint by checkpoint. A domain whose raw
+checkpoint improves faster than its EMA while the other domains stay put is the
+early signature of a mix that is fitting that domain's recent data. Gaps are
+standardized against the median and MAD across domains per checkpoint, so a
+drop that hits every domain equally is invisible; a domain is flagged when its
+gap stays at least `--min-z` (2.5) and `--min-gap` (0.05 BPB) below the peer
+median for `--consecutive` (2) checkpoints, after `--warmup` (1) checkpoint.
+Categories with fewer than four domains are refused: a peer baseline needs
+peers.
+
+```bash
+python3 scripts/ema_domain_tracker.py --bpb bpb.jsonl --out-dir runs/ema-tracker
+```
+
+**Code BPB harness.** Equal weight to predicting complete files from private
+repositories and recent public-repo diffs given the surrounding code, the shape
+Prime Intellect uses for INTELLECT-5-mini's internal code benchmark. `build`
+assembles items (private trees; git commits in `--since-days` with their
+changed regions as targets and the old file as context), `score` runs a local
+HF causal LM teacher-forced over the target bytes, and `report` gives
+byte-weighted BPB per side, the 50/50 combined score, and percentile bootstrap
+95% CIs that resample whole repositories — items within a repo are not
+independent. Sides with fewer than two repos are refused; a one-repo bootstrap
+would redraw that repo forever and report a zero-width interval.
+
+```bash
+python3 scripts/code_bpb_harness.py build --private ~/repos/a ~/repos/b \
+    --git ~/repos/public --since-days 30 --out items.jsonl
+python3 scripts/code_bpb_harness.py score --model <hf-model> --items items.jsonl --out losses.jsonl
+python3 scripts/code_bpb_harness.py report --losses losses.jsonl --out-dir runs/code-bpb
+```
+
+Neither tool has been run against a real SelfForge checkpoint series or a real
+model yet; thresholds are defaults to tune on a real run.

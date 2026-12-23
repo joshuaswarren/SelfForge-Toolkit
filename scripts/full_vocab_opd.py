@@ -258,6 +258,65 @@ class LMHeadRef:
             )
 
 
+class FrozenTeacherDriftError(RuntimeError):
+    """A teacher module drifted after the frozen-teacher pin (WB #276)."""
+
+
+class FrozenTeacherInvariant:
+    """Pin a teacher module at bind time; verify it never drifts (WB #276).
+
+    The credit-assignment contract requires the teacher to be the same
+    function for the whole distillation: a swapped checkpoint, an optimizer
+    step that leaked into teacher params, or a ``train()`` flip re-arming
+    dropout silently rewrites every downstream advantage. Bind captures
+    a chunked SHA-256 over every parameter (same machinery as
+    ``compute_lm_head_sha256``) and refuses modules that are trainable or
+    in train mode; ``verify()`` re-checks all three and raises
+    ``FrozenTeacherDriftError`` on any drift.
+    """
+
+    def __init__(self, module: nn.Module, *, name: str = "teacher") -> None:
+        self.name = str(name)
+        self.param_count, self.sha256 = self._pin(module)
+
+    def _pin(self, module: nn.Module) -> tuple[int, str]:
+        if module.training:
+            raise ValueError(f"{self.name}: bind requires eval mode")
+        bad = [n for n, p in module.named_parameters() if p.requires_grad]
+        if bad:
+            raise ValueError(
+                f"{self.name}: frozen teachers may not require grad: {bad[:4]}"
+            )
+        params = [p.detach() for p in module.parameters()]
+        if not params:
+            raise ValueError(f"{self.name}: module has no parameters to pin")
+        return sum(p.numel() for p in params), self._fingerprint(params)
+
+    @staticmethod
+    def _fingerprint(params: Sequence[torch.Tensor]) -> str:
+        h = hashlib.sha256()
+        for i, p in enumerate(params):
+            cpu = p.cpu().contiguous()
+            h.update(f"{i}:{tuple(cpu.shape)}:{cpu.dtype}:".encode("utf-8"))
+            h.update(cpu.reshape(-1).view(torch.uint8).numpy().tobytes())
+        return h.hexdigest()
+
+    def verify(self, module: nn.Module) -> None:
+        """Re-check the pin; raises FrozenTeacherDriftError on any drift."""
+        if module.training:
+            raise FrozenTeacherDriftError(f"{self.name}: module flipped to train mode")
+        bad = [n for n, p in module.named_parameters() if p.requires_grad]
+        if bad:
+            raise FrozenTeacherDriftError(
+                f"{self.name}: requires_grad re-enabled on {bad[:4]}"
+            )
+        params = [p.detach() for p in module.parameters()]
+        if sum(p.numel() for p in params) != self.param_count:
+            raise FrozenTeacherDriftError(f"{self.name}: parameter count changed")
+        if self._fingerprint(params) != self.sha256:
+            raise FrozenTeacherDriftError(f"{self.name}: parameter bytes drifted")
+
+
 @dataclass
 class TeacherHiddenPacket:
     """Compact hidden-state payload sent from teacher node to trainer node.

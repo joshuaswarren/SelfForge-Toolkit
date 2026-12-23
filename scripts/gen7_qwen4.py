@@ -1,0 +1,140 @@
+"""Gen-7 Qwen4 harness adapters (workbook #125)."""
+from __future__ import annotations
+
+import random
+import re
+
+import torch
+
+from delight import group_advantages
+
+EFFORTS = ("low", "high", "xhigh")
+MODES = ("capability", "compression")
+# The Gen-8 routing window of the deterministic QSA backward
+# (scripts/qsa_ordered_bwd.py, kept torch-free here for the recipe path).
+QSA_ROUTING_WINDOW = 2048
+
+
+def qsa_geometry(config: dict) -> dict:
+    """The attention shape the deterministic QSA backward must serve.
+
+    One writer per (key tile, kv head): q heads group onto kv heads, so
+    ``num_attention_heads % num_key_value_heads`` must be 0, and head_dim
+    must be a power of two for the kernel path. Missing
+    ``num_key_value_heads`` means multi-head attention. Refuses a shape the
+    backward cannot serve rather than training with reordered gradients.
+    """
+    composite = config.get("model_type") == "qwen4_moe"
+    text = config.get("text_config", {}) if composite else config
+    q_heads = text.get("num_attention_heads")
+    kv_heads = text.get("num_key_value_heads", q_heads)
+    head_dim = text.get("head_dim")
+    if head_dim is None:
+        hidden = text.get("hidden_size")
+        if type(hidden) is int and type(q_heads) is int and q_heads and hidden % q_heads == 0:
+            head_dim = hidden // q_heads
+    # type() and not isinstance(): a JSON true is an int to isinstance.
+    if not (type(q_heads) is int and type(kv_heads) is int and q_heads >= 1
+            and 1 <= kv_heads <= q_heads and q_heads % kv_heads == 0
+            and type(head_dim) is int and head_dim >= 1 and head_dim & (head_dim - 1) == 0):
+        raise ValueError("checkpoint attention shape does not fit the deterministic QSA backward")
+    return {"q_heads": q_heads, "kv_heads": kv_heads, "kv_group": q_heads // kv_heads,
+            "head_dim": head_dim, "routing_window": QSA_ROUTING_WINDOW}
+
+
+def validate(cfg: dict) -> None:
+    if (cfg["rank"], cfg["alpha"], cfg["group_size"]) != (32, 64, 8):
+        raise ValueError("Qwen4 requires rank 32, alpha 64 and 8 rollouts per effort")
+    for mode in MODES:
+        budgets = cfg[mode]["budgets"]
+        if set(budgets) != set(EFFORTS) or any(
+            len(pair) != 2 or any(type(n) is not int or n <= 0 for n in pair) for pair in budgets.values()
+        ):
+            raise ValueError(f"{mode} needs positive token and tool budgets for {EFFORTS}")
+
+
+def targets(config: dict) -> tuple[str, ...]:
+    """Read the checkpoint schedule. Transformers calls full attention indexed_attention."""
+    composite = config.get("model_type") == "qwen4_moe"
+    text = config.get("text_config", {}) if composite else config
+    layers = text.get("layer_types") or []
+    full = {"full_attention", "indexed_attention"}
+    if (text.get("model_type") != "qwen4_moe_text" or len(layers) != text.get("num_hidden_layers")
+            or set(layers) - full - {"linear_attention"} or not full.intersection(layers)):
+        raise ValueError("expected a Qwen4-MoE text schedule with full attention")
+    root = "model.language_model" if composite else "model"
+    return tuple(f"{root}.layers.{i}.self_attn.{p}_proj"
+                 for i, kind in enumerate(layers) if kind in full for p in "qkvo")
+
+
+def attach(model, cfg: dict):
+    """Attach only to exact module paths. PEFT list targets would also match suffixes."""
+    from peft import LoraConfig, get_peft_model
+
+    validate(cfg)
+    paths = targets(model.config.to_dict())
+    qsa_geometry(model.config.to_dict())  # refuse a shape the deterministic backward cannot serve
+    for path in paths:
+        model.get_submodule(path)
+    model.requires_grad_(False)
+    policy = get_peft_model(model, LoraConfig(
+        r=cfg["rank"], lora_alpha=cfg["alpha"], bias="none", lora_dropout=0, task_type="CAUSAL_LM",
+        target_modules="|".join(map(re.escape, paths)),
+    ))
+    expected = {f"base_model.model.{path}.lora_{side}.default.weight" for path in paths for side in "AB"}
+    if {name for name, p in policy.named_parameters() if p.requires_grad} != expected:
+        raise ValueError("unexpected Qwen4 trainable parameters; refusing to train")
+    return policy
+
+
+def rollout_plan(cfg: dict, mode: str, tasks: list[dict], seed: int) -> list[dict]:
+    """Filter on three prior base attempts, never on the current policy's rewards."""
+    validate(cfg)
+    if mode not in MODES:
+        raise ValueError(f"unknown Qwen4 mode: {mode}")
+    by_id = {row.get("task_id"): row for row in tasks}
+    if len(by_id) != len(tasks) or not all(isinstance(k, str) and k for k in by_id):
+        raise ValueError("each task needs a unique string task_id")
+    plan = []
+    for effort in EFFORTS:
+        keep, never = [], []
+        for key in sorted(by_id):
+            if mode == "compression":
+                keep.append(key)
+                continue
+            passes = by_id[key].get("base_passes", {}).get(effort)
+            if type(passes) is not int or not 0 <= passes <= 3:
+                raise ValueError(f"{key}: expected base_passes.{effort} in [0, 3]")
+            if passes == 0:
+                never.append(key)
+            elif passes < 3:
+                keep.append(key)
+        keep.extend(random.Random(f"{seed}:{effort}").sample(never, len(never) // 10))
+        if not keep:
+            raise ValueError(f"no {effort} tasks after filtering")
+        plan.append({"chat_template_kwargs": {"reasoning_effort": effort}, "task_ids": keep,
+                     "samples_per_task": cfg["group_size"], "budgets": cfg[mode]["budgets"][effort]})
+    return plan
+
+
+def rewards(cfg, mode, passed, tokens, tools):
+    """Shape verified passes only. Rows are low, high, xhigh, respectively."""
+    limits = torch.tensor([cfg[mode]["budgets"][e] for e in EFFORTS], device=passed.device)
+    length, calls = limits.T.unsqueeze(-1).unbind()
+    return passed.float() * (1 + .2 * (1 - tools / calls).clamp_min(0) - .2 * (tokens / length).clamp_max(1))
+
+
+def grpo_loss(cfg, mode, logp, old_logp, mask, passed, tools, clip=0.2):
+    """One group per effort. Mask only generated tokens, not prompts, tool results or padding."""
+    shape = (len(EFFORTS), cfg["group_size"])
+    if (passed.shape != shape or tools.shape != shape or passed.dtype != torch.bool or mask.dtype != torch.bool
+            or logp.ndim != 3 or logp.shape[:2] != shape or mask.shape != logp.shape or old_logp.shape != logp.shape):
+        raise ValueError("expected [effort, rollout, token] log-probs and mask, [effort, rollout] passes and tools")
+    counts = mask.sum(-1)
+    if (counts == 0).any() or (tools < 0).any():
+        raise ValueError("empty rollout or negative tool count")
+    advantages, _ = group_advantages(rewards(cfg, mode, passed, counts, tools))
+    ratio = (logp.float() - old_logp.detach().float()).masked_fill(~mask, 0).exp()
+    adv = advantages.unsqueeze(-1)
+    surrogate = torch.minimum(ratio * adv, ratio.clamp(1 - clip, 1 + clip) * adv)
+    return -(surrogate.masked_fill(~mask, 0).sum(-1) / counts).mean()

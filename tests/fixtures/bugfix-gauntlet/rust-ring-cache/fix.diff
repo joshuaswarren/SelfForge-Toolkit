@@ -1,0 +1,11 @@
+--- a/src/ring.rs
++++ b/src/ring.rs
+@@ -29,7 +29,7 @@
+     pub fn push(&mut self, v: T) -> Option<T> {
+         let cap = self.buf.len();
+         let mut evicted = None;
+-        if self.len + 1 == cap {
++        if self.len == cap {
+             // ring is full: advance head past the oldest entry
+             evicted = self.buf[self.head].take();
+             self.head = (self.head + 1) % cap;

@@ -50,7 +50,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 import torch
@@ -62,8 +62,8 @@ import delight  # noqa: E402
 import fineenvs  # noqa: E402
 import invariant_kernel as ik  # noqa: E402
 import invariant_parity as ip  # noqa: E402
-import mopd  # noqa: E402
-import team_rl as tr  # noqa: E402
+import rollout_parity_gate as rpg  # noqa: E402
+import sid1_rlvr_guards as sid1  # noqa: E402
 import ttsp  # noqa: E402
 
 SCHEMA = "gen5-recipe/1"
@@ -94,6 +94,13 @@ class RecipeConfig:
     artrl: bool = True             # rewrite zero-variance OptBench groups
     held_out_ids: frozenset = frozenset()
     seed: int = 10815
+    # SID-1 / workbook #81: strict TI/TO on prompt_ids+gen_ids; Dr. GRPO watchdog.
+    tito_strict: bool = False
+    advantage_norm: str = "grpo"   # grpo | dr_grpo (mean-only, no std)
+    sid1_watchdog: bool = False
+    valid_vocab_size: int = 0      # in-vocab size for OOV tail mass; 0 = infer - 1
+    dr_grpo_length_penalty_coef: float = 0.05
+    hybrid_swa: dict | None = None   # optional 3L2G + pin_terminal_global_layer (G*)
 
 
 @dataclass
@@ -125,11 +132,11 @@ class PolicyRollout:
 def load_records(records_dir: Path) -> tuple[list[dict], list[dict]]:
     """gen5-task/1 + gen5-traj/1 JSONL, schema-gated by the FineEnvs loader."""
     records_dir = Path(records_dir)
-    tasks = [json.loads(l) for l in
-             (records_dir / "tasks.jsonl").read_text().splitlines() if l.strip()]
-    trajs = [json.loads(l) for l in
+    tasks = [json.loads(line) for line in
+             (records_dir / "tasks.jsonl").read_text().splitlines() if line.strip()]
+    trajs = [json.loads(line) for line in
              (records_dir / "trajectories.jsonl").read_text().splitlines()
-             if l.strip()]
+             if line.strip()]
     for t in tasks:
         fineenvs.check_task(t)
     for t in trajs:
@@ -252,30 +259,16 @@ def _pg_logp(r: PolicyRollout):
 
 
 def _invariant_audit(rollouts: list[PolicyRollout]) -> dict:
-    """Max |logp_rollout - logp_train| across audited rollouts.
+    """Rollout-vs-trainer logp audit (``rollout_parity_gate``): bit-identical
+    or the step fails.
 
     A rollout is audited only when it carries BOTH ``logits`` and
     ``train_logits``; one with logits but no trainer tensor is counted in
-    ``missing_train`` and fails the bitwise claim. ``checked == 0`` is not
-    bitwise — a step with nothing to audit does not get a free pass.
+    ``missing_train`` and fails the claim. ``checked == 0`` is not a pass, a
+    non-finite or differently shaped/typed pair fails, and equality is by bit
+    pattern (see ``rollout_parity_gate``).
     """
-    worst = 0.0
-    checked = 0
-    missing_train = 0
-    for r in rollouts:
-        lp_r = _rollout_logp(r)
-        lp_t = _train_logp(r)
-        if lp_r is None and lp_t is None:
-            continue  # text-only rollout: nothing to audit
-        if lp_r is None or lp_t is None:
-            missing_train += 1
-            continue
-        gap = float((lp_r - lp_t).abs().max().item())
-        worst = max(worst, gap)
-        checked += 1
-    bitwise = checked > 0 and missing_train == 0 and worst == 0.0
-    return {"checked": checked, "missing_train": missing_train,
-            "max_gap": worst, "bitwise": bitwise}
+    return rpg.audit((_rollout_logp(r), _train_logp(r)) for r in rollouts)
 
 
 def _pg_loss(rollouts: list[PolicyRollout], advantages: torch.Tensor):
@@ -360,7 +353,12 @@ def rl_step(task: dict, rollouts: list[PolicyRollout], config: RecipeConfig,
 
     rewards = score_responses(task, [r.response for r in rollouts], verify)
     r = torch.tensor(rewards, dtype=torch.float32).view(1, -1)
-    advantages, flat = delight.group_advantages(r)
+    if config.advantage_norm == "dr_grpo":
+        advantages, flat = sid1.dr_grpo_advantages(r)
+    elif config.advantage_norm == "grpo":
+        advantages, flat = delight.group_advantages(r)
+    else:
+        raise ValueError(f"unknown advantage_norm {config.advantage_norm!r}")
     advantages = advantages.reshape(-1)
     flat = flat.reshape(-1)
 
@@ -369,7 +367,49 @@ def rl_step(task: dict, rollouts: list[PolicyRollout], config: RecipeConfig,
                    {x.harness for x in rollouts}),
                "rewards": rewards,
                "zero_variance": bool(flat.any().item()),
-               "held_out": tid in config.held_out_ids}
+               "held_out": tid in config.held_out_ids,
+               "advantage_norm": config.advantage_norm}
+
+    if config.tito_strict:
+        receipt["tito"] = [
+            sid1.validate_policy_rollout_tito(ro, labels=ro.labels)
+            for ro in rollouts
+        ]
+
+    if config.hybrid_swa is not None:
+        hcfg = sid1.hybrid_swa_from_dict(config.hybrid_swa)
+        if hcfg is not None:
+            receipt["hybrid_swa"] = {
+                "pattern": hcfg.pattern,
+                "swa_window": hcfg.swa_window,
+                "pin_terminal_global_layer": hcfg.pin_terminal_global_layer,
+            }
+
+    if config.sid1_watchdog and config.advantage_norm == "dr_grpo":
+        lengths = torch.tensor(
+            [len(ro.gen_ids or []) for ro in rollouts], dtype=torch.float32)
+        vsize = config.valid_vocab_size
+        if vsize <= 0:
+            lg0 = sid1.rollout_logits_tensor(rollouts[0])
+            if lg0 is not None:
+                vsize = int(lg0.shape[-1]) - 1
+            else:
+                vsize = 0
+        last_lg = sid1.stack_rollout_last_logits(rollouts, max(vsize, 1))
+        wd = sid1.dr_grpo_step_watchdog(
+            advantages,
+            lengths,
+            last_lg if vsize > 0 else None,
+            valid_vocab_size=max(vsize, 1),
+            length_penalty_coef=config.dr_grpo_length_penalty_coef,
+        )
+        receipt["sid1_watchdog"] = {
+            "corr_advantage_length": wd["corr_advantage_length"],
+            "oov_logit_mass_mean": wd["oov_logit_mass_mean"],
+            "alerts": wd["alerts"],
+        }
+        if wd["alerts"]:
+            advantages = wd["advantages_adjusted"]
 
     if config.require_ttsp_gate or config.ttsp_gate is not None:
         gate_ok, gate_why = ttsp.check_gate_receipt(config.ttsp_gate)
@@ -387,11 +427,7 @@ def rl_step(task: dict, rollouts: list[PolicyRollout], config: RecipeConfig,
     receipt["invariant_kernel"] = inv
     if config.invariant_check and not inv["bitwise"]:
         receipt["ok"] = False
-        why = (f"train-inference logp gap {inv['max_gap']} != 0 (IS ratio != 1)"
-               if inv["max_gap"] != 0.0 else
-               f"{inv['missing_train']} rollout(s) lack train_logits and "
-               f"{inv['checked']} were audited")
-        receipt["error"] = why
+        receipt["error"] = rpg.failure_message(inv)
         return receipt
 
     if config.parity_check:
@@ -413,7 +449,7 @@ def rl_step(task: dict, rollouts: list[PolicyRollout], config: RecipeConfig,
 
     pg, pg_met = _pg_loss(rollouts, advantages)
     opd, opd_met = _opd_loss(rollouts, teacher, advantages, flat, config)
-    losses = [l for l in (pg, opd) if l is not None]
+    losses = [loss for loss in (pg, opd) if loss is not None]
     total = torch.stack(losses).sum() if losses else None
     receipt["losses"] = {"pg": pg_met, "opd": opd_met,
                          "total": float(total.detach().item())

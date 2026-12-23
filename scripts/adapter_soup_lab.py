@@ -1,0 +1,1666 @@
+#!/usr/bin/env python3
+"""Advanced Adapter & Model Souping Toolkit + Zero-Cost Evaluator CLI (#15594).
+
+Builds cleanly on ``scripts/moe_soup.py``, ``scripts/rl_release_gate.py`` (#89),
+``scripts/dwm_curvature_lib.py`` (#90), and ``scripts/preference_train.py`` (#94)
+to provide zero-training-cost post-training souping levers for both full-weight
+state dicts and PEFT LoRA adapters:
+
+1. **TIES-Merging** (Yadav et al., NeurIPS 2023): Trim noisy low-magnitude
+   deltas, Elect weighted consensus sign, Disjoint Merge agreeing coordinates.
+   Supports layer-index scoping (e.g. Qwen4-35B-A3B's 10 full-attention layers
+   ``{3, 7, 11, 15, 19, 23, 27, 31, 35, 39}``) so sign-flipping RL noise is
+   stripped before blending.
+2. **DARE-TIES** (Yu et al., ICML 2024): Deterministic seeded Bernoulli drop
+   with ``1 / (1 - p)`` unbiased rescaling on non-anchor deltas before TIES.
+3. **Model Breadcrumbs** (Davari & Belilovsky, ECCV 2024): Double-sided mask
+   removing both noisy small tails (bottom ``beta``) and extreme RL outlier
+   spikes (top ``gamma``) that drive BPB regressions.
+4. **SLERP** (Spherical Linear Interpolation): Exact FP64 spherical geodesic
+   interpolation per tensor preserving weight norms across orthogonal deltas.
+5. **Per-Layer / Layer-Type Differential Souping**: Independent blend weights
+   (``alpha``) by semantic layer type (``full_attn_q``, ``full_attn_k``,
+   ``full_attn_v``, ``full_attn_o``, ``moe_router``, ``moe_expert``,
+   ``linear_attn``, ``mlp``, ``embed_head``) plus per-layer-index overrides.
+6. **Curvature-DWM-Guided Delta Souping**: Projects RL deltas through the
+   damped inverse benign input Hessian ``(H_b + rho * mean(diag(H_b)) * I)^{-1}``
+   via ``dwm_curvature_lib.solve_damped_cholesky`` so high-curvature benign
+   Python/language directions are protected while low-curvature kernel gains
+   pass through.
+7. **Exact LoRA Delta-Space Merging**: Avoids naive ``A/B`` cross-term
+   corruption by forming ``Delta W = (alpha / r) * (B @ A)`` per target module,
+   applying any merge algorithm above, and re-factorizing via truncated SVD
+   back to a drop-in PEFT ``(lora_A, lora_B)`` adapter (or exact rank-concat
+   linear soup matching Gen-7's ``r=64, alpha=128`` recipe bit-for-bit).
+8. **Zero-Cost Adapter Soup Evaluator CLI**: Sweeps Uniform, Curvature-DWM,
+   TIES, DARE-TIES, Breadcrumbs, SLERP, and Layer-Typed soups over held-out
+   SFT + RL adapters and promotes ONLY if strictly beating the prior flagship
+   incumbent with zero regressions on any guard metric.
+
+Usage:
+    # Materialize a zero-training-cost candidate grid on CPU from SFT + RL adapters
+    python3 scripts/adapter_soup_lab.py \
+        --sft /path/to/sft_adapter --rl /path/to/rl_adapter \
+        --out-dir /tmp/gen7-soup-grid --build-grid-only
+
+    # Evaluate every candidate via a live GPU eval command and enforce zero-regression gate
+    python3 scripts/adapter_soup_lab.py \
+        --sft /path/to/sft_adapter --rl /path/to/rl_adapter \
+        --out-dir /tmp/gen7-soup-sweep \
+        --incumbent-metrics incumbent.json --sft-metrics sft.json \
+        --eval-cmd "python3 eval_adapter.py --adapter {adapter_dir}"
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import dwm_curvature_lib as dwm  # noqa: E402
+
+StateDict = Mapping[str, torch.Tensor]
+
+# Qwen4-35B-A3B (40 layers, 3:1 GDN-to-full-attention hybrid): the 10 full-attention layers.
+QWEN4_FULL_ATTN_LAYERS: frozenset[int] = frozenset({3, 7, 11, 15, 19, 23, 27, 31, 35, 39})
+
+_LAYER_IDX_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
+
+LAYER_TYPES: tuple[str, ...] = (
+    "full_attn_q",
+    "full_attn_k",
+    "full_attn_v",
+    "full_attn_o",
+    "linear_attn",
+    "moe_router",
+    "moe_expert",
+    "mlp",
+    "embed_head",
+    "other",
+)
+
+# Default layer-type differential RL weights: preserve Q/K routing stability,
+# router gates, and embeddings while giving V/O value-writing projections higher
+# RL capacity (aligned with MoE attention-only post-training findings).
+DEFAULT_LAYER_TYPE_RL_WEIGHTS: dict[str, float] = {
+    "full_attn_q": 0.15,
+    "full_attn_k": 0.10,
+    "full_attn_v": 0.30,
+    "full_attn_o": 0.25,
+    "linear_attn": 0.0,
+    "moe_router": 0.0,
+    "moe_expert": 0.05,
+    "mlp": 0.15,
+    "embed_head": 0.0,
+    "other": 0.10,
+}
+
+
+# ---------------------------------------------------------------------------
+# Tensor key classification & validation helpers
+# ---------------------------------------------------------------------------
+
+def extract_layer_index(key: str) -> int | None:
+    """Return integer transformer layer index from a tensor/module key, or None."""
+    m = _LAYER_IDX_RE.search(key)
+    return int(m.group(1)) if m else None
+
+
+def classify_tensor_key(key: str) -> str:
+    """Classify a state-dict or PEFT LoRA key into a canonical layer type."""
+    low = key.lower()
+    if any(tok in low for tok in ("embed_tokens", "lm_head", "wte", "wpe")):
+        return "embed_head"
+    if any(tok in low for tok in ("linear_attn", "gdn", "deltanet", "conv1d")):
+        return "linear_attn"
+    if any(tok in low for tok in ("self_attn", ".attn.")):
+        if "q_proj" in low or ".q." in low:
+            return "full_attn_q"
+        if "k_proj" in low or ".k." in low:
+            return "full_attn_k"
+        if "v_proj" in low or ".v." in low:
+            return "full_attn_v"
+        if "o_proj" in low or ".o." in low:
+            return "full_attn_o"
+    if any(tok in low for tok in ("mlp.gate.", "mlp.gate_weight", ".router.", "block_sparse_moe.gate")):
+        return "moe_router"
+    if re.search(r"(?:^|\.)gate\.(?:weight|lora_)", low) and "gate_proj" not in low:
+        return "moe_router"
+    if any(tok in low for tok in ("experts.", "shared_expert")):
+        return "moe_expert"
+    if any(tok in low for tok in ("gate_proj", "up_proj", "down_proj", ".mlp.")):
+        return "mlp"
+    if any(tok in low for tok in ("layernorm", "rmsnorm", "input_layernorm", "post_attention_layernorm", ".norm.")):
+        return "embed_head"
+    return "other"
+
+
+def _validate_same_schema(state_dicts: Sequence[StateDict]) -> list[str]:
+    if not state_dicts:
+        raise ValueError("Expected at least one state dict")
+    keys = list(state_dicts[0].keys())
+    key_set = set(keys)
+    for idx, sd in enumerate(state_dicts[1:], start=1):
+        if set(sd.keys()) != key_set:
+            only0 = sorted(key_set - set(sd.keys()))[:5]
+            onlyi = sorted(set(sd.keys()) - key_set)[:5]
+            raise ValueError(
+                f"state dict #{idx} keys differ: missing={only0}, extra={onlyi}"
+            )
+        for k in keys:
+            a, b = state_dicts[0][k], sd[k]
+            if a.shape != b.shape:
+                raise ValueError(f"{k}: shape mismatch {tuple(a.shape)} vs {tuple(b.shape)}")
+            if a.dtype != b.dtype:
+                raise ValueError(f"{k}: dtype mismatch {a.dtype} vs {b.dtype}")
+            if not a.is_floating_point():
+                if not torch.equal(a, b):
+                    raise ValueError(f"{k}: non-float tensor differs; refusing to average")
+            else:
+                if not (torch.isfinite(a).all() and torch.isfinite(b).all()):
+                    raise ValueError(f"{k}: non-finite values detected")
+    for k in keys:
+        a = state_dicts[0][k]
+        if a.is_floating_point() and not torch.isfinite(a).all():
+            raise ValueError(f"{k}: non-finite values in state dict #0")
+    return keys
+
+
+def _in_layer_scope(key: str, layer_indices: frozenset[int] | None) -> bool:
+    if layer_indices is None:
+        return True
+    idx = extract_layer_index(key)
+    return idx is not None and idx in layer_indices
+
+
+def _normalize_weights(weights: Sequence[float], n: int) -> list[float]:
+    if len(weights) != n:
+        raise ValueError(f"Expected {n} weights, got {len(weights)}")
+    vals = [float(w) for w in weights]
+    if any(not math.isfinite(w) or w < 0.0 for w in vals):
+        raise ValueError(f"Weights must be finite and >= 0, got {weights!r}")
+    total = sum(vals)
+    if total <= 0.0:
+        raise ValueError("Sum of weights must be > 0")
+    return [w / total for w in vals]
+
+
+# ---------------------------------------------------------------------------
+# Exact LoRA adapter <-> effective Delta-W conversion + rank-concat soup
+# ---------------------------------------------------------------------------
+
+def is_lora_state_dict(sd: StateDict) -> bool:
+    """True when the state dict consists of PEFT LoRA A/B weight pairs."""
+    has_a = any(".lora_A." in k for k in sd)
+    has_b = any(".lora_B." in k for k in sd)
+    return has_a and has_b
+
+
+def _lora_pairs(sd: StateDict) -> list[tuple[str, str, str]]:
+    """Return sorted list of ``(module_prefix, key_A, key_B)`` tuples."""
+    pairs: list[tuple[str, str, str]] = []
+    for k in sorted(sd.keys()):
+        if ".lora_A." in k:
+            kb = k.replace(".lora_A.", ".lora_B.")
+            if kb not in sd:
+                raise ValueError(f"Missing matching lora_B key for {k!r}")
+            prefix = k.split(".lora_A.", 1)[0]
+            pairs.append((prefix, k, kb))
+    if not pairs:
+        raise ValueError("No .lora_A. / .lora_B. tensor pairs found")
+    return pairs
+
+
+def lora_to_effective_deltas(
+    sd: StateDict,
+    *,
+    lora_alpha: float,
+    r: int | None = None,
+) -> tuple[dict[str, torch.Tensor], dict[str, dict[str, Any]]]:
+    """Compute exact FP64 effective weight deltas ``Delta W = (alpha / r) * B @ A``.
+
+    Returns ``(deltas_by_prefix, meta_by_prefix)``.
+    """
+    deltas: dict[str, torch.Tensor] = {}
+    meta: dict[str, dict[str, Any]] = {}
+    for prefix, ka, kb in _lora_pairs(sd):
+        A = sd[ka]
+        B = sd[kb]
+        rank = int(r) if r is not None else int(A.shape[0])
+        if A.shape[0] != B.shape[1]:
+            raise ValueError(f"{prefix}: rank mismatch A={tuple(A.shape)} vs B={tuple(B.shape)}")
+        scale = float(lora_alpha) / float(rank)
+        dW = (B.to(torch.float64) @ A.to(torch.float64)) * scale
+        deltas[prefix] = dW
+        meta[prefix] = {
+            "key_A": ka,
+            "key_B": kb,
+            "dtype": A.dtype,
+            "in_rank": int(A.shape[0]),
+            "out_dim": int(B.shape[0]),
+            "in_dim": int(A.shape[1]),
+        }
+    return deltas, meta
+
+
+def effective_deltas_to_lora(
+    deltas: Mapping[str, torch.Tensor],
+    meta: Mapping[str, Mapping[str, Any]],
+    *,
+    target_rank: int,
+    lora_alpha: float,
+) -> tuple[dict[str, torch.Tensor], dict[str, float]]:
+    """Re-factorize effective ``Delta W`` back to PEFT ``(lora_A, lora_B)`` via SVD.
+
+    Because ``(alpha / r) * B_new @ A_new = U_r diag(S_r) Vh_r``, we absorb
+    ``sqrt(S_r)`` symmetrically into ``A_new`` and ``B_new`` (scaled by
+    ``sqrt(r / alpha)``) for well-conditioned downstream merging.
+    Returns ``(lora_state_dict, per_module_fro_error_pct)``.
+    """
+    if target_rank <= 0:
+        raise ValueError(f"target_rank must be > 0, got {target_rank}")
+    if lora_alpha <= 0.0:
+        raise ValueError(f"lora_alpha must be > 0, got {lora_alpha}")
+
+    out: dict[str, torch.Tensor] = {}
+    err_pct: dict[str, float] = {}
+    inv_scale_sqrt = math.sqrt(float(target_rank) / float(lora_alpha))
+
+    for prefix, dW in deltas.items():
+        m = meta[prefix]
+        dW64 = dW.to(torch.float64)
+        U, S, Vh = torch.linalg.svd(dW64, full_matrices=False)
+        k = min(int(target_rank), int(S.shape[0]))
+        U_k = U[:, :k]
+        S_k = S[:k]
+        Vh_k = Vh[:k, :]
+
+        # Pad with zeros if target_rank > min(d_out, d_in)
+        sqrt_s = torch.sqrt(S_k.clamp(min=0.0)) * inv_scale_sqrt
+        A_k = sqrt_s.unsqueeze(1) * Vh_k
+        B_k = U_k * sqrt_s.unsqueeze(0)
+
+        if k < target_rank:
+            A_full = torch.zeros((target_rank, dW64.shape[1]), dtype=torch.float64)
+            B_full = torch.zeros((dW64.shape[0], target_rank), dtype=torch.float64)
+            A_full[:k, :] = A_k
+            B_full[:, :k] = B_k
+            A_k, B_k = A_full, B_full
+
+        recon = (B_k @ A_k) * (float(lora_alpha) / float(target_rank))
+        denom = float(torch.linalg.norm(dW64).item())
+        err = float(torch.linalg.norm(dW64 - recon).item()) / max(denom, 1e-12) * 100.0
+        err_pct[prefix] = round(err, 5)
+
+        dtype = m["dtype"]
+        out[m["key_A"]] = A_k.to(dtype=dtype).contiguous()
+        out[m["key_B"]] = B_k.to(dtype=dtype).contiguous()
+
+    return out, err_pct
+
+
+def concat_lora_soup(
+    sft_sd: StateDict,
+    rl_sd: StateDict,
+    *,
+    w_sft: float = 0.80,
+) -> dict[str, torch.Tensor]:
+    """Exact rank-concatenated linear LoRA soup (zero SVD loss).
+
+    Concatenates ``lora_A`` along rank dim 0 and scales ``lora_B`` by ``w_sft``
+    and ``(1 - w_sft)`` along rank dim 1. With equal-rank ``r`` parents, the
+    resulting ``r_out = 2*r``, ``alpha_out = 2*alpha`` adapter reproduces
+    ``w_sft * dW_sft + (1 - w_sft) * dW_rl`` bit-for-bit (matches Gen-7
+    ``build_soup.py``).
+    """
+    if not (0.0 <= w_sft <= 1.0 and math.isfinite(w_sft)):
+        raise ValueError(f"w_sft must be in [0, 1], got {w_sft!r}")
+    _validate_same_schema([sft_sd, rl_sd])
+    w_rl = 1.0 - float(w_sft)
+    out: dict[str, torch.Tensor] = {}
+    for _, ka, kb in _lora_pairs(sft_sd):
+        A1, A2 = sft_sd[ka], rl_sd[ka]
+        B1, B2 = sft_sd[kb], rl_sd[kb]
+        wide = torch.promote_types(B1.dtype, torch.float32)
+        out[ka] = torch.cat([A1, A2], dim=0).contiguous()
+        out[kb] = torch.cat(
+            [(B1.to(wide) * w_sft).to(B1.dtype), (B2.to(wide) * w_rl).to(B2.dtype)],
+            dim=1,
+        ).contiguous()
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Core souping & merging algorithms (operate on delta or full-weight dicts)
+# ---------------------------------------------------------------------------
+
+def merge_linear(
+    state_dicts: Sequence[StateDict],
+    weights: Sequence[float],
+    *,
+    layer_indices: frozenset[int] | None = None,
+    anchor_idx: int = 0,
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    """Weighted linear soup ``sum_i w_i * sd[i]`` with optional layer scoping."""
+    keys = _validate_same_schema(state_dicts)
+    ws = _normalize_weights(weights, len(state_dicts))
+    out: dict[str, torch.Tensor] = {}
+    merged_keys = 0
+    for k in keys:
+        t0 = state_dicts[anchor_idx][k]
+        if not t0.is_floating_point() or not _in_layer_scope(k, layer_indices):
+            out[k] = t0.clone()
+            continue
+        acc = torch.zeros_like(t0, dtype=torch.float64)
+        for sd, w in zip(state_dicts, ws):
+            acc = acc + sd[k].to(torch.float64) * w
+        out[k] = acc.to(dtype=t0.dtype)
+        merged_keys += 1
+    return out, {"method": "linear", "weights": ws, "merged_keys": merged_keys, "total_keys": len(keys)}
+
+
+def _trim_tensor(delta: torch.Tensor, density: float) -> torch.Tensor:
+    """Keep top-``density`` fraction of entries by absolute magnitude; zero rest."""
+    if not (0.0 < density <= 1.0):
+        raise ValueError(f"density must be in (0, 1], got {density!r}")
+    if density >= 1.0 or delta.numel() == 0:
+        return delta.clone()
+    flat_abs = delta.abs().reshape(-1)
+    k = max(1, int(math.ceil(flat_abs.numel() * density)))
+    if k >= flat_abs.numel():
+        return delta.clone()
+    # kthvalue finds the (N - k + 1)-th smallest element = k-th largest threshold.
+    thresh = torch.kthvalue(flat_abs, flat_abs.numel() - k + 1).values
+    return torch.where(delta.abs() >= thresh, delta, torch.zeros_like(delta))
+
+
+def merge_ties(
+    state_dicts: Sequence[StateDict],
+    weights: Sequence[float],
+    *,
+    density: float = 0.35,
+    base_sd: StateDict | None = None,
+    layer_indices: frozenset[int] | None = None,
+    anchor_idx: int = 0,
+    scale: float = 1.0,
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    """TIES-Merging (Trim, Elect Sign, Disjoint Merge; Yadav et al. 2023).
+
+    When ``base_sd`` is provided, task vectors are ``sd[i] - base_sd`` and the
+    merged vector is added back to ``base_sd``. When ``base_sd`` is None (e.g.,
+    effective LoRA delta matrices ``Delta W_i``), ``state_dicts`` are already
+    task deltas relative to zero.
+
+    When ``layer_indices`` is set (e.g. ``QWEN4_FULL_ATTN_LAYERS``), tensors
+    outside those layers are copied verbatim from ``state_dicts[anchor_idx]``.
+    """
+    keys = _validate_same_schema(state_dicts)
+    if base_sd is not None:
+        _validate_same_schema([base_sd, state_dicts[0]])
+    ws = _normalize_weights(weights, len(state_dicts))
+
+    out: dict[str, torch.Tensor] = {}
+    agree_rates: list[float] = []
+    nonzero_rates: list[float] = []
+    merged_keys = 0
+
+    for k in keys:
+        t_anchor = state_dicts[anchor_idx][k]
+        if not t_anchor.is_floating_point() or not _in_layer_scope(k, layer_indices):
+            out[k] = t_anchor.clone()
+            continue
+
+        base = base_sd[k].to(torch.float64) if base_sd is not None else torch.zeros_like(t_anchor, dtype=torch.float64)
+        trimmed = [_trim_tensor(sd[k].to(torch.float64) - base, density) for sd in state_dicts]
+
+        # Elect sign by weighted total mass (tie-break toward anchor sign)
+        mass = torch.zeros_like(base)
+        for tr, w in zip(trimmed, ws):
+            mass = mass + tr * w
+        anchor_sign = torch.sign(trimmed[anchor_idx])
+        elected_sign = torch.where(mass != 0, torch.sign(mass), anchor_sign)
+
+        # Disjoint merge: weighted mean over strictly sign-agreeing non-zero trimmed entries
+        num = torch.zeros_like(base)
+        den = torch.zeros_like(base)
+        active = torch.zeros_like(base, dtype=torch.bool)
+        agreed = 0.0
+        total_nz = 0.0
+        for tr, w in zip(trimmed, ws):
+            nz = tr != 0
+            same_sign = nz & (torch.sign(tr) == elected_sign) & (elected_sign != 0)
+            num = num + torch.where(same_sign, tr * w, torch.zeros_like(base))
+            den = den + torch.where(same_sign, torch.full_like(base, w), torch.zeros_like(base))
+            active = active | same_sign
+            agreed += float(same_sign.sum().item())
+            total_nz += float(nz.sum().item())
+
+        merged_delta = torch.where(active, num / den.clamp(min=1e-12), torch.zeros_like(base))
+        out[k] = (base + float(scale) * merged_delta).to(dtype=t_anchor.dtype)
+        merged_keys += 1
+        if total_nz > 0:
+            agree_rates.append(agreed / total_nz)
+        nonzero_rates.append(float(active.float().mean().item()))
+
+    return out, {
+        "method": "ties",
+        "density": float(density),
+        "weights": ws,
+        "scale": float(scale),
+        "merged_keys": merged_keys,
+        "mean_sign_agreement": round(sum(agree_rates) / len(agree_rates), 4) if agree_rates else 1.0,
+        "mean_active_fraction": round(sum(nonzero_rates) / len(nonzero_rates), 4) if nonzero_rates else 0.0,
+    }
+
+
+def merge_dare_ties(
+    state_dicts: Sequence[StateDict],
+    weights: Sequence[float],
+    *,
+    drop_rate: float = 0.50,
+    density: float = 0.40,
+    base_sd: StateDict | None = None,
+    layer_indices: frozenset[int] | None = None,
+    anchor_idx: int = 0,
+    preserve_anchor: bool = True,
+    seed: int = 42,
+    scale: float = 1.0,
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    """DARE-TIES (Drop And REscale + TIES; Yu et al. 2024).
+
+    Applies deterministic seeded Bernoulli dropout ``p = drop_rate`` with
+    ``1 / (1 - p)`` rescaling to task vectors before running TIES. By default
+    ``preserve_anchor=True`` keeps the SFT anchor intact and applies DARE only
+    to RL/secondary task vectors so clean SFT capabilities are never randomly
+    dropped.
+    """
+    if not (0.0 <= drop_rate < 1.0):
+        raise ValueError(f"drop_rate must be in [0, 1), got {drop_rate!r}")
+    keys = _validate_same_schema(state_dicts)
+    if base_sd is not None:
+        _validate_same_schema([base_sd, state_dicts[0]])
+
+    keep_prob = 1.0 - float(drop_rate)
+    inv_keep = 1.0 / keep_prob
+    gen = torch.Generator(device="cpu").manual_seed(int(seed))
+
+    dared_sds: list[dict[str, torch.Tensor]] = [{} for _ in state_dicts]
+    for k in keys:
+        for i, sd in enumerate(state_dicts):
+            t = sd[k]
+            if (
+                not t.is_floating_point()
+                or not _in_layer_scope(k, layer_indices)
+                or (preserve_anchor and i == anchor_idx)
+                or drop_rate == 0.0
+            ):
+                dared_sds[i][k] = t.clone()
+                continue
+            base = base_sd[k].to(torch.float64) if base_sd is not None else torch.zeros_like(t, dtype=torch.float64)
+            delta = t.to(torch.float64) - base
+            mask = (torch.rand(delta.shape, generator=gen) < keep_prob).to(torch.float64)
+            dared = base + delta * mask * inv_keep
+            dared_sds[i][k] = dared.to(dtype=t.dtype)
+
+    merged, info = merge_ties(
+        dared_sds,
+        weights,
+        density=density,
+        base_sd=base_sd,
+        layer_indices=layer_indices,
+        anchor_idx=anchor_idx,
+        scale=scale,
+    )
+    info.update({
+        "method": "dare_ties",
+        "drop_rate": float(drop_rate),
+        "seed": int(seed),
+        "preserve_anchor": bool(preserve_anchor),
+    })
+    return merged, info
+
+
+def merge_breadcrumbs(
+    sft_sd: StateDict,
+    rl_sd: StateDict,
+    *,
+    alpha: float = 0.20,
+    beta: float = 0.20,
+    gamma: float = 0.02,
+    layer_indices: frozenset[int] | None = None,
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    """Model Breadcrumbs (Davari & Belilovsky, ECCV 2024).
+
+    For the RL delta ``d = rl - sft``, removes BOTH:
+      - bottom ``beta`` magnitude fraction (small noisy RL drift)
+      - top ``gamma`` magnitude fraction (extreme RL outlier spikes that hurt BPB)
+    and returns ``sft + alpha * masked_d``.
+    """
+    if not (0.0 <= beta < 1.0 and 0.0 <= gamma < 1.0 and beta + gamma < 1.0):
+        raise ValueError(f"Need beta >= 0, gamma >= 0, beta + gamma < 1; got beta={beta}, gamma={gamma}")
+    keys = _validate_same_schema([sft_sd, rl_sd])
+    out: dict[str, torch.Tensor] = {}
+    kept_fracs: list[float] = []
+    merged_keys = 0
+
+    for k in keys:
+        a, b = sft_sd[k], rl_sd[k]
+        if not a.is_floating_point() or not _in_layer_scope(k, layer_indices):
+            out[k] = a.clone()
+            continue
+        delta = b.to(torch.float64) - a.to(torch.float64)
+        abs_d = delta.abs().reshape(-1)
+        if abs_d.numel() > 2:
+            lo = float(torch.quantile(abs_d, beta).item()) if beta > 0.0 else -1.0
+            hi = float(torch.quantile(abs_d, 1.0 - gamma).item()) if gamma > 0.0 else float("inf")
+            mask = (delta.abs() >= lo) & (delta.abs() <= hi)
+        else:
+            mask = torch.ones_like(delta, dtype=torch.bool)
+        kept = torch.where(mask, delta, torch.zeros_like(delta))
+        out[k] = (a.to(torch.float64) + float(alpha) * kept).to(dtype=a.dtype)
+        kept_fracs.append(float(mask.float().mean().item()))
+        merged_keys += 1
+
+    return out, {
+        "method": "breadcrumbs",
+        "alpha": float(alpha),
+        "beta": float(beta),
+        "gamma": float(gamma),
+        "merged_keys": merged_keys,
+        "mean_kept_fraction": round(sum(kept_fracs) / len(kept_fracs), 4) if kept_fracs else 0.0,
+    }
+
+
+def merge_breadcrumbs_ties(
+    state_dicts: Sequence[StateDict],
+    weights: Sequence[float],
+    *,
+    density: float = 0.35,
+    beta: float = 0.20,
+    gamma: float = 0.02,
+    base_sd: StateDict | None = None,
+    layer_indices: frozenset[int] | None = None,
+    anchor_idx: int = 0,
+    scale: float = 1.0,
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    """Breadcrumbs-TIES: Breadcrumbs outlier/noise masking before a TIES merge.
+
+    Each task delta ``d = sd[i] - base`` keeps only magnitudes in
+    ``[quantile(beta), quantile(1 - gamma)]`` — the bottom ``beta`` small-noise
+    drift and top ``gamma`` extreme outliers are zeroed exactly as in
+    :func:`merge_breadcrumbs` — then :func:`merge_ties` elects the sign and
+    disjoint-merges the surviving coordinates.
+    """
+    if not (0.0 <= beta < 1.0 and 0.0 <= gamma < 1.0 and beta + gamma < 1.0):
+        raise ValueError(
+            f"Need beta >= 0, gamma >= 0, beta + gamma < 1; got beta={beta}, gamma={gamma}")
+    keys = _validate_same_schema(state_dicts)
+    if base_sd is not None:
+        _validate_same_schema([base_sd, state_dicts[0]])
+
+    masked_sds: list[dict[str, torch.Tensor]] = [{} for _ in state_dicts]
+    for k in keys:
+        for i, sd in enumerate(state_dicts):
+            t = sd[k]
+            if not t.is_floating_point() or not _in_layer_scope(k, layer_indices):
+                masked_sds[i][k] = t.clone()
+                continue
+            base = base_sd[k].to(torch.float64) if base_sd is not None else torch.zeros_like(t, dtype=torch.float64)
+            delta = t.to(torch.float64) - base
+            abs_d = delta.abs().reshape(-1)
+            if abs_d.numel() > 2 and (beta > 0.0 or gamma > 0.0):
+                lo = float(torch.quantile(abs_d, beta).item()) if beta > 0.0 else -1.0
+                hi = float(torch.quantile(abs_d, 1.0 - gamma).item()) if gamma > 0.0 else float("inf")
+                mask = (delta.abs() >= lo) & (delta.abs() <= hi)
+                delta = torch.where(mask, delta, torch.zeros_like(delta))
+            masked_sds[i][k] = (base + delta).to(dtype=t.dtype)
+
+    merged, info = merge_ties(
+        masked_sds,
+        weights,
+        density=density,
+        base_sd=base_sd,
+        layer_indices=layer_indices,
+        anchor_idx=anchor_idx,
+        scale=scale,
+    )
+    info.update({"method": "breadcrumbs_ties", "beta": float(beta), "gamma": float(gamma)})
+    return merged, info
+
+
+def merge_slerp(
+    sft_sd: StateDict,
+    rl_sd: StateDict,
+    *,
+    t: float = 0.20,
+    dot_threshold: float = 0.9995,
+    layer_indices: frozenset[int] | None = None,
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    """Exact FP64 Spherical Linear Interpolation (SLERP) from ``sft`` (t=0) to ``rl`` (t=1)."""
+    if not (0.0 <= t <= 1.0 and math.isfinite(t)):
+        raise ValueError(f"t must be in [0, 1], got {t!r}")
+    keys = _validate_same_schema([sft_sd, rl_sd])
+    out: dict[str, torch.Tensor] = {}
+    lerp_fallbacks = 0
+    merged_keys = 0
+
+    for k in keys:
+        a, b = sft_sd[k], rl_sd[k]
+        if not a.is_floating_point() or not _in_layer_scope(k, layer_indices):
+            out[k] = a.clone()
+            continue
+        v0 = a.to(torch.float64)
+        v1 = b.to(torch.float64)
+        n0 = float(torch.linalg.norm(v0).item())
+        n1 = float(torch.linalg.norm(v1).item())
+        if n0 < 1e-12 or n1 < 1e-12:
+            res = (1.0 - t) * v0 + t * v1
+            lerp_fallbacks += 1
+        else:
+            u0 = v0 / n0
+            u1 = v1 / n1
+            dot = max(-1.0, min(1.0, float((u0 * u1).sum().item())))
+            if abs(dot) > dot_threshold:
+                res = (1.0 - t) * v0 + t * v1
+                lerp_fallbacks += 1
+            else:
+                omega = math.acos(dot)
+                sin_omega = math.sin(omega)
+                c0 = math.sin((1.0 - t) * omega) / sin_omega
+                c1 = math.sin(t * omega) / sin_omega
+                interp_norm = (1.0 - t) * n0 + t * n1
+                res = (c0 * u0 + c1 * u1) * interp_norm
+        out[k] = res.to(dtype=a.dtype)
+        merged_keys += 1
+
+    return out, {
+        "method": "slerp",
+        "t": float(t),
+        "merged_keys": merged_keys,
+        "lerp_fallbacks": lerp_fallbacks,
+    }
+
+
+def merge_layer_typed(
+    sft_sd: StateDict,
+    rl_sd: StateDict,
+    *,
+    rl_weights_by_type: Mapping[str, float] | None = None,
+    layer_alpha_overrides: Mapping[int, float] | None = None,
+    layer_indices: frozenset[int] | None = None,
+    use_ties_trim: bool = False,
+    ties_density: float = 0.50,
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    """Per-Layer / Layer-Type Differential Souping.
+
+    Applies independent RL blend alphas ``alpha(key)`` by semantic layer type
+    (``full_attn_q``, ``full_attn_k``, ``full_attn_v``, ``full_attn_o``,
+    ``moe_router``, ``moe_expert``, ``linear_attn``, ``mlp``, ``embed_head``),
+    optionally overridden by ``layer_alpha_overrides[layer_idx]`` and optionally
+    combined with TIES magnitude trimming on the RL delta ``rl - sft``.
+    """
+    keys = _validate_same_schema([sft_sd, rl_sd])
+    type_map = dict(DEFAULT_LAYER_TYPE_RL_WEIGHTS)
+    if rl_weights_by_type:
+        for k_type, val in rl_weights_by_type.items():
+            if k_type not in LAYER_TYPES:
+                raise ValueError(f"Unknown layer type {k_type!r}; expected one of {LAYER_TYPES}")
+            if not (0.0 <= float(val) <= 1.0 and math.isfinite(float(val))):
+                raise ValueError(f"RL weight for {k_type!r} must be in [0, 1], got {val!r}")
+            type_map[k_type] = float(val)
+
+    out: dict[str, torch.Tensor] = {}
+    counts_by_type: dict[str, int] = {}
+    alphas_used: dict[str, float] = {}
+
+    for k in keys:
+        a, b = sft_sd[k], rl_sd[k]
+        if not a.is_floating_point():
+            out[k] = a.clone()
+            continue
+        ltype = classify_tensor_key(k)
+        lidx = extract_layer_index(k)
+        counts_by_type[ltype] = counts_by_type.get(ltype, 0) + 1
+
+        if not _in_layer_scope(k, layer_indices):
+            alpha = 0.0
+        elif layer_alpha_overrides is not None and lidx is not None and lidx in layer_alpha_overrides:
+            alpha = float(layer_alpha_overrides[lidx])
+        else:
+            alpha = float(type_map.get(ltype, 0.0))
+
+        alphas_used[k] = alpha
+        if alpha == 0.0:
+            out[k] = a.clone()
+            continue
+        delta = b.to(torch.float64) - a.to(torch.float64)
+        if use_ties_trim:
+            delta = _trim_tensor(delta, ties_density)
+        out[k] = (a.to(torch.float64) + alpha * delta).to(dtype=a.dtype)
+
+    return out, {
+        "method": "layer_typed",
+        "rl_weights_by_type": type_map,
+        "use_ties_trim": bool(use_ties_trim),
+        "ties_density": float(ties_density) if use_ties_trim else None,
+        "counts_by_type": counts_by_type,
+        "scoped_layers": sorted(layer_indices) if layer_indices is not None else None,
+    }
+
+
+def merge_curvature_dwm_soup(
+    sft_sd: StateDict,
+    rl_sd: StateDict,
+    hessians: Mapping[str, torch.Tensor] | None = None,
+    *,
+    alpha: float = 0.25,
+    rho: float = 10.0,
+    layer_indices: frozenset[int] | None = None,
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    """Curvature-DWM-guided RL delta souping (built on ``dwm_curvature_lib.py`` #90).
+
+    For every 2-D matrix key ``[d_out, d_in]`` with a matching benign input
+    Hessian ``H [d_in, d_in]`` (or 1-D diagonal Fisher/second-moment proxy
+    ``h_diag [d_in]``), preconditions the RL delta ``dW = rl - sft`` by the
+    normalized inverse damped Hessian:
+
+        H_lambda = H + (rho * mean(diag(H))) * I
+        dW_curv  = dW @ (rho * mean(diag(H)) * H_lambda^{-1})
+
+    High-curvature benign input directions (e.g. Python syntax/reasoning) are
+    damped by ``rho / (lambda_i + rho)`` while near-zero benign curvature
+    directions pass through at weight ~1.0. Falls back to standard linear blend
+    for keys without a Hessian entry.
+    """
+    keys = _validate_same_schema([sft_sd, rl_sd])
+    out: dict[str, torch.Tensor] = {}
+    curvature_keys = 0
+    energy_ratios: list[float] = []
+
+    for k in keys:
+        a, b = sft_sd[k], rl_sd[k]
+        if not a.is_floating_point() or not _in_layer_scope(k, layer_indices):
+            out[k] = a.clone()
+            continue
+        delta = b.to(torch.float64) - a.to(torch.float64)
+        H = hessians.get(k) if hessians else None
+        if H is not None and delta.ndim == 2:
+            d_in = delta.shape[1]
+            if H.ndim == 1 and H.shape[0] == d_in:
+                h_vec = H.to(torch.float64).clamp(min=0.0)
+                damp = max(float(rho) * float(h_vec.mean().item()), 1e-8)
+                scale_vec = damp / (h_vec + damp)
+                d_curv = delta * scale_vec.unsqueeze(0)
+                e_before = float(((delta * delta) * h_vec.unsqueeze(0)).sum().item())
+                e_after = float(((d_curv * d_curv) * h_vec.unsqueeze(0)).sum().item())
+            elif H.ndim == 2 and H.shape == (d_in, d_in):
+                H64 = 0.5 * (H.to(torch.float64) + H.to(torch.float64).T)
+                damp = max(float(rho) * float(torch.diag(H64).mean().item()), 1e-8)
+                L = dwm.solve_damped_cholesky(H64, rho=rho)
+                # Solve H_lambda X = delta^T -> X = H_lambda^{-1} delta^T
+                X = torch.cholesky_solve(delta.T, L)
+                d_curv = (damp * X).T
+                e_before = float((delta * (delta @ H64)).sum().item())
+                e_after = float((d_curv * (d_curv @ H64)).sum().item())
+            else:
+                raise ValueError(f"{k}: Hessian shape {tuple(H.shape)} incompatible with delta {tuple(delta.shape)}")
+            energy_ratios.append(e_after / max(e_before, 1e-12))
+            curvature_keys += 1
+            out[k] = (a.to(torch.float64) + float(alpha) * d_curv).to(dtype=a.dtype)
+        else:
+            out[k] = (a.to(torch.float64) + float(alpha) * delta).to(dtype=a.dtype)
+
+    return out, {
+        "method": "curvature_dwm",
+        "alpha": float(alpha),
+        "rho": float(rho),
+        "curvature_keys": curvature_keys,
+        "mean_benign_energy_ratio": round(sum(energy_ratios) / len(energy_ratios), 5) if energy_ratios else 1.0,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Closed-form Frobenius-normalized SWUDI / ASWUDI spectral merging
+# (arXiv:2606.07289, clean-room implementation)
+# ---------------------------------------------------------------------------
+
+# Keys merged by averaging their task vectors instead of the 2-D spectral closed
+# form: embeddings, LM head, norms, biases and MoE routers.
+SWUDI_EXCLUDED_KEY_TOKENS: tuple[str, ...] = (
+    "embed_tokens",
+    "lm_head",
+    "norm",
+    "bias",
+    "moe_router",
+    "router",
+)
+
+_SWUDI_EIG_EPS = 1e-12
+
+
+def is_swudi_excluded(key: str) -> bool:
+    """True when ``key`` is excluded from the SWUDI/ASWUDI 2-D spectral solve."""
+    low = key.lower()
+    if any(tok in low for tok in SWUDI_EXCLUDED_KEY_TOKENS):
+        return True
+    return classify_tensor_key(key) == "moe_router"
+
+
+def swudi_kept_rank(eigvals: torch.Tensor, rank_ratio: float | None) -> int:
+    """Number of leading ``C`` eigen-directions the spectral filter keeps.
+
+    With ``rank_ratio=r`` this is ``ceil(r * d_in)``. With ``rank_ratio=None``
+    (ASWUDI) it is the participation-ratio rank of the singular values
+    ``sqrt(lambda_k)`` of the stacked normalized task vectors:
+    ``K = ceil((sum_k sqrt(lambda_k))^2 / sum_k lambda_k)``.
+    """
+    lam = torch.as_tensor(eigvals, dtype=torch.float64).clamp(min=0.0).flatten()
+    k = lam.numel()
+    if k == 0:
+        return 0
+    if rank_ratio is None:
+        total = float(lam.sum().item())
+        if total <= 0.0:
+            return 0
+        root_sum = float(lam.sqrt().sum().item())
+        keep = int(math.ceil(root_sum * root_sum / total))
+    else:
+        r = float(rank_ratio)
+        if not (0.0 < r <= 1.0):
+            raise ValueError(f"rank_ratio must be in (0, 1], got {rank_ratio!r}")
+        keep = int(math.ceil(r * k))
+    return max(0, min(k, keep))
+
+
+def swudi_spectral_filter(
+    eigvals: torch.Tensor,
+    *,
+    exp_time: float | None = 1300.0,
+    rank_ratio: float | None = 0.65,
+) -> torch.Tensor:
+    """Closed-form spectral filter ``h_k`` over descending ``C`` eigenvalues.
+
+    * **SWUDI** (``rank_ratio=r``, ``exp_time=t``):
+      ``h_k = 1[k <= ceil(r * d_in)] * (1 - exp(-t * lambda_k))``. The soft
+      factor is the WUDI gradient flow stopped at time ``t``.
+    * **ASWUDI** (``rank_ratio=None``): hard mask ``1[k <= K]`` with the
+      adaptive participation-ratio rank from :func:`swudi_kept_rank`.
+    * ``exp_time=None`` drops the soft factor, leaving the hard mask only.
+
+    ``eigvals`` must be sorted descending (as after ``torch.linalg.eigh``);
+    negative eigenvalues are clamped to zero.
+    """
+    lam = torch.as_tensor(eigvals, dtype=torch.float64).clamp(min=0.0).flatten()
+    k = lam.numel()
+    h = torch.zeros_like(lam)
+    if k == 0:
+        return h
+    keep = swudi_kept_rank(lam, rank_ratio)
+    if keep:
+        h[:keep] = 1.0
+    if exp_time is not None:
+        t = float(exp_time)
+        if not math.isfinite(t) or t < 0.0:
+            raise ValueError(f"exp_time must be finite and >= 0, got {exp_time!r}")
+        h = h * (1.0 - torch.exp(-t * lam))
+    return h
+
+
+def swudi_normal_equations(
+    task_vectors: Sequence[torch.Tensor],
+    *,
+    init_weights: Sequence[float] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Frobenius-normalized WUDI normal equations ``(C, D, tau_init)``.
+
+    For 2-D task vectors ``tau_i`` of shape ``[d_out, d_in]``::
+
+        C = sum_i tau_i^T tau_i / ||tau_i||_F^2      [d_in, d_in]
+        D = sum_i tau_i tau_i^T tau_i / ||tau_i||_F^2 [d_out, d_in]
+        tau_init = sum_i w_i tau_i                 sum_i w_i = 1, w_i >= 0
+
+    ``tau_init`` is a convex combination of the task vectors: the spectral
+    correction only ever interpolates inside their hull, so a collinear
+    same-domain set (sign_agreement ~= 1.0) can never inflate the merged
+    vector to ``n`` times a single adapter's magnitude. ``init_weights=None``
+    defaults to the uniform mean; an explicit sequence is renormalized to
+    sum 1 (e.g. ``[0.8, 0.2]`` to anchor at the chosen SFT/RL blend point).
+
+    The per-expert ``1 / ||tau_i||_F^2`` weighting makes ``C`` invariant to any
+    positive rescaling of an individual task vector (a heterogeneous adapter
+    norm spread leaves the normal matrix, and its condition number, unchanged).
+    All-zero task vectors contribute nothing.
+    """
+    mats = [t.to(torch.float64) for t in task_vectors]
+    if not mats:
+        raise ValueError("swudi requires at least one task vector")
+    ws = _normalize_weights(
+        init_weights if init_weights is not None else [1.0] * len(mats),
+        len(mats))
+    if mats[0].dim() != 2:
+        raise ValueError(f"swudi task vectors must be 2-D, got shape {tuple(mats[0].shape)}")
+    d_out, d_in = mats[0].shape
+    C = torch.zeros(d_in, d_in, dtype=torch.float64)
+    D = torch.zeros(d_out, d_in, dtype=torch.float64)
+    tau_init = torch.zeros(d_out, d_in, dtype=torch.float64)
+    for t, w in zip(mats, ws):
+        if t.dim() != 2 or t.shape != (d_out, d_in):
+            raise ValueError(
+                f"swudi task vector shape {tuple(t.shape)} does not match {tuple(mats[0].shape)}"
+            )
+        f2 = float((t * t).sum().item())
+        if f2 <= _SWUDI_EIG_EPS:
+            continue
+        tau_init = tau_init + w * t
+        vtv = t.T @ t
+        inv = 1.0 / f2
+        C = C + vtv * inv
+        D = D + (t @ vtv) * inv
+    return C, D, tau_init
+
+
+def swudi_solve_2d(
+    task_vectors: Sequence[torch.Tensor],
+    *,
+    exp_time: float | None = 1300.0,
+    rank_ratio: float | None = 0.65,
+    init_weights: Sequence[float] | None = None,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Closed-form Frobenius-normalized SWUDI/ASWUDI solution for one 2-D layer.
+
+    With ``C = Q diag(lambda) Q^T`` (descending eigenvalues) the merged task
+    vector is::
+
+        tau_m = tau_init + (D - tau_init C) Q diag(h_k / lambda_k) Q^T
+
+    where ``h_k`` is :func:`swudi_spectral_filter`. Null-space directions
+    (``lambda_k <= eps``) get zero gain, so the ``1 / lambda_k`` inversion is
+    never taken on an unsupported direction.
+    """
+    mats = [t.to(torch.float64) for t in task_vectors]
+    C, D, tau_init = swudi_normal_equations(mats, init_weights=init_weights)
+    d_out, d_in = mats[0].shape
+    if float(C.abs().max().item()) == 0.0:
+        return torch.zeros(d_out, d_in, dtype=torch.float64), {
+            "method": "swudi" if rank_ratio is not None else "aswudi",
+            "kept_rank": 0,
+            "d_in": d_in,
+            "d_out": d_out,
+            "eig_max": 0.0,
+            "filter_sum": 0.0,
+            "exp_time": None if exp_time is None else float(exp_time),
+            "rank_ratio": None if rank_ratio is None else float(rank_ratio),
+            "init_weights": _normalize_weights(
+                init_weights if init_weights is not None else [1.0] * len(mats),
+                len(mats)),
+        }
+    eigvals, eigvecs = torch.linalg.eigh(0.5 * (C + C.T))
+    order = torch.argsort(eigvals, descending=True)
+    lam = eigvals[order].clamp(min=0.0)
+    Q = eigvecs[:, order]
+    h = swudi_spectral_filter(lam, exp_time=exp_time, rank_ratio=rank_ratio)
+    gain = torch.where(lam > _SWUDI_EIG_EPS, h / lam.clamp(min=_SWUDI_EIG_EPS), torch.zeros_like(lam))
+    residual = D - tau_init @ C
+    merged = tau_init + ((residual @ Q) * gain) @ Q.T
+    info = {
+        "method": "swudi" if rank_ratio is not None else "aswudi",
+        "kept_rank": swudi_kept_rank(lam, rank_ratio),
+        "d_in": d_in,
+        "d_out": d_out,
+        "eig_max": float(lam[0].item()),
+        "filter_sum": float(h.sum().item()),
+        "exp_time": None if exp_time is None else float(exp_time),
+        "rank_ratio": None if rank_ratio is None else float(rank_ratio),
+        "init_weights": _normalize_weights(
+            init_weights if init_weights is not None else [1.0] * len(mats),
+            len(mats)),
+    }
+    return merged, info
+
+
+def merge_swudi(
+    state_dicts: Sequence[StateDict],
+    *,
+    exp_time: float | None = 1300.0,
+    rank_ratio: float | None = 0.65,
+    scaling_factor: float = 1.0,
+    base_sd: StateDict | None = None,
+    layer_indices: frozenset[int] | None = None,
+    anchor_idx: int = 0,
+    init_weights: Sequence[float] | None = None,
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    """Closed-form Frobenius-normalized SWUDI / ASWUDI spectral merging.
+
+    Clean-room implementation of arXiv:2606.07289. With ``base_sd`` given the
+    task vectors are ``sd[i] - base_sd`` and the merged vector is added back to
+    the base; with ``base_sd=None`` the inputs are task vectors already (the
+    exact LoRA delta space ``build_soup_candidate`` feeds in).
+
+    Per 2-D key the WUDI normal equation ``tau C = D`` is solved in closed form
+    with the spectral filter ``h_k`` (see :func:`swudi_spectral_filter`).
+    Embeddings / LM head / norms / biases / MoE routers (``is_swudi_excluded``),
+    non-2-D tensors and keys outside ``layer_indices`` are merged by averaging
+    their task vectors instead; non-floating tensors are copied from the anchor.
+
+    ``exp_time=None, rank_ratio=None`` selects ASWUDI (no soft filter, adaptive
+    participation-ratio rank per layer).
+    """
+    keys = _validate_same_schema(state_dicts)
+    method = "swudi" if rank_ratio is not None else "aswudi"
+    out: dict[str, torch.Tensor] = {}
+    spectral_keys = 0
+    averaged_keys = 0
+    kept_ranks: list[int] = []
+    for k in keys:
+        t_anchor = state_dicts[anchor_idx][k]
+        if not t_anchor.is_floating_point() or not _in_layer_scope(k, layer_indices):
+            out[k] = t_anchor.clone()
+            continue
+        base = (
+            base_sd[k].to(torch.float64)
+            if base_sd is not None
+            else torch.zeros((), dtype=torch.float64)
+        )
+        taus = [sd[k].to(torch.float64) - base for sd in state_dicts]
+        if t_anchor.dim() != 2 or is_swudi_excluded(k):
+            tau_avg = torch.stack(taus).mean(dim=0)
+            out[k] = (base + float(scaling_factor) * tau_avg).to(dtype=t_anchor.dtype)
+            averaged_keys += 1
+            continue
+        merged_tau, sinfo = swudi_solve_2d(
+            taus, exp_time=exp_time, rank_ratio=rank_ratio,
+            init_weights=init_weights)
+        out[k] = (base + float(scaling_factor) * merged_tau).to(dtype=t_anchor.dtype)
+        spectral_keys += 1
+        kept_ranks.append(int(sinfo["kept_rank"]))
+
+    return out, {
+        "method": method,
+        "exp_time": None if exp_time is None else float(exp_time),
+        "rank_ratio": None if rank_ratio is None else float(rank_ratio),
+        "scaling_factor": float(scaling_factor),
+        "spectral_keys": spectral_keys,
+        "averaged_keys": averaged_keys,
+        "mean_kept_rank": round(sum(kept_ranks) / len(kept_ranks), 3) if kept_ranks else 0.0,
+    }
+
+
+def merge_aswudi(
+    state_dicts: Sequence[StateDict],
+    *,
+    scaling_factor: float = 1.0,
+    base_sd: StateDict | None = None,
+    layer_indices: frozenset[int] | None = None,
+    anchor_idx: int = 0,
+    init_weights: Sequence[float] | None = None,
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    """ASWUDI: SWUDI with no soft filter and the adaptive participation-ratio rank."""
+    return merge_swudi(
+        state_dicts,
+        exp_time=None,
+        rank_ratio=None,
+        scaling_factor=scaling_factor,
+        base_sd=base_sd,
+        layer_indices=layer_indices,
+        anchor_idx=anchor_idx,
+        init_weights=init_weights,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Unified candidate builder (supports both PEFT LoRA and dense state dicts)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class SoupSpec:
+    """Declarative specification for one zero-training-cost soup candidate."""
+
+    name: str
+    method: str
+    params: dict[str, Any]
+
+
+def default_soup_grid(
+    *,
+    full_attn_only: bool = False,
+    has_hessians: bool = False,
+) -> list[SoupSpec]:
+    """Standard zero-cost soup grid for SelfForge post-RL sweeps."""
+    scope = sorted(QWEN4_FULL_ATTN_LAYERS) if full_attn_only else None
+    grid = [
+        SoupSpec("uniform_80_20", "linear", {"w_sft": 0.80, "layer_indices": scope}),
+        SoupSpec("uniform_90_10", "linear", {"w_sft": 0.90, "layer_indices": scope}),
+        SoupSpec("ties_80_20_d35", "ties", {"w_sft": 0.80, "density": 0.35, "layer_indices": scope}),
+        SoupSpec("dare_ties_80_20_p50_d40", "dare_ties", {
+            "w_sft": 0.80, "drop_rate": 0.50, "density": 0.40, "seed": 42, "layer_indices": scope,
+        }),
+        SoupSpec("breadcrumbs_a20_b20_g02", "breadcrumbs", {
+            "alpha": 0.20, "beta": 0.20, "gamma": 0.02, "layer_indices": scope,
+        }),
+        SoupSpec("slerp_t20", "slerp", {"t": 0.20, "layer_indices": scope}),
+        SoupSpec("swudi_r65_t1300", "swudi", {
+            "exp_time": 1300.0, "rank_ratio": 0.65, "layer_indices": scope,
+        }),
+        SoupSpec("aswudi_adaptive", "aswudi", {"layer_indices": scope}),
+        SoupSpec("layer_typed_attn_vo_heavy", "layer_typed", {
+            "rl_weights_by_type": {
+                "full_attn_q": 0.10, "full_attn_k": 0.05,
+                "full_attn_v": 0.30, "full_attn_o": 0.25,
+            },
+            "use_ties_trim": True,
+            "ties_density": 0.40,
+            "layer_indices": scope,
+        }),
+    ]
+    if has_hessians:
+        grid.append(SoupSpec("curvature_dwm_a25_rho10", "curvature_dwm", {
+            "alpha": 0.25, "rho": 10.0, "layer_indices": scope,
+        }))
+    return grid
+
+
+def ties_micro_sweep_grid(
+    *,
+    full_attn_only: bool = False,
+    breadcrumbs_beta: float = 0.20,
+    breadcrumbs_gamma: float = 0.02,
+) -> list[SoupSpec]:
+    """Ready-to-run TIES/Breadcrumbs-TIES micro-sweep around ties_80_20_d35.
+
+    12 TIES + 12 Breadcrumbs-TIES candidates on density
+    {0.20, 0.25, 0.30, 0.35} x sft_weight {0.85, 0.90, 0.92} — the neighbourhood
+    of the 99/110 CloudRift winner, targeting 100/110 with zero BPB
+    regression. Breadcrumbs-TIES keeps the winner's default beta/gamma trims.
+    """
+    scope = sorted(QWEN4_FULL_ATTN_LAYERS) if full_attn_only else None
+    grid: list[SoupSpec] = []
+    for w_sft in (0.85, 0.90, 0.92):
+        tag = f"{int(round(w_sft * 100))}_{int(round((1.0 - w_sft) * 100))}"
+        for density in (0.20, 0.25, 0.30, 0.35):
+            d = f"d{int(round(density * 100))}"
+            grid.append(SoupSpec(f"ties_{tag}_{d}", "ties", {
+                "w_sft": w_sft, "density": density, "layer_indices": scope,
+            }))
+            grid.append(SoupSpec(f"bties_{tag}_{d}", "breadcrumbs_ties", {
+                "w_sft": w_sft, "density": density,
+                "beta": breadcrumbs_beta, "gamma": breadcrumbs_gamma,
+                "layer_indices": scope,
+            }))
+    return grid
+
+
+def build_soup_candidate(
+    spec: SoupSpec,
+    sft_sd: StateDict,
+    rl_sd: StateDict,
+    *,
+    lora_alpha: float = 64.0,
+    target_rank: int | None = None,
+    hessians: Mapping[str, torch.Tensor] | None = None,
+    extra_rl_sds: Sequence[StateDict] | None = None,
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    """Build one soup candidate from SFT + RL (plus optional extra RL checkpoints).
+
+    Automatically detects PEFT LoRA state dicts and runs TIES / DARE-TIES /
+    Breadcrumbs / SLERP / Layer-Typed / Curvature-DWM in exact effective
+    ``Delta W = (alpha/r) B @ A`` space before SVD re-factorization back to
+    PEFT ``(lora_A, lora_B)``.
+    """
+    p = dict(spec.params)
+    raw_layers = p.get("layer_indices")
+    layer_scope = frozenset(raw_layers) if raw_layers is not None else None
+    lora_mode = is_lora_state_dict(sft_sd)
+
+    # Exact rank-concat fast path for 2-way linear LoRA when requested explicitly
+    if lora_mode and spec.method == "concat_lora" and not extra_rl_sds:
+        w_sft = float(p.get("w_sft", 0.80))
+        sd_out = concat_lora_soup(sft_sd, rl_sd, w_sft=w_sft)
+        return sd_out, {"name": spec.name, "method": "concat_lora", "w_sft": w_sft, "lora_mode": True}
+
+    if lora_mode:
+        d_sft, meta = lora_to_effective_deltas(sft_sd, lora_alpha=lora_alpha)
+        d_rl, _ = lora_to_effective_deltas(rl_sd, lora_alpha=lora_alpha)
+        d_extras = [lora_to_effective_deltas(e, lora_alpha=lora_alpha)[0] for e in (extra_rl_sds or [])]
+        work_sft, work_rl, work_extras = d_sft, d_rl, d_extras
+        in_rank = next(iter(meta.values()))["in_rank"]
+        out_rank = int(target_rank or in_rank)
+    else:
+        work_sft, work_rl, work_extras = sft_sd, rl_sd, list(extra_rl_sds or [])
+        meta = {}
+        out_rank = 0
+
+    all_sds = [work_sft, work_rl, *work_extras]
+    w_sft = float(p.get("w_sft", 0.80))
+    n_rl = 1 + len(work_extras)
+    weights = [w_sft] + [(1.0 - w_sft) / n_rl] * n_rl
+
+    if spec.method == "linear":
+        merged, info = merge_linear(all_sds, weights, layer_indices=layer_scope)
+    elif spec.method == "ties":
+        ties_base = None if lora_mode else work_sft
+        ties_scale = float(p.get("scale", 1.0 if lora_mode else (1.0 - w_sft)))
+        merged, info = merge_ties(
+            all_sds, weights,
+            density=float(p.get("density", 0.35)),
+            base_sd=ties_base,
+            layer_indices=layer_scope,
+            scale=ties_scale,
+        )
+    elif spec.method == "dare_ties":
+        dare_base = None if lora_mode else work_sft
+        dare_scale = float(p.get("scale", 1.0 if lora_mode else (1.0 - w_sft)))
+        merged, info = merge_dare_ties(
+            all_sds, weights,
+            drop_rate=float(p.get("drop_rate", 0.50)),
+            density=float(p.get("density", 0.40)),
+            base_sd=dare_base,
+            layer_indices=layer_scope,
+            seed=int(p.get("seed", 42)),
+            scale=dare_scale,
+        )
+    elif spec.method == "breadcrumbs":
+        merged, info = merge_breadcrumbs(
+            work_sft, work_rl,
+            alpha=float(p.get("alpha", 0.20)),
+            beta=float(p.get("beta", 0.20)),
+            gamma=float(p.get("gamma", 0.02)),
+            layer_indices=layer_scope,
+        )
+    elif spec.method == "breadcrumbs_ties":
+        bties_base = None if lora_mode else work_sft
+        bties_scale = float(p.get("scale", 1.0 if lora_mode else (1.0 - w_sft)))
+        merged, info = merge_breadcrumbs_ties(
+            all_sds, weights,
+            density=float(p.get("density", 0.35)),
+            beta=float(p.get("beta", 0.20)),
+            gamma=float(p.get("gamma", 0.02)),
+            base_sd=bties_base,
+            layer_indices=layer_scope,
+            scale=bties_scale,
+        )
+    elif spec.method == "slerp":
+        merged, info = merge_slerp(
+            work_sft, work_rl,
+            t=float(p.get("t", 0.20)),
+            layer_indices=layer_scope,
+        )
+    elif spec.method == "layer_typed":
+        merged, info = merge_layer_typed(
+            work_sft, work_rl,
+            rl_weights_by_type=p.get("rl_weights_by_type"),
+            layer_alpha_overrides=p.get("layer_alpha_overrides"),
+            layer_indices=layer_scope,
+            use_ties_trim=bool(p.get("use_ties_trim", False)),
+            ties_density=float(p.get("ties_density", 0.50)),
+        )
+    elif spec.method in ("swudi", "aswudi"):
+        # Dense weights have no pretrained base here: the SFT dict is the anchor
+        # (same convention as dense TIES). LoRA mode passes exact deltas.
+        swudi_base = None if lora_mode else work_sft
+        if spec.method == "aswudi":
+            swudi_exp, swudi_rank = None, None
+        else:
+            raw_exp = p.get("exp_time", 1300.0)
+            raw_rank = p.get("rank_ratio", 0.65)
+            swudi_exp = None if raw_exp is None else float(raw_exp)
+            swudi_rank = None if raw_rank is None else float(raw_rank)
+        merged, info = merge_swudi(
+            all_sds,
+            exp_time=swudi_exp,
+            rank_ratio=swudi_rank,
+            scaling_factor=float(p.get("scaling_factor", 1.0)),
+            base_sd=swudi_base,
+            layer_indices=layer_scope,
+            # Convex-weighted tau_init anchored at the spec's own SFT/RL
+            # blend point — never the raw sum that collapsed to 0/60.
+            init_weights=p.get("init_weights", weights),
+        )
+    elif spec.method == "curvature_dwm":
+        merged, info = merge_curvature_dwm_soup(
+            work_sft, work_rl, hessians=hessians,
+            alpha=float(p.get("alpha", 0.25)),
+            rho=float(p.get("rho", 10.0)),
+            layer_indices=layer_scope,
+        )
+    else:
+        raise ValueError(f"Unsupported soup method: {spec.method!r}")
+
+    info["name"] = spec.name
+    info["lora_mode"] = lora_mode
+    if lora_mode:
+        lora_out, svd_err = effective_deltas_to_lora(
+            merged, meta, target_rank=out_rank, lora_alpha=lora_alpha,
+        )
+        info["svd_max_fro_error_pct"] = max(svd_err.values()) if svd_err else 0.0
+        info["svd_mean_fro_error_pct"] = round(sum(svd_err.values()) / max(len(svd_err), 1), 5)
+        info["target_rank"] = out_rank
+        return lora_out, info
+
+    return merged, info
+
+
+# ---------------------------------------------------------------------------
+# Zero-Cost Adapter Soup Evaluator & Strict Zero-Regression Promotion Gate
+# ---------------------------------------------------------------------------
+
+DEFAULT_PRIMARY_METRIC = ("optbench_v4", "higher")
+DEFAULT_GUARD_METRICS: dict[str, str] = {
+    "python_bpb": "lower",
+    "coding_canary": "higher",
+}
+
+
+def _finite_metric(metrics: Mapping[str, Any], key: str, label: str) -> float:
+    if key not in metrics:
+        raise ValueError(f"{label} missing required metric {key!r}")
+    val = metrics[key]
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+        raise ValueError(f"{label} metric {key!r} is not finite: {val!r}")
+    return float(val)
+
+
+def evaluate_promotion_gate(
+    candidate_metrics: Mapping[str, Any],
+    incumbent_metrics: Mapping[str, Any],
+    *,
+    sft_metrics: Mapping[str, Any] | None = None,
+    primary_metric: tuple[str, str] = DEFAULT_PRIMARY_METRIC,
+    guard_metrics: Mapping[str, str] = DEFAULT_GUARD_METRICS,
+    min_primary_gain: float = 1e-9,
+) -> dict[str, Any]:
+    """Strict zero-regression promotion gate.
+
+    A soup candidate is eligible for promotion ONLY when:
+      1. It strictly beats ``incumbent_metrics`` on ``primary_metric`` by at
+         least ``min_primary_gain``.
+      2. It has ZERO regressions (strictly worse) against ``incumbent_metrics``
+         AND (when supplied) ``sft_metrics`` on every metric in ``guard_metrics``.
+      3. All compared metrics are finite numbers (fail-closed on NaN/inf/missing).
+    """
+    p_name, p_dir = primary_metric
+    c_prim = _finite_metric(candidate_metrics, p_name, "candidate")
+    i_prim = _finite_metric(incumbent_metrics, p_name, "incumbent")
+    gain = (c_prim - i_prim) if p_dir == "higher" else (i_prim - c_prim)
+    beats_primary = gain > min_primary_gain
+
+    regressions: list[dict[str, Any]] = []
+    for g_name, g_dir in guard_metrics.items():
+        c_val = _finite_metric(candidate_metrics, g_name, "candidate")
+        refs = [("incumbent", incumbent_metrics)]
+        if sft_metrics is not None and g_name in sft_metrics:
+            refs.append(("sft", sft_metrics))
+        for ref_name, ref_map in refs:
+            if g_name not in ref_map:
+                continue
+            r_val = _finite_metric(ref_map, g_name, ref_name)
+            worse = (c_val < r_val) if g_dir == "higher" else (c_val > r_val)
+            if worse:
+                regressions.append({
+                    "metric": g_name,
+                    "reference": ref_name,
+                    "candidate": c_val,
+                    "ref_value": r_val,
+                    "direction": g_dir,
+                })
+
+    eligible = beats_primary and not regressions
+    return {
+        "eligible": eligible,
+        "beats_primary": beats_primary,
+        "primary_metric": p_name,
+        "primary_gain": round(gain, 6),
+        "regressions": regressions,
+    }
+
+
+def evaluate_soup_sweep(
+    sft_sd: StateDict,
+    rl_sd: StateDict,
+    eval_fn: Callable[[str, dict[str, torch.Tensor]], Mapping[str, Any]],
+    incumbent_metrics: Mapping[str, Any],
+    *,
+    specs: Sequence[SoupSpec] | None = None,
+    sft_metrics: Mapping[str, Any] | None = None,
+    primary_metric: tuple[str, str] = DEFAULT_PRIMARY_METRIC,
+    guard_metrics: Mapping[str, str] = DEFAULT_GUARD_METRICS,
+    lora_alpha: float = 64.0,
+    target_rank: int | None = None,
+    hessians: Mapping[str, torch.Tensor] | None = None,
+    extra_rl_sds: Sequence[StateDict] | None = None,
+) -> dict[str, Any]:
+    """Run a zero-training-cost sweep over soup candidates and pick a winner if and only if strictly better."""
+    grid = list(specs) if specs is not None else default_soup_grid(has_hessians=bool(hessians))
+    p_name, p_dir = primary_metric
+    rows: list[dict[str, Any]] = []
+    best_row: dict[str, Any] | None = None
+    best_sd: dict[str, torch.Tensor] | None = None
+
+    for spec in grid:
+        cand_sd, build_info = build_soup_candidate(
+            spec, sft_sd, rl_sd,
+            lora_alpha=lora_alpha,
+            target_rank=target_rank,
+            hessians=hessians,
+            extra_rl_sds=extra_rl_sds,
+        )
+        metrics = dict(eval_fn(spec.name, cand_sd))
+        gate = evaluate_promotion_gate(
+            metrics, incumbent_metrics,
+            sft_metrics=sft_metrics,
+            primary_metric=primary_metric,
+            guard_metrics=guard_metrics,
+        )
+        row = {
+            "name": spec.name,
+            "method": spec.method,
+            "build": build_info,
+            "metrics": metrics,
+            "gate": gate,
+        }
+        rows.append(row)
+        if gate["eligible"]:
+            if best_row is None:
+                best_row, best_sd = row, cand_sd
+            else:
+                # Prefer highest primary gain, then lowest total_tokens_to_solve if reported
+                g_new = gate["primary_gain"]
+                g_old = best_row["gate"]["primary_gain"]
+                if g_new > g_old:
+                    best_row, best_sd = row, cand_sd
+                elif g_new == g_old:
+                    t_new = metrics.get("total_tokens_to_solve")
+                    t_old = best_row["metrics"].get("total_tokens_to_solve")
+                    if isinstance(t_new, (int, float)) and isinstance(t_old, (int, float)) and t_new < t_old:
+                        best_row, best_sd = row, cand_sd
+
+    decision = "PROMOTE" if best_row is not None else "HOLD"
+    return {
+        "schema": "adapter-soup-sweep/1",
+        "decision": decision,
+        "winner": best_row["name"] if best_row else None,
+        "winner_metrics": best_row["metrics"] if best_row else None,
+        "winner_state_dict": best_sd,
+        "primary_metric": {"name": p_name, "direction": p_dir},
+        "guard_metrics": dict(guard_metrics),
+        "incumbent_metrics": dict(incumbent_metrics),
+        "sft_metrics": dict(sft_metrics) if sft_metrics is not None else None,
+        "candidates": rows,
+    }
+
+
+def render_sweep_markdown(report: Mapping[str, Any]) -> str:
+    """Render a concise Markdown leaderboard for a soup sweep receipt."""
+    p_name = report["primary_metric"]["name"]
+    guards = list(report["guard_metrics"].keys())
+    cols = ["Candidate", "Method", p_name, *guards, "Tokens to Solve", "Verdict"]
+    lines = [
+        "# Zero-Cost Adapter Soup Sweep",
+        "",
+        f"Decision: **{report['decision']}**"
+        + (f" (winner: `{report['winner']}`)" if report.get("winner") else " (incumbent retained)"),
+        "",
+        "| " + " | ".join(cols) + " |",
+        "|" + "|".join(["---"] * len(cols)) + "|",
+    ]
+    for r in report["candidates"]:
+        m = r["metrics"]
+        g = r["gate"]
+        reg_metrics = list(dict.fromkeys(x["metric"] for x in g["regressions"]))
+        verdict = "ELIGIBLE" if g["eligible"] else (
+            "REGRESSED (" + ",".join(reg_metrics) + ")"
+            if reg_metrics else "NO_GAIN"
+        )
+        toks = m.get("total_tokens_to_solve", "—")
+        vals = [
+            f"`{r['name']}`",
+            r["method"],
+            str(m.get(p_name, "—")),
+            *[str(m.get(k, "—")) for k in guards],
+            str(toks),
+            verdict,
+        ]
+        lines.append("| " + " | ".join(vals) + " |")
+    lines.append("")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Safetensors / PEFT directory IO + CLI
+# ---------------------------------------------------------------------------
+
+def load_adapter_dir(adapter_dir: Path) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    from safetensors.torch import load_file
+
+    st_path = adapter_dir / "adapter_model.safetensors"
+    cfg_path = adapter_dir / "adapter_config.json"
+    if not st_path.is_file():
+        raise FileNotFoundError(f"Missing {st_path}")
+    sd = load_file(str(st_path))
+    cfg = json.loads(cfg_path.read_text()) if cfg_path.is_file() else {}
+    return sd, cfg
+
+
+def save_adapter_dir(
+    sd: Mapping[str, torch.Tensor],
+    out_dir: Path,
+    *,
+    template_dir: Path | None = None,
+    cfg_override: Mapping[str, Any] | None = None,
+) -> Path:
+    from safetensors.torch import save_file
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    save_file(dict(sd), str(out_dir / "adapter_model.safetensors"), metadata={"format": "pt"})
+    cfg: dict[str, Any] = {}
+    if template_dir is not None and (template_dir / "adapter_config.json").is_file():
+        cfg = json.loads((template_dir / "adapter_config.json").read_text())
+        for fname in ("researcher-reciprocity-license-1.0.txt", "train.jsonl.manifest.json"):
+            src = template_dir / fname
+            if src.is_file():
+                shutil.copy2(src, out_dir / fname)
+    if cfg_override:
+        cfg.update(cfg_override)
+    if cfg:
+        (out_dir / "adapter_config.json").write_text(json.dumps(cfg, indent=2) + "\n")
+    return out_dir
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Zero-Cost Adapter Soup Lab & Evaluator CLI")
+    ap.add_argument("--sft", type=Path, required=True, help="Stage-1 SFT adapter directory")
+    ap.add_argument("--rl", type=Path, required=True, help="Stage-2 RL adapter directory")
+    ap.add_argument("--extra-rl", type=Path, action="append", default=[],
+                    help="Optional extra RL checkpoints (e.g. rl-35, rl-70, rl-105) for multi-checkpoint TIES/DARE")
+    ap.add_argument("--out-dir", type=Path, required=True, help="Output directory for grid & sweep receipt")
+    ap.add_argument("--full-attn-only", action="store_true",
+                    help="Scope souping to Qwen4-35B-A3B 10 full-attention layers")
+    ap.add_argument("--grid", choices=["default", "ties-micro"], default="default",
+                    help="Candidate grid: default sweep, or the TIES/Breadcrumbs-TIES "
+                         "micro-sweep around ties_80_20_d35")
+    ap.add_argument("--build-grid-only", action="store_true",
+                    help="Build all candidate adapter dirs on CPU without running eval")
+    ap.add_argument("--incumbent-metrics", type=Path, help="JSON file of incumbent flagship metrics")
+    ap.add_argument("--sft-metrics", type=Path, help="Optional JSON file of Stage-1 SFT metrics")
+    ap.add_argument("--eval-cmd", type=str,
+                    help="Shell command template with {adapter_dir} and {name} returning metrics JSON on stdout")
+    ap.add_argument("--primary-metric", default="optbench_v4")
+    args = ap.parse_args(argv)
+
+    sft_sd, sft_cfg = load_adapter_dir(args.sft)
+    rl_sd, _ = load_adapter_dir(args.rl)
+    extra_sds = [load_adapter_dir(p)[0] for p in args.extra_rl]
+    lora_alpha = float(sft_cfg.get("lora_alpha", 64.0))
+    rank = int(sft_cfg.get("r", 32))
+
+    specs = (ties_micro_sweep_grid(full_attn_only=args.full_attn_only)
+             if args.grid == "ties-micro"
+             else default_soup_grid(full_attn_only=args.full_attn_only))
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.build_grid_only:
+        manifest = []
+        for spec in specs:
+            cand_sd, info = build_soup_candidate(
+                spec, sft_sd, rl_sd,
+                lora_alpha=lora_alpha, target_rank=rank, extra_rl_sds=extra_sds,
+            )
+            dest = save_adapter_dir(
+                cand_sd, args.out_dir / spec.name,
+                template_dir=args.sft,
+                cfg_override={"r": rank, "lora_alpha": int(lora_alpha)},
+            )
+            info["adapter_dir"] = str(dest)
+            manifest.append(info)
+        (args.out_dir / "sweep_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        print(json.dumps({"built": len(manifest), "out_dir": str(args.out_dir)}, indent=2))
+        return 0
+
+    if not args.incumbent_metrics or not args.eval_cmd:
+        ap.error("--incumbent-metrics and --eval-cmd are required unless --build-grid-only is set")
+
+    incumbent = json.loads(args.incumbent_metrics.read_text())
+    sft_m = json.loads(args.sft_metrics.read_text()) if args.sft_metrics else None
+
+    def _run_eval(name: str, cand_sd: dict[str, torch.Tensor]) -> Mapping[str, Any]:
+        dest = save_adapter_dir(
+            cand_sd, args.out_dir / "candidates" / name,
+            template_dir=args.sft,
+            cfg_override={"r": rank, "lora_alpha": int(lora_alpha)},
+        )
+        cmd = args.eval_cmd.format(adapter_dir=str(dest), name=name)
+        proc = subprocess.run(shlex.split(cmd), capture_output=True, text=True, check=True)
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    report = evaluate_soup_sweep(
+        sft_sd, rl_sd, _run_eval, incumbent,
+        specs=specs, sft_metrics=sft_m,
+        primary_metric=(args.primary_metric, "higher"),
+        lora_alpha=lora_alpha, target_rank=rank, extra_rl_sds=extra_sds,
+    )
+    winner_sd = report.pop("winner_state_dict")
+    if report["decision"] == "PROMOTE" and winner_sd is not None:
+        save_adapter_dir(
+            winner_sd, args.out_dir / "promoted_winner",
+            template_dir=args.sft,
+            cfg_override={"r": rank, "lora_alpha": int(lora_alpha)},
+        )
+    (args.out_dir / "sweep_receipt.json").write_text(json.dumps(report, indent=2) + "\n")
+    md = render_sweep_markdown(report)
+    (args.out_dir / "leaderboard.md").write_text(md)
+    print(md)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

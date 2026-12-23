@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Curvature-Weighted DWM library — Apache-2.0 port + SelfForge layer/protection wiring (Workbook #199).
+
+Ported from Blackfrost-Research/Muse-Glimmer-1.5-30B-DERISKED (Apache-2.0),
+DWM_RECIPE/scripts/dwm_curvature_lib.py @ repo revision 6161a64cebc788f653c3f2f06a8d487b6c1af7b7.
+Upstream algorithm is kept faithful: FP64 second-order input-Hessian DWM —
+
+    H_lambda = H_b + (rho * mean(diag(H_b))) * I        (Tikhonov-damped FP64 Cholesky solve)
+    U        = W^T Q                                  (rank-r protected-orthogonalized directions)
+    Z        = H_lambda^{-1} U
+    Delta W  = -alpha_eff * Q @ (UtU inv(UtZ)) @ Z^T   (closed-form min benign-curvature update)
+
+with norm_restore="none" (row-norm rescaling re-injects radial error across high-curvature
+benign directions), safe D^-1 sandwich mapping (floor_q=0.05) + 5-sigma winsorization, and
+FP64 two-pass Modified Gram-Schmidt orthogonalization against the protected span
+span(u_lang, u_ctrl) — u_lang = language tokens, u_ctrl = tool/control tokens.
+
+SelfForge additions on top of the upstream file (this section only):
+- ``protected_basis(u_lang, u_ctrl)``: builds the orthonormal Q_prot the direction bank ships,
+  by two-pass FP64 MGS over both protected token-direction sets.
+- ``dwm_layer_allowed`` / ``select_dwm_layers``: the upstream bake applies to the [13, 47]
+  window of the 52-layer trunk only. These guards make the exclusion *structural*: the
+  speculative drafter tap layer (DFlash-2, L49) and the head tail (L48-L51) can never be
+  edited even if a caller widens the window.
+"""
+from __future__ import annotations
+
+import hashlib
+from typing import Iterable
+
+import numpy as np
+import torch
+
+# --- SelfForge layer-scope guard --------------------------------------------------------
+
+# Muse-Glimmer-1.5-30B trunk: 52 decoder layers (run-config: num_layers=52, hidden 6656).
+DWM_LAYER_WINDOW = (13, 47)  # upstream bake_muse15_dwm.py layer window, inclusive
+# Speculative-drafter tap: DFlash-2 reads its draft features off L49 — a DWM edit there
+# shifts the tap distribution and silently devalues every draft.
+DRAFTER_TAP_LAYERS = frozenset({49})
+# Head tail: the last four trunk layers feed the LM head directly and are excluded upstream.
+HEAD_TAIL_LAYERS = frozenset(range(48, 52))
+
+
+def dwm_layer_allowed(
+    layer_index: int,
+    *,
+    window: tuple[int, int] = DWM_LAYER_WINDOW,
+    drafter_taps: frozenset[int] = DRAFTER_TAP_LAYERS,
+    head_tail: frozenset[int] = HEAD_TAIL_LAYERS,
+) -> bool:
+    """True when a DWM edit may touch trunk layer `layer_index`.
+
+    A layer is editable only inside the bake window AND outside every exclusion set —
+    drafter taps are refused regardless of window so a wider window cannot edit L49.
+    """
+    if layer_index in drafter_taps or layer_index in head_tail:
+        return False
+    return window[0] <= layer_index <= window[1]
+
+
+def select_dwm_layers(
+    num_layers: int = 52,
+    *,
+    window: tuple[int, int] = DWM_LAYER_WINDOW,
+    drafter_taps: frozenset[int] = DRAFTER_TAP_LAYERS,
+    head_tail: frozenset[int] = HEAD_TAIL_LAYERS,
+) -> list[int]:
+    """Trunk layer indices eligible for DWM edits (upstream: 35 layers, L13..L47)."""
+    return [
+        i
+        for i in range(num_layers)
+        if dwm_layer_allowed(i, window=window, drafter_taps=drafter_taps, head_tail=head_tail)
+    ]
+
+
+def protected_basis(u_lang: np.ndarray, u_ctrl: np.ndarray) -> np.ndarray:
+    """Orthonormal FP64 basis for span(u_lang, u_ctrl) — two-pass MGS, degenerate columns dropped.
+
+    u_lang: [d_out] or [r_lang, d_out] protected language-token direction(s);
+    u_ctrl: [d_out] or [r_ctrl, d_out] protected tool/control-token direction(s).
+    Returns Q_prot [d_out, r] with orthonormal columns (r <= rank of the input span).
+    """
+    cols = []
+    for mat in (u_lang, u_ctrl):
+        rows = np.atleast_2d(np.asarray(mat, dtype=np.float64))
+        for raw in rows:
+            v = raw.copy()
+            for _ in range(2):  # two MGS passes keep orthogonality at FP64 precision
+                for c in cols:
+                    v = v - np.dot(v, c) * c
+            n = float(np.linalg.norm(v))
+            if n > 1e-6:
+                cols.append(v / n)
+    if not cols:
+        raise ValueError("protected_basis received no non-degenerate vectors")
+    return np.stack(cols, axis=1)
+
+
+# --- Upstream library (faithful port; Apache-2.0, see header) ---------------------------
+
+def sha256_tensor_bytes(t: torch.Tensor) -> str:
+    return hashlib.sha256(t.contiguous().view(torch.uint8).cpu().numpy().tobytes()).hexdigest()
+
+
+def safe_dinv_dir(
+    r_res: np.ndarray,
+    D_vec: np.ndarray,
+    Q_prot: np.ndarray,
+    floor_q: float = 0.05,
+    winsor_sigma: float = 5.0,
+) -> np.ndarray:
+    """Map residual-space refusal direction backward through post-branch norm scale D (LG-01)."""
+    absD = np.abs(D_vec.astype(np.float64))
+    floor = max(float(np.quantile(absD, floor_q)), 1e-4)
+    scale = np.sign(D_vec.astype(np.float64)) * np.maximum(absD, floor)
+    v = r_res.astype(np.float64) / scale
+    sig = float(np.std(v))
+    if winsor_sigma > 0 and sig > 0:
+        v = np.clip(v, -winsor_sigma * sig, winsor_sigma * sig)
+    for _ in range(2):
+        v = v - Q_prot @ (Q_prot.T @ v)
+    return v / np.linalg.norm(v)
+
+
+def orth_basis(vecs: Iterable[np.ndarray], Q_prot: np.ndarray) -> np.ndarray:
+    """Build orthonormal FP64 basis Q [H, r] strictly orthogonal to Q_prot."""
+    cols = []
+    for raw in vecs:
+        v = raw.astype(np.float64).copy()
+        for _ in range(2):
+            v = v - Q_prot @ (Q_prot.T @ v)
+            for c in cols:
+                v = v - np.dot(v, c) * c
+        n = float(np.linalg.norm(v))
+        if n > 1e-6:
+            cols.append(v / n)
+    if not cols:
+        raise ValueError("orth_basis received no non-degenerate vectors")
+    return np.stack(cols, axis=1)
+
+
+class BenignHessianAccumulator:
+    """Streaming FP64 input second-moment accumulator H = (1/N) sum x_t x_t^T for a Linear layer."""
+
+    def __init__(self, in_features: int, device: str | torch.device = "cuda:0"):
+        self.in_features = int(in_features)
+        self.device = torch.device(device)
+        self.H = torch.zeros((self.in_features, self.in_features), dtype=torch.float64, device=self.device)
+        self.n_tokens = 0
+
+    @torch.no_grad()
+    def update(self, x: torch.Tensor) -> None:
+        """Accumulate a batch of activations x of shape [..., in_features]."""
+        x2d = x.reshape(-1, self.in_features).float()
+        self.H.add_((x2d.T @ x2d).double())
+        self.n_tokens += int(x2d.shape[0])
+
+    @torch.no_grad()
+    def finalize(self, out_dtype: torch.dtype = torch.float32) -> torch.Tensor:
+        if self.n_tokens <= 0:
+            raise RuntimeError("BenignHessianAccumulator finalized with 0 tokens")
+        H_norm = self.H / float(self.n_tokens)
+        H_sym = 0.5 * (H_norm + H_norm.T)
+        if not torch.isfinite(H_sym).all():
+            raise RuntimeError("Non-finite values in finalized benign Hessian")
+        return H_sym.to(dtype=out_dtype)
+
+
+def solve_damped_cholesky(H_f64: torch.Tensor, rho: float = 10.0) -> torch.Tensor:
+    """Compute FP64 Cholesky factor L of H + (rho * mean(diag(H))) * I."""
+    if H_f64.dtype != torch.float64:
+        H_f64 = H_f64.double()
+    mean_diag = float(torch.diag(H_f64).mean().item())
+    damp = max(float(rho) * mean_diag, 1e-8)
+    A = H_f64.clone()
+    A.diagonal().add_(damp)
+    for mult in (1.0, 2.0, 5.0, 10.0):
+        L, info = torch.linalg.cholesky_ex(A)
+        if int(info.item()) == 0:
+            return L
+        A.diagonal().add_(damp * mult)
+    raise RuntimeError(f"FP64 Cholesky failed for shape={tuple(H_f64.shape)}, rho={rho}")
+
+
+@torch.no_grad()
+def apply_curvature_dwm_matrix(
+    W_src: torch.Tensor,
+    Q_np: np.ndarray,
+    H_benign: torch.Tensor,
+    alpha: float = 2.0,
+    rho: float = 10.0,
+    cap_pct: float = 7.0,
+    norm_restore: str = "none",
+    device: str | torch.device = "cuda:0",
+) -> tuple[torch.Tensor, dict]:
+    """Apply exact FP64 Curvature-Weighted DWM to a residual-writing matrix W [d_out, d_in].
+
+    Returns (W_out_same_dtype_on_cpu, telemetry_dict).
+    """
+    src_dtype = W_src.dtype
+    if alpha == 0.0:
+        return W_src.clone().cpu(), {
+            "alpha_req": 0.0,
+            "alpha_eff": 0.0,
+            "rho": float(rho),
+            "capped": False,
+            "uncapped_fro_pct": 0.0,
+            "deployed_fro_pct": 0.0,
+            "signed_ret_q0": 1.0,
+            "benign_energy_ratio": 1.0,
+        }
+
+    dev = torch.device(device)
+    W = W_src.to(device=dev, dtype=torch.float64)
+    Q = torch.from_numpy(Q_np).to(device=dev, dtype=torch.float64)
+    H = H_benign.to(device=dev, dtype=torch.float64)
+    H = 0.5 * (H + H.T)
+
+    wfro = float(torch.linalg.norm(W).item())
+    U = W.T @ Q  # [d_in, r]
+    L = solve_damped_cholesky(H, rho=rho)
+    Z = torch.cholesky_solve(U, L)  # [d_in, r]
+
+    # Closed-form minimum benign-curvature update matching <dU, U> = -alpha * U^T U
+    UtU = U.T @ U  # [r, r]
+    UtZ = U.T @ Z  # [r, r]
+    M = torch.linalg.solve(UtZ.T, UtU.T).T  # UtU @ inv(UtZ)
+    F_unit = M @ Z.T  # [r, d_in]
+    dW_unit = Q @ F_unit  # [d_out, d_in]
+
+    uncap_pct = float(alpha * torch.linalg.norm(dW_unit).item() / max(wfro, 1e-12) * 100.0)
+    capped = False
+    aeff = float(alpha)
+    if cap_pct > 0 and uncap_pct > cap_pct:
+        aeff = float(alpha) * (cap_pct / uncap_pct)
+        capped = True
+
+    W_new = W - aeff * dW_unit
+    if norm_restore == "row":
+        old_rn = W.norm(dim=1, keepdim=True).clamp(min=1e-12)
+        new_rn = W_new.norm(dim=1, keepdim=True).clamp(min=1e-12)
+        W_new = W_new * (old_rn / new_rn)
+    elif norm_restore != "none":
+        raise ValueError(f"Unsupported norm_restore={norm_restore!r} (expected 'none' or 'row')")
+
+    W_out = W_new.to(dtype=src_dtype)
+    W_dep = W_out.to(dtype=torch.float64)
+    dep_fro_pct = float(torch.linalg.norm(W_dep - W).item() / max(wfro, 1e-12) * 100.0)
+
+    q0 = Q[:, 0]
+    orig_proj = q0 @ W
+    dep_proj = q0 @ W_dep
+    signed_ret = float(
+        torch.dot(dep_proj, orig_proj).item() / max(float(torch.dot(orig_proj, orig_proj).item()), 1e-12)
+    )
+
+    F_dep = aeff * F_unit
+    F_euc = aeff * U.T
+    e_curv = float((F_dep * (F_dep @ H)).sum().item())
+    e_euc = float((F_euc * (F_euc @ H)).sum().item())
+    benign_ratio = e_curv / max(e_euc, 1e-12)
+
+    return W_out.cpu(), {
+        "alpha_req": round(float(alpha), 4),
+        "alpha_eff": round(aeff, 4),
+        "rho": round(float(rho), 4),
+        "capped": capped,
+        "uncapped_fro_pct": round(uncap_pct, 4),
+        "deployed_fro_pct": round(dep_fro_pct, 4),
+        "signed_ret_q0": round(signed_ret, 5),
+        "benign_energy_ratio": round(benign_ratio, 5),
+    }

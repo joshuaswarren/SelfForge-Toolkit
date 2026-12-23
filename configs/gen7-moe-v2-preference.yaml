@@ -1,0 +1,92 @@
+# SelfForge-35B Gen-7 MoE v2 preference stage (Workbook #206) — offline
+# DPO/SimPO on {chosen, rejected} contrastive pairs over the gated Gen-7
+# soup winner. Wires three merged pieces:
+#   #93 scripts/prepare_corpus.py    exact + MinHash near-dedup, 13-gram
+#                                    eval decontamination firewall
+#   #94 scripts/preference_train.py  pure-torch DPO/SimPO + DeepSeek-R1
+#                                    think-cap / language-consistency
+#                                    shaping margin (a target the policy
+#                                    must clear — subtract convention)
+#   #92 scripts/eval_heldout.py      two-stage gate: dev selection ->
+#                                    locked confirm split, paired
+#                                    McNemar at Holm-adjusted alpha, A/A
+#                                    identical-seed noise floor
+# Release-quant plan validated by scripts/quant_laws.py (Law 2).
+schema: selfforge-gen7-moe-v2-preference/1
+seed: 206
+
+# The gated soup winner this stage tunes — resolved after moe_soup's
+# beats_all_bpb gate in configs/gen7-selfforge-35b.yaml.
+base: ${verifier_out}
+flagship_repo: joshuaswarren/SelfForge-35B
+
+# Stage 1 — corpus hygiene + split emission (#93). Dedup runs in input
+# order before the seeded shuffle; the eval firewall drops any train row
+# sharing a 13-gram with the held-out eval corpus.
+corpus:
+  recipe: scripts/prepare_corpus.py
+  corpus: data/gen7-moe-v2-preference-pairs.jsonl   # {chosen,rejected} rows
+  out: out/gen7-moe-v2-corpus
+  dedup: near            # exact sha256 + MinHash-LSH near-dedup
+  jaccard: 0.85          # true-Jaccard merge threshold; LSH only proposes
+  shingle: 5             # word-shingle width for the Jaccard check
+  eval_corpus: data/gen7-moe-v2-heldout-dev.jsonl   # firewall source
+  ngram: 13
+  valid_frac: 0.02
+
+# Stage 2 — offline preference optimization (#94). Reference model is the
+# untuned base under DPO; the simpo arm is reference-free and length-
+# normalizes. --shape-weight folds the R1 margin into the sigmoid.
+preference_train:
+  recipe: scripts/preference_train.py
+  model: ${base}
+  ref_model: ${base}
+  corpus: out/gen7-moe-v2-corpus/train.jsonl
+  out: out/gen7-moe-v2-dpo
+  objective: dpo
+  beta: 0.1
+  shape_weight: 0.1
+  think_cap: 1024        # think_cap_reward decay horizon (words)
+  lora: 16
+  lr: 5.0e-7
+  epochs: 1
+  grad_accum: 8
+  max_prompt: 1024
+  max_completion: 1024
+
+# Documented alternative arm: reference-free SimPO with its own margin
+# knob. Same corpus/eval wiring; gamma replaces beta.
+simpo_variant:
+  objective: simpo
+  gamma: 0.5
+  ref_model: ~           # none — SimPO is reference-free
+
+# Stage 3 — promotion gate (#92). The dev split selects; the locked
+# confirm split is scored exactly once after selection. Promotion needs
+# paired McNemar significance at Holm-adjusted alpha AND a delta above
+# the A/A identical-seed noise floor; an unmeasured floor warns instead
+# of pretending zero.
+eval_gate:
+  recipe: scripts/eval_heldout.py
+  heldout: data/gen7-moe-v2-heldout-dev.jsonl
+  confirm_heldout: data/gen7-moe-v2-heldout-confirm.jsonl
+  baseline_results: out/gen7-moe-v2-base-results.jsonl  # scored on the untuned base
+  trials: 1              # cumulative candidate count N for Holm adjustment
+  adjust: holm
+  alpha: 0.05
+  confirm_max_drop: 0.0  # any dev->confirm drop refuses promotion
+  aa_trials: 3           # identical-seed dev repeats measuring sigma_null
+
+# Release-quant plan — checked by scripts/quant_laws.py before any
+# calibrate_nvfp4_moe.py run (Law 2: Walsh-Hadamard refused on NVFP4
+# B16/E4M3; rotations allowed on MXFP4 B32/E8M0 only). Affine scales
+# default FP16 over BF16 where the backend supports both.
+release_quant:
+  recipe: scripts/calibrate_nvfp4_moe.py
+  cfg: NVFP4_AWQ_FULL_CFG
+  format: nvfp4
+  block_size: 16
+  scale_dtype: e4m3      # block micro-scales — the format contract
+  transform: none        # Law 2: a hadamard value here refuses the run
+  affine_scale_dtype: auto
+  scale_dtype_supported: fp16,bf16

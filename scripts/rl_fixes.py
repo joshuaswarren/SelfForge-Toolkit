@@ -165,3 +165,56 @@ def score_centering_loss(train_logp: torch.Tensor,
     logp_correction = (residual.detach() * train_head_logp).sum(dim=-1)
     logp_y = train_logp.gather(-1, sampled_token.long().unsqueeze(-1)).squeeze(-1)
     return -advantage.detach() * (logp_y - logp_correction)
+
+
+# ------------------------------------------------------ Turn-discounted RL
+# (WB #276 Pradheep credit assignment: gamma=0.9 + turn-aligned baseline)
+
+TURN_GAMMA = 0.9
+
+
+def turn_discounted_returns(turn_rewards, gamma: float = TURN_GAMMA) -> torch.Tensor:
+    """Backward discounted returns over the LAST dim (turns).
+
+    ``turn_rewards`` [..., T] carries one reward per turn of a multi-turn
+    rollout. Returns ``R_t = r_t + gamma * R_{t+1}`` — late turns collect
+    discounted credit for the turns that follow them, so a plan that pays
+    off at turn 3 still shows up at turn 1.
+    """
+    if not (0.0 < gamma <= 1.0):
+        raise ValueError(f"gamma must lie in (0, 1], got {gamma}")
+    r = torch.as_tensor(turn_rewards, dtype=torch.float32)
+    if r.dim() == 0 or r.shape[-1] == 0:
+        raise ValueError("turn_rewards must have a non-empty turn dim")
+    out = r.clone()
+    for t in range(r.shape[-1] - 2, -1, -1):
+        out[..., t] = r[..., t] + gamma * out[..., t + 1]
+    return out
+
+
+def turn_aligned_baseline(returns: torch.Tensor) -> torch.Tensor:
+    """Per-turn-position baseline: the mean discounted return AT turn t
+    across every rollout (all leading dims), broadcast back.
+
+    Turn-aligned, not rollout-aligned: a hard endgame turn does not get an
+    easier baseline just because the early turns scored well.
+    """
+    r = torch.as_tensor(returns, dtype=torch.float32)
+    if r.dim() < 2:
+        raise ValueError("baseline needs at least one rollout dim and a turn dim")
+    lead = tuple(range(r.dim() - 1))
+    return r.mean(dim=lead, keepdim=True)
+
+
+def turn_discounted_advantages(
+    turn_rewards, gamma: float = TURN_GAMMA
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Discounted-return advantages with the turn-aligned baseline removed.
+
+    ``turn_rewards`` [G, T] (or any [..., T]): returns ``(adv, returns)``
+    where ``adv[g, t] = R[g, t] - mean_g R[g, t]`` — each turn's credit is
+    relative to what OTHER rollouts achieved at the same turn index, the
+    correction for turn-position difficulty confounds.
+    """
+    ret = turn_discounted_returns(turn_rewards, gamma)
+    return ret - turn_aligned_baseline(ret), ret

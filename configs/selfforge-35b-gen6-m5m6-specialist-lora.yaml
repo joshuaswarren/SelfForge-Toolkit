@@ -1,0 +1,23 @@
+# SelfForge-35B Gen-6 Stage-1 -> M5/M6 Apple Silicon specialist LoRA
+# Base: joshuaswarren/SelfForge-35B-Gen6-Stage1 (narrow second pass)
+base_model: joshuaswarren/SelfForge-35B-Gen6-Stage1
+curated_pairs: data/applesilicon_m5m6_specialist_pairs.jsonl
+corpus_builder: scripts/applesilicon_specialist_corpus.py
+raw_corpus_builder: scripts/build_applesilicon_corpus.py
+seq_len: 4096
+epochs: 1
+lr: 5.0e-5
+lora_r: 32
+lora_alpha: 64
+lora_dropout: 0.05
+batch: 1
+grad_accum: 16
+optim: paged_adamw_8bit
+quant: nf4-double
+min_replay_frac: 0.30
+valid_frac: 0.08
+seed: 10815
+token_acc_cap: 0.95
+replay_drift: 0.25
+# Mac Studio M5 path: mlx-lm LoRA with mlx/train.jsonl from corpus --out
+train_mac_script: scripts/train_mac.sh

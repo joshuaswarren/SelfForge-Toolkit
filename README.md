@@ -461,6 +461,11 @@ licenses + provenance beside each tree):
   verified traces than outcome reward? Same three budgets, scored by solve rate
   on the OptBench-v5h and OptBench-Apple held-out tasks, with a shuffled-credit
   control. CPU toy only so far, no model result; see `docs/efficiency-lab.md`
+- `scripts/cascade_rl_gate.py`: preflight for SFT-then-RL cascades. Blocks on
+  prompts shared between SFT and RL, a missing anti-loop RLHF opening stage,
+  conflicting stage rewards, rows lost between corpus prep and the trainer, an
+  editable verifier, or reasoning text reaching a rubric grader; see
+  `docs/cascade-rl-gate.md`
 - `scripts/export_gguf.sh` — merged → Q4_K_M GGUF (gates included)
 - `tests/` — pytest suite covering DPG, GSQ-RCO quantization, whole-program
   speedup-coverage grading, ArtRL + RSI-Audit, DPG A/B eval, and GGUF

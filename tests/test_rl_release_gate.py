@@ -196,3 +196,48 @@ def test_cli_reports_trigger_without_evaluating(tmp_path, capsys):
     assert out["regressed"] is True
     assert out["would_soup"] is True
     assert out["failing_metrics"] == [["optbench_v4", 40.0, 39.0]]
+
+
+SFT = {"optbench_v4": 40.0, "python_bpb": 1.30, "optbench_v4_no_cot": 20.0}
+
+
+def test_gain_that_needs_visible_reasoning_is_a_regression():
+    rl = {"optbench_v4": 45.0, "python_bpb": 1.20, "optbench_v4_no_cot": 12.0}
+    decision = rg.decide_regression(SFT, rl)
+    assert decision.failing_metrics == (("optbench_v4_no_cot", 20.0, 12.0),)
+    assert not rg.decide_regression(SFT, {**rl, "optbench_v4_no_cot": 20.0}).regressed
+
+
+def test_no_cot_metric_cannot_be_reported_for_one_side_only():
+    rl = {"optbench_v4": 45.0, "python_bpb": 1.20}
+    for pair in ((SFT, rl), (rl, SFT)):
+        with pytest.raises(ValueError, match="missing required metric 'optbench_v4_no_cot'"):
+            rg.decide_regression(*pair)
+
+
+def test_require_no_cot_refuses_to_judge_without_it():
+    plain = {"optbench_v4": 40.0, "python_bpb": 1.30}
+    assert not rg.decide_regression(plain, plain).regressed
+    with pytest.raises(ValueError, match="optbench_v4_no_cot"):
+        rg.decide_regression(plain, plain, require_no_cot=True)
+
+
+def test_no_cot_regression_builds_the_soup():
+    calls = []
+    eval_fn = _eval_by_value({
+        0.0: SFT,
+        10.0: {"optbench_v4": 45.0, "python_bpb": 1.20, "optbench_v4_no_cot": 12.0},
+        2.0: {"optbench_v4": 42.0, "python_bpb": 1.25, "optbench_v4_no_cot": 21.0},
+    }, calls)
+    result = rg.auto_soup_on_regression(_sd(0.0), _sd(10.0), eval_fn, require_no_cot=True)
+    assert result.chosen == "soup"
+    assert calls == [0.0, 10.0, 2.0]
+
+
+def test_cli_no_cot_flags(capsys):
+    base = ["--optbench-v4-sft", "40", "--optbench-v4-rl", "45",
+            "--python-bpb-sft", "1.30", "--python-bpb-rl", "1.20"]
+    assert rg.main([*base, "--optbench-v4-no-cot-sft", "20", "--optbench-v4-no-cot-rl", "12"]) == 0
+    assert json.loads(capsys.readouterr().out)["regressed"] is True
+    with pytest.raises(ValueError, match="optbench_v4_no_cot"):
+        rg.main([*base, "--require-no-cot"])

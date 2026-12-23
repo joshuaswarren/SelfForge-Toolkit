@@ -70,6 +70,12 @@ METRIC_DIRECTIONS: dict[str, str] = {
 }
 REGRESSION_METRICS = tuple(METRIC_DIRECTIONS)
 
+# OptBench-v4 with thinking disabled (WB #315). RL that only wins while it
+# reasons out loud has regressed without it. BPB never uses CoT, so it has no
+# counterpart here.
+NO_COT_METRIC = "optbench_v4_no_cot"
+METRIC_DIRECTIONS[NO_COT_METRIC] = "higher"
+
 # Dual credit-assignment tracking (WB #276): pass@1 + pass@8 + advantage
 # entropy ride alongside the regression metrics in every evaluation.
 DUAL_TRACKING_METRICS = ("pass_at_1", "pass_at_8", "adv_entropy")
@@ -175,9 +181,10 @@ class ReleaseGateResult:
     tracking: dict[str, dict[str, float]] | None = None
 
 
-def _require_finite(metrics: Mapping[str, float], label: str) -> dict[str, float]:
+def _require_finite(metrics: Mapping[str, float], label: str,
+                    names: tuple[str, ...]) -> dict[str, float]:
     out: dict[str, float] = {}
-    for name in REGRESSION_METRICS:
+    for name in names:
         if name not in metrics:
             raise ValueError(f"{label} metrics missing required metric {name!r}")
         value = metrics[name]
@@ -188,17 +195,23 @@ def _require_finite(metrics: Mapping[str, float], label: str) -> dict[str, float
 
 
 def decide_regression(sft_metrics: Mapping[str, float],
-                      rl_metrics: Mapping[str, float]) -> RegressionDecision:
+                      rl_metrics: Mapping[str, float], *,
+                      require_no_cot: bool = False) -> RegressionDecision:
     """Pure regression decision: RL worse than SFT on any metric?
 
     A tie is not a regression. Non-finite or missing values fail closed
-    with ``ValueError`` rather than reading as a pass.
+    with ``ValueError`` rather than reading as a pass. ``NO_COT_METRIC`` is
+    compared when either side reports it, and must be there on both when
+    ``require_no_cot`` is set.
     """
-    sft = _require_finite(sft_metrics, "sft")
-    rl = _require_finite(rl_metrics, "rl")
+    names = REGRESSION_METRICS
+    if require_no_cot or NO_COT_METRIC in sft_metrics or NO_COT_METRIC in rl_metrics:
+        names += (NO_COT_METRIC,)
+    sft = _require_finite(sft_metrics, "sft", names)
+    rl = _require_finite(rl_metrics, "rl", names)
     compared: list[tuple[str, float, float, str]] = []
     failing: list[tuple[str, float, float]] = []
-    for name in REGRESSION_METRICS:
+    for name in names:
         direction = METRIC_DIRECTIONS[name]
         worse = rl[name] < sft[name] if direction == "higher" else rl[name] > sft[name]
         compared.append((name, sft[name], rl[name], direction))
@@ -221,7 +234,8 @@ def _tracking_from(evaluations: dict[str, dict[str, float]]) -> dict[str, dict[s
 
 def auto_soup_on_regression(sft_sd: StateDict, rl_sd: StateDict,
                             eval_fn: MetricsFn,
-                            w_sft: float = DEFAULT_W_SFT) -> ReleaseGateResult:
+                            w_sft: float = DEFAULT_W_SFT, *,
+                            require_no_cot: bool = False) -> ReleaseGateResult:
     """Evaluate SFT then RL; soup 0.80 SFT + 0.20 RL on any regression.
 
     Evaluation order is SFT, RL, then (only on regression) the soup —
@@ -232,7 +246,7 @@ def auto_soup_on_regression(sft_sd: StateDict, rl_sd: StateDict,
     """
     sft_metrics = dict(eval_fn(sft_sd))
     rl_metrics = dict(eval_fn(rl_sd))
-    decision = decide_regression(sft_metrics, rl_metrics)
+    decision = decide_regression(sft_metrics, rl_metrics, require_no_cot=require_no_cot)
     evaluations = {"sft": sft_metrics, "rl": rl_metrics}
     if not decision.regressed:
         return ReleaseGateResult(chosen="rl", regressed=False,
@@ -263,7 +277,8 @@ def run_release_gate(sft_path: str | Path, rl_path: str | Path,
                      eval_fn: MetricsFn,
                      soup_out: str | Path | None = None,
                      receipt_out: str | Path | None = None,
-                     w_sft: float = DEFAULT_W_SFT) -> ReleaseGateResult:
+                     w_sft: float = DEFAULT_W_SFT, *,
+                     require_no_cot: bool = False) -> ReleaseGateResult:
     """File-based release gate: load, decide, soup-and-evaluate, persist.
 
     Loads both checkpoints, runs :func:`auto_soup_on_regression` in the
@@ -274,7 +289,8 @@ def run_release_gate(sft_path: str | Path, rl_path: str | Path,
     """
     sft_sd = _load_state_dict(Path(sft_path))
     rl_sd = _load_state_dict(Path(rl_path))
-    result = auto_soup_on_regression(sft_sd, rl_sd, eval_fn, w_sft=w_sft)
+    result = auto_soup_on_regression(sft_sd, rl_sd, eval_fn, w_sft=w_sft,
+                                     require_no_cot=require_no_cot)
     if result.chosen == "soup":
         dest = Path(soup_out) if soup_out is not None else Path(str(rl_path) + "_soup.pt")
         _save_state_dict(result.soup_state_dict or {}, dest)
@@ -311,12 +327,19 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--optbench-v4-rl", type=float, required=True)
     ap.add_argument("--python-bpb-sft", type=float, required=True)
     ap.add_argument("--python-bpb-rl", type=float, required=True)
+    ap.add_argument("--optbench-v4-no-cot-sft", type=float)
+    ap.add_argument("--optbench-v4-no-cot-rl", type=float)
+    ap.add_argument("--require-no-cot", action="store_true",
+                    help="refuse to decide without the thinking-disabled scores")
     ap.add_argument("--w-sft", type=float, default=DEFAULT_W_SFT)
     a = ap.parse_args(argv)
 
-    decision = decide_regression(
-        {"optbench_v4": a.optbench_v4_sft, "python_bpb": a.python_bpb_sft},
-        {"optbench_v4": a.optbench_v4_rl, "python_bpb": a.python_bpb_rl})
+    sft = {"optbench_v4": a.optbench_v4_sft, "python_bpb": a.python_bpb_sft}
+    rl = {"optbench_v4": a.optbench_v4_rl, "python_bpb": a.python_bpb_rl}
+    for metrics, value in ((sft, a.optbench_v4_no_cot_sft), (rl, a.optbench_v4_no_cot_rl)):
+        if value is not None:
+            metrics[NO_COT_METRIC] = value
+    decision = decide_regression(sft, rl, require_no_cot=a.require_no_cot)
     print(json.dumps({
         "regressed": decision.regressed,
         "failing_metrics": [list(f) for f in decision.failing_metrics],

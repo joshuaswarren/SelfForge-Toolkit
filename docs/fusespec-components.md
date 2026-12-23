@@ -53,4 +53,9 @@ verifier's size in `resident_target_gib`, and a `memory_budget_gib` that holds i
 
 ## Tests
 
-`pytest tests/test_fusespec_components.py`
+- `pytest tests/test_fusespec_components.py`: the parts against the paper's equations.
+- `pytest tests/test_fusespec_wsp_stress.py`: training on toy problems with a known
+  answer, chained rounds, boundary shifts, half precision and slots without
+  supervision. It also checks that a draft trained before a WSP edit of its
+  verifier goes stale exactly where the edit changed an answer: retrain the draft
+  after an edit.

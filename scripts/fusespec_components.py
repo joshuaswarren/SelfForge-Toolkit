@@ -251,7 +251,9 @@ def two_round_loss(
     """``L_draft + L_bigram`` pooled over the valid tokens of both rounds.
 
     Each term is a position-weighted sum divided by its own count of valid tokens.
-    The bigram CE counts only tokens whose target is among the candidates.
+    The bigram CE counts only tokens whose target is among the candidates. Slots
+    without supervision are dropped before any arithmetic, so their logits may
+    hold anything.
     """
     if len(rounds) != ROUNDS:
         raise ValueError(f"FuseSpec trains on {ROUNDS} draft rounds, got {len(rounds)}")
@@ -270,28 +272,36 @@ def two_round_loss(
             decay_tau=decay_tau,
         ).to(r.draft_logits.device)
         supervised = (r.loss_mask > 0) & (weights > 0)
-        weights = weights * supervised
-        target_ids = r.target_ids.masked_fill(~supervised, 0)
-        valid += float(supervised.sum())
+        rows = supervised.flatten().nonzero().squeeze(1)
 
-        teacher = r.target_logits.detach().float()
-        log_q = r.draft_logits.float().log_softmax(-1)
+        def pick(x: torch.Tensor) -> torch.Tensor:
+            """The supervised rows; a view, not a copy, when that is all of them."""
+            x = x.flatten(0, 1)
+            return x if len(rows) == len(x) else x.index_select(0, rows)
+
+        weights = pick(weights.expand_as(supervised))
+        target_ids = pick(r.target_ids)[:, None]
+        valid += len(rows)
+
+        teacher = pick(r.target_logits).detach().float()
+        log_q = pick(r.draft_logits).float().log_softmax(-1)
         tv = total_variation(teacher.softmax(-1), log_q.exp())
-        ce = -log_q.gather(-1, target_ids[..., None]).squeeze(-1)
+        ce = -log_q.gather(-1, target_ids).squeeze(-1)
         sums["draft_tv"] = sums["draft_tv"] + (tv * weights).sum()
         sums["draft_ce"] = sums["draft_ce"] + (ce * weights).sum()
 
         if r.bigram_scores is not None:
             if r.candidate_ids is None:
                 raise ValueError("bigram_scores need candidate_ids")
-            log_r = r.bigram_scores.float().log_softmax(-1)
-            tv = total_variation(teacher.gather(-1, r.candidate_ids).softmax(-1), log_r.exp())
-            is_target = r.candidate_ids == target_ids[..., None]
-            in_top_k = is_target.any(-1) & supervised
-            ce = -(log_r * is_target).sum(-1)
-            hits += float(in_top_k.sum())
+            candidate_ids = pick(r.candidate_ids)
+            log_r = pick(r.bigram_scores).float().log_softmax(-1)
+            tv = total_variation(teacher.gather(-1, candidate_ids).softmax(-1), log_r.exp())
+            is_target = candidate_ids == target_ids
+            # not log_r * is_target: a banned candidate scores -inf, and -inf * 0 is nan
+            ce = -log_r.masked_fill(~is_target, 0.0).sum(-1)
+            hits += float(is_target.any(-1).sum())
             sums["bigram_tv"] = sums["bigram_tv"] + (tv * weights).sum()
-            sums["bigram_ce"] = sums["bigram_ce"] + (ce * weights * in_top_k).sum()
+            sums["bigram_ce"] = sums["bigram_ce"] + (ce * weights).sum()
 
     counts = {"draft_tv": valid, "draft_ce": valid, "bigram_tv": valid, "bigram_ce": hits}
     terms = {k: sums[k] / max(counts[k], 1.0) for k in sums}

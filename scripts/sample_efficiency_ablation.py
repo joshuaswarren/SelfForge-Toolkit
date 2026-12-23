@@ -17,9 +17,10 @@ Credit is then centred and scaled to unit size over the cell, the same way for
 every arm, so no arm wins by taking larger steps. Localization does use more
 verifier verdicts per trace; ``verdicts_used`` reports that cost.
 
-A real pool is ``optbench_apple_eval.py --turns N --trace-out`` JSONL, N > 1. A
-step is one attempt and its verdict is already in the file. A pool of only
-single-attempt traces is refused: both signals are then the same number.
+A real pool is the RSI-3 runner's ``all-attempts-*.jsonl`` or the output of
+``optbench_apple_eval.py --turns N --trace-out``. A step is one attempt and its
+verdict is already in the file. First-try solves are fine, but a pool with no
+retries at all is refused: both signals are then the same number.
 
 Usage:
     python3 scripts/sample_efficiency_ablation.py --synthetic      # CPU toy, seconds
@@ -128,22 +129,65 @@ def _trace(row: Mapping[str, Any], heldout_texts: set[str]) -> Trace:
     )
 
 
+def _rsi_episode(attempts: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    """One RSI-3 episode as a ``--trace-out`` row, or None if it would mislead training."""
+    messages = [{"role": "user", "content": attempts[0]["prompt"]}]
+    for turn, attempt in enumerate(attempts, 1):
+        reason = attempt["reason"] or ""
+        if (
+            attempt["turn"] != turn
+            or not attempt["source"]  # a reply without code is not kept in the log
+            or "cudaGetDeviceCount" in reason  # the verifier lost its GPU; not the model's error
+            or reason.startswith("speedup")  # its feedback quoted timings the log does not keep
+        ):
+            return None
+        messages += [
+            {"role": "assistant", "content": attempt["source"]},
+            # Same text as the runner's feedback_msg (bestofn_miner.py).
+            {"role": "user", "content": f"Verification failed: {reason}. Rewrite forward() completely to fix it — "
+                                        "output ONLY the function, no explanation, no markdown fences."},
+        ]
+    return {
+        "task_id": attempts[0]["task_id"],
+        "trace": {
+            "prompt_messages": messages[:-2],
+            "turns_detail": [{"response": a["source"], "verdict": a["verdict"]} for a in attempts],
+            "solved": attempts[-1]["verdict"] == "pass",
+        },
+    }
+
+
+def _rsi_episodes(log: Sequence[Mapping[str, Any]]) -> list[dict[str, Any] | None]:
+    """The log has one row per attempt and reuses (task, sample) every epoch."""
+    episodes: list[list[Mapping[str, Any]]] = []
+    current: dict[tuple[str, int], list[Mapping[str, Any]]] = {}
+    for attempt in sorted(log, key=lambda a: a["ts"]):
+        key = (attempt["task_id"], attempt["sample"])
+        if attempt["turn"] == 1 or key not in current:
+            current[key] = []
+            episodes.append(current[key])
+        current[key].append(attempt)
+    return [_rsi_episode(attempts) for attempts in episodes]
+
+
 def load_pool(path: str | Path) -> list[Trace]:
-    """Training traces from ``optbench_apple_eval.py --trace-out`` JSONL."""
+    """Distinct training traces from an RSI-3 attempt log or ``--trace-out`` JSONL."""
     heldout_texts = {_flat(text) for _, t in _heldout() for text in (t.spec, t.ref_impl)}
     pool: dict[str, Trace] = {}
-    for number, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
-        if not line.strip():
-            continue
-        try:
-            trace = _trace(json.loads(line), heldout_texts)
-        except (KeyError, TypeError) as exc:
-            raise ValueError(f"{path}:{number}: not a --trace-out row with a trace ({exc!r})") from exc
-        except ValueError as exc:
-            raise ValueError(f"{path}:{number}: {exc}") from exc
-        if trace.trace_id in pool:
-            raise ValueError(f"{path}:{number}: duplicate trace; it would waste budget")
-        pool[trace.trace_id] = trace
+    try:
+        rows = [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines() if line.strip()]
+        if rows and "turn" in rows[0]:
+            rows = _rsi_episodes(rows)
+        usable = [_trace(row, heldout_texts) for row in rows if row is not None]
+    except (KeyError, TypeError) as exc:
+        raise ValueError(f"{path}: neither an RSI-3 attempt log nor --trace-out rows with a trace ({exc!r})") from exc
+    for trace in usable:
+        pool.setdefault(trace.trace_id, trace)
+    print(
+        f"{path}: kept {len(pool)} of {len(rows)} traces "
+        f"({len(usable) - len(pool)} duplicate, {len(rows) - len(usable)} unusable)",
+        file=sys.stderr,
+    )
     return list(pool.values())
 
 
@@ -341,19 +385,20 @@ class ToyPolicy:
         return all(max(range(ACTIONS), key=self.logits[k].__getitem__) == _RIGHT[k] for k in kinds)
 
 
-def run_synthetic(seeds: Sequence[int]) -> dict[str, Any]:
+def run_synthetic(seeds: Sequence[int], budgets: Sequence[int] = BUDGETS) -> dict[str, Any]:
     holdout = synthetic_holdout()
     return run_ablation(
-        synthetic_pool(max(BUDGETS), seed=0),
+        synthetic_pool(max(budgets), seed=0),
         ToyPolicy,
         lambda policy: {task: policy.solve(task) for task in holdout},
         holdout=holdout,
+        budgets=budgets,
         seeds=seeds,
         source="synthetic",
     )
 
 
-def describe_pool(pool: Sequence[Trace]) -> dict[str, Any]:
+def describe_pool(pool: Sequence[Trace], budgets: Sequence[int] = BUDGETS) -> dict[str, Any]:
     """Can this pool fill the budgets and tell the arms apart? Trains nothing."""
     return {
         "schema": SCHEMA,
@@ -366,7 +411,7 @@ def describe_pool(pool: Sequence[Trace]) -> dict[str, Any]:
                 "steps": sum(len(t.steps) for t in traces),
                 "steps_credited_differently": credited_differently(traces),
             }
-            for budget, traces in nested_plan(pool, BUDGETS, 0).items()
+            for budget, traces in nested_plan(pool, budgets, 0).items()
         ],
     }
 
@@ -377,10 +422,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     mode.add_argument("--synthetic", action="store_true", help="run the CPU toy end to end")
     mode.add_argument("--pool", type=Path, help="check a real trace pool; trains nothing")
     parser.add_argument("--seeds", type=int, default=9, help="number of seeds for --synthetic (odd)")
+    parser.add_argument("--budgets", type=int, nargs="+", default=BUDGETS, help="trace budgets")
     parser.add_argument("--output", type=Path, help="also write the JSON report here")
     args = parser.parse_args(argv)
     try:
-        report = run_synthetic(range(args.seeds)) if args.synthetic else describe_pool(load_pool(args.pool))
+        if args.synthetic:
+            report = run_synthetic(range(args.seeds), args.budgets)
+        else:
+            report = describe_pool(load_pool(args.pool), args.budgets)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     rendered = json.dumps(report, indent=2, allow_nan=False) + "\n"

@@ -49,10 +49,10 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import math
 import sys
-import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -65,6 +65,7 @@ from kahan_bf16_adamw import KahanBF16AdamW  # noqa: E402
 SCHEMA = "selfforge-role-lora-team/1"
 ROLES = ("planner", "coder", "reviewer", "verifier")
 SWAP_ENDPOINT = "/lora-adapters"
+HTTP_ERRORS = (OSError, ValueError, http.client.HTTPException)  # refused, timed out, cut short, not JSON
 
 ROLE_OPENINGS = {
     "planner": "You are the planner of an agent team. Decompose the task, set interfaces, sequence the work.",
@@ -180,14 +181,15 @@ def build_datasets(rows: list[dict], out: Path, mapping: dict[str, str] | None =
     """
     if out.exists():
         raise Refused(f"{out} exists already")
-    slices = slice_roles(rows, mapping)
+    # Render first: a row that cannot be rendered must not leave half a dataset behind.
+    views = {role: [build_messages(role, row) for row in part]
+             for role, part in slice_roles(rows, mapping).items()}
     sft = out / "sft"
     sft.mkdir(parents=True)
     corpus_digest = _digest(rows)
     counts: dict[str, int] = {}
     generalist: list[dict] = []
-    for role in ROLES:
-        rendered = [build_messages(role, row) for row in slices[role]]
+    for role, rendered in views.items():
         generalist.extend(rendered)
         counts[role] = len(rendered)
         (sft / f"role-{role}.jsonl").write_text(
@@ -325,27 +327,34 @@ class AdapterHost:
     def __init__(self, wrapped: list[LoRALinear]):
         self.wrapped = wrapped
         self.current: str | None = None
+        self._source: Path | None = None
 
     def attach(self, role: str, adapter_dir: Path) -> None:
-        if role == self.current:
+        if role == self.current and adapter_dir == self._source:
             return  # already attached; a redundant swap is not performed
         try:
+            from safetensors import SafetensorError
             from safetensors.torch import load_file
+        except ImportError as exc:  # pragma: no cover - environment guard
+            raise Refused("safetensors is required to load adapters") from exc
+        try:
             tensors = load_file(str(adapter_dir / "adapter_model.safetensors"))
-        except (ImportError, FileNotFoundError, OSError) as exc:
+        except (SafetensorError, OSError) as exc:
             raise Refused(f"cannot load adapter {adapter_dir}: {exc}") from exc
-        if len(tensors) // 2 != len(self.wrapped):
-            raise Refused(f"adapter {adapter_dir} has {len(tensors) // 2} layers, host has {len(self.wrapped)}")
+        if len(tensors) != 2 * len(self.wrapped):
+            raise Refused(f"adapter {adapter_dir} has {len(tensors) / 2:g} layers, host has {len(self.wrapped)}")
+        # Check every layer before changing one: a refused adapter must not stay half attached.
+        for index, wrapper in enumerate(self.wrapped):
+            for name, target in ((f"A.{index}", wrapper.A), (f"B.{index}", wrapper.B)):
+                if name not in tensors or tensors[name].shape != target.shape:
+                    raise Refused(f"adapter {adapter_dir} layer {index} does not match the wrapped base")
         self.detach()
         with torch.no_grad():
             for index, wrapper in enumerate(self.wrapped):
-                a, b = tensors[f"A.{index}"], tensors[f"B.{index}"]
-                if a.shape != wrapper.A.shape or b.shape != wrapper.B.shape:
-                    raise Refused(f"adapter {adapter_dir} layer {index} does not match the wrapped base")
-                wrapper.A.copy_(a)
-                wrapper.B.copy_(b)
+                wrapper.A.copy_(tensors[f"A.{index}"])
+                wrapper.B.copy_(tensors[f"B.{index}"])
                 wrapper.enabled = True
-        self.current = role
+        self.current, self._source = role, adapter_dir
 
     def detach(self) -> None:
         if self.current is None:
@@ -365,6 +374,7 @@ class EndpointSwapper:
         self.endpoint = endpoint.rstrip("/")
         self.timeout = timeout
         self.current: str | None = None
+        self._known = False  # a new server starts with every adapter on, and a lost reply may still have swapped
 
     def _call(self, method: str, payload: list | None = None) -> dict | list:
         request = urllib.request.Request(
@@ -374,24 +384,28 @@ class EndpointSwapper:
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 body = json.loads(response.read() or b"{}")
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+        except HTTP_ERRORS as exc:
             raise Refused(f"swap {method} to {self.endpoint}{SWAP_ENDPOINT} failed: {exc}") from exc
         if isinstance(body, dict) and str(body.get("success", True)).lower() == "false":
             raise Refused(f"server refused the swap: {body}")
         return body
 
     def _adapter_id(self, name: str) -> int:
-        ids = [entry["id"] for entry in self._call("GET") if Path(entry["path"]).stem == name]
+        try:
+            ids = [entry["id"] for entry in self._call("GET") if Path(entry["path"]).stem == name]
+        except (KeyError, TypeError) as exc:
+            raise Refused(f"{self.endpoint}{SWAP_ENDPOINT} sent no usable adapter list: {exc!r}") from exc
         if len(ids) != 1:
             raise Refused(f"server has {len(ids)} adapters named {name!r}, need exactly one")
         return ids[0]
 
     def attach(self, role: str, adapter_name: str | None) -> None:
-        if adapter_name == self.current:
+        if self._known and adapter_name == self.current:
             return
+        self.current, self._known = None, False
         self._call("POST", [] if adapter_name is None else
                    [{"id": self._adapter_id(adapter_name), "scale": 1.0}])
-        self.current = adapter_name
+        self.current, self._known = adapter_name, True
 
 
 def run_team(endpoint: str, adapters: dict[str, str], rows: list[dict],
@@ -411,10 +425,12 @@ def run_team(endpoint: str, adapters: dict[str, str], rows: list[dict],
     missing = [role for role in ROLES if role not in adapters]
     if missing:
         raise Refused(f"no adapter registered for role(s): {', '.join(missing)}")
+    if not rows:
+        raise Refused("no rows to evaluate")
+    roles = [role_for_row(row, mapping) for row in rows]  # refuse a bad mapping before the first dispatch
     swapper = EndpointSwapper(endpoint, timeout=timeout)
     ledger, swaps = [], 0
-    for row in rows:
-        role = role_for_row(row, mapping)
+    for row, role in zip(rows, roles, strict=True):
         want = adapters["generalist" if generalist is not None else role]
         swapped = want != swapper.current
         if swapped:
@@ -430,15 +446,33 @@ def run_team(endpoint: str, adapters: dict[str, str], rows: list[dict],
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 answer = json.loads(response.read())
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+        except HTTP_ERRORS as exc:
             raise Refused(f"completion for {row.get('task_id')!r} failed: {exc}") from exc
+        try:
+            text = answer["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError):
+            text = None
+        if not isinstance(text, str):  # an error body is not an empty answer
+            raise Refused(f"completion for {row.get('task_id')!r} has no text: {str(answer)[:200]}")
         ledger.append({"task_id": row.get("task_id"), "role": role, "adapter": want,
-                       "swapped": swapped, "text": (answer.get("choices") or [{}])[0].get("message", {}).get("content", "")})
+                       "swapped": swapped, "text": text})
     return {"schema": SCHEMA, "kind": "team-run", "rows": ledger, "swaps": swaps,
             "endpoint": endpoint, "adapters": {**adapters}}
 
 
 # -------------------------------------------------------------------- cli --
+def _adapter_specs(specs: list[str], allowed: tuple[str, ...]) -> dict[str, str]:
+    adapters: dict[str, str] = {}
+    for spec in specs:
+        role, _, name = spec.partition("=")
+        if role not in allowed or not name:
+            raise Refused(f"adapter {spec!r} is not role=NAME with a role from {', '.join(allowed)}")
+        if role in adapters:
+            raise Refused(f"adapter role {role!r} is given twice")
+        adapters[role] = name
+    return adapters
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -469,24 +503,18 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(json.loads((out / "manifest.json").read_text())))
         elif args.command == "swap-check":
             swapper = EndpointSwapper(args.endpoint)
-            for spec in args.adapters:
-                role, name = spec.split("=", 1)
-                if role not in ROLES:
-                    raise Refused(f"unknown role {role!r}")
+            adapters = _adapter_specs(args.adapters, ROLES)
+            for role, name in adapters.items():
                 swapper.attach(role, name)
                 swapper.attach(role, None)
-                swapper.current = None
-            print(json.dumps({"checked": [s.split("=", 1)[0] for s in args.adapters]}))
+            print(json.dumps({"checked": list(adapters)}))
         elif args.command == "run":
+            if args.out.exists():  # before the run, not after it
+                raise Refused(f"{args.out} exists already")
             rows = _read_jsonl(args.rows)
-            adapters = dict(spec.split("=", 1) for spec in args.adapters)
-            for role in adapters:
-                if role not in ROLES and role != "generalist":
-                    raise Refused(f"unknown adapter role {role!r}")
+            adapters = _adapter_specs(args.adapters, (*ROLES, "generalist"))
             mapping = json.loads(args.map.read_text()) if args.map else None
             result = run_team(args.endpoint, adapters, rows, mapping, generalist=args.generalist)
-            if args.out.exists():
-                raise Refused(f"{args.out} exists already")
             args.out.parent.mkdir(parents=True, exist_ok=True)
             args.out.write_text(json.dumps(result, indent=1) + "\n")
             print(json.dumps({"rows": len(result["rows"]), "swaps": result["swaps"], "out": str(args.out)}))

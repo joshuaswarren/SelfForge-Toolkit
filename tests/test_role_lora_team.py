@@ -58,8 +58,7 @@ class StubHandler(BaseHTTPRequestHandler):
         if self.path != "/lora-adapters":
             self.send_error(404)
             return
-        self._reply([{"id": index, "path": f"/loras/{index}/{name}.gguf", "scale": 0.0}
-                     for index, name in enumerate(ADAPTERS)])
+        self._reply(self.server.listing)
 
     def do_POST(self):  # noqa: N802 - stdlib naming
         length = int(self.headers.get("Content-Length", 0))
@@ -71,17 +70,19 @@ class StubHandler(BaseHTTPRequestHandler):
             if "boom" in active:
                 self.send_error(500)
                 return
+            self.server.active = active
             self._reply({"success": "nope" not in active})
         elif self.path == "/v1/chat/completions":
             log.append(("chat", body))
-            self._reply({"choices": [{"message": {"content": "stub-answer"}}]})
+            self._reply(self.server.answer)
         else:
             self.send_error(404)
 
     def _reply(self, answer):
         payload = json.dumps(answer).encode()
         self.send_response(200)
-        self.send_header("Content-Length", str(len(payload)))
+        cut = self.command == "POST" and self.path == self.server.cut_reply_to
+        self.send_header("Content-Length", str(len(payload) + cut))  # one byte too many: the reply is cut short
         self.end_headers()
         self.wfile.write(payload)
 
@@ -90,12 +91,22 @@ class StubHandler(BaseHTTPRequestHandler):
 
 
 @pytest.fixture()
-def stub_url():
+def stub():
     server = HTTPServer(("127.0.0.1", 0), StubHandler)
-    server.log = []
+    server.url, server.log = f"http://127.0.0.1:{server.server_port}", []
+    server.active = list(ADAPTERS)  # llama-server starts with every adapter on
+    server.listing = [{"id": index, "path": f"/loras/{index}/{name}.gguf", "scale": 1.0}
+                      for index, name in enumerate(ADAPTERS)]
+    server.answer = {"choices": [{"message": {"content": "stub-answer"}}]}
+    server.cut_reply_to = None
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    yield f"http://127.0.0.1:{server.server_port}", server.log
+    yield server
     server.shutdown()
+
+
+@pytest.fixture()
+def stub_url(stub):
+    return stub.url, stub.log
 
 
 @pytest.fixture()
@@ -306,6 +317,67 @@ def test_host_refuses_an_adapter_with_too_few_layers(tmp_path: Path):
         host.attach("coder", partial)
 
 
+def filled_adapter(out: Path, wrapped, fill: float, **changes) -> Path:
+    from safetensors.torch import save_file
+    tensors = {f"{part}.{index}": torch.full_like(getattr(wrapper, part), fill)
+               for index, wrapper in enumerate(wrapped) for part in "AB"} | changes.get("tensors", {})
+    for name in changes.get("without", ()):
+        del tensors[name]
+    out.mkdir()
+    save_file(tensors, str(out / "adapter_model.safetensors"))
+    return out
+
+
+@pytest.mark.parametrize(("changes", "why"), [
+    ({"tensors": {"A.1": torch.ones(8, 5)}}, "layer 1 does not match"),
+    ({"tensors": {"B.1": torch.ones(5, 8)}}, "layer 1 does not match"),
+    ({"without": ["A.1"], "tensors": {"C.1": torch.ones(1)}}, "layer 1 does not match"),
+    ({"without": ["B.1"], "tensors": {"C.1": torch.ones(1)}}, "layer 1 does not match"),
+    ({"tensors": {"C.1": torch.ones(1)}}, "2.5 layers"),
+])
+def test_a_refused_adapter_changes_nothing(tmp_path: Path, changes, why):
+    base = tiny_base()
+    host = rlt.AdapterHost(rlt.wrap_linears(base, r=8, alpha=16.0))
+    x = torch.ones(1, 8, dtype=torch.bfloat16)
+    with torch.no_grad():
+        plain = base(x)
+        bad = filled_adapter(tmp_path / "bad", host.wrapped, 2.0, **changes)
+        with pytest.raises(rlt.Refused, match=why):
+            host.attach("coder", bad)
+        assert host.current is None and torch.equal(base(x), plain)
+        host.attach("planner", filled_adapter(tmp_path / "good", host.wrapped, 0.5))
+        planner = base(x)
+        assert not torch.equal(planner, plain)
+        with pytest.raises(rlt.Refused, match=why):
+            host.attach("coder", bad)
+        assert host.current == "planner" and torch.equal(base(x), planner)
+        host.detach()
+        assert torch.equal(base(x), plain)
+
+
+def test_a_new_adapter_for_the_same_role_is_loaded(tmp_path: Path):
+    base = tiny_base()
+    host = rlt.AdapterHost(rlt.wrap_linears(base, r=8, alpha=16.0))
+    x = torch.ones(1, 8, dtype=torch.bfloat16)
+    old, new = (filled_adapter(tmp_path / name, host.wrapped, fill) for name, fill in (("v1", 0.25), ("v2", 0.5)))
+    with torch.no_grad():
+        host.attach("coder", old)
+        first = base(x)
+        host.attach("coder", new)
+        assert not torch.equal(base(x), first)
+        host.attach("coder", old)
+        assert torch.equal(base(x), first)
+
+
+def test_an_unreadable_adapter_file_is_refused(tmp_path: Path):
+    host = rlt.AdapterHost(rlt.wrap_linears(tiny_base(), r=8, alpha=16.0))
+    with pytest.raises(rlt.Refused, match="cannot load"):
+        host.attach("coder", tmp_path)  # no file
+    (tmp_path / "adapter_model.safetensors").write_bytes(b"cut short")
+    with pytest.raises(rlt.Refused, match="cannot load"):
+        host.attach("coder", tmp_path)
+
+
 def test_adapter_scale_is_alpha_over_r():
     base = tiny_base()
     wrapped = rlt.wrap_linears(base, r=8, alpha=16.0)
@@ -373,6 +445,31 @@ def test_endpoint_swapper_refuses_a_missing_or_ambiguous_name(stub_url, name):
     assert log == []
 
 
+def test_detaching_a_fresh_server_turns_its_adapters_off(stub):
+    rlt.EndpointSwapper(stub.url).attach("coder", None)
+    assert stub.active == []
+
+
+def test_a_swap_with_a_lost_reply_is_not_trusted(stub):
+    swapper = rlt.EndpointSwapper(stub.url)
+    swapper.attach("planner", "p-lora")
+    stub.cut_reply_to = "/lora-adapters"
+    with pytest.raises(rlt.Refused, match="failed"):
+        swapper.attach("coder", "c-lora")
+    assert stub.active == ["c-lora"]  # the server did swap
+    stub.cut_reply_to = None
+    swapper.attach("planner", "p-lora")
+    assert stub.active == ["p-lora"]
+
+
+@pytest.mark.parametrize("listing", [{"error": "loading"}, [{"id": 0}], [{"path": "/loras/c-lora.gguf"}], [1]])
+def test_an_unusable_adapter_list_is_refused(stub, listing):
+    stub.listing = listing
+    with pytest.raises(rlt.Refused, match="no usable adapter list"):
+        rlt.EndpointSwapper(stub.url).attach("coder", "c-lora")
+    assert stub.log == []
+
+
 # ------------------------------------------------------------- team runs --
 def test_run_team_swaps_per_role_and_records_provenance(stub_url):
     url, log = stub_url
@@ -397,7 +494,72 @@ def test_run_team_generalist_arm_never_swaps(stub_url):
     assert {row["adapter"] for row in result["rows"]} == {"one-lora"}
 
 
+TEAM = {"planner": "p-lora", "coder": "c-lora", "reviewer": "r-lora", "verifier": "v-lora"}
+TEAM_SPECS = [f"{role}={name}" for role, name in TEAM.items()]
+
+
+@pytest.mark.parametrize("answer", [
+    {"error": {"message": "context overflow"}}, {"choices": []}, {"choices": [{"message": {}}]},
+    {"choices": [{"message": {"content": None}}]}, [], "text",
+])
+def test_a_reply_without_text_is_not_an_empty_answer(stub, answer):
+    stub.answer = answer
+    with pytest.raises(rlt.Refused, match="'t-parity' has no text"):
+        rlt.run_team(stub.url, TEAM, corpus())
+
+
+def test_an_empty_answer_is_recorded(stub):
+    stub.answer = {"choices": [{"message": {"content": ""}}]}
+    assert {row["text"] for row in rlt.run_team(stub.url, TEAM, corpus())["rows"]} == {""}
+
+
+def test_a_completion_cut_short_is_refused(stub):
+    stub.cut_reply_to = "/v1/chat/completions"
+    with pytest.raises(rlt.Refused, match="completion for 't-parity' failed"):
+        rlt.run_team(stub.url, TEAM, corpus())
+
+
+def test_run_team_checks_the_rows_before_the_first_request(stub):
+    with pytest.raises(rlt.Refused, match="wizard"):
+        rlt.run_team(stub.url, TEAM, corpus(), {"t-code-2": "wizard"})  # the last row
+    with pytest.raises(rlt.Refused, match="no rows"):
+        rlt.run_team(stub.url, TEAM, [])
+    assert stub.log == []
+
+
 # -------------------------------------------------------------------- cli --
+def test_an_existing_receipt_is_refused_before_the_run(tmp_path: Path, stub):
+    rows, out = tmp_path / "rows.jsonl", tmp_path / "receipt.json"
+    rows.write_text("".join(json.dumps(row) + "\n" for row in corpus()))
+    out.write_text("old")
+    assert rlt.main(["run", "--endpoint", stub.url, "--rows", str(rows),
+                     "--adapters", *TEAM_SPECS, "--out", str(out)]) == 44
+    assert stub.log == [] and out.read_text() == "old"
+
+
+@pytest.mark.parametrize("specs", [["planner"], ["planner="], ["=p-lora"], ["pilot=p-lora"], ["generalist=one-lora"],
+                                   ["planner=p-lora", "planner=c-lora"]])
+def test_swap_check_refuses_a_bad_adapter_argument(stub, specs, capsys):
+    assert rlt.main(["swap-check", "--endpoint", stub.url, "--adapters", *specs]) == 44
+    assert "refused: adapter" in capsys.readouterr().err
+    assert stub.log == []
+
+
+def test_swap_check_attaches_and_detaches_every_role(stub, capsys):
+    assert rlt.main(["swap-check", "--endpoint", stub.url, "--adapters", *TEAM_SPECS]) == 0
+    assert json.loads(capsys.readouterr().out) == {"checked": list(TEAM)}
+    active = [[ADAPTERS[entry["id"]] for entry in body] for _, body in stub.log]
+    assert active == [step for name in TEAM.values() for step in ([name], [])]
+
+
+def test_a_refused_build_leaves_nothing_behind(tmp_path: Path):
+    rows = [*corpus(), {"task_id": "t-code-9", "prompt": "no solution"}]
+    with pytest.raises(rlt.Refused, match="t-code-9"):
+        rlt.build_datasets(rows, tmp_path / "ds")
+    assert not (tmp_path / "ds").exists()
+    rlt.build_datasets(corpus(), tmp_path / "ds")
+
+
 def test_cli_build_run_and_refusals(tmp_path: Path, stub_url):
     url, log = stub_url
     corpus_path = tmp_path / "corpus.jsonl"

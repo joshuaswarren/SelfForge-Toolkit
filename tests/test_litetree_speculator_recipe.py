@@ -256,6 +256,17 @@ def test_presets_validate_and_fit_budget():
         assert r.temperature == 1.0
 
 
+@pytest.mark.parametrize(
+    ("preset", "layers", "hidden"),
+    [("gen7-35b-spark", 40, 2048), ("gen7-35b-m5", 40, 2048), ("gen7-9b", 32, 4096)],
+)
+def test_presets_match_the_verifier_config(preset, layers, hidden):
+    # config.json of Qwen4-35B-A3B and Qwen3.5-9B, the SelfForge base models
+    r = lt._recipe_for_target(preset)
+    assert (r.verifier_num_hidden_layers, r.verifier_hidden_size) == (layers, hidden)
+    assert r.vocab_size == 248320
+
+
 def test_validate_enforces_t1_and_tree_bounds():
     r = lt._recipe_for_target("gen7-35b-spark")
     r.temperature = 0.7

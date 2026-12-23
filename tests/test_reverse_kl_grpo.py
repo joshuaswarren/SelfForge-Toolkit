@@ -220,7 +220,7 @@ def test_a_non_finite_supervised_token_is_refused(field, junk):
     batch = list(_batch())
     batch[field] = batch[field].clone()
     batch[field][0, 0] = junk
-    with pytest.raises(ValueError, match="not finite"):
+    with pytest.raises(ValueError, match="non-finite"):
         rkl.grpo_reverse_kl_loss(*batch)
 
 

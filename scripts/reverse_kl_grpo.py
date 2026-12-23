@@ -111,7 +111,9 @@ def grpo_reverse_kl_loss(
     """Clipped-ratio GRPO surrogate + beta * masked-mean(clamped reverse KL).
 
     ``policy_logp``, ``old_logp``, ``ref_logp``, ``advantages`` and ``mask``
-    are [batch, seq]; mask marks response tokens (True = counted).
+    are [batch, seq]; mask marks response tokens (True = counted). Values
+    outside the mask are never read. Raises when the loss is not finite: a NaN
+    advantage leaves ``mean_kl`` finite, so ``ReverseKLGuard`` cannot see it.
     """
     for name, t in (
         ("old_logp", old_logp),
@@ -131,8 +133,6 @@ def grpo_reverse_kl_loss(
     if not mask.any():
         raise ValueError("mask selects no tokens")
 
-    # A weight of 0 does not remove a token: 0 * nan is nan, and a pad token's log-probs are
-    # -inf - -inf. Zeroed inputs give ratio 1, advantage 0 and KL 0, with no gradient.
     pl, old_logp, ref_logp, adv = (
         t.float().masked_fill(~mask, 0.0) for t in (policy_logp, old_logp, ref_logp, advantages))
     ratio = torch.exp((pl - old_logp).clamp(-max_logratio, max_logratio))
@@ -146,9 +146,8 @@ def grpo_reverse_kl_loss(
     per_token = surrogate + beta * kl
     denom = mask.float().sum()
     loss = (per_token * mask.float()).sum() / denom
-    # old_logp and advantages never reach mean_kl, so ReverseKLGuard would pass this update.
     if not torch.isfinite(loss):
-        raise ValueError("loss is not finite: a counted token holds nan or inf")
+        raise ValueError("non-finite GRPO loss: check the log-probs, advantages and limits")
 
     capped = (kl_raw > kl_cap) & mask
     clipped_frac = ((ratio > 1.0 + clip_eps) | (ratio < 1.0 - clip_eps)) & mask

@@ -345,6 +345,10 @@ python3 scripts/rco_rung_gate.py check-evals \
 python3 scripts/agent_injection_bench.py \
     --base-url http://127.0.0.1:8220/v1 --model muse-glimmer-1.5 \
     --receipt out/muse-q4km-injection.json --bpw 4.85
+
+# pre-exec safety check for agent commands: rules plus a local 4B-9B model,
+# with live git status and repo visibility (docs/wb336-preexec-safety.md)
+python3 scripts/preexec_safety_eval.py --arm rules
 ```
 
 The tensor-type generator (`gen_ad_tensor_types.py`) understands an

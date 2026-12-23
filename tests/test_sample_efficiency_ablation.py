@@ -183,10 +183,18 @@ def test_only_credit_differs_between_arms():
 
 def test_credit_is_centred_and_scaled_the_same_way_for_every_arm():
     pool = ablation.synthetic_pool(300, seed=0)
+    engagement = [1.0 + (i % 7) / 10 for i, _ in enumerate(pool)]
     for arm in ablation.ARMS:
-        used = [c for c in ablation.advantages(pool, arm, 0) if c]
+        extra = {"engagement": engagement} if arm == "fisher_catalyzed" else {}
+        used = [c for c in ablation.advantages(pool, arm, 0, **extra) if c]
         assert sum(used) / len(used) == pytest.approx(0, abs=1e-9)
         assert sum(c * c for c in used) / len(used) == pytest.approx(1)
+
+
+def test_constant_fisher_engagement_reduces_to_sparse_outcome():
+    pool = ablation.synthetic_pool(120, seed=0)
+    flat = ablation.advantages(pool, "fisher_catalyzed", 0, [2.5] * len(pool))
+    assert flat == ablation.advantages(pool, "sparse_outcome", 0)
 
 
 def test_all_failed_sparse_cell_gives_no_signal_instead_of_crashing():
@@ -198,13 +206,20 @@ def test_all_failed_sparse_cell_gives_no_signal_instead_of_crashing():
 
 
 class Recorder:
-    """A policy that records what it was trained on."""
+    """A policy that records what it was trained on. The constant sensitivity
+    makes the fisher_catalyzed arm an exact upscale of sparse_outcome: the
+    runner wiring is what these tests check, not the mechanism."""
 
     def __init__(self, seed):
         self.seed = seed
+        self.sensitivity_calls = []
 
     def train(self, steps, credit):
         self.steps, self.credit = list(steps), list(credit)
+
+    def sensitivity(self, traces):
+        self.sensitivity_calls.append(list(traces))
+        return [2.5] * len(traces)
 
 
 def test_arms_share_traces_seed_and_exact_budget():
@@ -217,12 +232,12 @@ def test_arms_share_traces_seed_and_exact_budget():
 
     ablation.run_ablation(pool, Recorder, evaluate, holdout={"h1": "x"}, budgets=(10, 50), seeds=(3,))
     assert len(seen) == 2 * len(ablation.ARMS)
-    for cells, budget in ((seen[:3], 10), (seen[3:], 50)):
+    for cells, budget in ((seen[: len(ablation.ARMS)], 10), (seen[len(ablation.ARMS):], 50)):
         assert {p.seed for p in cells} == {3}
-        assert cells[0].steps == cells[1].steps == cells[2].steps
+        assert len({tuple(map(str, p.steps)) for p in cells}) == 1  # same traces for every arm
         assert len(cells[0].steps) == budget * ablation.SLOTS
         assert cells[0].credit != cells[1].credit
-    assert seen[3].steps[: 10 * ablation.SLOTS] == seen[0].steps  # the 10 are among the 50
+    assert seen[len(ablation.ARMS)].steps[: 10 * ablation.SLOTS] == seen[0].steps  # nesting
 
 
 def test_run_refuses_incomplete_or_leaky_evaluation():
@@ -257,12 +272,13 @@ def test_an_interrupted_run_resumes_without_repeating_finished_cells(tmp_path):
             pool, Recorder, evaluate, holdout={"h1": "x", "h2": "x"}, budgets=(10, 50), seeds=(0,), **kwargs)
 
     whole = run(policy_name="m")
-    assert len(calls) == 6 and whole["policy"] == "m"
+    assert len(calls) == 2 * len(ablation.ARMS) and whole["policy"] == "m"
     with pytest.raises(KeyboardInterrupt):
         run(stop_after=4, policy_name="m", checkpoint=log)
-    assert run(policy_name="m", checkpoint=log) == whole and len(calls) == 2
+    resumed = run(policy_name="m", checkpoint=log)
+    assert resumed == whole and len(calls) == 2 * len(ablation.ARMS) - 4
     run(policy_name="other model", checkpoint=log)
-    assert len(calls) == 6  # another policy never reuses these results
+    assert len(calls) == 2 * len(ablation.ARMS)  # another policy never reuses these results
 
 
 def test_pool_where_the_arms_agree_is_refused():
@@ -278,14 +294,19 @@ def test_comparison_uses_tasks_not_seeds_as_the_sample():
     calls = iter(range(99))
 
     def evaluate(policy):  # causal is the first arm of each seed and solves everything
-        return dict.fromkeys(holdout, next(calls) % 3 == 0)
+        return dict.fromkeys(holdout, next(calls) % 4 == 0)  # 4 arms: cells 0 and 4
 
     report = ablation.run_ablation(pool, Recorder, evaluate, holdout=holdout, budgets=(10,), seeds=(0, 1, 2))
-    vs_sparse = next(c for c in report["comparisons"] if c["against"] == "sparse_outcome")
+    vs_sparse = next(c for c in report["comparisons"]
+                     if c["arm"] == "causal_localization" and c["against"] == "sparse_outcome")
     assert (vs_sparse["causal_only"], vs_sparse["other_only"]) == (10, 0)  # 10 tasks, not 30 task-seeds
     assert vs_sparse["p_value"] == pytest.approx(2 / 2**10)
     assert vs_sparse["significant"] is True
     assert report["budget_to_match_sparse_max"]["causal_localization"] == 10
+    # the fourth arm is compared against both controls too, under the widened alpha
+    fisher = [c for c in report["comparisons"] if c["arm"] == "fisher_catalyzed"]
+    assert {c["against"] for c in fisher} == {"sparse_outcome", "shuffled_localization"}
+    assert report["alpha_per_comparison"] == pytest.approx(ablation.wc.sidak_alpha(0.05, 4))
 
 
 def test_synthetic_run_is_deterministic_and_scored_on_unseen_tasks():
@@ -332,3 +353,119 @@ def test_cli_synthetic_writes_the_report(tmp_path):
     result = _cli("--synthetic", "--seeds", 1, "--output", out)
     assert result.returncode == 0, result.stderr
     assert json.loads(out.read_text(encoding="utf-8")) == json.loads(result.stdout)
+
+
+# --- the fisher_catalyzed arm (G15) -----------------------------------------
+
+
+def test_fisher_raw_credit_is_outcome_credit_until_scaled():
+    trace = Trace("t", "a", False, (Step(0, 0, True), Step(1, 0, False), Step(2, 0, None)))
+    assert ablation.raw_credit(trace, "fisher_catalyzed", 0) == \
+        ablation.raw_credit(trace, "sparse_outcome", 0)
+    with pytest.raises(ValueError, match="unknown arm"):
+        ablation.raw_credit(trace, "fisher", 0)
+
+
+def test_fisher_advantages_requires_per_trace_engagement():
+    pool = ablation.synthetic_pool(20, seed=0)
+    with pytest.raises(ValueError, match="engagement"):
+        ablation.advantages(pool, "fisher_catalyzed", 0)
+    with pytest.raises(ValueError, match="engagement"):
+        ablation.advantages(pool, "fisher_catalyzed", 0, [1.0] * (len(pool) - 1))
+    with pytest.raises(ValueError, match="non-negative"):
+        ablation.advantages(pool, "fisher_catalyzed", 0, [1.0] * (len(pool) - 1) + [-2.0])
+    with pytest.raises(ValueError, match="non-negative"):
+        ablation.advantages(pool, "fisher_catalyzed", 0, [float("nan")] * len(pool))
+    with pytest.raises(ValueError, match="identically zero"):
+        ablation.advantages(pool, "fisher_catalyzed", 0, [0.0] * len(pool))
+
+
+def test_fisher_scaling_moves_sensitive_traces_more():
+    # same structure, different engagement: a sensitive solved trace earns a
+    # larger positive advantage than an insensitive solved one, and a
+    # sensitive failed trace a larger negative one — ordering, not magnitude,
+    # because the shared centering/scaling is affine.
+    pool = [Trace("lo", "a", True, (Step(0, 0, True),)),
+            Trace("hi", "a", True, (Step(1, 0, True),)),
+            Trace("bad", "a", False, (Step(2, 0, True), Step(3, 0, False)))]
+    got = ablation.advantages(pool, "fisher_catalyzed", 0, [1.0, 3.0, 2.0])
+    assert got[1] > got[0] > 0.0  # the sensitive solve moved further up
+    assert got[2] < 0.0
+
+
+def test_toy_sensitivity_is_the_exact_squared_gradient():
+    import math as m
+
+    policy = ablation.ToyPolicy(seed=11)
+    trace = Trace("t", "a", True, (Step(0, 1, True), Step(0, 0, True)))
+    got = policy.sensitivity([trace])[0]
+    # hand computation: both steps sit on context 0, so their d logp / d row
+    # gradients add on that one row before squaring
+    row = policy.logits[0]
+    top = max(row)
+    probs = [m.exp(v - top) / sum(m.exp(v - top) for v in row) for v in row]
+    grad = [0.0] * ablation.ACTIONS
+    for action in (1, 0):
+        for a in range(ablation.ACTIONS):
+            grad[a] += (1.0 if a == action else 0.0) - probs[a]
+    assert got == pytest.approx(sum(v * v for v in grad))
+
+
+def test_runner_refuses_a_policy_without_sensitivity():
+    pool = ablation.synthetic_pool(20, seed=0)
+    holdout = {f"h{i}": "x" for i in range(5)}
+
+    class NoSensitivity:
+        def __init__(self, seed):
+            self.seed = seed
+
+        def train(self, steps, credit):
+            pass
+
+    with pytest.raises(ValueError, match="sensitivity"):
+        ablation.run_ablation(pool, NoSensitivity, lambda p: dict.fromkeys(holdout, True),
+                              holdout=holdout, budgets=(10,), seeds=(0,))
+
+
+def test_runner_measures_sensitivity_before_training_the_fresh_policy(tmp_path):
+    pool = ablation.synthetic_pool(30, seed=0)
+    holdout = {f"h{i}": "x" for i in range(4)}
+    order = []
+
+    class Measured(Recorder):
+        def __init__(self, seed):
+            super().__init__(seed)
+            self.local = []
+
+        def sensitivity(self, traces):
+            self.local.append("sensitivity")
+            return [1.0 + i / len(traces) for i, _ in enumerate(traces)]
+
+        def train(self, steps, credit):
+            self.local.append("train")
+            super().train(steps, credit)
+
+    checkpoint = tmp_path / "cells.jsonl"
+    policies = []
+    report = ablation.run_ablation(pool, Measured,
+                                   lambda p: (policies.append(p), dict.fromkeys(holdout, True))[1],
+                                   holdout=holdout, budgets=(10,), seeds=(0,),
+                                   checkpoint=checkpoint)
+    # exactly one policy is the fisher cell: sensitivity ran, then training,
+    # and nothing else on that policy before or between
+    measured = [p for p in policies if p.local and p.local[0] == "sensitivity"]
+    assert len(measured) == 1
+    assert measured[0].local == ["sensitivity", "train"]
+    assert all(p.local == ["train"] for p in policies if p is not measured[0])
+    order.clear()
+    order.extend(measured[0].local)
+    row = next(r for r in report["results"] if r["arm"] == "fisher_catalyzed")
+    assert row["fisher_backward_used"] == pytest.approx(10.0)  # 10 traces at budget 10
+    assert row["verdicts_used"] == pytest.approx(10.0)  # outcome verdicts, as sparse
+    # the checkpoint carries the cost, so a resumed run reports it too
+    rerun = ablation.run_ablation(pool, Measured, lambda p: dict.fromkeys(holdout, True),
+                                  holdout=holdout, budgets=(10,), seeds=(0,),
+                                  checkpoint=checkpoint)
+    rerun_row = next(r for r in rerun["results"] if r["arm"] == "fisher_catalyzed")
+    assert rerun_row["fisher_backward_used"] == pytest.approx(10.0)
+    assert len(json.loads(checkpoint.read_text().splitlines()[0])["cell"]) == 4

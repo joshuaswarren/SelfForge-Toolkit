@@ -138,6 +138,30 @@ class LoraPolicy:
             optimizer.step()
             optimizer.zero_grad()
 
+    def sensitivity(self, traces: Sequence[Any]) -> list[float]:
+        """Empirical Fisher engagement per trace, on the fresh, untrained LoRA:
+        the squared gradient norm of the trace's summed action log-probability
+        over the LoRA parameters. One backward per trace, before any training —
+        the fisher_catalyzed arm's declared extra cost (reported per cell as
+        fisher_backward_used by the runner)."""
+        params = [p for p in self.model.parameters() if p.requires_grad]
+        out = []
+        for trace in traces:
+            for p in params:
+                p.grad = None
+            loss = None
+            for step in trace.steps:
+                ids, start = self.tokens(step)
+                # logp is per action token; the trace's total log-probability
+                # is their sum, so steps of different lengths add cleanly
+                step_logp = self.logp(ids, start).sum()
+                loss = step_logp if loss is None else loss + step_logp
+            loss.backward()
+            out.append(sum(float(p.grad.pow(2).sum()) for p in params if p.grad is not None))
+        for p in params:
+            p.grad = None
+        return out
+
     @torch.no_grad()
     def reply(self, messages: Messages, max_tokens: int) -> str:
         prompt = torch.tensor([self._prompt(messages)], device=self.model.device)

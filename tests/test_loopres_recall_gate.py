@@ -23,6 +23,23 @@ def test_fixture_four_keys_ntk4k():
     assert len(set(n.position for n in fix.needles)) == 4
 
 
+@pytest.mark.parametrize("ctx_len, seeds", [(512, (23, 33, 64, 135)), (4096, (28, 41, 371, 718))])
+def test_every_value_follows_its_key(ctx_len, seeds):
+    """These seeds first draw two keys side by side, where the second key
+    would overwrite the first one's value."""
+    for seed in seeds:
+        fix = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(seed), ctx_len=ctx_len)
+        for n in fix.needles:
+            assert fix.tokens[n.position:n.position + 2] == [n.key_id, n.value_id], (seed, n.label)
+
+
+def test_default_prompt_is_unchanged():
+    """Receipts are compared by this hash, so old ones must stay comparable."""
+    fix = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(10815))
+    assert lrg.fixture_content_hash(fix, seed=10815) == (
+        "169babd96b6aabfdd42af2f64b9ca8c4362e1c30034ef8add91bfc79525e6e60")
+
+
 def test_perfect_lookup_scores_four_of_four():
     fix = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(2))
     scores = lrg.eval_fixture_with_lookup(

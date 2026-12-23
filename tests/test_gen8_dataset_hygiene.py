@@ -8,6 +8,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import gen8_dataset_hygiene as hy  # noqa: E402
 
@@ -207,7 +209,7 @@ def test_malformed_jsonl_fails_closed(tmp_path):
 
 def test_bench_v5_registry_loads(tmp_path):
     b = hy.bench_v5()
-    assert b["docs"] == 180 * 4 and len(b["ids"]) == 180 and len(b["grams"]) > 0
+    assert b["docs"] == 180 * 3 and len(b["ids"]) == 180 and len(b["grams"]) > 0
 
 
 def test_bench_v5_catches_a_v5_prompt_leak(tmp_path):
@@ -222,7 +224,7 @@ def test_bench_v5_catches_a_v5_prompt_leak(tmp_path):
 
 def test_bench_v5h_registry_loads(tmp_path):
     b = hy.bench_v5h()
-    assert b["docs"] == 42 * 4 and len(b["ids"]) == 42
+    assert b["docs"] == 42 * 3 and len(b["ids"]) == 42
 
 
 def test_bench_v5h_catches_a_heldout_spec_leak(tmp_path):
@@ -270,3 +272,55 @@ def test_glob_expansion(tmp_path):
     _write_jsonl(tmp_path / "b.jsonl", [{"prompt": "row b"}])
     found = hy._expand([str(tmp_path / "*.jsonl")])
     assert {p.name for p in found} == {"a.jsonl", "b.jsonl"}
+
+
+# ---------------------------------------------------------------------------
+# shared prompt boilerplate is not a leak (public prompts were all flagged)
+
+def _heldout_benches():
+    return {"v5h": hy.bench_v5h(), "apple-heldout": hy.bench_apple_heldout()}
+
+
+def _prompt_rows(prompts, nested):
+    """Flat chat rows, or the shape ``optbench_apple_eval.py --trace-out`` writes."""
+    chats = [[{"role": "user", "content": p}] for p in prompts]
+    return [{"task_id": f"renamed-{i}", **({"trace": {"prompt_messages": c}} if nested else {"messages": c})}
+            for i, c in enumerate(chats)]
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_public_prompts_are_not_held_out_leaks(tmp_path, nested):
+    import optbench_apple as oa
+    import optbench_v5 as v5
+    prompts = [oa.task_prompt_apple(t) for t in oa.load_tasks_apple()]
+    prompts += [v5.task_prompt_v5(t) for t in v5.load_tasks_v5()]
+    rep = hy.run_hygiene([_traces(tmp_path, _prompt_rows(prompts, nested))], _heldout_benches(), near_dedup=False)
+    assert rep["counts"]["input"] == 273 and rep["counts"]["contaminated"] == 0
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_every_held_out_prompt_is_caught_under_another_id(tmp_path, nested):
+    import optbench_apple_heldout as ah
+    import optbench_v5 as v5
+    import optbench_v5h as v5h
+    prompts = [v5.task_prompt_v5(t) for t in v5h.load_tasks_v5h()]
+    prompts += [ah.task_prompt(t) for t in ah.load_tasks_apple()]
+    rep = hy.run_hygiene([_traces(tmp_path, _prompt_rows(prompts, nested))], _heldout_benches(), near_dedup=False)
+    assert rep["counts"]["contaminated"] == 62
+
+
+def test_held_out_code_in_an_eval_trace_reply_is_caught(tmp_path):
+    """Replies sit under ``trace``; escaped newlines used to hide multi-line code."""
+    import optbench_apple_heldout as ah
+    import optbench_v5h as v5h
+    refs = {t.ref_impl for t in (*v5h.load_tasks_v5h(), *ah.load_tasks_apple())}
+    rows = [{"task_id": f"renamed-{i}", "trace": {"turns_detail": [{"turn": 1, "response": f"```python\n{ref}\n```"}]}}
+            for i, ref in enumerate(sorted(refs))]
+    rep = hy.run_hygiene([_traces(tmp_path, rows)], _heldout_benches(), near_dedup=False)
+    assert rep["counts"]["contaminated"] == len(rows) == 27
+
+
+def test_rows_that_differ_only_in_a_number_are_not_duplicates(tmp_path):
+    rows = [{"op": "x", "speedup": 1.5}, {"op": "x", "speedup": 2.0}]
+    rep = hy.run_hygiene([_traces(tmp_path, rows)], _heldout_benches(), near_dedup=False)
+    assert rep["counts"]["clean"] == 2

@@ -109,8 +109,7 @@ def _trace(row: Mapping[str, Any], heldout_texts: set[str]) -> Trace:
     messages = row["trace"]["prompt_messages"]
     turns = row["trace"]["turns_detail"]
     text = _flat(" ".join([m["content"] for m in messages] + [t["response"] for t in turns]))
-    # gen8_dataset_hygiene's n-gram gate flags every public prompt here (shared
-    # boilerplate), so match only a held-out task's own spec or reference.
+    # The text match catches a held-out task that was given another ID.
     if task_id.startswith(HELD_OUT_PREFIXES) or any(t in text for t in heldout_texts):
         raise ValueError(f"{task_id}: held-out or private task in the training pool")
     if len(messages) != 2 * len(turns) - 1:

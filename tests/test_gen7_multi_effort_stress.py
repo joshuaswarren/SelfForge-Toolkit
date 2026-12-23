@@ -5,6 +5,7 @@ reference written here from the formula, not against the code under test.
 """
 import contextlib
 import io
+import itertools
 import json
 import math
 import random
@@ -484,6 +485,14 @@ def test_compression_breaks_a_token_tie_by_quality_before_the_step():
     # At exactly tie_points below the best mean a checkpoint is still in: 3.1 - 1.5 is 1.6 in floats or not.
     edge = {"hi": settings(3.1, 0.9), "lo": settings(1.6, 0.5), "below": settings(1.59, 0.4)}
     assert select.select(edge, "compression")["chosen"] == "lo"
+
+
+@pytest.mark.parametrize("mode", qwen.MODES)
+def test_names_that_give_the_same_step_number_do_not_tie_on_the_listing_order(mode):
+    level = [select.Setting("tb", e, 20, 1.0, 1.0, -1.0, 3.0, 15, 0.8, 0.9) for e in qwen.EFFORTS]
+    names = ["step-100", "step-90", "step-090", "step-0090"]
+    results = [select.select(dict.fromkeys(order, level), mode) for order in itertools.permutations(names)]
+    assert {(r["chosen"], *r["tied"]) for r in results} == {("step-0090", "step-090", "step-90", "step-100")}
 
 
 def test_a_limit_met_exactly_is_not_failed_by_rounding():

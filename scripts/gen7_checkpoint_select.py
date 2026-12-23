@@ -138,9 +138,12 @@ def _best(policies: list[str], value, sign: int = 1) -> list[str]:
     return [p for p in policies if sign * value(p) >= top - LEVEL]
 
 
-def _step_order(policy: str) -> list:
-    """Sort key that reads numbers as numbers: step-90 comes before step-100."""
-    return [int(part) if i % 2 else part for i, part in enumerate(re.split(r"(\d+)", policy))]
+def _step_order(policy: str) -> tuple[list, str]:
+    """Sort key that reads numbers as numbers: step-90 comes before step-100.
+
+    The name itself comes last, so step-90 and step-090 have a fixed order too.
+    """
+    return [int(part) if i % 2 else part for i, part in enumerate(re.split(r"(\d+)", policy))], policy
 
 
 def select(results: dict[str, list[Setting]], mode: str, *, max_drop: float = 5.0,

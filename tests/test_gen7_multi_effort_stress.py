@@ -466,7 +466,7 @@ def test_a_tie_goes_to_the_earliest_step_whatever_the_listing_order(mode):
         out = select.select({p: level[p] for p in order if p != "step-20"}, mode)
         assert (out["chosen"], out["tied"]) == ("step-9", ["step-100"])
     assert sorted(["step-100", "step-9", "step-20", "ckpt", "step-9b"], key=select._step_order) == [
-        "ckpt", "step-9", "step-9b", "step-20", "step-100"]
+        "step-9", "step-9b", "step-20", "step-100", "ckpt"]
     # A real difference still decides, however small against the tolerance's scale.
     out = select.select({"step-10": settings([1.0, 1.0, 1.0]), "step-20": settings([1.0, 1.0, 1.001])}, "capability")
     assert (out["chosen"], out["tied"]) == ("step-20", [])
@@ -493,6 +493,39 @@ def test_names_that_give_the_same_step_number_do_not_tie_on_the_listing_order(mo
     names = ["step-100", "step-90", "step-090", "step-0090"]
     results = [select.select(dict.fromkeys(order, level), mode) for order in itertools.permutations(names)]
     assert {(r["chosen"], *r["tied"]) for r in results} == {("step-0090", "step-090", "step-90", "step-100")}
+
+
+@pytest.mark.parametrize("mode", qwen.MODES)
+def test_a_name_without_a_number_never_counts_as_the_earliest_step(mode):
+    level = [select.Setting("tb", e, 20, 1.0, 1.0, -1.0, 3.0, 15, 0.7, 0.9) for e in qwen.EFFORTS]
+    for order in itertools.permutations(["final", "step-140", "step-90", "best"]):
+        out = select.select({name: level for name in order}, mode)
+        assert (out["chosen"], out["tied"]) == ("step-90", ["step-140", "best", "final"])
+
+
+@pytest.mark.parametrize("mode", qwen.MODES)
+@pytest.mark.parametrize("field", ["delta", "lo", "hi", "token_ratio", "tool_ratio"])
+@pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf])
+def test_a_checkpoint_with_a_value_that_is_not_finite_is_never_chosen(mode, field, bad):
+    """NaN passed every limit. Then it won, vanished or raised, depending on the order of the results."""
+    fields = dict(benchmark="tb", tasks=20, coverage=1.0, delta=1.0, lo=-1.0, hi=3.0, shared=15, token_ratio=0.7, tool_ratio=0.9)
+    good = [select.Setting(effort=e, **fields) for e in qwen.EFFORTS]
+    broken = [*good[:2], select.Setting(effort="xhigh", **fields | {field: bad})]
+    for order in (("step-10", "step-20"), ("step-20", "step-10")):
+        out = select.select({name: {"step-10": broken, "step-20": good}[name] for name in order}, mode)
+        assert (out["chosen"], out["tied"]) == ("step-20", [])
+        assert out["candidates"]["step-10"]["refused"] == ["tb/xhigh: a measured value is not finite"]
+    assert select.select({"step-10": broken}, mode)["chosen"] is None
+
+
+@pytest.mark.parametrize("damage", ["count", "nesting"])
+def test_input_the_selector_cannot_compute_exits_2_not_1(tmp_path, capsys, damage):
+    """A traceback exits 1, which this command defines as "no checkpoint is eligible"."""
+    rows = [dict(row, output_tokens=10**400) for policy in ("base", "step-10") for row in _solved_rows(policy, [3, 3])]
+    path = tmp_path / "attempts.jsonl"
+    path.write_text("\n".join(map(json.dumps, rows)) if damage == "count" else "[" * 100_000 + "]" * 100_000)
+    assert select.main(["--attempts", str(path), "--mode", "capability"]) == 2
+    assert "gen7_checkpoint_select: " in capsys.readouterr().err
 
 
 def test_a_limit_met_exactly_is_not_failed_by_rounding():

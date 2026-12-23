@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 from bisect import bisect_right
@@ -121,6 +122,10 @@ def refusals(settings: list[Setting], mode: str, max_drop: float, min_coverage: 
         if not s.tasks or s.coverage < min_coverage:
             reasons.append(f"{where}: {s.coverage:.0%} of tasks graded for both models")
             continue
+        # NaN fails every comparison below, so it would pass as eligible.
+        if not all(math.isfinite(v) for v in (s.delta, s.lo, s.hi, s.token_ratio, s.tool_ratio) if v is not None):
+            reasons.append(f"{where}: a measured value is not finite")
+            continue
         if s.delta < -max_drop - LEVEL:
             reasons.append(f"{where}: solve rate {s.delta:+.1f} points")
         if s.hi < -LEVEL:
@@ -138,12 +143,14 @@ def _best(policies: list[str], value, sign: int = 1) -> list[str]:
     return [p for p in policies if sign * value(p) >= top - LEVEL]
 
 
-def _step_order(policy: str) -> tuple[list, str]:
+def _step_order(policy: str) -> tuple[bool, list, str]:
     """Sort key that reads numbers as numbers: step-90 comes before step-100.
 
+    A name without a number, such as ``final``, states no step and comes after every one that does.
     The name itself comes last, so step-90 and step-090 have a fixed order too.
     """
-    return [int(part) if i % 2 else part for i, part in enumerate(re.split(r"(\d+)", policy))], policy
+    parts = [int(part) if i % 2 else part for i, part in enumerate(re.split(r"(\d+)", policy))]
+    return len(parts) == 1, parts, policy
 
 
 def select(results: dict[str, list[Setting]], mode: str, *, max_drop: float = 5.0,
@@ -258,7 +265,8 @@ def main(argv=None) -> int:
             out = report(load_attempts(lines), args.mode, base=args.base, budgets=args.budgets,
                          attempts_per_task=args.attempts_per_task, max_drop=args.max_drop,
                          tie_points=args.tie_points, min_coverage=args.min_coverage)
-    except (OSError, ValueError) as err:
+    # A count too large for a float, or JSON nested too deep. A traceback exits 1, which means "none is eligible".
+    except (OSError, ValueError, OverflowError, RecursionError) as err:
         print(f"gen7_checkpoint_select: {err}", file=sys.stderr)
         return 2
     print(json.dumps(out, indent=1))

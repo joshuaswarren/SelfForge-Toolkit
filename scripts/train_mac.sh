@@ -11,6 +11,8 @@
 # comfortable; raise --batch-size only if you watch unified memory.
 #
 #   ./train_mac.sh /path/to/base-heretic /path/to/corpus/mlx /path/to/run
+#   MASK_PROMPT=1  loss on the final assistant turn only
+#   FUSE=0         keep the adapter separate, to serve it next to the base
 set -euo pipefail
 
 MODEL=${1:?base model dir (HF safetensors or MLX 4-bit)}
@@ -50,7 +52,13 @@ mlx_lm.lora \
   --learning-rate "$LR" \
   --max-seq-length "$SEQ_LEN" \
   --adapter-path "$OUT/adapters" \
-  --seed 10815
+  --seed 10815 \
+  ${MASK_PROMPT:+--mask-prompt}
+
+if [[ "${FUSE:-1}" == 0 ]]; then
+  echo "[mac] done, adapter not fused: $OUT/adapters"
+  exit 0
+fi
 
 echo "[mac] fusing adapter -> $OUT/fused"
 mlx_lm.fuse \

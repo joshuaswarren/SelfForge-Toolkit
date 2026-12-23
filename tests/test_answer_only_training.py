@@ -1,0 +1,47 @@
+"""Answer-only loss (train_qlora.py --answer-only, train_mac.sh MASK_PROMPT=1) and an adapter kept unmerged (FUSE=0)."""
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import train_qlora  # noqa: E402
+
+ROW = {"messages": [{"role": "user", "content": "ab"}, {"role": "assistant", "content": "cd"}]}
+
+
+class CharTokenizer:
+    def apply_chat_template(self, messages, tokenize, add_generation_prompt):
+        return "".join(m["content"] for m in messages)
+
+    def __call__(self, text):
+        return {"input_ids": list(text)}
+
+
+def test_the_final_turn_becomes_the_completion():
+    assert train_qlora.answer_only([ROW], CharTokenizer(), 4) == [
+        {"prompt": ROW["messages"][:1], "completion": ROW["messages"][1:]}]
+
+
+def test_a_row_that_would_be_truncated_or_has_no_answer_is_refused():
+    with pytest.raises(SystemExit, match="row 1: 4 tokens"):
+        train_qlora.answer_only([{"messages": [ROW["messages"][1]]}, ROW], CharTokenizer(), 3)
+    with pytest.raises(SystemExit, match="assistant"):
+        train_qlora.answer_only([{"messages": ROW["messages"][:1]}], CharTokenizer(), 9)
+
+
+@pytest.mark.parametrize("env, masked, fused", [({}, False, True), ({"MASK_PROMPT": "1", "FUSE": "0"}, True, False)])
+def test_the_mac_trainer_masks_and_skips_the_merge_only_when_asked(tmp_path, env, masked, fused):
+    for tool in ("mlx_lm.lora", "mlx_lm.fuse"):
+        (tmp_path / tool).write_text(f'#!/bin/sh\necho "{tool} $*" >> {tmp_path}/calls\n')
+        (tmp_path / tool).chmod(0o755)
+    model = tmp_path / "base"
+    model.mkdir()
+    (model / "weights.safetensors").touch()
+    subprocess.run([str(ROOT / "scripts/train_mac.sh"), str(model), str(tmp_path), str(tmp_path / "run")], check=True,
+                   env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", **env})
+    calls = (tmp_path / "calls").read_text()
+    assert ("--mask-prompt" in calls) == masked and ("mlx_lm.fuse" in calls) == fused

@@ -72,8 +72,8 @@ def reverse_kl_k3(
             f"policy_logp {tuple(policy_logp.shape)} and ref_logp "
             f"{tuple(ref_logp.shape)} must share shape"
         )
-    if max_logratio <= 0:
-        raise ValueError(f"max_logratio must be positive, got {max_logratio}")
+    if not 0 < max_logratio < math.inf:
+        raise ValueError(f"max_logratio must be positive and finite, got {max_logratio}")
     lr = (policy_logp.float() - ref_logp.float()).clamp(-max_logratio, max_logratio)
     return torch.expm1(-lr) + lr
 
@@ -86,8 +86,8 @@ def clamped_reverse_kl(
     max_logratio: float = MAX_LOGRATIO,
 ) -> torch.Tensor:
     """k3 pinned into [0, kl_cap]; lower bound kills fp-negative estimates."""
-    if kl_cap <= 0:
-        raise ValueError(f"kl_cap must be positive, got {kl_cap}")
+    if not 0 < kl_cap < math.inf:
+        raise ValueError(f"kl_cap must be positive and finite, got {kl_cap}")
     return reverse_kl_k3(policy_logp, ref_logp, max_logratio=max_logratio).clamp(0.0, kl_cap)
 
 
@@ -123,17 +123,19 @@ def grpo_reverse_kl_loss(
             raise ValueError(
                 f"{name} {tuple(t.shape)} must match policy_logp {tuple(policy_logp.shape)}"
             )
-    if beta < 0:
-        raise ValueError(f"beta must be non-negative, got {beta}")
+    if not 0 <= beta < math.inf:
+        raise ValueError(f"beta must be non-negative and finite, got {beta}")
     if not (0.0 < clip_eps < 1.0):
         raise ValueError(f"clip_eps must lie in (0, 1), got {clip_eps}")
     mask = mask.bool()
     if not mask.any():
         raise ValueError("mask selects no tokens")
 
-    pl = policy_logp.float()
-    ratio = torch.exp((pl - old_logp.float()).clamp(-max_logratio, max_logratio))
-    adv = advantages.float()
+    # A weight of 0 does not remove a token: 0 * nan is nan, and a pad token's log-probs are
+    # -inf - -inf. Zeroed inputs give ratio 1, advantage 0 and KL 0, with no gradient.
+    pl, old_logp, ref_logp, adv = (
+        t.float().masked_fill(~mask, 0.0) for t in (policy_logp, old_logp, ref_logp, advantages))
+    ratio = torch.exp((pl - old_logp).clamp(-max_logratio, max_logratio))
     unclipped = -adv * ratio
     clipped = -adv * ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps)
     surrogate = torch.maximum(unclipped, clipped)
@@ -144,6 +146,9 @@ def grpo_reverse_kl_loss(
     per_token = surrogate + beta * kl
     denom = mask.float().sum()
     loss = (per_token * mask.float()).sum() / denom
+    # old_logp and advantages never reach mean_kl, so ReverseKLGuard would pass this update.
+    if not torch.isfinite(loss):
+        raise ValueError("loss is not finite: a counted token holds nan or inf")
 
     capped = (kl_raw > kl_cap) & mask
     clipped_frac = ((ratio > 1.0 + clip_eps) | (ratio < 1.0 - clip_eps)) & mask
@@ -180,9 +185,9 @@ class ReverseKLGuard:
     dampen: float = DEFAULT_DAMPEN
 
     def __post_init__(self) -> None:
-        if not (0.0 < self.kl_budget < self.kl_hard):
+        if not (0.0 < self.kl_budget < self.kl_hard < math.inf):
             raise ValueError(
-                f"need 0 < kl_budget < kl_hard, got {self.kl_budget} / {self.kl_hard}"
+                f"need 0 < kl_budget < kl_hard < inf, got {self.kl_budget} / {self.kl_hard}"
             )
         if not (0.0 <= self.dampen < 1.0):
             raise ValueError(f"dampen must lie in [0, 1), got {self.dampen}")

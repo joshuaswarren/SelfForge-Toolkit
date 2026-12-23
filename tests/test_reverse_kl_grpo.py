@@ -187,3 +187,59 @@ def test_guard_rejects_bad_config_and_input():
         rkl.ReverseKLGuard().check(-0.1)
     with pytest.raises(ValueError):
         rkl.ReverseKLGuard().check(float("nan"))
+
+
+# ---------------------------------------------------------------------------
+# Padding, non-finite knobs and non-finite batches
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("field", ["policy", "old", "ref", "adv", "pad-token"])
+@pytest.mark.parametrize("junk", [float("nan"), float("-inf")])
+def test_padding_values_cannot_move_or_poison_the_loss(field, junk):
+    """Padding holds whatever the collator left: -inf log-probs of a pad token, NaN advantages."""
+    pl, ol, rl, adv, mask = _batch()
+    mask[:, -3:] = False
+    want, want_m = rkl.grpo_reverse_kl_loss(pl, ol, rl, adv, mask)
+    pl, ol, rl, adv = (t.clone() for t in (pl, ol, rl, adv))
+    hit = {"policy": [pl], "old": [ol], "ref": [rl], "adv": [adv], "pad-token": [pl, ol, rl]}[field]
+    for t in hit:
+        t[:, -3:] = junk
+    pl.requires_grad_()
+    loss, m = rkl.grpo_reverse_kl_loss(pl, ol, rl, adv, mask)
+    assert loss.item() == pytest.approx(want.item(), rel=1e-6)
+    assert m == pytest.approx(want_m, rel=1e-6)
+    loss.backward()
+    assert pl.grad.isfinite().all()
+    assert pl.grad[:, -3:].abs().sum() == 0 and pl.grad[:, :-3].abs().sum() > 0
+
+
+@pytest.mark.parametrize("field, junk", [(1, float("nan")), (3, float("nan")), (3, float("inf"))])
+def test_a_non_finite_supervised_token_is_refused(field, junk):
+    """old_logp and advantages do not reach mean_kl, so the guard would pass the NaN update."""
+    batch = list(_batch())
+    batch[field] = batch[field].clone()
+    batch[field][0, 0] = junk
+    with pytest.raises(ValueError, match="not finite"):
+        rkl.grpo_reverse_kl_loss(*batch)
+
+
+@pytest.mark.parametrize("knob", ["beta", "kl_cap", "max_logratio"])
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+def test_a_non_finite_knob_is_refused(knob, value):
+    """nan passed every `x < 0` check; inf switched the clamp it names off."""
+    with pytest.raises(ValueError, match=knob):
+        rkl.grpo_reverse_kl_loss(*_batch(), **{knob: value})
+
+
+def test_a_guard_that_can_never_kill_is_refused():
+    with pytest.raises(ValueError, match="kl_hard"):
+        rkl.ReverseKLGuard(kl_hard=float("inf"))
+
+
+def test_the_knob_bounds_are_open_at_zero_only_for_beta():
+    batch = _batch()
+    rkl.grpo_reverse_kl_loss(*batch, beta=0.0)
+    for knob in ("kl_cap", "max_logratio"):
+        with pytest.raises(ValueError, match=knob):
+            rkl.grpo_reverse_kl_loss(*batch, **{knob: 0.0})

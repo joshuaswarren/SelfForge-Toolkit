@@ -544,6 +544,69 @@ def test_verify_reads_the_manifest_back_and_names_every_changed_file(tmp_path, c
     assert str(triage / "adapter_config.json") not in err
 
 
+@pytest.mark.parametrize("name", ["adapter_config.json", "adapter_model.safetensors"])
+def test_manifest_refuses_a_file_it_cannot_read(tmp_path, capsys, monkeypatch, name):
+    folder, real = peft(tmp_path / "p"), Path.open
+
+    def denied(path, *args, **kw):  # not chmod: root reads the file anyway
+        if path.name == name:
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path, *args, **kw)
+
+    monkeypatch.setattr(Path, "open", denied)
+    monkeypatch.setattr(Path, "read_text", lambda path, *args, **kw: denied(path).read())
+    args = ["manifest", "--base", "base/9b", "--adapter", f"triage={folder}", "--out", str(tmp_path / "roles.json")]
+    assert rl.main(args) == rl.REFUSE
+    err = capsys.readouterr().err
+    assert "Permission denied" in err and name in err
+
+
+@pytest.mark.parametrize("text, why", [
+    (None, "cannot read an input"), ("", "report"), ('{"role": "tri', "report"), ("[]", "report"), ("{}", "report"),
+    ('{"role": "triage", "gate": "pass"}', "report"), ("[" * 100_000, "report"),
+], ids=["missing", "empty", "cut-off", "list", "no-keys", "no-rows-hash", "deep"])
+def test_a_damaged_score_file_is_refused_by_the_command(tmp_path, capsys, text, why):
+    score = tmp_path / "score.json"
+    if text is not None:
+        score.write_text(text)
+    args = ["manifest", "--base", "base/9b", "--adapter", f"triage={peft(tmp_path / 'p')}", "--score", f"triage={score}",
+            "--out", str(tmp_path / "roles.json")]
+    assert rl.main(args) == rl.REFUSE
+    err = capsys.readouterr().err
+    assert why in err and str(score) in err and not (tmp_path / "roles.json").exists()
+
+
+@pytest.mark.parametrize("flag", ["adapter", "data", "score"])
+def test_a_role_named_twice_is_refused(tmp_path, capsys, flag):
+    """dict() kept the last one, so the first adapter was left out without a word."""
+    args = ["manifest", "--base", "base/9b", "--adapter", f"triage={peft(tmp_path / 'p')}", "--out", str(tmp_path / "roles.json")]
+    twice = [f"--{flag}", "triage=a", f"--{flag}", "triage=b"]
+    assert rl.main(args + twice) == rl.REFUSE
+    assert f"--{flag} names the same role twice" in capsys.readouterr().err and not (tmp_path / "roles.json").exists()
+
+
+def test_verify_wants_the_hash_of_the_files_a_server_loads(tmp_path):
+    """Any .safetensors and any adapter_config.json used to do, wherever they were."""
+    folder, other = peft(tmp_path / "t"), peft(tmp_path / "other", r=8)
+    made = rl.manifest("base/9b", {"triage": folder}, {}, {})
+    files, out = made["adapters"]["triage"]["files"], tmp_path / "roles.json"
+    (folder / "spare.safetensors").write_bytes(b"spare")
+    spare = {"spare.safetensors": rl.sha256(folder / "spare.safetensors")}
+
+    def check(listed, **change):
+        out.write_text(json.dumps(made | {"adapters": {"triage": made["adapters"]["triage"] | {"files": listed} | change}}))
+        return rl.verify(out)
+
+    assert "1 adapters match" in check(files) and "1 adapters match" in check(files | spare)
+    with pytest.raises(rl.Refused, match="no hash for its weights$"):
+        check({"adapter_config.json": files["adapter_config.json"]} | spare)
+    with pytest.raises(rl.Refused, match="no hash for its weights; triage: the manifest has no hash for its config"):
+        check({str(file): rl.sha256(file) for file in other.iterdir()})
+    # mlx-lm loads adapters.safetensors, so the hash of the PEFT file does not cover it.
+    with pytest.raises(rl.Refused, match="no hash for its weights"):
+        check(files, format="mlx-lm")
+
+
 def test_verify_covers_the_config_and_what_the_server_is_told_to_load(tmp_path):
     made = rl.manifest("base/9b", {"triage": peft(tmp_path / "t"), "sentinel": peft(tmp_path / "s")}, {}, {})
     made["adapters"]["triage"]["gate"] = "pass"

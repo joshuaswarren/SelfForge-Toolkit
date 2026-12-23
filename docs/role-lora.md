@@ -117,7 +117,8 @@ python3 scripts/role_lora.py verify --manifest roles.json
 ```
 
 It names every file that is missing, has changed or cannot be read, and exits 44. It also refuses an entry in
-`mlx_serve_args` that is not a listed adapter with a passed gate.
+`mlx_serve_args` that is not a listed adapter with a passed gate, and an adapter without a hash for the exact config and
+weight file that a server loads from its folder.
 
 | Server | Status |
 |---|---|

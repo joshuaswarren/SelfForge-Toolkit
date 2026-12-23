@@ -85,6 +85,9 @@ def draft_tail_carry(
         raise ValueError("shift must be [blocks] with every entry >= 1")
     if top_k < 1:
         raise ValueError("top_k must be >= 1")
+    if mask_token_id is not None and not 0 <= mask_token_id < vocab:
+        # -1 would index from the end and hide the last token of the vocab.
+        raise ValueError(f"mask_token_id must be in [0, {vocab}), got {mask_token_id}")
     with torch.no_grad():
         logits = draft_logits.float()
         if mask_token_id is not None:
@@ -333,6 +336,10 @@ class FuseSpecOptions:
     draft_lora_rank: int | None = None
 
     def validate(self) -> None:
+        for name in ("draft_tail_top_k", "bigram_top_k", "draft_lora_rank"):
+            value = getattr(self, name)
+            if value is not None and type(value) is not int:
+                raise ValueError(f"fusespec {name} must be a whole number, got {value!r}")
         if self.draft_tail_top_k < 1 or self.bigram_top_k < 2:
             raise ValueError("draft_tail_top_k must be >= 1 and bigram_top_k >= 2")
         for name in ("w_tv", "w_ce", "decay_tau"):

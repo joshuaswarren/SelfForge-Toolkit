@@ -731,7 +731,8 @@ def run_gates(
     slice_tasks = slice_tasks if slice_tasks is not None else build_closed_slice(n_tasks=12)
     closed = closed_slice_gate(score_closed_slice(lt2_policy(model, n_loops), slice_tasks),
                                score_closed_slice(lt2_policy(work, n_loops), slice_tasks))
-    ctx_len = min(task["ctx_len"] for task in slice_tasks)
+    # measured, not read from the task's own "ctx_len": the 5k verdict hangs on it
+    ctx_len = min(len(task["tokens"]) for task in slice_tasks)
     niah = lrg.recall_regression_gate(
         score_niah_recall(model, ctx_len=niah_ctx, n_loops=n_loops),
         score_niah_recall(work, ctx_len=niah_ctx, n_loops=n_loops), min_keys=1)

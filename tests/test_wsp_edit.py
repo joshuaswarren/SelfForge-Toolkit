@@ -411,6 +411,17 @@ def test_gate_verdict_keeps_pass_for_the_5k_slice():
     assert wsp.gate_verdict(failed, 5120) == wsp.gate_verdict(failed, 512) == "fail"
 
 
+def test_run_gates_measures_the_slice_instead_of_trusting_its_label():
+    """Only a 5,000-token slice earns ``pass``; a 512-token slice that says 5,120 is still 512."""
+    model = tiny_lt2(d=16, loops=2, seed=1)
+    tasks = [{**task, "ctx_len": wsp.CLOSED_SLICE_MIN_CONTEXT}
+             for task in wsp.build_closed_slice(4, min_context=512, seed=5)]
+    dirs = wsp.directions_from_tasks(model, tasks)
+    report = wsp.run_gates(model, directions=dirs, patch=wsp.build_lora_patch(model, dirs, scale=1.0),
+                           slice_tasks=tasks, niah_ctx=512, n_loops=2)
+    assert report["gates"]["closed_slice_nonregression"]["ctx_len"] == 512
+
+
 def test_run_gates_fails_a_model_that_solves_nothing():
     model = tiny_lt2(d=16, loops=2, seed=1)
     # the longer tasks come first: the gate must report the SHORTEST context

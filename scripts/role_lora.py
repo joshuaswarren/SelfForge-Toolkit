@@ -513,11 +513,23 @@ def score(role: str, heldout: str | Path, answers: str | Path, verdicts: str | P
 # ---- adapter manifest ---------------------------------------------------------------------------
 
 def _tensor_names(path: Path) -> list[str]:
-    with path.open("rb") as fh:
-        size = struct.unpack("<Q", fh.read(8))[0]
-        if size > path.stat().st_size:
-            raise Refused(f"{path} is not a safetensors file")
-        return [name for name in json.loads(fh.read(size)) if name != "__metadata__"]
+    """The names in the header, once the data after it is as long as the header says.
+
+    The header comes first, so a half-copied file still names every tensor.
+    """
+    held = path.stat().st_size - 8
+    try:
+        with path.open("rb") as fh:
+            size = struct.unpack("<Q", fh.read(8))[0]
+            if size > held:
+                raise ValueError("the header is cut off")
+            tensors = {name: entry for name, entry in json.loads(fh.read(size)).items() if name != "__metadata__"}
+        wanted = max((entry["data_offsets"][1] for entry in tensors.values()), default=0)
+    except (struct.error, ValueError, RecursionError, KeyError, IndexError, TypeError, AttributeError) as why:
+        raise Refused(f"{path} is not a safetensors file") from why
+    if held - size != wanted:
+        raise Refused(f"{path} has {held - size} bytes of tensor data, not {wanted}; copy it again")
+    return list(tensors)
 
 
 def _check_weights(path: Path) -> None:
@@ -544,7 +556,12 @@ def _adapter(folder: Path, base: str) -> dict:
     config_path = folder / "adapter_config.json"
     if not config_path.is_file():
         raise Refused(f"{folder} has no adapter_config.json")
-    config = json.loads(config_path.read_text())
+    try:
+        config = json.loads(config_path.read_text())
+    except (ValueError, RecursionError):
+        config = None
+    if not isinstance(config, dict):
+        raise Refused(f"{config_path} is not a JSON object")
     peft = "peft_type" in config
     _check_config(folder, config, config.get("peft_type" if peft else "fine_tune_type"))
     trained_on = config.get("base_model_name_or_path" if peft else "model")
@@ -587,23 +604,30 @@ def verify(path: str | Path) -> str:
         schema = made["schema"]
         listed = {role: {Path(a["path"]) / name: recorded for name, recorded in a["files"].items()}
                   for role, a in made["adapters"].items()}
-    except (OSError, ValueError) as why:
+        may_serve = {"--lora-module", *(f"{role}={a['path']}" for role, a in made["adapters"].items() if a.get("gate") == "pass")}
+        unproven = [str(arg) for arg in made.get("mlx_serve_args", []) if arg not in may_serve]
+    except (OSError, ValueError, RecursionError) as why:  # JSON nested too deep is a RecursionError
         raise Refused(f"{path} cannot be read: {why}") from why
     except (KeyError, TypeError, AttributeError):
-        schema, listed = None, {}
+        schema, listed, unproven = None, {}, []
     if schema != MANIFEST_SCHEMA:
         raise Refused(f"{path} is not a {MANIFEST_SCHEMA} manifest")
     if not listed:
         raise Refused(f"{path} lists no adapters")
-    bad = []
+    bad = [f"mlx_serve_args has {arg}, which is no listed adapter that passed its gate" for arg in unproven]
     for role, files in listed.items():
-        if not any(file.suffix == ".safetensors" for file in files):
-            bad.append(f"{role}: the manifest has no hash for its weights")
+        for what, found in (("weights", any(file.suffix == ".safetensors" for file in files)),
+                            ("config", any(file.name == "adapter_config.json" for file in files))):
+            if not found:
+                bad.append(f"{role}: the manifest has no hash for its {what}")
         for file, recorded in files.items():
-            if not file.is_file():
-                bad.append(f"{role}: {file} is missing")
-            elif sha256(file) != recorded:
-                bad.append(f"{role}: {file} has changed")
+            try:
+                if not file.is_file():
+                    bad.append(f"{role}: {file} is missing")
+                elif sha256(file) != recorded:
+                    bad.append(f"{role}: {file} has changed")
+            except OSError as why:
+                bad.append(f"{role}: {file} cannot be read: {why.strerror or why}")
     if bad:
         raise Refused("; ".join(bad))
     return f"{len(listed)} adapters match {path}"

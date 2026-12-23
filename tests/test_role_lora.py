@@ -452,6 +452,51 @@ def test_manifest_accepts_peft_and_mlx_adapters_and_serves_only_gated_ones(tmp_p
     assert made["adapters"]["triage"]["gate"] == "not run" and made["mlx_serve_args"] == []
 
 
+def whole_adapter(folder):
+    """An adapter as PEFT saves it, with real tensor data."""
+    torch, st = pytest.importorskip("torch"), pytest.importorskip("safetensors.torch")
+    weights = peft(folder) / "adapter_model.safetensors"
+    st.save_file({f"m.q_proj.lora_{side}.weight": torch.ones(4, 4) for side in "AB"}, weights, metadata={"format": "pt"})
+    return weights
+
+
+def test_a_half_copied_adapter_is_refused_not_hashed(tmp_path):
+    weights = whole_adapter(tmp_path / "p")
+    whole = weights.read_bytes()
+    assert rl.manifest("base/9b", {"triage": tmp_path / "p"}, {}, {})["adapters"]["triage"]["files"][weights.name]
+    data = len(whole) - 128  # two float32 tensors of 4 x 4
+    # The header comes first, so a copy that stops anywhere after it still names every tensor.
+    for size in (len(whole) - 1, len(whole) - 64, data):
+        weights.write_bytes(whole[:size])
+        with pytest.raises(rl.Refused, match=f"{size - data} bytes of tensor data, not 128"):
+            rl.manifest("base/9b", {"triage": tmp_path / "p"}, {}, {})
+    weights.write_bytes(whole + b"\0")
+    with pytest.raises(rl.Refused, match="129 bytes of tensor data, not 128"):
+        rl.manifest("base/9b", {"triage": tmp_path / "p"}, {}, {})
+
+
+@pytest.mark.parametrize("raw", [
+    b"", b"\0" * 7, struct.pack("<Q", 9) + b"[1, 2]", struct.pack("<Q", 8) + b"not json", struct.pack("<Q", 2) + b"[]",
+    struct.pack("<Q", 8) + b'{"a": 1}', struct.pack("<Q", 9) + b'{"a": {}}', struct.pack("<Q", 4) + b"\xff\xfe\xfd\xfc",
+    struct.pack("<Q", 100_000) + b"[" * 100_000,
+], ids=["empty", "short-size", "short-header", "text", "list", "number", "no-offsets", "not-utf8", "nested"])
+def test_a_damaged_weight_file_is_refused_by_the_command(tmp_path, capsys, raw):
+    folder = peft(tmp_path / "p")
+    (folder / "adapter_model.safetensors").write_bytes(raw)
+    args = ["manifest", "--base", "base/9b", "--adapter", f"triage={folder}", "--out", str(tmp_path / "roles.json")]
+    assert rl.main(args) == rl.REFUSE and "is not a safetensors file" in capsys.readouterr().err
+    assert not (tmp_path / "roles.json").exists()
+
+
+@pytest.mark.parametrize("text", ["", '{"peft_type": "LO', "[]", "3", "[" * 100_000],
+                         ids=["empty", "cut", "list", "number", "nested"])
+def test_a_damaged_adapter_config_is_refused_by_the_command(tmp_path, capsys, text):
+    folder = peft(tmp_path / "p")
+    (folder / "adapter_config.json").write_text(text)
+    args = ["manifest", "--base", "base/9b", "--adapter", f"triage={folder}", "--out", str(tmp_path / "roles.json")]
+    assert rl.main(args) == rl.REFUSE and "adapter_config.json is not a JSON object" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("kw, why", [
     ({"names": ("m.q_proj.weight",)}, "merged"),
     ({"names": ("m.q_proj.lora_A.weight",)}, "pair"),
@@ -499,6 +544,37 @@ def test_verify_reads_the_manifest_back_and_names_every_changed_file(tmp_path, c
     assert str(triage / "adapter_config.json") not in err
 
 
+def test_verify_covers_the_config_and_what_the_server_is_told_to_load(tmp_path):
+    made = rl.manifest("base/9b", {"triage": peft(tmp_path / "t"), "sentinel": peft(tmp_path / "s")}, {}, {})
+    made["adapters"]["triage"]["gate"] = "pass"
+    out, served = tmp_path / "roles.json", ["--lora-module", f"triage={tmp_path / 't'}"]
+
+    def check(**change):
+        out.write_text(json.dumps(made | change))
+        return rl.verify(out)
+
+    assert "2 adapters match" in check(mlx_serve_args=served) and "2 adapters match" in check(mlx_serve_args=[])
+    # An adapter from another folder, one that did not pass its gate, and an argument nobody recorded.
+    for args in (["--lora-module", "triage=elsewhere"], ["--lora-module", f"sentinel={tmp_path / 's'}"], [*served, "--merge"]):
+        with pytest.raises(rl.Refused, match="mlx_serve_args has " + re.escape(args[-1])):
+            check(mlx_serve_args=args)
+    # The config sets r and alpha, so without its hash the adapter's strength is unchecked.
+    del made["adapters"]["triage"]["files"]["adapter_config.json"]
+    with pytest.raises(rl.Refused, match="triage: the manifest has no hash for its config"):
+        check(mlx_serve_args=served)
+
+
+def test_verify_refuses_a_file_it_cannot_read(tmp_path, monkeypatch, capsys):
+    made = rl.manifest("base/9b", {"triage": peft(tmp_path / "t")}, {}, {})
+    (tmp_path / "roles.json").write_text(json.dumps(made))
+
+    def denied(path):
+        raise PermissionError(13, "Permission denied", str(path))
+    monkeypatch.setattr(rl, "sha256", denied)
+    assert rl.main(["verify", "--manifest", str(tmp_path / "roles.json")]) == rl.REFUSE
+    assert "adapter_model.safetensors cannot be read: Permission denied" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("text, why", [
     ('{"schema": "role-adap', "cannot be read"),
     ('["role-adapters/1"]', "not a role-adapters/1 manifest"),
@@ -515,3 +591,29 @@ def test_verify_never_passes_a_manifest_that_proves_nothing(tmp_path, text, why)
     (tmp_path / "roles.json").write_text(text)
     with pytest.raises(rl.Refused, match=why):
         rl.verify(tmp_path / "roles.json")
+
+
+def test_verify_refuses_with_44_what_it_cannot_read(tmp_path, capsys, monkeypatch):
+    """Both used to end in a traceback and exit 1, outside the 0-or-44 contract."""
+    out = tmp_path / "roles.json"
+    out.write_text("[" * 100_000 + "]" * 100_000)
+    assert rl.main(["verify", "--manifest", str(out)]) == rl.REFUSE
+    assert "cannot be read" in capsys.readouterr().err
+
+    triage, sentinel = peft(tmp_path / "t"), peft(tmp_path / "s", r=8)
+    assert rl.main(["manifest", "--base", "base/9b", "--adapter", f"triage={triage}", "--adapter", f"sentinel={sentinel}", "--out", str(out)]) == 0
+    weights, hash_file = triage / "adapter_model.safetensors", rl.sha256
+
+    def no_permission(path):
+        if Path(path) == weights:
+            raise PermissionError(13, "Permission denied", str(path))
+        return hash_file(path)
+
+    monkeypatch.setattr(rl, "sha256", no_permission)
+    (sentinel / "adapter_config.json").unlink()
+    capsys.readouterr()
+    assert rl.main(["verify", "--manifest", str(out)]) == rl.REFUSE
+    err = capsys.readouterr().err
+    # The unreadable file does not hide the other findings.
+    assert f"triage: {weights} cannot be read: Permission denied" in err
+    assert f"sentinel: {sentinel / 'adapter_config.json'} is missing" in err

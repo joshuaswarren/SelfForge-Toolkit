@@ -4,6 +4,7 @@ Run: python3 -m pytest tests/test_qwen4_rl_stability.py   (torch; the real-model
 """
 import math
 import sys
+from decimal import Decimal, localcontext
 from pathlib import Path
 
 import pytest
@@ -163,10 +164,13 @@ class TestFreezeGuardFailures:
 
 
 class TestProbabilityChange:
-    def test_matches_float64_where_subtraction_fails(self):
+    def test_is_exact_where_subtraction_fails(self):
         p = torch.tensor([-1.0, -0.5, -3.0, -1e-6], dtype=torch.float32)
         s = torch.nextafter(p, torch.tensor(-math.inf))
-        exact = (p.double().exp() - s.double().exp()).abs()
+        with localcontext() as context:
+            context.prec = 50  # float64 is not enough here: it is off by 0.1% for the last pair
+            exact = torch.tensor([float(Decimal(a).exp() - Decimal(b).exp()) for a, b in zip(p.tolist(), s.tolist())],
+                                 dtype=torch.float64)
         ours = (probability_change(p, s).double() - exact).abs() / exact
         naive = ((p.exp() - s.exp()).abs().double() - exact).abs() / exact
         assert ours.max() < 1e-5 < 0.05 < naive.max()

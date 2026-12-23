@@ -108,6 +108,8 @@ def _probe(row: dict, fields: tuple[str, ...]) -> str:
 def _route_row(row: dict, mapping: dict[str, str] | None) -> str:
     role = mapping.get(str(row.get("task_id"))) if mapping else None
     if role is not None:
+        if role not in ROLES:
+            raise Refused(f"mapping assigns unknown role {role!r} to {row.get('task_id')!r}")
         return role
     text = _probe(row, _MATCH_FIELDS).lower()
     if any(word in text for word in _VERIFIER):

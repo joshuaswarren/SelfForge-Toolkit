@@ -31,7 +31,8 @@ python3 scripts/gen81_recipe_gate.py merge --corpus corpus/ --train-receipt gen8
 Rows are counted after bad rows, exact and near duplicates, and text from OptBench-v5, v5h or the Apple held-out set
 are dropped. So repeating rows does not reach 1,200. A usable row ends with an assistant answer, and:
 
-* **replay** is labeled `replay: true`, `replay_source: base-self-generated`, `replay_kind: general`;
+* **replay** is labeled `replay: true`, `replay_source: base-self-generated`, `replay_kind: general`. Let
+  `replay_curator.py` set these labels from the traces (`replay-curator.md`);
 * **cuda** is a graded win from `gen8_shard_packager.py`: `backend: cuda`, `grade: win`;
 * **apple** is a graded win whose answer OptBench-Apple can parse into a kernel and a Python `forward(...)` twin. The
   held-out prompt asks for one fenced `json` object with `source` and `python_twin`.

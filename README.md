@@ -479,6 +479,9 @@ licenses + provenance beside each tree):
   command, scores the adapter against the base on held-out tasks, and writes a
   manifest for request-time serving. No adapter is trained yet; see
   `docs/role-lora.md`
+- `scripts/replay_curator.py`: turns raw model traces into labeled replay rows
+  for the Gen-8.1 recipe gate. Drops failed, cut-off, looping, leaked and
+  duplicate answers with a counted reason; see `docs/replay-curator.md`
 - `scripts/export_gguf.sh` — merged → Q4_K_M GGUF (gates included)
 - `tests/` — pytest suite covering DPG, GSQ-RCO quantization, whole-program
   speedup-coverage grading, ArtRL + RSI-Audit, DPG A/B eval, and GGUF

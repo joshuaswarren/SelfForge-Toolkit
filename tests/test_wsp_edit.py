@@ -109,18 +109,20 @@ def test_placebo_refuses_zero_direction():
 def test_lora_delta_matches_the_first_order_formula():
     model = tiny_lt2(d=16, loops=2)
     dirs = directions_of(model)
-    patch = wsp.build_lora_patch(model, dirs, scale=1.5)
-    assert patch["targets"] == sorted(wsp.DEFAULT_TARGETS)
+    # mlp.2 is 64 -> 16: non-square, so it can only take the writing side
+    targets = (*wsp.DEFAULT_TARGETS, "looped.block.mlp.2")
+    patch = wsp.build_lora_patch(model, dirs, scale=1.5, targets=targets)
+    assert patch["targets"] == sorted(targets)
 
     modules = dict(model.named_modules())
     d_hat = dirs.closing / dirs.closing.norm()
-    for name in wsp.DEFAULT_TARGETS:
+    for name in targets:
         linear = modules[name]
         weight = linear.weight.detach()
         if linear.in_features == 16:
             want = 1.5 * torch.outer(weight @ dirs.closing, d_hat)
         else:
-            want = 1.5 * torch.outer(dirs.closing, weight @ d_hat)
+            want = 1.5 * torch.outer(dirs.closing, weight.T @ d_hat)
         key = f"base_model.model.{name}.lora_A.weight"
         a, b = patch["tensors"][key], patch["tensors"][f"base_model.model.{name}.lora_B.weight"]
         assert torch.allclose(b @ a, want, atol=1e-4)
@@ -248,6 +250,17 @@ def test_dt_sweep_boundary_maximum_fails_the_gate():
     assert report["monotonic_gate"]["at_boundary"] is True
 
 
+def test_dt_sweep_lower_boundary_maximum_fails_the_gate():
+    report = wsp.gdn_dt_sweep(
+        ToyGDN(), lambda work, offset: {"recall": -float(work.dt_bias[0]),
+                                        "slice": 0.0, "effort": abs(offset)},
+        max_offset=0.25, points=5)
+    assert report["chosen_index"] == 0
+    assert report["chosen_offset"] == pytest.approx(-0.25)
+    assert report["monotonic_gate"]["at_boundary"] is True
+    assert report["monotonic_gate"]["pass"] is False
+
+
 def test_dt_sweep_refuses_bad_ranges_and_missing_params():
     with pytest.raises(wsp.Refused, match="max_offset"):
         wsp.gdn_dt_sweep(ToyGDN(), lambda *_: {}, max_offset=2.0)
@@ -268,6 +281,9 @@ def test_monotonic_effort_gate_units():
     assert ok["pass"] is True
     assert wsp.monotonic_effort_gate([0.2, 0.4, 0.3, 0.5], chosen=3)["pass"] is False
     assert wsp.monotonic_effort_gate([0.1, 0.2, 0.3, 0.4], chosen=3)["pass"] is False
+    lower = wsp.monotonic_effort_gate([0.9, 0.5, 0.3, 0.2, 0.1], chosen=0,
+                                      effort=[5, 4, 3, 2, 1])
+    assert lower["at_boundary"] is True and lower["pass"] is False
     # a farther-out point that outscores the chosen one means the choice is
     # the bound in disguise
     assert wsp.monotonic_effort_gate([0.5, 0.2, 0.3], chosen=2,

@@ -250,7 +250,7 @@ def build_lora_patch(
         if linear.in_features == d:
             a, b = unit, scale * (weight @ directions.closing)
         elif linear.out_features == d:
-            a, b = weight @ unit, scale * directions.closing
+            a, b = weight.T @ unit, scale * directions.closing
         else:
             raise Refused(f"target {name!r} is {linear.in_features}->{linear.out_features} "
                           f"but the direction width is {d}: neither side matches, so "
@@ -369,8 +369,8 @@ def monotonic_effort_gate(quality: Sequence[float], chosen: int,
 
     - the quality curve must not decrease on the way up to the chosen offset
       (a chosen point behind a dip is noise, not mechanism);
-    - the chosen offset must not be the boundary of the searched range (a
-      maximum at the bound means the bound is doing the work);
+    - the chosen offset must not be either boundary of the searched range (a
+      maximum at a bound means the bound is doing the work);
     - with an effort curve (for the dt sweep, the deviation |offset|), no
       point with strictly MORE deviation may outscore the chosen one: extra
       effort must pay, or the choice is the bound in disguise.
@@ -378,7 +378,7 @@ def monotonic_effort_gate(quality: Sequence[float], chosen: int,
     if not 0 <= chosen < len(quality):
         raise Refused("chosen index outside the sweep")
     rising = all(quality[i + 1] >= quality[i] - 1e-12 for i in range(chosen))
-    boundary = chosen == len(quality) - 1
+    boundary = chosen in (0, len(quality) - 1)
     effort_ok = True
     if effort is not None:
         effort_ok = not any(quality[i] > quality[chosen] + 1e-12

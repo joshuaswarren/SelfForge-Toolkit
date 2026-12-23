@@ -26,8 +26,7 @@ Usage:
     python3 scripts/sample_efficiency_ablation.py --synthetic      # CPU toy, seconds
     python3 scripts/sample_efficiency_ablation.py --pool t.jsonl   # check a real pool
 
-A real run calls ``run_ablation(pool, policy_factory, evaluate)``: see
-``docs/efficiency-lab.md``.
+``ablation_lora_policy.py`` runs it on a real model; see ``docs/efficiency-lab.md``.
 """
 
 from __future__ import annotations
@@ -245,24 +244,40 @@ def run_ablation(
     budgets: Sequence[int] = BUDGETS,
     seeds: Sequence[int] = (0, 1, 2),
     source: str = "real",
+    policy_name: str = "",
+    checkpoint: Path | None = None,
 ) -> dict[str, Any]:
-    """``evaluate(policy)`` returns {held-out task id: solved} for every held-out task."""
+    """``evaluate(policy)`` returns {held-out task id: solved} for every held-out task.
+
+    ``checkpoint`` is a JSONL file of finished cells. A rerun with the same pool and
+    ``policy_name`` skips them, so the name must cover every setting of the policy."""
     holdout = heldout_tasks() if holdout is None else holdout
     if leaked := {t.task_id for t in pool} & set(holdout):
         raise ValueError(f"held-out tasks in the training pool: {sorted(leaked)[:3]}")
     if len(seeds) % 2 == 0 or len(set(seeds)) != len(seeds):
         raise ValueError("use an odd number of distinct seeds, so each task has a majority result")
+    run_id = hashlib.sha256(json.dumps([policy_name, sorted(t.trace_id for t in pool)]).encode()).hexdigest()[:16]
+    done = {}
+    if checkpoint and checkpoint.exists():
+        rows = map(json.loads, checkpoint.read_text(encoding="utf-8").splitlines())
+        done = {tuple(row["cell"]): row["solved"] for row in rows}
     solved: dict[tuple[int, str], list[Mapping[str, bool]]] = {}
     costs: dict[tuple[int, str], list[int]] = {}
     for seed in seeds:
         for budget, traces in nested_plan(pool, budgets, seed).items():
             steps = [step for trace in traces for step in trace.steps]
             for arm in ARMS:
-                policy = policy_factory(seed)
-                policy.train(steps, advantages(traces, arm, seed))
-                result = dict(evaluate(policy))
+                cell = (run_id, seed, budget, arm)
+                result = done.get(cell)
+                if result is None:
+                    policy = policy_factory(seed)
+                    policy.train(steps, advantages(traces, arm, seed))
+                    result = dict(evaluate(policy))
                 if set(result) != set(holdout):
                     raise ValueError(f"held-out results cover {len(result)} tasks, expected all {len(holdout)}")
+                if checkpoint and cell not in done:
+                    with checkpoint.open("a", encoding="utf-8") as log:
+                        log.write(json.dumps({"cell": cell, "solved": result}) + "\n")
                 solved.setdefault((budget, arm), []).append(result)
                 judged = budget if arm == SPARSE else sum(step.ok is not None for step in steps)
                 costs.setdefault((budget, arm), []).append(judged)
@@ -299,6 +314,7 @@ def run_ablation(
     return {
         "schema": SCHEMA,
         "source": source,
+        "policy": policy_name,
         "seeds": list(seeds),
         "pool": len(pool),
         "holdout_tasks": len(holdout),

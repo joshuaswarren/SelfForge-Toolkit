@@ -240,6 +240,31 @@ def test_run_refuses_incomplete_or_leaky_evaluation():
         run(pool, Recorder, lambda p: {}, holdout={"h": "x"}, budgets=(10,), seeds=(0, 1))
 
 
+def test_an_interrupted_run_resumes_without_repeating_finished_cells(tmp_path):
+    pool, log = ablation.synthetic_pool(60, seed=0), tmp_path / "cells.jsonl"
+    calls = []
+
+    def run(stop_after=99, **kwargs):
+        calls.clear()
+
+        def evaluate(policy):
+            if len(calls) == stop_after:
+                raise KeyboardInterrupt
+            calls.append(policy)
+            return {"h1": policy.credit[0] > 0, "h2": True}
+
+        return ablation.run_ablation(
+            pool, Recorder, evaluate, holdout={"h1": "x", "h2": "x"}, budgets=(10, 50), seeds=(0,), **kwargs)
+
+    whole = run(policy_name="m")
+    assert len(calls) == 6 and whole["policy"] == "m"
+    with pytest.raises(KeyboardInterrupt):
+        run(stop_after=4, policy_name="m", checkpoint=log)
+    assert run(policy_name="m", checkpoint=log) == whole and len(calls) == 2
+    run(policy_name="other model", checkpoint=log)
+    assert len(calls) == 6  # another policy never reuses these results
+
+
 def test_pool_where_the_arms_agree_is_refused():
     # One attempt per trace: localization and outcome are the same signal.
     pool = [Trace(str(i), "a", bool(i % 2), (Step(i, 0, bool(i % 2)),)) for i in range(10)]

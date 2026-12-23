@@ -46,7 +46,7 @@ import glob
 import hashlib
 import json
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -59,7 +59,7 @@ DEFAULT_JACCARD = 0.85
 NEAR_SHINGLE_N = 5
 
 # Text-bearing row fields, in preference order. Anything not listed still
-# reaches the JSON-dump fallback, so unknown row shapes are still checked.
+# reaches the whole-row fallback, so unknown row shapes are still checked.
 _TEXT_KEYS = (
     "prompt", "spec", "expect", "response", "text", "title", "summary",
     "prompt_md", "instruction", "problem",
@@ -75,8 +75,22 @@ _ID_KEYS = ("task_id", "task", "id")
 
 def row_text(row: Mapping[str, Any]) -> str:
     """All hygiene-relevant text on a row: messages first, then named text
-    fields, then the full JSON row as fallback so nothing slips through."""
+    fields, then the whole row as fallback so nothing slips through."""
     return pc.norm_text(" ".join(row_docs(row)))
+
+
+def _leaves(value: Any) -> Iterator[str]:
+    """Every key and value as plain text. ``json.dumps`` would escape newlines
+    and quotes, and multi-line code would then match nothing."""
+    if isinstance(value, Mapping):
+        for key in sorted(value):
+            yield str(key)
+            yield from _leaves(value[key])
+    elif isinstance(value, list):
+        for item in value:
+            yield from _leaves(item)
+    else:
+        yield str(value)
 
 
 def row_docs(row: Mapping[str, Any]) -> list[str]:
@@ -91,7 +105,7 @@ def row_docs(row: Mapping[str, Any]) -> list[str]:
         if isinstance(v, str) and v.strip():
             parts.append(v)
     if not parts:
-        parts.append(json.dumps(row, sort_keys=True))
+        parts.append(" ".join(_leaves(row)))
     return parts
 
 
@@ -150,15 +164,15 @@ def load_bench(path: str | Path, n: int = DEFAULT_NGRAM) -> dict[str, Any]:
 
 def _registry_bench(tasks: Sequence[Any], name: str,
                     n: int = DEFAULT_NGRAM) -> dict[str, Any]:
-    """Task objects -> the leak surface: id + spec/ref/bench code + the
-    generated prompt text, each as its own doc so short fields stay
-    checkable. Field-level so non-public splits (v5h held-out) are covered
-    too — `to_public_row` would rightly refuse."""
-    import optbench_v5 as v5
+    """Task objects -> the leak surface: id + spec/ref/bench code, each as its
+    own doc so short fields stay checkable. Field-level so non-public splits
+    (v5h held-out) are covered too — `to_public_row` would rightly refuse.
+    The generated prompt is left out: it is the spec plus boilerplate that every
+    OptBench prompt shares, which flagged all public prompts as leaks."""
     ids, docs = set(), []
     for t in tasks:
         ids.add(str(t.task_id).lower())
-        docs.extend([t.spec, t.ref_impl, t.bench_impl, v5.task_prompt_v5(t)])
+        docs.extend([t.spec, t.ref_impl, t.bench_impl])
     grams, short = _bench_doc_grams(docs, n)
     return {"ids": frozenset(ids), "grams": frozenset(grams),
             "short_docs": short, "docs": len(docs), "name": name}

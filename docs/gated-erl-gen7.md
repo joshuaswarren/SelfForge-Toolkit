@@ -56,8 +56,54 @@ Only the language model's full-attention q/k/v/o adapters train. MoE experts, ro
 Pass each pool's `chat_template_kwargs` to the rollout tokenizer. Call
 `grpo_loss(preset, mode, logp, old_logp, mask, passed, tools)` with `[3, 8, tokens]`
 log probabilities and a boolean generated-token mask. Pass `[3, 8]` verifier booleans and tool counts.
-Only passes earn efficiency adjustments. Each effort has equal weight in the gradient.
+Only passes earn efficiency adjustments.
 Use the plan's `lr` and `steps` for the optimizer and training loop.
+
+The loss is the mean of one token mean per effort, so long `xhigh` rollouts do not dominate.
+`effort_weight_cap: 3` limits how far an effort with few tokens in a step is scaled up. It caps the
+effort's weight, not the advantage of a rollout. If a step accumulates several micro-batches, pass
+`step_tokens`, the step's trained tokens per effort, to every call. The losses then sum to the step's
+loss, so do not average them.
+
+### Choose the checkpoint
+
+Save a checkpoint every 10 steps. Run the last few and the base model on held-out benchmarks at all
+three efforts, three attempts per task. Write one JSON line per attempt; the script's docstring shows the fields.
+
+```sh
+python scripts/gen7_checkpoint_select.py --mode compression --attempts evals.jsonl > choice.json
+```
+
+A checkpoint is refused if, in any benchmark at any effort:
+
+- fewer than 90% of the tasks are graded for both models,
+- its solve rate drops by more than 5 points, or the 95% interval of the change is below zero,
+- in `compression`, it does not save both output tokens and tool calls per solved attempt.
+
+`capability` then takes the best mean solve rate. `compression` takes the fewest tokens among checkpoints
+within 1.5 points of the best mean. These limits are our choice. With the results published for the
+[Pi](https://huggingface.co/harness-hub/Qwen4-35B-A3B-pi-adapted) and
+[OpenCode](https://huggingface.co/harness-hub/Qwen4-35B-A3B-opencode-adapted) adapters they pick step 140, as released.
+The chosen checkpoint's scores are biased upward, because the same runs chose it. Report a fresh run.
+
+The report also has `budget_curves`: the share of all attempts solved within each `--budgets` value of
+output tokens, for the base and the checkpoint on the same tasks. Failed attempts count as unsolved.
+
+### Use one adapter at every effort in Oh My Pi
+
+[`configs/omp-qwen4-multi-effort`](../configs/omp-qwen4-multi-effort) has a provider (`models.yml`) and a
+role preset (`config.yml`): `smol` runs at `low`, `default` at `high`, `slow` and `plan` at `xhigh`.
+Merge `models.yml` into `~/.omp/agent/models.yml`, then:
+
+```sh
+vllm serve Qwen/Qwen4-35B-A3B --tokenizer-mode hf \
+  --enable-lora --max-lora-rank 32 --lora-modules qwen4-omp=./my-adapter \
+  --enable-auto-tool-choice --tool-call-parser qwen3_xml --reasoning-parser qwen3 --max-model-len 262144
+omp --config configs/omp-qwen4-multi-effort/config.yml --preset qwen4-multi-effort
+```
+
+For evals, fix the effort with `--model qwen4-vllm/qwen4-omp --thinking low` (or `high`, `xhigh`).
+Bring your own adapter: the only public one for Oh My Pi was trained at `xhigh` alone.
 
 ## Restore Muse-Glimmer-1.5-30B response routing
 

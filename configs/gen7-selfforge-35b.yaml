@@ -21,6 +21,7 @@ qwen4_lora:
   alpha: 64
   group_size: 8
   lr: 2.0e-5
+  effort_weight_cap: 3  # an effort with few tokens in a step is scaled up at most 3x
   # [tokens, tool calls] at which each efficiency adjustment saturates.
   capability:  # Filtered data + adapted reward
     steps: 150

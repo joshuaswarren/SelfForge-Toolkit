@@ -32,12 +32,15 @@ or standalone:
 """
 from __future__ import annotations
 
+import gc
 import hashlib
 import mmap
 import multiprocessing
 import os
 import statistics
+import struct
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -131,7 +134,7 @@ def check_bounds(fn, user_len: int, timeout: float = 30.0) -> dict:
         return {"gate": "bounds", "pass": False,
                 "detail": f"child crashed (exitcode {proc.exitcode}) - "
                           "guard-page overrun or SIGSEGV captured"}
-    ok = out_path.read_bytes() == b"ok"
+    ok = out_path.exists() and out_path.read_bytes() == b"ok"  # a child can exit 0 without finishing
     out_path.unlink(missing_ok=True)
     return {"gate": "bounds", "pass": ok,
             "detail": "ran clean inside guard pages" if ok else "child wrote no result"}
@@ -156,14 +159,15 @@ def cold_copy_bandwidth(ring_bytes: int = 256 << 20, rounds: int = 3) -> float:
 
 def sha256_parity(fn_a, fn_b, payloads: list[bytes]) -> dict:
     """Gate 4a (bit-exact parity): sha256(fn_a(x)) == sha256(fn_b(x)) for
-    every payload, mirroring wxray's raw/unpacked streamer pair."""
+    every payload, mirroring wxray's raw/unpacked streamer pair. No payloads
+    is a fail: nothing was compared."""
     mismatches = []
     for i, x in enumerate(payloads):
         ha = hashlib.sha256(fn_a(x)).hexdigest()
         hb = hashlib.sha256(fn_b(x)).hexdigest()
         if ha != hb:
             mismatches.append(i)
-    return {"gate": "parity", "pass": not mismatches,
+    return {"gate": "parity", "pass": bool(payloads) and not mismatches,
             "payloads": len(payloads), "mismatches": mismatches}
 
 
@@ -184,41 +188,44 @@ def verify_kernel(candidate, input_bytes: bytes, expected: bytes,
     """All four gates in one call: bounds, parity vs expected, and the
     achieved throughput as a percentage of empirical copy bandwidth.
 
-    The bounds gate runs the CANDIDATE (via an adapter that honors the
-    guarded raw (addr, len) pointer contract): the input is copied into the
-    guarded page and the candidate's output copied back out, so a candidate
-    that overruns the page or crashes the child fails the gate instead of
-    the grader."""
+    The CANDIDATE runs only in the forked child, on the real input, and the
+    child sends back its output and time. One that crashes, raises, hangs or
+    corrupts its heap cannot take the grader with it. The candidate gets a
+    bytes copy, so the guard page does not catch a small overread of its
+    input; a kernel that takes a raw pointer belongs in ``check_bounds``."""
     import ctypes
 
-    def guarded_adapter(candidate):  # noqa: ANN001 - returns child callback
-        def run(addr, length):  # pragma: no cover - runs in the child
-            buf = (ctypes.c_char * length).from_address(addr)
-            out = candidate(bytes(buf))
-            out_bytes = bytes(out)
-            if len(out_bytes) > length:
-                raise ValueError("candidate output exceeds the guarded page")
-            buf[: len(out_bytes)] = out_bytes
-        return run
+    def run(addr, length):  # pragma: no cover - runs in the child
+        buf = (ctypes.c_char * length).from_address(addr)
+        buf.raw = input_bytes
+        data = buf.raw
+        candidate(data)  # warm-up, so the timed run is not the first
+        t0 = time.perf_counter()
+        out = bytes(candidate(data))
+        dt = time.perf_counter() - t0
+        if len(out) > length:
+            raise ValueError("candidate output exceeds the guarded page")
+        buf[: len(out)] = out
+        gc.collect()  # walks the heap, so a candidate that overwrote it faults here
+        result.write_bytes(struct.pack("d", dt) + out)
 
     report: dict = {"schema": SCHEMA, "gates": []}
-    bounds = check_bounds(guarded_adapter(candidate), len(input_bytes))
-    report["gates"].append(bounds)
-    if not bounds["pass"]:
-        # the candidate faulted under fork isolation; running it in the
-        # grader's own process would segfault the grader (wA review fix)
-        report["gates"].append({"gate": "parity", "pass": False,
-                                "detail": "skipped: candidate failed the "
-                                          "bounds gate"})
-        report["pass"] = False
-        return report
-    parity = sha256_parity(candidate, lambda x: expected, [input_bytes])
+    with tempfile.TemporaryDirectory(prefix="kvg-") as tmp:
+        result = Path(tmp) / "result"
+        bounds = check_bounds(run, len(input_bytes))
+        report["gates"].append(bounds)
+        if not bounds["pass"]:
+            report["gates"].append({"gate": "parity", "pass": False,
+                                    "detail": "skipped: candidate failed the "
+                                              "bounds gate"})
+            report["pass"] = False
+            return report
+        sent = result.read_bytes()
+    (dt,), out = struct.unpack("d", sent[:8]), sent[8:]
+    parity = sha256_parity(lambda x: out, lambda x: expected, [input_bytes])
     report["gates"].append(parity)
 
-    t0 = time.perf_counter()
-    out = candidate(input_bytes)
-    dt = max(1e-9, time.perf_counter() - t0)
-    achieved = len(out) / dt
+    achieved = len(out) / max(1e-9, dt)
     report["achieved_bytes_per_s"] = round(achieved, 1)
     try:
         report["roofline_pct"] = roofline_pct(achieved, ring_bytes)

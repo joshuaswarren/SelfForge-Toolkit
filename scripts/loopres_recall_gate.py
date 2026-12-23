@@ -97,6 +97,9 @@ def build_multi_needle_ntk4k_fixture(
         raise ValueError(f"this gate fixes n_keys={DEFAULT_NUM_KEYS}, got {n_keys}")
     if ctx_len < 512:
         raise ValueError(f"ctx_len must be >= 512, got {ctx_len}")
+    if vocab_hi > min(key_base, value_base) or abs(key_base - value_base) < n_keys:
+        raise ValueError(f"filler ids (below {vocab_hi}), keys (from {key_base}) and values "
+                         f"(from {value_base}) must not overlap")
     rng = rng or random.Random(10815)
     tokens = [rng.randrange(3, vocab_hi) for _ in range(ctx_len)]
     span_lo, span_hi = 64, ctx_len - 128
@@ -156,10 +159,11 @@ def recall_regression_gate(
     baseline: dict,
     candidate: dict,
     *,
-    min_keys: int = 0,
+    min_keys: int = 1,
     tol: float = 1e-9,
 ) -> dict:
-    """Fail-closed if any key recall regresses below baseline."""
+    """Fail-closed if any key recall regresses below baseline. The candidate
+    must recall ``min_keys`` keys: 0 against 0 cannot show a regression."""
     id_b = _fixture_identity(baseline)
     id_c = _fixture_identity(candidate)
     fixture_ok = id_b == id_c and all(v is not None for v in id_b)
@@ -255,7 +259,7 @@ def main(argv=None) -> int:
     c = sub.add_parser("check", help="regression gate between two score JSON files")
     c.add_argument("--baseline", type=Path, required=True)
     c.add_argument("--candidate", type=Path, required=True)
-    c.add_argument("--min-keys", type=int, default=0)
+    c.add_argument("--min-keys", type=int, default=1)
     a = ap.parse_args(argv)
     if a.cmd == "demo":
         fix = build_multi_needle_ntk4k_fixture(rng=random.Random(a.seed))

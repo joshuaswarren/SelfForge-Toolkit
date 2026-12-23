@@ -671,6 +671,12 @@ def cmd_task(args) -> int:
     catalyst_dir = Path(args.catalyst_adapter)
     if not catalyst_dir.is_dir():
         raise Refused(f"{catalyst_dir}: no such adapter directory")
+    # A bad post-step argument must not cost a training run first.
+    if not 0.0 < args.rho <= 1.0:
+        raise Refused(f"rho must be above 0 and at most 1, got {args.rho}")
+    lambdas = _lambdas(args.lambdas)
+    if args.fisher_file and not Path(args.fisher_file).is_file():
+        raise Refused(f"{args.fisher_file}: no such Fisher file")
 
     sim = out / "sim"
     simulate_dir(post, catalyst_dir, sim)
@@ -702,12 +708,10 @@ def cmd_task(args) -> int:
     sim_ft = out / "sim-ft"
     simulate_dir(sim, update_dir, sim_ft)
     merged = out / "merged"
-    if not 0.0 < args.rho <= 1.0:
-        raise Refused(f"rho must be above 0 and at most 1, got {args.rho}")
     from catalyst_merge import merge_dirs
 
     receipts = merge_dirs(post, sim, sim_ft, fisher_path, merged,
-                          rho=args.rho, fisher_on=args.fisher_on, lambdas=_lambdas(args.lambdas))
+                          rho=args.rho, fisher_on=args.fisher_on, lambdas=lambdas)
     report = {
         "schema": SCHEMA, "post": str(post), "sim": str(sim), "sim_ft": str(sim_ft),
         "catalyst": str(catalyst_dir), "adapter": str(update_dir), "fisher": str(fisher_path),

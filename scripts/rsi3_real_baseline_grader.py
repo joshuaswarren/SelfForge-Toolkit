@@ -134,13 +134,16 @@ def python_baseline_was_compiled(row: dict[str, Any]) -> bool:
     """True when the harness ran the Python baseline through ``torch.compile``.
 
     The label alone is not enough. The row must also have both timings, and the
-    compiled run must be faster than the eager one, or nothing shows that the
-    compiler did anything."""
+    compiled run must beat the eager one by more than the tie band, or nothing
+    shows that the compiler did anything."""
     timing = row.get("timing")
     if not str(row.get("ref_impl") or "").startswith("torch.compile(") or not isinstance(timing, dict):
         return False
     eager, compiled = timing.get("do_bench_eager_ms"), timing.get("do_bench_ref_impl_ms")
-    return all(isinstance(v, (int, float)) for v in (eager, compiled)) and 0 < compiled < eager
+    if not all(type(v) in (int, float) and 0 < v < float("inf") for v in (eager, compiled)):
+        return False
+    # Two runs of the same eager code differ by noise: a fallback to eager is "faster" half the time.
+    return eager / compiled > 1 + TIE_BAND
 
 
 def baseline_source_is_eager(row: dict[str, Any]) -> bool:

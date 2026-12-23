@@ -482,3 +482,31 @@ def test_manifest_refuses_missing_files_and_scores_from_other_data(tmp_path, dat
         rl.manifest("base/9b", {"triage": adapter}, {"triage": data}, {"triage": other})
     with pytest.raises(rl.Refused, match="sentinel"):
         rl.manifest("base/9b", {"sentinel": adapter}, {}, {"sentinel": other})
+
+
+def test_verify_reads_the_manifest_back_and_names_every_changed_file(tmp_path, capsys):
+    triage, sentinel, out = peft(tmp_path / "t"), peft(tmp_path / "s", r=8), tmp_path / "roles.json"
+    assert rl.main(["manifest", "--base", "base/9b", "--adapter", f"triage={triage}", "--adapter", f"sentinel={sentinel}", "--out", str(out)]) == 0
+    assert rl.main(["verify", "--manifest", str(out)]) == 0
+    assert "2 adapters match" in capsys.readouterr().out
+
+    weights = triage / "adapter_model.safetensors"
+    weights.write_bytes(weights.read_bytes()[:-1] + b" ")  # the same size
+    (sentinel / "adapter_config.json").unlink()
+    assert rl.main(["verify", "--manifest", str(out)]) == rl.REFUSE
+    err = capsys.readouterr().err
+    assert f"triage: {weights} has changed" in err and f"sentinel: {sentinel / 'adapter_config.json'} is missing" in err
+    assert str(triage / "adapter_config.json") not in err
+
+
+@pytest.mark.parametrize("text, why", [
+    ('{"schema": "role-adap', "cannot be read"),
+    ('["role-adapters/1"]', "not a role-adapters/1 manifest"),
+    ('{"schema": "role-score/1", "adapters": {}}', "not a role-adapters/1 manifest"),
+    ('{"schema": "role-adapters/1", "adapters": {}}', "lists no adapters"),
+    ('{"schema": "role-adapters/1", "adapters": {"triage": {"path": "x", "files": {}}}}', "no hash for its weights"),
+])
+def test_verify_never_passes_a_manifest_that_proves_nothing(tmp_path, text, why):
+    (tmp_path / "roles.json").write_text(text)
+    with pytest.raises(rl.Refused, match=why):
+        rl.verify(tmp_path / "roles.json")

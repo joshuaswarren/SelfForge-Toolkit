@@ -376,3 +376,41 @@ licenses + provenance beside each tree):
   speedup-coverage grading, ArtRL + RSI-Audit, DPG A/B eval, and GGUF
   LoRA training
 - `configs/` — pinned run configs
+
+## BPB trackers for checkpoint series and code evals
+
+**EMA vs raw domain tracker.** Compares each domain's loss (BPB) on the raw
+checkpoint and its EMA twin, checkpoint by checkpoint. A domain whose raw
+checkpoint improves faster than its EMA while the other domains stay put is the
+early signature of a mix that is fitting that domain's recent data. Gaps are
+standardized against the median and MAD across domains per checkpoint, so a
+drop that hits every domain equally is invisible; a domain is flagged when its
+gap stays at least `--min-z` (2.5) and `--min-gap` (0.05 BPB) below the peer
+median for `--consecutive` (2) checkpoints, after `--warmup` (1) checkpoint.
+Categories with fewer than four domains are refused: a peer baseline needs
+peers.
+
+```bash
+python3 scripts/ema_domain_tracker.py --bpb bpb.jsonl --out-dir runs/ema-tracker
+```
+
+**Code BPB harness.** Equal weight to predicting complete files from private
+repositories and recent public-repo diffs given the surrounding code, the shape
+Prime Intellect uses for INTELLECT-5-mini's internal code benchmark. `build`
+assembles items (private trees; git commits in `--since-days` with their
+changed regions as targets and the old file as context), `score` runs a local
+HF causal LM teacher-forced over the target bytes, and `report` gives
+byte-weighted BPB per side, the 50/50 combined score, and percentile bootstrap
+95% CIs that resample whole repositories — items within a repo are not
+independent. Sides with fewer than two repos are refused; a one-repo bootstrap
+would redraw that repo forever and report a zero-width interval.
+
+```bash
+python3 scripts/code_bpb_harness.py build --private ~/repos/a ~/repos/b \
+    --git ~/repos/public --since-days 30 --out items.jsonl
+python3 scripts/code_bpb_harness.py score --model <hf-model> --items items.jsonl --out losses.jsonl
+python3 scripts/code_bpb_harness.py report --losses losses.jsonl --out-dir runs/code-bpb
+```
+
+Neither tool has been run against a real SelfForge checkpoint series or a real
+model yet; thresholds are defaults to tune on a real run.

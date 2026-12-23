@@ -138,10 +138,14 @@ def effort_weights(tokens: torch.Tensor, cap: float) -> torch.Tensor:
     the others keep their weight. An absent effort gets 0. Same rule as
     ``loss_group_max_weight`` in the trl-recipes Qwen4-35B-A3B patch.
     """
+    # `not >=` throughout: NaN fails every comparison, so it would pass a `<` check.
+    if type(cap) not in (int, float) or not cap >= 1:
+        raise ValueError("effort_weight_cap must be a number of at least 1")
     present = tokens > 0
-    if (tokens < 0).any() or not present.any():
+    if not (torch.isfinite(tokens) & (tokens >= 0)).all() or not present.any():
         raise ValueError("an optimizer step needs trained tokens")
-    fair = tokens.sum() / (present.sum() * tokens.clamp_min(1))
+    # Two divisions, not one by K * N_e: that product wraps in int32 and flips the sign.
+    fair = tokens.sum() / present.sum() / tokens.clamp_min(1)
     return torch.where(present, fair.clamp_max(cap), 0.)
 
 
@@ -157,15 +161,22 @@ def grpo_loss(cfg, mode, logp, old_logp, mask, passed, tools, clip=0.2, step_tok
             or logp.ndim != 3 or logp.shape[:2] != shape or mask.shape != logp.shape or old_logp.shape != logp.shape):
         raise ValueError("expected [effort, rollout, token] log-probs and mask, [effort, rollout] passes and tools")
     counts = mask.sum(-1)
-    if (counts == 0).any() or (tools < 0).any():
+    if (counts == 0).any() or not (tools >= 0).all():
         raise ValueError("empty rollout or negative tool count")
+    if not clip >= 0:
+        raise ValueError("clip must be at least 0")
     trained = counts.sum(-1)
-    step = trained if step_tokens is None else step_tokens
-    if step.shape != trained.shape or (step < trained).any():
+    step = trained if step_tokens is None else torch.as_tensor(step_tokens, device=trained.device)
+    if step.shape != trained.shape or not (torch.isfinite(step) & (step >= trained)).all():
         raise ValueError("step_tokens must count each effort's tokens over the whole step")
     advantages, _ = group_advantages(rewards(cfg, mode, passed, counts, tools))
     advantages = advantages * effort_weights(step, cfg["effort_weight_cap"]).unsqueeze(-1)
     ratio = (logp.float() - old_logp.detach().float()).masked_fill(~mask, 0).exp()
     adv = advantages.unsqueeze(-1)
-    surrogate = torch.minimum(ratio * adv, ratio.clamp(1 - clip, 1 + clip) * adv)
+    # A ratio past float32 (the rollout log-prob was near -inf) gives a finite loss with NaN
+    # gradients when the advantage is positive. Padding has ratio 1, so this reads trained tokens only.
+    unclipped = ratio * adv
+    if not torch.isfinite(unclipped).all():
+        raise ValueError("non-finite probability ratio on a trained token")
+    surrogate = torch.minimum(unclipped, ratio.clamp(1 - clip, 1 + clip) * adv)
     return -surrogate.masked_fill(~mask, 0).sum() / step.sum()

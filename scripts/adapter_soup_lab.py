@@ -187,6 +187,12 @@ def _in_layer_scope(key: str, layer_indices: frozenset[int] | None) -> bool:
 def _normalize_weights(weights: Sequence[float], n: int) -> list[float]:
     if len(weights) != n:
         raise ValueError(f"Expected {n} weights, got {len(weights)}")
+    # a bool is not a weight: float(True) is 1.0 and would silently scale a
+    # model by its truthiness
+    if any(isinstance(w, bool) for w in weights):
+        raise ValueError(f"Weights must be numbers, not bools, got {weights!r}")
+    if any(isinstance(w, bool) for w in weights):
+        raise ValueError(f"Weights must be numbers, not bools, got {weights!r}")
     vals = [float(w) for w in weights]
     if any(not math.isfinite(w) or w < 0.0 for w in vals):
         raise ValueError(f"Weights must be finite and >= 0, got {weights!r}")
@@ -328,7 +334,7 @@ def concat_lora_soup(
     ``w_sft * dW_sft + (1 - w_sft) * dW_rl`` bit-for-bit (matches Gen-7
     ``build_soup.py``).
     """
-    if not (0.0 <= w_sft <= 1.0 and math.isfinite(w_sft)):
+    if isinstance(w_sft, bool) or not (0.0 <= w_sft <= 1.0 and math.isfinite(w_sft)):
         raise ValueError(f"w_sft must be in [0, 1], got {w_sft!r}")
     _validate_same_schema([sft_sd, rl_sd])
     w_rl = 1.0 - float(w_sft)
@@ -376,7 +382,8 @@ def merge_linear(
 
 def _trim_tensor(delta: torch.Tensor, density: float) -> torch.Tensor:
     """Keep top-``density`` fraction of entries by absolute magnitude; zero rest."""
-    if not (0.0 < density <= 1.0):
+    # True == 1.0 numerically, so a bool density would silently mean "keep all"
+    if isinstance(density, bool) or not (0.0 < density <= 1.0):
         raise ValueError(f"density must be in (0, 1], got {density!r}")
     if density >= 1.0 or delta.numel() == 0:
         return delta.clone()

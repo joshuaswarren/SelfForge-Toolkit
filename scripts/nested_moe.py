@@ -401,14 +401,22 @@ def paired_backward(model: torch.nn.Module, small: Pools, large: Pools,
     # Both before the first backward: a refusal after it would leave half a gradient in .grad.
     _maskable(model, small)
     _check_pools(model, large)
-    losses = []
+    losses, begun = [], False
     for pools, mask in ((small, contextlib.nullcontext()), (large, mask_shared_experts(model, small))):
         with restrict_routing(model, pools), mask:
-            loss = loss_fn(model)
-            if not bool(torch.isfinite(loss)):
+            try:
+                loss = loss_fn(model)
+                finite = bool(torch.isfinite(loss))
+                if finite:
+                    begun = True
+                    (loss / 2).backward()
+            except Exception as error:  # out of memory, say; a caller may skip the batch and go on
+                if begun:
+                    error.add_note("a part of the pair's gradient may be in .grad, so call zero_grad() before going on")
+                raise
+            if not finite:
                 raise ValueError(f"the loss is not finite: {loss.item()}" + (
                     "; the smaller budget's half gradient is already in .grad, so call zero_grad() before going on"
                     if losses else ""))
-            (loss / 2).backward()
         losses.append(loss.item())
     return losses[0], losses[1]

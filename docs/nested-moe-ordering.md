@@ -70,7 +70,8 @@ The mask refuses adapters on the expert weights (LoRA factors have no row per ex
 frozen. It also refuses a pool that `restrict_routing` would refuse. `paired_backward` checks that and both pools
 before its first backward pass, so those refusals leave no gradient behind. A loss that is not finite is different:
 when it is the larger budget's, the smaller one's half gradient is already in `.grad`, and the error says to call
-`zero_grad()` before going on. The
+`zero_grad()` before going on. So does the note on any other error, such as out of memory, once the first backward
+pass has begun. The
 Gen-7 Qwen4 LoRA (`gen7_qwen4.attach`) freezes the experts, so there the pair has nothing to mask and says so.
 AdamW still applies weight decay and momentum to the shared experts.
 

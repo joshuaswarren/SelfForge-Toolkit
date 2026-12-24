@@ -271,6 +271,15 @@ class EmbeddingSkip(torch.nn.Module):
     def _reset(self, _module, _args, _kwargs) -> None:
         self.reset()
 
+    def _restart(self, _module, args, kwargs) -> None:
+        """The pre-hook of the modules between the attached one and the layers. ``_before_layer`` cannot see
+        that the last forward failed after its lookup and before the first layer: that layer never ran. A
+        module that is given token ids has yet to look them up, so an embedding no layer has read is stale."""
+        ids = args[0] if args else kwargs.get("input_ids")
+        if (self._first_runs == 0 and isinstance(ids, torch.Tensor) and not ids.is_floating_point()
+                and kwargs.get("inputs_embeds") is None):
+            self.reset()
+
     def _finish(self, _module, _args, _output) -> None:
         # The attached model's forward is over, or it failed. A lookup it made after its last layer (a
         # multi-token prediction head) belongs to no later forward. The stored embedding stays for the
@@ -391,8 +400,10 @@ class EmbeddingSkip(torch.nn.Module):
             if not bool(torch.isfinite(tensor).all()):
                 raise Refused(f"{name} is not finite; not saving it")
         out.mkdir(parents=True, exist_ok=True)
+        # The eps is in both files. It is the one setting that the tensors' names and shapes do not give away,
+        # and a save that stops between the two files leaves the new tensors with the old config.
         _replace(out / "esc_model.safetensors",
-                 lambda tmp: save_file(tensors, str(tmp), metadata={"format": "pt"}))
+                 lambda tmp: save_file(tensors, str(tmp), metadata={"format": "pt", "eps": repr(self.eps)}))
         _replace(out / "esc_config.json",
                  lambda tmp: tmp.write_text(json.dumps(self.config(), indent=2) + "\n"))
         return out
@@ -461,6 +472,10 @@ def attach(model: torch.nn.Module, *, layers: str | None = None, embedding: str 
     esc._handles = [model.register_forward_pre_hook(esc._reset, with_kwargs=True),
                     model.register_forward_hook(esc._finish, always_call=True),
                     table.register_forward_hook(esc._capture)]
+    names = path.split(".")
+    parents = [_resolve(model, ".".join(names[:depth])) for depth in range(1, len(names))]
+    esc._handles += [module.register_forward_pre_hook(esc._restart, with_kwargs=True)
+                     for module in parents if module is not None]
     esc._handles += [module.register_forward_pre_hook(functools.partial(esc._before_layer, index), with_kwargs=True)
                      for index, module in enumerate(modules)]
     return esc
@@ -494,7 +509,7 @@ def _saved_fields(saved: Mapping[str, Any], source: Path) -> dict[str, Any]:
 def load(model: torch.nn.Module, source: Path | str) -> EmbeddingSkip:
     """Attach the ESC saved at ``source`` to ``model``. A file written for a
     model of another shape is refused, and the model is left without hooks."""
-    from safetensors.torch import load_file
+    from safetensors import safe_open
 
     source = Path(source)
     try:
@@ -504,10 +519,16 @@ def load(model: torch.nn.Module, source: Path | str) -> EmbeddingSkip:
     if not isinstance(saved, dict) or saved.get("schema") != SCHEMA:
         raise Refused(f"{source}: not a {SCHEMA} record")
     try:
-        tensors = load_file(str(source / "esc_model.safetensors"))
+        with safe_open(str(source / "esc_model.safetensors"), "pt") as file:
+            tensors = {name: file.get_tensor(name) for name in file.keys()}
+            eps = (file.metadata() or {}).get("eps")  # None in a file from before it was written there
     except Exception as error:  # safetensors raises its own error types for a damaged file
         raise Refused(f"{source}: cannot read esc_model.safetensors: {error}") from error
-    esc = attach(model, **_saved_fields(saved, source))
+    fields = _saved_fields(saved, source)
+    if eps not in (None, repr(fields["eps"])):
+        raise Refused(f"{source}: esc_config.json has eps {fields['eps']!r} and esc_model.safetensors was saved with "
+                      f"{eps}: the two files are from different saves")
+    esc = attach(model, **fields)
     try:
         if (esc.plan.modules, esc.plan.hidden) != (saved.get("modules"), saved.get("hidden")):
             raise Refused(f"{source}: saved for {saved.get('modules')} layers of width "

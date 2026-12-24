@@ -135,6 +135,7 @@ the command says so, exits 0, and names the link in the receipt as a kept backup
 | no manifest, or a file it does not describe: last written before `--cutoff` | STALE | that it was not published later, yes; that the update changed it, no |
 | the same, last written after `--cutoff` | UNVERIFIED | no: a copy of an old file is new on disk |
 | a link whose file is gone, such as a pruned blob of the hub cache | MISSING | yes: there is nothing to read |
+| `-00001-of-00002.gguf` found in a directory without `-00002-of-00002.gguf` | MISSING | yes: the names say how many shards there are |
 
 `--cutoff` is 2026-12-07 00:00 UTC unless given. `--date-only` accepts UNVERIFIED as a pass; it is
 there for files no manifest covers, such as `--glob '*.safetensors'`. A link is dated by the file
@@ -165,8 +166,9 @@ the published files. A GGUF whose name is not in the table is not checked, and t
   680 MiB synthetic file took 3.3 s end to end; a 36 GB file was not timed.
 - **One file at a time.** For a split model, make and apply a patch for each shard that changed.
 - **What `check` looks at.** Every matching file under a directory, through links to directories too.
-  A directory that cannot be read fails the check. A shard that has no name in the cache at all is
-  not noticed.
+  A directory that cannot be read fails the check, and so does a split model without all its shards.
+  A model of which nothing is in the cache is not noticed. A shard given by its own path is judged
+  alone.
 - **The rollback link is a hard link.** On a file system without them (exFAT) the graft stops
   before the rename and the target is unchanged.
 - **The hub cache.** With `--replace-symlink` the file at that snapshot path is right. The graft
@@ -175,8 +177,12 @@ the published files. A GGUF whose name is not in the table is not checked, and t
 - **Owner.** The new file has the old one's permission bits and belongs to whoever ran the graft.
 - **Linux and macOS.** The lock is `flock` on the directory. Network file systems where `flock`
   or `rename` do not behave as local ones do were not tried.
-- **Power loss was not tested.** The order of flushes is tested, and a process killed with SIGKILL
-  at the rename is tested. What a given disk does with a flush is not.
+- **Power loss is tested on a model of a disk, not on a disk.** Before and after every flush, link,
+  rename and removal, the tests cut the power and try every state the directory can then be in: what
+  was flushed stays, any selection of the later changes of names is kept, and a file that was not
+  flushed is empty, cut short, partly zeros, or whole. In each state the target is the whole old or
+  the whole new file, the old file is still there until the new one has been checked, and the next
+  graft finishes. A disk that reports a flush it did not do is outside that model.
 
 ## Tests
 

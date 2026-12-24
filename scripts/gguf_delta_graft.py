@@ -19,9 +19,10 @@ tensors alone, and applies it everywhere else.
 What ``graft`` does, in order. Nothing before step 6 touches the target.
 
     1. The patch's own tensors are hashed against its manifest.
-    2. The directory is locked against a second graft. The target's selected tensors are hashed: already the new
-       ones (nothing to do), the old ones (go on), or neither (refused).
-    3. What a graft that died left behind is removed, and free space for one more copy of the file is checked.
+    2. The directory is locked against a second graft, and the temporary file of a graft that died is removed.
+       The target's selected tensors are hashed: already the new ones (nothing to do), the old ones (go on), or
+       neither (refused).
+    3. The hard link of a graft that died is removed, and free space for one more copy of the file is checked.
     4. The temporary file is written: the target's bytes, with the patch's bytes at the selected tensors'
        offsets. The bytes read must hash to the manifest's old file and the bytes written to its new file.
     5. The temporary file is flushed (F_FULLFSYNC where there is one) and read back from the file system;
@@ -61,6 +62,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -86,6 +88,7 @@ CHUNK = 8 << 20
 SPACE_MARGIN = 64 << 20  # room left on the volume beyond the temporary file
 _SHA = re.compile(r"[0-9a-f]{64}\Z")
 _COMMIT = re.compile(r"[0-9a-f]{40}\Z")
+_SPLIT = re.compile(r"(.+-)\d{5}(-of-(\d{5})\.gguf)\Z")
 _REPO = re.compile(r"[A-Za-z0-9][\w.-]*/[A-Za-z0-9][\w.-]*")
 _LAYOUT = ("name", "type", "shape", "n_bytes", "offset")
 
@@ -532,8 +535,7 @@ def fetch_patch(target: Path, out: Path, release: dict[str, Any], *, log: Callab
 
     url = f"{HUB}/{release['repo']}/resolve/{release['new_revision']}/{urllib.parse.quote(entry['path'])}"
     log(f"downloading {len(chosen)} tensors ({changed} bytes) of {url}")
-    spool = out.parent / f".{out.name}.{os.getpid()}.fetch.tmp"
-    try:
+    with tempfile.TemporaryFile(dir=out.parent) as spool:  # it has no name, so a fetch that is killed leaves nothing
         # One request for tensors that lie side by side. The padding between two of them is fetched and not used.
         runs: list[list[int]] = []  # [start, end] in the published file
         where = {}  # tensor name -> its offset in the spool
@@ -544,14 +546,14 @@ def fetch_patch(target: Path, out: Path, release: dict[str, Any], *, log: Callab
                 runs.append([t["offset"], t["offset"]])
             where[t["name"]] = fetched + t["offset"] - runs[-1][0]
             runs[-1][1] = t["offset"] + t["n_bytes"]
-        with open(spool, "xb") as fh:
-            for start, end in runs:
-                for block in _remote_chunks(url, start, end - start, old.size):
-                    fh.write(block)
+        for start, end in runs:
+            for block in _remote_chunks(url, start, end - start, old.size):
+                spool.write(block)
+        spool.flush()
 
         result = head
         new_sha = {}
-        with open(target, "rb") as fh, open(spool, "rb") as new:
+        with open(target, "rb") as fh:
             for offset, n_bytes, _, tensor in _regions(old):
                 if offset < first:
                     continue
@@ -560,7 +562,7 @@ def fetch_patch(target: Path, out: Path, release: dict[str, Any], *, log: Callab
                         result.update(block)
                     continue
                 part = hashlib.sha256()
-                for block in _chunks(new, where[tensor["name"]], n_bytes, str(spool)):
+                for block in _chunks(spool, where[tensor["name"]], n_bytes, "the download"):
                     result.update(block)
                     part.update(block)
                 new_sha[tensor["name"]] = part.hexdigest()
@@ -576,9 +578,6 @@ def fetch_patch(target: Path, out: Path, release: dict[str, Any], *, log: Callab
             {"name": target.name, "size": old.size, "sha256": entry["old_sha256"]},
             {"name": target.name, "size": old.size, "sha256": entry["new_sha256"], "url": url},
             [{**e, "new_sha256": new_sha[e["name"]]} for e in entries], patterns)
-    finally:
-        with contextlib.suppress(OSError):
-            spool.unlink()
 
 
 # ---- graft ----------------------------------------------------------------------------------------------------------
@@ -838,6 +837,18 @@ def find_models(paths: list[Path], globs: tuple[str, ...] = DEFAULT_GLOBS) -> li
     return list(dict.fromkeys(found))
 
 
+def absent_shards(files: list[Path]) -> list[Path]:
+    """The shards that split models in `files` name in their own file names and that are not beside them."""
+    absent = {}
+    for path in files:
+        split = _SPLIT.match(path.name)
+        for n in range(1, int(split[3]) + 1) if split else ():
+            shard = path.with_name(f"{split[1]}{n:05d}{split[2]}")
+            if not os.path.lexists(shard):  # a link whose file is gone is found, and reported, as a file
+                absent[shard] = None
+    return list(absent)
+
+
 def check_file(path: Path, manifest: dict[str, Any] | None, cutoff: float, *, full: bool = False) -> dict[str, Any]:
     """{"verdict": "post" | "pre" | "unknown" | "missing" | "stale-date" | "after-cutoff",
     "evidence": "content" | "date" | "none", "why"}.
@@ -859,6 +870,12 @@ def check_file(path: Path, manifest: dict[str, Any] | None, cutoff: float, *, fu
         if state != "other":
             return {"verdict": state, "evidence": "content", "why": why}
         why_date = f"the manifest does not describe this file ({why}); "
+    if path.suffix == ".gguf":
+        try:
+            read_gguf(path)
+        except Exception as e:
+            return {"verdict": "unknown", "evidence": "content",
+                    "why": f"{why_date}not a whole GGUF ({e}); download the file again"}
     written = os.stat(path).st_mtime
     stamp = datetime.datetime.fromtimestamp(written, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     if written < cutoff:
@@ -871,7 +888,8 @@ def check_cache(paths: list[Path], *, manifest: dict[str, Any] | None = None, re
                 cutoff: str = DEFAULT_CUTOFF, full: bool = False, date_only: bool = False,
                 globs: tuple[str, ...] = DEFAULT_GLOBS, log: Callable[[str], None] = print) -> bool:
     """True when every model file found is the new one: by content, or with `date_only` by having been
-    written after the cutoff. Finding no file at all is BadInput, not a pass.
+    written after the cutoff. Finding no file at all is BadInput, not a pass. In a directory, a split model
+    must have all its shards; a shard named by itself is judged by itself.
 
     With `release` each whole file is hashed, and only its hash decides."""
     if release is not None and (manifest is not None or date_only):
@@ -899,6 +917,10 @@ def check_cache(paths: list[Path], *, manifest: dict[str, Any] | None = None, re
                 "after-cutoff": "" if date_only else "; pass --manifest to check its content, or --date-only to accept the date"}
         log(f"{word}  {path}: {result['why']}{hint.get(verdict, '')}")
         ok = ok and passed
+    named = set(map(Path, paths))
+    for shard in absent_shards([path for path in files if path not in named]):
+        log(f"MISSING  {shard}: other shards of this model are here and this one is not; download it")
+        ok = False
     return ok
 
 

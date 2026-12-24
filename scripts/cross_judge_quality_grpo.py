@@ -19,11 +19,20 @@ Reward composition per rollout:
 
   * contract invalid  -> reward 0.0 (judge opinion is irrelevant on
     non-conforming output; this is what keeps the contract load-bearing).
+    Checked before abstention shaping — an invalid-contract abstention
+    earns nothing.
   * contract valid    -> reward = judge_score.
   * abstained         -> reward = ABSTAIN_CORRECT / ABSTAIN_WRONG depending
     on ``gold_abstain``; unlabeled abstentions get ABSTAIN_UNLABELED.
     Abstention reward never exceeds the mean judge score of correct writes,
     so a policy cannot win the group by refusing to write.
+  * valid write on a case where abstaining was correct -> ABSTAIN_WRONG —
+    the mirror of a wrong abstention, below ABSTAIN_CORRECT.
+
+Admission refuses rows missing ``judge_family``/``writer_family`` (a
+harvest without the columns is exactly what the gate is for), rows whose
+judge family equals the writer family, ``judge_score`` outside [0, 1],
+and valid writes with no ``judge_score`` at all.
 
 Advantages are plain group-relative GRPO: ``adv = (r - mean r) / (std r +
 eps)`` over siblings of the same prompt group.
@@ -70,29 +79,46 @@ def admit_rollout(row: Mapping[str, Any], i: int) -> dict[str, Any]:
         raise ValueError(f"rollout {i}: 'gold_abstain' must be bool or absent")
     judge_family = row.get("judge_family")
     writer_family = row.get("writer_family")
-    if judge_family is not None and writer_family is not None:
-        if judge_family == writer_family:
-            raise ValueError(
-                f"rollout {i}: judge_family {judge_family!r} equals "
-                f"writer_family — cross-family judging required"
-            )
-    score = row.get("judge_score", 0.0)
+    if not isinstance(judge_family, str) or not judge_family:
+        raise ValueError(
+            f"rollout {i}: missing 'judge_family' — a harvest without the "
+            f"columns is exactly what the cross-family gate must refuse"
+        )
+    if not isinstance(writer_family, str) or not writer_family:
+        raise ValueError(
+            f"rollout {i}: missing 'writer_family' — a harvest without the "
+            f"columns is exactly what the cross-family gate must refuse"
+        )
+    if judge_family.strip().lower() == writer_family.strip().lower():
+        raise ValueError(
+            f"rollout {i}: judge_family {judge_family!r} equals "
+            f"writer_family — cross-family judging required"
+        )
+    score = row.get("judge_score")
+    if row["contract_valid"] and not row["abstained"] and score is None:
+        raise ValueError(f"rollout {i}: valid write has no 'judge_score'")
+    judge_score = _num(score if score is not None else 0.0, f"rollout {i}: judge_score")
+    if not 0.0 <= judge_score <= 1.0:
+        raise ValueError(f"rollout {i}: judge_score {judge_score!r} outside [0, 1]")
     return {
         "contract_valid": row["contract_valid"],
         "abstained": row["abstained"],
         "gold_abstain": gold,
-        "judge_score": _num(score, f"rollout {i}: judge_score"),
+        "judge_score": judge_score,
     }
 
 
 def quality_reward(row: Mapping[str, Any]) -> float:
     """Reward for one admitted rollout."""
-    if row["abstained"]:
-        if row["gold_abstain"] is None:
-            return ABSTAIN_UNLABELED
-        return ABSTAIN_CORRECT if row["gold_abstain"] else ABSTAIN_WRONG
     if not row["contract_valid"]:
-        return 0.0
+        return 0.0  # contract is load-bearing — checked before abstention shaping
+    gold = row.get("gold_abstain")
+    if row["abstained"]:
+        if gold is None:
+            return ABSTAIN_UNLABELED
+        return ABSTAIN_CORRECT if gold else ABSTAIN_WRONG
+    if gold is True:
+        return ABSTAIN_WRONG  # wrote where abstaining was correct — mirror of wrong abstention
     return row["judge_score"]
 
 
@@ -115,6 +141,17 @@ def shape_groups(
     for g, group in enumerate(groups):
         rows = [admit_rollout(r, f"{g}.{i}") for i, r in enumerate(group)]
         rewards = [quality_reward(r) for r in rows]
+        judged = [
+            r["judge_score"] for r in rows
+            if r["contract_valid"] and not r["abstained"]
+            and r["gold_abstain"] is not True
+        ]
+        if judged:
+            ceiling = sum(judged) / len(judged)
+            rewards = [
+                min(r, ceiling) if row["abstained"] else r
+                for row, r in zip(rows, rewards)
+            ]
         advs = group_advantages(rewards)
         out.append([{"advantage": a, "reward": r} for a, r in zip(advs, rewards)])
     return out

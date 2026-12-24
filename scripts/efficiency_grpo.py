@@ -8,18 +8,30 @@ cheapness without selling correctness. Each harvested rollout carries:
   * ``contract_valid`` — 5-field contract + verbatim quote check
   * ``judge_score``    — cross-family quality in [0, 1]
   * ``n_tokens``       — completion token count (including JSON overhead)
-  * ``abstained`` / ``gold_abstain`` — as in the quality stage
+  * ``abstained`` / ``gold_abstain`` / ``judge_family`` / ``writer_family``
+    — as in the quality stage, with the same admission rules (families
+    required and must differ, ``judge_score`` in [0, 1], valid writes must
+    carry one).
 
 Reward:
 
   * invalid contract          -> 0.0 — no length reward can rescue drift.
+    Checked before abstention shaping: an invalid-contract abstention
+    earns nothing.
   * correct abstention        -> ABSTAIN_REWARD (cheap AND correct).
   * wrong abstention          -> 0.0.
+    Any abstention reward is capped at the group's mean judge score of
+    correct writes, as in the quality stage — a policy cannot win the
+    group by refusing to write.
+  * valid write on a case where abstaining was correct -> 0.0 — the
+    mirror of a wrong abstention.
   * valid write               -> judge_score * length_factor, where
     length_factor = 1 / (1 + LENGTH_COEF * rel_len) with rel_len the
     write's token count relative to the group's SHORTEST valid write.
     The shortest valid sibling keeps ~full quality credit; longer ones
-    decay smoothly. Unlabeled abstentions get ABSTAIN_NEUTRAL.
+    decay smoothly. Unlabeled abstentions get ABSTAIN_NEUTRAL. A write
+    never loses more than QUALITY_TIE of reward to length — cheapness is
+    bought only where it cannot flip a real quality gap.
 
 Advantages are group-relative GRPO, same as the quality stage.
 
@@ -39,6 +51,7 @@ _EPS = 1e-8
 LENGTH_COEF = 2.0          # decay rate vs the group's shortest valid write
 ABSTAIN_REWARD = 0.7       # correct abstention: cheap and right
 ABSTAIN_NEUTRAL = 0.3      # unlabeled abstention
+QUALITY_TIE = 0.15         # max reward a write may lose to length
 
 
 def _num(x: Any, name: str) -> float:
@@ -61,12 +74,35 @@ def admit_rollout(row: Mapping[str, Any], i: int) -> dict[str, Any]:
     gold = row.get("gold_abstain")
     if gold is not None and not isinstance(gold, bool):
         raise ValueError(f"rollout {i}: 'gold_abstain' must be bool or absent")
+    judge_family = row.get("judge_family")
+    writer_family = row.get("writer_family")
+    if not isinstance(judge_family, str) or not judge_family:
+        raise ValueError(
+            f"rollout {i}: missing 'judge_family' — a harvest without the "
+            f"columns is exactly what the cross-family gate must refuse"
+        )
+    if not isinstance(writer_family, str) or not writer_family:
+        raise ValueError(
+            f"rollout {i}: missing 'writer_family' — a harvest without the "
+            f"columns is exactly what the cross-family gate must refuse"
+        )
+    if judge_family.strip().lower() == writer_family.strip().lower():
+        raise ValueError(
+            f"rollout {i}: judge_family {judge_family!r} equals "
+            f"writer_family — cross-family judging required"
+        )
+    score = row.get("judge_score")
+    if row["contract_valid"] and not row["abstained"] and score is None:
+        raise ValueError(f"rollout {i}: valid write has no 'judge_score'")
+    judge_score = _num(score if score is not None else 0.0, f"rollout {i}: judge_score")
+    if not 0.0 <= judge_score <= 1.0:
+        raise ValueError(f"rollout {i}: judge_score {judge_score!r} outside [0, 1]")
     return {
         "contract_valid": row["contract_valid"],
         "abstained": row["abstained"],
         "n_tokens": n_tokens,
         "gold_abstain": gold,
-        "judge_score": _num(row.get("judge_score", 0.0), f"rollout {i}: judge_score"),
+        "judge_score": judge_score,
     }
 
 
@@ -76,19 +112,31 @@ def efficiency_rewards(rows: Sequence[Mapping[str, Any]]) -> list[float]:
         (r["n_tokens"] for r in rows if not r["abstained"] and r["contract_valid"]),
         default=None,
     )
+    judged = [
+        r["judge_score"] for r in rows
+        if r["contract_valid"] and not r["abstained"]
+        and r.get("gold_abstain") is not True
+    ]
+    ceiling = sum(judged) / len(judged) if judged else None
     rewards: list[float] = []
     for r in rows:
-        if r["abstained"]:
-            if r["gold_abstain"] is None:
-                rewards.append(ABSTAIN_NEUTRAL)
-            else:
-                rewards.append(ABSTAIN_REWARD if r["gold_abstain"] else 0.0)
-            continue
         if not r["contract_valid"]:
             rewards.append(0.0)
             continue
+        gold = r.get("gold_abstain")
+        if r["abstained"]:
+            if gold is None:
+                base = ABSTAIN_NEUTRAL
+            else:
+                base = ABSTAIN_REWARD if gold else 0.0
+            rewards.append(min(base, ceiling) if ceiling is not None else base)
+            continue
+        if gold is True:
+            rewards.append(0.0)  # wrote where abstaining was correct
+            continue
         rel = (r["n_tokens"] - shortest) / (shortest + _EPS) if shortest else 0.0
-        rewards.append(r["judge_score"] / (1.0 + LENGTH_COEF * rel))
+        penalized = r["judge_score"] / (1.0 + LENGTH_COEF * rel)
+        rewards.append(max(penalized, r["judge_score"] - QUALITY_TIE))
     return rewards
 
 
@@ -115,12 +163,15 @@ def shape_groups(
 
 
 def _selftest() -> None:
+    fam = {"judge_family": "glm", "writer_family": "qwen"}
     groups = [
         [  # equal judge scores: the shorter valid write wins
-            {"contract_valid": True, "abstained": False, "judge_score": 0.9, "n_tokens": 20},
-            {"contract_valid": True, "abstained": False, "judge_score": 0.9, "n_tokens": 60},
+            {"contract_valid": True, "abstained": False, "judge_score": 0.9,
+             "n_tokens": 20, **fam},
+            {"contract_valid": True, "abstained": False, "judge_score": 0.9,
+             "n_tokens": 60, **fam},
             {"contract_valid": True, "abstained": True, "gold_abstain": False,
-             "judge_score": 0.0, "n_tokens": 15},
+             "judge_score": 0.0, "n_tokens": 15, **fam},
         ],
     ]
     shaped = shape_groups(groups)

@@ -103,26 +103,50 @@ def canonical_completion(memories: list[Mapping[str, Any]]) -> str:
     )
 
 
+MAX_MEMORIES_PER_SEGMENT = 4  # remnic caps the writer at maxWrites=4 per turn
+
+
 def build_pairs(
     segments: Iterable[Mapping[str, Any]],
-) -> tuple[list[dict[str, str]], dict[str, int]]:
+) -> tuple[list[dict[str, str]], dict[str, Any]]:
     """Validate segments and emit SFT pairs plus a stats receipt."""
     pairs: list[dict[str, str]] = []
-    stats = {"seen": 0, "accepted": 0, "rejected": 0, "abstentions": 0}
+    stats: dict[str, Any] = {
+        "seen": 0, "accepted": 0, "rejected": 0, "abstentions": 0,
+        "reject_reasons": {},
+    }
     for i, seg in enumerate(segments):
         stats["seen"] += 1
-        seg_id = str(seg.get("id", i))
-        turn = seg.get("current_turn")
-        memories = seg.get("memories")
-        if not isinstance(turn, str) or not turn.strip():
+        seg_id = str(seg.get("id", i)) if isinstance(seg, Mapping) else str(i)
+        reasons: list[str] = []
+        if not isinstance(seg, Mapping):
+            reasons.append("segment is not an object")
+        else:
+            turn = seg.get("current_turn")
+            memories = seg.get("memories")
+            prior = seg.get("prior_turns") or []
+            if not isinstance(turn, str) or not turn.strip():
+                reasons.append("current_turn must be a non-empty string")
+            if not isinstance(memories, list):
+                reasons.append("memories must be a list")
+            elif len(memories) > MAX_MEMORIES_PER_SEGMENT:
+                reasons.append(
+                    f"{len(memories)} memories exceeds remnic maxWrites "
+                    f"{MAX_MEMORIES_PER_SEGMENT}"
+                )
+            if not isinstance(prior, list) or any(
+                not isinstance(t, str) for t in prior
+            ):
+                reasons.append("prior_turns must be a list of strings")
+            if not reasons:
+                for m in memories:
+                    if not isinstance(m, Mapping):
+                        reasons.append("memory entry is not an object")
+                    else:
+                        reasons += validate_memory(m, turn)
+        if reasons:
             stats["rejected"] += 1
-            continue
-        if not isinstance(memories, list):
-            stats["rejected"] += 1
-            continue
-        bad = [r for m in memories for r in validate_memory(m, turn)]
-        if bad:
-            stats["rejected"] += 1
+            stats["reject_reasons"][seg_id] = reasons
             continue
         if not memories:
             stats["abstentions"] += 1
@@ -130,7 +154,7 @@ def build_pairs(
         pairs.append(
             {
                 "id": seg_id,
-                "prompt": render_prompt(turn, seg.get("prior_turns") or []),
+                "prompt": render_prompt(turn, prior),
                 "completion": completion,
             }
         )
@@ -177,7 +201,9 @@ def _selftest() -> None:
         },
     ]
     pairs, stats = build_pairs(segments)
-    assert stats == {"seen": 3, "accepted": 2, "rejected": 1, "abstentions": 1}, stats
+    assert stats["seen"] == 3 and stats["accepted"] == 2, stats
+    assert stats["rejected"] == 1 and stats["abstentions"] == 1, stats
+    assert stats["reject_reasons"]["c"], stats
     assert pairs[0]["completion"].startswith('{"memories": [{')
     assert pairs[1]["completion"] == ABSTENTION
     assert "<CURRENT_TURN>" in pairs[0]["prompt"] and "<PRIOR_TURNS>" in pairs[0]["prompt"]
@@ -200,7 +226,7 @@ def main(argv: list[str] | None = None) -> int:
         for p in pairs:
             fh.write(json.dumps(p, ensure_ascii=False) + "\n")
     print(json.dumps({"schema": SCHEMA, "stats": stats}))
-    return 0
+    return 0 if stats["accepted"] > 0 else 1
 
 
 if __name__ == "__main__":

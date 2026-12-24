@@ -38,20 +38,45 @@ QUALITY_TIE = 0.15
 
 
 def _rollout(row: Mapping[str, Any], i: int) -> dict[str, Any]:
+    """Validate one harvested rollout row — same admission as the GRPO stages."""
     text = row.get("text")
     if not isinstance(text, str):
         raise ValueError(f"rollout {i}: missing 'text'")
+    contract_valid = row.get("contract_valid")
+    if not isinstance(contract_valid, bool):
+        raise ValueError(f"rollout {i}: missing bool 'contract_valid'")
+    quote_grounded = row.get("quote_grounded")
+    if not isinstance(quote_grounded, bool):
+        raise ValueError(f"rollout {i}: missing bool 'quote_grounded'")
+    abstained = row.get("abstained")
+    if not isinstance(abstained, bool):
+        raise ValueError(f"rollout {i}: missing bool 'abstained'")
+    gold = row.get("gold_abstain")
+    if gold is not None and not isinstance(gold, bool):
+        raise ValueError(f"rollout {i}: 'gold_abstain' must be bool or absent")
+    score = row.get("judge_score")
+    if contract_valid and not abstained and score is None:
+        raise ValueError(f"rollout {i}: valid write has no 'judge_score'")
+    if score is None:
+        score = 0.0
+    if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score):
+        raise ValueError(f"rollout {i}: judge_score must be a finite number")
+    judge_score = float(score)
+    if not 0.0 <= judge_score <= 1.0:
+        raise ValueError(f"rollout {i}: judge_score {judge_score!r} outside [0, 1]")
+    n_tokens = row.get("n_tokens")
+    if isinstance(n_tokens, bool) or not isinstance(n_tokens, (int, float)) or not math.isfinite(n_tokens):
+        raise ValueError(f"rollout {i}: missing number 'n_tokens'")
+    if n_tokens < 0:
+        raise ValueError(f"rollout {i}: n_tokens must be >= 0")
     return {
         "text": text,
-        "contract_valid": bool(row.get("contract_valid", False)),
-        "quote_grounded": bool(row.get("quote_grounded", False)),
-        "abstained": bool(row.get("abstained", False)),
-        "gold_abstain": row.get("gold_abstain"),
-        "judge_score": float(row.get("judge_score", 0.0))
-        if isinstance(row.get("judge_score", 0.0), (int, float))
-        and math.isfinite(row.get("judge_score", 0.0))
-        else 0.0,
-        "n_tokens": int(row.get("n_tokens", 0)),
+        "contract_valid": contract_valid,
+        "quote_grounded": quote_grounded,
+        "abstained": abstained,
+        "gold_abstain": gold,
+        "judge_score": judge_score,
+        "n_tokens": int(n_tokens),
     }
 
 
@@ -72,7 +97,10 @@ def _pair_abstention(rows: list[dict[str, Any]]) -> Optional[tuple[str, str]]:
 
 
 def _pair_grounding(rows: list[dict[str, Any]]) -> Optional[tuple[str, str]]:
-    chosen = [r for r in rows if r["contract_valid"] and r["quote_grounded"]]
+    chosen = [
+        r for r in rows
+        if r["contract_valid"] and r["quote_grounded"] and not r["abstained"]
+    ]
     rejected = [
         r for r in rows if not r["abstained"] and (not r["contract_valid"] or not r["quote_grounded"])
     ]
@@ -135,17 +163,21 @@ def _selftest() -> None:
             "id": "a",
             "direction": "abstention",
             "rollouts": [
-                {"text": '{"memories": []}', "abstained": True, "gold_abstain": True},
+                {"text": '{"memories": []}', "abstained": True, "gold_abstain": True,
+                 "contract_valid": False, "quote_grounded": False, "n_tokens": 6},
                 {"text": '{"memories": [{"category":"fact","content":"x","entityRef":"","confidence":0.5,"quote":"hi"}]}',
-                 "abstained": False, "gold_abstain": True, "contract_valid": True},
+                 "abstained": False, "gold_abstain": True, "contract_valid": True,
+                 "quote_grounded": True, "judge_score": 0.8, "n_tokens": 60},
             ],
         },
         {
             "id": "b",
             "direction": "brevity",
             "rollouts": [
-                {"text": "short", "contract_valid": True, "judge_score": 0.9, "n_tokens": 20},
-                {"text": "long", "contract_valid": True, "judge_score": 0.85, "n_tokens": 80},
+                {"text": "short", "contract_valid": True, "quote_grounded": True,
+                 "abstained": False, "judge_score": 0.9, "n_tokens": 20},
+                {"text": "long", "contract_valid": True, "quote_grounded": True,
+                 "abstained": False, "judge_score": 0.85, "n_tokens": 80},
             ],
         },
     ]

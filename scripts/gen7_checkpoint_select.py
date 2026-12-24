@@ -66,7 +66,10 @@ def load_attempts(lines) -> dict:
     for number, line in enumerate(lines, 1):
         if not line.strip():
             continue
-        row = json.loads(line)
+        try:
+            row = json.loads(line)
+        except ValueError as err:  # its own "line 1" counts within this line
+            raise ValueError(f"line {number}: not JSON: {err}") from err
         if not isinstance(row, dict):
             raise ValueError(f"line {number}: malformed attempt")
         names = [row.get(k) for k in ("policy", "benchmark", "effort", "task_id")]

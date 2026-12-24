@@ -158,7 +158,14 @@ def generation_receipt(history: list[dict]) -> dict:
 
 
 def _read_tasks(path: Path) -> list[dict]:
-    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    rows = []
+    for number, line in enumerate(path.read_text().splitlines(), 1):
+        if line.strip():
+            try:
+                rows.append(json.loads(line))
+            except ValueError as err:  # its own "line 1" counts within this line
+                raise ValueError(f"{path}: line {number} is not JSON: {err}") from err
+    return rows
 
 
 def _post_training(args) -> dict:

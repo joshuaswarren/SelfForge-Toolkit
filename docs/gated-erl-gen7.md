@@ -70,6 +70,12 @@ The loss raises `ValueError` when a trained token's probability ratio is not a f
 happens when the rollout server reported that token as `-inf` or `-9999`. Skip the step or drop the
 rollout: the alternative was a finite loss with NaN gradients. Values under the mask are never read.
 
+To go on after a stop, call `gen7_qwen4.load(model, cfg["qwen4_lora"], adapter_dir)` on a fresh copy of the base.
+Don't use `PeftModel.from_pretrained` for this. When a tensor is missing or named for another layout, PEFT warns
+and trains a fresh adapter in its place. `load` refuses that, a NaN, and an adapter saved with other settings.
+Save the optimizer's state next to the adapter and load it too. An ESC and an expert order have files of their
+own (`esc_skip.load`, `NestedOrder.from_json`). The tests stop a run with all three and get the same bits.
+
 ### Choose the checkpoint
 
 Do not take the last step by default. A group where every rollout passes still rewards the shorter

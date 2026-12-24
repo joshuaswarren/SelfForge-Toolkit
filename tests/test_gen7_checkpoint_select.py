@@ -195,3 +195,16 @@ def test_loader_names_the_bad_line(change, message):
     good, bad = rows("base", 100)[:2]
     with pytest.raises(ValueError, match=f"line 2.*{message}"):
         sel.load_attempts([json.dumps(good), json.dumps({**bad, **change})])
+
+
+def test_a_log_cut_short_is_refused_by_its_line(tmp_path, capsys):
+    """A killed eval leaves half a line, and one that went on in the same file has more after it. JSON's own
+    message said "line 1" for every line of the file."""
+    good = [json.dumps(row) for row in rows("base", 100)[:3]]
+    for lines in ([*good, good[0][:40]], [*good, good[0][:40] + good[1], good[2]]):
+        with pytest.raises(ValueError, match="line 4: not JSON"):
+            sel.load_attempts(lines)
+    path = tmp_path / "evals.jsonl"
+    path.write_text("\n".join([*good, good[0][:40]]))
+    assert sel.main(["--attempts", str(path), "--mode", "capability"]) == 2
+    assert "line 4: not JSON" in capsys.readouterr().err

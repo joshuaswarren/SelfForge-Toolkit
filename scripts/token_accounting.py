@@ -55,17 +55,22 @@ class TaskTokenRecord:
 
 def completion_text(payload: object) -> tuple[str, str]:
     """Return text and reasoning from a well-formed text completion, even on HTTP 200."""
-    if not isinstance(payload, Mapping) or payload.get("error") is not None:
-        raise ValueError("invalid chat completion: expected a successful response object")
+    if not isinstance(payload, Mapping):
+        raise ValueError("invalid chat completion: expected a JSON object")
+    if payload.get("error") is not None:
+        # an error payload leaks no provider detail; it simply carries no choice
+        raise ValueError("invalid chat completion: chat reply must contain a choice object")
     choices = payload.get("choices")
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], Mapping):
-        raise ValueError("invalid chat completion: expected at least one choice")
+        raise ValueError("invalid chat completion: chat reply must contain a choice object")
     message = choices[0].get("message")
     if not isinstance(message, Mapping):
         raise ValueError("invalid chat completion: expected a message object")
     content, reasoning = message.get("content"), message.get("reasoning_content")
-    if any(value is not None and not isinstance(value, str) for value in (content, reasoning)):
-        raise ValueError("invalid chat completion: content and reasoning must be text")
+    if content is not None and not isinstance(content, str):
+        raise ValueError("invalid chat completion: content must be text or null")
+    if reasoning is not None and not isinstance(reasoning, str):
+        raise ValueError("invalid chat completion: reasoning_content must be text or null")
     return content or reasoning or "", reasoning or ""
 
 

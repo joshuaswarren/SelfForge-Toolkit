@@ -160,12 +160,13 @@ def _rec():
 
 
 def test_gated_run_with_judge_model_passes_argument_parsing(tmp_path, monkeypatch):
-    """With --judge-model the refusal must not fire; main proceeds to the
-    (stubbed) network stages."""
+    """A gated run with a DIFFERENT --judge-model clears the gate and runs
+    the (stubbed) dev + confirm stages."""
     f = tmp_path / "heldout.jsonl"
     _write(f, ['{"eval_id": "a", "prompt": "p", "expect": "x"}'])
     argv = _base_argv(f) + [
         "--judge-model", "other", "--judge-endpoint", "http://127.0.0.1:2/v1",
+        "--confirm-heldout", str(f),
     ]
     monkeypatch.setattr(sys, "argv", argv)
     monkeypatch.setattr(eh, "load_evals", lambda _: [{"eval_id": "a"}])
@@ -174,6 +175,31 @@ def test_gated_run_with_judge_model_passes_argument_parsing(tmp_path, monkeypatc
     monkeypatch.setattr(eh, "SAFETY_PROBES", [])
     monkeypatch.setattr(eh, "FORMAT_PROBES", [])
     assert eh.main() == 0
+
+
+def test_gated_run_with_same_judge_model_is_refused(tmp_path, monkeypatch, capsys):
+    """--judge-model equal to --model is the self-judging the gate exists to
+    prevent — refused even when supplied."""
+    f = tmp_path / "heldout.jsonl"
+    _write(f, ['{"eval_id": "a", "prompt": "p", "expect": "x"}'])
+    argv = _base_argv(f) + [
+        "--judge-model", "cand", "--confirm-heldout", str(f),
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as ei:
+        eh.main()
+    assert ei.value.code == 2
+    assert "differ" in capsys.readouterr().err
+
+
+def test_agent_note_row_with_nontext_payload_is_skipped():
+    """meta.source=agent-note with text=\"[]\" decodes to a list — the row is
+    unusable, not a crash."""
+    row = {"text": "[]", "meta": {"source": "agent-note"}, "row_id": "r1"}
+    assert eh.eval_prompt_for_row(row) is None
+    row2 = {"text": '"just a string"', "meta": {"source": "agent-note"},
+            "row_id": "r2"}
+    assert eh.eval_prompt_for_row(row2) is None
 
 
 def test_ungated_run_still_allows_missing_judge_model(tmp_path, monkeypatch):

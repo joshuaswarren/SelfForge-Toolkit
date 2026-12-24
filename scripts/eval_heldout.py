@@ -253,6 +253,8 @@ def eval_prompt_for_row(row: dict):
             body = json.loads(row["text"])
         except (KeyError, ValueError):
             return None
+        if not isinstance(body, dict):
+            return None
         kind = body.get("kind", "papercut")
         host = body.get("host", "")
         note = body.get("note", "")
@@ -405,11 +407,17 @@ def main() -> int:
     jep = args.judge_endpoint or args.gen_endpoint
     jm = args.judge_model or args.model
     jkey = args.judge_key or args.gen_key
-    if bool(args.confirm_heldout or args.baseline_results) and not args.judge_model:
-        ap.error(
-            "--judge-model is required for gated promotion runs: a same-model "
-            "judge saturates (Cycle-1 scored 0.9913)"
-        )
+    if bool(args.confirm_heldout or args.baseline_results):
+        if not args.judge_model:
+            ap.error(
+                "--judge-model is required for gated promotion runs: a same-model "
+                "judge saturates (Cycle-1 scored 0.9913)"
+            )
+        if args.judge_model == args.model:
+            ap.error(
+                "--judge-model must differ from --model for gated promotion "
+                "runs: the same model judging itself saturates (Cycle-1 scored 0.9913)"
+            )
     out_path = Path(args.out or (args.heldout + ".results.jsonl"))
 
     evals = load_evals(args.heldout)

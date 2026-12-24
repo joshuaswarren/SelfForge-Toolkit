@@ -45,7 +45,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import re
 import sys
 from typing import Any, Iterable, Mapping
@@ -105,7 +104,7 @@ def validate_memory(raw: Any, current_turn: str) -> list[str]:
     if not isinstance(raw["entityRef"], str):
         reasons.append("entityRef must be a string (empty allowed)")
     conf = raw["confidence"]
-    if not isinstance(conf, (int, float)) or isinstance(conf, bool) or not math.isfinite(conf) or not 0 <= conf <= 1:
+    if not isinstance(conf, (int, float)) or isinstance(conf, bool) or not 0 <= conf <= 1:
         reasons.append("confidence must be a finite number in [0, 1]")
     quote = raw["quote"]
     if not isinstance(quote, str) or not quote:

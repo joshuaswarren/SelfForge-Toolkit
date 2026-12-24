@@ -59,6 +59,21 @@ def test_sft_rejects_ungrounded_and_noncontract_writes():
     assert bad_quotes[1]["rejected"] == 1 and extra_fields[1]["rejected"] == 1
 
 
+@pytest.mark.parametrize(
+    "confidence",
+    [10**400, -(10**400), float("inf"), float("nan"), True, False, "0.9"],
+    ids=["huge", "huge-negative", "infinity", "nan", "true", "false", "text"],
+)
+def test_sft_rejects_invalid_confidence_without_dropping_the_next_pair(confidence):
+    pairs, stats = sft.build_pairs([
+        {"id": "bad", "current_turn": TURN, "memories": [_mem(confidence=confidence)]},
+        {"id": "zero", "current_turn": TURN, "memories": [_mem(confidence=0)]},
+        {"id": "one", "current_turn": TURN, "memories": [_mem(confidence=1)]},
+    ])
+    assert [pair["id"] for pair in pairs] == ["zero", "one"]
+    assert stats["reject_reasons"]["bad"] == ["confidence must be a finite number in [0, 1]"]
+
+
 def test_sft_rejects_prior_turn_quote():
     prior = "I like dark mode (from last week)"
     pairs, stats = sft.build_pairs([

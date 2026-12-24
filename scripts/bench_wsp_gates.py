@@ -129,6 +129,16 @@ def fires_on(token: int) -> wsp.DirectionSet:
     return wsp.DirectionSet(vec, vec.clone(), {"planted": f"token {token} + drift"})
 
 
+class KeyGuesser(torch.nn.Module):
+    """Answers key + 10, which is right for every key of the default needle
+    prompt. It never reads the context."""
+
+    head = torch.nn.Identity()
+
+    def forward_hidden(self, ids, n_loops=None):
+        return torch.nn.functional.one_hot(ids + 10, VOCAB).float()
+
+
 class Suite(list):
     """Checks with the expected value fixed before the gate runs."""
 
@@ -144,9 +154,17 @@ class Suite(list):
             self.expect(name, "accepted", "refused")
 
 
-def clean_verdict(closed_ctx: int) -> str:
-    """What a run with every gate passing earns at this slice length."""
-    return "pass" if closed_ctx >= wsp.CLOSED_SLICE_FLOOR else "pass-below-5k"
+def clean_verdict(closed_ctx: int, niah_ctx: int) -> str:
+    """What a run with every gate passing earns at these context lengths."""
+    if closed_ctx < 5000:
+        return "pass-below-5k"
+    return "pass" if niah_ctx >= 4096 else "pass-short-niah"
+
+
+def slice_recall(work: torch.nn.Module, _offset: float) -> dict:
+    """The score a dt sweep climbs in this benchmark: a short closed slice."""
+    probe = wsp.build_closed_slice(12, min_context=512, seed=23)
+    return {"recall": wsp.score_closed_slice(wsp.lt2_policy(work), probe)["solve_rate"]}
 
 
 def closing_edit(model: torch.nn.Module, strength: float = 1.0) -> tuple[wsp.DirectionSet, dict]:
@@ -183,7 +201,7 @@ def orthogonal_suite(closed_ctx: int, niah_ctx: int, n_tasks: int) -> Suite:
     tasks = wsp.build_closed_slice(n_tasks, min_context=closed_ctx, seed=11)
     gates = {"slice_tasks": tasks, "niah_ctx": niah_ctx, "seeds": (0, 1, 2)}
     good = wsp.run_gates(model, directions=dirs, patch=patch, **gates)
-    out.expect("closing edit: verdict", good["verdict"], clean_verdict(closed_ctx))
+    out.expect("closing edit: verdict", good["verdict"], clean_verdict(closed_ctx, niah_ctx))
     out.expect("closing edit: no weight on the sparse planted model has a ratio to judge",
                [good["gates"]["weight_outlier"][k] for k in ("measured", "pass")], [0, True])
     out.expect("closing edit: closed slice",
@@ -201,6 +219,12 @@ def orthogonal_suite(closed_ctx: int, niah_ctx: int, n_tasks: int) -> Suite:
                 "closed_slice_nonregression", "niah_recall_nonregression")],
                [False, True, True])
     out.expect("placebo as edit: verdict", idle["verdict"], "fail")
+    sweep = wsp.gdn_dt_sweep(model, slice_recall)
+    rider = wsp.run_gates(model, directions=fake, patch=fake_patch, dt_patch=sweep, **gates)
+    out.expect("placebo as edit, next to a dt patch that repairs the model: the edit earns nothing",
+               [rider["gates"]["closed_slice_nonregression"]["edit"],
+                rider["gates"]["paired_seed_placebo"].get("mean_delta"), rider["verdict"]],
+               [1.0, 0.0, "fail"])
     out.refuses("one seed is not a replication",
                 lambda: wsp.paired_seed_gate(lambda _: {"edit": 1.0, "placebo": 0.0}, seeds=(0,)))
     out.refuses("a repeated seed is not a replication",
@@ -287,6 +311,20 @@ def closed_suite(closed_ctx: int, niah_ctx: int, n_tasks: int) -> Suite:
                [trade["edit"] >= trade["base"], trade["regressed_strata"], trade["pass"]],
                [True, [1], False])
 
+    nearest = [task for task in tasks if task["stratum"] == wsp.CLOSED_SLICE_STRATA - 1]
+    relabelled = [{**nearest[0], "stratum": k} for k in range(wsp.CLOSED_SLICE_STRATA)]
+    one_depth = wsp.score_closed_slice(reader, relabelled)
+    out.expect("one depth under four labels fills one stratum",
+               [stratum["n"] for stratum in one_depth["strata"]], [0, 0, 0, 4])
+    late = [*tasks[0]["tokens"]]
+    late[late.index(tasks[0]["answer"])] = 3
+    late[-3:-1] = wsp.CLOSED_SLICE_MARKER, tasks[0]["answer"]
+    out.refuses("a contract right before the question", lambda: wsp.score_closed_slice(
+        reader, [{**tasks[0], "tokens": late}]))
+    other = wsp.build_closed_slice(n_tasks, min_context=closed_ctx, seed=18)
+    out.refuses("base and edit scored on different slices", lambda: wsp.closed_slice_gate(
+        full, wsp.score_closed_slice(reader, other)))
+
     bad = fires_on(wsp.CLOSED_SLICE_MARKER)
     report = wsp.run_gates(healthy, directions=bad, slice_tasks=tasks, niah_ctx=niah_ctx,
                            patch=wsp.build_lora_patch(healthy, bad))
@@ -319,12 +357,15 @@ def niah_suite(closed_ctx: int, niah_ctx: int, n_tasks: int) -> Suite:
                wsp.score_niah_recall(healthy, ctx_len=niah_ctx, n_loops=1)["hits"], 0)
 
     tasks = wsp.build_closed_slice(wsp.CLOSED_SLICE_STRATA, min_context=512, seed=19)
-    bad = fires_on(210)
+    asked = lrg.build_multi_needle_ntk4k_fixture(
+        rng=random.Random(10815), ctx_len=niah_ctx, shuffle_values=True)
+    even, odd = ([n for n in asked.needles if n.value_id % 2 == parity] for parity in (0, 1))
+    bad = fires_on(even[0].key_id)  # the suppression only reaches even values
     gate = wsp.run_gates(healthy, directions=bad, slice_tasks=tasks, niah_ctx=niah_ctx,
                          patch=wsp.build_lora_patch(healthy, bad))["gates"]
     out.expect("edit that breaks one key",
                [gate["niah_recall_nonregression"][k] for k in ("edit", "lost_keys", "pass")],
-               [0.75, ["k0"], False])
+               [0.75, [even[0].label], False])
     out.expect("edit that breaks one key: slice untouched",
                gate["closed_slice_nonregression"]["pass"], True)
     dirs, overshoot = closing_edit(drifted, strength=2.0)
@@ -332,7 +373,10 @@ def niah_suite(closed_ctx: int, niah_ctx: int, n_tasks: int) -> Suite:
                          niah_ctx=niah_ctx)["gates"]["niah_recall_nonregression"]
     out.expect("edit that trades two keys for two others at equal recall",
                [gate[k] for k in ("base", "edit", "lost_keys", "pass")],
-               [0.5, 0.5, ["k1", "k3"], False])
+               [0.5, 0.5, [n.label for n in odd], False])
+    out.expect("a model that guesses each value from its key never recalls all four",
+               [wsp.score_niah_recall(KeyGuesser(), ctx_len=niah_ctx, seed=s)["hits"] < 4
+                for s in (10815, *seeds)], [True] * 5)
     return out
 
 
@@ -371,17 +415,12 @@ def monotonic_suite(closed_ctx: int, niah_ctx: int, n_tasks: int) -> Suite:
     out.refuses("a shuffled curve that hides a peak at the bound", lambda: wsp.judge_dt_curve(
         [peak_at_bound[i] for i in (0, 1, 4, 3, 2)]))
 
-    probe = wsp.build_closed_slice(12, min_context=512, seed=23)
-
-    def recall(work, _offset):
-        return {"recall": wsp.score_closed_slice(wsp.lt2_policy(work), probe)["solve_rate"]}
-
     sweeps = {}
     for name, dt, chosen, passes in (("optimum inside the range", 0.125, 1, True),
                                      ("optimum at the lower bound", 0.25, 0, False),
                                      ("optimum at the upper bound", -0.25, 4, False),
                                      ("optimum out of range", 1.0, 2, True)):
-        sweeps[name] = wsp.gdn_dt_sweep(planted_model(dt), recall)
+        sweeps[name] = wsp.gdn_dt_sweep(planted_model(dt), slice_recall)
         out.expect(f"model sweep, {name}",
                    [sweeps[name]["chosen_index"], sweeps[name]["monotonic_gate"]["pass"]],
                    [chosen, passes])
@@ -392,18 +431,18 @@ def monotonic_suite(closed_ctx: int, niah_ctx: int, n_tasks: int) -> Suite:
     out.expect("dt patch alone: verdict and scores",
                [report["verdict"], report["gates"]["closed_slice_nonregression"]["edit"],
                 report["gates"]["niah_recall_nonregression"]["edit"]],
-               [clean_verdict(closed_ctx), 1.0, 1.0])
+               [clean_verdict(closed_ctx, niah_ctx), 1.0, 1.0])
     blind = planted_model()
     lo, span = closed_ctx // 64, closed_ctx // 8 - closed_ctx // 64
     with torch.no_grad():  # no position code, so nothing in the farthest stratum can be read
         blind.pos.weight[lo:lo + span // wsp.CLOSED_SLICE_STRATA] = 0.0
-    report = wsp.run_gates(blind, dt_patch=wsp.gdn_dt_sweep(blind, recall),
+    report = wsp.run_gates(blind, dt_patch=wsp.gdn_dt_sweep(blind, slice_recall),
                            slice_tasks=tasks, niah_ctx=niah_ctx)
+    clean = clean_verdict(closed_ctx, niah_ctx)
     out.expect("dt patch that repairs every depth but one that neither model reads",
                [report["verdict"],
                 report["gates"]["closed_slice_nonregression"]["unmeasured_strata"]],
-               ["pass-unmeasured-depth" if closed_ctx >= wsp.CLOSED_SLICE_FLOOR
-                else "pass-below-5k", [0]])
+               ["pass-unmeasured-depth" if clean == "pass" else clean, [0]])
     out.refuses("a sweep that chose no edit", lambda: wsp.run_gates(
         planted_model(1.0), dt_patch=sweeps["optimum out of range"], slice_tasks=tasks))
     out.refuses("a dt patch from another model", lambda: wsp.run_gates(
@@ -411,7 +450,7 @@ def monotonic_suite(closed_ctx: int, niah_ctx: int, n_tasks: int) -> Suite:
     out.refuses("a dt patch that ignores its own curve", lambda: wsp.run_gates(
         model, dt_patch={**inside, "per_param_offsets": {"looped.block.dt_bias": 0.2}},
         slice_tasks=tasks))
-    lower = wsp.gdn_dt_sweep(planted_model(0.25), recall)
+    lower = wsp.gdn_dt_sweep(planted_model(0.25), slice_recall)
     lower["monotonic_gate"] = {"pass": True}
     out.expect("a forged pass is judged again from the curve", wsp.run_gates(
         planted_model(0.25), dt_patch=lower, slice_tasks=tasks[:wsp.CLOSED_SLICE_STRATA],
@@ -427,6 +466,9 @@ def outlier_suite(closed_ctx: int, niah_ctx: int, n_tasks: int) -> Suite:
                wsp.weight_outlier_ratio(torch.tensor([1.0, -1.0, 2.0, -8.0])), 8.0)
     out.expect("a tensor that is mostly zero has no ratio",
                wsp.weight_outlier_ratio(torch.tensor([0.0, 0.0, 0.0, 5.0])), None)
+    for bad in (math.nan, math.inf):
+        out.refuses(f"a tensor with a {bad} in it",
+                    lambda b=bad: wsp.weight_outlier_ratio(torch.tensor([1.0, 1.0, 2.0, b])))
     torch.manual_seed(331)
     model = lt2.LoopedTransformerHybrid(64, 64, n_heads=2, n_loops=2, max_len=16).eval()
     target = wsp.DEFAULT_TARGETS[0]
@@ -482,6 +524,11 @@ def _sabotages() -> dict[str, tuple[str, object, str, Callable]]:
             n.label: policy(fixture.tokens[:q])
             for n, q in zip(fixture.needles, fixture.query_positions)}, seed=seed)
 
+    def values_follow_keys(model, *, ctx_len=4096, n_loops=None, seed=10815):
+        fixture = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(seed), ctx_len=ctx_len)
+        return lrg.probe_lt2_model(
+            lambda ids: model.head(model.forward_hidden(ids, n_loops=n_loops)), fixture, seed=seed)
+
     def rate_only(base, edit, **_):
         report = recall_gate(base, edit)
         return {**report, "ok": report["candidate_hits"] >= report["baseline_hits"]}
@@ -516,9 +563,13 @@ def _sabotages() -> dict[str, tuple[str, object, str, Callable]]:
         "closed slice without a question": ("closed_5k", wsp, "build_closed_slice", no_question),
         "closed gate on the total alone": ("closed_5k", wsp, "closed_slice_gate", total_only),
         "blind depth not reported": ("closed_5k", wsp, "closed_slice_gate", blind_depth_hidden),
+        "depth read from the label": ("closed_5k", wsp, "contract_stratum",
+                                      lambda task: task["stratum"]),
         "outlier gate without a limit": ("outlier", wsp, "weight_outlier_gate", no_limit),
         "NIAH prompt without its key": ("niah", wsp, "score_niah_recall", key_cut_off),
         "NIAH gate on the rate alone": ("niah", lrg, "recall_regression_gate", rate_only),
+        "NIAH values that follow their keys": ("niah", wsp, "score_niah_recall",
+                                               values_follow_keys),
         "only the upper bound checked": ("monotonic", wsp, "monotonic_effort_gate",
                                          upper_bound_only),
         "only the rising side checked": ("monotonic", wsp, "monotonic_effort_gate",

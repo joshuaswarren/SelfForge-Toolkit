@@ -18,6 +18,8 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
+import bench_wsp_gates as bench
+import loopres_recall_gate as lrg
 import lt2
 import wsp_edit as wsp
 
@@ -511,6 +513,47 @@ def test_closed_slice_is_stratified_by_contract_depth():
     assert score["strata"] == [{"n": 2, "solved": 2}] * 4
 
 
+def _late_contract(task):
+    tokens = [3 if t == task["answer"] else t for t in task["tokens"]]
+    tokens[-3:-1] = wsp.CLOSED_SLICE_MARKER, task["answer"]
+    return {**task, "tokens": tokens}
+
+
+def test_a_stratum_is_measured_instead_of_read_from_its_label():
+    """Four contracts from the nearest quarter, labelled 0 to 3, hid an edit
+    that could not read the other three quarters."""
+    tasks = wsp.build_closed_slice(16, min_context=512, seed=5)
+    assert [wsp.contract_stratum(task) for task in tasks] == [task["stratum"] for task in tasks]
+    near = [{**task, "stratum": k} for k, task in
+            enumerate(task for task in tasks if task["stratum"] == 3)]
+    score = wsp.score_closed_slice(lambda _tokens: -1, near)
+    assert [s["n"] for s in score["strata"]] == [0, 0, 0, 4]
+    with pytest.raises(wsp.Refused, match="each of the 4 depth strata"):
+        wsp.closed_slice_gate(score, score)
+
+
+@pytest.mark.parametrize("break_it", [
+    _late_contract,
+    lambda t: {**t, "tokens": [*t["tokens"][:-2], t["answer"], t["tokens"][-1]]},  # stated twice
+    lambda t: {**t, "answer": 300},
+    lambda t: {**t, "tokens": [3 if i == t["contract_position"] else v
+                               for i, v in enumerate(t["tokens"])]}])  # no marker before it
+def test_a_task_that_is_not_closed_book_and_early_is_refused(break_it):
+    task = wsp.build_closed_slice(1, min_context=512, seed=5)[0]
+    with pytest.raises(wsp.Refused, match="first eighth"):
+        wsp.score_closed_slice(lambda _tokens: -1, [break_it(task)])
+
+
+def test_closed_slice_gate_refuses_scores_of_different_slices():
+    base, other = (wsp.score_closed_slice(lambda _tokens: -1, wsp.build_closed_slice(
+        4, min_context=512, seed=seed)) for seed in (1, 2))
+    again = wsp.score_closed_slice(lambda _tokens: 0, wsp.build_closed_slice(
+        4, min_context=512, seed=1))
+    assert wsp.closed_slice_gate(base, again)["slice_digest"] == base["slice_digest"]
+    with pytest.raises(wsp.Refused, match="different slices"):
+        wsp.closed_slice_gate(base, other)
+
+
 def _blind_to(tasks, stratum):
     """An oracle that cannot read one depth stratum (None: reads them all)."""
     known = {id(t["tokens"]): t["answer"] for t in tasks if t["stratum"] != stratum}
@@ -558,7 +601,8 @@ def test_weight_outlier_gate_fails_a_spike_past_the_limit():
 
     flat = linear(1.0)
     at_limit = wsp.weight_outlier_gate(flat, linear(2.0), ["weight"])
-    assert at_limit["per_tensor"]["weight"] == {"base": 1.0, "edit": 2.0, "pass": True}
+    assert at_limit["per_tensor"]["weight"] == {
+        "base": 1.0, "edit": 2.0, "max": [1.0, 2.0], "median": [1.0, 1.0], "pass": True}
     assert at_limit["limit"] == wsp.OUTLIER_GROWTH_LIMIT == 2.0 and at_limit["pass"] is True
     spiked = wsp.weight_outlier_gate(flat, linear(2.5), ["weight"])
     assert spiked["per_tensor"]["weight"]["pass"] is False and spiked["pass"] is False
@@ -566,7 +610,8 @@ def test_weight_outlier_gate_fails_a_spike_past_the_limit():
     assert wsp.weight_outlier_gate(flat, linear(2.5), ["weight"], limit=3.0)["pass"] is True
     # a sparse base has no ratio: reported as unmeasured, never as a pass on a number
     sparse = wsp.weight_outlier_gate(linear(5.0, fill=0.0), linear(50.0, fill=0.0), ["weight"])
-    assert sparse["per_tensor"]["weight"] == {"base": None, "edit": None, "pass": True}
+    assert sparse["per_tensor"]["weight"] == {
+        "base": None, "edit": None, "max": [5.0, 50.0], "median": [0.0, 0.0], "pass": True}
     assert sparse["measured"] == 0 and at_limit["measured"] == 1
     # an edit that zeroes a measured tensor's median is not a pass
     assert wsp.weight_outlier_gate(flat, linear(5.0, fill=0.0), ["weight"])["pass"] is False
@@ -576,6 +621,45 @@ def test_weight_outlier_gate_fails_a_spike_past_the_limit():
                                     ["0.weight", "1.weight"])
     assert [row["pass"] for row in mixed["per_tensor"].values()] == [True, False]
     assert mixed["measured"] == 2 and mixed["pass"] is False
+
+
+def test_weight_outlier_report_tells_a_grown_max_from_a_shrunken_median():
+    """Both edits double the ratio; only the report's max and median tell them apart."""
+    def linear(values):
+        layer = torch.nn.Linear(4, 1, bias=False)
+        with torch.no_grad():
+            layer.weight.copy_(torch.tensor([values]))
+        return layer
+
+    base = linear([2.0, 2.0, -2.0, 4.0])
+    grown, shrunk = (wsp.weight_outlier_gate(base, linear(v), ["weight"])["per_tensor"]["weight"]
+                     for v in ([2.0, 2.0, 2.0, -8.0], [1.0, 1.0, 1.0, 4.0]))
+    assert (grown["base"], grown["edit"]) == (shrunk["base"], shrunk["edit"]) == (2.0, 4.0)
+    assert (grown["max"], grown["median"]) == ([4.0, 8.0], [2.0, 2.0])
+    assert (shrunk["max"], shrunk["median"]) == ([4.0, 4.0], [2.0, 1.0])
+
+
+@pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf])
+@pytest.mark.parametrize("arm", ["base", "edit"])
+def test_weight_outlier_gate_refuses_a_weight_that_is_not_finite(arm, bad):
+    """NaN in the base read as "no typical weight" and Inf as a ratio no edit can double: both passed."""
+    layers = {"base": torch.nn.Linear(4, 4), "edit": torch.nn.Linear(4, 4)}
+    with torch.no_grad():
+        layers[arm].weight[0, 0] = bad
+    with pytest.raises(wsp.Refused, match="not finite"):
+        wsp.weight_outlier_gate(layers["base"], layers["edit"], ["weight"])
+
+
+def test_gate_verdict_is_not_a_plain_pass_with_a_short_needle_context():
+    def gates(ctx_len, **closed):
+        return {"closed": {"pass": True, **closed},
+                "niah_recall_nonregression": {"pass": True, "ctx_len": ctx_len}}
+
+    assert wsp.NIAH_FLOOR == lrg.NTK_4K_CTX == 4096
+    assert wsp.gate_verdict(gates(4096), 5120) == "pass"
+    assert wsp.gate_verdict(gates(4095), 5120) == "pass-short-niah"
+    assert wsp.gate_verdict(gates(512), 512) == "pass-below-5k"
+    assert wsp.gate_verdict(gates(512, unmeasured_strata=[0]), 5120) == "pass-short-niah"
 
 
 def test_gate_verdict_keeps_pass_for_the_5k_slice():
@@ -626,6 +710,22 @@ def test_run_gates_draws_a_size_matched_placebo_for_every_seed(monkeypatch):
     assert seeds == [3, 5]
     rows = report["gates"]["paired_seed_placebo"]["per_seed"]
     assert [row["placebo_delta_ratio"] for row in rows] == pytest.approx([1.0, 1.0], rel=1e-5)
+
+
+def test_the_placebo_arm_gets_the_dt_patch_too():
+    """An idle LoRA edit passed the paired gate on what the dt patch repaired."""
+    model = bench.planted_model()
+    dirs, patch = bench.closing_edit(model)
+    idle = wsp.placebo_directions(dirs, seed=99)
+    idle_patch = wsp.build_lora_patch(model, idle, scale=patch["scale"])
+    sweep = wsp.gdn_dt_sweep(model, bench.slice_recall)
+    gates = {"niah_ctx": 512, "slice_tasks": wsp.build_closed_slice(8, min_context=512, seed=11)}
+    both = wsp.run_gates(model, directions=idle, patch=idle_patch, dt_patch=sweep, **gates)
+    assert both["gates"]["dt_monotonic"]["pass"] is True
+    assert both["gates"]["closed_slice_nonregression"]["edit"] == 1.0  # dt did repair the model
+    paired = both["gates"]["paired_seed_placebo"]
+    assert [row["placebo"] for row in paired["per_seed"]] == [1.0, 1.0]
+    assert paired["mean_delta"] == 0.0 and both["verdict"] == "fail"
 
 
 def test_run_gates_fails_a_model_that_solves_nothing():

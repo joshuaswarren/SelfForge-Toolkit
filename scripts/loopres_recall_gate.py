@@ -92,7 +92,12 @@ def build_multi_needle_ntk4k_fixture(
     vocab_hi: int = 200,
     key_base: int = 210,
     value_base: int = 220,
+    shuffle_values: bool = False,
 ) -> MultiNeedleNTK4KFixture:
+    """By default every value is its key plus a constant, so a model that knows
+    the pattern scores 4 of 4 without reading the context. ``shuffle_values``
+    draws which value goes with which key. It is off by default because saved
+    receipts are compared by the hash of the default prompt."""
     if n_keys != DEFAULT_NUM_KEYS:
         raise ValueError(f"this gate fixes n_keys={DEFAULT_NUM_KEYS}, got {n_keys}")
     if ctx_len < 512:
@@ -108,10 +113,13 @@ def build_multi_needle_ntk4k_fixture(
     # would overwrite that key's value and make it impossible to recall.
     while any(b - a < 2 for a, b in zip(positions, positions[1:], strict=False)):
         positions = sorted(rng.sample(range(span_lo, span_hi), n_keys))
+    values = [value_base + i for i in range(n_keys)]
+    if shuffle_values:
+        rng.shuffle(values)
     needles = []
     for i, pos in enumerate(positions):
         key_id = key_base + i
-        val_id = value_base + i
+        val_id = values[i]
         tokens[pos] = key_id
         if pos + 1 < ctx_len:
             tokens[pos + 1] = val_id

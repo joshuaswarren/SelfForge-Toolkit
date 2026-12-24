@@ -362,7 +362,7 @@ def test_strata_tile_the_allowed_depths_at_any_length(ctx):
 def _score(*strata: tuple[int, int]) -> dict:
     """A closed-slice score from (tasks, solved) per stratum."""
     n, solved = (sum(column) for column in zip(*strata))
-    return {"n": n, "solved": solved, "solve_rate": solved / n,
+    return {"n": n, "solved": solved, "solve_rate": solved / n, "slice_digest": "same slice",
             "strata": [{"n": a, "solved": b} for a, b in strata]}
 
 

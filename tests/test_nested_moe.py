@@ -74,6 +74,39 @@ def test_gram_adds_up_over_batches():
     torch.testing.assert_close(s.all, stats_of(*parts).all)
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float64])
+def test_gram_of_other_float_types_is_not_rounded_to_them(dtype):
+    """A product rounded to bfloat16 is off by up to 0.4 %, and the greedy order compares sums of them."""
+    values, ids, response, ending = outputs()
+    values = values.to(dtype)
+    s, full = stats_of(values, ids, response, ending), dense(values, ids)
+    assert (s.all.dtype, s.all.device.type) == (torch.float64, "cpu")
+    torch.testing.assert_close(s.all, torch.einsum("ned,nfd->ef", full, full), rtol=1e-5, atol=1e-5)
+
+
+def test_gram_of_a_batch_without_response_or_ending_changes_only_the_first_matrix():
+    values, ids, response, ending = outputs()
+    s = stats_of(values, ids, response, ending)
+    before = [m.clone() for m in (s.all, s.response, s.ending)]
+    s.add(values[:0], ids[:0], response[:0], ending[:0])
+    assert all(map(torch.equal, before, (s.all, s.response, s.ending)))
+    nowhere = torch.zeros_like(response)
+    s.add(values, ids, nowhere, nowhere)
+    torch.testing.assert_close(s.all, 2 * before[0])
+    assert torch.equal(s.response, before[1]) and torch.equal(s.ending, before[2])
+
+
+@pytest.mark.parametrize("bad", [-1, E])
+def test_a_batch_with_an_unknown_expert_adds_nothing(bad):
+    values, ids, response, ending = outputs()
+    s = stats_of(values, ids, response, ending)
+    before = [m.clone() for m in (s.all, s.response, s.ending)]
+    ids[-1, 1] = bad
+    with pytest.raises(ValueError, match="expert ids"):
+        s.add(values, ids, response, ending)
+    assert all(map(torch.equal, before, (s.all, s.response, s.ending)))
+
+
 def test_costs_sum_to_the_error_of_the_missing_output():
     values, ids, response, ending = outputs(1)
     steps = nm.remove_experts(stats_of(values, ids, response, ending), E)
@@ -415,6 +448,16 @@ def test_collect_refuses_a_training_model_and_a_used_up_generator():
         nm.order_model(model, (b for b in [batch()]), (E, 6, 4))
     with pytest.raises(ValueError, match="eval"):
         nm.order_model(model.train(), [batch()], (E, 4))
+
+
+def test_a_collection_that_fails_leaves_the_model_as_it_was():
+    """The second batch has the masks of a shorter one, so it fails inside the first MoE layer."""
+    model, (inputs, masks) = tiny("qwen3_moe"), batch()
+    full = model(**inputs).logits
+    with pytest.raises(IndexError):
+        nm.collect_stats(model, [(inputs, masks), (inputs, tuple(m[:, 1:] for m in masks))], some_pools(model, 4))
+    assert not any(block.gate._forward_pre_hooks for block in nm.moe_blocks(model))
+    assert torch.equal(model(**inputs).logits, full)
 
 
 # --- the "All" mask ---------------------------------------------------------------------------------------------

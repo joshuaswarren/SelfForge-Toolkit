@@ -6,6 +6,7 @@ branches. They do not prove a real training run (no GPU, no download).
 
 Run: python3 -m pytest tests/test_train_gguf_unsloth.py   (needs torch only)
 """
+import hashlib
 import json
 import sys
 import types
@@ -52,7 +53,9 @@ class FakeTokenizer:
 
 
 @pytest.fixture
-def calls(monkeypatch):
+def calls(monkeypatch, tmp_path):
+    # an empty hub cache: these tests must not hash the one of this machine
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
     log = []
 
     class Model:
@@ -192,3 +195,85 @@ def test_lora_mode_all_still_takes_a_custom_rank(calls, tmp_path):
 def test_lora_mode_rejects_unknown_modes():
     with pytest.raises(ValueError):
         t.lora_target_modules("experts")
+
+
+# ---- the cache check before the load (WB #338) ----
+SHARD = "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-0000{}-of-00002.gguf"
+OLD1, NEW1, SHARD2 = b"shard 1, old MTP", b"shard 1, new MTP", b"shard 2"
+
+
+@pytest.fixture
+def release(monkeypatch):
+    def entry(n, old, new):
+        return {"path": SHARD.format(n), "size": len(new),
+                "old_sha256": hashlib.sha256(old).hexdigest(),
+                "new_sha256": hashlib.sha256(new).hexdigest()}
+    monkeypatch.setattr(t, "load_release", lambda: {
+        "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+        "files": [entry(1, OLD1, NEW1), entry(2, SHARD2, SHARD2)]})
+
+
+def put(root, *shards):
+    for n, data in enumerate(shards, 1):
+        path = root / SHARD.format(n)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    return root
+
+
+def snapshot(tmp_path, commit):
+    return (tmp_path / "hub" / "models--unsloth--Qwen4-35B-A3B-GGUF"
+            / "snapshots" / commit)
+
+
+@pytest.mark.parametrize("shards, code", [
+    ((NEW1, SHARD2), 0),
+    ((OLD1, SHARD2), 1),
+    ((NEW1, b"damaged"), 1),        # the second shard is read too
+])
+def test_a_local_gguf_is_checked_before_the_load(calls, release, tmp_path,
+                                                 shards, code):
+    model = str(put(tmp_path / "models", *shards))
+    assert run(tmp_path, ROWS, "--model", model) == code
+    assert [c[0] for c in calls][:1] == ([] if code else ["load"])
+    assert (tmp_path / "run").exists() is (code == 0)
+
+
+def test_the_hub_cache_is_checked_at_the_revision_main_names(calls, release,
+                                                             tmp_path):
+    put(snapshot(tmp_path, "older"), OLD1, SHARD2)
+    put(snapshot(tmp_path, "newer"), NEW1, SHARD2)
+    main = tmp_path / "hub" / "models--unsloth--Qwen4-35B-A3B-GGUF" / "refs"
+    main.mkdir()
+    (main / "main").write_text("older")
+    assert run(tmp_path, ROWS) == 1 and calls == []
+    (main / "main").write_text("newer")
+    assert run(tmp_path, ROWS) == 0
+
+
+def test_the_cache_check_can_be_skipped(calls, release, tmp_path):
+    model = str(put(tmp_path / "models", OLD1, SHARD2))
+    assert run(tmp_path, ROWS, "--model", model, "--skip-cache-check") == 0
+
+
+def test_a_gguf_the_table_does_not_know_is_not_checked(calls, release,
+                                                       tmp_path, capsys):
+    (tmp_path / "models").mkdir()
+    (tmp_path / "models" / "mine.gguf").write_bytes(b"x")
+    assert run(tmp_path, ROWS, "--model", str(tmp_path / "models"),
+               "--gguf-file", "mine.gguf") == 0
+    assert run(tmp_path, ROWS, "--model", "someone/else") == 0
+    assert capsys.readouterr().out.count("not checked") == 2
+
+
+def test_an_unreadable_release_table_stops_the_run(calls, monkeypatch,
+                                                   tmp_path):
+    def broken():
+        raise t.BadInput("release.json: not JSON")
+    monkeypatch.setattr(t, "load_release", broken)
+    assert run(tmp_path, ROWS) == 1 and calls == []
+
+
+def test_the_default_gguf_is_in_the_real_release_table(calls, tmp_path):
+    names = {f["path"] for f in t.load_release()["files"]}
+    assert {SHARD.format(1), SHARD.format(2)} <= names

@@ -55,7 +55,7 @@ def test_shuffled_values_move_only_the_values():
         assert all(shuffled.tokens[n.position + 1] == n.value_id for n in shuffled.needles)
         assert all(a == b for i, (a, b) in enumerate(zip(plain.tokens, shuffled.tokens))
                    if i not in spots)
-    assert sum(guessed) / len(guessed) < 2  # chance is 1 of 4
+    assert guessed == [0] * 24  # one value left in place is a hit for a model that reads nothing
 
 
 def test_a_redrawn_prompt_is_stable():

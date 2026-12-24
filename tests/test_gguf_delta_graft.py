@@ -588,6 +588,70 @@ def test_a_graft_killed_before_the_rename_leaves_the_target_whole_and_the_next_o
     assert sha(files["old"]) == sha(files["new"]) and litter(files["old"].parent) == []
 
 
+def test_the_temporary_file_of_a_dead_graft_does_not_take_the_room_of_the_next_one(files, monkeypatch):
+    """The disk has room for one copy, and a killed graft's copy is in it. It is removed before the room is measured."""
+    cache, need = files["old"].parent, len(files["old_bytes"]) + g.SPACE_MARGIN
+    dead = cache / ".model.gguf.graft-99999.tmp"
+    dead.write_bytes(files["old_bytes"])
+    monkeypatch.setattr(g, "_free_bytes", lambda d: need - sum(p.stat().st_blocks * 512 for p in Path(d).glob(".*.tmp")))
+    assert g.graft(files["old"], files["patch"], dry_run=True, log=lambda _: None)["status"] == "dry-run"
+    assert dead.exists(), "a dry run counts it as room and removes nothing"
+    assert g.graft(files["old"], files["patch"], log=lambda _: None)["status"] == "grafted"
+    assert litter(cache) == [] and sha(files["old"]) == sha(files["new"])
+
+
+def test_the_temporary_files_of_this_target_are_found_whatever_its_name_and_no_others(files):
+    """To a glob, `[Q8_0]` is one character out of four."""
+    target = files["old"].rename(files["old"].with_name("model[Q8_0].gguf"))
+    dead = target.with_name(".model[Q8_0].gguf.graft-99999.tmp")
+    others = [target.with_name(name) for name in (".model0.gguf.graft-99999.tmp", ".model[Q8_0].gguf.graft-notes.tmp")]
+    for path in (dead, *others):
+        path.write_bytes(b"x")
+    assert g.graft(target, files["patch"], log=lambda _: None)["status"] == "grafted"
+    assert not dead.exists() and all(path.exists() for path in others)
+
+
+def test_the_backup_another_graft_kept_is_not_taken_for_the_link_of_a_dead_one(files, monkeypatch):
+    """The other graft is between its rollback link and its rename when this one starts, and has finished with
+    --keep-backup when this one gets the lock. Its backup is then the only copy of the old file."""
+    old, backup, real = files["old"], Path(str(files["old"]) + g.BACKUP_SUFFIX), g._locked
+    os.link(old, backup)
+
+    def after_the_other_graft(directory):
+        monkeypatch.setattr(g, "_locked", real)
+        renamed = files["tmp"] / "renamed.gguf"
+        renamed.write_bytes(files["new"].read_bytes())
+        os.replace(renamed, old)
+        return real(directory)
+
+    monkeypatch.setattr(g, "_locked", after_the_other_graft)
+    assert g.graft(old, files["patch"], log=lambda _: None)["status"] == "already"
+    assert backup.read_bytes() == files["old_bytes"] and sha(old) == sha(files["new"])
+
+
+def test_a_backup_that_cannot_be_removed_is_reported_and_the_graft_is_still_done(files, monkeypatch, capsys):
+    backup, real = Path(str(files["old"]) + g.BACKUP_SUFFIX), Path.unlink
+
+    def unlink(self, *args, **kwargs):
+        if self == backup:
+            raise OSError(5, "Input/output error")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    assert g.main(["graft", "--target", str(files["old"]), "--patch", str(files["patch"])]) == 0
+    said = capsys.readouterr()
+    assert "could not be removed: Input/output error" in said.out and "unchanged" not in said.out + said.err
+    assert sha(files["old"]) == sha(files["new"]) and backup.read_bytes() == files["old_bytes"]
+    assert json.loads(Path(str(files["old"]) + g.RECEIPT_SUFFIX).read_text())["kept_backup"] == str(backup)
+
+
+def test_a_file_system_without_locks_is_not_called_a_running_graft(files, monkeypatch):
+    monkeypatch.setattr(g.fcntl, "flock", lambda *_: (_ for _ in ()).throw(OSError(95, "Operation not supported")))
+    with pytest.raises(g.Refused, match="cannot be locked .Operation not supported."):
+        g.graft(files["old"], files["patch"], log=lambda _: None)
+    assert unchanged(files)
+
+
 def test_the_temporary_file_reaches_the_disk_before_the_rename_and_the_rename_after(files, monkeypatch):
     """Order is the whole point: a rename that reaches the disk before the file's bytes do is a torn file after a crash."""
     events, directory = [], os.stat(files["old"].parent).st_ino
@@ -769,6 +833,45 @@ def test_the_cache_passes_only_when_every_file_does(files):
     assert g.check_cache([cache], date_only=True, log=lambda _: None) is False
 
 
+def test_a_link_whose_file_is_gone_is_not_passed_over(files):
+    """One shard of two was pruned from the hub cache. The other one is new, and the retrain would still fail."""
+    hub = files["tmp"] / "hub"
+    first = _hub(hub, "o/m", "model-00001-of-00002.gguf", files["new"], AFTER)
+    assert g.check_cache([hub], manifest=files["manifest"], log=lambda _: None) is True
+    second = first.with_name("model-00002-of-00002.gguf")
+    os.symlink("../../blobs/0000", second)
+    release = release_table(files["tmp"] / "release.json", {"Q4/model.gguf": (files["old"], files["new"])})
+    for how in ({"manifest": files["manifest"]}, {"date_only": True}, {"release": release}):
+        said = []
+        assert g.check_cache([hub], log=said.append, **how) is False
+        assert said[1] == f"MISSING  {second}: a link to ../../blobs/0000, which is not there; download the file again"
+
+
+def test_a_linked_directory_is_searched_once(files):
+    cache, disk = files["old"].parent, files["tmp"] / "disk"
+    disk.mkdir()
+    files["old"].rename(disk / "old.gguf")
+    (cache / "new.gguf").write_bytes(files["new"].read_bytes())
+    os.symlink(disk, cache / "more")
+    os.symlink(cache, disk / "back")  # and a link that leads round in a circle
+    assert g.find_models([cache]) == [cache / "more" / "old.gguf", cache / "new.gguf"]
+    assert g.check_cache([cache], manifest=files["manifest"], log=lambda _: None) is False
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads every directory")
+def test_a_directory_that_cannot_be_read_is_not_an_empty_one(files, capsys):
+    closed = files["new"].parent / "closed"
+    closed.mkdir()
+    (closed / "old.gguf").write_bytes(files["old_bytes"])
+    closed.chmod(0)
+    try:
+        assert g.main(["check", str(files["new"].parent), "--manifest", str(files["patch"])]) == 1
+    finally:
+        closed.chmod(0o700)
+    said = capsys.readouterr()
+    assert "Permission denied" in said.err and "PASS" not in said.out
+
+
 def test_an_empty_or_missing_cache_is_not_a_pass(tmp_path):
     (tmp_path / "empty").mkdir()
     (tmp_path / "empty" / "notes.txt").write_text("no model here")
@@ -801,6 +904,25 @@ def test_a_manifest_that_is_not_one_is_bad_input(files, tmp_path, damage, says):
     path.write_text("{not json")
     with pytest.raises(g.BadInput, match="not JSON"):
         g.load_manifest(path)
+
+
+@pytest.mark.parametrize("data", [b'{"schema": "\xff"}', b"[" * 200_000], ids=["not-utf8", "too-deep"])
+def test_a_manifest_that_cannot_be_read_exits_as_bad_input_and_not_as_a_refusal(files, tmp_path, capsys, data):
+    path = tmp_path / "m.json"
+    path.write_bytes(data)
+    assert g.main(["check", str(files["new"]), "--manifest", str(path)]) == 2
+    assert "the manifest is not JSON" in capsys.readouterr().err
+    assert g.main(["check", str(files["new"]), "--release-file", str(path)]) == 2
+    assert "not a release table (not JSON" in capsys.readouterr().err
+
+
+def test_a_patch_whose_manifest_text_is_damaged_is_bad_input(files, capsys):
+    data = files["patch"].read_bytes()
+    assert data.count(g.SCHEMA.encode()) == 1
+    files["patch"].write_bytes(data.replace(g.SCHEMA.encode(), b"\xff" + g.SCHEMA.encode()[1:]))
+    assert g.main(["graft", "--target", str(files["old"]), "--patch", str(files["patch"])]) == 2
+    assert f"the text of {g.MANIFEST_KEY} is not UTF-8" in capsys.readouterr().err
+    assert unchanged(files)
 
 
 # ---- the command line -----------------------------------------------------------------------------------------------

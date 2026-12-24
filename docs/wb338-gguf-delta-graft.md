@@ -89,10 +89,11 @@ and in the hub cache it leaves the new bytes in a blob named by the old hash.
 Nothing before step 6 touches the target.
 
 1. The patch's tensors are hashed against its manifest.
-2. The target's selected tensors are hashed. The new ones: nothing to do. The old ones: go on.
-   Neither, or some of each: refused.
-3. Free space for one more copy of the file is checked. The directory is locked (`flock`), so a
-   second graft there is refused.
+2. The directory is locked (`flock`), so a second graft there is refused. The target's selected
+   tensors are hashed. The new ones: nothing to do. The old ones: go on. Neither, or some of each:
+   refused.
+3. What a graft that was killed left behind is removed. Then free space for one more copy of the
+   file is checked.
 4. A temporary file is written beside the target: the target's bytes, with the patch's bytes at the
    selected tensors' offsets. The bytes read must hash to the manifest's old file. This is where a
    file that differs from the old one outside `blk.40.*` is caught.
@@ -118,7 +119,8 @@ named by its SHA-256, and a graft through the link would leave the new bytes und
 then still takes its 36 GB until the cache is pruned.
 
 If the old file cannot be renamed back in step 7, the command says `NOT ROLLED BACK` and where the
-old file is. It is not removed.
+old file is. It is not removed. If the hard link cannot be removed in step 8, the graft is done:
+the command says so, exits 0, and names the link in the receipt as a kept backup.
 
 ## What `check` proves
 
@@ -132,6 +134,7 @@ old file is. It is not removed.
 | `--manifest`: neither | UNKNOWN | the file is something else |
 | no manifest, or a file it does not describe: last written before `--cutoff` | STALE | that it was not published later, yes; that the update changed it, no |
 | the same, last written after `--cutoff` | UNVERIFIED | no: a copy of an old file is new on disk |
+| a link whose file is gone, such as a pruned blob of the hub cache | MISSING | yes: there is nothing to read |
 
 `--cutoff` is 2026-12-07 00:00 UTC unless given. `--date-only` accepts UNVERIFIED as a pass; it is
 there for files no manifest covers, such as `--glob '*.safetensors'`. A link is dated by the file
@@ -161,6 +164,9 @@ the published files. A GGUF whose name is not in the table is not checked, and t
 - **Time.** The model is read twice and written once. On the container this was written on, a
   680 MiB synthetic file took 3.3 s end to end; a 36 GB file was not timed.
 - **One file at a time.** For a split model, make and apply a patch for each shard that changed.
+- **What `check` looks at.** Every matching file under a directory, through links to directories too.
+  A directory that cannot be read fails the check. A shard that has no name in the cache at all is
+  not noticed.
 - **The rollback link is a hard link.** On a file system without them (exFAT) the graft stops
   before the rename and the target is unchanged.
 - **The hub cache.** With `--replace-symlink` the file at that snapshot path is right. The graft
@@ -187,7 +193,8 @@ the published one byte for byte; each refusal with the target unchanged and noth
 it; a failure at the flush, the rename, the rollback link and after the swap; a real process
 killed at the rename; a fetched patch equal to the one made from both files, for no more bytes than
 its tensors and their padding; dropped, refused, wrong and damaged downloads; and the rows of the
-table above.
+table above. They also cover a retry after a killed graft, a second graft that gets the lock late, a
+backup that cannot be removed, and what `check` does with missing files and unreadable manifests.
 
 On real files, by hand on 2026-12-23: `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` (2,006,805,984 bytes) from
 before the update was STALE, `fetch-patch` downloaded its 30 `blk.40.*` tensors (915,168,256 bytes),

@@ -44,6 +44,7 @@ import sys
 import time
 import urllib.request
 from collections.abc import Iterable, Mapping, Sequence
+from itertools import combinations
 from pathlib import Path
 from typing import Any
 
@@ -325,6 +326,11 @@ def run_task_eval(
             # MPS tensor state) — that is a failed task, not a dead run.
             verdict = {"verdict": "fail",
                        "reason": f"verify error: {type(exc).__name__}: {exc}"}
+        speedup = verdict.get("speedup")
+        if (verdict.get("verdict") == "pass" and speedup is not None
+                and speedup < task.min_speedup):
+            verdict["verdict"] = "fail"
+            verdict["reason"] = f"speedup {speedup:.3f}x < required {task.min_speedup}x"
         if include_trace:
             trace_turns.append({
                 "turn": turn + 1,
@@ -340,19 +346,6 @@ def run_task_eval(
                 {"role": "user", "content": feedback_msg_v5(verdict)},
             ]
     wall_s = time.monotonic() - t0
-    speedup = verdict.get("speedup")
-    # A parity pass below the floor is not solved — emit verdict='fail' so
-    # solved and verdict never disagree on the receipt row (the trace
-    # harvester raises on conflicting rows).
-    if (verdict.get("verdict") == "pass" and speedup is not None
-            and speedup < task.min_speedup):
-        verdict["verdict"] = "fail"
-        verdict["reason"] = (verdict.get("reason")
-                             or f"speedup {speedup:.3f}x < required "
-                             f"{task.min_speedup}x")
-        if trace_turns:
-            trace_turns[-1]["verdict"] = "fail"
-            trace_turns[-1]["reason"] = verdict["reason"]
     solved = verdict.get("verdict") == "pass"
     row: dict[str, Any] = {
         "dataset": DATASET_ID,
@@ -365,7 +358,7 @@ def run_task_eval(
         "verdict": verdict.get("verdict"),
         "solved": solved,
         "reason": verdict.get("reason"),
-        "speedup": speedup,
+        "speedup": verdict.get("speedup"),
         "max_abs_err": verdict.get("max_abs_err"),
         "cand_median_s": verdict.get("cand_median_s"),
         "ref_median_s": verdict.get("ref_median_s"),
@@ -411,7 +404,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--endpoint", required=True)
     ap.add_argument("--model", required=True)
     ap.add_argument("--out", type=Path, required=True,
-                    help="JSONL receipt rows; <out>.summary.json gets the run summary")
+                    help="JSONL receipt rows; .summary.json replaces the suffix for the run summary")
     ap.add_argument("--tasks", type=int, default=0,
                     help="cap the number of tasks (0 = all 93)")
     ap.add_argument("--tier", choices=v5.TIERS)
@@ -441,6 +434,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                     help="Bearer token for authenticated endpoints "
                     "(or set OPTBENCH_API_KEY)")
     args = ap.parse_args(argv)
+    summary_path = args.out.with_suffix(".summary.json")
+    destinations = [args.out, summary_path]
+    if args.trace_out:
+        destinations.append(args.trace_out)
+    for a, b in combinations(destinations, 2):
+        same = a.resolve() == b.resolve()
+        if not same:
+            try:
+                same = a.samefile(b)
+            except FileNotFoundError:
+                pass
+        if same:
+            ap.error(f"receipt, summary, and trace outputs must be distinct: {a} and {b}")
 
     tasks = load_public_tasks(args.source)
     if args.tier:
@@ -520,8 +526,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "timing_iters": args.timing_iters,
         "diagnostics": diag.diagnose(rows, audit),
     })
-    args.out.with_suffix(".summary.json").write_text(
-        json.dumps(summary, indent=2) + "\n")
+    summary_path.write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary, indent=2))
     return 0
 

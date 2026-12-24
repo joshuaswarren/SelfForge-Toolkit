@@ -186,6 +186,16 @@ def test_low_floor_refuses_unverified_or_unsupported_effort(shootout, monkeypatc
     assert _Handler.requests == [] and not out.parent.exists()
 
 
+@pytest.mark.parametrize(("flag", "value"), [("--turns", "0"), ("--tasks", "-1")])
+def test_shootout_rejects_invalid_run_sizes_before_contacting_the_endpoint(shootout, flag, value):
+    run, out = shootout
+    with pytest.raises(SystemExit) as exc:
+        run(flag, value)
+    assert exc.value.code == 2
+    assert not _Handler.props_queries and not _Handler.requests
+    assert not out.exists()
+
+
 def test_server_default_still_runs_without_advertised_capabilities(shootout, capsys):
     run, out = shootout
     assert run() == 0

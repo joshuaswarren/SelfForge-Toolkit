@@ -49,6 +49,7 @@ import math
 import sys
 from typing import Any, Iterable, Mapping, Optional
 
+import memorax_cli
 from eval_artifacts import atomic_text
 
 SCHEMA = "directional-dpo/1"
@@ -254,8 +255,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if not args.inp or not args.out:
         ap.error("--in and --out are required")
-    with open(args.inp, encoding="utf-8") as fh:
-        cases = [json.loads(line) for line in fh if line.strip()]
+    cases = memorax_cli.read_jsonl(args.inp)
     pairs, stats = build_pairs(cases)
     if pairs:
         with atomic_text(args.out) as fh:
@@ -266,4 +266,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(memorax_cli.run(main))

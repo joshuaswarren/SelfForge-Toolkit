@@ -191,6 +191,10 @@ def _normalize_weights(weights: Sequence[float], n: int) -> list[float]:
     if any(not math.isfinite(w) or w < 0.0 for w in vals):
         raise ValueError(f"Weights must be finite and >= 0, got {weights!r}")
     total = sum(vals)
+    if not math.isfinite(total):
+        peak = max(vals)
+        vals = [w / peak for w in vals]
+        total = sum(vals)
     if total <= 0.0:
         raise ValueError("Sum of weights must be > 0")
     return [w / total for w in vals]
@@ -409,6 +413,9 @@ def merge_ties(
     if base_sd is not None:
         _validate_same_schema([base_sd, state_dicts[0]])
     ws = _normalize_weights(weights, len(state_dicts))
+    scale = float(scale)
+    if not math.isfinite(scale):
+        raise ValueError("scale must be finite")
 
     out: dict[str, torch.Tensor] = {}
     agree_rates: list[float] = []
@@ -434,7 +441,6 @@ def merge_ties(
         # Disjoint merge: weighted mean over strictly sign-agreeing non-zero trimmed entries
         num = torch.zeros_like(base)
         den = torch.zeros_like(base)
-        active = torch.zeros_like(base, dtype=torch.bool)
         agreed = 0.0
         total_nz = 0.0
         for tr, w in zip(trimmed, ws):
@@ -442,12 +448,12 @@ def merge_ties(
             same_sign = nz & (torch.sign(tr) == elected_sign) & (elected_sign != 0)
             num = num + torch.where(same_sign, tr * w, torch.zeros_like(base))
             den = den + torch.where(same_sign, torch.full_like(base, w), torch.zeros_like(base))
-            active = active | same_sign
             agreed += float(same_sign.sum().item())
             total_nz += float(nz.sum().item())
 
-        merged_delta = torch.where(active, num / den.clamp(min=1e-12), torch.zeros_like(base))
-        out[k] = (base + float(scale) * merged_delta).to(dtype=t_anchor.dtype)
+        active = den > 0
+        merged_delta = num / den.masked_fill(~active, 1.0)
+        out[k] = (base + scale * merged_delta).to(dtype=t_anchor.dtype)
         merged_keys += 1
         if total_nz > 0:
             agree_rates.append(agreed / total_nz)
@@ -457,7 +463,7 @@ def merge_ties(
         "method": "ties",
         "density": float(density),
         "weights": ws,
-        "scale": float(scale),
+        "scale": scale,
         "merged_keys": merged_keys,
         "mean_sign_agreement": round(sum(agree_rates) / len(agree_rates), 4) if agree_rates else 1.0,
         "mean_active_fraction": round(sum(nonzero_rates) / len(nonzero_rates), 4) if nonzero_rates else 0.0,

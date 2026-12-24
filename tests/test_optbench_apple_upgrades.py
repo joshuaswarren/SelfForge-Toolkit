@@ -361,6 +361,79 @@ def test_eval_main_trace_out_nested_dir(tmp_path, monkeypatch):
     assert summary["completion_cap"] == 1024
 
 
+def test_eval_main_refuses_trace_alias_before_charging_a_request(tmp_path, monkeypatch, capsys):
+    import pytest
+
+    seen = []
+    _patch_eval_main(monkeypatch, seen)
+    out = tmp_path / "eval.jsonl"
+    out.write_text("previous rows\n")
+    trace = tmp_path / "trace.jsonl"
+    trace.symlink_to(out.name)
+    with pytest.raises(SystemExit) as err:
+        ev.main(["--source", "export", "--endpoint", "http://e", "--model", "m",
+                 "--out", str(out), "--trace-out", str(trace)])
+    assert err.value.code == 2
+    assert "same file" in capsys.readouterr().err
+    assert not seen and out.read_text() == "previous rows\n"
+
+
+def test_eval_failure_preserves_rows_trace_and_summary(tmp_path, monkeypatch):
+    import pytest
+
+    monkeypatch.setattr(ev, "load_public_tasks", lambda source: [TASK, TASK])
+    out = tmp_path / "eval.jsonl"
+    trace = tmp_path / "trace.jsonl"
+    summary = out.with_suffix(".summary.json")
+    old = {out: "last good rows\n", trace: "last good trace\n", summary: "last good summary\n"}
+    for path, data in old.items():
+        path.write_text(data)
+    completed = iter([{"verdict": "pass", "solved": True, "total_tokens": 5, "wall_s": 0.1, "trace": {}}])
+
+    def interrupted(*args, **kwargs):
+        row = next(completed, None)
+        if row is None:
+            raise RuntimeError("endpoint lost mid-run")
+        return row
+
+    monkeypatch.setattr(ev, "run_task_eval", interrupted)
+    with pytest.raises(RuntimeError, match="endpoint lost"):
+        ev.main(["--source", "export", "--endpoint", "http://e", "--model", "m",
+                 "--out", str(out), "--trace-out", str(trace)])
+    assert {path: path.read_text() for path in old} == old
+    assert set(tmp_path.iterdir()) == set(old)
+
+
+def test_eval_trace_flush_failure_does_not_publish_any_new_artifact(tmp_path, monkeypatch):
+    import pytest
+
+    _patch_eval_main(monkeypatch, [])
+    out = tmp_path / "eval.jsonl"
+    trace = tmp_path / "trace.jsonl"
+    summary = out.with_suffix(".summary.json")
+    old = {out: "last good rows\n", trace: "last good trace\n", summary: "last good summary\n"}
+    for path, data in old.items():
+        path.write_text(data)
+
+    import eval_artifacts as artifacts
+
+    fsync = artifacts.os.fsync
+    calls = []
+
+    def fail_second_sync(fd):
+        calls.append(fd)
+        if len(calls) == 2:
+            raise OSError("trace flush failed")
+        fsync(fd)
+
+    monkeypatch.setattr(artifacts.os, "fsync", fail_second_sync)
+    with pytest.raises(OSError, match="trace flush failed"):
+        ev.main(["--source", "export", "--endpoint", "http://e", "--model", "m",
+                 "--out", str(out), "--trace-out", str(trace)])
+    assert {path: path.read_text() for path in old} == old
+    assert set(tmp_path.iterdir()) == set(old)
+
+
 def test_eval_main_explicit_max_tokens_wins(tmp_path, monkeypatch):
     seen = []
     _patch_eval_main(monkeypatch, seen)

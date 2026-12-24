@@ -47,6 +47,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from eval_artifacts import atomic_texts, require_distinct_paths  # noqa: E402
 import optbench_v5 as v5  # noqa: E402
 import optbench_v5_hf as hf_export  # noqa: E402
 import token_accounting as ta  # noqa: E402
@@ -379,6 +380,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                     help="ABBA timing iterations per task (0 = parity only)")
     args = ap.parse_args(argv)
 
+    summary_path = args.out.with_suffix(".summary.json")
+    paths = {"--out": args.out, "summary": summary_path}
+    source = Path(args.source)
+    if source.is_file():
+        paths["--source"] = source
+    try:
+        require_distinct_paths(paths)
+    except ValueError as exc:
+        ap.error(str(exc))
+
     tasks = load_public_tasks(args.source)
     if args.tier:
         tasks = [t for t in tasks if t.tier == args.tier]
@@ -387,6 +398,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         tasks = [t for t in tasks if t.family in keep]
     if args.tasks:
         tasks = tasks[: args.tasks]
+    if not tasks:
+        ap.error("no OptBench-v5 tasks selected")
 
     def chat_fn(messages, max_tokens):
         return chat_with_usage(args.endpoint, args.model, messages, max_tokens)
@@ -398,8 +411,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             min_speedup=task.min_speedup if args.timing_iters else 0.0)
 
     rows: list[dict[str, Any]] = []
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    with args.out.open("w") as out:
+    with atomic_texts(args.out, summary_path) as (out, summary_out):
         for i, task in enumerate(tasks):
             row = run_task_eval(task, chat_fn, verify_fn,
                                 turns=args.turns, max_tokens=args.max_tokens)
@@ -411,19 +423,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                   f"{row['verdict']} solved={solved} tok={row['total_tokens']} "
                   f"wall_s={row['wall_s']}", flush=True)
 
-    summary = v5.summarize_v5_run(rows)
-    summary.update({
-        "eval_schema": SCHEMA,
-        "dataset": DATASET_ID,
-        "license": LICENSE_ID,
-        "endpoint": args.endpoint,
-        "model": args.model,
-        "device": args.device,
-        "turns": args.turns,
-        "timing_iters": args.timing_iters,
-    })
-    args.out.with_suffix(".summary.json").write_text(
-        json.dumps(summary, indent=2) + "\n")
+        summary = v5.summarize_v5_run(rows)
+        summary.update({
+            "eval_schema": SCHEMA,
+            "dataset": DATASET_ID,
+            "license": LICENSE_ID,
+            "endpoint": args.endpoint,
+            "model": args.model,
+            "device": args.device,
+            "turns": args.turns,
+            "timing_iters": args.timing_iters,
+        })
+        summary_out.write(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary, indent=2))
     return 0
 

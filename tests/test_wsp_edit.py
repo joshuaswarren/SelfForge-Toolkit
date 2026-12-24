@@ -8,6 +8,7 @@ a model with known answers.
 """
 from __future__ import annotations
 
+import copy
 import json
 import math
 import sys
@@ -544,6 +545,29 @@ def test_a_task_that_is_not_closed_book_and_early_is_refused(break_it):
         wsp.score_closed_slice(lambda _tokens: -1, [break_it(task)])
 
 
+def test_a_task_with_a_second_contract_is_refused():
+    task = wsp.build_closed_slice(1, min_context=512, seed=5)[0]
+    tokens = [*task["tokens"]]
+    tokens[300:302] = wsp.CLOSED_SLICE_MARKER, 210 + (task["answer"] == 210)
+    with pytest.raises(wsp.Refused, match="second contract"):
+        wsp.score_closed_slice(lambda _tokens: -1, [{**task, "tokens": tokens}])
+
+
+def test_closed_slice_gate_names_a_task_lost_inside_a_stratum():
+    """Tasks 0 and 4 share a stratum: its count cannot show one traded for the other."""
+    tasks = wsp.build_closed_slice(12, min_context=512, seed=3)
+
+    def all_but(lost):
+        known = {id(t["tokens"]): t["answer"] for i, t in enumerate(tasks) if i != lost}
+        return wsp.score_closed_slice(lambda tokens: known.get(id(tokens), -1), tasks)
+
+    gate = wsp.closed_slice_gate(all_but(0), all_but(4))
+    assert gate["strata"][0]["base"] == gate["strata"][0]["edit"]
+    assert gate["regressed_strata"] == [] and gate["pass"] is True
+    assert gate["lost_tasks"] == [4]
+    assert wsp.closed_slice_gate(all_but(0), all_but(None))["lost_tasks"] == []
+
+
 def test_closed_slice_gate_refuses_scores_of_different_slices():
     base, other = (wsp.score_closed_slice(lambda _tokens: -1, wsp.build_closed_slice(
         4, min_context=512, seed=seed)) for seed in (1, 2))
@@ -648,6 +672,68 @@ def test_weight_outlier_gate_refuses_a_weight_that_is_not_finite(arm, bad):
         layers[arm].weight[0, 0] = bad
     with pytest.raises(wsp.Refused, match="not finite"):
         wsp.weight_outlier_gate(layers["base"], layers["edit"], ["weight"])
+
+
+def test_weight_outlier_gate_refuses_names_it_cannot_judge():
+    """No names at all passed, and an unknown name was a bare KeyError."""
+    layer = torch.nn.Linear(4, 4)
+    for names in ([], ["nope.weight"], ["weight", "nope.weight"]):
+        with pytest.raises(wsp.Refused, match="names of weights both models have"):
+            wsp.weight_outlier_gate(layer, layer, names)
+
+
+def test_weight_outlier_ratio_reaches_the_cpu_before_float64():
+    """Metal has no float64. This stands in for the device: it refuses
+    ``.double()`` on any tensor that did not come out of ``.cpu()``."""
+    class NoFloat64OffCpu(torch.overrides.TorchFunctionMode):
+        on_cpu: list = []
+
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            if func is torch.Tensor.double and not any(args[0] is t for t in self.on_cpu):
+                raise TypeError("Cannot convert a MPS Tensor to float64 dtype")
+            out = func(*args, **(kwargs or {}))
+            if func is torch.Tensor.cpu:
+                self.on_cpu.append(out)
+            return out
+
+    with NoFloat64OffCpu():
+        assert wsp.weight_outlier_ratio(torch.tensor([1.0, 1.0, 2.0, 8.0])) == 8.0
+
+
+def test_an_edit_of_a_tied_head_leaves_the_embedding_alone():
+    """PEFT changes only the head. The gates scored a model whose embedding had
+    changed too, and the outlier gate could not find ``head.weight``."""
+    model = tiny_lt2(d=16, loops=2, seed=1)
+    model.head = torch.nn.Linear(16, 320, bias=False)
+    model.head.weight = model.embed.weight
+    tasks = wsp.build_closed_slice(4, min_context=512, seed=5)
+    dirs = wsp.directions_from_tasks(model, tasks)
+    patch = wsp.build_lora_patch(model, dirs, targets=["head"])
+    edited = copy.deepcopy(model)
+    wsp.apply_lora_patch(edited, patch)
+    assert torch.equal(edited.embed.weight, model.embed.weight)
+    a, b = (patch["tensors"][f"base_model.model.head.lora_{x}.weight"] for x in "AB")
+    assert torch.equal(edited.head.weight, model.head.weight + b @ a)
+    report = wsp.run_gates(model, directions=dirs, patch=patch, slice_tasks=tasks,
+                           niah_ctx=512, n_loops=2)
+    assert list(report["gates"]["weight_outlier"]["per_tensor"]) == ["head.weight"]
+    assert model.head.weight is model.embed.weight  # the base model stays tied
+
+
+def test_one_recalled_needle_is_not_recall(monkeypatch):
+    """A model that gives one value for every key recalls exactly one of four."""
+    model = tiny_lt2(d=16, loops=2, seed=1)
+    tasks = wsp.build_closed_slice(4, min_context=512, seed=5)
+    dirs = wsp.directions_from_tasks(model, tasks)
+    fixture = lrg.build_multi_needle_ntk4k_fixture(ctx_len=512, shuffle_values=True)
+    for values, passes in (([221] * 4, False),
+                           ([n.value_id for n in fixture.needles[:2]] + [0, 0], True)):
+        guess = {n.label: value for n, value in zip(fixture.needles, values)}
+        score = lrg.score_needle_hits(fixture, guess, seed=10815)
+        monkeypatch.setattr(wsp, "score_niah_recall", lambda *_a, **_k: score)
+        gate = wsp.run_gates(model, directions=dirs, patch=wsp.build_lora_patch(model, dirs),
+                             slice_tasks=tasks, niah_ctx=512)["gates"]["niah_recall_nonregression"]
+        assert (gate["edit"], gate["pass"]) == (0.5 if passes else 0.25, passes)
 
 
 def test_gate_verdict_is_not_a_plain_pass_with_a_short_needle_context():

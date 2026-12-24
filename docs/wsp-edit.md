@@ -50,7 +50,7 @@ dispatch and defined here:
 | Concept Country control | a concept is a region of activation space; the placebo is an **orthogonal** direction (seed-fixed Gram-Schmidt) whose patch is **size-matched**: it changes every target weight by the same Frobenius norm as the edit | `placebo_directions` / `placebo_lora_patch`; the edit must beat its placebo on the same eval set. A dt patch judged together with the edit goes on both arms, so the edit is not credited with what the dt patch gains |
 | paired-seed holdouts | the edit-vs-placebo win must replicate at every seed (two or more, distinct), positive mean paired delta; each seed draws its own placebo and its own slice, which calibration never sees | `paired_seed_gate` |
 | Closed 5k+ deep-coding slice | closed-book long-context fixtures (>= 5,000 tokens): one contract in the first eighth of the filler code, asked for by the last token; non-regression in each of four depth strata (stratified accuracy), so a total cannot hide far contracts lost for near ones gained. A task's stratum is read from its tokens, not from its label | `build_closed_slice` / `score_closed_slice` / `closed_slice_gate` |
-| long-context NIAH recall | the 4-key needle fixture, probe and scorer **reused from** `loopres_recall_gate` (WB #71/#239), each needle asked at its own query depth, with values shuffled so that none can be worked out from its key; losing any key the base recalls fails | `score_niah_recall` |
+| long-context NIAH recall | the 4-key needle fixture, probe and scorer **reused from** `loopres_recall_gate` (WB #71/#239), each needle asked at its own query depth, with values shuffled so that none is where its key would suggest; losing any key the base recalls fails, and so does recalling fewer than two, because one constant answer always recalls one | `score_niah_recall` |
 | monotonic effort | the sweep's quality curve must have a single peak: it rises up to the chosen offset and does not rise again after it (flat steps are allowed); the chosen offset must not sit at the range boundary (the bound would be doing the work), and no point with strictly more deviation may outscore the chosen one | `monotonic_effort_gate` |
 | weight outliers | `max\|w\| / median\|w\|` of every weight the LoRA edit touches may not grow past 2x its base value: a doubled ratio costs the typical weight one bit on a max-scaled grid | `weight_outlier_ratio` / `weight_outlier_gate` |
 
@@ -58,8 +58,13 @@ A failed gate means the edit does not ship, whatever its headline number. A
 retention gate also fails when the edited model solves nothing: 0 against 0
 cannot show a regression. Both arms must answer the same slice; scores with
 different `slice_digest` values are refused. So is a task that does not state
-its answer exactly once, in the first eighth of its context. The dt gate is
-judged again from the sweep's curve, not from the verdict stored in the patch.
+its answer exactly once, in the first eighth of its context, or that has a
+second contract. The dt gate is judged again from the sweep's curve, not from
+the verdict stored in the patch.
+
+A depth stratum is compared by its count, so an edit that loses one task and
+gains another in the same stratum still passes. `lost_tasks` lists the index of
+each task that only the base solves. Read it before you ship.
 
 The verdict is `pass` only when the shortest task in the slice has 5,000 or
 more tokens. Every gate passing on a shorter slice is `pass-below-5k`: good
@@ -95,7 +100,8 @@ sweep, and `directions_model_digest` for the model the directions came from.
 If that one differs from `model_digest`, the directions were reused.
 
 A patch is checked in full before it changes any weight, so a refused patch
-leaves the model as it was.
+leaves the model as it was. If a target shares its weight with another layer,
+such as a head tied to the embedding, only the target changes, as in PEFT.
 
 ## Checking the gates
 

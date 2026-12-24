@@ -374,9 +374,9 @@ def niah_suite(closed_ctx: int, niah_ctx: int, n_tasks: int) -> Suite:
     out.expect("edit that trades two keys for two others at equal recall",
                [gate[k] for k in ("base", "edit", "lost_keys", "pass")],
                [0.5, 0.5, [n.label for n in odd], False])
-    out.expect("a model that guesses each value from its key never recalls all four",
-               [wsp.score_niah_recall(KeyGuesser(), ctx_len=niah_ctx, seed=s)["hits"] < 4
-                for s in (10815, *seeds)], [True] * 5)
+    out.expect("a model that guesses each value from its key recalls nothing",
+               [wsp.score_niah_recall(KeyGuesser(), ctx_len=niah_ctx, seed=s)["hits"]
+                for s in (10815, *seeds)], [0] * 5)
     return out
 
 

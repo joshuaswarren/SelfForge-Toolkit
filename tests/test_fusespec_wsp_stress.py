@@ -363,7 +363,8 @@ def _score(*strata: tuple[int, int]) -> dict:
     """A closed-slice score from (tasks, solved) per stratum."""
     n, solved = (sum(column) for column in zip(*strata))
     return {"n": n, "solved": solved, "solve_rate": solved / n, "slice_digest": "same slice",
-            "strata": [{"n": a, "solved": b} for a, b in strata]}
+            "strata": [{"n": a, "solved": b} for a, b in strata],
+            "hits": [i < b for a, b in strata for i in range(a)]}
 
 
 @pytest.mark.parametrize("lost", range(4))

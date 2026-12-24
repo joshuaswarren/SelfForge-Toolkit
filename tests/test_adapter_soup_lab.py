@@ -332,6 +332,22 @@ def test_cli_build_grid_only_roundtrip(tmp_path):
         assert (adir / "adapter_config.json").is_file()
 
 
+@pytest.mark.parametrize(("method", "param"), [
+    ("ties", "w_sft"),
+    ("ties", "density"),
+    ("ties", "scale"),
+    ("dare_ties", "density"),
+    ("dare_ties", "drop_rate"),
+    ("breadcrumbs_ties", "density"),
+])
+@pytest.mark.parametrize("value", [False, True])
+def test_ties_spec_does_not_coerce_a_boolean_to_a_number(method, param, value):
+    key = "model.layers.3.self_attn.v_proj.weight"
+    sft, rl = {key: torch.tensor([1.0, 2.0])}, {key: torch.tensor([2.0, 4.0])}
+    with pytest.raises(ValueError, match=f"{param} must be a number"):
+        lab.build_soup_candidate(lab.SoupSpec("bad", method, {param: value}), sft, rl)
+
+
 def test_build_soup_candidate_dense_ties_and_dare_ties_use_sft_anchor():
     """Dense TIES / DARE-TIES in build_soup_candidate must compute task vectors
     relative to work_sft (base_sd=work_sft), never trimming raw SFT weights."""

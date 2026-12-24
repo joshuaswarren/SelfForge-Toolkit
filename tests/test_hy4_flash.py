@@ -188,7 +188,9 @@ def test_eval_family_config_names_the_reasoning_contract():
     assert cfg["judge_family_exclude"] == "hunyuan"
     assert cfg["reasoning"]["effort_kwarg"] == "reasoning_effort"
     assert cfg["reasoning"]["no_think_kwargs"] == \
-        {"chat_template_kwargs": {"reasoning_effort": "low"}}
+        {"chat_template_kwargs": {"reasoning_effort": "no_think"}}
+    assert cfg["reasoning"]["think_tags"] == \
+        ("<think:opensource>", "</think:opensource>")
 
 
 # ---- CLI --------------------------------------------------------------------

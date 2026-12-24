@@ -213,9 +213,10 @@ def eval_family_config() -> dict:
     Hunyuan family attribution: a same-family judge saturates
     (eval_heldout cycle-1 scored 0.9913), and the crew review gate's
     family table names a hunyuan leaf by it. The released chat template
-    wraps reasoning in <think>/<｜reasoning_mode｜> tokens with a
-    reasoning_effort knob defaulting to "high" — the eval's no-think
-    path maps to reasoning_effort "low", not enable_thinking."""
+    wraps reasoning in <think:opensource>/</think:opensource> tokens
+    (HYTK=':opensource') and its reasoning_effort knob accepts only
+    "no_think" and "high" (default) — the eval's no-think path maps to
+    reasoning_effort "no_think", not enable_thinking."""
     return {
         "schema": EVAL_SCHEMA,
         "family": FAMILY,
@@ -225,8 +226,8 @@ def eval_family_config() -> dict:
             "effort_kwarg": "reasoning_effort",
             "default_effort": "high",
             "no_think_kwargs": {"chat_template_kwargs":
-                                {"reasoning_effort": "low"}},
-            "think_tags": ("<think>", "</think>"),
+                                {"reasoning_effort": "no_think"}},
+            "think_tags": ("<think:opensource>", "</think:opensource>"),
         },
         "judge_family_exclude": FAMILY,
         "gate_protocol": "selfforge",

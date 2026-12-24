@@ -1702,6 +1702,28 @@ def task_prompt(task: AppleTask) -> str:
     ])
 
 
+def _unfenced_json_object(body: str) -> Any:
+    """The reply's JSON object when it was not fenced: the whole body, else the
+    first balanced object ``json.JSONDecoder`` can read from a ``{`` that is
+    followed within a short span by ``"source"``. Anything else is None."""
+    text = body.strip()
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r"\{", body):
+        if '"source"' not in body[match.start(): match.start() + 80]:
+            continue
+        try:
+            data, _ = decoder.raw_decode(body, match.start())
+        except ValueError:
+            continue
+        if isinstance(data, dict):
+            return data
+    return None
+
+
 def parse_apple_reply(body: str, backend: str) -> tuple[str, str | None, str | None]:
     """(source, twin, parse_note) from a model reply.
 
@@ -1717,6 +1739,13 @@ def parse_apple_reply(body: str, backend: str) -> tuple[str, str | None, str | N
             twin = data.get("python_twin")
             twin_src = twin.strip() if isinstance(twin, str) and twin.strip() else None
             return data["source"].strip(), twin_src, None
+    data = _unfenced_json_object(body)
+    if isinstance(data, dict) and isinstance(data.get("source"), str):
+        # a reply that skipped the fence: the same object, never the twin-free
+        # "whole reply used as source" fallback that left every twin empty
+        twin = data.get("python_twin")
+        twin_src = twin.strip() if isinstance(twin, str) and twin.strip() else None
+        return data["source"].strip(), twin_src, "unfenced json object"
     blocks = re.findall(r"```([a-zA-Z0-9_+-]*)[^\n]*\n(.*?)```", body, re.S)
     if not blocks:
         return body.strip(), None, "no fenced block; whole reply used as source"

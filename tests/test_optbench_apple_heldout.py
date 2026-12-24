@@ -376,6 +376,28 @@ def test_parse_apple_reply_json_and_fallbacks():
     assert src == t1.ref_impl.strip() and twin is None and "whole reply" in note
 
 
+def test_parse_apple_reply_unfenced_json_keeps_the_twin():
+    """Gen-8.1 answers skipped the ```json fence: the object arrived bare, the
+    whole reply was graded as source, and every row read "no python twin
+    supplied". The same object unfenced must keep both fields."""
+    t1 = TASKS["apl-hld-001"]
+    src, twin, note = oa.parse_apple_reply(
+        json.dumps({"source": t1.ref_impl, "python_twin": t1.ref_python}), "mlx")
+    assert src == t1.ref_impl.strip() and twin == t1.ref_python.strip()
+    assert note == "unfenced json object"
+    # prose around the object (a preamble or a trailing remark) still parses
+    body = "Here is the kernel.\n" + json.dumps({"source": t1.ref_impl,
+                                                 "python_twin": t1.ref_python}) + "\nDone."
+    src, twin, note = oa.parse_apple_reply(body, "vulkan")
+    assert src == t1.ref_impl.strip() and twin == t1.ref_python.strip()
+    # an unfenced object without the twin stays honest about it
+    src, twin, note = oa.parse_apple_reply(json.dumps({"source": t1.ref_impl}), "mlx")
+    assert src == t1.ref_impl.strip() and twin is None and note == "unfenced json object"
+    # plain source with no fence and no JSON still falls through whole
+    src, twin, note = oa.parse_apple_reply("print('hi')", "mlx")
+    assert src == "print('hi')" and twin is None and "whole reply" in note
+
+
 # ---------------------------------------------------------------------------
 # summary + submission grading + leg runner
 # ---------------------------------------------------------------------------

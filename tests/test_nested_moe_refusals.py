@@ -81,3 +81,14 @@ def test_from_json_roundtrip_still_agrees_with_the_model():
     loaded = nm.NestedOrder.from_json(order.to_json(), layers=len(nm.moe_blocks(model)), experts=E)
     assert loaded == order
     assert json.loads(order.to_json())["schema"] == nm.ORDER_SCHEMA
+
+
+def test_from_json_refuses_a_layer_that_names_an_expert_twice():
+    text = json.dumps({
+        "schema": nm.ORDER_SCHEMA,
+        "budgets": [E, 2],
+        "order": [[0, 0, 1, 2], [2, 1, 0, 3]],
+        "removals": [],
+    })
+    with pytest.raises(ValueError, match="name each expert once"):
+        nm.NestedOrder.from_json(text)

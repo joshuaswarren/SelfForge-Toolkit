@@ -204,6 +204,18 @@ not a weight difference (see Limits).
   scaled by the embedding scale too; pass `embedding_scale=False` there.
 - Mixed-modality inputs: for an image placeholder the shortcut carries the
   placeholder token's embedding, not the image feature.
+- The ESC parameters live on the token embedding's device. When accelerate
+  keeps that table on disk, or in the memory of another device, its weight is
+  a placeholder with a shape and no values. The parameters then live where
+  the table runs. Any other weight on disk, an n-gram table among them,
+  changes nothing for ESC. This is tested on a CPU with the table on disk,
+  and not with a GPU.
+- `embedding=` must name the table the tokens are looked up in. A table that
+  is first read inside a layer, as Qwen4's n-gram tables are, is refused at
+  the first forward.
+- Qwen4 saves each n-gram table as `split_ngram_parts` shards. ESC is in
+  neither the state dict nor the checkpoint: `save_pretrained` under a trained
+  ESC writes the base model, and `esc.save` writes the ESC.
 
 ## Tests
 
@@ -224,3 +236,9 @@ not a weight difference (see Limits).
 - `pytest tests/test_esc_gen81_grpo.py`: `gen81_train.fit` with a LoRA and ESC
   together under both optimizers, the listwise pass, the Fisher pass, and GRPO
   steps with plain and probability-weighted advantages.
+- `pytest tests/test_esc_ngram_tables.py`: a tiny Qwen4 through its sharded
+  checkpoint, PLE layers on the first, the last and every linear layer, cached
+  decoding from prompts no longer than the n-gram context, gradient
+  checkpointing through PLE layers, a step next to the freeze guard of
+  WB #317, the n-gram table and the token embedding on disk, and `embedding=`
+  naming an n-gram table.

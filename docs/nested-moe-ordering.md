@@ -84,6 +84,9 @@ AdamW still applies weight decay and momentum to the shared experts.
   after the context ends. Copy outside the context for a model with every expert.
 - There is no export yet. `restrict_routing` gives the same logits as a checkpoint with only the kept rows (tested),
   but it does not save memory.
+- A router that accelerate keeps on disk, or in the memory of another device, is routed within its pool like one in
+  memory, and `collect_stats` still measures with the full router. This is tested on a CPU with the routers on disk.
+  `paired_backward` was not tried with experts on disk.
 - An order can keep the average and still lose hard reasoning: in the paper, the trained 64-expert model keeps 83% of
   the teacher's nine-benchmark mean, but 44% on GPQA-Diamond and FrontierScience. Evaluate those apart
   (`coreglass hard-strata`).
@@ -100,3 +103,6 @@ statistics were equal to those of the authors' `core.py`.
 to an Embedding Skip Connection (`docs/esc-embedding-skip.md`) and under the Gen-7 Qwen4 LoRA on a tiny Qwen4: a
 zero-init ESC changes no statistic, a trained one is measured, and the mask leaves the ESC's gradient from both
 budgets alone.
+
+`python3 -m pytest tests/test_esc_ngram_tables.py` routes and orders a tiny Qwen4 with PLE layers whose routers are
+on disk, and compares the logits, the statistics and the order with those of the same model in memory.

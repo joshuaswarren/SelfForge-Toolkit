@@ -76,10 +76,24 @@ class Refused(ValueError):
 # ---- git source ------------------------------------------------------------------------------
 
 def _git(repo: Path, *args: str) -> str:
-    done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+    """Git's output as UTF-8, byte for byte: text mode would turn a carriage
+    return into a newline. Bytes that are not UTF-8 raise UnicodeDecodeError."""
+    done = subprocess.run(["git", "-C", str(repo), "-c", "core.quotePath=false", *args],
+                          capture_output=True)
     if done.returncode != 0:
-        raise Refused(f"git -C {repo} {' '.join(args)}: {done.stderr.strip() or 'exit %d' % done.returncode}")
-    return done.stdout
+        err = done.stderr.decode("utf-8", "replace").strip()
+        raise Refused(f"git -C {repo} {' '.join(args)}: {err or 'exit %d' % done.returncode}")
+    return done.stdout.decode("utf-8")
+
+
+# The parser reads a/ and b/ prefixes and plain text, whatever the user's git config says.
+DIFF_ARGS = ("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/")
+
+
+def _lines(text: str) -> list[str]:
+    """Lines of ``text`` split at newlines only. ``str.splitlines`` also breaks at a
+    form feed, a lone carriage return and U+2028, which are part of a line of code."""
+    return text.removesuffix("\n").split("\n")
 
 
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -112,24 +126,35 @@ def commit_slices(repo: Path, rev_range: str | None, granularity: str,
             break
         parents = _git(repo, "rev-list", "--parents", "-n", "1", sha).split()
         parent = parents[1] if len(parents) > 1 else EMPTY_TREE
-        title, description = _task_text(_git(repo, "show", "-s", "--format=%B", sha))
+        try:
+            title, description = _task_text(_git(repo, "show", "-s", "--format=%B", sha))
+            files = parse_diff_files(_git(repo, *DIFF_ARGS, parent, sha))
+            tree = _git(repo, "ls-tree", "-r", "--name-only", "-z", parent)
+        except UnicodeDecodeError:
+            skipped["not UTF-8"] += 1
+            continue
         if not title:
             skipped["no task text"] += 1
             continue
-        files = parse_diff_files(_git(repo, "diff", parent, sha))
         if not files:
             skipped["empty diff"] += 1
             continue
-        repo_files = _git(repo, "ls-tree", "-r", "--name-only", parent).splitlines()[:MAX_REPO_FILES]
+        repo_files = [name for name in tree.split("\0") if name][:MAX_REPO_FILES]
+        found: list[dict[str, Any]] = []
         if granularity in ("all", "pr"):
-            slices.append({"schema": SCHEMA_SLICE, "slice_id": f"pr-{sha[:12]}",
-                           "granularity": "pr", "sha": sha, "title": title,
-                           "description": description, "files": files, "repo_files": repo_files})
+            found.append({"schema": SCHEMA_SLICE, "slice_id": f"pr-{sha[:12]}",
+                          "granularity": "pr", "sha": sha, "title": title,
+                          "description": description, "files": files, "repo_files": repo_files})
         if granularity in ("all", "kernel"):
             for j, f in enumerate(f for f in files if kernel_file(f["path"], f["patch"])):
-                slices.append({"schema": SCHEMA_SLICE, "slice_id": f"kernel-{sha[:12]}-f{j}",
-                               "granularity": "kernel", "sha": sha, "title": title,
-                               "description": description, "files": [f], "repo_files": repo_files})
+                found.append({"schema": SCHEMA_SLICE, "slice_id": f"kernel-{sha[:12]}-f{j}",
+                              "granularity": "kernel", "sha": sha, "title": title,
+                              "description": description, "files": [f], "repo_files": repo_files})
+        room = len(found) if max_slices is None else max_slices - len(slices)
+        slices += found[:room]
+        if len(found) > room:  # the cap is on slices, and one commit can hold several
+            skipped["max-slices reached"] += len(revs) - i
+            break
     return slices, skipped
 
 
@@ -138,7 +163,7 @@ def parse_diff_files(diff: str) -> list[dict[str, Any]]:
     A deleted file keeps its ``--- a/`` name — removal is a change too."""
     files: list[dict[str, Any]] = []
     cur: list[str] = []
-    for line in diff.splitlines():
+    for line in _lines(diff):
         if line.startswith("diff --git "):
             if cur:
                 files.append({"path": _path_of(cur), "patch": "\n".join(cur)})
@@ -162,6 +187,14 @@ def _path_of(lines: Sequence[str]) -> str:
         return new
     if old and old != "/dev/null":
         return old
+    # no ---/+++ lines: a binary file, a mode change, or a rename with no edit
+    for line in lines:
+        if line.startswith(("rename to ", "copy to ")):
+            return line.split(" to ", 1)[1]
+    rest = lines[0].removeprefix("diff --git a/")
+    half, odd = divmod(len(rest) - len(" b/"), 2)
+    if rest != lines[0] and not odd and rest == f"{rest[:half]} b/{rest[:half]}":
+        return rest[:half]  # one name on both sides, which may hold spaces
     m = re.match(r"diff --git a/\S+ b/(\S+)", lines[0])
     return m.group(1) if m else ""
 
@@ -192,10 +225,18 @@ def emit_rows(row: Mapping[str, Any]) -> tuple[list[dict[str, Any]], dict[str, s
     """The five SFT rows for one slice; ``skipped`` names a dropped format and why."""
     if row.get("schema") not in (None, SCHEMA_SLICE):
         raise Refused(f"{row.get('slice_id')}: schema {row.get('schema')!r} is not {SCHEMA_SLICE!r}")
-    if not row.get("title") or not row.get("files"):
+    sid, files = row.get("slice_id"), row.get("files") or []
+    if not sid:
+        raise Refused(f"a slice titled {row.get('title')!r} has no slice_id")
+    if not all(isinstance(f, Mapping) and isinstance(f.get("path"), str)
+               and isinstance(f.get("patch"), str) for f in files):
+        raise Refused(f"{sid}: every file needs a 'path' and a 'patch' string")
+    # an imported slice can name a file and carry no patch text for it
+    row = {**row, "files": [f for f in files if f["path"] and f["patch"].strip()]}
+    if not row.get("title") or not row["files"]:
         return [], {"slice": "no task text or no diff"}
     task, out, skipped = _task_prompt(row), [], {}
-    sid, gran = row["slice_id"], row.get("granularity", "pr")
+    gran = row.get("granularity", "pr")
 
     def add(fmt: str, user: str, answer: str) -> None:
         out.append({"schema": SCHEMA_ROW, "slice_id": sid, "granularity": gran, "format": fmt,
@@ -205,8 +246,11 @@ def emit_rows(row: Mapping[str, Any]) -> tuple[list[dict[str, Any]], dict[str, s
     add("whole", task + "\n\nProduce the complete patch.", _full_diff(row))
 
     halves = _split_change(row)
-    add("resume", task + "\n\nWork on the change stopped mid-way. The part done so far:\n\n"
-        f"```diff\n{halves[0]}\n```", halves[1])
+    if halves[1].strip():
+        add("resume", task + "\n\nWork on the change stopped mid-way. The part done so far:\n\n"
+            f"```diff\n{halves[0]}\n```", halves[1])
+    else:
+        skipped["resume"] = "one line of patch, no second half to ask for"
 
     steps = [f"{i}. edit {f['path']} — {len(_hunks(f['patch']))} hunk(s)"
              for i, f in enumerate(row["files"], 1)]
@@ -235,7 +279,7 @@ def _split_change(row: Mapping[str, Any]) -> tuple[str, str]:
     if len(files) > 1:
         mid = len(files) // 2 or 1
         return "\n".join(files[:mid]), "\n".join(files[mid:])
-    lines = files[0].splitlines()
+    lines = _lines(files[0])
     mid = len(lines) // 2 or 1
     return "\n".join(lines[:mid]), "\n".join(lines[mid:])
 
@@ -245,7 +289,7 @@ def _pre_post(row: Mapping[str, Any]) -> tuple[str, str]:
     olds, news = [], []
     for f in row["files"]:
         before, after, in_hunk = [], [], False
-        for line in f["patch"].splitlines():
+        for line in _lines(f["patch"]):
             if line.startswith("@@") or line.startswith("diff --git "):
                 in_hunk = line.startswith("@@")
             elif not in_hunk:
@@ -307,10 +351,21 @@ def joint_mix(rows: Sequence[Mapping[str, Any]], *, long_chars: int = 8192,
 # ---- cli --------------------------------------------------------------------------------------
 
 def _read_jsonl(path: Path) -> list[dict]:
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        raise Refused(f"{path}: {e}") from e
     rows = []
-    for n, line in enumerate(Path(path).read_text().splitlines(), 1):
-        if line.strip():
-            rows.append(json.loads(line))
+    for n, line in enumerate(_lines(text), 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as e:
+            raise Refused(f"{path}:{n}: not JSON ({e.msg})") from e
+        if not isinstance(row, dict):
+            raise Refused(f"{path}:{n}: a row is a JSON object, got {type(row).__name__}")
+        rows.append(row)
     return rows
 
 
@@ -372,14 +427,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise Refused("no input rows")
             mixed, report = joint_mix(rows, long_chars=args.long_chars,
                                       long_share=args.long_share, seed=args.seed)
-            train, valid = (mixed[:-args.holdout] if args.holdout else mixed,
-                            mixed[-args.holdout:] if args.holdout else [])
-            _write_jsonl(args.outdir / "train.jsonl", train)
+            if not 0 <= args.holdout < len(mixed):
+                raise Refused(f"--holdout {args.holdout} must be 0 or more and leave a training "
+                              f"row out of {len(mixed)}")
+            if not args.holdout and (args.outdir / "valid.jsonl").exists():
+                raise Refused(f"{args.outdir / 'valid.jsonl'} is from another run and this one "
+                              "holds nothing out: remove it or use a fresh --outdir")
+            written = {"train.jsonl": mixed[:len(mixed) - args.holdout]}
             if args.holdout:
-                _write_jsonl(args.outdir / "valid.jsonl", valid)
+                written["valid.jsonl"] = mixed[len(mixed) - args.holdout:]
+            for name, part in written.items():
+                _write_jsonl(args.outdir / name, part)
             report["sha256"] = {
                 name: hashlib.sha256((args.outdir / name).read_bytes()).hexdigest()
-                for name in ("train.jsonl", "valid.jsonl") if (args.outdir / name).exists()}
+                for name in written}
             (args.outdir / "report.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
             print(json.dumps(report))
         return 0

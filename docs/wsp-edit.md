@@ -135,8 +135,9 @@ runtime's activations is still not measured.
 
 `load_lora_patch` reads `adapter_config.json` too, and refuses a config under
 which PEFT would run something else than the tensors: `lora_alpha` other than
-`r`, other targets, dropout, rsLoRA, DoRA, a bias. The gates score the
-tensors, and `adapter_digest` covers only them.
+`r`, other targets, excluded targets (`exclude_modules`), dropout, rsLoRA,
+DoRA, a bias, an adapter that waits for a token (`alora_invocation_tokens`).
+The gates score the tensors, and `adapter_digest` covers only them.
 
 A patch is checked in full before it changes any weight, so a refused patch
 leaves the model as it was. If a target shares its weight with another layer,

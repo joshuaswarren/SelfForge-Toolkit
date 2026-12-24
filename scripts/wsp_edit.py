@@ -400,7 +400,9 @@ def _check_adapter_config(config: Mapping, payload: Mapping[str, torch.Tensor]) 
              for key, value in want.items() if seen.get(key) != value]
     wrong += [f"{key} is {config[key]!r}" for key in
               ("lora_dropout", "use_rslora", "use_dora", "fan_in_fan_out", "rank_pattern",
-               "alpha_pattern", "modules_to_save", "layers_to_transform")
+               "alpha_pattern", "modules_to_save", "layers_to_transform",
+               # a target PEFT then skips, and an adapter that waits for a token to switch on
+               "exclude_modules", "alora_invocation_tokens")
               if config.get(key)]
     if wrong:
         raise Refused("adapter_config.json makes PEFT apply this adapter differently from "
@@ -868,9 +870,12 @@ def gate_verdict(gates: Mapping[str, Mapping | None], ctx_len: int) -> str:
 def delta_norms(patch: Mapping) -> dict[str, float]:
     """Frobenius norm of the rank-1 weight change, per target."""
     tensors = patch["tensors"]
-    return {name: float(tensors[f"base_model.model.{name}.lora_A.weight"].norm()
-                        * tensors[f"base_model.model.{name}.lora_B.weight"].norm())
-            for name in _patch_targets(patch)}
+    halves = {name: [tensors.get(f"base_model.model.{name}.lora_{side}.weight") for side in "AB"]
+              for name in _patch_targets(patch)}
+    for name, (_a, b) in halves.items():
+        if b is None:
+            raise Refused(f"patch target {name!r} does not have both LoRA factors")
+    return {name: float(a.norm() * b.norm()) for name, (a, b) in halves.items()}
 
 
 def placebo_lora_patch(

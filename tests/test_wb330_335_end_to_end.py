@@ -1,4 +1,4 @@
-"""One checkpoint on disk, the shipped YAML files and every command of workbook #330 to #336, in the order a run uses them.
+"""One checkpoint on disk, the shipped YAML files and every command of workbook #330 to #335, in the order a run uses them.
 
 The modules have their own tests. This file checks what lies between them: that a file one command writes is a file the
 next one reads, and that the documented commands exist as written.

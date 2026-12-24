@@ -102,9 +102,18 @@ def test_a_batch_with_an_unknown_expert_adds_nothing(bad):
     s = stats_of(values, ids, response, ending)
     before = [m.clone() for m in (s.all, s.response, s.ending)]
     ids[-1, 1] = bad
-    with pytest.raises(ValueError, match="expert ids"):
+    with pytest.raises(ValueError, match=f"expert ids must be from 0 to {E - 1}$"):
         s.add(values, ids, response, ending)
     assert all(map(torch.equal, before, (s.all, s.response, s.ending)))
+
+
+@pytest.mark.parametrize("damage", [
+    lambda v, i, r, e: (v[..., 0], i, r, e), lambda v, i, r, e: (v, i[:, :1], r, e),
+    lambda v, i, r, e: (v, i, r[1:], e[1:]), lambda v, i, r, e: (v, i, r, e[1:]),
+], ids=["outputs", "ids", "both-masks", "ending"])
+def test_a_batch_whose_parts_do_not_fit_is_refused(damage):
+    with pytest.raises(ValueError, match="expected outputs"):
+        stats_of(*damage(*outputs()))
 
 
 def test_costs_sum_to_the_error_of_the_missing_output():

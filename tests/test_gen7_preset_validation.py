@@ -46,6 +46,19 @@ BAD = {
     "fewer-tools-at-xhigh": (budgets("capability", xhigh=[24576, 14]), "capability budgets"),
     "tokens-and-tools-swapped": (
         budgets("compression", low=[30, 8192], high=[30, 16384], xhigh=[30, 32768]), "compression budgets"),
+    # The wrong shape, not the wrong number: these were an AttributeError, a TypeError or a bare KeyError,
+    # which the dry run does not report and the recipe shows as a traceback or as "'rank'".
+    "mode-left-empty": (lambda p: p.update(yaml.safe_load("capability:")), "capability needs positive token"),
+    "mode-as-text": (lambda p: p.update(compression="baseline"), "compression needs positive token"),
+    "budgets-as-a-list-of-efforts": (
+        lambda p: p["compression"].update(budgets=list(qwen.EFFORTS)), "compression needs positive token"),
+    "budgets-left-empty": (lambda p: p["capability"].update(budgets=None), "capability needs positive token"),
+    "budgets-missing": (lambda p: p["compression"].pop("budgets"), "compression needs positive token"),
+    "pair-as-a-number": (budgets("capability", low=8192), "capability needs positive token"),
+    "pair-as-text": (budgets("compression", high="16384, 30"), "compression needs positive token"),
+    "rank-missing": (lambda p: p.pop("rank"), "rank 32, alpha 64"),
+    "group-size-missing": (lambda p: p.pop("group_size"), "rank 32, alpha 64"),
+    "cap-missing": (lambda p: p.pop("effort_weight_cap"), "effort_weight_cap"),
 }
 
 
@@ -67,6 +80,74 @@ def test_a_bad_preset_fails_the_dry_run_and_the_plan(case, tmp_path, capsys):
     with pytest.raises(SystemExit) as stop:
         recipe.main(["--qwen4", "compression", "--config", str(bad), "--model", str(tmp_path), "--tasks", str(tasks)])
     assert stop.value.code == 2 and reason in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("preset", [None, [], "rank: 32", 32])
+def test_a_preset_that_is_not_a_mapping_is_refused_by_name(preset):
+    with pytest.raises(ValueError, match="must be a mapping"):
+        qwen.validate(preset)
+    config = load_config(CONFIG) | {"qwen4_lora": preset}
+    failures = []
+    validate_config(config, failures)
+    assert len(failures) == 1 and "must be a mapping" in failures[0]
+
+
+@pytest.mark.parametrize("rows, reason", [
+    ([{"task_id": "a", "base_passes": None}], "a: expected base_passes.low"),
+    ([{"task_id": "a", "base_passes": [1, 1, 1]}], "a: expected base_passes.low"),
+    ([{"task_id": "a", "base_passes": {"low": 1, "high": True, "xhigh": 1}}], "a: expected base_passes.high"),
+    ([{"task_id": "a"}], "a: expected base_passes.low"),
+    (["a"], "unique string task_id"),
+    ([None], "unique string task_id"),
+    ([{"task_id": ["a"]}], "unique string task_id"),
+    ([{"task_id": 7}], "unique string task_id"),
+    ([{"task_id": ""}], "unique string task_id"),
+    ([{"task_id": "a", "base_passes": dict.fromkeys(qwen.EFFORTS, 1)}] * 2, "unique string task_id"),
+], ids=lambda value: None if isinstance(value, str) else json.dumps(value)[:40])
+def test_a_task_row_of_the_wrong_shape_is_refused_by_name(rows, reason, tmp_path, capsys):
+    """`base_passes: null` was an AttributeError and a list id a TypeError: tracebacks from the command."""
+    preset = load_config(CONFIG)["qwen4_lora"]
+    with pytest.raises(ValueError, match=reason):
+        qwen.rollout_plan(preset, "capability", rows, 1)
+    tasks = tmp_path / "tasks.jsonl"
+    tasks.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as stop:
+        recipe.main(["--qwen4", "capability", "--model", str(tmp_path), "--tasks", str(tasks)])
+    assert stop.value.code == 2 and reason in capsys.readouterr().err
+
+
+def test_compression_plans_every_task_without_prior_results():
+    preset = load_config(CONFIG)["qwen4_lora"]
+    plan = qwen.rollout_plan(preset, "compression", [{"task_id": "b"}, {"task_id": "a", "base_passes": None}], 1)
+    assert [step["task_ids"] for step in plan] == [["a", "b"]] * len(qwen.EFFORTS)
+
+
+@pytest.mark.parametrize("text", [None, [], "qwen4_moe_text", 4])
+def test_a_text_config_that_is_not_a_mapping_is_refused_by_name(text):
+    config = {"model_type": "qwen4_moe", "text_config": text}
+    for read in (qwen.targets, qwen.qsa_geometry):
+        with pytest.raises(ValueError, match="text_config must be a mapping"):
+            read(config)
+
+
+def test_the_loss_names_an_unknown_mode_and_a_preset_without_a_cap():
+    """Both were a bare KeyError. A preset written before #331 has no `effort_weight_cap`."""
+    preset = load_config(CONFIG)["qwen4_lora"]
+    group, length = preset["group_size"], 4
+    logp = torch.full((len(qwen.EFFORTS), group, length), -1.0)
+    mask = torch.ones_like(logp, dtype=torch.bool)
+    passed = torch.arange(group).expand(len(qwen.EFFORTS), -1) % 2 == 0
+    tools = torch.ones(len(qwen.EFFORTS), group)
+    assert torch.isfinite(qwen.grpo_loss(preset, "capability", logp, logp, mask, passed, tools))
+    for mode in ("capabilty", "budgets", None):
+        with pytest.raises(ValueError, match="unknown Qwen4 mode"):
+            qwen.grpo_loss(preset, mode, logp, logp, mask, passed, tools)
+        with pytest.raises(ValueError, match="unknown Qwen4 mode"):
+            qwen.rewards(preset, mode, passed, mask.sum(-1), tools)
+    old = {key: value for key, value in preset.items() if key != "effort_weight_cap"}
+    with pytest.raises(ValueError, match="effort_weight_cap must be a number"):
+        qwen.grpo_loss(old, "capability", logp, logp, mask, passed, tools)
 
 
 def test_the_shipped_preset_and_harmless_variants_pass():

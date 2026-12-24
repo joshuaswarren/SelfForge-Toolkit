@@ -105,6 +105,9 @@ jobs:
             # latest Triton is what catches compiler-semantics breaks like
             # the 3.8 loop-carried reshape regression.
             .venv/bin/pip install triton
+            # The CPU build of MLX runs the tests of the NAX check and bench scripts (WB #335), which
+            # skip without it. They need 0.33, whose fallback graph the bench is written from.
+            .venv/bin/pip install "mlx[cpu]>=0.33"
           else
             echo "cached .venv restored for this runner"
           fi

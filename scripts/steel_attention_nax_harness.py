@@ -860,6 +860,8 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if not (args.header or args.sweep or args.cover):
         ap.error("nothing to do: pass --header, --sweep and/or --cover")
+    if args.max_len < 1:  # the exhaustive grids would be empty, and an empty grid has no mismatch
+        ap.error(f"--max-len must be at least 1, got {args.max_len}")
 
     out: dict = {"mlx_version": MLX_VERSION, "mlx_commit": MLX_COMMIT,
                  "headers": [], "sweeps": [], "coverage": []}

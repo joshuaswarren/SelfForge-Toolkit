@@ -482,3 +482,11 @@ def test_cli_text_output_and_empty_invocation(capsys):
     assert "BQ32_BK16: upstream runs 36 of 68" in text
     with pytest.raises(SystemExit):
         h.main([])
+
+
+@pytest.mark.parametrize("max_len", ["0", "-3"])
+def test_cli_refuses_a_grid_with_no_shapes(max_len, capsys):
+    with pytest.raises(SystemExit) as stopped:
+        h.main(["--sweep", "--max-len", max_len])
+    said = capsys.readouterr()
+    assert stopped.value.code == 2 and "--max-len must be at least 1" in said.err and "ok" not in said.out

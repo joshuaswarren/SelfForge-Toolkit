@@ -85,3 +85,12 @@ def test_without_neural_accelerators_it_stops_unless_asked_for_the_fallback(tmp_
     assert "says nothing about the kernels" in capsys.readouterr().out
     saved = json.loads(receipt.read_text())
     assert saved["checks"] == 2 and saved["failed"] == [] and saved["fused"] is False
+
+
+@pytest.mark.parametrize("limit", ["0", "-1"])
+def test_a_limit_that_leaves_checks_out_without_saying_so_is_refused(limit, tmp_path, capsys):
+    receipt = tmp_path / "r.json"
+    with pytest.raises(SystemExit) as stopped:
+        nax.main(["--fallback", "--limit", limit, "--json", str(receipt)])
+    assert stopped.value.code == 2 and "--limit must be at least 1" in capsys.readouterr().err
+    assert not receipt.exists()

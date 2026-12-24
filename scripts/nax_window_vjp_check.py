@@ -174,6 +174,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--limit", type=int, help="run only the first N checks")
     parser.add_argument("--json", type=Path, help="write a receipt here")
     args = parser.parse_args(argv)
+    if args.limit is not None and args.limit < 1:  # 0 checks would pass, and -1 would leave out the last one
+        parser.error(f"--limit must be at least 1, got {args.limit}")
 
     nax = mx.metal.is_available() and mx.metal.is_nax_available()
     if not args.fallback and not nax:

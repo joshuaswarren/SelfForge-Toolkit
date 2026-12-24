@@ -18,6 +18,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import nax_window_vjp_bench as bench  # noqa: E402
 
 SMALL = ["--fallback", "--dims", "64", "--lengths", "24", "--window", "8", "--heads", "2", "--reps", "5"]
+# `unfused` is written from the fallback of 0.33. An older MLX builds another graph, and the script stops there.
+same_graph = pytest.mark.skipif(tuple(map(int, mx.__version__.split(".")[:2])) < (0, 33),
+                                reason=f"MLX {mx.__version__} is older than the fallback this script mirrors (0.33)")
 
 
 @pytest.fixture(autouse=True)
@@ -28,6 +31,7 @@ def _default_tiles(monkeypatch):
     mx.random.seed(335)
 
 
+@same_graph
 @pytest.mark.parametrize("dtype", sorted(bench.DTYPES))
 def test_the_baseline_is_the_graph_mlx_builds(dtype):
     assert bench.drift(dtype) == []
@@ -39,6 +43,7 @@ def test_a_baseline_with_equal_values_and_another_graph_is_drift(monkeypatch):
     assert bench.drift("float32") == list(bench.MODES)
 
 
+@same_graph
 def test_a_baseline_with_the_same_graph_and_another_window_is_drift(monkeypatch):
     exact = bench.unfused
     monkeypatch.setattr(bench, "unfused", lambda q, k, v, *, window, **kw: exact(
@@ -64,6 +69,7 @@ def test_no_gpu_stops_the_run(monkeypatch, capsys):
     assert "no Metal GPU" in capsys.readouterr().out
 
 
+@same_graph
 def test_a_refused_call_is_a_row_and_an_error(monkeypatch, tmp_path):
     # On the CPU force_fused raises, as it does on an MLX that still has the refusal.
     monkeypatch.setattr(mx.metal, "is_available", lambda: True)
@@ -74,6 +80,7 @@ def test_a_refused_call_is_a_row_and_an_error(monkeypatch, tmp_path):
     assert "force_fused" in row["refused"] and "speedup" not in row
 
 
+@same_graph
 def test_the_receipt_has_every_time(tmp_path):
     path = tmp_path / "out" / "r.json"
     assert bench.main([*SMALL, "--json", str(path)]) == 0

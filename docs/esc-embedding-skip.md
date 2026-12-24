@@ -166,7 +166,9 @@ not a weight difference (see Limits).
 - Call the model you attached to. A call that enters below it, such as
   `model.model(input_ids)`, still gets its own embedding: when the first
   layer runs again, it takes the one lookup made since a layer last ran. That
-  also holds after a forward that failed. What the attached model looks up
+  also holds after a forward that failed. An embedding that was stored for a
+  forward and read by no layer is dropped when the decoder is given new token
+  ids. What the attached model looks up
   after its layers, as a multi-token prediction head does, is dropped when
   its forward ends, so it is never taken for the next prompt. With two
   lookups since a layer last ran, the call below is refused, because the
@@ -233,6 +235,9 @@ not a weight difference (see Limits).
   after a lookup that is no token embedding (a head after the layers, a read
   of the table outside any forward), one checkpoint around the whole stack,
   and a call below on a tiny Qwen4.
+- `pytest tests/test_wb330_338_failure_injection.py`: a forward that dies at
+  any module, a save that stops at any file call, and a GRPO step with a LoRA,
+  an ESC and an expert budget that dies anywhere and is taken again.
 - `pytest tests/test_esc_gen81_grpo.py`: `gen81_train.fit` with a LoRA and ESC
   together under both optimizers, the listwise pass, the Fisher pass, and GRPO
   steps with plain and probability-weighted advantages.

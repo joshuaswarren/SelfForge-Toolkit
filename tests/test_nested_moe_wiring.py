@@ -21,6 +21,7 @@ import gen7_qwen4 as qwen  # noqa: E402
 import nested_moe as nm  # noqa: E402
 from gen7_dryrun import load_config  # noqa: E402
 from test_esc_skip import build_qwen4  # noqa: E402
+from torch.overrides import TorchFunctionMode  # noqa: E402
 from test_nested_moe import E, FAMILIES, K, THINK_END, TURN_END, batch, loss_fn, outputs, some_pools, stats_of, tiny  # noqa: E402
 
 
@@ -115,6 +116,52 @@ def test_the_pair_refuses_before_its_first_backward(family):
     del blocks[-1].experts.lora_A
     nm.paired_backward(model, small, large, loss_fn(inputs))
     assert not _no_gradient(model)
+
+
+def test_a_second_loss_that_is_not_finite_says_a_half_gradient_is_left():
+    """The first budget has stepped back already, and undoing it would need a copy of every gradient. A
+    caller that skips the batch and goes on would add the next pair to that half."""
+    model, (inputs, _) = tiny(FAMILIES[0]), batch()
+    large = some_pools(model, 6)
+    small = [pool[:3] for pool in large]
+    real, calls = loss_fn(inputs), []
+
+    def bad_from(call):
+        def loss(m):
+            calls.append(None)
+            return real(m) * (float("nan") if len(calls) >= call else 1.0)
+        calls.clear()
+        return loss
+
+    with pytest.raises(ValueError, match="not finite: nan$"):
+        nm.paired_backward(model, small, large, bad_from(1))
+    assert _no_gradient(model)
+    with pytest.raises(ValueError, match=r"half gradient is already in \.grad, so call zero_grad"):
+        nm.paired_backward(model, small, large, bad_from(2))
+    assert not _no_gradient(model)
+    assert all(not p._backward_hooks for block in nm.moe_blocks(model) for p in block.experts.parameters())
+
+
+def test_the_statistics_reach_the_cpu_before_float64():
+    """Metal has no float64, so ``.double()`` on an MPS tensor raises. This stands in for the device: it
+    refuses ``.double()`` on any tensor that did not come out of ``.cpu()``."""
+    class NoFloat64(TorchFunctionMode):
+        def __init__(self):
+            super().__init__()
+            self.on_cpu = []
+
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            if func is torch.Tensor.double and not any(args[0] is t for t in self.on_cpu):
+                raise TypeError("Cannot convert a MPS Tensor to float64 dtype")
+            out = func(*args, **(kwargs or {}))
+            if func is torch.Tensor.cpu:
+                self.on_cpu.append(out)
+            return out
+
+    want = stats_of(*outputs())
+    with NoFloat64():
+        got = stats_of(*outputs())
+    assert got.all.dtype == torch.float64 and torch.equal(got.all, want.all) and torch.equal(got.ending, want.ending)
 
 
 # ---- inputs that were taken without a word --------------------------------------------------

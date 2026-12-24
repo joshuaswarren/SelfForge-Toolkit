@@ -64,7 +64,9 @@ much training on the two backbones measured, and on Qwen3.5-35B-A3B it keeps 67%
 On Qwen3-VL-30B-A3B the default's whole gain is 0.16 points, of which "All" keeps 0.03.
 
 The mask refuses adapters on the expert weights (LoRA factors have no row per expert) and models whose experts are
-frozen. `paired_backward` checks that before its first backward pass, so a refusal leaves no gradient behind. The
+frozen. `paired_backward` checks that before its first backward pass, so that refusal leaves no gradient behind. A
+loss that is not finite is different: when it is the larger budget's, the smaller one's half gradient is already in
+`.grad`, and the error says to call `zero_grad()` before going on. The
 Gen-7 Qwen4 LoRA (`gen7_qwen4.attach`) freezes the experts, so there the pair has nothing to mask and says so.
 AdamW still applies weight decay and momentum to the shared experts.
 

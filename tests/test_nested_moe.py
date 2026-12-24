@@ -68,6 +68,20 @@ def test_gram_matches_the_dense_outputs():
         torch.testing.assert_close(gram, torch.einsum("ned,nfd->ef", full[mask], full[mask]), rtol=1e-5, atol=1e-5)
 
 
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.int8, torch.int16, torch.int32])
+def test_gram_indexes_are_widened_before_decoding_expert_pairs(dtype):
+    # The ids fit in each source dtype; ids[e] * experts + ids[f] does not.
+    ids = torch.tensor([[10, 100], [10, 101], [0, 101], [1, 100]])
+    values = torch.tensor([[[2.0], [-1.0]], [[1.0], [3.0]], [[4.0], [1.0]], [[1.0], [2.0]]])
+    response = torch.tensor([True, True, True, False])
+    ending = torch.tensor([True, False, True, False])
+    expected = stats_of(values, ids, response, ending, experts=128)
+    got = stats_of(values, ids.to(dtype), response, ending, experts=128)
+    for field in ("all", "response", "ending"):
+        assert torch.equal(getattr(got, field), getattr(expected, field))
+    assert nm.remove_experts(got, 3) == nm.remove_experts(expected, 3)
+
+
 def test_gram_adds_up_over_batches():
     parts = outputs()
     s = nm.LayerStats(E)

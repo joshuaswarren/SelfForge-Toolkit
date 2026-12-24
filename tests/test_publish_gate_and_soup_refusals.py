@@ -184,3 +184,45 @@ class SwudiRefusal(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BoolAsNumberAndBpbRefusals(unittest.TestCase):
+    """The guards accepted bools (float(True) is 1.0: a config that wrote
+    w_hq: true silently meant 'ignore the HQ model', weights [True, False]
+    scaled a model by its truthiness, density true meant 'keep all'), and
+    beats_all raised a bare TypeError when an evaluator wrote 'n/a'."""
+
+    def test_moe_soup_rejects_bool_weight(self):
+        moe = _load("moe_soup")
+        hq = {"w": torch.nn.functional.normalize(torch.randn(8), dim=0)}
+        with self.assertRaisesRegex(ValueError, "w_hq must be a finite number"):
+            moe._check_weight(True)
+        with self.assertRaisesRegex(ValueError, "w_hq must be a finite number"):
+            moe.soup_state_dicts(hq, hq, w_hq=True)
+        # the real knobs still merge (w_hq 1.0 is bit-exact: 1*x + 0*x == x)
+        out = moe.soup_state_dicts(hq, hq, w_hq=1.0)
+        self.assertTrue(torch.equal(out["w"], hq["w"]))
+
+    def test_beats_all_names_the_non_numeric_bpb(self):
+        moe = _load("moe_soup")
+        with self.assertRaisesRegex(ValueError, r"candidate BPB for 'code' must be a number, got 'n/a'"):
+            moe.beats_all({"code": "n/a"}, {"hq": {"code": 1.0}})
+        with self.assertRaisesRegex(ValueError, r"hq BPB for 'code' must be a number"):
+            moe.beats_all({"code": 1.0}, {"hq": {"code": True}})
+        with self.assertRaisesRegex(ValueError, r"candidate BPB for 'code' must be a number, got True"):
+            moe.beats_all({"code": True}, {"hq": {"code": 1.0}})
+        # non-finite numbers stay on the nonfinite path, not the refusal
+        report = moe.beats_all({"code": float("nan")}, {"hq": {"code": 1.0}})
+        self.assertFalse(report["ok"])
+        self.assertIn(("candidate", "code"), report["nonfinite"])
+
+    def test_soup_lab_rejects_bool_weights_density_and_w_sft(self):
+        with self.assertRaisesRegex(ValueError, "Weights must be numbers, not bools"):
+            soup._normalize_weights([True, False], 2)
+        with self.assertRaisesRegex(ValueError, "density must be in"):
+            soup._trim_tensor(torch.randn(16), True)
+        with self.assertRaisesRegex(ValueError, "w_sft must be in"):
+            soup.concat_lora_soup({}, {}, w_sft=True)
+        # the real knobs still merge
+        self.assertEqual(soup._normalize_weights([0.8, 0.2], 2), [0.8, 0.2])
+        self.assertEqual(soup._trim_tensor(torch.randn(16), 1.0).numel(), 16)

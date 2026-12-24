@@ -417,6 +417,8 @@ def merge_ties(
     outside those layers are copied verbatim from ``state_dicts[anchor_idx]``.
     """
     keys = _validate_same_schema(state_dicts)
+    if type(anchor_idx) is not int or anchor_idx not in range(len(state_dicts)):
+        raise ValueError(f"anchor_idx must name a checkpoint at index 0 to {len(state_dicts) - 1}, got {anchor_idx!r}")
     if base_sd is not None:
         _validate_same_schema([base_sd, state_dicts[0]])
     ws = _normalize_weights(weights, len(state_dicts))

@@ -134,6 +134,15 @@ def test_ties_refuses_overflow_when_forming_a_task_vector(value):
 def test_ties_refuses_output_overflow_after_cast_to_the_anchor_dtype():
     with pytest.raises(ValueError, match=r"proj.*not finite"):
         lab.merge_ties([{"proj": torch.tensor([60000.0], dtype=torch.float16)}], [1.0], scale=2.0)
+@pytest.mark.parametrize("merge", [lab.merge_ties, lab.merge_dare_ties, lab.merge_breadcrumbs_ties])
+@pytest.mark.parametrize("anchor_idx", [-1, 2, True])
+def test_ties_rejects_an_invalid_anchor_instead_of_copying_the_wrong_checkpoint(merge, anchor_idx):
+    key = "model.layers.0.weight"
+    sft, rl = {key: torch.tensor([1.0])}, {key: torch.tensor([2.0])}
+    with pytest.raises(ValueError, match="anchor_idx"):
+        merge([sft, rl], [0.8, 0.2], anchor_idx=anchor_idx, layer_indices=frozenset())
+    merged, _ = merge([sft, rl], [0.8, 0.2], anchor_idx=1, layer_indices=frozenset())
+    assert torch.equal(merged[key], rl[key])
 
 
 def test_dare_ties_is_deterministic_with_seed_and_preserves_anchor():

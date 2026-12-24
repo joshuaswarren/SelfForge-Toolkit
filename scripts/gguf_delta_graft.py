@@ -796,13 +796,18 @@ def graft(target: Path, patch: Path, *, keep_backup: bool = False, replace_symli
                 os.link(target, backup)
             made_backup = True
             _fsync_dir(directory)
-            os.replace(tmp, target)
+            # `swapped` before the rename, and the rollback told by the temporary file: a signal that arrives as
+            # `os.replace` returns lands before the next line runs, with the rename committed. Taken for a failure
+            # before the swap, its cleanup would remove `backup`, the old file's last other name, and leave the
+            # new file at the target. A rename that failed leaves the temporary file, and the old cleanup undoes
+            # that: there `backup` over the target would be rename's no-op on two names of one file.
             swapped = True
+            os.replace(tmp, target)
             _fsync_dir(directory)
             _verify_swapped(target, verified, manifest)
         except BaseException:
-            if swapped:  # put the old file back; `backup` is the old file under another name
-                try:
+            if swapped and not tmp.exists():  # the rename committed: put the old file back; `backup` is the old
+                try:                          # file under another name
                     os.replace(backup, target)
                 except OSError as e:
                     raise RollbackFailed(f"the graft failed after the rename, and the old file could not be put back "

@@ -169,17 +169,20 @@ def _read_tasks(path: Path) -> list[dict]:
 
 
 def _post_training(args) -> dict:
-    from gen7_dryrun import DEFAULT_CONFIG, load_config
+    from gen7_dryrun import DEFAULT_CONFIG, load_config, validate_seed
 
     cfg = load_config(args.config or DEFAULT_CONFIG)
     if not args.tasks:
         raise ValueError("post-training requires --tasks")
     rows = _read_tasks(args.tasks)
+    if not args.route8:  # route8 has a seed of its own
+        validate_seed(cfg.get("seed"))
     if args.kernel_gspo:
-        from kernel_gspo import rollout_plan
+        from kernel_gspo import rollout_plan, validate
 
         if any((args.model, args.out, args.adapter, args.images)):
             raise ValueError("--kernel-gspo only plans rollouts; omit model and adapter arguments")
+        validate(cfg["kernel_gspo"])
         plan = rollout_plan(rows, _read_tasks(args.kernel_gspo),
                             steps=cfg["kernel_gspo"]["steps"], seed=cfg["seed"])
         return {"ok": True, "mode": "kernel_gspo", "steps": len(plan), "rollouts": plan}
@@ -198,6 +201,8 @@ def _qwen_plan(args, cfg, rows):
     preset = cfg["qwen4_lora"]
     plan = qwen.rollout_plan(preset, args.qwen4, rows, cfg["seed"])
     layout = json.loads((args.model / "config.json").read_text())
+    if not isinstance(layout, dict):
+        raise ValueError(f"{args.model}/config.json must be a JSON object")
     paths = qwen.targets(layout)
     if args.out:
         from transformers import AutoModelForCausalLM, AutoModelForImageTextToText
@@ -236,7 +241,9 @@ def main(argv=None) -> int:
         else:
             report = _post_training(args)
         print(json.dumps(report, indent=2, allow_nan=False))
-    except (KeyError, OSError, ValueError) as exc:
+    except KeyError as exc:  # its text is only the key
+        p.error(f"missing key {exc}")
+    except (OSError, ValueError) as exc:
         p.error(str(exc))
     return 0 if report["ok"] else 44
 

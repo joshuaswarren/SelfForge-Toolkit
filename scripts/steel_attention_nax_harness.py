@@ -860,12 +860,17 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if not (args.header or args.sweep or args.cover):
         ap.error("nothing to do: pass --header, --sweep and/or --cover")
+    if args.max_len < 1:
+        ap.error("--max-len must be at least 1: the exhaustive grids would have no cases")
 
     out: dict = {"mlx_version": MLX_VERSION, "mlx_commit": MLX_COMMIT,
                  "headers": [], "sweeps": [], "coverage": []}
     ok = True
     for path in args.header:
-        rep = verify_header(path.read_text(encoding="utf-8"), path.name)
+        try:
+            rep = verify_header(path.read_text(encoding="utf-8"), path.name)
+        except (OSError, ValueError) as error:
+            ap.error(str(error))  # exit 2: exit 1 says that a header drifted
         ok &= rep.ok
         out["headers"].append({"path": str(path), **asdict(rep), "ok": rep.ok})
     if args.sweep:

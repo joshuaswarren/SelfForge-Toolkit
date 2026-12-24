@@ -86,14 +86,16 @@ and in the hub cache it leaves the new bytes in a blob named by the old hash.
 
 ## What `graft` does, in order
 
-Nothing before step 6 touches the target.
+Nothing before step 6 writes to the target or gives its name to another file.
 
 1. The patch's tensors are hashed against its manifest.
 2. The directory is locked (`flock`), so a second graft there is refused. The target's selected
    tensors are hashed. The new ones: nothing to do. The old ones: go on. Neither, or some of each:
    refused.
 3. What a graft that was killed left behind is removed, also when the target is already the new
-   file. Then free space for one more copy of the file is checked.
+   file. Then free space for one more copy of the file is checked, and the target is given a
+   second name and loses it again. Where it cannot have one, step 6 could not make its hard link,
+   and the graft is refused here, before the long write.
 4. A temporary file is written beside the target: the target's bytes, with the patch's bytes at the
    selected tensors' offsets. The bytes read must hash to the manifest's old file. This is where a
    file that differs from the old one outside `blk.40.*` is caught.
@@ -105,6 +107,11 @@ Nothing before step 6 touches the target.
    hard link is renamed back over the target.
 8. The hard link is removed and `model.gguf.graft.json` records what was done. `--keep-backup`
    keeps the old file as `model.gguf.pre-graft`.
+
+`--dry-run` does steps 1 to 4 without the temporary file. It reads the target once and hashes what
+step 4 would read and what it would write, so it refuses a target that differs from the old file
+outside `blk.40.*`, which the graft itself only finds after the write. It removes nothing, and it
+does not try the second name of step 3, because that is a write.
 
 A program that has the old file open or mapped keeps reading the old file, since the name is given
 to a new file and the old one is never written to. Restart it to load the new one.
@@ -162,15 +169,18 @@ the published files. A GGUF whose name is not in the table is not checked, and t
   its files read as UNKNOWN.
 - **Disk.** The temporary file is as large as the model. Extents are not shared with the old file
   on file systems that could share them.
-- **Time.** The model is read twice and written once. On the container this was written on, a
-  680 MiB synthetic file took 3.3 s end to end; a 36 GB file was not timed.
+- **Time.** The model is read twice and written once, and a dry run reads it once. On the
+  container this was written on, a 680 MiB synthetic file took 3.3 s end to end; a 36 GB file was
+  not timed.
 - **One file at a time.** For a split model, make and apply a patch for each shard that changed.
 - **What `check` looks at.** Every matching file under a directory, through links to directories too.
   A directory that cannot be read fails the check, and so does a split model without all its shards.
   A model of which nothing is in the cache is not noticed. A shard given by its own path is judged
   alone.
-- **The rollback link is a hard link.** On a file system without them (exFAT) the graft stops
-  before the rename and the target is unchanged.
+- **The rollback link is a hard link.** A file system without them (exFAT) cannot be grafted on.
+  Nor can a file that belongs to another user and that this one may read but not write, where Linux
+  has `fs.protected_hardlinks` on, as most distributions do. Both are refused at step 3, with
+  nothing written. A dry run does not notice either.
 - **The hub cache.** With `--replace-symlink` the file at that snapshot path is right. The graft
   does not tell the `huggingface_hub` library anything: no blob is stored under the new hash and
   the snapshot keeps its old revision, so an online load downloads the new one (see Commands).
@@ -201,6 +211,8 @@ killed at the rename; a fetched patch equal to the one made from both files, for
 its tensors and their padding; dropped, refused, wrong and damaged downloads; and the rows of the
 table above. They also cover a retry after a killed graft, a second graft that gets the lock late, a
 backup that cannot be removed, and what `check` does with missing files and unreadable manifests.
+A dry run is held to the graft's own refusals, and a target that can have no second name is
+refused with no temporary file written.
 
 On real files, by hand on 2026-12-23: `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` (2,006,805,984 bytes) from
 before the update was STALE, `fetch-patch` downloaded its 30 `blk.40.*` tensors (915,168,256 bytes),

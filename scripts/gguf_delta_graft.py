@@ -705,7 +705,9 @@ def _try_rollback_link(target: Path, name: Path) -> None:
 
 def _verify_swapped(target: Path, verified: os.stat_result, manifest: dict[str, Any]) -> None:
     now = os.stat(target)
-    if (now.st_dev, now.st_ino, now.st_size) != (verified.st_dev, verified.st_ino, verified.st_size):
+    # shortcut: mtime detects ordinary edits without hashing the whole model again; use a full hash on filesystems without reliable mtime.
+    if (now.st_dev, now.st_ino, now.st_size, now.st_mtime_ns) != (
+            verified.st_dev, verified.st_ino, verified.st_size, verified.st_mtime_ns):
         raise Refused(f"{target} is not the file that was verified a moment ago")
     state, why = tensor_state(target, manifest)
     if state != "post":
@@ -792,11 +794,11 @@ def graft(target: Path, patch: Path, *, keep_backup: bool = False, replace_symli
             read_sha, written_sha = _write_grafted(source, patch, plan, tmp, manifest["result"]["size"],
                                                    os.stat(source).st_mode & 0o777)
             _refuse_other_base(target, read_sha, manifest)
+            verified = os.stat(tmp)
             on_disk = hash_file(tmp)
             if not written_sha == on_disk == manifest["result"]["sha256"]:
                 raise Refused(f"the grafted file does not hash to the manifest's result: wrote {written_sha[:16]}…, "
                               f"read back {on_disk[:16]}…, wanted {manifest['result']['sha256'][:16]}…")
-            verified = os.stat(tmp)
             if is_link:
                 os.symlink(os.readlink(target), backup)
             else:

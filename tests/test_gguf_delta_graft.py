@@ -569,7 +569,7 @@ def test_a_linked_target_is_not_given_a_second_name(files, monkeypatch):
 
 
 @pytest.mark.parametrize("linked", [False, True], ids=["file", "symlink"])
-@pytest.mark.parametrize("fault", ["wrong-file", "wrong-tensors", "flush"])
+@pytest.mark.parametrize("fault", ["wrong-file", "wrong-tensors", "changed-in-place", "flush"])
 def test_a_failure_after_the_swap_puts_the_old_file_back(files, monkeypatch, fault, linked):
     inode, said = os.stat(files["old"]).st_ino, []
     if linked:  # the hub cache names the file by its hash, and the snapshot path is a link to it
@@ -581,6 +581,22 @@ def test_a_failure_after_the_swap_puts_the_old_file_back(files, monkeypatch, fau
             write_model(Path(str(target) + ".x"), other), os.replace(str(target) + ".x", target), real(target, verified, manifest)))
     elif fault == "wrong-tensors":
         monkeypatch.setattr(g, "tensor_state", _states(g.tensor_state, ["pre", "unknown"]))
+    elif fault == "changed-in-place":
+        real = g._verify_swapped
+
+        def changed(target, verified, manifest):
+            offset = next(t["offset"] for t in g.read_gguf(target).tensors if t["name"] == "output.weight")
+            with target.open("r+b") as fh:
+                fh.seek(offset)
+                byte = fh.read(1)
+                fh.seek(offset)
+                fh.write(bytes([byte[0] ^ 1]))
+            os.utime(target, ns=(verified.st_atime_ns, verified.st_mtime_ns + 1_000_000_000))
+            assert os.stat(target).st_ino == verified.st_ino
+            assert g.tensor_state(target, manifest)[0] == "post"
+            real(target, verified, manifest)
+
+        monkeypatch.setattr(g, "_verify_swapped", changed)
     else:  # the directory flush after the rename fails: the rename may not have reached the disk
         _fail_once(monkeypatch, g, "_fsync_dir", lambda n, *_: n == 2, OSError(5, "Input/output error"))
     with pytest.raises((g.Refused, OSError)):

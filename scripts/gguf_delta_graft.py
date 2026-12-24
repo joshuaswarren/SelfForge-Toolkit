@@ -74,6 +74,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterator
@@ -213,18 +214,27 @@ def _free_bytes(directory: Path) -> int:
     return usage.f_bavail * usage.f_frsize
 
 
-def _write_atomic(path: Path, data: bytes) -> None:
-    tmp = path.parent / f".{path.name}.{os.getpid()}.tmp"
+@contextlib.contextmanager
+def _stage_output(path: Path) -> Iterator[Path]:
+    """Own a unique sibling before opening it with either writer."""
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    with tmp.open("xb"):
+        pass
     try:
-        with open(tmp, "wb") as fh:
+        yield tmp
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+
+
+def _write_atomic(path: Path, data: bytes) -> None:
+    with _stage_output(path) as tmp:
+        with tmp.open("wb") as fh:
             fh.write(data)
             fh.flush()
             _fsync(fh.fileno())
         os.replace(tmp, path)
         _fsync_dir(path.parent)
-    finally:
-        with contextlib.suppress(OSError):
-            tmp.unlink()
 
 
 # ---- the manifest ---------------------------------------------------------------------------------------------------
@@ -391,8 +401,7 @@ def _write_patch(out: Path, arch: str, reader: Any, data: Callable[[Any], Any], 
 
     from gguf import GGUFWriter
     by_name = {str(t.name): t for t in reader.tensors}
-    tmp = out.parent / f".{out.name}.{os.getpid()}.tmp"
-    try:
+    with _stage_output(out) as tmp:
         writer = GGUFWriter(str(tmp), arch, endianess=reader.endianess)
         writer.add_string(MANIFEST_KEY, json.dumps(manifest, sort_keys=True))
         for entry in entries:
@@ -409,9 +418,6 @@ def _write_patch(out: Path, arch: str, reader: Any, data: Callable[[Any], Any], 
             _fsync(fh.fileno())
         os.replace(tmp, out)
         _fsync_dir(out.parent)
-    finally:
-        with contextlib.suppress(OSError):
-            tmp.unlink()
     _write_atomic(Path(str(out) + ".json"), (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode())
     return manifest
 
@@ -639,7 +645,7 @@ def _unfinished(target: Path) -> list[Path]:
     """The temporary files of grafts of `target` that died. Only the holder of the lock may take them for dead.
 
     Matched as text and not with a glob, to which the brackets of ``model[Q8_0].gguf`` are a set of characters."""
-    name = re.compile(re.escape(f".{target.name}.graft") + r"(-|\.json\.)\d+\.tmp")  # the model, or its receipt
+    name = re.compile(re.escape(f".{target.name}.graft") + r"(?:-\d+|\.json\.\d+(?:\.[0-9a-f]{32})?)\.tmp")
     return sorted(p for p in target.parent.iterdir() if name.fullmatch(p.name))
 
 

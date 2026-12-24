@@ -100,7 +100,8 @@ within 1.5 points of the best mean. These limits are our choice. With the result
 The chosen checkpoint's scores are biased upward, because the same runs chose it. Report a fresh run.
 
 Checkpoints that are still level go to the earliest step, read as a number: `step-90` before `step-100`.
-A name without a number, such as `final`, comes after every numbered one.
+The step is the number after `step`, `checkpoint`, `ckpt` or `iter`, so `seed2-step-90` comes before
+`seed1-step-100`. A name that states no step, such as `final` or `gen7-final`, comes after those that do.
 The report lists the others under `tied`. With a small eval this happens: three attempts on 89 tasks
 move a setting's solve rate in steps of 0.37 points. A non-empty `tied` means the eval could not
 separate those checkpoints, not that the first is better.

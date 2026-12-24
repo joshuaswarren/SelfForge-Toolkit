@@ -68,6 +68,30 @@ def test_calibration_masks_refuses_mismatched_shapes():
         nm.calibration_masks(ids, response, [4])
 
 
+@pytest.mark.parametrize("problem", ["transposed", "response-outside-sample", "ending-outside-response"])
+def test_collect_refuses_bad_calibration_grid_before_forward(problem, monkeypatch):
+    model = tiny(FAMILIES[0])
+    inputs, masks = batch()
+    sampled, response, ending = (mask.clone() for mask in masks)
+    if problem == "transposed":
+        masks = tuple(mask.T for mask in (sampled, response, ending))
+    elif problem == "response-outside-sample":
+        sampled[0, -2] = False  # this response and its ending disappeared at flattening
+        masks = (sampled, response, ending)
+    else:
+        sampled[0, -2] = response[0, -2] = False
+        masks = (sampled, response, ending)
+
+    def unexpected_forward(**_inputs):
+        pytest.fail("invalid masks reached the model")
+
+    monkeypatch.setattr(model, "forward", unexpected_forward)
+    pools = [list(range(E)) for _ in nm.moe_blocks(model)]
+    with pytest.raises(ValueError, match="calibration masks"):
+        nm.collect_stats(model, [(inputs, masks)], pools)
+    assert not any(block.gate._forward_pre_hooks for block in nm.moe_blocks(model))
+
+
 def test_from_json_refuses_another_models_size():
     model = tiny(FAMILIES[0])
     order = nm.order_model(model, [batch(), batch(3)], (E, 4))

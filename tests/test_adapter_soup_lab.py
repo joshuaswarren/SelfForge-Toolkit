@@ -80,6 +80,17 @@ def test_ties_strips_opposing_signs_and_scopes_to_full_attn_layers():
     assert info["merged_keys"] == 1
 
 
+def test_ties_keeps_the_value_of_a_coordinate_with_one_small_positive_weight():
+    import soup_allocation_planner as planner
+
+    deltas = [torch.tensor([0.0, 0.0], dtype=torch.float64), torch.tensor([3.0, 0.0], dtype=torch.float64)]
+    weights = [1.0 - 1e-14, 1e-14]
+    merged, diagnostics = lab.merge_ties([{"delta": d} for d in deltas], weights, density=1.0)
+    assert torch.equal(merged["delta"], deltas[1])
+    assert diagnostics["mean_active_fraction"] == 0.5
+    assert torch.equal(planner._ties_merge_deltas(deltas, weights, 1.0), deltas[1])
+
+
 def test_dare_ties_is_deterministic_with_seed_and_preserves_anchor():
     sft = _make_fake_moe_sd(1)
     rl = _make_fake_moe_sd(2)

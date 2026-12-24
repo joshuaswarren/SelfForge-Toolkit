@@ -18,7 +18,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import math
 import os
 import shutil
 import sys
@@ -170,12 +169,19 @@ def check_corpus(corpus: Path) -> dict[str, Any]:
 
 # ---- recipe and run -----------------------------------------------------------------------
 
-def _number(doc: Mapping[str, Any], key: str, low: float, high: float = math.inf) -> float:
+def _number(doc: Mapping[str, Any], key: str, low: float, high: float) -> float:
     """``doc[key]`` as a number in (low, high]."""
     value = doc.get(key)
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not low < value <= high:
-        raise Refused(f"{key} must be a number above {low:g}" + (f" and at most {high:g}" if high < math.inf else "")
-                      + f", got {value!r}")
+        raise Refused(f"{key} must be a number above {low:g} and at most {high:g}, got {value!r}")
+    return value
+
+
+def _count(doc: Mapping[str, Any], key: str, minimum: int, maximum: int | None = None) -> int:
+    value = doc.get(key)
+    if type(value) is not int or value < minimum or (maximum is not None and value > maximum):
+        upper = f" and at most {maximum}" if maximum is not None else ""
+        raise Refused(f"{key} must be an integer of at least {minimum}{upper}, got {value!r}")
     return value
 
 
@@ -194,8 +200,8 @@ def preflight(corpus: Path, recipe: Mapping[str, Any]) -> dict[str, Any]:
     report = check_corpus(corpus)
     problems, warnings = check_lr(recipe)
     _number(recipe, "token_acc_cap", 0, 1)
-    _number(recipe, "acc_cap_window", 0)
-    steps, accum = _number(recipe, "steps_target", 0), _number(recipe, "accum", 0)
+    _count(recipe, "acc_cap_window", 1)
+    steps, accum = _count(recipe, "steps_target", 1), _count(recipe, "accum", 1)
     if problems:
         raise Refused("; ".join(problems))
     return {**report, "epochs": round(steps * accum / report["rows"], 2), "warnings": warnings}
@@ -204,8 +210,8 @@ def preflight(corpus: Path, recipe: Mapping[str, Any]) -> dict[str, Any]:
 def check_run(corpus: Path, receipt: Mapping[str, Any]) -> dict[str, Any]:
     report = check_corpus(corpus)
     problems, warnings = check_lr(receipt)
-    target = _number(receipt, "steps_target", 0)
-    done = _number(receipt, "steps_completed", -1, target)
+    target = _count(receipt, "steps_target", 1)
+    done = _count(receipt, "steps_completed", 0, target)
     if receipt.get("corpus_sha256") != report["corpus_sha256"]:
         problems.append("the run trained on another corpus")
     stop = f"{done} of {target} steps done, stopped by {receipt.get('early_stop_reason') or 'nothing on record'}"

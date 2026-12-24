@@ -15,7 +15,8 @@ never as modified base weights:
    directions captured at the looped block:
    - the **closing direction**: mean block-output difference between the
      final loop and the first loop (what consolidating adds);
-   - the **loop direction**: the mean per-loop residual increment.
+   - the **loop direction**: the mean per-loop residual increment, i.e. how far
+     one pass moves the residual stream on average.
    The injection is first-order: for a Linear `L` and a block-width
    direction `d`, the delta is `scale * outer(L.weight @ d, d/|d|)` when the
    layer reads block-width activations, symmetrically when it writes them.
@@ -79,6 +80,14 @@ over the edit's, and is 1 up to rounding. Reports made before the size match
 show less, often far less: their placebo barely changed the model, so their
 paired gate was easier to pass. If the placebo cannot change a weight that the
 edit changes, `run_gates` refuses.
+
+The report names what it judged: `model_digest` for the model, `adapter_digest`
+for the LoRA weights (the same before and after saving), `dt_offsets` for the
+sweep, and `directions_model_digest` for the model the directions came from.
+If that one differs from `model_digest`, the directions were reused.
+
+A patch is checked in full before it changes any weight, so a refused patch
+leaves the model as it was.
 
 ## Checking the gates
 

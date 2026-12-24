@@ -1,0 +1,28 @@
+diff --git a/mlx/backend/metal/scaled_dot_product_attention.cpp b/mlx/backend/metal/scaled_dot_product_attention.cpp
+--- a/mlx/backend/metal/scaled_dot_product_attention.cpp
++++ b/mlx/backend/metal/scaled_dot_product_attention.cpp
+@@ -1235,12 +1235,6 @@
+         false,
+         "the full attention kernel with a window requires the query sequence "
+         "to be no longer than the key sequence."};
+-  }
+-  if (output_logsumexp && (window_size > 0 || has_arr_mask) &&
+-      metal::is_nax_available()) {
+-    return {
+-        false,
+-        "the backward pass with a window or an array mask is NYI on NAX GPUs."};
+   }
+ 
+   const int value_head_dim = v.shape(-1);
+diff --git a/python/tests/test_fast_sdpa.py b/python/tests/test_fast_sdpa.py
+--- a/python/tests/test_fast_sdpa.py
++++ b/python/tests/test_fast_sdpa.py
+@@ -1586,8 +1586,6 @@
+         # the window skip whole tiles.
+         if mx.default_device() != mx.gpu:
+             self.skipTest("requires GPU")
+-        if mx.metal.is_nax_available():
+-            self.skipTest("NYI on NAX GPUs")
+         mx.random.seed(0)
+         B, D = 2, 64
+         scale = D**-0.5

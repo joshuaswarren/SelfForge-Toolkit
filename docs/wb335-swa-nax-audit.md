@@ -130,6 +130,37 @@ What reading the source and the harness can say about that path:
 
 What is left needs the hardware.
 
+### The run on an M5 Max
+
+Not done yet. It needs an MLX built from `main` with the refusal taken out,
+and nothing else on the GPU:
+
+```
+git clone https://github.com/ml-explore/mlx && cd mlx
+git checkout 3495c554
+git apply $TOOLKIT/docs/wb335-nax-ungate.patch
+pip install -e .
+
+python3 $TOOLKIT/scripts/nax_window_vjp_check.py --json nax-window.json
+python3 -m pytest python/tests/test_fast_sdpa.py
+```
+
+`scripts/nax_window_vjp_check.py` runs the 40 shapes of `--cover nax` at every
+head dim that reaches the NAX kernel, in four dtypes and with no, a bool and an
+additive mask: 952 checks. Each reads the kernel's mask back key by key, from
+the output and from the backward pass, and then compares random values with a
+float32 reference. `force_fused=True` makes MLX raise instead of falling back.
+
+The patch also takes the skip out of upstream's own gradient test. That test
+alone is not enough: it uses head dim 64 only, so it never stores a logsumexp
+from `attention_nax_dsplit`, and MLX's `conftest.py` turns TF32 off, which
+sends float32 to the steel kernel.
+
+A clean run is the evidence for an upstream PR that drops the refusal. MLX
+asks contributors to understand and vouch for what they submit, so that PR is
+for a person to write, with timings from the same machine: #5214 reports them
+for an M4 Max.
+
 ## Running it
 
 ```

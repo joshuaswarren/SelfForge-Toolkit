@@ -568,9 +568,12 @@ def test_a_linked_target_is_not_given_a_second_name(files, monkeypatch):
     assert sha(files["old"]) == sha(files["new"]) and litter(files["old"].parent) == []
 
 
+@pytest.mark.parametrize("linked", [False, True], ids=["file", "symlink"])
 @pytest.mark.parametrize("fault", ["wrong-file", "wrong-tensors", "flush"])
-def test_a_failure_after_the_swap_puts_the_old_file_back(files, monkeypatch, fault):
+def test_a_failure_after_the_swap_puts_the_old_file_back(files, monkeypatch, fault, linked):
     inode, said = os.stat(files["old"]).st_ino, []
+    if linked:  # the hub cache names the file by its hash, and the snapshot path is a link to it
+        files["old"].symlink_to(files["old"].rename(files["tmp"] / "blob"))
     if fault == "wrong-file":  # something else wrote the name between the rename and the check
         real = g._verify_swapped
         other = {**{name: 1 for name in BLK40}, "output.weight": 9}  # the new blk.40, and not the file that was verified
@@ -581,6 +584,31 @@ def test_a_failure_after_the_swap_puts_the_old_file_back(files, monkeypatch, fau
     else:  # the directory flush after the rename fails: the rename may not have reached the disk
         _fail_once(monkeypatch, g, "_fsync_dir", lambda n, *_: n == 2, OSError(5, "Input/output error"))
     with pytest.raises((g.Refused, OSError)):
+        g.graft(files["old"], files["patch"], replace_symlink=linked, log=said.append)
+    assert unchanged(files)
+    assert os.stat(files["old"]).st_ino == inode, "the very file from before, by the rollback link"
+    assert any("rolled back" in line for line in said)
+    monkeypatch.undo()
+    monkeypatch.setattr(g, "CHUNK", 4096)
+    assert g.graft(files["old"], files["patch"], replace_symlink=linked,
+                   log=lambda _: None)["status"] == "grafted"  # and it can be tried again
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt(), OSError(5, "Input/output error")], ids=["interrupt", "io-error"])
+def test_a_failure_as_the_rename_returns_puts_the_old_file_back(files, monkeypatch, error):
+    """The rename commits, and the failure is raised as the call returns - where a signal is delivered, before the
+    code can note the swap. It must be rolled back, not cleaned up: that would remove the backup, the old file's
+    last other name, and leave the file that was never checked at the target."""
+    inode, said = os.stat(files["old"]).st_ino, []
+    real = os.replace
+
+    def replace(src, dst):
+        real(src, dst)
+        if ".graft-" in Path(src).name:  # the swap, and not the receipt's or the rollback's rename
+            raise error
+
+    monkeypatch.setattr(os, "replace", replace)
+    with pytest.raises(type(error)):
         g.graft(files["old"], files["patch"], log=said.append)
     assert unchanged(files)
     assert os.stat(files["old"]).st_ino == inode, "the very file from before, by the rollback link"

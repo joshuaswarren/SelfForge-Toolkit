@@ -94,15 +94,18 @@ def remove_experts(stats: LayerStats, count: int, removed: Sequence[int] = ()) -
     for _ in range(count):
         margin = alone + 2 * cross
         cost = margin[0].tolist()
-        _, response, ending = (1 - (error[:, None] + margin) / energy[:, None]).tolist()
-        if len(left) == 1:  # nothing stays, so both shares are 0 and the floor holds; here they are rounding noise
-            response = ending = [0.0] * stats.experts
-        admissible = [e for e in left if ending[e] >= response[e]]
+        lost = (error[:, None] + margin) / energy[:, None]
+        # The floor is decided on these shares, not on the retentions of the receipt below: a loss below
+        # the float64 resolution of its energy rounds the retention to 1, and 1 >= 1 would admit anything.
+        resp_loss, end_loss = lost[1:].tolist()
+        if len(left) == 1:  # nothing stays, so every error share is 1 and the floor holds; here they are rounding noise
+            resp_loss = end_loss = [1.0] * stats.experts
+        admissible = [e for e in left if end_loss[e] <= resp_loss[e]]
         if admissible:
             pick = min(admissible, key=lambda e: (cost[e], e))
         else:
-            pick = min(left, key=lambda e: (-ending[e], e))
-        out.append(Removal(pick, cost[pick], ending[pick], response[pick], not admissible))
+            pick = min(left, key=lambda e: (end_loss[e], e))
+        out.append(Removal(pick, cost[pick], 1 - end_loss[pick], 1 - resp_loss[pick], not admissible))
         remove(pick)
     return out
 

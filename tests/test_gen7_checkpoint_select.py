@@ -186,6 +186,20 @@ def test_cli_reports_choice_reasons_and_curves_on_common_tasks(tmp_path, capsys)
     assert tb["high"]["base"]["median_solved_tokens"] == 2000
 
 
+def test_report_refuses_a_missing_setting_without_mutating_the_input():
+    data = rows("base", 1000) + rows("step-10", 600)
+    data += [row for row in rows("step-20", 300) if row["effort"] != "xhigh"]
+    loaded = sel.load_attempts(map(json.dumps, data))
+    runs = {policy: dict(settings) for policy, settings in loaded.items()}
+
+    out = sel.report(runs, "compression", budgets=[600])
+    assert out["chosen"] == "step-10"
+    assert len(out["candidates"]["step-20"]["refused"]) == 2
+    assert out["candidates"]["step-20"]["budget_curves"]["swe-bench-pro"] == {"tasks": 0}
+    assert sel.report(loaded, "compression", budgets=[600]) == out
+    assert set(loaded["step-20"]) == set(runs["step-20"]) == {key for key in SETTINGS if key[1] != "xhigh"}
+
+
 def test_cli_exit_codes(tmp_path, capsys):
     base = rows("base", 1000)
     code, out, _ = run(tmp_path, capsys, base + rows("step-10", 1000))
@@ -203,6 +217,13 @@ def test_cli_exit_codes(tmp_path, capsys):
     assert sel.main(["--attempts", str(tmp_path / "missing"), "--mode", "capability"]) == 2
     code, out, err = run(tmp_path, capsys, base + rows("step-10", 500), "--budgets", "1000", "-30000")
     assert code == 2 and out is None and "-30000" in err
+    for flag, value, message in (
+        ("--attempts-per-task", "0", "attempts_per_task"),
+        ("--max-drop", "inf", "finite"),
+        ("--tie-points", "inf", "finite"),
+    ):
+        code, out, err = run(tmp_path, capsys, base + rows("step-10", 500), flag, value)
+        assert code == 2 and out is None and message in err
     runs = sel.load_attempts(map(json.dumps, base + rows("step-10", 500)))
     for budget in (float("nan"), 10.5, True):
         with pytest.raises(ValueError, match="budget"):

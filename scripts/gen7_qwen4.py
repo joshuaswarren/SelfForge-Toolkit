@@ -243,9 +243,8 @@ def effort_weights(tokens: torch.Tensor, cap: float) -> torch.Tensor:
     the others keep their weight. An absent effort gets 0. Same rule as
     ``loss_group_max_weight`` in the trl-recipes Qwen4-35B-A3B patch.
     """
-    # `not >=` throughout: NaN fails every comparison, so it would pass a `<` check.
-    if type(cap) not in (int, float) or not cap >= 1:
-        raise ValueError("effort_weight_cap must be a number of at least 1")
+    if type(cap) not in (int, float) or not 1 <= cap <= MAX_CAP:
+        raise ValueError("effort_weight_cap must be a number from 1 through the largest finite float32 value")
     # float16 cannot hold the sum of a normal step, and the loss divided by inf is 0 with no gradient.
     # bfloat16 rounds every count above 256.
     if tokens.dtype in (torch.float16, torch.bfloat16):
@@ -253,8 +252,12 @@ def effort_weights(tokens: torch.Tensor, cap: float) -> torch.Tensor:
     present = tokens > 0
     if not (torch.isfinite(tokens) & (tokens >= 0)).all() or not present.any():
         raise ValueError("an optimizer step needs trained tokens")
-    # Two divisions, not one by K * N_e: that product wraps in int32 and flips the sign.
-    fair = tokens.sum() / present.sum() / tokens.clamp_min(1)
+    # Sum in the loss's arithmetic, not int64: valid individual counts can overflow an integer sum.
+    counts = tokens if tokens.is_floating_point() else tokens.float()
+    total = counts.sum()
+    if tokens.is_floating_point() and not torch.isfinite(total):
+        raise ValueError("the total number of trained tokens must be finite")
+    fair = total / present.sum() / counts.clamp_min(1)
     return torch.where(present, fair.clamp_max(cap), 0.)
 
 
@@ -272,8 +275,8 @@ def grpo_loss(cfg, mode, logp, old_logp, mask, passed, tools, clip=0.2, step_tok
     counts = mask.sum(-1)
     if (counts == 0).any() or not (tools >= 0).all():
         raise ValueError("empty rollout or negative tool count")
-    if not clip >= 0:
-        raise ValueError("clip must be at least 0")
+    if not 0 <= clip <= MAX_CAP:
+        raise ValueError("clip must be between 0 and the largest finite float32 value")
     trained = counts.sum(-1)
     step = trained if step_tokens is None else torch.as_tensor(step_tokens, device=trained.device)
     if step.shape != trained.shape or not (torch.isfinite(step) & (step >= trained)).all():
@@ -290,4 +293,6 @@ def grpo_loss(cfg, mode, logp, old_logp, mask, passed, tools, clip=0.2, step_tok
     if not torch.isfinite(unclipped).all() or ((old_logp == float("inf")) & mask).any():
         raise ValueError("non-finite probability ratio on a trained token")
     surrogate = torch.minimum(unclipped, ratio.clamp(1 - clip, 1 + clip) * adv)
-    return -surrogate.masked_fill(~mask, 0).sum() / step.sum()
+    # Finite token terms can overflow when summed before dividing by the step's token count.
+    normalized = surrogate.masked_fill(~mask, 0) / step.sum(dtype=surrogate.dtype)
+    return -normalized.sum()

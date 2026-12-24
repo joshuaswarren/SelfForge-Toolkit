@@ -209,6 +209,22 @@ def test_fallback_keeps_the_most_at_the_endings():
     assert without_floor.expert == 1 and without_floor.cost < step.cost
 
 
+def test_the_floor_is_decided_before_the_retentions_round_to_one():
+    """A loss far below the float64 resolution of its energy gives a retention of exactly 1, so
+    comparing the two retentions would admit every expert and the floor would never refuse. The
+    expert the cost likes most (1, a rounding error everywhere but at the one ending position)
+    hurts the endings ten times more than the whole response, and the errors below still show it."""
+    s = nm.LayerStats(3)
+    s.ending = torch.tensor([[2.5e-19, 0.0, 5e-10], [0.0, 1e-18, 1e-9], [5e-10, 1e-9, 1.0]], dtype=torch.float64)
+    # nine further response positions where expert 1 is silent: the response shares its damage out
+    s.response = s.ending + torch.tensor([[2.25e-18, 0.0, 4.5e-9], [0.0, 0.0, 0.0], [4.5e-9, 0.0, 9.0]],
+                                         dtype=torch.float64)
+    s.all = s.response
+    step = nm.remove_experts(s, 1)[0]
+    assert step.expert == 0 and not step.fallback
+    assert step.r_ending == step.r_response == 1.0  # the receipt still rounds; the floor saw the errors
+
+
 def test_replay_continues_the_same_order():
     s = stats_of(*outputs(4))
     whole = [r.expert for r in nm.remove_experts(s, 6)]

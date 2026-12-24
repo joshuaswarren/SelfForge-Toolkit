@@ -1600,3 +1600,38 @@ def test_a_damaged_release_table_is_bad_input(tmp_path, change):
         g.load_release(path)
     with pytest.raises(g.BadInput):
         g.load_release(tmp_path / "missing.json")
+def test_check_with_no_paths_is_bad_input(tmp_path, capsys):
+    assert g.main(["check"]) == 2
+    assert "check needs a file, a directory or --repo" in capsys.readouterr().err
+
+
+def test_a_selection_that_matches_no_tensor_is_refused(files, tmp_path, capsys):
+    assert g.main(["make-patch", "--old", str(files["old"]), "--new", str(files["new"]),
+                   "--out", str(tmp_path / "none.gguf"), "--tensors", "does-not-exist.*"]) == 1
+    err = capsys.readouterr().err
+    assert "no tensor in" in err and "does-not-exist.*" in err and str(files["old"]) in err
+
+
+def test_changes_outside_the_selection_are_refused_with_a_widen_hint(files, tmp_path, capsys):
+    (tmp_path / "upstream2").mkdir()
+    wider = write_model(tmp_path / "upstream2" / "model.gguf",
+                        {**{n: 1 for n in BLK40}, "token_embd.weight": 3})
+    assert g.main(["make-patch", "--old", str(files["old"]), "--new", str(wider),
+                   "--out", str(tmp_path / "wide.gguf"), "--tensors", "blk.40.*"]) == 1
+    err = capsys.readouterr().err
+    assert "the files also differ outside" in err and "widen --tensors" in err
+
+
+def test_the_decoy_and_an_unchanged_selection_name_the_problem(files, tmp_path, capsys):
+    (tmp_path / "upstream3").mkdir()
+    decoy = write_model(tmp_path / "upstream3" / "model.gguf", {"blk.400.decoy.weight": 4})
+    assert g.main(["make-patch", "--old", str(files["old"]), "--new", str(decoy),
+                   "--out", str(tmp_path / "decoy.gguf"), "--tensors", "blk.40.*"]) == 1
+    err = capsys.readouterr().err
+    assert "the files also differ outside" in err and "blk.400.decoy.weight" in err
+
+    (tmp_path / "upstream4").mkdir()
+    same = write_model(tmp_path / "upstream4" / "model.gguf")
+    assert g.main(["make-patch", "--old", str(files["old"]), "--new", str(same),
+                   "--out", str(tmp_path / "same.gguf"), "--tensors", "blk.40.*"]) == 1
+    assert "same in both files: nothing to graft" in capsys.readouterr().err

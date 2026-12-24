@@ -100,6 +100,20 @@ def test_effort_weights_do_not_depend_on_the_count_dtype(dtype):
         torch.testing.assert_close(got.double(), expected, rtol=1e-5, atol=0)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_token_counts_in_half_precision_are_refused(dtype):
+    # Each count fits float16 and their sum does not: the loss and every gradient were exactly 0.
+    # bfloat16 rounds a count above 256, which moved the weights without a word.
+    step = torch.tensor([40_000, 50_000, 60_000])
+    with pytest.raises(ValueError, match="half precision"):
+        qwen.effort_weights(step.to(dtype), CAP)
+    with pytest.raises(ValueError, match="half precision"):
+        qwen.grpo_loss(CFG, "compression", *_batch(5), step_tokens=step.to(dtype))
+    batch = _batch(5)
+    qwen.grpo_loss(CFG, "compression", *batch, step_tokens=step).backward()
+    assert batch[0].grad.abs().sum() > 0
+
+
 @pytest.mark.parametrize("tokens", [[float("nan"), 5., 5.], [float("inf"), 5., 5.], [5., -1., 5.], [0., 0., 0.]])
 def test_effort_weights_refuse_counts_that_are_not_counts(tokens):
     with pytest.raises(ValueError, match="trained tokens"):

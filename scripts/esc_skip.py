@@ -63,7 +63,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
-import math
 import os
 import sys
 import weakref
@@ -106,7 +105,8 @@ def loop_invocations(config: Mapping[str, Any], modules: int) -> tuple[int, ...]
     """How many times each layer module runs per token: all ones unless the
     config describes a looped model, in which case the loop region runs once
     per cycle. A config naming only some of the loop keys is refused, and so
-    is one that describes two different loops under the two namings."""
+    is one that describes two different loops under the two namings, or a
+    ``glm_loop`` config that names no loop at all."""
     found = []
     for keys in LOOP_KEYS:
         present = [k for k in keys if config.get(k) is not None]
@@ -122,6 +122,8 @@ def loop_invocations(config: Mapping[str, Any], modules: int) -> tuple[int, ...]
         found.append((1,) * prelude + (cycles,) * loop + (1,) * coda)
     if len(set(found)) > 1:
         raise Refused("the config describes two different loops, one under each naming")
+    if not found and config.get("model_type") in ("glm_loop", "glm_loop_text"):
+        raise Refused(f"a {config['model_type']} config must name its loop: {list(LOOP_KEYS[0])}")
     return found[0] if found else (1,) * modules
 
 
@@ -201,8 +203,12 @@ class EmbeddingSkip(torch.nn.Module):
 
     def __init__(self, plan: EscPlan, *, layers: str, embedding: str | None, eps: float = EPS):
         super().__init__()
-        if not 0 < eps < math.inf:
-            raise Refused(f"eps must be finite and positive, got {eps}")
+        # The norm runs in float32. A smaller eps is 0 there, and a zero embedding (a padding row) gives
+        # 0 * inf = NaN, also at zero-init. A larger one is inf and turns every shortcut into 0.
+        limits = torch.finfo(torch.float32)
+        if type(eps) not in (int, float) or not limits.tiny <= eps <= limits.max:
+            raise Refused(f"eps must be a number float32 can hold, from {limits.tiny:.3g} to "
+                          f"{limits.max:.3g}, got {eps!r}")
         self.plan = plan
         self.layers_path = layers
         self.embedding_path = embedding
@@ -484,11 +490,15 @@ def load(model: torch.nn.Module, source: Path | str) -> EmbeddingSkip:
             raise Refused(f"{source}: tensors {sorted(tensors)} do not match {sorted(wanted)}")
         for name, parameter in wanted.items():
             tensor = tensors[name]
-            if tensor.shape != parameter.shape or not bool(torch.isfinite(tensor).all()):
-                raise Refused(f"{source}: {name} has shape {tuple(tensor.shape)} or non-finite "
-                              f"values; expected finite {tuple(parameter.shape)}")
+            if tensor.shape != parameter.shape or not tensor.is_floating_point():
+                raise Refused(f"{source}: {name} has shape {tuple(tensor.shape)} and type {tensor.dtype}; "
+                              f"expected {tuple(parameter.shape)} in floating point")
+            # Checked after the conversion: 1e300 is finite in a float64 file and inf in the parameter.
+            tensor = tensor.to(parameter.device, parameter.dtype)
+            if not bool(torch.isfinite(tensor).all()):
+                raise Refused(f"{source}: {name} has non-finite values in {parameter.dtype}")
             with torch.no_grad():
-                parameter.copy_(tensor.to(parameter.device, parameter.dtype))
+                parameter.copy_(tensor)
     except Refused:
         esc.remove()
         raise

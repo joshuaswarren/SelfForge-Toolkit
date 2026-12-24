@@ -205,6 +205,45 @@ def test_load_refuses_a_saved_field_of_the_wrong_type(tmp_path, change):
     assert not model.embed_tokens._forward_hooks and not model._forward_pre_hooks
 
 
+@pytest.mark.parametrize("change", [
+    lambda t: torch.full_like(t, 1e300, dtype=torch.float64),  # finite in the file, inf in the model
+    lambda t: torch.ones_like(t, dtype=torch.int64),
+    lambda t: torch.ones_like(t, dtype=torch.bool),
+    lambda t: torch.ones_like(t, dtype=torch.complex64),       # the imaginary part was dropped
+], ids=["past-float32", "int", "bool", "complex"])
+def test_load_refuses_a_tensor_the_parameter_cannot_hold(tmp_path, change):
+    from safetensors.torch import load_file, save_file
+
+    out = _saved(tmp_path)
+    file = str(out / "esc_model.safetensors")
+    tensors = load_file(file)
+    save_file({**tensors, "esc.alpha": change(tensors["esc.alpha"])}, file)
+    model = LoopedLM()
+    with pytest.raises(es.Refused, match="esc.alpha"):
+        es.load(model, out)
+    assert es.attached(model) is None and not model.embed_tokens._forward_hooks
+
+
+@pytest.mark.parametrize("eps", [1e-60, 1e-40, 1e39, 0, -1e-6, float("nan"), float("inf"), True, "1e-6", None])
+def test_an_eps_that_float32_cannot_hold_is_refused(eps):
+    """Below float32's range eps is 0, and the norm of a zero embedding (a padding row) is 0 * inf: a
+    zero-init ESC then gave NaN logits. Above it eps is inf and every shortcut is 0 for good."""
+    model = LoopedLM()
+    with pytest.raises(es.Refused, match="eps must be"):
+        es.attach(model, eps=eps)
+    assert es.attached(model) is None and not model.embed_tokens._forward_hooks
+
+
+def test_the_smallest_eps_keeps_the_identity_on_a_zero_embedding():
+    model = LoopedLM()
+    ids = ids_for(model)
+    with torch.no_grad():
+        model.embed_tokens.weight[ids[0, 0]] = 0
+        bare = model(input_ids=ids).logits
+        es.attach(model, eps=torch.finfo(torch.float32).tiny)
+        assert torch.isfinite(bare).all() and torch.equal(model(input_ids=ids).logits, bare)
+
+
 def test_load_keeps_the_saved_eps_and_paths(tmp_path):
     out = _saved(tmp_path, eps=1e-3, embedding="embed_tokens")
     loaded = es.load(LoopedLM(), out)
@@ -239,6 +278,18 @@ def test_plan_refuses_two_namings_that_describe_different_loops():
         es.plan_from_config({**BASE, **LOOP, **DORY, "n_recurrent_loops": 3})
     with pytest.raises(es.Refused, match="two different loops"):
         es.plan_from_config({**BASE, **LOOP, **DORY, "n_input_layers": 1, "n_recurrent_layers": 4})
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_plan_refuses_a_glm_loop_config_that_names_no_loop(nested):
+    """It was planned as 6 layers that run once each. ``loop_quant`` refuses the same config."""
+    def config(**loop):
+        text = {**BASE, "model_type": "glm_loop_text", **loop}
+        return {"model_type": "glm_loop", "text_config": text} if nested else text
+
+    with pytest.raises(es.Refused, match="must name its loop"):
+        es.plan_from_config(config())
+    assert es.plan_from_config(config(**LOOP)).invocations == (1, 1, 2, 2, 2, 1)
 
 
 # ---- the command line ----------------------------------------------------------------------

@@ -171,6 +171,10 @@ not a weight difference (see Limits).
 - `load` refuses a saved config whose fields are not of the type `save`
   writes. `bool("false")` is true, so a hand-edited `"embedding_scale":
   "false"` would otherwise attach the scale.
+  It also refuses a tensor that is not floating point or is not finite in the
+  parameter's own type, and an `eps` outside float32's normal range.
+- A `glm_loop` config must name its loop regions. Without them it would be
+  planned as a model that runs every layer once.
 - With gradient checkpointing on, the backward has to run before the next
   forward, as it does in `gen81_train.fit`: a checkpointed layer replays its
   shortcut from the embedding of the latest forward.

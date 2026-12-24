@@ -439,7 +439,6 @@ def merge_ties(
         # Disjoint merge: weighted mean over strictly sign-agreeing non-zero trimmed entries
         num = torch.zeros_like(base)
         den = torch.zeros_like(base)
-        active = torch.zeros_like(base, dtype=torch.bool)
         agreed = 0.0
         total_nz = 0.0
         for tr, w in zip(trimmed, ws):
@@ -447,11 +446,13 @@ def merge_ties(
             same_sign = nz & (torch.sign(tr) == elected_sign) & (elected_sign != 0)
             num = num + torch.where(same_sign, tr * w, torch.zeros_like(base))
             den = den + torch.where(same_sign, torch.full_like(base, w), torch.zeros_like(base))
-            active = active | same_sign
             agreed += float(same_sign.sum().item())
             total_nz += float(nz.sum().item())
 
-        merged_delta = torch.where(active, num / den.clamp(min=1e-12), torch.zeros_like(base))
+        active = den > 0
+        # Unelected coordinates have zero numerator. Protect only a zero
+        # denominator, so a small positive weight still normalizes normally.
+        merged_delta = num / torch.where(active, den, torch.ones_like(den))
         out[k] = (base + float(scale) * merged_delta).to(dtype=t_anchor.dtype)
         merged_keys += 1
         if total_nz > 0:

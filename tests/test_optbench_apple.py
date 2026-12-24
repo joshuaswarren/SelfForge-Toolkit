@@ -150,6 +150,16 @@ def test_private_confirm_manifest_valid_and_export_firewall(tmp_path):
     assert pub_rec["rows"] == 5
 
 
+def test_private_confirm_manifest_rejects_non_list_tasks(tmp_path):
+    """A manifest whose `tasks` is not a list is named, not crashed on (audit 2026-12-24)."""
+    data = _build_valid_private_manifest_dict()
+    data["tasks"] = {"t0": data["tasks"][0]}
+    p = tmp_path / "dict_tasks.json"
+    p.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="'tasks' must be a list"):
+        oa.load_private_confirm_manifest(p)
+
+
 def test_private_confirm_manifest_rejects_public_shape_contamination(tmp_path):
     data = _build_valid_private_manifest_dict()
     # Inject a shape tuple copied directly from public_benchmark

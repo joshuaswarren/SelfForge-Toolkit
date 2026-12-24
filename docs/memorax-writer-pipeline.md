@@ -93,6 +93,19 @@ python3 scripts/retention_floor.py --in evals.jsonl \
   --checkpoint egrpo --floor gpqa-d=0.30 --floor lcb=0.10
 ```
 
+## How a stage ends
+
+A stage that ran says so with its exit code: `0` when it produced rows,
+`1` when it ran and produced none — an empty harvest is not a shaped batch,
+an SFT corpus with no accepted pair is not a result, a floor that is not met
+fails. `2` is a bad input: the file is not there, a line is not JSON, a line
+is not an object with the key the stage reads, a row is one the stage refuses,
+or the output cannot be written. The reason goes to stderr and names the file
+and, for a line, its number. A traceback is never an answer.
+
+`main()` still raises, so a test can assert on the ValueError of a row; the
+command line is where that becomes exit 2.
+
 ## Evaluation contract
 
 Writer candidates are compared through remnic's `grounded-write-eval.ts`

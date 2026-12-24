@@ -401,9 +401,10 @@ class EmbeddingSkip(torch.nn.Module):
                 raise Refused(f"{name} is not finite; not saving it")
         out.mkdir(parents=True, exist_ok=True)
         # The eps is in both files. It is the one setting that the tensors' names and shapes do not give away,
-        # and a save that stops between the two files leaves the new tensors with the old config.
+        # and a save that stops between the two files leaves the new tensors with the old config. It is the only
+        # metadata: safetensors writes two entries in a random order, and the same ESC would give other bytes.
         _replace(out / "esc_model.safetensors",
-                 lambda tmp: save_file(tensors, str(tmp), metadata={"format": "pt", "eps": repr(self.eps)}))
+                 lambda tmp: save_file(tensors, str(tmp), metadata={"eps": repr(self.eps)}))
         _replace(out / "esc_config.json",
                  lambda tmp: tmp.write_text(json.dumps(self.config(), indent=2) + "\n"))
         return out

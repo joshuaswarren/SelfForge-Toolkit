@@ -275,6 +275,13 @@ def test_an_esc_save_that_stops_at_any_file_call_reads_as_the_old_one_or_the_new
     es.load(LoopedLM(), tmp_path / "esc")
 
 
+def test_the_same_esc_saved_again_gives_the_same_bytes(tmp_path):
+    esc = es.attach(LoopedLM())
+    randomize(esc)
+    saves = {(esc.save(tmp_path / str(at)) / "esc_model.safetensors").read_bytes() for at in range(16)}
+    assert len(saves) == 1
+
+
 def test_an_esc_from_before_the_eps_was_in_the_weights_file_still_loads(tmp_path):
     model = LoopedLM()
     esc = es.attach(model, eps=0.5)

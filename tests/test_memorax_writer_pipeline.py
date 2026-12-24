@@ -803,6 +803,20 @@ def test_spec_head_bad_dims_leave_the_artifact_that_is_there(flags, tmp_path, ca
     assert out.read_bytes() == b"an earlier artifact"
 
 
+def test_spec_head_write_failure_keeps_existing_artifact(tmp_path, monkeypatch):
+    out = tmp_path / "head.bin"
+    out.write_bytes(b"last good head")
+
+    def fail_chunk(*_args, **_kwargs):
+        raise OSError("simulated failure while generating a shard")
+
+    monkeypatch.setattr(spec.array, "array", fail_chunk)
+    with pytest.raises(OSError, match="simulated failure"):
+        spec.write_artifact(str(out), 8, 4, 16, seed=7)
+    assert list(tmp_path.iterdir()) == [out]
+    assert out.read_bytes() == b"last good head"
+
+
 def test_spec_head_manifest_cannot_be_the_artifact(tmp_path, capsys):
     out = tmp_path / "head.bin"
     with pytest.raises(SystemExit) as stop:

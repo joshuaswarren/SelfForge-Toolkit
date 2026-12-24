@@ -34,7 +34,9 @@ import math
 import os
 import random
 import sys
+import tempfile
 import time
+from pathlib import Path
 
 SCHEMA = "selfforge-spec-head/1"
 
@@ -69,22 +71,28 @@ def write_artifact(
     n = rank * hidden + vocab * rank
     sha = hashlib.sha256()
     chunk = 1 << 20
-    with open(path, "wb") as fh:
-        produced = 0
-        while produced < n:
-            take = min(chunk, n - produced)
-            vals = array.array(
-                "f", ((rng.random() * 2.0 - 1.0) * scale for _ in range(take))
-            )
-            buf = vals.tobytes()
-            # bf16 = the high 16 bits of each little-endian fp32 word:
-            # bytes [2] and [3] of every 4-byte group, interleaved.
-            bf16 = bytes(
-                itertools.chain.from_iterable(zip(buf[2::4], buf[3::4]))
-            )
-            sha.update(bf16)
-            fh.write(bf16)
-            produced += take
+    target = Path(path)
+    with tempfile.TemporaryDirectory(prefix=f".{target.name}.", dir=target.parent) as stage:
+        staged = Path(stage) / "head.bin"
+        with staged.open("wb") as fh:
+            produced = 0
+            while produced < n:
+                take = min(chunk, n - produced)
+                vals = array.array(
+                    "f", ((rng.random() * 2.0 - 1.0) * scale for _ in range(take))
+                )
+                buf = vals.tobytes()
+                # bf16 = the high 16 bits of each little-endian fp32 word:
+                # bytes [2] and [3] of every 4-byte group, interleaved.
+                bf16 = bytes(
+                    itertools.chain.from_iterable(zip(buf[2::4], buf[3::4]))
+                )
+                sha.update(bf16)
+                fh.write(bf16)
+                produced += take
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(staged, target)
     return sha.hexdigest()
 
 
@@ -111,7 +119,6 @@ def _selftest() -> None:
     m = manifest(DEFAULT_HIDDEN, DEFAULT_RANK, DEFAULT_VOCAB, DEFAULT_SEED, None)
     assert m["bytes"] == b and m["arch"] == "lowrank-head"
     # determinism of the generator on a tiny artifact
-    import tempfile
     with tempfile.TemporaryDirectory() as td:
         p1, p2 = os.path.join(td, "a.bin"), os.path.join(td, "b.bin")
         s1 = write_artifact(p1, 8, 4, 16, seed=7)

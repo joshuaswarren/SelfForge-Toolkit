@@ -181,7 +181,16 @@ def main() -> int:
                 gen_s_total += turn_gen_s
                 any_est = any_est or sample.estimated
                 src = extract(body)
-                verdict = verify_kernel(src, task, device=args.device, min_speedup=MIN_SPEEDUP)
+                try:
+                    verdict = verify_kernel(src, task, device=args.device,
+                                            min_speedup=MIN_SPEEDUP)
+                except Exception as exc:  # noqa: BLE001
+                    # A candidate kernel can fault the verifier's device
+                    # backend (corrupt CUDA/MPS tensor state, OOM) — that is
+                    # a failed task, not a dead run: the OptBench-Apple
+                    # evaluator makes the same call for the same reason.
+                    verdict = {"verdict": "fail",
+                               "reason": f"verify error: {type(exc).__name__}: {exc}"}
                 if verdict["verdict"] == "pass":
                     break
                 if turn + 1 < args.turns:

@@ -203,3 +203,35 @@ def test_server_default_still_runs_without_advertised_capabilities(shootout, cap
     summary = json.loads(out.with_suffix(".summary.json").read_text())
     assert summary["environment"]["reasoning_effort_levels"] is None
     assert all("reasoning_effort" not in turn for turn in _Handler.requests)
+
+
+def test_verifier_fault_is_a_failed_task_not_a_dead_run(shootout, monkeypatch):
+    """One candidate faulting the verifier's device backend must fail its own
+    task and let the remaining tasks run — the OptBench-Apple evaluator makes
+    the same call; a bare verify_kernel raise used to kill the whole endpoint
+    run mid-way, leaving a truncated receipt and no summary."""
+    run, out = shootout
+    tasks = [SimpleNamespace(task_id="task-1", family="unit", variant="small"),
+             SimpleNamespace(task_id="task-2", family="unit", variant="big")]
+    monkeypatch.setitem(sys.modules, "optbench_v4", SimpleNamespace(
+        load_tasks_v4=lambda: tasks, MIN_SPEEDUP=1.1))
+    checked = []
+
+    def verify(source, task, **kwargs):
+        checked.append(task.task_id)
+        if task.task_id == "task-1":
+            raise RuntimeError("corrupt device tensor state")
+        return {"verdict": "pass", "speedup": 2.0}
+
+    monkeypatch.setitem(sys.modules, "kernel_verifier",
+                        SimpleNamespace(verify_kernel=verify))
+    assert run() == 0
+    # the faulting candidate burns both of its turns, then the run continues
+    assert checked == ["task-1", "task-1", "task-2"]
+    rows = [json.loads(line) for line in out.read_text().splitlines()]
+    assert [r["task_id"] for r in rows] == ["task-1", "task-2"]
+    assert rows[0]["verdict"] == "fail" and rows[0]["solved"] is False
+    assert rows[0]["reason"].startswith("verify error: RuntimeError")
+    assert rows[1]["verdict"] == "pass" and rows[1]["solved"] is True
+    summary = json.loads(out.with_suffix(".summary.json").read_text())
+    assert (summary["parity_pass"], summary["fail"], summary["gpu_wins"]) == (1, 1, 1)

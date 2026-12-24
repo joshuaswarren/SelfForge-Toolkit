@@ -76,6 +76,8 @@ AdamW still applies weight decay and momentum to the shared experts.
   `(x, ids, weights)`. Routers that choose groups of experts first are refused. Tested on tiny Qwen3-MoE,
   GLM-4-MoE, Qwen3.5-MoE and Qwen4-MoE models.
 - Every layer keeps the same number of experts.
+- A `copy.deepcopy` made inside `restrict_routing` routes within that budget by its own router, and stays that way
+  after the context ends. Copy outside the context for a model with every expert.
 - There is no export yet. `restrict_routing` gives the same logits as a checkpoint with only the kept rows (tested),
   but it does not save memory.
 - An order can keep the average and still lose hard reasoning: in the paper, the trained 64-expert model keeps 83% of

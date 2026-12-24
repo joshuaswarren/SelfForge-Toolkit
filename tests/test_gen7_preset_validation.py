@@ -59,6 +59,15 @@ BAD = {
     "rank-missing": (lambda p: p.pop("rank"), "rank 32, alpha 64"),
     "group-size-missing": (lambda p: p.pop("group_size"), "rank 32, alpha 64"),
     "cap-missing": (lambda p: p.pop("effort_weight_cap"), "effort_weight_cap"),
+    # 32.0 == 32, so these passed: the LoRA layer then fails on a float size, and the plan asked for 8.0 samples.
+    "rank-as-a-float": (lambda p: p.update(rank=32.0), "rank 32, alpha 64"),
+    "alpha-as-a-float": (lambda p: p.update(alpha=64.0), "rank 32, alpha 64"),
+    "group-size-as-a-float": (lambda p: p.update(group_size=8.0), "rank 32, alpha 64"),
+    # The first raised OverflowError, which the dry run does not catch. The second passed and failed in the loss.
+    "cap-past-any-float": (lambda p: p.update(effort_weight_cap=10 ** 400), "effort_weight_cap"),
+    "cap-past-float32": (lambda p: p.update(effort_weight_cap=1e300), "effort_weight_cap"),
+    # Passed, and the first loss of the run could not put it in a tensor.
+    "tokens-past-int64": (budgets("compression", xhigh=[2 ** 63, 30]), "compression needs positive token"),
 }
 
 

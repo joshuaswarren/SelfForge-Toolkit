@@ -63,7 +63,8 @@ The loss is the mean of one token mean per effort, so long `xhigh` rollouts do n
 `effort_weight_cap: 3` limits how far an effort with few tokens in a step is scaled up. It caps the
 effort's weight, not the advantage of a rollout. If a step accumulates several micro-batches, pass
 `step_tokens`, the step's trained tokens per effort, to every call. The losses then sum to the step's
-loss, so do not average them.
+loss, so do not average them. Pass the counts as integers: half precision is refused, because the sum
+of a normal step overflows float16 and the loss would be 0.
 
 The loss raises `ValueError` when a trained token's probability ratio is not a finite float32, which
 happens when the rollout server reported that token as `-inf` or `-9999`. Skip the step or drop the

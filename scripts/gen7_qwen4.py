@@ -14,6 +14,9 @@ MODES = ("capability", "compression")
 # The Gen-8 routing window of the deterministic QSA backward
 # (scripts/qsa_ordered_bwd.py, kept torch-free here for the recipe path).
 QSA_ROUTING_WINDOW = 2048
+# The loss puts the cap in float32 and the budgets in int64. Past these the first step fails, not the preset.
+MAX_CAP = torch.finfo(torch.float32).max
+MAX_BUDGET = torch.iinfo(torch.int64).max
 
 
 def qsa_geometry(config: dict) -> dict:
@@ -55,7 +58,9 @@ def validate(cfg: dict) -> None:
     # the dry run and the recipe report a ValueError, and would show a traceback for anything else.
     if not isinstance(cfg, dict):
         raise ValueError("the Qwen4 preset must be a mapping")
-    if (cfg.get("rank"), cfg.get("alpha"), cfg.get("group_size")) != (32, 64, 8):
+    # The types too: 32.0 == 32, but a layer cannot have 32.0 rows and a pool cannot ask for 8.0 samples.
+    if any(type(cfg.get(key)) is not int or cfg[key] != value
+           for key, value in (("rank", 32), ("alpha", 64), ("group_size", 8))):
         raise ValueError("Qwen4 requires rank 32, alpha 64 and 8 rollouts per effort")
     for mode in MODES:
         budgets = cfg[mode].get("budgets") if isinstance(cfg.get(mode), dict) else None
@@ -63,7 +68,8 @@ def validate(cfg: dict) -> None:
             raise ValueError(f"{mode} needs positive token and tool budgets for {EFFORTS}")
     cap = cfg.get("effort_weight_cap")
     # Weights average 1 over the step's tokens, so a cap below 1 would only shrink the loss.
-    if type(cap) not in (int, float) or not math.isfinite(cap) or cap < 1:
+    # Compared, not passed to math.isfinite: that raises OverflowError for a whole number past float64.
+    if type(cap) not in (int, float) or not 1 <= cap <= MAX_CAP:
         raise ValueError("Qwen4 needs a finite effort_weight_cap of at least 1")
     lr = cfg.get("lr")
     if type(lr) not in (int, float) or not 0 < lr < math.inf:
@@ -71,7 +77,8 @@ def validate(cfg: dict) -> None:
     for mode in MODES:
         budgets = cfg[mode]["budgets"]
         if set(budgets) != set(EFFORTS) or any(
-            len(pair) != 2 or any(type(n) is not int or n <= 0 for n in pair) for pair in budgets.values()
+            len(pair) != 2 or any(type(n) is not int or not 0 < n <= MAX_BUDGET for n in pair)
+            for pair in budgets.values()
         ):
             raise ValueError(f"{mode} needs positive token and tool budgets for {EFFORTS}")
         pairs = [budgets[effort] for effort in EFFORTS]
@@ -179,6 +186,10 @@ def effort_weights(tokens: torch.Tensor, cap: float) -> torch.Tensor:
     # `not >=` throughout: NaN fails every comparison, so it would pass a `<` check.
     if type(cap) not in (int, float) or not cap >= 1:
         raise ValueError("effort_weight_cap must be a number of at least 1")
+    # float16 cannot hold the sum of a normal step, and the loss divided by inf is 0 with no gradient.
+    # bfloat16 rounds every count above 256.
+    if tokens.dtype in (torch.float16, torch.bfloat16):
+        raise ValueError("token counts in half precision are not exact; pass integers")
     present = tokens > 0
     if not (torch.isfinite(tokens) & (tokens >= 0)).all() or not present.any():
         raise ValueError("an optimizer step needs trained tokens")

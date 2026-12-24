@@ -55,11 +55,13 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -424,7 +426,10 @@ def merge_ties(
         base = base_sd[k].to(torch.float64) if base_sd is not None else torch.zeros_like(t_anchor, dtype=torch.float64)
         trimmed = [_trim_tensor(sd[k].to(torch.float64) - base, density) for sd in state_dicts]
 
-        # Elect sign by weighted total mass (tie-break toward anchor sign)
+        # Elect sign by weighted total mass (tie-break toward anchor sign).
+        # With ``base_sd`` set, the anchor's own task vector is identically
+        # zero, so an exact weighted-mass tie elects sign 0 -> the coordinate
+        # is dropped (no consensus), never silently inherited from one side.
         mass = torch.zeros_like(base)
         for tr, w in zip(trimmed, ws):
             mass = mass + tr * w
@@ -1454,13 +1459,17 @@ def evaluate_soup_sweep(
             hessians=hessians,
             extra_rl_sds=extra_rl_sds,
         )
-        metrics = dict(eval_fn(spec.name, cand_sd))
-        gate = evaluate_promotion_gate(
-            metrics, incumbent_metrics,
-            sft_metrics=sft_metrics,
-            primary_metric=primary_metric,
-            guard_metrics=guard_metrics,
-        )
+        try:
+            metrics = dict(eval_fn(spec.name, cand_sd))
+            gate = evaluate_promotion_gate(
+                metrics, incumbent_metrics,
+                sft_metrics=sft_metrics,
+                primary_metric=primary_metric,
+                guard_metrics=guard_metrics,
+            )
+        except Exception as exc:  # fail-closed: a failed eval leg is INCOMPLETE, never eligible
+            metrics = {}
+            gate = {"eligible": False, "verdict": "INCOMPLETE", "reason": str(exc)}
         row = {
             "name": spec.name,
             "method": spec.method,
@@ -1516,10 +1525,12 @@ def render_sweep_markdown(report: Mapping[str, Any]) -> str:
     for r in report["candidates"]:
         m = r["metrics"]
         g = r["gate"]
-        reg_metrics = list(dict.fromkeys(x["metric"] for x in g["regressions"]))
+        reg_metrics = list(dict.fromkeys(x["metric"] for x in g.get("regressions") or []))
         verdict = "ELIGIBLE" if g["eligible"] else (
-            "REGRESSED (" + ",".join(reg_metrics) + ")"
-            if reg_metrics else "NO_GAIN"
+            f"INCOMPLETE ({str(g.get('reason') or 'eval failed')[:40]})"
+            if g.get("verdict") == "INCOMPLETE"
+            else ("REGRESSED (" + ",".join(reg_metrics) + ")"
+                  if reg_metrics else "NO_GAIN")
         )
         toks = m.get("total_tokens_to_solve", "—")
         vals = [
@@ -1561,7 +1572,16 @@ def save_adapter_dir(
     from safetensors.torch import save_file
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    save_file(dict(sd), str(out_dir / "adapter_model.safetensors"), metadata={"format": "pt"})
+    # Write through a sibling temp file so a crash mid-save can never leave a
+    # truncated adapter_model.safetensors at the final path.
+    final = out_dir / "adapter_model.safetensors"
+    tmp = out_dir / f".adapter_model.safetensors.tmp-{os.getpid()}"
+    try:
+        save_file(dict(sd), str(tmp), metadata={"format": "pt"})
+        os.replace(tmp, final)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     cfg: dict[str, Any] = {}
     if template_dir is not None and (template_dir / "adapter_config.json").is_file():
         cfg = json.loads((template_dir / "adapter_config.json").read_text())
@@ -1609,20 +1629,40 @@ def main(argv: list[str] | None = None) -> int:
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     if args.build_grid_only:
-        manifest = []
-        for spec in specs:
-            cand_sd, info = build_soup_candidate(
-                spec, sft_sd, rl_sd,
-                lora_alpha=lora_alpha, target_rank=rank, extra_rl_sds=extra_sds,
-            )
-            dest = save_adapter_dir(
-                cand_sd, args.out_dir / spec.name,
-                template_dir=args.sft,
-                cfg_override={"r": rank, "lora_alpha": int(lora_alpha)},
-            )
-            info["adapter_dir"] = str(dest)
-            manifest.append(info)
-        (args.out_dir / "sweep_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        # Build every candidate in a staging dir first and promote only after
+        # all of them (plus the manifest) succeeded: a mid-grid failure must
+        # never leave untracked candidate dirs with no manifest behind.
+        staging = Path(tempfile.mkdtemp(prefix=".grid-staging-", dir=args.out_dir))
+        manifest: list[dict[str, Any]] = []
+        try:
+            for spec in specs:
+                cand_sd, info = build_soup_candidate(
+                    spec, sft_sd, rl_sd,
+                    lora_alpha=lora_alpha, target_rank=rank, extra_rl_sds=extra_sds,
+                )
+                dest = save_adapter_dir(
+                    cand_sd, staging / spec.name,
+                    template_dir=args.sft,
+                    cfg_override={"r": rank, "lora_alpha": int(lora_alpha)},
+                )
+                info["adapter_dir"] = str(dest)
+                manifest.append(info)
+            (staging / "sweep_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+            for info in manifest:
+                src = Path(info["adapter_dir"])
+                final_dir = args.out_dir / src.name
+                if final_dir.is_dir():
+                    shutil.rmtree(final_dir)
+                elif final_dir.exists():
+                    final_dir.unlink()
+                os.replace(src, final_dir)
+                info["adapter_dir"] = str(final_dir)
+            (args.out_dir / "sweep_manifest.json").write_text(
+                json.dumps(manifest, indent=2) + "\n")
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+        shutil.rmtree(staging, ignore_errors=True)
         print(json.dumps({"built": len(manifest), "out_dir": str(args.out_dir)}, indent=2))
         return 0
 

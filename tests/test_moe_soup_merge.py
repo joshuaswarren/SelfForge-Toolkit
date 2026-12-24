@@ -24,6 +24,17 @@ def _model_dir(root: Path, name: str, tensors: dict, extra: list[str] | None = N
         p.write_text("payload")
     return d
 
+def _sharded_model_dir(root: Path, name: str, shards: dict) -> Path:
+    """A model dir split over named shards with an index.json weight map."""
+    d = root / name
+    d.mkdir(parents=True)
+    for fname, tensors in shards.items():
+        save_file(tensors, str(d / fname), metadata={"format": "pt"})
+    (d / "config.json").write_text(json.dumps({"arch": "fake"}))
+    (d / "model.safetensors.index.json").write_text(json.dumps(
+        {"weight_map": {k: f for f, ts in shards.items() for k in ts}}))
+    return d
+
 
 def _invoke(hq: Path, broad: Path, out: Path, w: float) -> int:
     argv = sys.argv
@@ -123,6 +134,71 @@ def test_broad_indexed_shard_missing_a_named_tensor_fails_cleanly(tmp_path):
     (broad / "model.safetensors.index.json").write_text(json.dumps(idx))
     with pytest.raises(SystemExit, match="does not hold it"):
         _invoke(hq, broad, tmp_path / "out", 0.5)
+
+
+def test_failed_second_shard_leaves_no_partial_export(tmp_path):
+    """A shape mismatch discovered on shard 2 must not leave shard 1 exported:
+    the soup dir appears at --out only after every shard validated."""
+    hq = _sharded_model_dir(tmp_path, "hq", {
+        "shard-0.safetensors": {"a": torch.ones(2)},
+        "shard-1.safetensors": {"b": torch.ones(3)},
+    })
+    broad = _sharded_model_dir(tmp_path, "broad", {
+        "shard-0.safetensors": {"a": torch.full((2,), 3.0)},
+        "shard-1.safetensors": {"b": torch.ones(2)},  # wrong shape, late shard
+    })
+    out = tmp_path / "out"
+    with pytest.raises(SystemExit, match="shape"):
+        _invoke(hq, broad, out, 0.5)
+    assert not out.exists()
+    # no staging leftovers beside the (never-created) output
+    assert [p for p in tmp_path.iterdir() if p.name.startswith(".")] == []
+
+
+def test_nonfinite_value_in_second_shard_leaves_no_partial_export(tmp_path):
+    hq = _sharded_model_dir(tmp_path, "hq", {
+        "shard-0.safetensors": {"a": torch.ones(2)},
+        "shard-1.safetensors": {"b": torch.full((2,), float("nan"))},
+    })
+    broad = _sharded_model_dir(tmp_path, "broad", {
+        "shard-0.safetensors": {"a": torch.full((2,), 3.0)},
+        "shard-1.safetensors": {"b": torch.ones(2)},
+    })
+    out = tmp_path / "out"
+    with pytest.raises(SystemExit, match="non-finite"):
+        _invoke(hq, broad, out, 0.5)
+    assert not out.exists()
+    assert [p for p in tmp_path.iterdir() if p.name.startswith(".")] == []
+
+
+def test_successful_merge_leaves_no_staging_leftovers(tmp_path):
+    hq = _sharded_model_dir(tmp_path, "hq", {
+        "shard-0.safetensors": {"a": torch.ones(2)},
+        "shard-1.safetensors": {"b": torch.ones(3)},
+    })
+    broad = _sharded_model_dir(tmp_path, "broad", {
+        "shard-0.safetensors": {"a": torch.full((2,), 3.0)},
+        "shard-1.safetensors": {"b": torch.full((3,), 2.0)},
+    })
+    out = tmp_path / "out"
+    assert _invoke(hq, broad, out, 0.5) == 0
+    assert sorted(p.name for p in out.glob("*.safetensors")) == [
+        "shard-0.safetensors", "shard-1.safetensors"]
+    sd = load_file(str(out / "shard-0.safetensors"))
+    assert torch.allclose(sd["a"], torch.full((2,), 2.0))
+    assert json.loads((out / "soup_receipt.json").read_text())["shards"] == 2
+    assert (out / "config.json").is_file()
+    # the staging dir was renamed into place, not left behind
+    assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".")] == []
+
+
+def test_refuses_existing_out_dir(tmp_path):
+    hq = _model_dir(tmp_path, "hq", {"w": torch.ones(1)})
+    broad = _model_dir(tmp_path, "broad", {"w": torch.ones(1)})
+    out = tmp_path / "out"
+    out.mkdir()
+    with pytest.raises(SystemExit, match="already exists"):
+        _invoke(hq, broad, out, 0.5)
 
 
 def test_index_shard_path_traversal_is_rejected(tmp_path):

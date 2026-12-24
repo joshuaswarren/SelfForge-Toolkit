@@ -31,7 +31,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shutil
 import sys
+import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -299,45 +302,64 @@ def build_lever_grid(
 
     manifest: list[dict[str, Any]] = []
     out_dir.mkdir(parents=True, exist_ok=True)
-    for method in methods:
-        cand_sd, info = merge_scoped(
-            method,
-            params_by_method.get(method, {}),
-            work_sft,
-            work_rl,
-            work_extras,
-            lora_mode=lora_mode,
-            in_scope=in_scope,
-        )
-        if lora_mode:
-            cand_sd, svd_err = effective_deltas_to_lora(
-                cand_sd,
-                meta,
-                target_rank=target_rank,
-                lora_alpha=lora_alpha,
+    # Build every (method x scope) candidate into a staging dir and promote
+    # only after all of them succeeded, then write the manifest/receipt: a
+    # failure on one lever must never leave orphan candidate dirs that a
+    # manifest-less grid consumer could mistake for a complete grid.
+    staging = Path(tempfile.mkdtemp(prefix=".lever-staging-", dir=out_dir))
+    try:
+        for method in methods:
+            cand_sd, info = merge_scoped(
+                method,
+                params_by_method.get(method, {}),
+                work_sft,
+                work_rl,
+                work_extras,
+                lora_mode=lora_mode,
+                in_scope=in_scope,
             )
-            info["svd_max_fro_error_pct"] = max(svd_err.values()) if svd_err else 0.0
-        dest = save_adapter_dir(
-            cand_sd,
-            out_dir / method,
-            template_dir=template_dir or sft_dir,
-            cfg_override={"r": rank, "lora_alpha": int(lora_alpha)}
-            if lora_mode
-            else None,
-        )
-        row = {
-            "name": method,
-            "method": method,
-            "adapter_dir": str(dest),
-            "params": params_by_method.get(method, {}),
-            "scope": {
-                "focus_types": sorted(focus_types) if focus_types else None,
-                "layers": sorted(scope_layers) if scope_layers else None,
-            },
-            "lora_mode": lora_mode,
-            **{k: v for k, v in info.items() if k != "method"},
-        }
-        manifest.append(row)
+            if lora_mode:
+                cand_sd, svd_err = effective_deltas_to_lora(
+                    cand_sd,
+                    meta,
+                    target_rank=target_rank,
+                    lora_alpha=lora_alpha,
+                )
+                info["svd_max_fro_error_pct"] = max(svd_err.values()) if svd_err else 0.0
+            dest = save_adapter_dir(
+                cand_sd,
+                staging / method,
+                template_dir=template_dir or sft_dir,
+                cfg_override={"r": rank, "lora_alpha": int(lora_alpha)}
+                if lora_mode
+                else None,
+            )
+            row = {
+                "name": method,
+                "method": method,
+                "adapter_dir": str(dest),
+                "params": params_by_method.get(method, {}),
+                "scope": {
+                    "focus_types": sorted(focus_types) if focus_types else None,
+                    "layers": sorted(scope_layers) if scope_layers else None,
+                },
+                "lora_mode": lora_mode,
+                **{k: v for k, v in info.items() if k != "method"},
+            }
+            manifest.append(row)
+        for row in manifest:
+            src = Path(row["adapter_dir"])
+            final_dir = out_dir / src.name
+            if final_dir.is_dir():
+                shutil.rmtree(final_dir)
+            elif final_dir.exists():
+                final_dir.unlink()
+            os.replace(src, final_dir)
+            row["adapter_dir"] = str(final_dir)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    shutil.rmtree(staging, ignore_errors=True)
 
     receipt = {
         "schema": SCHEMA,

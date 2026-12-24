@@ -331,3 +331,123 @@ def test_build_soup_candidate_dense_ties_and_dare_ties_use_sft_anchor():
     out_full, _ = lab.build_soup_candidate(spec_full, sft, rl)
     expected = 0.80 * sft["model.layers.3.self_attn.v_proj.weight"] + 0.20 * rl["model.layers.3.self_attn.v_proj.weight"]
     assert torch.allclose(out_full["model.layers.3.self_attn.v_proj.weight"], expected, atol=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# Audit: TIES prune ties & sign-election ties (offline synthetic fixtures)
+# ---------------------------------------------------------------------------
+
+def test_ties_prune_ties_are_deterministic_and_keep_the_density_share():
+    """Entries tied at the trim threshold are kept as a group, deterministically."""
+    delta = torch.tensor([4.0, 1.0, -1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
+    t1 = lab._trim_tensor(delta, 0.25)  # k = ceil(8 * 0.25) = 2 -> thresh 1.0
+    t2 = lab._trim_tensor(delta, 0.25)
+    assert torch.equal(t1, t2)  # repeated trims are bit-identical
+    kept = int((t1 != 0).sum())
+    assert kept >= 2  # at least the density share survives
+    assert kept == 5  # the max plus the whole tie group at the threshold, never split
+    # exact survivors: the max and the full tie group, below-threshold entries zeroed
+    assert torch.equal(t1, torch.tensor([4.0, 1.0, -1.0, 1.0, 1.0, 0.0, 0.0, 0.0]))
+
+
+def test_ties_exact_mass_tie_breaks_toward_anchor_sign():
+    """Equal weights with opposing deltas -> mass 0 -> anchor (first) sign wins."""
+    a = {"w": torch.tensor([1.0, -1.0, 2.0])}
+    b = {"w": torch.tensor([-1.0, 1.0, -2.0])}
+    merged, _ = lab.merge_ties([a, b], [0.5, 0.5], density=1.0)
+    assert torch.allclose(merged["w"], a["w"])
+
+
+def test_ties_dense_mode_exact_tie_drops_the_coordinate():
+    """With base_sd=anchor the anchor's task vector is identically zero, so an
+    exact weighted-mass tie elects no sign and the coordinate stays at the base
+    value (never silently inherited from one RL side)."""
+    base = {"w": torch.tensor([5.0, 5.0])}
+    c1 = {"w": torch.tensor([6.0, 4.0])}  # deltas +1 / -1
+    c2 = {"w": torch.tensor([4.0, 6.0])}  # deltas -1 / +1 (exact tie on both)
+    merged, _ = lab.merge_ties(
+        [base, c1, c2], [1.0 / 3.0] * 3, density=1.0, base_sd=base, scale=1.0)
+    assert torch.allclose(merged["w"], base["w"])
+
+
+def test_normalize_weights_scales_any_positive_weights_to_sum_one():
+    assert lab._normalize_weights([2.0, 0.5], 2) == pytest.approx([0.8, 0.2])
+    assert lab._normalize_weights([7.0, 3.0, 0.0], 3) == pytest.approx([0.7, 0.3, 0.0])
+    for bad in ([0.0, 0.0], [-1.0, 2.0], [float("nan"), 1.0]):
+        with pytest.raises(ValueError):
+            lab._normalize_weights(bad, 2)
+    with pytest.raises(ValueError):
+        lab._normalize_weights([1.0, 1.0], 3)  # wrong arity
+
+
+# ---------------------------------------------------------------------------
+# Audit: atomic adapter export & all-or-nothing grid/sweep outputs
+# ---------------------------------------------------------------------------
+
+def test_save_adapter_dir_is_atomic_and_leaves_no_temp_files(tmp_path):
+    from safetensors.torch import load_file
+
+    d = tmp_path / "adapter"
+    lab.save_adapter_dir(
+        _make_fake_lora_sd(3, rank=4, dim=16), d, cfg_override={"r": 4, "lora_alpha": 8})
+    assert sorted(p.name for p in d.iterdir()) == [
+        "adapter_config.json", "adapter_model.safetensors"]
+    sd = load_file(str(d / "adapter_model.safetensors"))
+    assert sd and any(".lora_A.weight" in k for k in sd)
+    assert all(torch.isfinite(t).all() for t in sd.values())
+
+
+def test_build_grid_only_failure_is_all_or_nothing(tmp_path, monkeypatch):
+    """A candidate that fails mid-grid must leave no candidate dirs and no
+    manifest behind: a manifest-less grid consumer must never see a partial grid."""
+    sft_dir, rl_dir, out_dir = tmp_path / "sft", tmp_path / "rl", tmp_path / "grid"
+    cfg = {"r": 4, "lora_alpha": 8, "peft_type": "LORA"}
+    lab.save_adapter_dir(_make_fake_lora_sd(1, rank=4, dim=16), sft_dir, cfg_override=cfg)
+    lab.save_adapter_dir(_make_fake_lora_sd(2, rank=4, dim=16), rl_dir, cfg_override=cfg)
+
+    real_build = lab.build_soup_candidate
+    calls = {"n": 0}
+
+    def flaky(spec, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("boom on candidate 2")
+        return real_build(spec, *args, **kwargs)
+
+    monkeypatch.setattr(lab, "build_soup_candidate", flaky)
+    with pytest.raises(RuntimeError, match="boom"):
+        lab.main([
+            "--sft", str(sft_dir), "--rl", str(rl_dir),
+            "--out-dir", str(out_dir), "--build-grid-only",
+        ])
+    assert calls["n"] == 2  # failed on the second candidate, after writing the first
+    assert out_dir.is_dir()
+    assert list(out_dir.iterdir()) == []  # no candidates, no manifest, no staging
+
+
+def test_sweep_eval_failure_is_fail_closed_incomplete_row(tmp_path):
+    """A crashed eval command must not abort the sweep: the row is INCOMPLETE
+    (never eligible), the decision is HOLD, and the receipt is still written."""
+    sft_dir, rl_dir, out_dir = tmp_path / "sft", tmp_path / "rl", tmp_path / "sweep"
+    cfg = {"r": 4, "lora_alpha": 8, "peft_type": "LORA"}
+    lab.save_adapter_dir(_make_fake_lora_sd(1, rank=4, dim=16), sft_dir, cfg_override=cfg)
+    lab.save_adapter_dir(_make_fake_lora_sd(2, rank=4, dim=16), rl_dir, cfg_override=cfg)
+    incumbent = tmp_path / "incumbent.json"
+    incumbent.write_text(json.dumps(
+        {"optbench_v4": 47.0, "python_bpb": 0.337, "coding_canary": 49.0}))
+
+    rc = lab.main([
+        "--sft", str(sft_dir), "--rl", str(rl_dir), "--out-dir", str(out_dir),
+        "--incumbent-metrics", str(incumbent),
+        "--eval-cmd", f"{sys.executable} -c 'import sys; sys.exit(3)'",
+    ])
+    assert rc == 0
+    report = json.loads((out_dir / "sweep_receipt.json").read_text())
+    assert report["decision"] == "HOLD"
+    assert report["winner"] is None
+    assert report["candidates"], "every candidate ran"
+    for row in report["candidates"]:
+        assert row["gate"]["eligible"] is False
+        assert row["gate"]["verdict"] == "INCOMPLETE"
+    assert not (out_dir / "promoted_winner").exists()
+    assert "INCOMPLETE" in (out_dir / "leaderboard.md").read_text()

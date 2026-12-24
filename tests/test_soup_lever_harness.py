@@ -238,3 +238,44 @@ def test_build_lever_grid_unscoped_matches_methods(tmp_path: Path):
 def test_unknown_method_rejected():
     with pytest.raises(ValueError, match="Unsupported lever method"):
         harness._merge_method("bogus", {}, {}, {}, [], lora_mode=False)
+
+
+def test_build_lever_grid_failure_is_all_or_nothing(tmp_path, monkeypatch):
+    """A lever that fails mid-build must leave no candidate dirs, no manifest
+    and no staging leftovers: consumers must never see a partial grid."""
+    sft = {"model.layers.3.self_attn.q_proj.weight": torch.ones(4, 4)}
+    rl = {"model.layers.3.self_attn.q_proj.weight": torch.full((4, 4), 2.0)}
+    sft_dir, rl_dir, out = tmp_path / "sft", tmp_path / "rl", tmp_path / "grid"
+    save_adapter_dir(sft, sft_dir)
+    save_adapter_dir(rl, rl_dir)
+
+    real_merge_scoped = harness.merge_scoped
+    calls = {"n": 0}
+
+    def flaky(method, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("boom on lever 2")
+        return real_merge_scoped(method, *args, **kwargs)
+
+    monkeypatch.setattr(harness, "merge_scoped", flaky)
+    with pytest.raises(RuntimeError, match="boom"):
+        harness.build_lever_grid(sft_dir, rl_dir, methods=["linear", "ties"], out_dir=out)
+    assert calls["n"] == 2  # failed on the second lever, after writing the first
+    assert out.is_dir()
+    assert list(out.iterdir()) == []  # no candidates, no manifest, no staging
+
+
+def test_build_lever_grid_success_writes_manifest_last(tmp_path):
+    sft = {"model.layers.3.self_attn.q_proj.weight": torch.ones(4, 4)}
+    rl = {"model.layers.3.self_attn.q_proj.weight": torch.full((4, 4), 2.0)}
+    sft_dir, rl_dir, out = tmp_path / "sft", tmp_path / "rl", tmp_path / "grid"
+    save_adapter_dir(sft, sft_dir)
+    save_adapter_dir(rl, rl_dir)
+    receipt = harness.build_lever_grid(sft_dir, rl_dir, methods=["linear"], out_dir=out)
+    assert receipt["candidates"] == 1
+    manifest = json.loads((out / "sweep_manifest.json").read_text())
+    assert manifest[0]["adapter_dir"] == str(out / "linear")
+    assert (out / "linear" / "adapter_model.safetensors").is_file()
+    assert (out / "lever_receipt.json").is_file()
+    assert [p.name for p in out.iterdir() if p.name.startswith(".")] == []

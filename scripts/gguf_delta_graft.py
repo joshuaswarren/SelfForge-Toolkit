@@ -16,13 +16,15 @@ tensors alone, and applies it everywhere else.
                 Any failure leaves the target as it was.
     check       say whether cached files are the new ones, before a retrain reads them.
 
-What ``graft`` does, in order. Nothing before step 6 touches the target.
+What ``graft`` does, in order. Nothing before step 6 writes to the target or gives its name to another file.
 
     1. The patch's own tensors are hashed against its manifest.
     2. The directory is locked against a second graft, and the temporary file of a graft that died is removed.
        The target's selected tensors are hashed: already the new ones (nothing to do), the old ones (go on), or
        neither (refused).
     3. The hard link of a graft that died is removed, and free space for one more copy of the file is checked.
+       The target gets a second name and loses it again: where it cannot have one (exFAT, or a file of another
+       user that this one may not write), step 6 could not make its link, and the graft is refused here.
     4. The temporary file is written: the target's bytes, with the patch's bytes at the selected tensors'
        offsets. The bytes read must hash to the manifest's old file and the bytes written to its new file.
     5. The temporary file is flushed (F_FULLFSYNC where there is one) and read back from the file system;
@@ -33,6 +35,10 @@ What ``graft`` does, in order. Nothing before step 6 touches the target.
        If not, the hard link is renamed back over the target.
     8. The hard link is removed (``--keep-backup`` keeps it as ``NAME.pre-graft``) and ``NAME.graft.json``
        records what was done.
+
+``graft --dry-run`` does steps 1 to 4 without the temporary file: it reads the target once and hashes what
+step 4 would read and write, so a target that differs from the old file outside the selected tensors is
+refused by the dry run and not after the write. It removes nothing and does not try the second name.
 
 Limits. A graft keeps every offset: a tensor that changed type, shape or size, or a changed header, cannot
 be grafted, and ``make-patch`` refuses to make such a patch. The temporary file needs as much free space as
@@ -630,14 +636,20 @@ def _unfinished(target: Path) -> list[Path]:
     return sorted(p for p in target.parent.iterdir() if name.fullmatch(p.name))
 
 
-def _write_grafted(source: Path, patch: Path, plan: list[tuple[int, int, int, str]], tmp: Path,
+def _write_grafted(source: Path, patch: Path, plan: list[tuple[int, int, int, str]], tmp: Path | None,
                    size: int, mode: int) -> tuple[str, str]:
     """Write `source` with the patch's tensors to `tmp` and flush it. Returns the SHA-256 of the bytes read
-    from `source` and of the bytes written."""
+    from `source` and of the bytes written.
+
+    Without `tmp` (a dry run) the same bytes are read and hashed in the same order, and none is written."""
     read, written = hashlib.sha256(), hashlib.sha256()
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    os.fchmod(fd, mode)  # the old file's permissions, whatever the umask
-    with os.fdopen(fd, "wb") as out, open(source, "rb") as src, open(patch, "rb") as pat:
+    with contextlib.ExitStack() as files:
+        out = None
+        if tmp is not None:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            os.fchmod(fd, mode)  # the old file's permissions, whatever the umask
+            out = files.enter_context(os.fdopen(fd, "wb"))
+        src, pat = files.enter_context(open(source, "rb")), files.enter_context(open(patch, "rb"))
         if os.fstat(src.fileno()).st_size != size:
             raise Refused(f"{source} changed size while the graft was being prepared")
         at = 0
@@ -645,16 +657,43 @@ def _write_grafted(source: Path, patch: Path, plan: list[tuple[int, int, int, st
             for block in _chunks(src, at, offset - at, str(source)):  # the bytes that stay
                 read.update(block)
                 written.update(block)
-                out.write(block)
+                if out is not None:
+                    out.write(block)
             for block in _chunks(src, offset, n_bytes, str(source)):  # the old tensor: read to prove the base
                 read.update(block)
             for block in _chunks(pat, patch_offset, n_bytes, f"{patch} ({name})"):
                 written.update(block)
-                out.write(block)
+                if out is not None:
+                    out.write(block)
             at = offset + n_bytes
-        out.flush()
-        _fsync(out.fileno())
+        if out is not None:
+            out.flush()
+            _fsync(out.fileno())
     return read.hexdigest(), written.hexdigest()
+
+
+def _refuse_other_base(target: Path, read_sha: str, manifest: dict[str, Any]) -> None:
+    if read_sha != manifest["base"]["sha256"]:
+        raise Refused(f"{target} is not the file this patch was made from: outside the grafted tensors it "
+                      f"hashes to {read_sha[:16]}…, the manifest's base is {manifest['base']['sha256'][:16]}…")
+
+
+def _try_rollback_link(target: Path, name: Path) -> None:
+    """Refused unless `target` can get a second name, which is how step 6 keeps the old file within reach.
+
+    A file system without hard links (exFAT) cannot give one. Nor can Linux for a file that this user may
+    read but neither owns nor may write (`fs.protected_hardlinks`), as in a cache shared by a group. The
+    graft found that out at step 6, after it had written the whole temporary file and read it back.
+    `name` is the temporary file's: if this process dies between the two calls, the next graft removes it."""
+    try:
+        os.link(target, name)
+    except FileExistsError:
+        raise
+    except OSError as e:
+        raise Refused(f"{target.parent} gives {target.name} no second name ({e.strerror}): a graft keeps the old "
+                      f"file under one until the new file is checked. Nothing was written. Copy the model to a "
+                      f"file system with hard links, as a file of your own, or download the new file") from None
+    name.unlink()
 
 
 def _verify_swapped(target: Path, verified: os.stat_result, manifest: dict[str, Any]) -> None:
@@ -701,7 +740,8 @@ def graft(target: Path, patch: Path, *, keep_backup: bool = False, replace_symli
         reclaimable = 0
         for stale in _unfinished(target):
             if dry_run:
-                reclaimable += stale.lstat().st_blocks * 512
+                left = stale.lstat()
+                reclaimable += left.st_blocks * 512 if left.st_nlink == 1 else 0  # a second name frees nothing
                 continue
             try:
                 stale.unlink()
@@ -728,15 +768,23 @@ def graft(target: Path, patch: Path, *, keep_backup: bool = False, replace_symli
         if free < need:
             raise Refused(f"{directory} has {free} bytes free and the temporary file needs {need}")
         if dry_run:
-            log(f"would graft {len(plan)} tensors ({patched} bytes) into {target} ({summary['size']} bytes); nothing written")
+            # The pass a graft makes, without the file: a target that differs from the base outside the grafted
+            # tensors has the old tensors too, and only the hash of everything read tells.
+            read_sha, written_sha = _write_grafted(source, patch, plan, None, manifest["result"]["size"], 0)
+            _refuse_other_base(target, read_sha, manifest)
+            if written_sha != manifest["result"]["sha256"]:
+                raise Refused(f"the grafted file would not hash to the manifest's result: {written_sha[:16]}…, "
+                              f"wanted {manifest['result']['sha256'][:16]}…")
+            log(f"would graft {len(plan)} tensors ({patched} bytes) into {target} ({summary['size']} bytes): the file "
+                f"hashes to the manifest's old file and, with the patch, to its new one; nothing written")
             return {"status": "dry-run", **summary}
+        if not is_link:
+            _try_rollback_link(target, tmp)
         swapped = made_backup = False
         try:
             read_sha, written_sha = _write_grafted(source, patch, plan, tmp, manifest["result"]["size"],
                                                    os.stat(source).st_mode & 0o777)
-            if read_sha != manifest["base"]["sha256"]:
-                raise Refused(f"{target} is not the file this patch was made from: outside the grafted tensors it "
-                              f"hashes to {read_sha[:16]}…, the manifest's base is {manifest['base']['sha256'][:16]}…")
+            _refuse_other_base(target, read_sha, manifest)
             on_disk = hash_file(tmp)
             if not written_sha == on_disk == manifest["result"]["sha256"]:
                 raise Refused(f"the grafted file does not hash to the manifest's result: wrote {written_sha[:16]}…, "
@@ -945,7 +993,8 @@ def build_parser() -> argparse.ArgumentParser:
     gr = sub.add_parser("graft", help="apply a patch to a cached file, atomically")
     gr.add_argument("--target", type=Path, required=True, help="the cached GGUF to bring up to date")
     gr.add_argument("--patch", type=Path, required=True, help="a patch written by fetch-patch or make-patch")
-    gr.add_argument("--dry-run", action="store_true", help="check everything and write nothing")
+    gr.add_argument("--dry-run", action="store_true",
+                    help="read and hash what a graft would, and write nothing; the rollback link is not tried")
     gr.add_argument("--keep-backup", action="store_true", help=f"keep the old file as TARGET{BACKUP_SUFFIX}")
     gr.add_argument("--replace-symlink", action="store_true",
                     help="when TARGET is a symbolic link, put the grafted file in its place; the linked file stays")

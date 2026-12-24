@@ -164,14 +164,17 @@ not a weight difference (see Limits).
 - The model must be called with `input_ids`. A call with `inputs_embeds` is
   refused, because there is no token embedding to normalize.
 - Call the model you attached to. A call that enters below it, such as
-  `model.model(input_ids)`, still gets its own embedding: the next lookup
-  after the last layer has finished starts a new forward. So does the next
-  lookup after a forward that failed before its last layer, which the first
-  layer notices when it runs again. If that forward looks up more than one
-  embedding before its first layer, the call is refused; `esc.reset()` after
-  a failed forward avoids the question. The same call with `inputs_embeds` is
-  not detected and reuses the previous forward's embedding when the shapes
-  match.
+  `model.model(input_ids)`, still gets its own embedding: when the first
+  layer runs again, it takes the one lookup made since a layer last ran. That
+  also holds after a forward that failed. What the attached model looks up
+  after its layers, as a multi-token prediction head does, is dropped when
+  its forward ends, so it is never taken for the next prompt. With two
+  lookups since a layer last ran, the call below is refused, because the
+  token embedding cannot be told apart. That is a head inside the module
+  that was called, a read of the table by other code, or a second read
+  before the first layer. `esc.reset()` before the call avoids the question.
+  The same call with `inputs_embeds` is not detected and reuses the previous
+  forward's embedding when the shapes match.
 - `esc_skip.attached(model)` returns the ESC of a model, for code that did
   not keep what `attach` returned and needs to `remove()` it. A PEFT wrapper
   and the model inside it give the same one, and neither takes a second.
@@ -214,6 +217,10 @@ not a weight difference (see Limits).
   after a forward that did not finish, saved configs with fields of the wrong
   type, layer counts no model has, two loop namings that disagree, and
   `diagnose --embedding`.
+- `pytest tests/test_esc_stray_lookups.py`: a call below the attached model
+  after a lookup that is no token embedding (a head after the layers, a read
+  of the table outside any forward), one checkpoint around the whole stack,
+  and a call below on a tiny Qwen4.
 - `pytest tests/test_esc_gen81_grpo.py`: `gen81_train.fit` with a LoRA and ESC
   together under both optimizers, the listwise pass, the Fisher pass, and GRPO
   steps with plain and probability-weighted advantages.

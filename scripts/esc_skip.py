@@ -218,8 +218,7 @@ class EmbeddingSkip(torch.nn.Module):
                             if plan.embedding_scale else None)
         self._handles: list = []
         self._normed: torch.Tensor | None = None
-        self._last_runs = 0  # runs of the last layer since the stored embedding was looked up
-        self._first_runs = 0  # runs of the first layer since then
+        self._first_runs = 0  # runs of the first layer since the stored embedding was looked up
         # Lookups that were not stored, since the last run of any layer: (the latest, how many).
         self._pending: tuple[torch.Tensor | None, int] = (None, 0)
         self._enabled = True
@@ -258,13 +257,13 @@ class EmbeddingSkip(torch.nn.Module):
     def __getstate__(self) -> dict[str, Any]:
         """What a copy or a pickle of the model takes along: the parameters and the hooks, not the prompt
         in flight, nor a ``disabled()`` or ``probing()`` block, which the copy could never leave."""
-        return {**self.__dict__, "_normed": None, "_last_runs": 0, "_first_runs": 0, "_pending": (None, 0),
+        return {**self.__dict__, "_normed": None, "_first_runs": 0, "_pending": (None, 0),
                 "_enabled": True, "_probe": None}
 
     def reset(self) -> None:
         """Forget the stored embedding. A forward through the attached model does this itself."""
         self._normed = None
-        self._last_runs = self._first_runs = 0
+        self._first_runs = 0
         self._pending = (None, 0)
 
     # -- hooks ------------------------------------------------------------------------------
@@ -273,32 +272,30 @@ class EmbeddingSkip(torch.nn.Module):
         self.reset()
 
     def _finish(self, _module, _args, _output) -> None:
-        self._last_runs += 1
+        # The attached model's forward is over, or it failed. A lookup it made after its last layer (a
+        # multi-token prediction head) belongs to no later forward. The stored embedding stays for the
+        # layers that gradient checkpointing runs again.
+        self._pending = (None, 0)
 
     def _capture(self, _module, _inputs, output) -> None:
         # The first embedding lookup of a forward is the token embedding; a
         # later call (a per-layer embedding table sharing the module) is not.
-        # Once the last layer has run its full count the forward is over, and
-        # the next lookup starts a new one. A caller that enters below the
-        # attached module (``model.model(ids)``) never fires ``_reset``, and
-        # would otherwise get the previous prompt's embedding in its shortcuts.
+        # A caller that enters below the attached module (``model.model(ids)``)
+        # never fires ``_reset``, and would otherwise get the previous prompt's
+        # embedding in its shortcuts.
         if not self._enabled or not isinstance(output, torch.Tensor):
             return
         if self._normed is None:
             self._store(output)
-        elif self._last_runs < self.plan.invocations[-1]:
-            # A later lookup of this forward, or the token lookup of a new forward that entered below
-            # the attached module after one that never reached the end of its last layer (an error, an
-            # interrupt). Only the first layer can tell: it does not run again within one forward.
+        else:
+            # A later lookup of this forward, or the token lookup of a new forward that entered below the
+            # attached module. Only the first layer can tell: it does not run again within one forward.
+            # Every one is counted. Until the first layer runs, the stored embedding stays for the layers
+            # that gradient checkpointing runs again.
             self._pending = (output, self._pending[1] + 1)
-        elif self._pending[0] is None:
-            # The layers are done. This is the next forward's token lookup, or one more of this forward
-            # (a multi-token prediction head). The first layer tells these apart too: until it runs, the
-            # stored embedding stays for the layers that gradient checkpointing runs again.
-            self._pending = (output, 1)
 
     def _store(self, output: torch.Tensor) -> None:
-        self._last_runs = self._first_runs = 0
+        self._first_runs = 0
         self._pending = (None, 0)
         # Half-precision embeddings are normalized in FP32; FP32 and FP64 keep their own width.
         u = output.detach().to(torch.promote_types(output.dtype, torch.float32))
@@ -314,14 +311,17 @@ class EmbeddingSkip(torch.nn.Module):
         lookup, lookups = self._pending
         self._pending = (None, 0)
         if index == 0:
-            # The first layer has run its full count on the stored embedding and is entered again
-            # before the last layer finished: the stored embedding is the previous prompt's.
+            # The first layer has run its full count on the stored embedding and is entered again after
+            # a lookup: the stored embedding is the previous prompt's. With two lookups, one is not this
+            # forward's token embedding: it is what the last forward looked up after its layers, a lookup
+            # outside any forward, or a second table read before the first layer. Which one is a guess.
             if lookup is not None and self._first_runs >= self.plan.invocations[0]:
                 if lookups > 1:
                     self.reset()
-                    raise Refused("the last forward did not finish, and this one looked up "
-                                  f"{lookups} embeddings before its first layer, so the token "
-                                  "embedding cannot be told apart; call reset() after a failed forward")
+                    raise Refused(f"{lookups} embeddings were looked up between the last forward's layers "
+                                  "and this one's first layer, so the token embedding cannot be told "
+                                  "apart; call the model that was attached, or reset() before a call "
+                                  "that enters below it")
                 self._store(lookup)
             self._first_runs += 1
         if args and isinstance(args[0], torch.Tensor):
@@ -447,10 +447,10 @@ def attach(model: torch.nn.Module, *, layers: str | None = None, embedding: str 
                    embedding_scale=embedding_scale)
     esc = EmbeddingSkip(plan, layers=path, embedding=embedding, eps=eps).to(weight.device)
     esc._handles = [model.register_forward_pre_hook(esc._reset, with_kwargs=True),
+                    model.register_forward_hook(esc._finish, always_call=True),
                     table.register_forward_hook(esc._capture)]
     esc._handles += [module.register_forward_pre_hook(functools.partial(esc._before_layer, index), with_kwargs=True)
                      for index, module in enumerate(modules)]
-    esc._handles.append(modules[-1].register_forward_hook(esc._finish))
     return esc
 
 

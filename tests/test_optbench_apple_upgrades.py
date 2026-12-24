@@ -14,6 +14,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import optbench_apple as v5  # noqa: E402
 import optbench_apple_compare as cmp  # noqa: E402
@@ -23,6 +25,25 @@ import token_accounting as ta  # noqa: E402
 
 TASKS = v5.load_tasks_apple()
 TASK = TASKS[0]
+
+
+@pytest.mark.parametrize(("bad", "reason"), [
+    (b"[]", "expected a JSON object"),
+    (b"\xff", "invalid UTF-8"),
+    (b"[1", "not valid JSON"),
+])
+def test_public_apple_jsonl_names_the_file_and_physical_line(tmp_path, bad, reason):
+    path = tmp_path / "public_benchmark.jsonl"
+    path.write_bytes(b"\n" + bad + b"\n")
+    with pytest.raises(ValueError, match=rf"public_benchmark\.jsonl:2: .*{reason}"):
+        ev.load_public_tasks(path)
+
+
+def test_public_apple_jsonl_accepts_a_pinned_row_after_a_blank_line(tmp_path):
+    path = tmp_path / "public_benchmark.jsonl"
+    path.write_text("\n" + json.dumps(TASK.to_public_row(), ensure_ascii=False) + "\n", encoding="utf-8")
+    assert ev.load_public_tasks(path) == [TASK]
+
 
 PASS = {"verdict": "pass", "reason": "ok", "speedup": 2.0,
         "max_abs_err": 0.0, "cand_median_s": 1.0, "ref_median_s": 2.0}
@@ -76,6 +97,18 @@ def test_completion_cap_never_raises_budget():
                      lambda s, t: dict(PASS),
                      max_tokens=128, completion_cap=1024)
     assert seen == [128]
+
+
+def test_a_parity_pass_below_the_speed_floor_retries_and_keeps_the_trace():
+    verdicts = iter([{**PASS, "speedup": TASK.min_speedup / 2}, PASS])
+    row = ev.run_task_eval(
+        TASK, _chat([LOSE_BODY, WIN_BODY], []), lambda *_: next(verdicts),
+        turns=2, include_trace=True,
+    )
+    assert row["solved"] and row["turns"] == 2
+    first, second = row["trace"]["turns_detail"]
+    assert first["verdict"] == "fail" and "speedup" in first["reason"]
+    assert second["verdict"] == "pass"
 
 
 def test_cap_applies_every_turn():
@@ -374,7 +407,7 @@ def test_eval_main_refuses_trace_alias_before_charging_a_request(tmp_path, monke
         ev.main(["--source", "export", "--endpoint", "http://e", "--model", "m",
                  "--out", str(out), "--trace-out", str(trace)])
     assert err.value.code == 2
-    assert "same file" in capsys.readouterr().err
+    assert "must be distinct" in capsys.readouterr().err
     assert not seen and out.read_text() == "previous rows\n"
 
 
@@ -432,6 +465,31 @@ def test_eval_trace_flush_failure_does_not_publish_any_new_artifact(tmp_path, mo
                  "--out", str(out), "--trace-out", str(trace)])
     assert {path: path.read_text() for path in old} == old
     assert set(tmp_path.iterdir()) == set(old)
+@pytest.mark.parametrize("alias_kind", ["receipt", "summary", "symlink", "hardlink"])
+def test_eval_refuses_aliased_outputs_before_spending_tokens(tmp_path, monkeypatch, alias_kind):
+    seen = []
+    _patch_eval_main(monkeypatch, seen)
+    out = tmp_path / "out.jsonl"
+    out.write_text("keep receipt\n")
+    trace = tmp_path / "trace.jsonl"
+    if alias_kind == "receipt":
+        trace = out
+    elif alias_kind == "summary":
+        trace = out.with_suffix(".summary.json")
+        trace.write_text("keep summary\n")
+    elif alias_kind == "symlink":
+        trace.symlink_to(out)
+    else:
+        trace.hardlink_to(out)
+
+    prior_trace = trace.read_text()
+    with pytest.raises(SystemExit) as exc:
+        ev.main(["--source", "export", "--endpoint", "http://e",
+                 "--model", "m", "--out", str(out), "--trace-out", str(trace)])
+    assert exc.value.code == 2
+    assert seen == []
+    assert out.read_text() == "keep receipt\n"
+    assert trace.read_text() == prior_trace
 
 
 def test_eval_main_explicit_max_tokens_wins(tmp_path, monkeypatch):
@@ -469,7 +527,6 @@ def test_harvest_main_rejects_duplicate_basename_runs(tmp_path):
     pa.write_text(json.dumps(_trace_row("oa-pub-040", "a", True)) + "\n")
     pb.write_text(json.dumps(_trace_row("oa-pub-040", "b", False,
                                         body=LOSE_BODY, verdict="fail")) + "\n")
-    import pytest
     with pytest.raises(SystemExit, match="run names must be unique"):
         hv.main(["--traces", str(pa), str(pb),
                  "--out", str(tmp_path / "gen8.jsonl")])

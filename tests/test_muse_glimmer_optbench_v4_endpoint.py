@@ -203,6 +203,14 @@ def test_v4_late_failure_preserves_the_prior_receipt_and_summary(shootout, monke
     assert out.read_text() == "last good rows\n"
     assert summary.read_text() == "last good summary\n"
     assert set(out.parent.iterdir()) == {out, summary}
+@pytest.mark.parametrize(("flag", "value"), [("--turns", "0"), ("--tasks", "-1")])
+def test_shootout_rejects_invalid_run_sizes_before_contacting_the_endpoint(shootout, flag, value):
+    run, out = shootout
+    with pytest.raises(SystemExit) as exc:
+        run(flag, value)
+    assert exc.value.code == 2
+    assert not _Handler.props_queries and not _Handler.requests
+    assert not out.exists()
 
 
 def test_server_default_still_runs_without_advertised_capabilities(shootout, capsys):

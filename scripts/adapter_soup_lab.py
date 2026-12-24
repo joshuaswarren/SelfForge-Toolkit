@@ -191,10 +191,16 @@ def _normalize_weights(weights: Sequence[float], n: int) -> list[float]:
     # model by its truthiness
     if any(isinstance(w, bool) for w in weights):
         raise ValueError(f"Weights must be numbers, not bools, got {weights!r}")
+    if any(isinstance(w, bool) for w in weights):
+        raise ValueError(f"Weights must be numbers, not bools, got {weights!r}")
     vals = [float(w) for w in weights]
     if any(not math.isfinite(w) or w < 0.0 for w in vals):
         raise ValueError(f"Weights must be finite and >= 0, got {weights!r}")
     total = sum(vals)
+    if not math.isfinite(total):
+        peak = max(vals)
+        vals = [w / peak for w in vals]
+        total = sum(vals)
     if total <= 0.0:
         raise ValueError("Sum of weights must be > 0")
     return [w / total for w in vals]
@@ -414,6 +420,9 @@ def merge_ties(
     if base_sd is not None:
         _validate_same_schema([base_sd, state_dicts[0]])
     ws = _normalize_weights(weights, len(state_dicts))
+    scale = float(scale)
+    if not math.isfinite(scale):
+        raise ValueError("scale must be finite")
 
     out: dict[str, torch.Tensor] = {}
     agree_rates: list[float] = []
@@ -450,10 +459,8 @@ def merge_ties(
             total_nz += float(nz.sum().item())
 
         active = den > 0
-        # Unelected coordinates have zero numerator. Protect only a zero
-        # denominator, so a small positive weight still normalizes normally.
-        merged_delta = num / torch.where(active, den, torch.ones_like(den))
-        out[k] = (base + float(scale) * merged_delta).to(dtype=t_anchor.dtype)
+        merged_delta = num / den.masked_fill(~active, 1.0)
+        out[k] = (base + scale * merged_delta).to(dtype=t_anchor.dtype)
         merged_keys += 1
         if total_nz > 0:
             agree_rates.append(agreed / total_nz)
@@ -463,7 +470,7 @@ def merge_ties(
         "method": "ties",
         "density": float(density),
         "weights": ws,
-        "scale": float(scale),
+        "scale": scale,
         "merged_keys": merged_keys,
         "mean_sign_agreement": round(sum(agree_rates) / len(agree_rates), 4) if agree_rates else 1.0,
         "mean_active_fraction": round(sum(nonzero_rates) / len(nonzero_rates), 4) if nonzero_rates else 0.0,
@@ -1224,13 +1231,20 @@ def build_soup_candidate(
     PEFT ``(lora_A, lora_B)``.
     """
     p = dict(spec.params)
+
+    def number(key: str, default: float) -> float:
+        value = p.get(key, default)
+        if isinstance(value, bool):
+            raise ValueError(f"{spec.name}: {key} must be a number, not a boolean")
+        return float(value)
+
     raw_layers = p.get("layer_indices")
     layer_scope = frozenset(raw_layers) if raw_layers is not None else None
     lora_mode = is_lora_state_dict(sft_sd)
+    w_sft = number("w_sft", 0.80)
 
     # Exact rank-concat fast path for 2-way linear LoRA when requested explicitly
     if lora_mode and spec.method == "concat_lora" and not extra_rl_sds:
-        w_sft = float(p.get("w_sft", 0.80))
         sd_out = concat_lora_soup(sft_sd, rl_sd, w_sft=w_sft)
         return sd_out, {"name": spec.name, "method": "concat_lora", "w_sft": w_sft, "lora_mode": True}
 
@@ -1247,7 +1261,6 @@ def build_soup_candidate(
         out_rank = 0
 
     all_sds = [work_sft, work_rl, *work_extras]
-    w_sft = float(p.get("w_sft", 0.80))
     n_rl = 1 + len(work_extras)
     weights = [w_sft] + [(1.0 - w_sft) / n_rl] * n_rl
 
@@ -1255,21 +1268,21 @@ def build_soup_candidate(
         merged, info = merge_linear(all_sds, weights, layer_indices=layer_scope)
     elif spec.method == "ties":
         ties_base = None if lora_mode else work_sft
-        ties_scale = float(p.get("scale", 1.0 if lora_mode else (1.0 - w_sft)))
+        ties_scale = number("scale", 1.0 if lora_mode else (1.0 - w_sft))
         merged, info = merge_ties(
             all_sds, weights,
-            density=float(p.get("density", 0.35)),
+            density=number("density", 0.35),
             base_sd=ties_base,
             layer_indices=layer_scope,
             scale=ties_scale,
         )
     elif spec.method == "dare_ties":
         dare_base = None if lora_mode else work_sft
-        dare_scale = float(p.get("scale", 1.0 if lora_mode else (1.0 - w_sft)))
+        dare_scale = number("scale", 1.0 if lora_mode else (1.0 - w_sft))
         merged, info = merge_dare_ties(
             all_sds, weights,
-            drop_rate=float(p.get("drop_rate", 0.50)),
-            density=float(p.get("density", 0.40)),
+            drop_rate=number("drop_rate", 0.50),
+            density=number("density", 0.40),
             base_sd=dare_base,
             layer_indices=layer_scope,
             seed=int(p.get("seed", 42)),
@@ -1285,12 +1298,12 @@ def build_soup_candidate(
         )
     elif spec.method == "breadcrumbs_ties":
         bties_base = None if lora_mode else work_sft
-        bties_scale = float(p.get("scale", 1.0 if lora_mode else (1.0 - w_sft)))
+        bties_scale = number("scale", 1.0 if lora_mode else (1.0 - w_sft))
         merged, info = merge_breadcrumbs_ties(
             all_sds, weights,
-            density=float(p.get("density", 0.35)),
-            beta=float(p.get("beta", 0.20)),
-            gamma=float(p.get("gamma", 0.02)),
+            density=number("density", 0.35),
+            beta=number("beta", 0.20),
+            gamma=number("gamma", 0.02),
             base_sd=bties_base,
             layer_indices=layer_scope,
             scale=bties_scale,

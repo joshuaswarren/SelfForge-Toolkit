@@ -303,6 +303,11 @@ def run_task_eval(
         any_est = any_est or sample.estimated
         src = extract_candidate_source(body)
         verdict = dict(verify_fn(src, task))
+        speedup = verdict.get("speedup")
+        if (verdict.get("verdict") == "pass" and speedup is not None
+                and speedup < task.min_speedup):
+            verdict["verdict"] = "fail"
+            verdict["reason"] = f"speedup {speedup:.3f}x < required {task.min_speedup}x"
         if verdict.get("verdict") == "pass":
             break
         if turn + 1 < turns:
@@ -311,16 +316,6 @@ def run_task_eval(
                 {"role": "user", "content": feedback_msg_v5(verdict)},
             ]
     wall_s = time.monotonic() - t0
-    speedup = verdict.get("speedup")
-    # A parity pass below the floor is not solved — emit verdict='fail' so
-    # solved and verdict never disagree on the receipt row (the trace
-    # harvester raises on conflicting rows).
-    if (verdict.get("verdict") == "pass" and speedup is not None
-            and speedup < task.min_speedup):
-        verdict["verdict"] = "fail"
-        verdict["reason"] = (verdict.get("reason")
-                             or f"speedup {speedup:.3f}x < required "
-                             f"{task.min_speedup}x")
     solved = verdict.get("verdict") == "pass"
     row: dict[str, Any] = {
         "dataset": DATASET_ID,
@@ -333,7 +328,7 @@ def run_task_eval(
         "verdict": verdict.get("verdict"),
         "solved": solved,
         "reason": verdict.get("reason"),
-        "speedup": speedup,
+        "speedup": verdict.get("speedup"),
         "max_abs_err": verdict.get("max_abs_err"),
         "cand_median_s": verdict.get("cand_median_s"),
         "ref_median_s": verdict.get("ref_median_s"),

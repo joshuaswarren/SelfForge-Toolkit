@@ -170,13 +170,15 @@ def test_lora_mode_all_keeps_the_original_targets_and_rank(calls, tmp_path):
     assert (peft["r"], peft["lora_alpha"]) == (16, 16)
 
 
-def test_lora_mode_attention_refuses_rank_drift(tmp_path):
+def test_lora_mode_attention_refuses_rank_drift(tmp_path, capsys):
     """The attention mode IS the rank-32 recipe; an explicit different rank
     or alpha fails before any corpus or model work."""
     for extra in (["--lora-r", "16"], ["--lora-alpha", "32"],
                   ["--lora-r", "16", "--lora-alpha", "32"]):
-        with pytest.raises(ValueError, match="rank-32"):
+        with pytest.raises(SystemExit) as stop:
             run(tmp_path, ROWS, "--lora-mode", "attention", *extra)
+        assert stop.value.code == 2
+        assert "rank-32" in capsys.readouterr().err
 
 
 def test_lora_mode_attention_accepts_the_recipe_rank(calls, tmp_path):
@@ -195,6 +197,70 @@ def test_lora_mode_all_still_takes_a_custom_rank(calls, tmp_path):
 def test_lora_mode_rejects_unknown_modes():
     with pytest.raises(ValueError):
         t.lora_target_modules("experts")
+
+
+# ---- bad input stops the run before the cache is hashed and the model loads ----
+@pytest.fixture
+def no_hashing(monkeypatch):
+    def hashed(*_):
+        raise AssertionError("the cache was read first")
+    monkeypatch.setattr(t, "cache_is_current", hashed)
+
+
+@pytest.mark.parametrize("flag, value", [
+    ("--epochs", "0"), ("--epochs", "-1"), ("--epochs", "nan"),
+    ("--lr", "0"), ("--lr", "-1"), ("--lr", "nan"), ("--lr", "inf"),
+    ("--max-steps", "0"), ("--max-steps", "-5"), ("--seq-len", "0"),
+    ("--lora-r", "0"), ("--lora-alpha", "-1"),
+])
+def test_a_number_that_trains_nothing_is_refused(calls, no_hashing, tmp_path,
+                                                 capsys, flag, value):
+    with pytest.raises(SystemExit) as stop:
+        run(tmp_path, ROWS, flag, value)
+    assert stop.value.code == 2 and calls == []
+    assert flag in capsys.readouterr().err
+
+
+def test_no_step_limit_can_be_said_out_loud(calls, tmp_path):
+    assert run(tmp_path, ROWS, "--max-steps", "-1") == 0
+
+
+def test_an_out_that_is_a_file_is_refused(calls, no_hashing, tmp_path, capsys):
+    (tmp_path / "run").write_text("")
+    with pytest.raises(SystemExit) as stop:
+        run(tmp_path, ROWS)
+    assert stop.value.code == 2 and "--out" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("row", [
+    None, [1], "text", {"messages": None}, {"messages": "hello"},
+    {"messages": [USER], "chosen": None}, {"prompt": "a", "response": None},
+    {"messages": [USER, {"role": "assistant", "content": None}]},
+    {"messages": [USER, {"content": "no role"}]}, {"text": "[1]"},
+])
+def test_a_malformed_row_is_named_before_the_load(calls, no_hashing, tmp_path,
+                                                  capsys, row):
+    assert run(tmp_path, [ROWS[0], row]) == 1 and calls == []
+    assert "row 2 is malformed" in capsys.readouterr().out
+
+
+def test_a_tool_call_needs_no_content_and_content_can_be_parts():
+    call = {"role": "assistant", "content": None, "tool_calls": [{"id": "1"}]}
+    parts = {"role": "user", "content": [{"type": "text", "text": "a"}]}
+    assert t.count_conversations([{"messages": [parts, call]}, *ROWS]) == 5
+
+
+def test_a_line_that_is_not_json_is_named(calls, no_hashing, tmp_path, capsys):
+    corpus = tmp_path / "broken.jsonl"
+    for data in (b'{"prompt": "a", "response": "b"}\n\n{oops\n', b"\xff\n"):
+        corpus.write_bytes(data)
+        assert t.main(["--corpus", str(corpus), "--out", str(tmp_path)]) == 1
+        assert calls == [] and "broken.jsonl" in (said := capsys.readouterr().out)
+        assert "line 3" in said or data[0] == 0xff
+
+
+def test_rows_without_a_conversation_stop_the_run(calls, no_hashing, tmp_path):
+    assert run(tmp_path, [ROWS[3], ROWS[4]]) == 1 and calls == []
 
 
 # ---- the cache check before the load (WB #338) ----
@@ -249,6 +315,17 @@ def test_the_hub_cache_is_checked_at_the_revision_main_names(calls, release,
     assert run(tmp_path, ROWS) == 1 and calls == []
     (main / "main").write_text("newer")
     assert run(tmp_path, ROWS) == 0
+
+
+@pytest.mark.parametrize("flags", [[], ["--skip-cache-check"]])
+@pytest.mark.parametrize("shards, said", [((), "00001-of-00002.gguf, "),
+                                          ((NEW1,), "have Qwen4-35B-A3B-UD-Q4_K_XL-00002-of")])
+def test_a_local_dir_without_every_shard_is_refused(calls, release, tmp_path,
+                                                    capsys, shards, said, flags):
+    (tmp_path / "models").mkdir()
+    model = str(put(tmp_path / "models", *shards))
+    assert run(tmp_path, ROWS, "--model", model, *flags) == 1 and calls == []
+    assert said in capsys.readouterr().out
 
 
 def test_the_cache_check_can_be_skipped(calls, release, tmp_path):

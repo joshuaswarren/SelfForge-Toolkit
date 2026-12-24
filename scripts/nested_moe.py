@@ -297,16 +297,23 @@ def calibration_masks(input_ids: torch.Tensor, response: torch.Tensor, end_ids: 
     the ids of ``</think>`` and of the end-of-turn tokens (the paper: ``<|im_end|>`` and ``<|endoftext|>``). The
     paper samples endings on the same grid.
     """
-    valid = torch.ones_like(input_ids, dtype=torch.bool) if attention_mask is None else attention_mask.bool()
-    ends = torch.tensor(sorted(end_ids), dtype=torch.long, device=input_ids.device)
     # A mask of another shape would broadcast: a [B, 1] response marks every token of the row. A stride below 1
     # samples a grid nobody asked for, and without end ids no position is an ending, so the floor measures nothing.
     if type(stride) is not int or stride < 1:
         raise ValueError(f"stride must be a whole number of at least 1, got {stride!r}")
-    if input_ids.ndim != 2 or response.shape != input_ids.shape or valid.shape != input_ids.shape:
+    if (input_ids.ndim != 2 or response.shape != input_ids.shape
+            or (attention_mask is not None and attention_mask.shape != input_ids.shape)):
         raise ValueError("input_ids, response and attention_mask must share one [B, S] shape")
-    if not ends.numel():
+    for name, mask in (("response", response), ("attention_mask", attention_mask)):
+        if mask is not None and mask.dtype != torch.bool and not ((mask == 0) | (mask == 1)).all():
+            raise ValueError(f"{name} must contain only 0 and 1")
+    end_ids = tuple(end_ids)
+    if not end_ids:
         raise ValueError("end_ids is empty: give the ids of </think> and of the end-of-turn tokens")
+    if any(type(token) is not int or not 0 <= token <= torch.iinfo(torch.long).max for token in end_ids):
+        raise ValueError("end_ids must contain non-negative integer token IDs in the int64 range")
+    ends = torch.tensor(sorted(end_ids), dtype=torch.long, device=input_ids.device)
+    valid = torch.ones_like(input_ids, dtype=torch.bool) if attention_mask is None else attention_mask.bool()
     sampled = valid & ((valid.cumsum(-1) - 1) % stride == 0)
     ending = torch.zeros_like(valid)
     ending[:, :-1] = torch.isin(input_ids[:, 1:], ends) & valid[:, 1:]

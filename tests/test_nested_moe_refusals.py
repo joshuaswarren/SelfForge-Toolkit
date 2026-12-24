@@ -68,6 +68,27 @@ def test_calibration_masks_refuses_mismatched_shapes():
         nm.calibration_masks(ids, response, [4])
 
 
+@pytest.mark.parametrize("bad", [True, -1, 2.9, 1 << 63])
+def test_calibration_refuses_unrepresentable_or_noninteger_end_ids(bad):
+    ids = torch.tensor([[1, 2, 3]])
+    with pytest.raises(ValueError, match="end_ids must contain non-negative integer token IDs"):
+        nm.calibration_masks(ids, torch.ones_like(ids), [bad])
+
+
+@pytest.mark.parametrize("bad", [float("nan"), -1, 2])
+@pytest.mark.parametrize("which", ["response", "attention_mask"])
+def test_calibration_refuses_nonbinary_masks(bad, which):
+    ids = torch.tensor([[1, 2, 3]])
+    masks = {"response": torch.ones_like(ids), "attention_mask": torch.ones_like(ids)}
+    masks[which] = torch.tensor([[1, bad, 1]])
+    with pytest.raises(ValueError, match=rf"{which} must contain only 0 and 1"):
+        nm.calibration_masks(ids, end_ids=[3], **masks)
+    sampled, response, ending = nm.calibration_masks(ids, torch.ones_like(ids),
+                                                     [3], attention_mask=torch.ones_like(ids), stride=1)
+    assert sampled.tolist() == response.tolist() == [[True, True, True]]
+    assert ending.tolist() == [[False, True, False]]
+
+
 def test_from_json_refuses_another_models_size():
     model = tiny(FAMILIES[0])
     order = nm.order_model(model, [batch(), batch(3)], (E, 4))

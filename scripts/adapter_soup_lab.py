@@ -427,7 +427,12 @@ def merge_ties(
             continue
 
         base = base_sd[k].to(torch.float64) if base_sd is not None else torch.zeros_like(t_anchor, dtype=torch.float64)
-        trimmed = [_trim_tensor(sd[k].to(torch.float64) - base, density) for sd in state_dicts]
+        trimmed = []
+        for sd in state_dicts:
+            delta = sd[k].to(torch.float64) - base
+            if not torch.isfinite(delta).all():
+                raise ValueError(f"TIES tensor {k!r}: the task vector is not finite")
+            trimmed.append(_trim_tensor(delta, density))
 
         # Elect sign by weighted total mass (tie-break toward anchor sign)
         mass = torch.zeros_like(base)
@@ -453,11 +458,15 @@ def merge_ties(
         # Unelected coordinates have zero numerator. Protect only a zero
         # denominator, so a small positive weight still normalizes normally.
         merged_delta = num / torch.where(active, den, torch.ones_like(den))
-        out[k] = (base + float(scale) * merged_delta).to(dtype=t_anchor.dtype)
+        merged = (base + float(scale) * merged_delta).to(dtype=t_anchor.dtype)
+        if not torch.isfinite(merged).all():
+            raise ValueError(f"TIES tensor {k!r}: the merged result is not finite in {t_anchor.dtype}")
+        out[k] = merged
         merged_keys += 1
         if total_nz > 0:
             agree_rates.append(agreed / total_nz)
-        nonzero_rates.append(float(active.float().mean().item()))
+        if active.numel():
+            nonzero_rates.append(float(active.float().mean().item()))
 
     return out, {
         "method": "ties",

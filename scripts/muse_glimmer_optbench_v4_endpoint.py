@@ -164,6 +164,9 @@ def main() -> int:
             t0 = time.monotonic()
             messages = [{"role": "user", "content": task_prompt(task)}]
             verdict = {"verdict": "fail", "reason": "no_turn"}
+            speedup = None
+            solved = False
+            best_pass = None
             src = ""
             p_toks = c_toks = r_toks = tot_toks = 0
             gen_s_total = 0.0
@@ -181,15 +184,29 @@ def main() -> int:
                 any_est = any_est or sample.estimated
                 src = extract(body)
                 verdict = verify_kernel(src, task, device=args.device, min_speedup=MIN_SPEEDUP)
-                if verdict["verdict"] == "pass":
+                speedup = verdict.get("speedup")
+                if type(speedup) not in (int, float) or not 0 <= speedup <= sys.float_info.max:
+                    speedup = None
+                parity_pass = verdict["verdict"] == "pass"
+                if parity_pass and (best_pass is None or
+                                    (speedup is not None and (best_pass[1] is None or speedup > best_pass[1]))):
+                    best_pass = (verdict, speedup)
+                solved = parity_pass and speedup is not None and speedup >= MIN_SPEEDUP
+                if solved:
                     break
                 if turn + 1 < args.turns:
+                    feedback = (
+                        f"Parity passed, but the required {MIN_SPEEDUP:g}x speedup was not demonstrated. "
+                        "Optimize the kernel without changing its results."
+                        if parity_pass else feedback_msg(verdict)
+                    )
                     messages += [
                         {"role": "assistant", "content": body},
-                        {"role": "user", "content": feedback_msg(verdict)},
+                        {"role": "user", "content": feedback},
                     ]
+            if best_pass is not None:
+                verdict, speedup = best_pass
             wall_s = time.monotonic() - t0
-            solved = verdict["verdict"] == "pass" and (verdict.get("speedup") or 0) >= MIN_SPEEDUP
             token_records.append(ta.TaskTokenRecord(
                 task_id=task.task_id,
                 solved=solved,
@@ -217,7 +234,7 @@ def main() -> int:
                 "reasoning_tokens": r_toks,
                 "total_tokens": tot_toks,
                 "tokens_estimated": any_est,
-                "speedup": verdict.get("speedup"),
+                "speedup": speedup,
                 "min_speedup": MIN_SPEEDUP,
             }
             out.write(json.dumps(row) + "\n")

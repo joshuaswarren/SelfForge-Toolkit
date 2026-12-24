@@ -352,6 +352,16 @@ def test_one_rollout_without_a_trained_token_is_refused():
         qwen.grpo_loss(CFG, "compression", *batch)
 
 
+def test_finite_step_counts_cannot_overflow_the_loss_normalizer():
+    batch = _batch(6)
+    counts = torch.tensor([2e38, 2e38, 2e38], dtype=torch.float64)
+    assert torch.isfinite(counts.sum())
+    assert not torch.isfinite(counts.sum(dtype=torch.float32))
+    with pytest.raises(ValueError, match="step_tokens total must be finite in float32"):
+        qwen.grpo_loss(CFG, "compression", *batch, step_tokens=counts)
+    assert batch[0].grad is None
+
+
 def test_nan_counts_and_a_nan_clip_are_refused():
     batch = _batch(6, seed=4)
     tools = batch[4].float()

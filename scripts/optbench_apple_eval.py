@@ -64,16 +64,25 @@ PARQUET_GLOB = "data/*.parquet"
 # Task loading (HF dataset or local export) with pinned-manifest cross-check
 # ---------------------------------------------------------------------------
 
+def _public_input_meta(row: Mapping[str, Any]) -> dict[str, Any]:
+    """An object in JSONL or a JSON-encoded object in parquet, never a coerced list or scalar."""
+    meta = row.get("input_meta", {})
+    if isinstance(meta, str):
+        try:
+            meta = json.loads(meta)
+        except json.JSONDecodeError as exc:
+            raise ValueError("input_meta must be an object or a JSON-encoded object") from exc
+    if not isinstance(meta, dict):
+        raise ValueError("input_meta must be an object")
+    return meta
+
+
 def task_from_public_row(row: Mapping[str, Any]) -> v5.TaskApple:
     """Rebuild a ``TaskV5`` from one public_benchmark row (JSONL or parquet)."""
     shapes = json.loads(row.get("shapes_json") or "null")
     if not isinstance(shapes, list):
         raise ValueError(f"{row.get('task_id')!r}: shapes_json is not a JSON list")
-    input_meta = row.get("input_meta") or {}
-    if isinstance(input_meta, str):
-        input_meta = json.loads(input_meta)  # parquet stores it as a JSON string
-    if not isinstance(input_meta, dict):
-        raise ValueError(f"{row.get('task_id')!r}: input_meta is not an object")
+    input_meta = _public_input_meta(row)
     return v5.TaskApple(
         task_id=str(row["task_id"]),
         tier=str(row["tier"]),
@@ -97,11 +106,7 @@ def task_from_public_row(row: Mapping[str, Any]) -> v5.TaskApple:
 def _normalized_public_row(row: Mapping[str, Any]) -> dict[str, Any]:
     """Canonical dict shape matching ``TaskV5.to_public_row()`` output."""
     out = dict(row)
-    out["input_meta"] = (
-        json.loads(out["input_meta"])
-        if isinstance(out.get("input_meta"), str)
-        else dict(out.get("input_meta") or {})
-    )
+    out["input_meta"] = _public_input_meta(row)
     return out
 
 
@@ -119,7 +124,10 @@ def load_tasks_from_rows(rows: Iterable[Mapping[str, Any]]) -> list[v5.TaskApple
     for idx, row in enumerate(rows, 1):
         if not isinstance(row, Mapping):
             raise ValueError(f"row {idx}: expected an object")
-        got = _normalized_public_row(row)
+        try:
+            got = _normalized_public_row(row)
+        except ValueError as exc:
+            raise ValueError(f"row {idx} ({row.get('task_id')!r}): {exc}") from exc
         issues = hf_export.validate_task_row(got)
         if issues:
             raise ValueError(f"row {idx} ({row.get('task_id')!r}): "

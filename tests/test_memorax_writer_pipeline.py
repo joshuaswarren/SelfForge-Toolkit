@@ -49,6 +49,16 @@ def test_sft_accepts_grounded_write_and_abstention():
     assert pairs[1]["completion"] == sft.ABSTENTION
 
 
+def test_sft_refuses_a_blank_current_turn_under_the_writer_whitespace_rule():
+    pairs, stats = sft.build_pairs([
+        {"id": "blank", "current_turn": " \ufeff\u202f ", "memories": []},
+        {"id": "valid", "current_turn": TURN, "memories": [_mem()]},
+    ])
+    assert [pair["id"] for pair in pairs] == ["valid"]
+    assert stats["reject_reasons"]["blank"] == ["current_turn must be a non-empty string"]
+    assert stats["accepted"] == stats["rejected"] == 1 and stats["abstentions"] == 0
+
+
 def test_sft_rejects_ungrounded_and_noncontract_writes():
     bad_quotes = sft.build_pairs([
         {"current_turn": TURN, "memories": [_mem(quote="fabricated")]}

@@ -186,6 +186,44 @@ def test_low_floor_refuses_unverified_or_unsupported_effort(shootout, monkeypatc
     assert _Handler.requests == [] and not out.parent.exists()
 
 
+@pytest.mark.parametrize(("first_speedup", "turns"), [(1.05, 2), (1.1, 1), (None, 2), (float("inf"), 2)])
+def test_v4_retries_a_parity_pass_without_a_verified_speed_win(shootout, monkeypatch, first_speedup, turns):
+    run, out = shootout
+    verdicts = iter(({"verdict": "pass", "speedup": first_speedup}, {"verdict": "pass", "speedup": 2.0}))
+    monkeypatch.setattr(sys.modules["kernel_verifier"], "verify_kernel", lambda *a, **kw: next(verdicts))
+    assert run() == 0
+    assert len(_Handler.requests) == turns
+    row = json.loads(out.read_text())
+    assert row["turns_used"] == turns
+    assert row["solved"] is True
+    if turns == 2:
+        assert "required 1.1x speedup" in _Handler.requests[-1]["messages"][-1]["content"]
+
+
+def test_v4_keeps_parity_evidence_when_a_later_attempt_regresses(shootout, monkeypatch):
+    run, out = shootout
+    verdicts = iter(({"verdict": "pass", "speedup": 1.05},
+                     {"verdict": "fail", "reason": "parity regression", "speedup": 2.0}))
+    monkeypatch.setattr(sys.modules["kernel_verifier"], "verify_kernel", lambda *a, **kw: next(verdicts))
+    assert run() == 0
+    row = json.loads(out.read_text())
+    assert row["turns_used"] == 2 and row["completion_tokens"] == 8
+    assert row["verdict"] == "pass" and row["speedup"] == 1.05 and row["solved"] is False
+
+
+@pytest.mark.parametrize(("reported", "saved"), [(1.05, 1.05), (float("inf"), None), ("2.0", None)])
+def test_v4_does_not_report_unverified_or_insufficient_speed_as_solved(shootout, monkeypatch, reported, saved):
+    run, out = shootout
+    monkeypatch.setattr(sys.modules["kernel_verifier"], "verify_kernel",
+                        lambda *a, **kw: {"verdict": "pass", "speedup": reported})
+    assert run("--turns", "1") == 0
+    assert len(_Handler.requests) == 1
+    row = json.loads(out.read_text())
+    assert row["speedup"] == saved and row["solved"] is False
+    summary = json.loads(out.with_suffix(".summary.json").read_text())
+    assert summary["parity_pass"] == 1 and summary["gpu_wins"] == 0
+
+
 def test_server_default_still_runs_without_advertised_capabilities(shootout, capsys):
     run, out = shootout
     assert run() == 0

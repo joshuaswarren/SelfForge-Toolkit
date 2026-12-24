@@ -190,7 +190,7 @@ def build_pairs(
             prior = seg.get("prior_turns")
             if prior is None:
                 prior = []
-            if not isinstance(turn, str) or not turn.strip():
+            if not isinstance(turn, str) or not js_trim(turn):
                 reasons.append("current_turn must be a non-empty string")
             if not isinstance(memories, list):
                 reasons.append("memories must be a list")

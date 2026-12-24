@@ -957,7 +957,11 @@ def check_file(path: Path, manifest: dict[str, Any] | None, cutoff: float, *, fu
     why_date = ""
     model = is_gguf(path)
     if manifest is not None and model:
-        state, why = tensor_state(path, manifest)
+        try:
+            state, why = tensor_state(path, manifest)
+        except BadInput as exc:
+            return {"verdict": "unknown", "evidence": "content",
+                    "why": f"not a whole GGUF ({exc}); download the file again"}
         if state == "post" and full:
             digest = hash_file(path)
             if digest != manifest["result"]["sha256"]:

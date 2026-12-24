@@ -91,6 +91,29 @@ def test_ties_keeps_the_value_of_a_coordinate_with_one_small_positive_weight():
     assert torch.equal(planner._ties_merge_deltas(deltas, weights, 1.0), deltas[1])
 
 
+def test_empty_ties_coordinates_do_not_poison_activity_receipts():
+    delta = {"empty": torch.empty(0), "one": torch.tensor([1.0])}
+    merged, receipt = lab.merge_ties([delta], [1.0], density=1.0)
+    assert merged["empty"].shape == (0,)
+    assert receipt["mean_active_fraction"] == 1.0
+    json.dumps(receipt, allow_nan=False)
+    _, empty = lab.merge_ties([{"empty": torch.empty(0)}], [1.0])
+    assert empty["mean_active_fraction"] == 0.0
+
+
+@pytest.mark.parametrize("value", [1e308, -1e308])
+def test_ties_refuses_overflow_when_forming_a_task_vector(value):
+    adapter = {"proj": torch.tensor([value], dtype=torch.float64)}
+    base = {"proj": torch.tensor([-value], dtype=torch.float64)}
+    with pytest.raises(ValueError, match=r"proj.*task vector is not finite"):
+        lab.merge_ties([adapter], [1.0], base_sd=base)
+
+
+def test_ties_refuses_output_overflow_after_cast_to_the_anchor_dtype():
+    with pytest.raises(ValueError, match=r"proj.*not finite"):
+        lab.merge_ties([{"proj": torch.tensor([60000.0], dtype=torch.float16)}], [1.0], scale=2.0)
+
+
 def test_dare_ties_is_deterministic_with_seed_and_preserves_anchor():
     sft = _make_fake_moe_sd(1)
     rl = _make_fake_moe_sd(2)

@@ -282,6 +282,9 @@ def grpo_loss(cfg, mode, logp, old_logp, mask, passed, tools, clip=0.2, step_tok
     step = trained if step_tokens is None else torch.as_tensor(step_tokens, device=trained.device)
     if step.shape != trained.shape or not (torch.isfinite(step) & (step >= trained)).all():
         raise ValueError("step_tokens must count each effort's tokens over the whole step")
+    step_total = step.sum(dtype=torch.float32)
+    if not torch.isfinite(step_total):
+        raise ValueError("step_tokens total must be finite in float32")
     advantages, _ = group_advantages(rewards(cfg, mode, passed, counts, tools))
     # A preset from before #331 has no cap. `.get` hands that to effort_weights, which refuses it by name.
     advantages = advantages * effort_weights(step, cfg.get("effort_weight_cap")).unsqueeze(-1)
@@ -297,7 +300,7 @@ def grpo_loss(cfg, mode, logp, old_logp, mask, passed, tools, clip=0.2, step_tok
     clipped = clipped_ratio * adv
     surrogate = torch.minimum(unclipped, clipped)
     # Finite token terms can overflow when summed before dividing by the step's token count.
-    normalized = surrogate.masked_fill(~mask, 0) / step.sum(dtype=surrogate.dtype)
+    normalized = surrogate.masked_fill(~mask, 0) / step_total
     if logp.dtype == torch.float16 and logp.requires_grad:
         # Backward casts the gradient to logp's dtype. Outside the clamp only the
         # unclipped branch carries a derivative (half of it on a minimum tie).

@@ -1268,6 +1268,18 @@ def test_a_directory_that_cannot_be_read_is_not_an_empty_one(files, capsys):
     assert "Permission denied" in said.err and "PASS" not in said.out
 
 
+@pytest.mark.parametrize("full", [False, True])
+def test_corrupt_candidate_does_not_abort_check_of_other_models(files, full):
+    corrupt = files["tmp"] / "cut.blk40.gguf"
+    corrupt.write_bytes(files["old_bytes"][:-64])
+    messages = []
+    assert g.check_cache([corrupt, files["new"]], manifest=files["manifest"], full=full,
+                         log=messages.append) is False
+    assert len(messages) == 2
+    assert messages[0].startswith(f"UNKNOWN  {corrupt}: not a whole GGUF")
+    assert messages[1].startswith(f"PASS  {files['new']}:")
+
+
 def test_an_empty_or_missing_cache_is_not_a_pass(tmp_path):
     (tmp_path / "empty").mkdir()
     (tmp_path / "empty" / "notes.txt").write_text("no model here")

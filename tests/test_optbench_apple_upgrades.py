@@ -14,6 +14,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import optbench_apple as v5  # noqa: E402
 import optbench_apple_compare as cmp  # noqa: E402
@@ -23,6 +25,20 @@ import token_accounting as ta  # noqa: E402
 
 TASKS = v5.load_tasks_apple()
 TASK = TASKS[0]
+
+
+@pytest.mark.parametrize("meta", [False, 0, None, [], "", '"text"', "[]"])
+def test_public_task_cannot_normalize_malformed_metadata_into_the_pin(meta):
+    canonical = next(t.to_public_row() for t in TASKS if not t.to_public_row()["input_meta"])
+    with pytest.raises(ValueError, match=r"row 1.*input_meta must be an object"):
+        ev.load_tasks_from_rows([{**canonical, "input_meta": meta}])
+
+
+def test_public_task_accepts_the_parquet_encoding_of_an_object():
+    canonical = TASK.to_public_row()
+    rebuilt, = ev.load_tasks_from_rows([{**canonical, "input_meta": json.dumps(canonical["input_meta"])}])
+    assert rebuilt.to_public_row() == canonical
+
 
 PASS = {"verdict": "pass", "reason": "ok", "speedup": 2.0,
         "max_abs_err": 0.0, "cand_median_s": 1.0, "ref_median_s": 2.0}

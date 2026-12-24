@@ -339,6 +339,45 @@ def test_plan_refuses_a_glm_loop_config_that_names_no_loop(nested):
 
 # ---- the command line ----------------------------------------------------------------------
 
+def test_diagnose_sums_in_float64_on_the_cpu_only():
+    """Metal has no float64. This stands in for the device: it refuses a float64 tensor made from anything
+    that did not come out of ``.cpu()``."""
+    from torch.overrides import TorchFunctionMode
+
+    from test_esc_skip import examples_for, loss_fn
+
+    class NoFloat64(TorchFunctionMode):
+        def __init__(self):
+            super().__init__()
+            self.on_cpu = []
+
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            kwargs = kwargs or {}
+            if (func is torch.Tensor.double or func is torch.zeros_like and kwargs.get("dtype") is torch.float64) and not any(
+                    args[0] is t for t in self.on_cpu):
+                raise TypeError("Cannot convert a MPS Tensor to float64 dtype")
+            out = func(*args, **kwargs)
+            if func is torch.Tensor.cpu:
+                self.on_cpu.append(out)
+            return out
+
+    model = LoopedLM(streams=2)
+    esc = es.attach(model)
+    want = es.diagnose(model, esc, examples_for(model), loss_fn)
+    with NoFloat64():
+        assert es.diagnose(model, esc, examples_for(model), loss_fn) == want
+
+
+@pytest.mark.parametrize("dtype", ["float23", "int64", "nn"])
+def test_diagnose_refuses_a_dtype_before_it_reads_a_model(dtype, tmp_path, capsys):
+    pytest.importorskip("gen81_train")
+    corpus = tmp_path / "rows.jsonl"
+    corpus.write_text('{"text": "x"}\n')
+    assert es.main(["diagnose", "--model", str(tmp_path / "none"), "--corpus", str(corpus),
+                    "--out", str(tmp_path / "r.json"), "--device", "cpu", "--dtype", dtype]) == es.REFUSE
+    assert "--dtype" in json.loads(capsys.readouterr().out)["refused"]
+
+
 def test_diagnose_passes_the_embedding_path_to_attach(tmp_path, monkeypatch):
     """``attach`` takes ``embedding=``, and a model whose ``get_input_embeddings()`` is not the
     token table needs it. The command had no way to give it."""

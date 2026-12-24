@@ -20,7 +20,7 @@ KL_ANCHOR_HEADER = re.compile(
 
 
 def validate(cfg: dict) -> None:
-    if (cfg["steps"], cfg["examples"], cfg["lr"], cfg["seed"]) != (8, 192, 1.5e-5, 4408):
+    if not isinstance(cfg, dict) or tuple(map(cfg.get, ("steps", "examples", "lr", "seed"))) != (8, 192, 1.5e-5, 4408):
         raise ValueError("route8 requires 8 steps on 192 examples, lr 1.5e-5, seed 4408")
 
 

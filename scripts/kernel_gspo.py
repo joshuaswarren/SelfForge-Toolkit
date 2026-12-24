@@ -45,10 +45,17 @@ class ContaminationFirewall:
         self.seen.update(keys)
 
 
+def validate(cfg):
+    """The ``kernel_gspo`` section of the Gen-7 config."""
+    if not isinstance(cfg, dict):
+        raise ValueError("kernel_gspo must be a mapping")
+    if type(cfg.get("steps")) is not int or not 8 <= cfg["steps"] <= 12:
+        raise ValueError("LoRA GSPO requires 8–12 optimizer steps")
+
+
 def rollout_plan(tasks, heldout, *, steps=10, seed=14189):
     """Preflight before scheduling; each optimizer step sees four bare and four +KB samples."""
-    if type(steps) is not int or not 8 <= steps <= 12:
-        raise ValueError("LoRA GSPO requires 8–12 optimizer steps")
+    validate({"steps": steps})
     if not tasks or not heldout:
         raise ValueError("require both training and held-out tasks")
     firewall = ContaminationFirewall()

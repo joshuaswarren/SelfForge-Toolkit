@@ -80,6 +80,7 @@ CLOSED_SLICE_FLOOR = 5000  # below this a slice is not "Closed 5k+"
 CLOSED_SLICE_STRATA = 4
 NIAH_FLOOR = 4096  # the needle fixture's own length, loopres_recall_gate.NTK_4K_CTX
 OUTLIER_GROWTH_LIMIT = 2.0  # one bit of dynamic range
+MERGE_TOLERANCE = 0.01  # share of a delta that the weight's dtype may round away
 CLOSED_SLICE_MARKER = 205
 HOLDOUT_SEED_BASE = 326_000
 DEFAULT_TARGETS = ("looped.block.mlp.0", "looped.block.mlp.2")
@@ -367,6 +368,7 @@ def load_lora_patch(adapter_dir: Path) -> dict:
 
     payload = load_file(str(adapter_dir / "adapter_model.safetensors"))
     metadata = json.loads((adapter_dir / "wsp_metadata.json").read_text())
+    _check_adapter_config(json.loads((adapter_dir / "adapter_config.json").read_text()), payload)
     return {
         "schema": metadata["schema"],
         "scale": metadata["scale"],
@@ -377,6 +379,32 @@ def load_lora_patch(adapter_dir: Path) -> dict:
         "tensors": {key: value.to(torch.float32) for key, value in payload.items()},
         "targets": _patch_targets({"tensors": payload}),
     }
+
+
+def _check_adapter_config(config: Mapping, payload: Mapping[str, torch.Tensor]) -> None:
+    """PEFT reads ``adapter_config.json``, the gates read the tensors. Refuse a
+    config under which PEFT would run something else than the tensors say."""
+    targets = _patch_targets({"tensors": payload})
+    ranks = {int(value.shape[0]) for key, value in payload.items()
+             if key.endswith("lora_A.weight")}
+    if len(ranks) != 1:
+        raise Refused(f"the adapter's targets have ranks {sorted(ranks)}; the gates and "
+                      "adapter_config.json both assume one")
+    rank = ranks.pop()
+    want = {"peft_type": "LORA", "target_modules": targets, "bias": "none",
+            "r": rank, "lora_alpha": rank}
+    seen = dict(config)
+    if isinstance(seen.get("target_modules"), list):
+        seen["target_modules"] = sorted(seen["target_modules"])
+    wrong = [f"{key} is {seen.get(key)!r}, the gates assume {value!r}"
+             for key, value in want.items() if seen.get(key) != value]
+    wrong += [f"{key} is {config[key]!r}" for key in
+              ("lora_dropout", "use_rslora", "use_dora", "fan_in_fan_out", "rank_pattern",
+               "alpha_pattern", "modules_to_save", "layers_to_transform")
+              if config.get(key)]
+    if wrong:
+        raise Refused("adapter_config.json makes PEFT apply this adapter differently from "
+                      "the patch the gates would score: " + "; ".join(wrong))
 
 
 def apply_lora_patch(model: torch.nn.Module, patch: Mapping) -> list[str]:
@@ -403,9 +431,19 @@ def apply_lora_patch(model: torch.nn.Module, patch: Mapping) -> list[str]:
         if (b.shape[0], a.shape[1]) != linear.weight.shape or b.shape[1] != a.shape[0]:
             raise Refused(f"patch target {name!r} is {b.shape[0]}x{a.shape[1]} but the "
                           f"layer is {'x'.join(map(str, linear.weight.shape))}")
-        delta = (b.to(a.dtype) @ a).to(linear.weight.dtype)
+        exact = b.to(a.dtype) @ a
+        delta = exact.to(linear.weight.dtype)
         if not delta.isfinite().all():
             raise Refused(f"the delta for {name!r} is not finite")
+        # PEFT adds the adapter's output and never merges. The gates merge, so the
+        # weight's own precision must hold the change.
+        weight = linear.weight.detach()
+        landed = ((weight + delta) - weight).to(exact.dtype)
+        lost = float((landed - exact).norm() / exact.norm()) if float(exact.norm()) else 0.0
+        if not lost <= MERGE_TOLERANCE:
+            raise Refused(f"{name!r} is {weight.dtype}: adding the delta to it rounds away "
+                          f"{lost:.1%} of the change, which the shipped adapter keeps. "
+                          "Gate a float32 copy of the model (model.float())")
         deltas.append((linear, delta))
     with torch.no_grad():
         for linear, delta in deltas:
@@ -715,7 +753,9 @@ def weight_outlier_gate(
     """The edit may not raise a named parameter's weight-outlier ratio past
     ``limit`` times its base value. A tensor whose base has no ratio is
     reported as unmeasured (``base: None``) and does not fail; ``measured``
-    counts the tensors the gate did judge. Each row also has the ``[base,
+    counts the tensors the gate did judge and ``unmeasured`` names the rest,
+    which costs the battery its plain ``pass`` (``gate_verdict``). Each row
+    also has ``growth``, the edit's ratio over the base's, and the ``[base,
     edit]`` max and median: a ratio can grow from either one."""
     # a tied weight has two names, and both must be found
     base_params, edit_params = (dict(model.named_parameters(remove_duplicate=False))
@@ -729,10 +769,13 @@ def weight_outlier_gate(
         arms = _max_and_median(base_params[name]), _max_and_median(edit_params[name])
         b, e = (_ratio(*arm) for arm in arms)
         largest, median = zip(*arms)
-        rows[name] = {"base": b, "edit": e, "max": list(largest), "median": list(median),
+        rows[name] = {"base": b, "edit": e,
+                      "growth": None if b is None or e is None else e / b,
+                      "max": list(largest), "median": list(median),
                       "pass": b is None or (e is not None and e <= limit * b)}
     return {"limit": limit, "per_tensor": rows,
             "measured": sum(row["base"] is not None for row in rows.values()),
+            "unmeasured": [name for name, row in rows.items() if row["base"] is None],
             "pass": all(row["pass"] for row in rows.values())}
 
 
@@ -741,14 +784,19 @@ def score_niah_recall(model: torch.nn.Module, *, ctx_len: int = 4096,
     """4-key needle recall through loopres_recall_gate's own fixture, probe
     and scorer (Workbook #71/#239 lineage). Each needle is read at the
     position of its own key, so the key is part of the prompt. The values are
-    shuffled, so a value cannot be worked out from its key."""
+    shuffled, so a value cannot be worked out from its key. ``needle_distance``
+    has the tokens between each needle and its question: the fixture draws the
+    places at random, and a needle may sit a few hundred tokens away."""
     import loopres_recall_gate as lrg
 
     fixture = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(seed), ctx_len=ctx_len,
                                                    shuffle_values=True)
     model.eval()
-    return lrg.probe_lt2_model(
+    score = lrg.probe_lt2_model(
         lambda ids: model.head(model.forward_hidden(ids, n_loops=n_loops)), fixture, seed=seed)
+    return {**score, "needle_distance": {
+        needle.label: asked - needle.position
+        for needle, asked in zip(fixture.needles, fixture.query_positions, strict=True)}}
 
 
 def paired_seed_gate(
@@ -758,7 +806,11 @@ def paired_seed_gate(
 ) -> dict:
     """Paired-seed holdout replication: on every seed the edit must beat its
     size-matched orthogonal placebo on the SAME eval set, with a positive
-    mean paired delta across seeds."""
+    mean paired delta across seeds.
+
+    A placebo can lose because it harms the model. So when ``effect_fn`` also
+    returns ``base``, the score of the model without the edit, the edit must
+    beat that too, on the mean over the seeds (``mean_gain``)."""
     if len(seeds) < 2 or len(set(seeds)) != len(seeds):
         raise Refused(f"replication needs two or more distinct seeds, got {list(seeds)}")
     rows = []
@@ -767,28 +819,38 @@ def paired_seed_gate(
         if "edit" not in effect or "placebo" not in effect:
             raise Refused("effect_fn must return {'edit': ..., 'placebo': ...}")
         effect["delta"] = effect["edit"] - effect["placebo"]
-        if not math.isfinite(effect["delta"]):
+        if "base" in effect:
+            effect["gain"] = effect["edit"] - effect["base"]
+        if not math.isfinite(effect["delta"] + effect.get("gain", 0.0)):
             raise Refused(f"seed {seed} has a non-finite score: a failed evaluation "
                           "is not a win")
         rows.append(effect)
     deltas = [row["delta"] for row in rows]
+    gains = [row["gain"] for row in rows if "gain" in row]
+    if gains and len(gains) != len(rows):
+        raise Refused("effect_fn gave the unedited model's score for some seeds only")
+    mean_gain = statistics.fmean(gains) if gains else None
     return {
         "seeds": list(seeds),
         "per_seed": rows,
         "mean_delta": statistics.fmean(deltas),
+        "mean_gain": mean_gain,
         "all_seed_wins": all(delta > 0.0 for delta in deltas),
-        "pass": all(delta > 0.0 for delta in deltas) and statistics.fmean(deltas) > 0.0,
+        "pass": (all(delta > 0.0 for delta in deltas) and statistics.fmean(deltas) > 0.0
+                 and (mean_gain is None or mean_gain > 0.0)),
     }
 
 
 def gate_verdict(gates: Mapping[str, Mapping | None], ctx_len: int) -> str:
-    """``fail`` when an active gate fails. Otherwise ``pass``, with three
+    """``fail`` when an active gate fails. Otherwise ``pass``, with four
     exceptions. On a slice whose shortest task has fewer than
     ``CLOSED_SLICE_FLOOR`` tokens the Closed 5k+ gate never ran, and the word
     is ``pass-below-5k``. With needles in fewer than ``NIAH_FLOOR`` tokens the
     long-context recall gate never ran, and it is ``pass-short-niah``. With a
     depth stratum that neither model solves, no regression could show there,
-    and it is ``pass-unmeasured-depth``."""
+    and it is ``pass-unmeasured-depth``. With a touched weight that has no
+    outlier ratio, the outlier gate did not judge it, and it is
+    ``pass-unmeasured-weights``. The first that applies is the word."""
     active = [gate for gate in gates.values() if gate is not None]
     if not all(gate["pass"] for gate in active):
         return "fail"
@@ -797,8 +859,10 @@ def gate_verdict(gates: Mapping[str, Mapping | None], ctx_len: int) -> str:
     niah = gates.get("niah_recall_nonregression")
     if niah is not None and niah["ctx_len"] < NIAH_FLOOR:
         return "pass-short-niah"
-    return "pass-unmeasured-depth" if any(
-        gate.get("unmeasured_strata") for gate in active) else "pass"
+    if any(gate.get("unmeasured_strata") for gate in active):
+        return "pass-unmeasured-depth"
+    outlier = gates.get("weight_outlier")
+    return "pass-unmeasured-weights" if outlier and outlier.get("unmeasured") else "pass"
 
 
 def delta_norms(patch: Mapping) -> dict[str, float]:
@@ -850,14 +914,17 @@ def run_gates(
     - paired seeds: the LoRA edit beats an orthogonal placebo that changes
       each weight as much as it does, at every seed, on a slice drawn for
       that seed alone (Concept Country control). A dt patch goes on both
-      arms, so the LoRA edit is not credited with what the dt patch gains;
+      arms, so the LoRA edit is not credited with what the dt patch gains.
+      The edit must also beat the model without it on those slices: a
+      placebo that harms the model would make any harmless edit a winner;
     - closed slice: the edit does not regress the Closed 5k+ slice in any
       depth stratum. Only a slice of 5,000+ tokens earns ``pass``: a clean
       run on a shorter one is ``pass-below-5k``, and one with a stratum that
       neither model solves is ``pass-unmeasured-depth``. Needles in fewer than
       4,096 tokens are ``pass-short-niah``;
     - weight outliers: the LoRA edit does not raise the max/median ratio of
-      a weight it touches past ``OUTLIER_GROWTH_LIMIT`` times its base;
+      a weight it touches past ``OUTLIER_GROWTH_LIMIT`` times its base. A
+      touched weight without a ratio makes the run ``pass-unmeasured-weights``;
     - NIAH recall: the edit loses no key the base model recalls, and recalls
       two or more, because one constant answer always recalls one;
     - dt monotonicity: judged again here from the sweep's own curve.
@@ -897,8 +964,12 @@ def run_gates(
     if patch is not None:
         touched += apply_lora_patch(work, patch)
         outlier = weight_outlier_gate(model, work, [f"{name}.weight" for name in touched])
+    without_lora = model  # what the LoRA edit must beat: the model with the dt patch alone
     if dt_patch is not None:
         touched += apply_dt_patch(work, dt_patch)
+        if patch is not None:
+            without_lora = copy.deepcopy(model)
+            apply_dt_patch(without_lora, dt_patch)
 
     slice_tasks = slice_tasks if slice_tasks is not None else build_closed_slice(n_tasks=12)
     closed = closed_slice_gate(score_closed_slice(lt2_policy(model, n_loops), slice_tasks),
@@ -906,9 +977,9 @@ def run_gates(
     # measured, not read from the task's own "ctx_len": the 5k verdict hangs on it
     ctx_len = min(len(task["tokens"]) for task in slice_tasks)
     # 2 keys: a model that gives one value for every key always recalls 1
-    niah = lrg.recall_regression_gate(
-        score_niah_recall(model, ctx_len=niah_ctx, n_loops=n_loops),
-        score_niah_recall(work, ctx_len=niah_ctx, n_loops=n_loops), min_keys=2)
+    base_niah, edit_niah = (score_niah_recall(arm, ctx_len=niah_ctx, n_loops=n_loops)
+                            for arm in (model, work))
+    niah = lrg.recall_regression_gate(base_niah, edit_niah, min_keys=2)
 
     def effect(seed: int) -> dict:
         """Edit vs placebo on the same tasks, which no other seed and no
@@ -925,6 +996,8 @@ def run_gates(
             "edit": score_closed_slice(lt2_policy(work, n_loops), tasks)["solve_rate"],
             "placebo": score_closed_slice(lt2_policy(placebo_model, n_loops),
                                           tasks)["solve_rate"],
+            "base": score_closed_slice(lt2_policy(without_lora, n_loops),
+                                       tasks)["solve_rate"],
             "placebo_delta_ratio": (math.hypot(*delta_norms(placebo_patch).values())
                                     / math.hypot(*delta_norms(patch).values())),
         }
@@ -936,6 +1009,8 @@ def run_gates(
         "niah_recall_nonregression": {
             "base": niah["baseline_hit_rate"], "edit": niah["candidate_hit_rate"],
             "ctx_len": niah_ctx, "lost_keys": [r["key"] for r in niah["regressions"]],
+            "needle_distance": edit_niah.get("needle_distance"),
+            "recalled_keys": sorted(key for key, hit in edit_niah["per_key"].items() if hit),
             "pass": niah["ok"]},
         "dt_monotonic": dt_gate,
         "weight_outlier": outlier,

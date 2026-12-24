@@ -167,7 +167,13 @@ not a weight difference (see Limits).
   not detected and reuses the previous forward's embedding when the shapes
   match.
 - `esc_skip.attached(model)` returns the ESC of a model, for code that did
-  not keep what `attach` returned and needs to `remove()` it.
+  not keep what `attach` returned and needs to `remove()` it. A PEFT wrapper
+  and the model inside it give the same one, and neither takes a second.
+- `copy.deepcopy(model)` copies the ESC with the model: `attached(copy)` is
+  its own, with its own parameters. A copy starts enabled and between two
+  prompts, also when it is made inside `disabled()`.
+- PEFT's `disable_adapter()` turns off the LoRA only. A reference that has to
+  be the base model needs `esc.disabled()` as well.
 - `load` refuses a saved config whose fields are not of the type `save`
   writes. `bool("false")` is true, so a hand-edited `"embedding_scale":
   "false"` would otherwise attach the scale.

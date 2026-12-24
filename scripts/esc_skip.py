@@ -62,10 +62,10 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import functools
 import json
 import os
 import sys
-import weakref
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -86,7 +86,6 @@ LAYER_PATHS = ("model.language_model.layers", "language_model.layers", "model.la
 # (prelude, loop, coda, cycles) under the two published namings: GLM-5.4's glm_loop and Dory2.0's.
 LOOP_KEYS = (("loop_prelude_layers", "loop_layers", "loop_coda_layers", "loop_cycles"),
              ("n_input_layers", "n_recurrent_layers", "n_output_layers", "n_recurrent_loops"))
-_ATTACHED: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
 class Refused(ValueError):
@@ -255,9 +254,12 @@ class EmbeddingSkip(torch.nn.Module):
             handle.remove()
         self._handles = []
         self.reset()
-        for model, owner in list(_ATTACHED.items()):
-            if owner is self:
-                del _ATTACHED[model]
+
+    def __getstate__(self) -> dict[str, Any]:
+        """What a copy or a pickle of the model takes along: the parameters and the hooks, not the prompt
+        in flight, nor a ``disabled()`` or ``probing()`` block, which the copy could never leave."""
+        return {**self.__dict__, "_normed": None, "_last_runs": 0, "_first_runs": 0, "_pending": (None, 0),
+                "_enabled": True, "_probe": None}
 
     def reset(self) -> None:
         """Forget the stored embedding. A forward through the attached model does this itself."""
@@ -297,56 +299,55 @@ class EmbeddingSkip(torch.nn.Module):
         u = output.detach().to(torch.promote_types(output.dtype, torch.float32))
         self._normed = u * torch.rsqrt(u.square().mean(-1, keepdim=True) + self.eps)
 
-    def _layer_hook(self, index: int):
+    def _before_layer(self, index: int, _module, args, kwargs):
+        """The pre-hook of layer ``index``, registered as a ``partial`` of this method. ``copy.deepcopy``
+        gives the copied model a partial of the copied ESC. It shares a closure as it is, so with one the
+        copy read the original's prompt and parameters."""
         streams, hidden = self.plan.streams, self.plan.hidden
-
-        def pre(_module, args, kwargs):
-            if not self._enabled:
+        if not self._enabled:
+            return None
+        lookup, lookups = self._pending
+        self._pending = (None, 0)
+        if index == 0:
+            # The first layer has run its full count on the stored embedding and is entered again
+            # before the last layer finished: the stored embedding is the previous prompt's.
+            if lookup is not None and self._first_runs >= self.plan.invocations[0]:
+                if lookups > 1:
+                    self.reset()
+                    raise Refused("the last forward did not finish, and this one looked up "
+                                  f"{lookups} embeddings before its first layer, so the token "
+                                  "embedding cannot be told apart; call reset() after a failed forward")
+                self._store(lookup)
+            self._first_runs += 1
+        if args and isinstance(args[0], torch.Tensor):
+            h = args[0]
+        elif isinstance(kwargs.get("hidden_states"), torch.Tensor):
+            h = kwargs["hidden_states"]
+        else:
+            raise Refused(f"layer {index} was called without a hidden-state tensor")
+        normed = self._normed
+        if normed is None:
+            raise Refused(f"layer {index} ran before any token embedding was looked up; ESC "
+                          "needs input_ids, not inputs_embeds")
+        if h.shape[-1] != streams * hidden or h.shape[:-1] != normed.shape[:-1]:
+            raise Refused(f"layer {index} got a stream of shape {tuple(h.shape)} for an "
+                          f"embedding of shape {tuple(normed.shape)} and {streams} stream(s) "
+                          f"of width {hidden}")
+        normed = normed.to(h.device)
+        if self._probe is not None:
+            self._record(index, h, normed)
+        if index == 0:
+            if self.scale_delta is None:
                 return None
-            lookup, lookups = self._pending
-            self._pending = (None, 0)
-            if index == 0:
-                # The first layer has run its full count on the stored embedding and is entered again
-                # before the last layer finished: the stored embedding is the previous prompt's.
-                if lookup is not None and self._first_runs >= self.plan.invocations[0]:
-                    if lookups > 1:
-                        self.reset()
-                        raise Refused("the last forward did not finish, and this one looked up "
-                                      f"{lookups} embeddings before its first layer, so the token "
-                                      "embedding cannot be told apart; call reset() after a failed forward")
-                    self._store(lookup)
-                self._first_runs += 1
-            if args and isinstance(args[0], torch.Tensor):
-                h = args[0]
-            elif isinstance(kwargs.get("hidden_states"), torch.Tensor):
-                h = kwargs["hidden_states"]
-            else:
-                raise Refused(f"layer {index} was called without a hidden-state tensor")
-            normed = self._normed
-            if normed is None:
-                raise Refused(f"layer {index} ran before any token embedding was looked up; ESC "
-                              "needs input_ids, not inputs_embeds")
-            if h.shape[-1] != streams * hidden or h.shape[:-1] != normed.shape[:-1]:
-                raise Refused(f"layer {index} got a stream of shape {tuple(h.shape)} for an "
-                              f"embedding of shape {tuple(normed.shape)} and {streams} stream(s) "
-                              f"of width {hidden}")
-            normed = normed.to(h.device)
-            if self._probe is not None:
-                self._record(index, h, normed)
-            if index == 0:
-                if self.scale_delta is None:
-                    return None
-                factor = (1.0 + self.scale_delta).to(device=h.device, dtype=h.dtype)
-                out = (h.unflatten(-1, (streams, hidden)) * factor.unsqueeze(-1)).flatten(-2)
-            else:
-                coefficient = self.alpha[index - 1].unsqueeze(-1) * (1.0 + self.gain_delta)
-                shortcut = normed.unsqueeze(-2) * coefficient.to(h.device)
-                out = h + shortcut.flatten(-2).to(h.dtype)
-            if args and isinstance(args[0], torch.Tensor):
-                return (out, *args[1:]), kwargs
-            return args, {**kwargs, "hidden_states": out}
-
-        return pre
+            factor = (1.0 + self.scale_delta).to(device=h.device, dtype=h.dtype)
+            out = (h.unflatten(-1, (streams, hidden)) * factor.unsqueeze(-1)).flatten(-2)
+        else:
+            coefficient = self.alpha[index - 1].unsqueeze(-1) * (1.0 + self.gain_delta)
+            shortcut = normed.unsqueeze(-2) * coefficient.to(h.device)
+            out = h + shortcut.flatten(-2).to(h.dtype)
+        if args and isinstance(args[0], torch.Tensor):
+            return (out, *args[1:]), kwargs
+        return args, {**kwargs, "hidden_states": out}
 
     def _record(self, index: int, h: torch.Tensor, normed: torch.Tensor) -> None:
         with torch.no_grad():
@@ -407,7 +408,7 @@ def attach(model: torch.nn.Module, *, layers: str | None = None, embedding: str 
     number of residual streams (the config's ``hc_count`` when omitted, else
     1). The model's own parameters and ``requires_grad`` flags are untouched.
     """
-    if model in _ATTACHED:
+    if attached(model) is not None:
         raise Refused("this model already has an ESC attached; remove() it first (attached(model) "
                       "returns it)")
     path = layers
@@ -439,16 +440,23 @@ def attach(model: torch.nn.Module, *, layers: str | None = None, embedding: str 
     esc = EmbeddingSkip(plan, layers=path, embedding=embedding, eps=eps).to(weight.device)
     esc._handles = [model.register_forward_pre_hook(esc._reset, with_kwargs=True),
                     table.register_forward_hook(esc._capture)]
-    esc._handles += [module.register_forward_pre_hook(esc._layer_hook(index), with_kwargs=True)
+    esc._handles += [module.register_forward_pre_hook(functools.partial(esc._before_layer, index), with_kwargs=True)
                      for index, module in enumerate(modules)]
     esc._handles.append(modules[-1].register_forward_hook(esc._finish))
-    _ATTACHED[model] = esc
     return esc
 
 
 def attached(model: torch.nn.Module) -> EmbeddingSkip | None:
-    """The ESC attached to ``model``, or None. For a caller that no longer holds what ``attach`` returned."""
-    return _ATTACHED.get(model)
+    """The ESC attached to ``model``, or None. For a caller that no longer holds what ``attach`` returned.
+
+    It is read off the layers' hooks, so it is the same one through a wrapper (PEFT) as on the model
+    inside it, and a deep copy of a model has a copy of its ESC."""
+    for module in model.modules():
+        for hook in module._forward_pre_hooks.values():
+            owner = getattr(getattr(hook, "func", None), "__self__", None)
+            if isinstance(owner, EmbeddingSkip):
+                return owner
+    return None
 
 
 def _saved_fields(saved: Mapping[str, Any], source: Path) -> dict[str, Any]:

@@ -168,7 +168,7 @@ def qwen4_shared():
 def qwen4(qwen4_shared):
     """The shared tiny Qwen4, handed back with no hooks and in eval mode."""
     yield qwen4_shared
-    attached = es._ATTACHED.get(qwen4_shared)
+    attached = es.attached(qwen4_shared)
     if attached is not None:
         attached.remove()
     qwen4_shared.eval()
@@ -257,7 +257,7 @@ def test_zero_init_is_the_base_model_on_a_looped_decoder(streams, dtype, keyword
     esc.remove()
     with torch.no_grad():
         assert torch.equal(model(input_ids=ids).logits, base)
-    assert model not in es._ATTACHED
+    assert es.attached(model) is None
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -500,7 +500,7 @@ def test_attach_refuses_what_it_cannot_hook():
         es.attach(model, eps=0.0)
     with pytest.raises(es.Refused, match="streams"):
         es.attach(model, streams=0)
-    assert model not in es._ATTACHED and not model.layers[1]._forward_pre_hooks
+    assert es.attached(model) is None and not model.layers[1]._forward_pre_hooks
 
     es.attach(model)
     with pytest.raises(es.Refused, match="already has an ESC"):
@@ -640,7 +640,7 @@ def _saved(tmp_path, **model_kw):
 
 
 def _assert_untouched(model):
-    assert model not in es._ATTACHED
+    assert es.attached(model) is None
     assert all(not layer._forward_pre_hooks for layer in model.layers)
     assert not model.embed_tokens._forward_hooks and not model._forward_pre_hooks
 

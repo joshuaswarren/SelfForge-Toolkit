@@ -60,6 +60,7 @@ no half-written directory behind.
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import json
 import math
@@ -170,22 +171,20 @@ class Adapter:
         return out
 
 
-def _hook(wrap: Wrap):
-    def hook(_module, inputs, output):
-        wrap.calls += 1
-        x = inputs[0]
-        xf = x.reshape(-1, wrap.a.shape[1]).to(wrap.a.dtype)
-        delta = torch.nn.functional.linear(xf, wrap.b @ wrap.a) * wrap.scale
-        return output + delta.reshape(*output.shape[:-1], delta.shape[-1]).to(output.dtype)
-    return hook
+# Registered as partials, not closures: copy.deepcopy gives a copied model a partial of its own Wrap.
+# It shares a closure as it is, so with one the copy followed the original's LoRA as it trained.
+def _hook(wrap: Wrap, _module, inputs, output):
+    wrap.calls += 1
+    x = inputs[0]
+    xf = x.reshape(-1, wrap.a.shape[1]).to(wrap.a.dtype)
+    delta = torch.nn.functional.linear(xf, wrap.b @ wrap.a) * wrap.scale
+    return output + delta.reshape(*output.shape[:-1], delta.shape[-1]).to(output.dtype)
 
 
-def _pre_hook(wrap: Wrap):
-    def pre(_module, args):
-        if wrap.trainable and torch.is_grad_enabled() and args and \
-                isinstance(args[0], torch.Tensor) and not args[0].requires_grad:
-            args[0].requires_grad_(True)
-    return pre
+def _pre_hook(wrap: Wrap, _module, args):
+    if wrap.trainable and torch.is_grad_enabled() and args and \
+            isinstance(args[0], torch.Tensor) and not args[0].requires_grad:
+        args[0].requires_grad_(True)
 
 
 def attach_lora(model: torch.nn.Module, *, rank: int, alpha: float, target_modules: str,
@@ -213,8 +212,8 @@ def attach_lora(model: torch.nn.Module, *, rank: int, alpha: float, target_modul
         a.requires_grad_(trainable)
         b.requires_grad_(trainable)
         wrap = Wrap(module, f"{name}.weight", a, b, alpha / rank, trainable)
-        wrap.handles = [module.register_forward_pre_hook(_pre_hook(wrap)),
-                        module.register_forward_hook(_hook(wrap))]
+        wrap.handles = [module.register_forward_pre_hook(functools.partial(_pre_hook, wrap)),
+                        module.register_forward_hook(functools.partial(_hook, wrap))]
         adapter.wraps[name] = wrap
     if not adapter.wraps:
         raise Refused(f"no module matches target_modules {target_modules!r}")

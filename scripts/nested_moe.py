@@ -24,6 +24,7 @@ a mask helps a model is a question for a held-out eval.
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -187,24 +188,26 @@ def moe_blocks(model: torch.nn.Module) -> list[torch.nn.Module]:
     return blocks
 
 
+def _route_in_pool(gate: torch.nn.Module, forward: Callable, keep: torch.Tensor, x: torch.Tensor):
+    full, ids = gate.num_experts, keep.to(x.device)
+    rows = [(store, name, t) for store in (gate._parameters, gate._buffers) for name, t in store.items()
+            if t is not None and t.ndim and t.shape[0] == full]
+    try:
+        for store, name, t in rows:
+            store[name] = t[ids]
+        gate.num_experts = len(keep)
+        logits, weights, picked = forward(x)
+    finally:
+        for store, name, t in rows:
+            store[name] = t
+        gate.num_experts = full
+    return logits, weights, ids[picked]
+
+
 def _on_pool(gate: torch.nn.Module, forward: Callable, pool: Sequence[int]) -> Callable:
-    full, keep = gate.num_experts, torch.tensor(pool)
-
-    def run(x: torch.Tensor):
-        ids = keep.to(x.device)
-        rows = [(store, name, t) for store in (gate._parameters, gate._buffers) for name, t in store.items()
-                if t is not None and t.ndim and t.shape[0] == full]
-        try:
-            for store, name, t in rows:
-                store[name] = t[ids]
-            gate.num_experts = len(pool)
-            logits, weights, picked = forward(x)
-        finally:
-            for store, name, t in rows:
-                store[name] = t
-            gate.num_experts = full
-        return logits, weights, ids[picked]
-
+    # A partial and not a closure: copy.deepcopy gives a copied model a partial of its own gate. It shares
+    # a closure as it is, so with one the copy routed by the original's router.
+    run = functools.partial(_route_in_pool, gate, forward, torch.tensor(pool))
     run.nested_pool = tuple(pool)
     return run
 
@@ -213,7 +216,8 @@ def _on_pool(gate: torch.nn.Module, forward: Callable, pool: Sequence[int]) -> C
 def restrict_routing(model: torch.nn.Module, pools: Pools) -> Generator[None]:
     """Route every MoE block within its pool, as an exported model with only those experts would.
 
-    Run the backward pass inside the context too when the model uses gradient checkpointing.
+    Run the backward pass inside the context too when the model uses gradient checkpointing. A deep copy
+    made inside is a model of that budget for good: leaving the context frees the original only.
     """
     gates = [block.gate for block in moe_blocks(model)]
     if len(pools) != len(gates):

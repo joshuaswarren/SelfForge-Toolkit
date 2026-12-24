@@ -31,10 +31,7 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import shutil
 import sys
-import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -58,6 +55,7 @@ from adapter_soup_lab import (  # noqa: E402
     merge_swudi,
     merge_ties,
     save_adapter_dir,
+    staged_grid,
 )
 from soup_module_diagnostics import _classify_module  # noqa: E402
 
@@ -301,13 +299,7 @@ def build_lever_grid(
     params_by_method = {m: dict((method_params or {}).get(m, {})) for m in methods}
 
     manifest: list[dict[str, Any]] = []
-    out_dir.mkdir(parents=True, exist_ok=True)
-    # Build every (method x scope) candidate into a staging dir and promote
-    # only after all of them succeeded, then write the manifest/receipt: a
-    # failure on one lever must never leave orphan candidate dirs that a
-    # manifest-less grid consumer could mistake for a complete grid.
-    staging = Path(tempfile.mkdtemp(prefix=".lever-staging-", dir=out_dir))
-    try:
+    with staged_grid(out_dir) as staging:
         for method in methods:
             cand_sd, info = merge_scoped(
                 method,
@@ -326,7 +318,7 @@ def build_lever_grid(
                     lora_alpha=lora_alpha,
                 )
                 info["svd_max_fro_error_pct"] = max(svd_err.values()) if svd_err else 0.0
-            dest = save_adapter_dir(
+            save_adapter_dir(
                 cand_sd,
                 staging / method,
                 template_dir=template_dir or sft_dir,
@@ -337,7 +329,7 @@ def build_lever_grid(
             row = {
                 "name": method,
                 "method": method,
-                "adapter_dir": str(dest),
+                "adapter_dir": str(out_dir / method),
                 "params": params_by_method.get(method, {}),
                 "scope": {
                     "focus_types": sorted(focus_types) if focus_types else None,
@@ -347,31 +339,17 @@ def build_lever_grid(
                 **{k: v for k, v in info.items() if k != "method"},
             }
             manifest.append(row)
-        for row in manifest:
-            src = Path(row["adapter_dir"])
-            final_dir = out_dir / src.name
-            if final_dir.is_dir():
-                shutil.rmtree(final_dir)
-            elif final_dir.exists():
-                final_dir.unlink()
-            os.replace(src, final_dir)
-            row["adapter_dir"] = str(final_dir)
-    except BaseException:
-        shutil.rmtree(staging, ignore_errors=True)
-        raise
-    shutil.rmtree(staging, ignore_errors=True)
-
-    receipt = {
-        "schema": SCHEMA,
-        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "sft": str(sft_dir),
-        "rl": str(rl_dir),
-        "extra_rl": [str(p) for p in extra_rl_dirs],
-        "lora_mode": lora_mode,
-        "candidates": len(manifest),
-    }
-    (out_dir / "sweep_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    (out_dir / "lever_receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+        receipt = {
+            "schema": SCHEMA,
+            "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "sft": str(sft_dir),
+            "rl": str(rl_dir),
+            "extra_rl": [str(p) for p in extra_rl_dirs],
+            "lora_mode": lora_mode,
+            "candidates": len(manifest),
+        }
+        (staging / "sweep_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        (staging / "lever_receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
     return receipt
 
 

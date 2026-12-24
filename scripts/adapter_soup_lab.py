@@ -62,7 +62,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -1596,6 +1597,20 @@ def save_adapter_dir(
     return out_dir
 
 
+@contextmanager
+def staged_grid(out_dir: Path) -> Iterator[Path]:
+    """Publish a complete grid with one rename, without overwriting an existing run."""
+    if out_dir.is_symlink() or (out_dir.exists() and (not out_dir.is_dir() or any(out_dir.iterdir()))):
+        raise ValueError(f"{out_dir} must be a new or empty directory")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f".{out_dir.name}.staging-", dir=out_dir.parent) as tmp:
+        stage = Path(tmp) / "grid"
+        stage.mkdir()
+        yield stage
+        # Directory rename also refuses a destination that became nonempty meanwhile.
+        os.replace(stage, out_dir)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Zero-Cost Adapter Soup Lab & Evaluator CLI")
     ap.add_argument("--sft", type=Path, required=True, help="Stage-1 SFT adapter directory")
@@ -1626,49 +1641,30 @@ def main(argv: list[str] | None = None) -> int:
     specs = (ties_micro_sweep_grid(full_attn_only=args.full_attn_only)
              if args.grid == "ties-micro"
              else default_soup_grid(full_attn_only=args.full_attn_only))
-    args.out_dir.mkdir(parents=True, exist_ok=True)
 
     if args.build_grid_only:
-        # Build every candidate in a staging dir first and promote only after
-        # all of them (plus the manifest) succeeded: a mid-grid failure must
-        # never leave untracked candidate dirs with no manifest behind.
-        staging = Path(tempfile.mkdtemp(prefix=".grid-staging-", dir=args.out_dir))
         manifest: list[dict[str, Any]] = []
-        try:
+        with staged_grid(args.out_dir) as staging:
             for spec in specs:
                 cand_sd, info = build_soup_candidate(
                     spec, sft_sd, rl_sd,
                     lora_alpha=lora_alpha, target_rank=rank, extra_rl_sds=extra_sds,
                 )
-                dest = save_adapter_dir(
+                save_adapter_dir(
                     cand_sd, staging / spec.name,
                     template_dir=args.sft,
                     cfg_override={"r": rank, "lora_alpha": int(lora_alpha)},
                 )
-                info["adapter_dir"] = str(dest)
+                info["adapter_dir"] = str(args.out_dir / spec.name)
                 manifest.append(info)
             (staging / "sweep_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-            for info in manifest:
-                src = Path(info["adapter_dir"])
-                final_dir = args.out_dir / src.name
-                if final_dir.is_dir():
-                    shutil.rmtree(final_dir)
-                elif final_dir.exists():
-                    final_dir.unlink()
-                os.replace(src, final_dir)
-                info["adapter_dir"] = str(final_dir)
-            (args.out_dir / "sweep_manifest.json").write_text(
-                json.dumps(manifest, indent=2) + "\n")
-        except BaseException:
-            shutil.rmtree(staging, ignore_errors=True)
-            raise
-        shutil.rmtree(staging, ignore_errors=True)
         print(json.dumps({"built": len(manifest), "out_dir": str(args.out_dir)}, indent=2))
         return 0
 
     if not args.incumbent_metrics or not args.eval_cmd:
         ap.error("--incumbent-metrics and --eval-cmd are required unless --build-grid-only is set")
 
+    args.out_dir.mkdir(parents=True, exist_ok=True)
     incumbent = json.loads(args.incumbent_metrics.read_text())
     sft_m = json.loads(args.sft_metrics.read_text()) if args.sft_metrics else None
 

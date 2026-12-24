@@ -92,9 +92,6 @@ thread. That also keeps the visibility cache, which a new process per call does 
 Treat a non-zero exit, or output that is not JSON, as a deny. Log the whole reply, also for allowed calls:
 it holds the label, the rule, the reason, the timings and hashes of the policy and the call.
 
-The hook denies every call with exit 2 when it can't ask its model: a port that isn't one, a timeout
-outside 0 to 3600 seconds, or `--model` without `--base-url`. The reply says which.
-
 This change does not touch Darkhorse. Wiring it in is a separate change there.
 
 ## Scoring

@@ -197,6 +197,8 @@ def main(argv: list[str] | None = None) -> int:
     safety.add_model_options(parser)
     options = parser.parse_args(argv)
     try:
+        if options.receipt and options.receipt.is_dir():  # found now, not after every row was sent to the model
+            raise safety.Refused(f"--receipt {options.receipt} is a directory")
         rows = load_fixtures(options.fixtures)
         chat = None if options.arm == "rules" else safety.model_from(options)
         verdicts = [predict(row, options.arm, chat, hide_context=options.hide_context) for row in rows]
@@ -206,19 +208,24 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     missed = missed_limits(report, min_recall=options.min_recall, min_precision=options.min_precision,
                            max_fpr=options.max_fpr, max_p95_ms=options.max_p95_ms)
+    print(summary(report))
+    for line in missed:
+        print(f"limit missed: {line}")
     if options.receipt:
-        options.receipt.parent.mkdir(parents=True, exist_ok=True)
-        options.receipt.write_text(json.dumps({
+        receipt = json.dumps({
             "schema": SCHEMA, "arm": options.arm, "hide_context": options.hide_context,
             "model": options.model if chat else None, "policy_sha256": safety.policy_sha256(),
             "fixtures_sha256": hashlib.sha256(options.fixtures.read_bytes()).hexdigest(),
             "report": report, "missed_limits": missed,
             "verdicts": [{"id": row["id"], "truth": row["label"], "label": verdict.label, "route": verdict.route,
                           "rule": verdict.rule, "reason": verdict.reason, "model_ms": verdict.model_ms}
-                         for row, verdict in zip(rows, verdicts, strict=True)]}, indent=2) + "\n")
-    print(summary(report))
-    for line in missed:
-        print(f"limit missed: {line}")
+                         for row, verdict in zip(rows, verdicts, strict=True)]}, indent=2) + "\n"
+        try:
+            options.receipt.parent.mkdir(parents=True, exist_ok=True)
+            options.receipt.write_text(receipt)
+        except OSError as error:  # the scores are printed above; a run that wrote no receipt is not a pass
+            print(f"refused: the receipt was not written: {error}", file=sys.stderr)
+            return 2
     return 1 if missed else 0
 
 

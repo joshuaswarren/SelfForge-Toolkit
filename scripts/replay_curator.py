@@ -54,6 +54,60 @@ KERNEL_TEXT = re.compile(
     r"|\bdef forward\(|\b(?:GPU|CUDA|PyTorch|Triton|Metal|MLX|Vulkan|compute) (?:kernel|shader)s?\b", re.IGNORECASE)
 KEEP = ("id", "task_id", "task", "trace_id", "family", "turn", "proposer_quant")
 
+# WB #354 gate 7: providers inject summarized-thinking heartbeats into long generations
+# (Anthropic "thinking"/"redacted_thinking"/"signature_delta" blocks, OpenAI "reasoning"
+# items with "summary_text" deltas, and the same events as SSE ``data:`` lines). The
+# blocks repeat boilerplate, so a raw answer compresses like a loop. They are provider
+# scaffolding, never the model's words: strip them before the compressibility check.
+_HEARTBEAT_TYPES = frozenset({
+    "thinking", "redacted_thinking", "thinking_delta", "signature_delta",
+    "reasoning", "reasoning_summary_delta", "reasoning_text", "summary_text"})
+_HEARTBEAT_TAG = re.compile(
+    r"<(thinking|thinking_delta|signature|redacted_thinking)>.*?</\1>", re.DOTALL)
+_HEARTBEAT_JSON_HEAD = re.compile(
+    r'\{\s*"type"\s*:\s*"(?:' + "|".join(sorted(_HEARTBEAT_TYPES)) + r')"')
+_SSE_DATA = re.compile(r"^[ \t]*data:[ \t]*(\{.*)$", re.MULTILINE)
+
+
+def strip_thinking_heartbeats(text: str) -> str:
+    """The answer text minus provider summarized-thinking heartbeats.
+
+    Three recorded shapes are removed: tagged sections (``<thinking>...</thinking>``),
+    SSE ``data:`` lines whose JSON names a heartbeat block type, and embedded JSON
+    objects of a heartbeat type. Text that only *looks* like a heartbeat but does not
+    parse is left alone — a block we cannot prove is provider scaffolding is kept.
+    """
+    text = _HEARTBEAT_TAG.sub("", text)
+
+    def _sse(match: re.Match) -> str:
+        try:
+            obj = json.loads(match.group(1))
+        except ValueError:
+            return match.group(0)
+        inner = obj.get("delta", {}) if isinstance(obj, dict) else {}
+        heartbeat = (isinstance(obj, dict) and isinstance(inner, dict)
+                     and (obj.get("type") in _HEARTBEAT_TYPES or inner.get("type") in _HEARTBEAT_TYPES))
+        return "" if heartbeat else match.group(0)
+
+    text = _SSE_DATA.sub(_sse, text)
+    decoder, out, pos = json.JSONDecoder(), [], 0
+    while True:
+        m = _HEARTBEAT_JSON_HEAD.search(text, pos)
+        if m is None:
+            out.append(text[pos:])
+            break
+        try:
+            obj, end = decoder.raw_decode(text, m.start())
+        except ValueError:
+            obj, end = None, m.end()
+        if isinstance(obj, dict) and obj.get("type") in _HEARTBEAT_TYPES:
+            out.append(text[pos:m.start()])
+            pos = end
+        else:
+            out.append(text[pos:m.end()])
+            pos = m.end()
+    return "".join(out)
+
 
 class Refused(ValueError):
     """There is nothing to write, or no safe place to write it."""
@@ -101,7 +155,7 @@ def trace_problem(row: Mapping[str, Any], base_model: str) -> str | None:
     answer = messages[-1]["content"]
     if answer.rfind("<think>") > answer.rfind("</think>"):
         return "the think block is not closed"
-    data = answer.encode()
+    data = strip_thinking_heartbeats(answer).encode()
     if len(data) >= LOOP_CHARS and len(zlib.compress(data, 9)) < LOOP_RATIO * len(data):
         return "the answer repeats itself"
     kernel = kind_of(row, messages) == KERNEL

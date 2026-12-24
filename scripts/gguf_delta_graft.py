@@ -627,7 +627,7 @@ def _unfinished(target: Path) -> list[Path]:
     """The temporary files of grafts of `target` that died. Only the holder of the lock may take them for dead.
 
     Matched as text and not with a glob, to which the brackets of ``model[Q8_0].gguf`` are a set of characters."""
-    name = re.compile(re.escape(f".{target.name}.graft-") + r"\d+\.tmp")
+    name = re.compile(re.escape(f".{target.name}.graft") + r"(-|\.json\.)\d+\.tmp")  # the model, or its receipt
     return sorted(p for p in target.parent.iterdir() if name.fullmatch(p.name))
 
 
@@ -694,14 +694,27 @@ def graft(target: Path, patch: Path, *, keep_backup: bool = False, replace_symli
                           f"the grafted file in the link's place and leave the linked file alone")
         source = target.resolve()
         state, why = tensor_state(source, manifest)
+        if state not in ("pre", "post"):
+            raise Refused(f"{target} is not the file this patch was made from: {why}")
+        # What a dead graft left goes before the free space is read: it is as large as the model, and on a disk with
+        # room for one copy it is the reason there is none. It goes also when the file is the new one by now, or no
+        # later graft would remove it. A dry run removes nothing and counts it as free.
+        reclaimable = 0
+        for stale in _unfinished(target):
+            if dry_run:
+                reclaimable += stale.lstat().st_blocks * 512
+                continue
+            try:
+                stale.unlink()
+                log(f"removed {stale.name}, left by a graft that did not finish")
+            except OSError as e:  # it takes room, which is measured below, and does no other harm
+                log(f"{stale.name}, left by a graft that did not finish, could not be removed: {e.strerror}")
         in_the_way = backup.exists() or backup.is_symlink()
         if state == "post":
             log(f"already grafted: {target} ({why}); `check --full` hashes the rest of the file")
             if in_the_way:
                 log(f"{backup} is the file from before the graft; remove it when it is no longer wanted")
             return {"status": "already", **summary}
-        if state != "pre":
-            raise Refused(f"{target} is not the file this patch was made from: {why}")
         # A graft that died between making the rollback link and the rename leaves the target under two names.
         # That second name holds nothing the target does not, and is removed. Any other file there is not ours to remove.
         second_name = in_the_way and (os.readlink(backup) == os.readlink(target) if is_link and backup.is_symlink()
@@ -709,15 +722,6 @@ def graft(target: Path, patch: Path, *, keep_backup: bool = False, replace_symli
         if in_the_way and not second_name:
             raise Refused(f"{backup} is in the way, left by an earlier graft. It is the file from before that graft: "
                           f"move it away or remove it, then run again")
-        # What a dead graft left goes before the free space is read: it is as large as the model, and on a disk with
-        # room for one copy it is the reason there is none. A dry run removes nothing and counts it as free.
-        reclaimable = 0
-        for stale in _unfinished(target):
-            if dry_run:
-                reclaimable += stale.lstat().st_blocks * 512
-                continue
-            log(f"removing {stale.name}, left by a graft that did not finish")
-            stale.unlink()
         if second_name and not dry_run:
             log(f"removing {backup.name}, a second name for {target.name} left by a graft that did not finish")
             backup.unlink()

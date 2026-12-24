@@ -99,6 +99,18 @@ def test_completion_cap_never_raises_budget():
     assert seen == [128]
 
 
+def test_a_parity_pass_below_the_speed_floor_retries_and_keeps_the_trace():
+    verdicts = iter([{**PASS, "speedup": TASK.min_speedup / 2}, PASS])
+    row = ev.run_task_eval(
+        TASK, _chat([LOSE_BODY, WIN_BODY], []), lambda *_: next(verdicts),
+        turns=2, include_trace=True,
+    )
+    assert row["solved"] and row["turns"] == 2
+    first, second = row["trace"]["turns_detail"]
+    assert first["verdict"] == "fail" and "speedup" in first["reason"]
+    assert second["verdict"] == "pass"
+
+
 def test_cap_applies_every_turn():
     seen = []
     ev.run_task_eval(TASK, _chat([LOSE_BODY, WIN_BODY], seen),
@@ -382,6 +394,33 @@ def test_eval_main_trace_out_nested_dir(tmp_path, monkeypatch):
     assert summary["completion_cap"] == 1024
 
 
+@pytest.mark.parametrize("alias_kind", ["receipt", "summary", "symlink", "hardlink"])
+def test_eval_refuses_aliased_outputs_before_spending_tokens(tmp_path, monkeypatch, alias_kind):
+    seen = []
+    _patch_eval_main(monkeypatch, seen)
+    out = tmp_path / "out.jsonl"
+    out.write_text("keep receipt\n")
+    trace = tmp_path / "trace.jsonl"
+    if alias_kind == "receipt":
+        trace = out
+    elif alias_kind == "summary":
+        trace = out.with_suffix(".summary.json")
+        trace.write_text("keep summary\n")
+    elif alias_kind == "symlink":
+        trace.symlink_to(out)
+    else:
+        trace.hardlink_to(out)
+
+    prior_trace = trace.read_text()
+    with pytest.raises(SystemExit) as exc:
+        ev.main(["--source", "export", "--endpoint", "http://e",
+                 "--model", "m", "--out", str(out), "--trace-out", str(trace)])
+    assert exc.value.code == 2
+    assert seen == []
+    assert out.read_text() == "keep receipt\n"
+    assert trace.read_text() == prior_trace
+
+
 def test_eval_main_explicit_max_tokens_wins(tmp_path, monkeypatch):
     seen = []
     _patch_eval_main(monkeypatch, seen)
@@ -417,7 +456,6 @@ def test_harvest_main_rejects_duplicate_basename_runs(tmp_path):
     pa.write_text(json.dumps(_trace_row("oa-pub-040", "a", True)) + "\n")
     pb.write_text(json.dumps(_trace_row("oa-pub-040", "b", False,
                                         body=LOSE_BODY, verdict="fail")) + "\n")
-    import pytest
     with pytest.raises(SystemExit, match="run names must be unique"):
         hv.main(["--traces", str(pa), str(pb),
                  "--out", str(tmp_path / "gen8.jsonl")])

@@ -568,9 +568,12 @@ def test_a_linked_target_is_not_given_a_second_name(files, monkeypatch):
     assert sha(files["old"]) == sha(files["new"]) and litter(files["old"].parent) == []
 
 
+@pytest.mark.parametrize("linked", [False, True], ids=["file", "symlink"])
 @pytest.mark.parametrize("fault", ["wrong-file", "wrong-tensors", "flush"])
-def test_a_failure_after_the_swap_puts_the_old_file_back(files, monkeypatch, fault):
+def test_a_failure_after_the_swap_puts_the_old_file_back(files, monkeypatch, fault, linked):
     inode, said = os.stat(files["old"]).st_ino, []
+    if linked:  # the hub cache names the file by its hash, and the snapshot path is a link to it
+        files["old"].symlink_to(files["old"].rename(files["tmp"] / "blob"))
     if fault == "wrong-file":  # something else wrote the name between the rename and the check
         real = g._verify_swapped
         other = {**{name: 1 for name in BLK40}, "output.weight": 9}  # the new blk.40, and not the file that was verified
@@ -581,6 +584,31 @@ def test_a_failure_after_the_swap_puts_the_old_file_back(files, monkeypatch, fau
     else:  # the directory flush after the rename fails: the rename may not have reached the disk
         _fail_once(monkeypatch, g, "_fsync_dir", lambda n, *_: n == 2, OSError(5, "Input/output error"))
     with pytest.raises((g.Refused, OSError)):
+        g.graft(files["old"], files["patch"], replace_symlink=linked, log=said.append)
+    assert unchanged(files)
+    assert os.stat(files["old"]).st_ino == inode, "the very file from before, by the rollback link"
+    assert any("rolled back" in line for line in said)
+    monkeypatch.undo()
+    monkeypatch.setattr(g, "CHUNK", 4096)
+    assert g.graft(files["old"], files["patch"], replace_symlink=linked,
+                   log=lambda _: None)["status"] == "grafted"  # and it can be tried again
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt(), OSError(5, "Input/output error")], ids=["interrupt", "io-error"])
+def test_a_failure_as_the_rename_returns_puts_the_old_file_back(files, monkeypatch, error):
+    """The rename commits, and the failure is raised as the call returns - where a signal is delivered, before the
+    code can note the swap. It must be rolled back, not cleaned up: that would remove the backup, the old file's
+    last other name, and leave the file that was never checked at the target."""
+    inode, said = os.stat(files["old"]).st_ino, []
+    real = os.replace
+
+    def replace(src, dst):
+        real(src, dst)
+        if ".graft-" in Path(src).name:  # the swap, and not the receipt's or the rollback's rename
+            raise error
+
+    monkeypatch.setattr(os, "replace", replace)
+    with pytest.raises(type(error)):
         g.graft(files["old"], files["patch"], log=said.append)
     assert unchanged(files)
     assert os.stat(files["old"]).st_ino == inode, "the very file from before, by the rollback link"
@@ -1600,3 +1628,127 @@ def test_a_damaged_release_table_is_bad_input(tmp_path, change):
         g.load_release(path)
     with pytest.raises(g.BadInput):
         g.load_release(tmp_path / "missing.json")
+def test_check_with_no_paths_is_bad_input(tmp_path, capsys):
+    assert g.main(["check"]) == 2
+    assert "check needs a file, a directory or --repo" in capsys.readouterr().err
+
+
+def test_a_selection_that_matches_no_tensor_is_refused(files, tmp_path, capsys):
+    assert g.main(["make-patch", "--old", str(files["old"]), "--new", str(files["new"]),
+                   "--out", str(tmp_path / "none.gguf"), "--tensors", "does-not-exist.*"]) == 1
+    err = capsys.readouterr().err
+    assert "no tensor in" in err and "does-not-exist.*" in err and str(files["old"]) in err
+
+
+def test_changes_outside_the_selection_are_refused_with_a_widen_hint(files, tmp_path, capsys):
+    (tmp_path / "upstream2").mkdir()
+    wider = write_model(tmp_path / "upstream2" / "model.gguf",
+                        {**{n: 1 for n in BLK40}, "token_embd.weight": 3})
+    assert g.main(["make-patch", "--old", str(files["old"]), "--new", str(wider),
+                   "--out", str(tmp_path / "wide.gguf"), "--tensors", "blk.40.*"]) == 1
+    err = capsys.readouterr().err
+    assert "the files also differ outside" in err and "widen --tensors" in err
+
+
+def test_the_decoy_and_an_unchanged_selection_name_the_problem(files, tmp_path, capsys):
+    (tmp_path / "upstream3").mkdir()
+    decoy = write_model(tmp_path / "upstream3" / "model.gguf", {"blk.400.decoy.weight": 4})
+    assert g.main(["make-patch", "--old", str(files["old"]), "--new", str(decoy),
+                   "--out", str(tmp_path / "decoy.gguf"), "--tensors", "blk.40.*"]) == 1
+    err = capsys.readouterr().err
+    assert "the files also differ outside" in err and "blk.400.decoy.weight" in err
+
+    (tmp_path / "upstream4").mkdir()
+    same = write_model(tmp_path / "upstream4" / "model.gguf")
+    assert g.main(["make-patch", "--old", str(files["old"]), "--new", str(same),
+                   "--out", str(tmp_path / "same.gguf"), "--tensors", "blk.40.*"]) == 1
+    assert "same in both files: nothing to graft" in capsys.readouterr().err
+
+
+# ---- a model file is told by what it holds, and a flag that could do nothing is refused --------------------------------
+@pytest.mark.parametrize("name", ["9a246475f213489e57de82cea4838838f71d82c1", "MODEL.GGUF", "model.gguf.pre-graft"],
+                         ids=["hub-blob", "upper-case", "kept-backup"])
+def test_an_old_model_under_a_name_without_gguf_is_stale_and_not_passed_by_its_date(files, name, capsys):
+    """The hub cache keeps a model as a blob named by its hash. With the manifest at hand the old one was judged by
+    its date: UNVERIFIED with the advice to pass --manifest, and a pass with --date-only."""
+    blob = files["tmp"] / "blobs" / name
+    blob.parent.mkdir()
+    blob.write_bytes(files["old_bytes"])
+    os.utime(blob, (AFTER, AFTER))
+    when = g.parse_cutoff(g.DEFAULT_CUTOFF)
+    assert g.check_file(blob, files["manifest"], when) == {"verdict": "pre", "evidence": "content", "why": "3 tensors are the old ones"}
+    assert g.main(["check", str(blob), "--manifest", str(files["patch"]), "--date-only"]) == 1
+    assert f"STALE  {blob}" in capsys.readouterr().out
+    assert g.check_cache([blob.parent], manifest=files["manifest"], date_only=True, globs=("*",), log=lambda _: None) is False
+    blob.write_bytes(files["new"].read_bytes())
+    os.utime(blob, (BEFORE, BEFORE))  # the new file with a clock that was wrong
+    assert g.check_file(blob, files["manifest"], when, full=True)["verdict"] == "post"
+
+
+def test_half_a_model_under_a_name_without_gguf_is_not_passed_by_its_date(files):
+    half = files["tmp"] / "blobs" / "395c2816afa6350a6ad980d892c562912962d59c"
+    half.parent.mkdir()
+    half.write_bytes(files["old_bytes"][: len(files["old_bytes"]) // 2])
+    os.utime(half, (AFTER, AFTER))
+    result = g.check_file(half, None, g.parse_cutoff(g.DEFAULT_CUTOFF))
+    assert result["verdict"] == "unknown" and "not a whole GGUF" in result["why"]
+    assert g.check_cache([half], date_only=True, log=lambda _: None) is False
+    # what is no GGUF by its name or by its first bytes is still judged by its date, as --date-only is there for
+    note = files["tmp"] / "blobs" / "model.gguf.graft.json"
+    note.write_text("{}")
+    os.utime(note, (AFTER, AFTER))
+    assert g.check_file(note, files["manifest"], g.parse_cutoff(g.DEFAULT_CUTOFF))["verdict"] == "after-cutoff"
+
+
+def test_full_without_a_published_hash_is_bad_input_and_not_a_check_by_date(files, capsys):
+    """--full hashes the whole file against the manifest's result. Without a manifest it did nothing, and with
+    --date-only the file passed by its date under a flag that asks for every byte."""
+    os.utime(files["old"], (AFTER, AFTER))
+    for extra in ([], ["--date-only"]):
+        assert g.main(["check", str(files["old"]), "--full", *extra]) == 2
+        assert "--full hashes each whole file against the published one" in capsys.readouterr().err
+    with pytest.raises(g.BadInput, match="give --manifest"):
+        g.check_cache([files["old"]], full=True, date_only=True, log=lambda _: None)
+    assert g.check_cache([files["new"]], manifest=files["manifest"], full=True, log=lambda _: None) is True
+
+
+def test_the_hint_of_a_file_the_manifest_does_not_describe_does_not_ask_for_the_manifest(files, capsys):
+    other = write_model(files["tmp"] / "q4.gguf", tensors=TENSORS[:6])
+    os.utime(other, (AFTER, AFTER))
+    assert g.main(["check", str(other), "--manifest", str(files["patch"])]) == 1
+    out = capsys.readouterr().out
+    assert "the manifest does not describe this file" in out and "pass --manifest" not in out
+    assert "--date-only accepts the date" in out
+    assert g.main(["check", str(other)]) == 1
+    assert "pass --manifest to check its content" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("command", ["make-patch", "fetch-patch"])
+def test_the_manifest_beside_the_patch_is_not_written_over_a_file_the_patch_is_made_from(files, hub, command):
+    """OUT.json is written as well as OUT. A model whose name is the patch's name with .json was replaced by it."""
+    model = files["tmp"] / "cache" / "p.gguf.json"
+    os.link(files["old"], model)  # the cached model under a second name, which is the name of the manifest
+    out = files["tmp"] / "cache" / "p.gguf"
+    with pytest.raises(g.BadInput, match=r"p\.gguf\.json, the manifest beside --out, is .*which the patch is made from"):
+        if command == "make-patch":
+            g.make_patch(model, files["new"], out)
+        else:
+            g.fetch_patch(files["old"], out, hub.release, log=lambda _: None)
+    assert model.read_bytes() == files["old_bytes"] and not out.exists()
+
+
+@pytest.mark.parametrize("change", ["same-tensors", "same-file"])
+def test_a_manifest_that_changes_nothing_is_bad_input_and_does_not_pass_the_old_file(files, tmp_path, change, capsys):
+    """Its "new" tensors are the old ones, so `check` said PASS for the file from before the update."""
+    manifest = json.loads(json.dumps(files["manifest"]))
+    if change == "same-tensors":
+        for tensor in manifest["tensors"]:
+            tensor["new_sha256"] = tensor["old_sha256"]
+    else:
+        manifest["result"]["sha256"] = manifest["base"]["sha256"]
+    path = tmp_path / "nothing.json"
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(g.BadInput, match="it changes nothing"):
+        g.load_manifest(path)
+    assert g.main(["check", str(files["old"]), "--manifest", str(path)]) == 2
+    assert "it changes nothing" in capsys.readouterr().err

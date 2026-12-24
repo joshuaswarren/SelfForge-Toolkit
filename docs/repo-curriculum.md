@@ -20,7 +20,10 @@ by kernel markers in the patch (`__global__`, `@triton.jit`, `[[kernel]]`).
 A slice row (`selfforge-repo-slice/1`) carries the commit's title and body as
 the task text, the per-file unified patches, and the file list of the parent
 tree (the `discover` format's candidate set). Commits with no task text or an
-empty diff are skipped with a counted reason.
+empty diff are skipped with a counted reason, and so is a commit whose message,
+diff or file names are not UTF-8. A patch is git's own text: a form feed, a
+carriage return or U+2028 inside a line stays there. `--max-slices N` caps the
+slices, so with `--granularity all` it can cut a commit after its `pr` slice.
 
 ## Five formats
 
@@ -34,13 +37,15 @@ format:
 | Format | Prompt | Answer | Skipped when |
 |---|---|---|---|
 | `whole` | task | the complete unified diff | never |
-| `resume` | task + first half of the change | the remaining half | never |
+| `resume` | task + first half of the change | the remaining half | the patch is one line |
 | `plan` | task | numbered per-file plan with hunk counts | never |
 | `discover` | task + repository file list | the paths the change touches | no candidate file list |
 | `repair` | task + pre-change code | post-change code | pure addition (nothing broken) |
 
 `--formats whole,repair` selects a subset. Skipped rows are counted with their
-reason in the emit summary — nothing is fabricated to fill a slot.
+reason in the emit summary — nothing is fabricated to fill a slot. In an
+imported slice, a file with no patch text is not part of the diff, and a slice
+with no `slice_id`, or a file with no `path` or `patch`, is refused by name.
 
 ## Joint long/short mixing
 
@@ -59,7 +64,9 @@ the order is a pure function of (rows, seed, share).
 When a pool is too small for the target share, the other pool drains in order
 and `report.json` records `target_long_share` next to `achieved_long_share` —
 the achieved value is the truth, never padded. `--holdout N` sends the last N
-mixed rows to `valid.jsonl`; both files are sha256'd into the report.
+mixed rows to `valid.jsonl`; the report has the sha256 of each file the run
+wrote. A holdout that leaves no training row is refused, and so is a run with no
+holdout into a directory that already has a `valid.jsonl`.
 
 ## Reviewer notes
 

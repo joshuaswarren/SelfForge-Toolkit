@@ -48,7 +48,8 @@ The lock is ``flock`` on the directory, so this runs on Linux and macOS and not 
 ``check`` uses two kinds of evidence. With ``--release`` it hashes each whole file and looks the hash up in a
 table of the published files, which also covers the shards an update did not change. With ``--manifest`` it
 hashes the selected tensors of each file. Either settles it: new, old, or neither. Without them, or for a file
-the manifest does not describe, it has only the file's modification time. A file last written before
+the manifest does not describe, it has only the file's modification time. A GGUF is told by its name or by its
+first four bytes, so a blob of the hub cache, which is named by its hash, is read like any other. A file last written before
 ``--cutoff`` (2026-12-07 UTC by default) cannot be a file published after it. A file written later proves
 nothing, because a copy of an old file is new on disk; it passes only with ``--date-only``.
 
@@ -255,6 +256,10 @@ def validate_manifest(manifest: Any, source: str) -> dict[str, Any]:
             raise bad(f"tensor {t['name']} runs past the end of the file")
     if len({t["name"] for t in tensors}) != len(tensors):
         raise bad("a tensor is listed twice")
+    # make-patch and fetch-patch refuse to write such a patch. One written by hand would make `check` call the old
+    # file the new one: its tensors hash to the "new" ones of the manifest.
+    if manifest["base"]["sha256"] == manifest["result"]["sha256"] or all(t["old_sha256"] == t["new_sha256"] for t in tensors):
+        raise bad("it changes nothing: the old and the new file are the same")
     return manifest
 
 
@@ -365,9 +370,11 @@ def _regions(gguf: Gguf) -> Iterator[tuple[int, int, str, dict[str, Any] | None]
 
 
 def _refuse_overwrite(out: Path, *inputs: Path) -> None:
-    for path in inputs:
-        if out.exists() and path.exists() and os.path.samefile(out, path):
-            raise BadInput(f"--out {out} is {path}, which the patch is made from")
+    """Neither the patch nor the manifest that is written beside it as OUT.json may take the place of an input."""
+    for written, what in ((out, f"--out {out}"), (Path(str(out) + ".json"), f"{out}.json, the manifest beside --out,")):
+        for path in inputs:
+            if written.exists() and path.exists() and os.path.samefile(written, path):
+                raise BadInput(f"{what} is {path}, which the patch is made from")
 
 
 def _write_patch(out: Path, arch: str, reader: Any, data: Callable[[Any], Any], base: dict[str, Any],
@@ -796,13 +803,18 @@ def graft(target: Path, patch: Path, *, keep_backup: bool = False, replace_symli
                 os.link(target, backup)
             made_backup = True
             _fsync_dir(directory)
-            os.replace(tmp, target)
+            # `swapped` before the rename, and the rollback told by the temporary file: a signal that arrives as
+            # `os.replace` returns lands before the next line runs, with the rename committed. Taken for a failure
+            # before the swap, its cleanup would remove `backup`, the old file's last other name, and leave the
+            # new file at the target. A rename that failed leaves the temporary file, and the old cleanup undoes
+            # that: there `backup` over the target would be rename's no-op on two names of one file.
             swapped = True
+            os.replace(tmp, target)
             _fsync_dir(directory)
             _verify_swapped(target, verified, manifest)
         except BaseException:
-            if swapped:  # put the old file back; `backup` is the old file under another name
-                try:
+            if swapped and not tmp.exists():  # the rename committed: put the old file back; `backup` is the old
+                try:                          # file under another name
                     os.replace(backup, target)
                 except OSError as e:
                     raise RollbackFailed(f"the graft failed after the rename, and the old file could not be put back "
@@ -897,6 +909,18 @@ def absent_shards(files: list[Path]) -> list[Path]:
     return list(absent)
 
 
+def is_gguf(path: Path) -> bool:
+    """A GGUF file by its name or by its first four bytes.
+
+    The hub cache keeps each model as a blob named by its hash, a copy can be named MODEL.GGUF, and
+    `graft --keep-backup` leaves the old model as NAME.gguf.pre-graft. Told by the name alone, such a file was
+    judged by its date with a manifest at hand that says it is the old one."""
+    if path.suffix.lower() == ".gguf":
+        return True
+    with open(path, "rb") as fh:
+        return fh.read(4) == b"GGUF"
+
+
 def check_file(path: Path, manifest: dict[str, Any] | None, cutoff: float, *, full: bool = False) -> dict[str, Any]:
     """{"verdict": "post" | "pre" | "unknown" | "missing" | "stale-date" | "after-cutoff",
     "evidence": "content" | "date" | "none", "why"}.
@@ -906,7 +930,8 @@ def check_file(path: Path, manifest: dict[str, Any] | None, cutoff: float, *, fu
         return {"verdict": "missing", "evidence": "none",
                 "why": f"a link to {os.readlink(path)}, which is not there; download the file again"}
     why_date = ""
-    if manifest is not None and path.suffix == ".gguf":
+    model = is_gguf(path)
+    if manifest is not None and model:
         state, why = tensor_state(path, manifest)
         if state == "post" and full:
             digest = hash_file(path)
@@ -918,7 +943,7 @@ def check_file(path: Path, manifest: dict[str, Any] | None, cutoff: float, *, fu
         if state != "other":
             return {"verdict": state, "evidence": "content", "why": why}
         why_date = f"the manifest does not describe this file ({why}); "
-    if path.suffix == ".gguf":
+    if model:
         try:
             read_gguf(path)
         except Exception as e:
@@ -942,6 +967,9 @@ def check_cache(paths: list[Path], *, manifest: dict[str, Any] | None = None, re
     With `release` each whole file is hashed, and only its hash decides."""
     if release is not None and (manifest is not None or date_only):
         raise BadInput("a release table settles every file by its hash: leave out --manifest and --date-only")
+    if full and manifest is None and release is None:
+        raise BadInput("--full hashes each whole file against the published one, which only a manifest names: "
+                       "give --manifest, or --release for the table of published files")
     when = parse_cutoff(cutoff)
     files = find_models(paths, globs)
     if not files:
@@ -962,7 +990,8 @@ def check_cache(paths: list[Path], *, manifest: dict[str, Any] | None = None, re
                 "after-cutoff": "PASS (date only)" if date_only else "UNVERIFIED"}[verdict]
         hint = {"pre": "; graft the patch, or download the file again",
                 "stale-date": "; --release tells a file the update did not change from an old one",
-                "after-cutoff": "" if date_only else "; pass --manifest to check its content, or --date-only to accept the date"}
+                "after-cutoff": "" if date_only else "; --date-only accepts the date" if manifest is not None
+                else "; pass --manifest to check its content, or --date-only to accept the date"}
         log(f"{word}  {path}: {result['why']}{hint.get(verdict, '')}")
         ok = ok and passed
     named = set(map(Path, paths))

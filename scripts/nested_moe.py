@@ -101,15 +101,18 @@ def remove_experts(stats: LayerStats, count: int, removed: Sequence[int] = ()) -
     for _ in range(count):
         margin = alone + 2 * cross
         cost = margin[0].tolist()
-        _, response, ending = (1 - (error[:, None] + margin) / energy[:, None]).tolist()
-        if len(left) == 1:  # nothing stays, so both shares are 0 and the floor holds; here they are rounding noise
-            response = ending = [0.0] * stats.experts
-        admissible = [e for e in left if ending[e] >= response[e]]
+        lost = (error[:, None] + margin) / energy[:, None]
+        # The floor is decided on these shares, not on the retentions of the receipt below: a loss below
+        # the float64 resolution of its energy rounds the retention to 1, and 1 >= 1 would admit anything.
+        resp_loss, end_loss = lost[1:].tolist()
+        if len(left) == 1:  # nothing stays, so every error share is 1 and the floor holds; here they are rounding noise
+            resp_loss = end_loss = [1.0] * stats.experts
+        admissible = [e for e in left if end_loss[e] <= resp_loss[e]]
         if admissible:
             pick = min(admissible, key=lambda e: (cost[e], e))
         else:
-            pick = min(left, key=lambda e: (-ending[e], e))
-        out.append(Removal(pick, cost[pick], ending[pick], response[pick], not admissible))
+            pick = min(left, key=lambda e: (end_loss[e], e))
+        out.append(Removal(pick, cost[pick], 1 - end_loss[pick], 1 - resp_loss[pick], not admissible))
         remove(pick)
     return out
 
@@ -223,6 +226,30 @@ def _on_pool(gate: torch.nn.Module, forward: Callable, pool: Sequence[int]) -> C
     return run
 
 
+def _own_forward(gate: torch.nn.Module) -> str:
+    """The attribute that holds the router's own forward. accelerate puts a ``forward`` of its own on a
+    module whose weights it keeps on disk or on another device. That one reads the weights in and then
+    calls ``_old_forward``, and the pool's rows can only be cut from weights that have been read."""
+    return "_old_forward" if hasattr(gate, "_hf_hook") and "_old_forward" in gate.__dict__ else "forward"
+
+
+def _full_router(gate: torch.nn.Module) -> Callable:
+    """The router's forward as it is now, for a caller that needs the full router while a pool is in front of it.
+    Under accelerate the pool goes behind accelerate's ``forward``, so that one would route within the pool."""
+    if _own_forward(gate) == "forward":
+        return gate.forward
+    own = gate._old_forward
+
+    def route(x: torch.Tensor):
+        pooled, gate._old_forward = gate._old_forward, own
+        try:
+            return gate.forward(x)
+        finally:
+            gate._old_forward = pooled
+
+    return route
+
+
 def _check_pools(model: torch.nn.Module, pools: Pools) -> list[torch.nn.Module]:
     """The gates of the MoE blocks, or a refusal of ``pools`` that they cannot route within."""
     gates = [block.gate for block in moe_blocks(model)]
@@ -242,18 +269,19 @@ def restrict_routing(model: torch.nn.Module, pools: Pools) -> Generator[None]:
     made inside is a model of that budget for good: leaving the context frees the original only.
     """
     gates = _check_pools(model, pools)
-    if any(hasattr(gate.forward, "nested_pool") for gate in gates):
+    slots = [_own_forward(gate) for gate in gates]
+    if any(hasattr(getattr(gate, slot), "nested_pool") for gate, slot in zip(gates, slots)):
         raise ValueError("the routing is already restricted")
-    before = [(gate, gate.__dict__.get("forward")) for gate in gates]
+    before = [(gate, slot, gate.__dict__.get(slot)) for gate, slot in zip(gates, slots)]
     try:
-        for gate, pool in zip(gates, pools):
-            gate.forward = _on_pool(gate, gate.forward, pool)
+        for gate, slot, pool in zip(gates, slots, pools):
+            setattr(gate, slot, _on_pool(gate, getattr(gate, slot), pool))
         yield
     finally:
-        for gate, forward in before:
-            gate.__dict__.pop("forward", None)
+        for gate, slot, forward in before:
+            gate.__dict__.pop(slot, None)
             if forward is not None:
-                gate.forward = forward
+                setattr(gate, slot, forward)
 
 
 def calibration_masks(input_ids: torch.Tensor, response: torch.Tensor, end_ids: Iterable[int], *,
@@ -297,7 +325,7 @@ def collect_stats(model: torch.nn.Module, batches: Iterable[tuple[Mapping, tuple
     masks: tuple[torch.Tensor, ...] = ()
 
     def observe(block: torch.nn.Module, layer: LayerStats):
-        route = block.gate.forward  # the full router, taken before restrict_routing replaces it
+        route = _full_router(block.gate)  # taken before restrict_routing replaces it
 
         def hook(_gate, args):
             sampled, response, ending = (m.reshape(-1).to(args[0].device) for m in masks)
@@ -373,14 +401,22 @@ def paired_backward(model: torch.nn.Module, small: Pools, large: Pools,
     # Both before the first backward: a refusal after it would leave half a gradient in .grad.
     _maskable(model, small)
     _check_pools(model, large)
-    losses = []
+    losses, begun = [], False
     for pools, mask in ((small, contextlib.nullcontext()), (large, mask_shared_experts(model, small))):
         with restrict_routing(model, pools), mask:
-            loss = loss_fn(model)
-            if not bool(torch.isfinite(loss)):
+            try:
+                loss = loss_fn(model)
+                finite = bool(torch.isfinite(loss))
+                if finite:
+                    begun = True
+                    (loss / 2).backward()
+            except Exception as error:  # out of memory, say; a caller may skip the batch and go on
+                if begun:
+                    error.add_note("a part of the pair's gradient may be in .grad, so call zero_grad() before going on")
+                raise
+            if not finite:
                 raise ValueError(f"the loss is not finite: {loss.item()}" + (
                     "; the smaller budget's half gradient is already in .grad, so call zero_grad() before going on"
                     if losses else ""))
-            (loss / 2).backward()
         losses.append(loss.item())
     return losses[0], losses[1]

@@ -91,6 +91,8 @@ def load_attempts(lines) -> dict:
 
 
 def _complete(tasks: dict, n: int) -> set:
+    if type(n) is not int or n < 1:
+        raise ValueError("attempts_per_task must be a positive integer")
     if any(len(attempts) > n for attempts in tasks.values()):
         raise ValueError(f"a task has more than {n} attempts; pass --attempts-per-task")
     return {task for task, attempts in tasks.items() if len(attempts) == n}
@@ -178,9 +180,8 @@ def select(results: dict[str, list[Setting]], mode: str, *, max_drop: float = 5.
     """
     if mode not in MODES:
         raise ValueError(f"unknown mode: {mode}")
-    # Written as one positive test: a NaN limit fails it, and would otherwise switch its rule off.
-    if not (max_drop >= 0 and tie_points >= 0 and 0 <= min_coverage <= 1):
-        raise ValueError("max_drop and tie_points must be at least 0 and min_coverage between 0 and 1")
+    if not (0 <= max_drop < math.inf and 0 <= tie_points < math.inf and 0 <= min_coverage <= 1):
+        raise ValueError("max_drop and tie_points must be finite and at least 0 and min_coverage between 0 and 1")
     table = {}
     for policy, settings in results.items():
         deltas = [s.delta for s in settings if s.delta is not None]
@@ -225,7 +226,7 @@ def budget_curves(base: dict, candidate: dict, benchmark: str, budgets: list[int
                   attempts_per_task: int = 3) -> dict:
     """Base and candidate curves at each effort, all on the tasks complete in every one of those runs."""
     arms = {"base": base, "candidate": candidate}
-    tasks = set.intersection(*(_complete(arm[benchmark, e], attempts_per_task)
+    tasks = set.intersection(*(_complete(arm.get((benchmark, e), {}), attempts_per_task)
                                for arm in arms.values() for e in EFFORTS))
     if not tasks:
         return {"tasks": 0}
@@ -245,12 +246,12 @@ def report(runs: dict, mode: str, *, base: str = "base", budgets: list[int],
             raise ValueError(f"a token budget must be a whole number of at least 0, got {budget!r}")
     benchmarks = sorted({benchmark for run in runs.values() for benchmark, _ in run})
     keys = [(benchmark, effort) for benchmark in benchmarks for effort in EFFORTS]
-    known = {key: set().union(*(run[key] for run in runs.values())) for key in keys}
+    known = {key: set().union(*(run.get(key, {}) for run in runs.values())) for key in keys}
     for key in keys:
-        if not _complete(runs[base][key], attempts_per_task):
+        if not _complete(runs[base].get(key, {}), attempts_per_task):
             raise ValueError(f"no complete {base!r} task for {'/'.join(key)}")
     checkpoints = sorted(set(runs) - {base})
-    results = {p: [compare(runs[base][key], runs[p][key], *key, len(known[key]), attempts_per_task)
+    results = {p: [compare(runs[base][key], runs[p].get(key, {}), *key, len(known[key]), attempts_per_task)
                    for key in keys] for p in checkpoints}
     chosen = select(results, mode, **limits)
     for policy, row in chosen["candidates"].items():

@@ -350,11 +350,12 @@ python3 scripts/agent_injection_bench.py \
 # with live git status and repo visibility (docs/wb336-preexec-safety.md)
 python3 scripts/preexec_safety_eval.py --arm rules
 
-# a publisher replaced a few tensors of a cached GGUF: graft them from a small
-# patch in place of a re-download, and refuse a retrain on a cache that is
-# still the old file (docs/wb338-gguf-delta-graft.md)
-python3 scripts/gguf_delta_graft.py graft --target cache/model.gguf --patch blk40.gguf
-python3 scripts/gguf_delta_graft.py check cache/ --manifest blk40.gguf.json
+# Qwen replaced the MTP layer of Qwen4-35B-A3B on 2026-12-07: find a GGUF cache
+# from before it, download the changed tensors alone (594 MB for UD-Q4_K_XL)
+# and graft them in (docs/wb338-gguf-delta-graft.md)
+python3 scripts/gguf_delta_graft.py check --release models/UD-Q4_K_XL
+python3 scripts/gguf_delta_graft.py fetch-patch --target models/UD-Q4_K_XL/SHARD1.gguf --out blk40.gguf
+python3 scripts/gguf_delta_graft.py graft --target models/UD-Q4_K_XL/SHARD1.gguf --patch blk40.gguf
 ```
 
 The tensor-type generator (`gen_ad_tensor_types.py`) understands an
@@ -388,7 +389,7 @@ licenses + provenance beside each tree):
 - `scripts/verify_export.py` — pre-upload integer-tensor integrity gate
 - `scripts/gguf_delta_graft.py` — byte-exact tensor patch for a cached GGUF
   (temporary file, flush, SHA-256 against the published file, one rename,
-  rollback), and the cache check before a retrain; see
+  rollback), its download by byte range, and the cache check before a retrain; see
   `docs/wb338-gguf-delta-graft.md`
 - `scripts/promote_flagship.py` — promotes winning generation GGUF, LoRA GGUF, and MLX-4bit weights directly into flagship `joshuaswarren/SelfForge-35B` via server-side `CommitOperationCopy` (refuses to overwrite prior generations by default)
 - `scripts/delight.py` — Delightful Policy Gradient gate, GRPO

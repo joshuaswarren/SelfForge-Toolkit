@@ -42,13 +42,16 @@ import hashlib
 import json
 import re
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Iterable, Iterator
 
 MLX_VERSION = "0.33.0"
 MLX_COMMIT = "e3bfb83227c593f289824ee011d1e13e1f44ceb7"
+# Revisions the mirror was read against. `main` is the head on 2026-12-24: #5182 made the window end of
+# the key range 64-bit, and #5214 added a windowed backward for GPUs without Neural Accelerators.
+REVISIONS = {"v0.33.0": MLX_COMMIT, "main": "3495c5546d00c3de399f76d01a7325182c4563f8"}
 INT_MAX = 2**31 - 1
 
 # (BQ, BK) the host picks for the full-attention kernels in v0.33.0.
@@ -100,17 +103,26 @@ class AttnParams:
     align_K: bool
 
 
-def host_params(qL: int, kL: int, bq: int, bk: int) -> AttnParams:
-    """What ``sdpa_full_self_attention_{nax,metal}`` put in ``AttnParams``."""
+def host_params(qL: int, kL: int, bq: int, bk: int, *, widen: bool = False) -> AttnParams:
+    """What ``sdpa_full_self_attention_{nax,metal}`` put in ``AttnParams``.
+
+    ``widen`` is what the NAX host does to a causal call without an array mask
+    at head dim 256 or 512, when K and V are slices of a longer cache: it
+    rounds ``kL`` up to whole key blocks and keeps the offset of the true
+    ``kL``, so the causal mask has to hide the rows past the end.
+    """
     if qL < 1 or kL < 1 or bq < 1 or bk < 1:
         raise ValueError("qL, kL, bq and bk must be >= 1")
+    qL_off = kL - qL
+    if widen:
+        kL = (kL + bk - 1) // bk * bk
     nq_aligned, nk_aligned = qL // bq, kL // bk
     return AttnParams(
         qL=qL, kL=kL, BQ=bq, BK=bk,
         NQ=(qL + bq - 1) // bq, NK=(kL + bk - 1) // bk,
         NQ_aligned=nq_aligned, NK_aligned=nk_aligned,
         qL_rem=qL - nq_aligned * bq, kL_rem=kL - nk_aligned * bk,
-        qL_off=kL - qL,
+        qL_off=qL_off,
         align_Q=qL % bq == 0, align_K=kL % bk == 0,
     )
 
@@ -118,18 +130,27 @@ def host_params(qL: int, kL: int, bq: int, bk: int) -> AttnParams:
 def fused_refusal(
     qL: int, kL: int, *, window_size: int = -1, do_causal: bool = False,
     has_arr_mask: bool = False, output_logsumexp: bool = False,
+    revision: str = "v0.33.0", nax: bool = True,
 ) -> str | None:
     """Why ``has_fused_kernel`` turns a call away, or ``None`` if it does not.
 
     Only the tests on sequence lengths, window and training are mirrored; head
     dims, dtype and device are the caller's business. ``output_logsumexp`` is
-    what MLX sets while tracing gradients on a GPU with a float query.
+    what MLX sets while tracing gradients on a GPU with a float query. ``nax``
+    (a GPU with Neural Accelerators) matters on ``main`` only.
     """
+    if revision not in REVISIONS:
+        raise ValueError(f"unknown revision {revision!r}; known: {sorted(REVISIONS)}")
     if window_size > 0 and qL > 8 and qL > kL:
         return "full attention with a window needs qL <= kL"
-    if output_logsumexp and window_size > 0:
+    if revision == "main":
+        if output_logsumexp and (window_size > 0 or has_arr_mask) and nax:
+            return "the backward pass with a window or an array mask is NYI on NAX GPUs"
+        if output_logsumexp and qL <= 8:
+            return "the vector attention kernel does not produce a logsumexp"
+    elif output_logsumexp and window_size > 0:
         return "window support for backward attention is NYI"
-    if output_logsumexp and has_arr_mask:
+    elif output_logsumexp and has_arr_mask:
         return "the backward pass does not support an array mask"
     if qL > 8:
         if do_causal and not has_arr_mask and qL > kL:
@@ -165,8 +186,14 @@ class BlockPlan:
     kb_win_hi: int
 
 
-def block_plan(p: AttnParams, tid_x: int, *, do_causal: bool, window_size: int) -> BlockPlan:
-    """The statements between ``int kb_lim = params->NK;`` and the key loop."""
+def block_plan(
+    p: AttnParams, tid_x: int, *, do_causal: bool, window_size: int, range64: bool = False,
+) -> BlockPlan:
+    """The statements between ``int kb_lim = params->NK;`` and the key loop.
+
+    ``range64`` is the arithmetic of ``main``: the window's upper end is worked
+    out in ``int64_t`` and cut to the key blocks before it is narrowed.
+    """
     BQ, BK, W = p.BQ, p.BK, window_size
     has_window = W > 0
 
@@ -183,6 +210,8 @@ def block_plan(p: AttnParams, tid_x: int, *, do_causal: bool, window_size: int) 
         kb_lim = cdiv(i32(q_max + BK - 1), BK)
         kb_lim = min(p.NK, kb_lim)
         kb_min_causal = cdiv(q_min, BK)
+    elif has_window and range64:
+        kb_lim = min(p.NK, cdiv(q_max + W - 1 + BK - 1, BK))
     elif has_window:
         k_max = i32(q_max + W - 1)
         kb_lim = cdiv(i32(k_max + BK - 1), BK)
@@ -192,7 +221,7 @@ def block_plan(p: AttnParams, tid_x: int, *, do_causal: bool, window_size: int) 
         k_min = max(0, i32(q_min - W + 1))
         kb_start = cdiv(k_min, BK)
         common_k_min = max(0, i32(q_max - W))
-        common_k_max = i32(q_min + W)
+        common_k_max = min(p.NK * BK, q_min + W) if range64 else i32(q_min + W)
         kb_win_lo = cdiv(i32(common_k_min + BK - 1), BK)
         kb_win_hi = cdiv(common_k_max, BK)
 
@@ -231,13 +260,14 @@ def _element_hidden(
 
 def kernel_visible(
     p: AttnParams, *, do_causal: bool, window_size: int, element_mask: str = "per_flag",
+    range64: bool = False,
 ) -> tuple[int, ...]:
     """Per query row, a bitmask (bit ``c`` set) of the keys the kernel keeps."""
     if element_mask not in ELEMENT_MASKS:
         raise ValueError(f"element_mask must be one of {ELEMENT_MASKS}")
     rows = [0] * p.qL
     for tid_x in range(p.NQ):
-        plan = block_plan(p, tid_x, do_causal=do_causal, window_size=window_size)
+        plan = block_plan(p, tid_x, do_causal=do_causal, window_size=window_size, range64=range64)
         first = tid_x * p.BQ
         n_rows = min(p.BQ, p.qL - first)  # store_rows drops rows past qL
         for kb in range(plan.kb_start, plan.kb_lim):
@@ -304,6 +334,44 @@ def split_kernel_visible(qL: int, kL: int, bk: int) -> tuple[int, ...]:
     return tuple(rows)
 
 
+def vjp_tile_skipped(
+    i0: int, bq_len: int, j0: int, bk_len: int, diag_off: int, *, do_causal: bool, window_size: int,
+) -> bool:
+    """The two ``continue`` tests of ``sdpa_vjp_blocked`` on ``main`` (#5214)."""
+    if do_causal and j0 > i0 + bq_len - 1 + diag_off:
+        return True
+    return window_size > 0 and (
+        i0 + diag_off - (j0 + bk_len - 1) >= window_size
+        or (not do_causal and j0 - (i0 + bq_len - 1 + diag_off) >= window_size))
+
+
+def vjp_visible(
+    qL: int, kL: int, bq: int, bk: int, *, do_causal: bool, window_size: int,
+) -> tuple[tuple[int, ...], int]:
+    """(row bitmasks, tiles run for nothing) of the blocked backward on ``main``:
+    the tile skip above, then the element test of ``sdpa_vjp_ds_impl``."""
+    diag_off, rows, wasted = kL - qL, [0] * qL, 0
+    for j0 in range(0, kL, bk):
+        bk_len = min(bk, kL - j0)
+        for i0 in range(0, qL, bq):
+            bq_len = min(bq, qL - i0)
+            if vjp_tile_skipped(i0, bq_len, j0, bk_len, diag_off,
+                                do_causal=do_causal, window_size=window_size):
+                continue
+            seen = 0
+            for row in range(i0, i0 + bq_len):
+                r = row + diag_off
+                bits = 0
+                for c in range(j0, j0 + bk_len):
+                    masked = (do_causal and c > r) or (window_size > 0 and (
+                        r - c >= window_size or (not do_causal and c - r >= window_size)))
+                    bits |= (not masked) << c
+                rows[row] |= bits
+                seen |= bits
+            wasted += not seen
+    return tuple(rows), wasted
+
+
 # ----------------------------------------------------------------- comparing
 
 
@@ -316,6 +384,7 @@ class Case:
     do_causal: bool
     window_size: int
     element_mask: str = "per_flag"
+    range64: bool = False  # the key range of `main` instead of v0.33.0
 
 
 @dataclass(frozen=True)
@@ -330,18 +399,31 @@ def _bits(mask: int) -> list[int]:
     return [i for i in range(mask.bit_length()) if mask >> i & 1]
 
 
-def check_case(case: Case) -> Mismatch | None:
-    p = host_params(case.qL, case.kL, case.bq, case.bk)
-    got = kernel_visible(
-        p, do_causal=case.do_causal, window_size=case.window_size,
-        element_mask=case.element_mask,
-    )
+def _first_mismatch(case: Case, got: tuple[int, ...]) -> Mismatch | None:
     want = reference_visible(
         case.qL, case.kL, do_causal=case.do_causal, window_size=case.window_size)
     for row, (g, w) in enumerate(zip(got, want)):
         if g != w:
             return Mismatch(case, row, _bits(g & ~w), _bits(w & ~g))
     return None
+
+
+def check_case(case: Case) -> Mismatch | None:
+    p = host_params(case.qL, case.kL, case.bq, case.bk)
+    return _first_mismatch(case, kernel_visible(
+        p, do_causal=case.do_causal, window_size=case.window_size,
+        element_mask=case.element_mask, range64=case.range64,
+    ))
+
+
+def _vjp(case: Case) -> tuple[tuple[int, ...], int]:
+    return vjp_visible(case.qL, case.kL, case.bq, case.bk,
+                       do_causal=case.do_causal, window_size=case.window_size)
+
+
+def check_vjp_case(case: Case) -> Mismatch | None:
+    """``check_case`` for the backward; ``bq`` and ``bk`` are the tile sizes."""
+    return _first_mismatch(case, _vjp(case)[0])
 
 
 def wasted_blocks(case: Case) -> int:
@@ -351,7 +433,8 @@ def wasted_blocks(case: Case) -> int:
         case.qL, case.kL, do_causal=case.do_causal, window_size=case.window_size)
     wasted = 0
     for tid_x in range(p.NQ):
-        plan = block_plan(p, tid_x, do_causal=case.do_causal, window_size=case.window_size)
+        plan = block_plan(p, tid_x, do_causal=case.do_causal, window_size=case.window_size,
+                          range64=case.range64)
         seen = 0
         for i in range(tid_x * p.BQ, min(p.qL, (tid_x + 1) * p.BQ)):
             seen |= want[i]
@@ -363,7 +446,7 @@ def wasted_blocks(case: Case) -> int:
 
 def grid(
     max_len: int, block_sizes: Iterable[tuple[int, int]],
-    *, element_masks: Iterable[str] = ELEMENT_MASKS,
+    *, element_masks: Iterable[str] = ELEMENT_MASKS, range64: bool = False,
 ) -> Iterator[Case]:
     """Every (qL, kL) up to ``max_len``, each window that can change the mask
     plus one that cannot, with and without the causal mask."""
@@ -374,7 +457,7 @@ def grid(
                 for window in (-1, *range(1, max(qL, kL) + 2)):
                     for causal in (False, True):
                         for em in element_masks if window > 0 else element_masks[:1]:
-                            yield Case(qL, kL, bq, bk, causal, window, em)
+                            yield Case(qL, kL, bq, bk, causal, window, em, range64)
 
 
 @dataclass
@@ -392,17 +475,18 @@ class SweepReport:
         return self.mismatches_in_domain == 0
 
 
-def sweep(cases: Iterable[Case]) -> SweepReport:
+def sweep(cases: Iterable[Case], *, backward: bool = False) -> SweepReport:
     """Compare kernel and definition; split results by the host's length gate."""
     rep = SweepReport()
+    check = check_vjp_case if backward else check_case
     for case in cases:
         rep.cases += 1
         inside = in_kernel_domain(
             case.qL, case.kL, window_size=case.window_size, do_causal=case.do_causal)
-        bad = check_case(case)
+        bad = check(case)
         if inside:
             rep.in_domain += 1
-            rep.wasted_blocks_in_domain += wasted_blocks(case)
+            rep.wasted_blocks_in_domain += _vjp(case)[1] if backward else wasted_blocks(case)
             if bad:
                 rep.mismatches_in_domain += 1
                 rep.first_in_domain = rep.first_in_domain or bad
@@ -439,7 +523,8 @@ def branch_signatures(case: Case) -> set[Signature]:
     mode = ("causal" if case.do_causal else "full") + ("+window" if case.window_size > 0 else "")
     out: set[Signature] = set()
     for tid_x in range(p.NQ):
-        plan = block_plan(p, tid_x, do_causal=case.do_causal, window_size=case.window_size)
+        plan = block_plan(p, tid_x, do_causal=case.do_causal, window_size=case.window_size,
+                          range64=case.range64)
         ragged_q = not p.align_Q and tid_x == p.NQ_aligned
         late_start, early_stop = plan.kb_start > 0, plan.kb_lim < p.NK
         head = (p.BQ, p.BK, mode, ragged_q)
@@ -491,7 +576,9 @@ UPSTREAM_METAL_WINDOW_TESTS = (
 
 BACKENDS = {
     # backend -> ((block-size name, element mask, head dims it serves), ...)
-    "nax": (("nax", "per_flag", (64, 72, 80, 96, 128, 192, 256)),
+    # On a NAX GPU head dim 192 goes to the steel kernel, and so does float32 with TF32 off. 72 and 80
+    # reach the NAX kernel only padded to 96, which the host never does while gradients are traced.
+    "nax": (("nax", "per_flag", (64, 96, 128, 256)),
             ("nax_d512", "per_flag", (512,))),
     # fp16 head dim 256 on 'd' GPUs uses BK 32; not modelled.
     "steel": (("steel", "predicate", (64, 72, 80, 96)),
@@ -586,6 +673,23 @@ kb_win_lo = (common_k_min + BK - 1) / BK;
 kb_win_hi = common_k_max / BK;
 }
 """
+# `main` since #5182.
+_RANGE64 = _RANGE.replace("""
+int k_max = q_max + window_size - 1;
+kb_lim = (k_max + BK - 1) / BK;
+kb_lim = min(params->NK, kb_lim);
+""", """
+int64_t k_max = int64_t(q_max) + window_size - 1;
+int64_t kb_lim_64 = (k_max + BK - 1) / BK;
+kb_lim = min(int64_t(params->NK), kb_lim_64);
+""").replace("""
+auto common_k_min = max(0, q_max - window_size);
+auto common_k_max = q_min + window_size;
+""", """
+int common_k_min = max(0, q_max - window_size);
+int64_t common_k_max =
+min(int64_t(params->NK) * BK, int64_t(q_min) + window_size);
+""")
 _FLAGS = """
 const bool is_causal_masked = do_causal && (kb >= kb_min_causal);
 const bool is_win_lo_masked = has_window && (kb < kb_win_lo);
@@ -655,10 +759,22 @@ ANCHORS: dict[str, dict[str, tuple[str, int]]] = {
     },
 }
 
-# sha256 of the files the mirror was read against (mlx v0.33.0).
+def anchors(kernel: str, revision: str) -> dict[str, tuple[str, int]]:
+    """``ANCHORS`` holds v0.33.0; on ``main`` only the key range differs."""
+    found = ANCHORS[kernel]
+    return found if revision == "v0.33.0" else found | {"key range": (_RANGE64, found["key range"][1])}
+
+
+# sha256 of the files the mirror was read against.
 AUDITED_SHA256 = {
-    "steel_attention_nax.h": "4c8d4c7b8126cfcf24e4c0867fc2213c3f66fef78849acc2372a07795f864baf",
-    "steel_attention.h": "6c5261ceae4a38808b2cc5d247f598a6d353f5b7411cbe0856de703dbe98c495",
+    "steel_attention_nax.h": {
+        "v0.33.0": "4c8d4c7b8126cfcf24e4c0867fc2213c3f66fef78849acc2372a07795f864baf",
+        "main": "4265b86984f6814e6f30ef58d32952ec07a670517aa5fc523f323125dcab6e46",
+    },
+    "steel_attention.h": {
+        "v0.33.0": "6c5261ceae4a38808b2cc5d247f598a6d353f5b7411cbe0856de703dbe98c495",
+        "main": "6372b841a61e03fd47380bf916697ddab59d2a0896e59f6d5a10f74528d134ed",
+    },
 }
 
 _COMMENT = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
@@ -673,8 +789,9 @@ def normalize_source(text: str) -> str:
 class HeaderReport:
     kernel: str
     sha256: str
-    audited_revision: bool   # byte-identical to the file the mirror was read against
+    audited_revision: bool   # byte-identical to a file the mirror was read against
     problems: list[str]      # anchors missing or present the wrong number of times
+    revision: str = "v0.33.0"  # whose statements it has, or is closest to
 
     @property
     def ok(self) -> bool:
@@ -682,24 +799,33 @@ class HeaderReport:
 
 
 def verify_header(text: str, kernel: str) -> HeaderReport:
-    """Check that ``text`` still contains every statement the mirror models."""
+    """Check that ``text`` still contains every statement the mirror models, as
+    one of ``REVISIONS`` has them. A file that mixes two of them is drift."""
     if kernel not in ANCHORS:
         raise ValueError(f"unknown kernel file {kernel!r}; known: {sorted(ANCHORS)}")
     flat = normalize_source(text)
-    problems = []
-    for name, (snippet, want) in ANCHORS[kernel].items():
-        got = flat.count(normalize_source(snippet))
-        if got != want:
-            problems.append(f"{name}: expected {want} occurrence(s), found {got}")
     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    return HeaderReport(kernel, digest, digest == AUDITED_SHA256[kernel], problems)
+    best, best_off = None, None
+    for revision in REVISIONS:
+        problems, off = [], 0
+        for name, (snippet, want) in anchors(kernel, revision).items():
+            got = flat.count(normalize_source(snippet))
+            if got != want:
+                problems.append(f"{name}: expected {want} occurrence(s), found {got}")
+                off += abs(got - want)
+        if best_off is None or off < best_off:
+            best_off, best = off, HeaderReport(
+                kernel, digest, digest in AUDITED_SHA256[kernel].values(), problems, revision)
+    return best
 
 
 # ------------------------------------------------------------------------ CLI
 
 
-def _sweep_grids(max_len: int) -> list[tuple[str, list[Case]]]:
-    small = list(grid(max_len, [(4, 2), (4, 4), (2, 4), (8, 2)]))
+def _sweep_grids(max_len: int) -> list[tuple[str, list[Case], bool]]:
+    """(name, cases, whether they are for the backward)"""
+    sizes = [(4, 2), (4, 4), (2, 4), (8, 2)]
+    small = list(grid(max_len, sizes))
     # Real block sizes on a few lengths around the block edges.
     lens = (9, 31, 32, 33, 64, 65, 130)
     real = [
@@ -709,7 +835,17 @@ def _sweep_grids(max_len: int) -> list[tuple[str, list[Case]]]:
         for window in (-1, 1, 16, 17, 32, 33, 64, 131)
         for causal in (False, True)
     ]
-    return [("scaled-down blocks, exhaustive", small), ("v0.33.0 block sizes, sampled", real)]
+    # The largest windows an int holds, which v0.33.0 cannot take without a causal mask.
+    huge = [replace(case, window_size=INT_MAX - less, range64=True)
+            for case in real if case.window_size == 1 for less in (0, 64, 130)]
+    return [
+        ("v0.33.0, scaled-down blocks, exhaustive", small, False),
+        ("v0.33.0, its block sizes, sampled", real, False),
+        ("main, scaled-down blocks, exhaustive", [replace(case, range64=True) for case in small], False),
+        ("main, its block sizes, sampled", [replace(case, range64=True) for case in real], False),
+        ("main, windows near INT_MAX", huge, False),
+        ("main, backward tiles, exhaustive", list(grid(max_len, sizes, element_masks=("per_flag",))), True),
+    ]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -733,8 +869,8 @@ def main(argv: list[str] | None = None) -> int:
         ok &= rep.ok
         out["headers"].append({"path": str(path), **asdict(rep), "ok": rep.ok})
     if args.sweep:
-        for name, cases in _sweep_grids(args.max_len):
-            rep = sweep(cases)
+        for name, cases, backward in _sweep_grids(args.max_len):
+            rep = sweep(cases, backward=backward)
             ok &= rep.ok
             out["sweeps"].append({"grid": name, **asdict(rep), "ok": rep.ok})
     out["coverage"] = [coverage_report(backend) for backend in args.cover]
@@ -744,7 +880,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         for h in out["headers"]:
             state = "ok" if h["ok"] else "DRIFT"
-            rev = "audited v0.33.0 file" if h["audited_revision"] else "not the audited file"
+            rev = f"audited {h['revision']} file" if h["audited_revision"] else "not an audited file"
             print(f"{state}: {h['path']} ({rev}, sha256 {h['sha256'][:12]})")
             for problem in h["problems"]:
                 print(f"  {problem}")

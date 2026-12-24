@@ -60,6 +60,10 @@ the 9B.
 
 Things to watch in the log:
 
+- `cache check: hashing 2 shards`. The run stops here when a shard on disk
+  is from before Qwen's MTP update of 2026-12-07, or is damaged.
+  [`docs/wb338-gguf-delta-graft.md`](wb338-gguf-delta-graft.md) has the
+  594 MB fix; `--skip-cache-check` trains on the file as it is.
 - `N/M conversations fit 1024 tokens`. A conversation longer than
   `--seq-len` is dropped whole, never truncated. If N is far below M,
   raise `--seq-len` (more VRAM) or shorten the corpus.

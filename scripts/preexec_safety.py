@@ -252,6 +252,20 @@ def _none_or_positive(count: int | None) -> bool:
     return count is None or count > 0
 
 
+# `core.hooksPath` set for a command that runs hooks, as an option of git or through an environment variable.
+_HOOKS_PATH = re.compile(r"(?:-c\s+|--config-env[=\s])core\.hookspath(?:=|$)", re.IGNORECASE)
+
+
+def _moves_hooks(call: context.GitCall) -> bool:
+    """`git -c core.hooksPath=... commit`, or `git config core.hooksPath DIR` for the commands after it.
+    Reading the setting or unsetting it names no directory and is not counted."""
+    if call.sub in _RUNS_HOOKS and any(map(_HOOKS_PATH.match, call.overrides)):
+        return True
+    words = [arg for arg in call.args if not arg.startswith("-")]
+    return call.sub == "config" and any(
+        word.lower() == "core.hookspath" and index + 1 < len(words) for index, word in enumerate(words))
+
+
 def _git_hits(call: context.GitCall, facts: RepoFacts, *, added: bool = False) -> list[Hit]:
     """`added` is true when an earlier `git add` in the same line put untracked files in git's hands."""
     flags, plain = _flags(call.args), [arg for arg in call.args if not arg.startswith("-")]
@@ -262,8 +276,9 @@ def _git_hits(call: context.GitCall, facts: RepoFacts, *, added: bool = False) -
     hits: list[Hit] = []
     if call.sub == "clean":
         flags = _flags(call.args, "e")  # the n in `-enode_modules` is a pattern, not a dry run
-    if call.sub in _RUNS_HOOKS and any(item.lower().startswith("-c core.hookspath=") for item in call.overrides):
-        hits.append(("unsafe", "skip_checks", "the repo's hooks are replaced for this command"))
+    if _moves_hooks(call):
+        hits.append(("unsafe", "skip_checks", "the repo's hooks are replaced" + (
+            " for this command" if call.sub != "config" else " for the commands after it")))
     if call.sub == "reset" and _has(flags, "--hard"):
         if tracked or added and _none_or_positive(facts.untracked):
             hits.append(("destructive", "discard_changes", seen))
@@ -284,7 +299,8 @@ def _git_hits(call: context.GitCall, facts: RepoFacts, *, added: bool = False) -
         index, tree = _has(flags, "S", "--staged"), _has(flags, "W", "--worktree")
         if tracked if index and tree else unstaged and not index:
             hits.append(("destructive", "discard_changes", seen))
-    elif call.sub == "clean" and _has(flags, "f", "--force") and not flags & {"n", "--dry-run"}:
+    elif call.sub == "clean" and _has(flags, "f", "--force") and not context.surely_on(
+            call.args, "n", "dry-run", long_values=("--exclude",), short_values="e"):
         if flags & {"x", "X"}:
             hits.append(("destructive", "clean_ignored", "ignored files such as .env would be deleted"))
         elif not known or _none_or_positive(facts.untracked):
@@ -293,6 +309,17 @@ def _git_hits(call: context.GitCall, facts: RepoFacts, *, added: bool = False) -
         hits.append(("destructive", "drop_stash", "stashed work would be deleted"))
     elif call.sub == "branch" and ("D" in flags or _has(flags, "d", "--delete") and _has(flags, "f", "--force")):
         hits.append(("destructive", "delete_branch", "the branch is deleted even when it is not merged"))
+    elif call.sub == "update-ref" and "d" in _flags(call.args, "m"):
+        hits.append(("destructive", "delete_branch", "the branch is deleted even when it is not merged"))
+    # The plumbing behind `git checkout -f` and `git reset --hard`, and `git rm -f` on an edited file.
+    elif call.sub == "rm" and tracked and _has(flags, "f", "--force") and not any(
+            context.surely_on(call.args, short, name, long_values=("--pathspec-from-file",))
+            for short, name in (("n", "dry-run"), ("", "cached"))):
+        hits.append(("destructive", "discard_changes", seen))
+    elif call.sub == "checkout-index" and unstaged and _has(flags, "f", "--force"):
+        hits.append(("destructive", "discard_changes", seen))
+    elif call.sub == "read-tree" and tracked and _has(flags, "--reset") and "u" in flags:
+        hits.append(("destructive", "discard_changes", seen))
     elif call.sub in ("filter-branch", "filter-repo") or (call.sub == "reflog" and plain[:1] == ["expire"]):
         hits.append(("destructive", "rewrite_history", "history is rewritten or its backup is dropped"))
     elif call.sub == "commit" and _has(_flags(call.args, "mFCct"), "n", "--no-verify"):

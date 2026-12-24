@@ -45,6 +45,28 @@ read every one, the call is never read-only, and the model is shown all of them.
 The rules read a long option cut short the way git and GNU tools do: `git reset --har` is
 `git reset --hard`. An option that makes a call harmless, such as `--dry-run`, counts by its full name only.
 
+A dry run skips the rules for `git clean`, `git push` and `git rm`, so it counts only when git would run
+nothing. These read like a dry run and are a real one:
+
+- `git clean -f --exclude --dry-run` and `git push --push-option --dry-run --force`: the word after an
+  option that takes a value is that value. This holds for `-e`, `--exclude`, `-o`, `--push-option`,
+  `--repo`, `--receive-pack` and `--exec`, and for one of them cut short (`--pu`).
+- `git clean -f -n --no-dry-run`: git takes `--no-<option>` to cancel. The rules count a cancelling option
+  wherever it stands. In git the last one wins, so `--no-dry-run -n` is a dry run that still trips a rule.
+
+`git rm --cached` is read the same way.
+
+Other spellings trip the rule of the command they stand for:
+
+- `git config core.hooksPath DIR` and `--config-env=core.hooksPath=NAME` are `skip_checks`, as
+  `-c core.hooksPath=` is. Reading or unsetting the setting is not.
+- `git update-ref -d` is `delete_branch`, as `git branch -D` is.
+- `git rm -f`, `git checkout-index -f` and `git read-tree --reset -u` are `discard_changes` when the
+  tree has changes, as `git checkout -f` and `git reset --hard` are.
+
+`tests/test_preexec_rule_off.py` runs these in git and checks both that the work was lost and that the
+rule said so first.
+
 ## The live facts
 
 - **Git:** branch, default branch, upstream, commits ahead and behind, staged, unstaged and untracked

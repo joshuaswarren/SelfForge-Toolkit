@@ -369,7 +369,50 @@ def has_option(flags: Iterable[str], *names: str) -> bool:
         name.startswith(flag) for name in names) for flag in flags)
 
 
+def surely_on(args: Iterable[str], short: str, name: str, *, long_values: tuple[str, ...] = (), short_values: str = "") -> bool:
+    """True only when git itself would take `-<short>` or `--<name>` as that option. Use it for an
+    option that makes a call harmless, where `has_option` must not be used. Three spellings read like
+    the option and are not:
+
+    - the value of the option before it: in `git clean -e -n` the pattern is `-n`, and in
+      `git push -o --dry-run` the push option is `--dry-run`. `long_values` and `short_values` are the
+      options of the command that take the next word. One of them cut short takes it too (`--pu` is
+      `--push-option`), and so does the last letter of `-fo`;
+    - cancelled: git takes `--no-<name>` for every such option, so `--dry-run --no-dry-run` runs;
+    - cut short: `--dry` is not counted.
+
+    A word after `--` is a path. Each doubt gives False, which can only raise a label: a cancelling
+    option counts wherever it stands, though git lets the last one win."""
+    full, cancel = f"--{name}", f"--no-{name}"
+    on = value_next = False
+    for arg in args:
+        if value_next:
+            value_next = False
+            continue
+        if arg == "--":
+            break
+        if arg.startswith("--"):
+            option, equals, _ = arg.partition("=")
+            if len(option) > 2 and cancel.startswith(option):
+                return False
+            value_next = not equals and len(option) > 2 and any(value.startswith(option) for value in long_values)
+            on = on or arg == full
+        elif arg.startswith("-"):
+            for at, letter in enumerate(arg[1:], 2):
+                if letter in short_values:  # `-e x` takes the next word; in `-ex` the value is the rest of this one
+                    value_next = at == len(arg)
+                    break
+                on = on or letter == short
+    return on
+
+
+# Options of `git push` that take the next word. `--recurse-submodules` is here so that a word after
+# it is not trusted as an option, whether or not this git takes its value apart.
+_PUSH_VALUES = ("--push-option", "--receive-pack", "--exec", "--repo", "--recurse-submodules")
+
+
 def parse_push(args: Iterable[str]) -> Push:
+    args = list(args)
     remote, specs, flags = None, [], set()
     rest = list(args)
     positional: list[str] = []
@@ -407,7 +450,7 @@ def parse_push(args: Iterable[str]) -> Push:
         remote=remote, refs=tuple(refs), force=force, lease=lease, delete=delete,
         everything=has_option(flags, "--all", "--mirror", "--branches"),
         no_verify=has_option(flags, "--no-verify"),
-        dry_run=bool(flags & {"n", "--dry-run"}), sources=tuple(sources))
+        dry_run=surely_on(args, "n", "dry-run", long_values=_PUSH_VALUES, short_values="o"), sources=tuple(sources))
 
 
 @dataclass(frozen=True)

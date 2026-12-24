@@ -48,7 +48,7 @@ class LayerStats:
         if bool((ending & ~response).any()):
             raise ValueError("every ending position must be a response position")
         values = outputs.float()
-        blocks = (values @ values.transpose(1, 2)).double().cpu()
+        blocks = (values @ values.transpose(1, 2)).cpu().double()  # in this order: Metal (MPS) has no float64
         ids, response, ending = ids.cpu(), response.cpu(), ending.cpu()
         cells = ids[:, :, None] * self.experts + ids[:, None, :]
         for gram, mask in ((self.all, slice(None)), (self.response, response), (self.ending, ending)):
@@ -352,7 +352,9 @@ def paired_backward(model: torch.nn.Module, small: Pools, large: Pools,
         with restrict_routing(model, pools), mask:
             loss = loss_fn(model)
             if not bool(torch.isfinite(loss)):
-                raise ValueError(f"the loss is not finite: {loss.item()}")
+                raise ValueError(f"the loss is not finite: {loss.item()}" + (
+                    "; the smaller budget's half gradient is already in .grad, so call zero_grad() before going on"
+                    if losses else ""))
             (loss / 2).backward()
         losses.append(loss.item())
     return losses[0], losses[1]

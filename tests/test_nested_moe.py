@@ -1,6 +1,8 @@
 """Tests for scripts/nested_moe.py (Nested-MoE expert order, ending floor and "All" mask, WB #333)."""
 import itertools
+import random
 import sys
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
@@ -155,6 +157,61 @@ def test_order_matches_brute_force(seed, every):
     steps = nm.remove_experts(stats_of(*parts), E)
     assert [s.expert for s in steps[:-1]] == brute_force(*parts, E - 1)
     assert sorted(s.expert for s in steps) == list(range(E))
+
+
+def exact_removals(full, response, ending):
+    """The rule of the paper in whole numbers: no rounding, so a tie is a tie and the floor is met or not."""
+    def loss(gone, mask):
+        return sum(sum(token[e][i] for e in gone) ** 2 for token, on in zip(full, mask) if on for i in range(2))
+
+    everyone, everything = range(len(full[0])), [True] * len(full)
+    _, whole_r, whole_e = whole = [loss(everyone, mask) for mask in (everything, response, ending)]
+    if not all(whole):
+        return None
+    gone, out = [], []
+    while len(gone) < len(everyone):
+        before, rows = loss(gone, everything), []
+        for e in set(everyone) - set(gone):
+            after = [*gone, e]
+            rows.append((e, loss(after, everything) - before, 1 - Fraction(loss(after, ending), whole_e),
+                         1 - Fraction(loss(after, response), whole_r)))
+        ok = [row for row in rows if row[2] >= row[3]]
+        pick = min(ok, key=lambda row: (row[1], row[0])) if ok else min(rows, key=lambda row: (-row[2], row[0]))
+        out.append((*pick, not ok))
+        gone.append(pick[0])
+    return out
+
+
+def test_order_matches_exact_arithmetic_with_ties_idle_and_cancelling_experts():
+    """Outputs of -2 to 2: many removals tie, some experts are never routed, and some cancel others in
+    full. Random floats have none of these."""
+    rng, cases = random.Random(0), 0
+    seen = {"tie": 0, "negative": 0, "fallback": 0, "idle": 0}
+    for _ in range(300):
+        tokens, experts = rng.randint(3, 9), rng.randint(3, 6)
+        routed = [rng.sample(range(experts - rng.randint(0, 1)), 2) for _ in range(tokens)]
+        values = [[[rng.randint(-2, 2) for _ in range(2)] for _ in range(2)] for _ in range(tokens)]
+        response = [rng.random() < .8 for _ in range(tokens)]
+        ending = [on and rng.random() < .5 for on in response]
+        full = [[[0, 0] for _ in range(experts)] for _ in range(tokens)]
+        for token, ids, slots in zip(full, routed, values):
+            for e, value in zip(ids, slots):
+                token[e] = value
+        want = exact_removals(full, response, ending)
+        if want is None:
+            continue
+        cases += 1
+        got = nm.remove_experts(stats_of(torch.tensor(values, dtype=torch.float32), torch.tensor(routed),
+                                         torch.tensor(response), torch.tensor(ending), experts), experts)
+        assert [(r.expert, r.cost, r.fallback) for r in got] == [(e, cost, back) for e, cost, _, _, back in want]
+        for r, (_, _, end, keep, _) in zip(got, want):
+            assert (r.r_ending, r.r_response) == pytest.approx((float(end), float(keep)), abs=1e-12)
+        costs = [row[1] for row in want]
+        seen["tie"] += len(set(costs)) < len(costs)
+        seen["negative"] += min(costs) < 0
+        seen["fallback"] += any(row[4] for row in want)
+        seen["idle"] += any(all(token[e] == [0, 0] for token in full) for e in range(experts))
+    assert cases > 200 and min(seen.values()) > 20, (cases, seen)
 
 
 def test_the_last_removal_is_not_a_fallback():

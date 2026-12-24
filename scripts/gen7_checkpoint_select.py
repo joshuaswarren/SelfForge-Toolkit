@@ -34,6 +34,8 @@ SCHEMA = "gen7-checkpoint-select/1"
 # Solve-rate points or token ratios this close are equal. One attempt moves a setting's rate by
 # 100 / (tasks * attempts) points; sums of thirds differ by about 1e-14 with the tasks they fall on.
 LEVEL = 1e-9
+# The training step in a checkpoint's name: step-90, checkpoint-90, global_step90, ckpt_90, iter90.
+STEP = re.compile(r"(?:step|checkpoint|ckpt|iter|iteration)[-_ =]?(\d+)", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -146,14 +148,18 @@ def _best(policies: list[str], value, sign: int = 1) -> list[str]:
     return [p for p in policies if sign * value(p) >= top - LEVEL]
 
 
-def _step_order(policy: str) -> tuple[bool, list, str]:
+def _step_order(policy: str) -> tuple[int, int, list, str]:
     """Sort key that reads numbers as numbers: step-90 comes before step-100.
 
-    A name without a number, such as ``final``, states no step and comes after every one that does.
+    Names that state a step come first, by that step: the 7 in ``gen7-final`` and the 1 in
+    ``seed1-step-100`` are none. Then other names with a number, then those without, such as ``final``.
     The name itself comes last, so step-90 and step-090 have a fixed order too.
     """
     parts = [int(part) if i % 2 else part for i, part in enumerate(re.split(r"(\d+)", policy))]
-    return len(parts) == 1, parts, policy
+    steps = STEP.findall(policy)
+    if steps:
+        return 0, int(steps[-1]), parts, policy
+    return 1 if len(parts) > 1 else 2, 0, parts, policy
 
 
 def select(results: dict[str, list[Setting]], mode: str, *, max_drop: float = 5.0,
@@ -233,6 +239,10 @@ def report(runs: dict, mode: str, *, base: str = "base", budgets: list[int],
            attempts_per_task: int = 3, **limits) -> dict:
     if base not in runs or len(runs) < 2:
         raise ValueError(f"need attempts for {base!r} and at least one checkpoint")
+    # A negative budget reads as "nothing solved" for both models, and NaN as "everything solved".
+    for budget in budgets:
+        if type(budget) is not int or budget < 0:
+            raise ValueError(f"a token budget must be a whole number of at least 0, got {budget!r}")
     benchmarks = sorted({benchmark for run in runs.values() for benchmark, _ in run})
     keys = [(benchmark, effort) for benchmark in benchmarks for effort in EFFORTS]
     known = {key: set().union(*(run[key] for run in runs.values())) for key in keys}

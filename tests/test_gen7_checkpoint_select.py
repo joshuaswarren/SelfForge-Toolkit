@@ -101,6 +101,22 @@ def test_limits_are_inclusive():
     assert sel.select({"edge": edge}, "compression")["chosen"] == "edge"
 
 
+@pytest.mark.parametrize("earliest_first", [
+    ["gen7-step-100", "gen7-final"],  # the 7 is no step
+    ["qwen4-omp-checkpoint-90", "qwen4-omp-checkpoint-100", "qwen4-omp-best"],
+    ["seed2-step-90", "seed1-step-100"],
+    ["lr2e-5/checkpoint-140", "lr1e-5/checkpoint-150"],
+    ["global_step90", "global_step100"],
+    ["seed1-step-90", "seed2-step-90"],  # one step: the name decides
+    ["90", "100", "final"],  # a bare number still counts
+])
+def test_a_tie_goes_to_the_earliest_step_whatever_else_the_name_holds(earliest_first):
+    level = published((0.0,) * 6)
+    for names in (earliest_first, earliest_first[::-1]):
+        out = sel.select({name: level for name in names}, "compression")
+        assert [out["chosen"], *out["tied"]] == earliest_first
+
+
 def test_compare_pairs_complete_tasks_and_counts_each_shared_task_once():
     def task(*solves):
         return [Attempt(s is not None, *(s or (999_999, 999))) for s in solves]
@@ -185,6 +201,12 @@ def test_cli_exit_codes(tmp_path, capsys):
         code, out, err = run(tmp_path, capsys, bad)
         assert code == 2 and out is None and message in err
     assert sel.main(["--attempts", str(tmp_path / "missing"), "--mode", "capability"]) == 2
+    code, out, err = run(tmp_path, capsys, base + rows("step-10", 500), "--budgets", "1000", "-30000")
+    assert code == 2 and out is None and "-30000" in err
+    runs = sel.load_attempts(map(json.dumps, base + rows("step-10", 500)))
+    for budget in (float("nan"), 10.5, True):
+        with pytest.raises(ValueError, match="budget"):
+            sel.report(runs, "compression", budgets=[10, budget])
 
 
 @pytest.mark.parametrize("change,message", [

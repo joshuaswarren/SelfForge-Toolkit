@@ -155,6 +155,12 @@ not a weight difference (see Limits).
 - The shortcut reads the embedding with a stop-gradient. Every trainer here
   freezes the base model, so nothing changes for them; a run that trains the
   embedding table would not get the gradient the paper's shortcut gives it.
+- A BF16 stream rounds small changes away. On a random normal stream, a
+  shortcut of 1% of the stream's RMS arrives whole, one of 0.3% at 93% and one
+  of 0.1% at 52%. An embedding scale within 0.0019 of 1 does nothing. AdamW
+  moves a parameter by about `lr` per step, so the Gen-7 preset's 2e-5 over
+  150 steps reaches about 0.003. Give the ESC its own parameter group with a
+  larger `lr`; `stream_rms` in the diagnostic says how large.
 - The model must be called with `input_ids`. A call with `inputs_embeds` is
   refused, because there is no token embedding to normalize.
 - Call the model you attached to. A call that enters below it, such as

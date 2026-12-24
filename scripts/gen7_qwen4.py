@@ -293,7 +293,18 @@ def grpo_loss(cfg, mode, logp, old_logp, mask, passed, tools, clip=0.2, step_tok
     unclipped = ratio * adv
     if not torch.isfinite(unclipped).all() or ((old_logp == float("inf")) & mask).any():
         raise ValueError("non-finite probability ratio on a trained token")
-    surrogate = torch.minimum(unclipped, ratio.clamp(1 - clip, 1 + clip) * adv)
+    clipped_ratio = ratio.clamp(1 - clip, 1 + clip)
+    clipped = clipped_ratio * adv
+    surrogate = torch.minimum(unclipped, clipped)
     # Finite token terms can overflow when summed before dividing by the step's token count.
     normalized = surrogate.masked_fill(~mask, 0) / step.sum(dtype=surrogate.dtype)
+    if logp.dtype == torch.float16 and logp.requires_grad:
+        # Backward casts the gradient to logp's dtype. Outside the clamp only the
+        # unclipped branch carries a derivative (half of it on a minimum tie).
+        with torch.no_grad():
+            gradient = torch.where(ratio == clipped_ratio, normalized,
+                                   torch.where(unclipped < clipped, normalized,
+                                               torch.where(unclipped == clipped, normalized / 2, 0.)))
+            if (gradient.abs() > torch.finfo(logp.dtype).max).any():
+                raise ValueError("float16 log-probability gradient would overflow; compute log probabilities in float32")
     return -normalized.sum()

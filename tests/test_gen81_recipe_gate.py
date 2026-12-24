@@ -173,6 +173,7 @@ def test_preflight_passes_the_recipe_and_reports_epochs(corpus):
     ({"model_family": "gen81_dens"}, "model_family"), ({"model_family": None}, "model_family"),
     ({"token_acc_cap": None}, "token_acc_cap"), ({"token_acc_cap": 0}, "token_acc_cap"),
     ({"token_acc_cap": 1.5}, "token_acc_cap"), ({"acc_cap_window": 0}, "acc_cap_window"), ({"steps_target": 0}, "steps_target"),
+    ({"acc_cap_window": float("inf")}, "acc_cap_window"), ({"steps_target": 100.5}, "steps_target"), ({"accum": 1.5}, "accum"),
 ])
 def test_preflight_refuses_a_bad_recipe(corpus, change, why):
     assert why in refusal(g.preflight, corpus, {**RECIPE, **change})
@@ -216,7 +217,10 @@ def test_the_real_gen8_runs_are_refused(corpus):
     assert "another corpus" in moe and "of 140" not in moe
 
 
-@pytest.mark.parametrize("change", [{"steps_completed": None}, {"steps_completed": 101}, {"steps_target": 0}, {"lr": "3e-5"}])
+@pytest.mark.parametrize("change", [
+    {"steps_completed": None}, {"steps_completed": 101}, {"steps_target": 0}, {"lr": "3e-5"},
+    {"steps_completed": 70.5}, {"steps_target": float("inf"), "steps_completed": float("inf")},
+])
 def test_a_receipt_with_unusable_numbers_is_refused(corpus, change):
     refusal(g.check_run, corpus, run_receipt(corpus, **change))
 

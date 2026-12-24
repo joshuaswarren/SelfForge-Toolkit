@@ -1702,26 +1702,68 @@ def task_prompt(task: AppleTask) -> str:
     ])
 
 
+def _unfenced_json_object(body: str) -> Any:
+    """The reply's JSON object when it was not fenced: the whole body, else the
+    first balanced object ``json.JSONDecoder`` can read from a ``{`` that is
+    followed within a short span by ``"source"``. Anything else is None."""
+    text = body.strip()
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r"\{", body):
+        if '"source"' not in body[match.start(): match.start() + 80]:
+            continue
+        try:
+            data, _ = decoder.raw_decode(body, match.start())
+        except ValueError:
+            continue
+        if isinstance(data, dict):
+            return data
+    return None
+
+
 def parse_apple_reply(body: str, backend: str) -> tuple[str, str | None, str | None]:
     """(source, twin, parse_note) from a model reply.
 
     A ```json object with ``source`` / ``python_twin`` is canonical; without
     one, the first non-Python fenced block is the source and the first Python
     block after it is the twin (an MLX/ane_mil reply may be a single block)."""
+    def _fields(data: dict) -> tuple[str | None, str | None]:
+        """(source, twin) of a parsed object; an empty or whitespace source is
+        absent, exactly like an empty twin — `isinstance(x, str)` alone would
+        accept "" and grade a blank kernel as an extraction success."""
+        source = data.get("source")
+        src = source.strip() if isinstance(source, str) and source.strip() else None
+        twin = data.get("python_twin")
+        twin_src = twin.strip() if isinstance(twin, str) and twin.strip() else None
+        return src, twin_src
+
     for text in reversed(re.findall(r"```json\s*(.*?)```", body, re.S)):
         try:
             data = json.loads(text)
         except ValueError:
             continue
-        if isinstance(data, dict) and isinstance(data.get("source"), str):
-            twin = data.get("python_twin")
-            twin_src = twin.strip() if isinstance(twin, str) and twin.strip() else None
-            return data["source"].strip(), twin_src, None
+        if isinstance(data, dict):
+            src, twin_src = _fields(data)
+            if src is not None:
+                return src, twin_src, None
+    data = _unfenced_json_object(body)
+    if isinstance(data, dict):
+        src, twin_src = _fields(data)
+        if src is not None:
+            # a reply that skipped the fence: the same object, never the twin-free
+            # "whole reply used as source" fallback that left every twin empty
+            return src, twin_src, "unfenced json object"
     blocks = re.findall(r"```([a-zA-Z0-9_+-]*)[^\n]*\n(.*?)```", body, re.S)
     if not blocks:
         return body.strip(), None, "no fenced block; whole reply used as source"
     source = twin = None
     for lang, code in blocks:
+        if lang.lower() == "json":
+            continue  # a json fence is metadata: it already had its chance above;
+                      # as a block it would otherwise become a "source" of raw json
         is_py = lang.lower() in ("python", "py") or (not lang and "def " in code)
         if backend in ("vulkan", "metal") and is_py:
             # a shader task's Python block can only be the twin

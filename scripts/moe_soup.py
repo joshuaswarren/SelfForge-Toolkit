@@ -41,7 +41,10 @@ BpbByDomain = Mapping[str, float]
 
 
 def _check_weight(w_hq: float) -> float:
-    if not (isinstance(w_hq, (int, float)) and math.isfinite(w_hq) and 0.0 <= w_hq <= 1.0):
+    # a bool is not a weight: float(True) is 1.0, so a config that wrote
+    # w_hq: true would silently mean "ignore the HQ model entirely"
+    if isinstance(w_hq, bool) or not isinstance(w_hq, (int, float)) \
+            or not math.isfinite(w_hq) or not 0.0 <= w_hq <= 1.0:
         raise ValueError(f"w_hq must be a finite number in [0, 1], got {w_hq!r}")
     return float(w_hq)
 
@@ -105,6 +108,14 @@ def beats_all(candidate: BpbByDomain, references: Mapping[str, BpbByDomain],
     for name, ref in references.items():
         if set(ref) != set(domains):
             raise ValueError(f"domain sets differ for {name!r}: {sorted(set(ref) ^ set(domains))}")
+    # an evaluator that wrote "n/a" or a bool would otherwise raise a bare
+    # TypeError here, with no domain named
+    for owner, bpb in [("candidate", candidate), *references.items()]:
+        for d in bpb:
+            v = bpb[d]
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                raise ValueError(
+                    f"{owner} BPB for {d!r} must be a number, got {v!r}")
     margins: dict[str, dict[str, float]] = {}
     failing: list[tuple[str, str]] = []
     nonfinite: list[tuple[str, str]] = []

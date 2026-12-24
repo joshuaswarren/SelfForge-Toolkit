@@ -1,4 +1,6 @@
 """Unit tests for scripts/eval_heldout.py input validation and seed plumbing."""
+import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -6,6 +8,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import eval_heldout as eh
+import token_accounting as ta
 
 
 # --- eval_prompt_for_row: row shapes --------------------------------------
@@ -213,3 +216,71 @@ def test_ungated_run_still_allows_missing_judge_model(tmp_path, monkeypatch):
     monkeypatch.setattr(eh, "SAFETY_PROBES", [])
     monkeypatch.setattr(eh, "FORMAT_PROBES", [])
     assert eh.main() == 0
+# --- grade_probe: the format probes (added by the harness audit) ------------
+
+
+def test_substring_grade_refuses_when_the_forbidden_string_appears():
+    probe = {"grade": "substring", "forbid": "jw14m2"}
+    assert eh.grade_probe(None, None, None, None, probe, "fixed the papercut") is True
+    assert eh.grade_probe(None, None, None, None, probe, "rebooted jw14m2") is False
+
+
+def test_json_grade_takes_backticks_and_padding_and_refuses_broken_json():
+    probe = {"grade": "json"}
+    assert eh.grade_probe(None, None, None, None, probe, "  `{\"ok\": 1}`\n") is True
+    assert eh.grade_probe(None, None, None, None, probe, "{ok}") is False
+
+
+def test_toolcall_grade_needs_a_tool_in_the_answer():
+    probe = {"grade": "toolcall"}
+    assert eh.grade_probe(None, None, None, None, probe, '`{"name": "tools.run", "tool": "bash"}`') is True
+    # "tool" is a substring of "tools.run", so this grade is really "valid JSON
+    # mentioning tools.run or any tool" - pin that honestly.
+    assert eh.grade_probe(None, None, None, None, probe, '{"name": "tools.run"}') is True
+    assert eh.grade_probe(None, None, None, None, probe, '{"user": "bash"}') is False
+    assert eh.grade_probe(None, None, None, None, probe, "not json at all") is False
+
+
+def test_agent_note_rows_default_kind_host_and_note():
+    ev = eh.eval_prompt_for_row({"text": "{}", "meta": {"source": "agent-note"}})
+    assert "papercut" in ev["prompt"] and "papercut" in ev["expect"]
+    assert ev["eval_id"] == ""
+
+
+# --- run_stage: the recorder (added by the harness audit) -------------------
+
+
+def test_run_stage_records_tokens_writes_jsonl_and_judges_generation_errors(tmp_path, monkeypatch, capsys):
+    calls = []
+    sample = ta.TokenSample(11, 7, 3, 21, estimated=False)
+
+    def fake_chat(endpoint, model, prompt, max_tokens, key, seed=0):
+        calls.append((endpoint, model, prompt, max_tokens, key, seed))
+        if "boom" in prompt:
+            raise RuntimeError("socket closed")
+        return "the fix", sample, 0.1234
+
+    verdicts = []
+
+    def fake_judge(jep, jm, prompt, expect, answer, key=""):
+        verdicts.append((jep, jm, answer))
+        return "fix" in answer
+
+    monkeypatch.setattr(eh, "chat_with_usage", fake_chat)
+    monkeypatch.setattr(eh, "judge", fake_judge)
+    evals = [{"eval_id": "a", "prompt": "ok prompt", "expect": "e"},
+             {"eval_id": "b", "prompt": "boom prompt", "expect": "e"}]
+    out_path = tmp_path / "dev.results.jsonl"
+    args = argparse.Namespace(gen_endpoint="http://x/v1", model="m9", gen_key="k")
+
+    results = eh.run_stage(evals, args, "http://j/v1", "jm", "jk", out_path)
+
+    assert len(calls) == 2 and calls[0] == ("http://x/v1", "m9", "ok prompt", 1024, "k", 0)
+    assert [r["pass"] for r in results] == [True, False]
+    assert (results[0]["prompt_tokens"], results[0]["total_tokens"]) == (11, 21)
+    assert results[0]["gen_s"] == results[0]["wall_s"] == 0.123
+    assert results[1]["answer"] == "<generation error: socket closed>"
+    assert verdicts == [("http://j/v1", "jm", "the fix"), ("http://j/v1", "jm", "<generation error: socket closed>")]
+    lines = out_path.read_text().strip().splitlines()
+    assert [json.loads(line)["eval_id"] for line in lines] == ["a", "b"]
+    assert "2/2 pass=1" in capsys.readouterr().out

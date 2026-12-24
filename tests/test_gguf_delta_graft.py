@@ -288,6 +288,48 @@ def test_a_dry_run_checks_and_writes_nothing(files):
     assert sorted(p.name for p in files["old"].parent.iterdir()) == ["model.gguf"]
 
 
+def test_a_dry_run_refuses_what_the_graft_would_refuse_only_after_the_write(files, capsys):
+    """The file's blk.40 is the old one and another tensor is not. The dry run said "would graft", and the graft
+    then wrote the whole temporary file to find that out. The dry run now reads what the graft reads."""
+    said = []
+    assert g.graft(files["old"], files["patch"], dry_run=True, log=said.append)["status"] == "dry-run"
+    assert "hashes to the manifest's old file" in said[-1] and "nothing written" in said[-1]
+
+    write_model(files["old"], {"output.weight": 3})
+    files["old_bytes"], before = files["old"].read_bytes(), os.stat(files["old"])
+    with pytest.raises(g.Refused, match="outside the grafted tensors"):
+        g.graft(files["old"], files["patch"], dry_run=True, log=lambda _: None)
+    assert g.main(["graft", "--target", str(files["old"]), "--patch", str(files["patch"]), "--dry-run"]) == 1
+    assert "REFUSED" in capsys.readouterr().err
+    assert unchanged(files) and os.stat(files["old"]).st_mtime_ns == before.st_mtime_ns
+
+
+def test_a_dry_run_says_when_the_result_would_not_be_the_manifests(files, monkeypatch):
+    """A manifest whose result is not what its own tensors make. The graft refuses it after the write, at the read back."""
+    wrong = {**files["manifest"], "result": {**files["manifest"]["result"], "sha256": "0" * 64}}
+    monkeypatch.setattr(g, "load_manifest", lambda path: wrong)
+    with pytest.raises(g.Refused, match="would not hash to the manifest's result"):
+        g.graft(files["old"], files["patch"], dry_run=True, log=lambda _: None)
+    with pytest.raises(g.Refused, match="does not hash to the manifest's result"):
+        g.graft(files["old"], files["patch"], log=lambda _: None)
+    assert unchanged(files)
+
+
+def test_a_dry_run_counts_no_room_for_a_second_name_of_the_target(files, monkeypatch):
+    """A graft that dies while it tries the rollback link leaves the target under a second name. Removing a name
+    frees no room, so a dry run must not count the model's size as room the graft will have."""
+    probe = files["old"].with_name(".model.gguf.graft-99999.tmp")
+    os.link(files["old"], probe)
+    need = files["manifest"]["result"]["size"] + g.SPACE_MARGIN
+    monkeypatch.setattr(g, "_free_bytes", lambda directory: need - 1)
+    with pytest.raises(g.Refused, match="bytes free"):
+        g.graft(files["old"], files["patch"], dry_run=True, log=lambda _: None)
+    assert probe.exists(), "a dry run removes nothing"
+    monkeypatch.setattr(g, "_free_bytes", lambda directory: need)
+    assert g.graft(files["old"], files["patch"], log=lambda _: None)["status"] == "grafted"
+    assert sha(files["old"]) == sha(files["new"]) and litter(files["old"].parent) == []
+
+
 def test_the_old_file_can_be_kept(files):
     inode = os.stat(files["old"]).st_ino
     g.graft(files["old"], files["patch"], keep_backup=True, log=lambda _: None)
@@ -494,11 +536,36 @@ def test_a_rename_that_fails_leaves_the_target_alone(files, monkeypatch):
     assert unchanged(files)
 
 
-def test_a_file_system_that_cannot_hold_the_rollback_link_gets_no_swap(files, monkeypatch):
+def test_a_file_system_that_cannot_hold_the_rollback_link_gets_no_swap(files, monkeypatch, capsys):
+    """exFAT has no hard links, and Linux gives none to another user's file that this one may not write. The graft
+    met that at step 6, with the temporary file written and read back. It is refused before the write now."""
+    written, real = [], g._write_grafted
+    monkeypatch.setattr(g, "_write_grafted", lambda *args: (written.append(args[3]), real(*args))[1])
     monkeypatch.setattr(g.os, "link", lambda *a, **k: (_ for _ in ()).throw(OSError(95, "Operation not supported")))
-    with pytest.raises(OSError):
+    with pytest.raises(g.Refused, match="no second name .Operation not supported.: .* Nothing was written"):
+        g.graft(files["old"], files["patch"], log=lambda _: None)
+    assert unchanged(files) and written == []
+    assert g.main(["graft", "--target", str(files["old"]), "--patch", str(files["patch"])]) == 1
+    assert "REFUSED" in capsys.readouterr().err and unchanged(files) and written == []
+    # A dry run writes nothing, a name included, so it cannot know.
+    assert g.graft(files["old"], files["patch"], dry_run=True, log=lambda _: None)["status"] == "dry-run"
+    assert written == [None] and unchanged(files)
+
+
+def test_a_rollback_link_that_fails_after_it_was_tried_still_gets_no_swap(files, monkeypatch):
+    """The second name could be made a moment ago and cannot at step 6: the temporary file goes, the target stays."""
+    _fail_once(monkeypatch, g.os, "link", lambda n, *_: n == 2, OSError(31, "Too many links"))
+    with pytest.raises(OSError, match="Too many links"):
         g.graft(files["old"], files["patch"], log=lambda _: None)
     assert unchanged(files)
+
+
+def test_a_linked_target_is_not_given_a_second_name(files, monkeypatch):
+    """Its rollback link is a symbolic link, made where the target is one already. No hard link is tried or needed."""
+    files["old"].symlink_to(files["old"].rename(files["tmp"] / "blob"))
+    monkeypatch.setattr(g.os, "link", lambda *a, **k: (_ for _ in ()).throw(OSError(95, "Operation not supported")))
+    assert g.graft(files["old"], files["patch"], replace_symlink=True, log=lambda _: None)["status"] == "grafted"
+    assert sha(files["old"]) == sha(files["new"]) and litter(files["old"].parent) == []
 
 
 @pytest.mark.parametrize("fault", ["wrong-file", "wrong-tensors", "flush"])
@@ -895,7 +962,9 @@ def test_the_temporary_file_reaches_the_disk_before_the_rename_and_the_rename_af
     old_inode = os.stat(files["old"]).st_ino
     g.graft(files["old"], files["patch"], log=lambda _: None)
     new_inode = os.stat(files["old"]).st_ino
-    assert events[:5] == [("flush", new_inode), ("link", old_inode), ("flush", directory), ("rename", new_inode), ("flush", directory)]
+    # The first link is the second name that is tried, and removed, before the temporary file is written.
+    assert events[:6] == [("link", old_inode), ("flush", new_inode), ("link", old_inode), ("flush", directory),
+                          ("rename", new_inode), ("flush", directory)]
 
 
 def test_a_patch_that_was_not_written_as_read_is_not_given_its_name(tmp_path, monkeypatch):

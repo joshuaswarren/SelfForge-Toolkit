@@ -898,13 +898,14 @@ def find_models(paths: list[Path], globs: tuple[str, ...] = DEFAULT_GLOBS) -> li
 
 
 def absent_shards(files: list[Path]) -> list[Path]:
-    """The shards that split models in `files` name in their own file names and that are not beside them."""
+    """The expected shards that are neither regular files nor entries already checked."""
+    checked = set(files)
     absent = {}
     for path in files:
         split = _SPLIT.match(path.name)
         for n in range(1, int(split[3]) + 1) if split else ():
             shard = path.with_name(f"{split[1]}{n:05d}{split[2]}")
-            if not os.path.lexists(shard):  # a link whose file is gone is found, and reported, as a file
+            if shard not in checked and not shard.is_file():
                 absent[shard] = None
     return list(absent)
 

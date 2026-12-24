@@ -212,6 +212,15 @@ def tiny(family, experts=E):
     if family == "qwen3_moe":  # softmax router
         config = transformers.Qwen3MoeConfig(**common, num_experts=experts, decoder_sparse_step=1, norm_topk_prob=True)
         model = transformers.Qwen3MoeForCausalLM(config)
+    elif family in NEWER:  # the two families this toolkit trains: linear-attention layers and a shared expert
+        config_class, model_class = (getattr(transformers, name, None) for name in NEWER[family])
+        if model_class is None:
+            pytest.skip(f"this transformers has no {NEWER[family][1]}")
+        config = config_class(**common, num_experts=experts, shared_expert_intermediate_size=12,
+                              layer_types=["linear_attention", "full_attention", "linear_attention"],
+                              linear_num_key_heads=2, linear_num_value_heads=2, linear_key_head_dim=8,
+                              linear_value_head_dim=8)
+        model = model_class(config)
     else:  # sigmoid router with a selection bias
         config = transformers.Glm4MoeConfig(**common, n_routed_experts=experts, first_k_dense_replace=1,
                                             n_shared_experts=1, routed_scaling_factor=1.5)
@@ -226,7 +235,9 @@ def tiny(family, experts=E):
     return model.eval()
 
 
-FAMILIES = ("qwen3_moe", "glm4_moe")
+NEWER = {"qwen3_5_moe": ("Qwen3_5MoeTextConfig", "Qwen3_5MoeForCausalLM"),  # SelfForge-35B's base
+         "qwen4_moe": ("Qwen4MoeTextConfig", "Qwen4MoeForCausalLM")}        # Gen-7: four residual streams
+FAMILIES = ("qwen3_moe", "glm4_moe", *NEWER)
 
 
 def exported(model, family, pools):

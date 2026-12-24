@@ -24,12 +24,14 @@ a mask helps a model is a question for a held-out eval.
 from __future__ import annotations
 
 import contextlib
+import json
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 import torch
 
 Pools = Sequence[Sequence[int]]
+ORDER_SCHEMA = "selfforge-nested-order/1"
 
 
 class LayerStats:
@@ -71,8 +73,9 @@ def remove_experts(stats: LayerStats, count: int, removed: Sequence[int] = ()) -
     if not bool((energy > 0).all()):
         raise ValueError("no output energy on all, response or ending positions; the floor needs calibration traces "
                          f"that end (energies {energy.tolist()})")
-    if len(set(removed)) != len(removed) or not 0 <= count <= stats.experts - len(removed):
-        raise ValueError(f"cannot remove {count} of {stats.experts} experts after {len(removed)}")
+    if (type(count) is not int or len(set(removed)) != len(removed) or not 0 <= count <= stats.experts - len(removed)
+            or any(type(e) is not int or not 0 <= e < stats.experts for e in removed)):
+        raise ValueError(f"cannot remove {count} of {stats.experts} experts after {list(removed)}")
     alone = grams.diagonal(dim1=1, dim2=2)
     cross, error = torch.zeros_like(alone), torch.zeros_like(energy)
     left = set(range(stats.experts))
@@ -111,6 +114,40 @@ class NestedOrder:
             raise ValueError(f"budget {budget} is not one of {self.budgets}")
         return [sorted(layer[:budget]) for layer in self.order]
 
+    def to_json(self) -> str:
+        """The budgets and the order, for the run that trains or exports them. The removal costs are a
+        receipt of this calibration and are written too, but ``from_json`` does not need them."""
+        return json.dumps({"schema": ORDER_SCHEMA, "budgets": self.budgets, "order": self.order, "removals": [
+            [{"expert": r.expert, "cost": r.cost, "r_ending": r.r_ending, "r_response": r.r_response,
+              "fallback": r.fallback} for r in layer] for layer in self.removals]}, allow_nan=False)
+
+    @classmethod
+    def from_json(cls, text: str, *, layers: int | None = None, experts: int | None = None) -> NestedOrder:
+        """Read ``to_json``. Give the model's ``layers`` and ``experts`` to refuse another model's order."""
+        data = json.loads(text)
+        if not isinstance(data, dict) or data.get("schema") != ORDER_SCHEMA:
+            raise ValueError(f"not a {ORDER_SCHEMA} record")
+        budgets, order, removals = data.get("budgets"), data.get("order"), data.get("removals", [])
+        if not _whole(budgets) or not isinstance(order, list) or not order or not all(map(_whole, order)):
+            raise ValueError("budgets must be a list of whole numbers and order one list of expert ids per layer")
+        count = len(order[0])
+        if any(sorted(layer) != list(range(count)) for layer in order):
+            raise ValueError("every layer's order must name each expert once")
+        if len(budgets) < 2 or budgets != sorted(set(budgets), reverse=True) or budgets[0] != count or budgets[-1] < 1:
+            raise ValueError(f"budgets must fall from all {count} experts to at least 1, got {budgets}")
+        if layers not in (None, len(order)) or experts not in (None, count):
+            raise ValueError(f"the order is for {len(order)} layers of {count} experts, not {layers} of {experts}")
+        try:
+            steps = tuple(tuple(Removal(**r) for r in layer) for layer in removals)
+        except TypeError as error:
+            raise ValueError(f"malformed removals: {error}") from None
+        return cls(tuple(budgets), tuple(map(tuple, order)), steps)
+
+
+def _whole(rows: object) -> bool:
+    """A JSON list of whole numbers. type() and not isinstance(): a JSON true is an int to isinstance."""
+    return isinstance(rows, list) and all(type(n) is int for n in rows)
+
 
 def order_experts(collect: Callable[[list[list[int]]], Sequence[LayerStats]], *, layers: int, experts: int,
                   budgets: Iterable[int], top_k: int) -> NestedOrder:
@@ -121,7 +158,7 @@ def order_experts(collect: Callable[[list[list[int]]], Sequence[LayerStats]], *,
     (``collect_stats`` does both).
     """
     sizes = tuple(sorted(set(budgets), reverse=True))
-    if len(sizes) < 2 or sizes[0] != experts or sizes[-1] < top_k:
+    if any(type(size) is not int for size in sizes) or len(sizes) < 2 or sizes[0] != experts or sizes[-1] < top_k:
         raise ValueError(f"budgets must start at all {experts} experts and stay at or above top_k {top_k}, got {sizes}")
     done: list[list[Removal]] = [[] for _ in range(layers)]
     for wide, narrow in zip(sizes, sizes[1:]):
@@ -207,9 +244,17 @@ def calibration_masks(input_ids: torch.Tensor, response: torch.Tensor, end_ids: 
     the ids of ``</think>`` and of the end-of-turn tokens. The paper samples endings on the same grid.
     """
     valid = torch.ones_like(input_ids, dtype=torch.bool) if attention_mask is None else attention_mask.bool()
+    ends = torch.tensor(sorted(end_ids), dtype=torch.long, device=input_ids.device)
+    # A mask of another shape would broadcast: a [B, 1] response marks every token of the row. A stride below 1
+    # samples a grid nobody asked for, and without end ids no position is an ending, so the floor measures nothing.
+    if type(stride) is not int or stride < 1:
+        raise ValueError(f"stride must be a whole number of at least 1, got {stride!r}")
+    if input_ids.ndim != 2 or response.shape != input_ids.shape or valid.shape != input_ids.shape:
+        raise ValueError("input_ids, response and attention_mask must share one [B, S] shape")
+    if not ends.numel():
+        raise ValueError("end_ids is empty: give the ids of </think> and of the end-of-turn tokens")
     sampled = valid & ((valid.cumsum(-1) - 1) % stride == 0)
     ending = torch.zeros_like(valid)
-    ends = torch.tensor(sorted(end_ids), device=input_ids.device)
     ending[:, :-1] = torch.isin(input_ids[:, 1:], ends) & valid[:, 1:]
     response = sampled & response.bool()
     return sampled, response, ending & response
@@ -266,19 +311,26 @@ def order_model(model: torch.nn.Module, batches: Sequence, budgets: Iterable[int
                          experts=gates[0].num_experts, budgets=budgets, top_k=gates[0].top_k)
 
 
+def _maskable(model: torch.nn.Module, small: Pools) -> list[tuple[torch.nn.Parameter, torch.Tensor]]:
+    """Every trainable expert parameter with the rows of its layer's small pool, or a refusal."""
+    found = []
+    for block, pool in zip(moe_blocks(model), small, strict=True):
+        for p in (p for p in block.experts.parameters() if p.requires_grad):
+            if p.shape[0] != block.gate.num_experts:
+                raise ValueError(f"expert parameter {tuple(p.shape)} has no row per expert (an adapter?)")
+            found.append((p, torch.tensor(pool)))
+    if not found:
+        raise ValueError("no expert parameter is trainable, so there is nothing to mask")
+    return found
+
+
 @contextlib.contextmanager
 def mask_shared_experts(model: torch.nn.Module, small: Pools) -> Generator[None]:
     """The "All" mask. Hold it only around the backward pass of the larger budget."""
     handles = []
     try:
-        for block, pool in zip(moe_blocks(model), small, strict=True):
-            for p in (p for p in block.experts.parameters() if p.requires_grad):
-                if p.shape[0] != block.gate.num_experts:
-                    raise ValueError(f"expert parameter {tuple(p.shape)} has no row per expert (an adapter?)")
-                handles.append(p.register_hook(
-                    lambda grad, ids=torch.tensor(pool): grad.index_fill(0, ids.to(grad.device), 0)))
-        if not handles:
-            raise ValueError("no expert parameter is trainable, so there is nothing to mask")
+        for p, rows in _maskable(model, small):
+            handles.append(p.register_hook(lambda grad, ids=rows: grad.index_fill(0, ids.to(grad.device), 0)))
         yield
     finally:
         for handle in handles:
@@ -294,6 +346,7 @@ def paired_backward(model: torch.nn.Module, small: Pools, large: Pools,
     """
     if any(not set(s) < set(b) for s, b in zip(small, large, strict=True)):
         raise ValueError("each small pool must be a strict subset of its large pool")
+    _maskable(model, small)  # before the first backward: a refusal after it would leave half a gradient in .grad
     losses = []
     for pools, mask in ((small, contextlib.nullcontext()), (large, mask_shared_experts(model, small))):
         with restrict_routing(model, pools), mask:

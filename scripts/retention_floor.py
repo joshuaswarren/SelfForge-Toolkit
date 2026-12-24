@@ -69,11 +69,12 @@ def collect_scores(
     for i, row in enumerate(materialized):
         if not isinstance(row, Mapping):
             raise ValueError(f"row {i}: not an object")
-        if row.get("checkpoint") is not None and not isinstance(row["checkpoint"], str):
-            raise ValueError(f"row {i}: checkpoint must be a name, got {row['checkpoint']!r}")
+        name = row.get("checkpoint")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"row {i}: checkpoint must be a non-empty name, got {name!r}")
     target = checkpoint
     if target is None:
-        cps = [r["checkpoint"] for r in materialized if isinstance(r.get("checkpoint"), str)]
+        cps = [r["checkpoint"] for r in materialized]
         if cps:
             target = cps[max(
                 range(len(cps)), key=lambda i: (STAGE_RANK.get(cps[i], -1), i)

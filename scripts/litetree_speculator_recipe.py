@@ -245,23 +245,47 @@ def ema_update(
     named_params: Iterable[tuple[str, torch.Tensor]],
     decay: float = DEFAULT_EMA_DECAY,
 ) -> dict[str, torch.Tensor]:
-    """One EMA step: ``ema = decay * ema + (1 - decay) * param`` (detached)."""
+    """One EMA step: ``ema = decay * ema + (1 - decay) * param`` (detached).
+
+    Fail-closed like :func:`swa_average`: a NaN/Inf parameter would stay in
+    the shadow for the rest of the run, and a changed shape would broadcast.
+    Integer and bool state has no meaningful decay; the shadow copies it.
+    """
     if not (0.0 <= decay < 1.0):
         raise ValueError("decay must lie in [0, 1)")
     out = dict(ema_state)
     for name, p in named_params:
-        src = p.detach().to(out[name].dtype if name in out else p.dtype)
-        if name in out:
-            out[name] = out[name] * decay + src * (1.0 - decay)
-        else:
+        src = p.detach()
+        if not src.is_floating_point():
+            if src.is_complex():
+                raise ValueError(f"complex EMA state at {name!r} is not supported")
             out[name] = src.clone()
+            continue
+        if not torch.isfinite(src).all():
+            raise ValueError(f"non-finite parameter at {name!r}; EMA not updated")
+        if name not in out:
+            out[name] = src.clone()
+            continue
+        shadow = out[name]
+        if shadow.shape != src.shape:
+            raise ValueError(
+                f"EMA shape changed at {name!r}: {tuple(shadow.shape)} -> {tuple(src.shape)}"
+            )
+        out[name] = shadow * decay + src.to(shadow.dtype) * (1.0 - decay)
     return out
 
 
 def swa_average(
     state_dicts: Sequence[Mapping[str, torch.Tensor]],
 ) -> dict[str, torch.Tensor]:
-    """Uniform tail average (SWA) of N state dicts; NaN/Inf fail-closed."""
+    """Uniform tail average (SWA) of N state dicts; NaN/Inf fail-closed.
+
+    Pass the dicts oldest first. Float tensors are averaged in float32
+    (float64 stays float64) and cast back; a key must keep its shape and
+    dtype across the dicts. Integer and bool tensors (step counters, flags)
+    are not averaged: the newest dict's value is copied. Keys come back in
+    the first dict's order, so the saved file does not depend on set order.
+    """
     if not state_dicts:
         raise ValueError("swa_average needs >= 1 state dict")
     keys = set(state_dicts[0])
@@ -270,14 +294,28 @@ def swa_average(
             raise ValueError("state dicts must share identical keys")
     n = float(len(state_dicts))
     out: dict[str, torch.Tensor] = {}
-    for k in keys:
-        acc = torch.zeros_like(state_dicts[0][k], dtype=torch.float32)
+    for k in state_dicts[0]:
+        first = state_dicts[0][k]
+        for sd in state_dicts[1:]:
+            if sd[k].shape != first.shape:
+                raise ValueError(
+                    f"shape differs at {k!r}: {tuple(first.shape)} vs {tuple(sd[k].shape)}"
+                )
+            if sd[k].dtype != first.dtype:
+                raise ValueError(f"dtype differs at {k!r}: {first.dtype} vs {sd[k].dtype}")
+        if first.is_complex():
+            raise ValueError(f"complex tensor at {k!r} is not supported")
+        if not first.is_floating_point():
+            out[k] = state_dicts[-1][k].detach().clone()
+            continue
+        acc_dtype = torch.float64 if first.dtype == torch.float64 else torch.float32
+        acc = torch.zeros_like(first, dtype=acc_dtype)
         for sd in state_dicts:
-            acc = acc + sd[k].float()
+            acc = acc + sd[k].detach().to(acc_dtype)
         mean = acc / n
         if not torch.isfinite(mean).all():
             raise ValueError(f"non-finite SWA mean at {k!r}")
-        out[k] = mean.to(state_dicts[0][k].dtype)
+        out[k] = mean.to(first.dtype)
     return out
 
 
@@ -555,8 +593,9 @@ class LiteTreeSpeculatorRecipe:
             raise ValueError("learning rates must be positive")
         if not (0.0 <= self.ema_decay < 1.0):
             raise ValueError("ema_decay must lie in [0, 1)")
-        if self.swa_tail_steps < 1:
-            raise ValueError("swa_tail_steps must be >= 1")
+        tail = self.swa_tail_steps
+        if isinstance(tail, bool) or not isinstance(tail, int) or tail < 1:
+            raise ValueError(f"swa_tail_steps must be an int >= 1, got {tail!r}")
         if self.capture_mode == "resident" and self.resident_target_gib <= 0:
             raise ValueError("resident capture needs resident_target_gib, the verifier's size")
         if self.fusespec is not None:

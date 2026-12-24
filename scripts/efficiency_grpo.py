@@ -134,7 +134,12 @@ def efficiency_rewards(rows: Sequence[Mapping[str, Any]]) -> list[float]:
         if gold is True:
             rewards.append(0.0)  # wrote where abstaining was correct
             continue
-        rel = (r["n_tokens"] - shortest) / (shortest + _EPS) if shortest else 0.0
+        # `is not None`, not truthiness: a shortest of 0 tokens (a valid write
+        # that tokenizes to nothing) still carries a length factor — it keeps
+        # its own full credit and decays every longer sibling.
+        # Treating 0 as "no valid write" made the stage a silent no-op for any
+        # group that contained one.
+        rel = (r["n_tokens"] - shortest) / (shortest + _EPS) if shortest is not None else 0.0
         penalized = r["judge_score"] / (1.0 + LENGTH_COEF * rel)
         rewards.append(max(penalized, r["judge_score"] - QUALITY_TIE))
     return rewards

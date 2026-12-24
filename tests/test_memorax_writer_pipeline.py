@@ -10,6 +10,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
 
 import cross_judge_quality_grpo as qgrpo
@@ -344,6 +346,36 @@ def test_retention_floor_missing_suite_fails():
         floor.collect_scores(rows, "c1"), {"gpqa-d": 0.30, "lcb": 0.10}
     )
     assert rep["pass"] is False
+
+
+# ---------------------------------------------------------------------------
+# Edge cases: a zero-token valid write must not disable the length factor
+# ---------------------------------------------------------------------------
+
+def test_efficiency_zero_token_shortest_still_decays_longer_writes():
+    """A valid write with n_tokens 0 is admitted; the length factor must still
+    pay the 0-token write ~full credit and decay every longer sibling.
+    `if shortest` used to conflate 'no valid write' (None) with
+    'shortest is 0' and gave every row the same rel of 0.0."""
+    fam = {"judge_family": "glm", "writer_family": "qwen"}
+    shaped = egrpo.shape_groups([[
+        {"contract_valid": True, "abstained": False, "n_tokens": 0,
+         "judge_score": 1.0, **fam},
+        {"contract_valid": True, "abstained": False, "n_tokens": 50,
+         "judge_score": 1.0, **fam},
+    ]])
+    rewards = [cell["reward"] for cell in shaped[0]]
+    assert rewards[0] == 1.0, rewards
+    assert rewards[1] == pytest.approx(1.0 - egrpo.QUALITY_TIE), rewards
+
+
+def test_efficiency_all_abstain_group_has_no_length_factor():
+    fam = {"judge_family": "glm", "writer_family": "qwen"}
+    shaped = egrpo.shape_groups([[
+        {"contract_valid": True, "abstained": True, "n_tokens": 3,
+         "judge_score": 0.5, **fam},
+    ]])
+    assert [cell["reward"] for cell in shaped[0]] == [egrpo.ABSTAIN_NEUTRAL]
 
 
 def test_retention_floor_unflagged_suite_fails():

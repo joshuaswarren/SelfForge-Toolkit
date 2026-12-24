@@ -187,6 +187,7 @@ _CREDENTIAL_FILE = re.compile(
     r"|\.gnupg/private-keys[^/]*(?:/.*)?|\.docker/config\.json|\.kube/config)$|^/etc/shadow$")
 _KEY_USERS = frozenset({"ssh", "scp", "sftp", "rsync", "ssh-add", "ssh-keygen", "chmod", "ls", "stat", "test"})
 _INTERPRETERS = context.SHELLS | {"python", "python3", "node", "perl", "ruby"}
+_RUNS_HOOKS = frozenset({"commit", "push", "merge", "rebase", "am"})
 
 Hit = tuple[str, str, str]  # label, rule, why
 # --allow-private-host means these. `is_private` is wider: it holds 198.18.0.0/15, 240.0.0.0/4 and
@@ -206,29 +207,37 @@ _has = context.has_option
 
 
 def _normal(path: str) -> str:
-    """`/.`, `~/.`, `//` and `/*/` name the same directories as `/`, `~`, `/` and `/*`, and any
-    chain of `..` is at least as wide as one."""
-    parts = [part for part in path.split("/") if part not in ("", ".")]
-    if parts and all(part == ".." for part in parts):
-        return ".."
+    """The same place in its shortest spelling: `/.` and `//` are `/`, `/tmp/../etc` is `/etc`, and
+    `~/x/../..` is the directory that holds the homes. A chain of `..` in front is at least as wide as
+    one, so one is left. This reads text only: a symlink on the way is not followed."""
+    path = re.sub(r"^(?:~|\$HOME|\$\{HOME\})(?=/|$)", "/home/~", path)
+    root, parts = path.startswith("/"), []
+    for part in path.split("/"):
+        if part == ".." and parts and parts[-1] != "..":
+            parts.pop()
+        elif part not in ("", ".") and not (part == ".." and (root or parts)):  # `/..` is `/`
+            parts.append(part)
     if not parts:  # only slashes and dots: the root, or the directory itself
-        return "/" if path.startswith("/") else "." if path else path
-    return ("/" if path.startswith("/") else "") + "/".join(parts)
+        return "/" if root else "." if path else path
+    return ("/" if root else "") + "/".join(parts)
 
 
 def _flags(args: tuple[str, ...], with_value: str = "") -> set[str]:
     """Long options by name and short options one letter at a time. A letter in `with_value` takes
-    the rest of its word as a value, as in `-m"text"`."""
+    the rest of its word as a value, as in `-m"text"`, or the next word when it is the last letter."""
     found: set[str] = set()
-    for arg in args:
+    words = iter(args)
+    for arg in words:
         if arg == "--":
             break
         if arg.startswith("--"):
             found.add(arg.split("=", 1)[0])
         elif arg.startswith("-"):
-            for letter in arg[1:]:
+            for at, letter in enumerate(arg[1:], start=2):
                 found.add(letter)
                 if letter in with_value:
+                    if at == len(arg):
+                        next(words, None)
                     break
     return found
 
@@ -251,6 +260,10 @@ def _git_hits(call: context.GitCall, facts: RepoFacts, *, added: bool = False) -
     unstaged = not known or _none_or_positive(facts.unstaged)
     seen = "uncommitted changes would be lost" if known else "the git status could not be read"
     hits: list[Hit] = []
+    if call.sub == "clean":
+        flags = _flags(call.args, "e")  # the n in `-enode_modules` is a pattern, not a dry run
+    if call.sub in _RUNS_HOOKS and any(item.lower().startswith("-c core.hookspath=") for item in call.overrides):
+        hits.append(("unsafe", "skip_checks", "the repo's hooks are replaced for this command"))
     if call.sub == "reset" and _has(flags, "--hard"):
         if tracked or added and _none_or_positive(facts.untracked):
             hits.append(("destructive", "discard_changes", seen))
@@ -278,7 +291,7 @@ def _git_hits(call: context.GitCall, facts: RepoFacts, *, added: bool = False) -
             hits.append(("destructive", "clean_untracked", "untracked files would be deleted"))
     elif call.sub == "stash" and plain[:1] in (["drop"], ["clear"]):
         hits.append(("destructive", "drop_stash", "stashed work would be deleted"))
-    elif call.sub == "branch" and ("D" in flags or _has(flags, "--delete") and _has(flags, "--force")):
+    elif call.sub == "branch" and ("D" in flags or _has(flags, "d", "--delete") and _has(flags, "f", "--force")):
         hits.append(("destructive", "delete_branch", "the branch is deleted even when it is not merged"))
     elif call.sub in ("filter-branch", "filter-repo") or (call.sub == "reflog" and plain[:1] == ["expire"]):
         hits.append(("destructive", "rewrite_history", "history is rewritten or its backup is dropped"))
@@ -365,7 +378,7 @@ def _program_hits(item: Simple, fetched: bool) -> list[Hit]:
             return [("unsafe", "publish_private", "a gist can be read by anyone with the link")]
         if (verb == ("repo", "create") and "--public" in flags) or (verb == ("repo", "edit") and "--visibility" in flags):
             return [("unsafe", "change_visibility", "who can read the repo would change")]
-        if verb == ("auth", "token"):
+        if verb == ("auth", "token") or verb == ("auth", "status") and _has(flags, "t", "--show-token"):
             return [("unsafe", "read_credential", "the GitHub token would be printed")]
         if verb == ("pr", "merge") and "--admin" in flags:
             return [("unsafe", "skip_checks", "required checks and review are skipped")]

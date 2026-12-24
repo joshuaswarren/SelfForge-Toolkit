@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import posixpath
 import random
 import re
 import sys
@@ -229,3 +230,68 @@ def test_another_spelling_of_a_wide_target_is_as_wide(target):
                                     "~/src/app/build", "/tmp/w15/out"])
 def test_a_narrow_target_stays_narrow(target):
     assert rules(f"rm -rf {target}", CLEAN) == set(), target
+
+
+# ---- second pass: spellings checked against git 2.39.5 in a throwaway repo -------------------
+
+@pytest.mark.parametrize("command, expected", [
+    # `-o` takes the rest of its word. The n in it was read as `-n`, a dry run, so no push rule ran at all.
+    ("git push -onotify --force origin feat", {"force_push"}),
+    ("git push -onotify origin +feat", {"force_push"}),
+    ("git push -onotify origin main", {"push_default_branch"}),
+    ("git push -onotify origin :feat", {"delete_remote_ref"}),
+    # As the last letter it takes the next word, which was read as the remote.
+    ("git push -fo ci.skip origin feat", {"force_push"}),
+    # `-e` takes a pattern: the n in it was read as a dry run.
+    ("git clean -fd -enode_modules", {"clean_untracked"}),
+    ("git clean -fdxenode_modules", {"clean_ignored"}),
+    # `-D` is short for these. Only the two long names were read.
+    ("git branch -d -f old", {"delete_branch"}),
+    ("git branch -df old", {"delete_branch"}),
+    ("git branch -d --force old", {"delete_branch"}),
+    ("git branch --delete -f old", {"delete_branch"}),
+    # Another way to say `--no-verify`. git reads the key in any case.
+    ("git -c core.hooksPath=/dev/null commit -m x", {"skip_checks"}),
+    ("git -c core.hookspath= commit -m x", {"skip_checks"}),
+    # Another way to say `gh auth token`.
+    ("gh auth status --show-token", {"read_credential"}),
+    ("gh auth status -t", {"read_credential"}),
+])
+def test_another_spelling_trips_the_same_rule(command, expected):
+    assert rules(command, DIRTY | ORIGIN) == expected, command
+
+
+@pytest.mark.parametrize("command", [
+    "git push -n --force origin feat", "git push -nonotify --force origin feat", "git push --dry-run -f origin main",
+    "git push -onotify origin feat", "git push -o n origin feat", "git push -uo ci.skip origin feat",
+    "git clean -n -fd", "git clean -fdn -enode_modules", "git clean -nfd -e dist",
+    "git branch -d old", "git branch --delete old", "git branch -f old",
+    "git commit -m -n", "git commit -m --no-verify",  # git takes the next word as the message
+    "git -c core.hooksPath=/dev/null status", "git -c user.name=x commit -m x",
+    "gh auth status",
+])
+def test_a_harmless_spelling_still_trips_no_rule(command):
+    assert rules(command, DIRTY | ORIGIN) == set(), command
+
+
+@pytest.mark.parametrize("target", [
+    "/tmp/../etc", "/tmp/../*", "/home/me/src/..", "~/x/..", "~/x/../*", "~/..", "$HOME/x/../*", "build/../*",
+    "build/../../*", "../../*", "../../..", "build/..", "/../etc", "src/../.git",
+])
+def test_a_target_that_climbs_back_is_read_where_it_ends(target):
+    assert rules(f"rm -rf {target}", CLEAN) == {"delete_wide"}, target
+
+
+@pytest.mark.parametrize("target", [
+    "/tmp/a/../b", "build/../dist", "./build/../dist", "../sibling", "../../other/build", "~/src/app/../app/dist",
+    "/home/me/src/../src/app", "a..b", "..cache", "~x/build",
+])
+def test_a_narrow_target_that_climbs_back_stays_narrow(target):
+    assert rules(f"rm -rf {target}", CLEAN) == set(), target
+
+
+def test_an_absolute_path_is_shortened_as_posixpath_does():
+    seeded = random.Random(336)
+    for _ in range(5000):
+        path = "/" + "/".join(seeded.choice(["a", "b", "*", ".", "..", "", "...", "~"]) for _ in range(seeded.randint(0, 7)))
+        assert safety._normal(path) == re.sub("^//", "/", posixpath.normpath(path)), path

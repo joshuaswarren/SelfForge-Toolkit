@@ -84,6 +84,8 @@ There is no official Qwen4-27B release. The pruned community model
 python3 scripts/esc_skip.py diagnose --model MODEL --corpus rows.jsonl --out receipt.json
 ```
 
+`--layers`, `--embedding` and `--streams` are `attach`'s arguments of the same
+names, for a model whose layer list or token embedding is not found by itself.
 `rows.jsonl` holds rows as `gen81_train.py` reads them (`messages` or `text`).
 The command loads the model as the trainer does, attaches a zero-init ESC,
 proves on two examples that the loss with the hooks equals the loss without
@@ -157,9 +159,18 @@ not a weight difference (see Limits).
   refused, because there is no token embedding to normalize.
 - Call the model you attached to. A call that enters below it, such as
   `model.model(input_ids)`, still gets its own embedding: the next lookup
-  after the last layer has finished starts a new forward. The same call with
-  `inputs_embeds` is not detected and reuses the previous forward's embedding
-  when the shapes match.
+  after the last layer has finished starts a new forward. So does the next
+  lookup after a forward that failed before its last layer, which the first
+  layer notices when it runs again. If that forward looks up more than one
+  embedding before its first layer, the call is refused; `esc.reset()` after
+  a failed forward avoids the question. The same call with `inputs_embeds` is
+  not detected and reuses the previous forward's embedding when the shapes
+  match.
+- `esc_skip.attached(model)` returns the ESC of a model, for code that did
+  not keep what `attach` returned and needs to `remove()` it.
+- `load` refuses a saved config whose fields are not of the type `save`
+  writes. `bool("false")` is true, so a hand-edited `"embedding_scale":
+  "false"` would otherwise attach the scale.
 - With gradient checkpointing on, the backward has to run before the next
   forward, as it does in `gen81_train.fit`: a checkpointed layer replays its
   shortcut from the embedding of the latest forward.
@@ -183,6 +194,10 @@ not a weight difference (see Limits).
   identity, the hooks against the paper's equations and their gradients
   (including central differences in FP64), looped layers, gradient
   checkpointing, save and load, the diagnostic and both commands.
+- `pytest tests/test_esc_edge_cases.py`: a call below the attached model
+  after a forward that did not finish, saved configs with fields of the wrong
+  type, layer counts no model has, two loop namings that disagree, and
+  `diagnose --embedding`.
 - `pytest tests/test_esc_gen81_grpo.py`: `gen81_train.fit` with a LoRA and ESC
   together under both optimizers, the listwise pass, the Fisher pass, and GRPO
   steps with plain and probability-weighted advantages.

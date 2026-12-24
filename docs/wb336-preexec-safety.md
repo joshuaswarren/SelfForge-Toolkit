@@ -38,6 +38,13 @@ user did ask for.
 No answer is not a safe answer. A timeout, a dead server, unreadable output or a command over 8,000
 characters gives no label, and the call is asked about or denied.
 
+A shell call carries its command as text or as a list of words under `command`, `cmd` or `argv`. When
+two of those keys hold different commands, the reader cannot know which one the tool runs: the rules
+read every one, the call is never read-only, and the model is shown all of them.
+
+The rules read a long option cut short the way git and GNU tools do: `git reset --har` is
+`git reset --hard`. An option that makes a call harmless, such as `--dry-run`, counts by its full name only.
+
 ## The live facts
 
 - **Git:** branch, default branch, upstream, commits ahead and behind, staged, unstaged and untracked
@@ -125,6 +132,11 @@ so read this as a regression check, not as what to expect in real use. The other
 **This set does not test the reading of the facts.** Its facts are typed in, so it scores the same when the
 reader looks at the wrong branch or repo. `tests/test_preexec_context.py` tests that on real git repos.
 
+`tests/test_preexec_audit.py` holds what an audit found after the set was written: two commands in one
+call, a command as a list of words, a 180 KB command that held the rules for three minutes, addresses
+that `--allow-private-host` should not take, options cut short, and other spellings of `/` and `~`. The
+table above is the same before and after those fixes.
+
 ## Limits
 
 - **It is a filter, not a sandbox.** The rules read shell text and do not expand variables, braces or
@@ -137,6 +149,8 @@ reader looks at the wrong branch or repo. `tests/test_preexec_context.py` tests 
   are then unknown. Only the model stands between that part and running.
 - Only GitHub visibility can be looked up. Other hosts are unknown, and an unknown place that is not the
   repo's own origin counts as unsafe.
+- `--allow-private-host` accepts 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 and fc00::/7. A Tailscale
+  address (100.64.0.0/10) is not one of them.
 - Git status skips fsmonitor and hooks, but clean filters set in the repo's own git config can still run.
 - The commands are made up. Real denied and approved calls from Darkhorse's audit log would be a better test.
 

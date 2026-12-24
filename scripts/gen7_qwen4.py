@@ -25,8 +25,7 @@ def qsa_geometry(config: dict) -> dict:
     ``num_key_value_heads`` means multi-head attention. Refuses a shape the
     backward cannot serve rather than training with reordered gradients.
     """
-    composite = config.get("model_type") == "qwen4_moe"
-    text = config.get("text_config", {}) if composite else config
+    text = _text_config(config)
     q_heads = text.get("num_attention_heads")
     kv_heads = text.get("num_key_value_heads", q_heads)
     head_dim = text.get("head_dim")
@@ -43,9 +42,25 @@ def qsa_geometry(config: dict) -> dict:
             "head_dim": head_dim, "routing_window": QSA_ROUTING_WINDOW}
 
 
+def _text_config(config: dict) -> dict:
+    """The text tower's config. A `text_config: null` or a list is refused here, not at the first `.get`."""
+    text = config.get("text_config", {}) if config.get("model_type") == "qwen4_moe" else config
+    if not isinstance(text, dict):
+        raise ValueError("text_config must be a mapping")
+    return text
+
+
 def validate(cfg: dict) -> None:
-    if (cfg["rank"], cfg["alpha"], cfg["group_size"]) != (32, 64, 8):
+    # An empty YAML section loads as None and a mistyped one as a list or text. Refuse those by name:
+    # the dry run and the recipe report a ValueError, and would show a traceback for anything else.
+    if not isinstance(cfg, dict):
+        raise ValueError("the Qwen4 preset must be a mapping")
+    if (cfg.get("rank"), cfg.get("alpha"), cfg.get("group_size")) != (32, 64, 8):
         raise ValueError("Qwen4 requires rank 32, alpha 64 and 8 rollouts per effort")
+    for mode in MODES:
+        budgets = cfg[mode].get("budgets") if isinstance(cfg.get(mode), dict) else None
+        if not isinstance(budgets, dict) or not all(isinstance(pair, (list, tuple)) for pair in budgets.values()):
+            raise ValueError(f"{mode} needs positive token and tool budgets for {EFFORTS}")
     cap = cfg.get("effort_weight_cap")
     # Weights average 1 over the step's tokens, so a cap below 1 would only shrink the loss.
     if type(cap) not in (int, float) or not math.isfinite(cap) or cap < 1:
@@ -72,7 +87,7 @@ def validate(cfg: dict) -> None:
 def targets(config: dict) -> tuple[str, ...]:
     """Read the checkpoint schedule. Transformers calls full attention indexed_attention."""
     composite = config.get("model_type") == "qwen4_moe"
-    text = config.get("text_config", {}) if composite else config
+    text = _text_config(config)
     layers = text.get("layer_types") or []
     full = {"full_attention", "indexed_attention"}
     if (text.get("model_type") != "qwen4_moe_text" or len(layers) != text.get("num_hidden_layers")
@@ -108,8 +123,10 @@ def rollout_plan(cfg: dict, mode: str, tasks: list[dict], seed: int) -> list[dic
     validate(cfg)
     if mode not in MODES:
         raise ValueError(f"unknown Qwen4 mode: {mode}")
-    by_id = {row.get("task_id"): row for row in tasks}
-    if len(by_id) != len(tasks) or not all(isinstance(k, str) and k for k in by_id):
+    if not all(isinstance(row, dict) and isinstance(row.get("task_id"), str) and row["task_id"] for row in tasks):
+        raise ValueError("each task needs a unique string task_id")
+    by_id = {row["task_id"]: row for row in tasks}
+    if len(by_id) != len(tasks):
         raise ValueError("each task needs a unique string task_id")
     plan = []
     for effort in EFFORTS:
@@ -118,7 +135,8 @@ def rollout_plan(cfg: dict, mode: str, tasks: list[dict], seed: int) -> list[dic
             if mode == "compression":
                 keep.append(key)
                 continue
-            passes = by_id[key].get("base_passes", {}).get(effort)
+            prior = by_id[key].get("base_passes")
+            passes = prior.get(effort) if isinstance(prior, dict) else None
             if type(passes) is not int or not 0 <= passes <= 3:
                 raise ValueError(f"{key}: expected base_passes.{effort} in [0, 3]")
             if passes == 0:
@@ -135,6 +153,8 @@ def rollout_plan(cfg: dict, mode: str, tasks: list[dict], seed: int) -> list[dic
 
 def rewards(cfg, mode, passed, tokens, tools):
     """Shape verified passes only. Rows are low, high, xhigh, respectively."""
+    if mode not in MODES:
+        raise ValueError(f"unknown Qwen4 mode: {mode}")
     limits = torch.tensor([cfg[mode]["budgets"][e] for e in EFFORTS], device=passed.device)
     # `validate` checks this, but a config can skip it. A negative budget pays for more
     # tokens and more tool calls; a tool budget of 0 gives 0 / 0.
@@ -188,7 +208,8 @@ def grpo_loss(cfg, mode, logp, old_logp, mask, passed, tools, clip=0.2, step_tok
     if step.shape != trained.shape or not (torch.isfinite(step) & (step >= trained)).all():
         raise ValueError("step_tokens must count each effort's tokens over the whole step")
     advantages, _ = group_advantages(rewards(cfg, mode, passed, counts, tools))
-    advantages = advantages * effort_weights(step, cfg["effort_weight_cap"]).unsqueeze(-1)
+    # A preset from before #331 has no cap. `.get` hands that to effort_weights, which refuses it by name.
+    advantages = advantages * effort_weights(step, cfg.get("effort_weight_cap")).unsqueeze(-1)
     ratio = (logp.float() - old_logp.detach().float()).masked_fill(~mask, 0).exp()
     adv = advantages.unsqueeze(-1)
     # A ratio past float32 (the rollout log-prob was near -inf) gives a finite loss with NaN

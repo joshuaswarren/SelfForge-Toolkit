@@ -34,6 +34,11 @@ with nm.restrict_routing(model, order.pools(64)):   # the 64-expert model, witho
   (`fallback`). Many fallbacks mean that the endings depend on experts that the budget cannot hold.
 - Leave `output_router_logits` off inside `restrict_routing`: the router returns one logit per kept expert, and an
   auxiliary load-balancing loss would expect all of them.
+- `order.to_json()` writes the budgets, the order and the removals. The run that trains or evaluates the budgets
+  reads it with `NestedOrder.from_json(text, layers=..., experts=...)`, which refuses an order that is not a
+  permutation per layer or that was taken on a model of another size.
+- `calibration_masks` refuses a `response` or `attention_mask` of another shape than `input_ids` (it would
+  broadcast), a `stride` that is not a whole number of at least 1, and an empty `end_ids`.
 
 The cost of removing `e` after the set `D` is `G[e,e] + 2 * sum(G[e,d] for d in D)`. Its sign matters: when two
 experts nearly cancel and one is gone, removing the other lowers the error, and the cost is negative. The floor needs
@@ -59,12 +64,15 @@ much training on the two backbones measured, and on Qwen3.5-35B-A3B it keeps 67%
 On Qwen3-VL-30B-A3B the default's whole gain is 0.16 points, of which "All" keeps 0.03.
 
 The mask refuses adapters on the expert weights (LoRA factors have no row per expert) and models whose experts are
-frozen. AdamW still applies weight decay and momentum to the shared experts.
+frozen. `paired_backward` checks that before its first backward pass, so a refusal leaves no gradient behind. The
+Gen-7 Qwen4 LoRA (`gen7_qwen4.attach`) freezes the experts, so there the pair has nothing to mask and says so.
+AdamW still applies weight decay and momentum to the shared experts.
 
 ## Limits
 
 - It works on transformers blocks whose `gate(x)` returns `(logits, weights, ids)` and whose `experts` takes
-  `(x, ids, weights)`. Routers that choose groups of experts first are refused.
+  `(x, ids, weights)`. Routers that choose groups of experts first are refused. Tested on tiny Qwen3-MoE,
+  GLM-4-MoE, Qwen3.5-MoE and Qwen4-MoE models.
 - Every layer keeps the same number of experts.
 - There is no export yet. `restrict_routing` gives the same logits as a checkpoint with only the kept rows (tested),
   but it does not save memory.
@@ -79,3 +87,8 @@ outputs, the restricted model with a real export for a softmax and a biased sigm
 with the two budgets run apart. 25 mutants of the module (unsigned products, no floor, no replay, unmapped ids, mask on
 both budgets, hooks left behind and others) all fail the suite. Outside the suite, 120 layer orders on random
 statistics were equal to those of the authors' `core.py`.
+
+`python3 -m pytest tests/test_nested_moe_wiring.py` covers the order file, the refusals above, and the module next
+to an Embedding Skip Connection (`docs/esc-embedding-skip.md`) and under the Gen-7 Qwen4 LoRA on a tiny Qwen4: a
+zero-init ESC changes no statistic, a trained one is measured, and the mask leaves the ESC's gradient from both
+budgets alone.

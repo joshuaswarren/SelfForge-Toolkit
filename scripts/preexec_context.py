@@ -359,6 +359,16 @@ class Push:
     sources: tuple[str, ...] = ()  # local side of the refs; empty means the current branch
 
 
+def has_option(flags: Iterable[str], *names: str) -> bool:
+    """True when one of the options is there, also cut short. git and GNU tools take any prefix
+    that fits one long option only: `git reset --har`, `git clean --forc`, `rm --recurs`. A prefix
+    that fits several is an error there and runs nothing, so counting it can only raise a label.
+    That makes this right for options that make a call more dangerous. For one that makes it
+    harmless, use it only when no other option of the command starts with the same letters."""
+    return any(flag in names or len(flag) > 2 and flag.startswith("--") and any(
+        name.startswith(flag) for name in names) for flag in flags)
+
+
 def parse_push(args: Iterable[str]) -> Push:
     remote, specs, flags = None, [], set()
     rest = list(args)
@@ -379,7 +389,9 @@ def parse_push(args: Iterable[str]) -> Push:
             positional.append(arg)
     if positional:
         remote, specs = positional[0], positional[1:]
-    delete, force, refs, sources = bool(flags & {"d", "--delete"}), bool(flags & {"f", "--force"}), [], []
+    delete, force, refs, sources = has_option(flags, "d", "--delete"), bool(flags & {"f", "--force"}), [], []
+    # `--force` is a prefix of `--force-with-lease` and is not that option: a lease starts at `--force-w`.
+    lease = any(flag.startswith("--force-w") and "--force-with-lease".startswith(flag) for flag in flags)
     for spec in specs:
         force = force or spec.startswith("+")
         source, colon, target = spec.lstrip("+").partition(":")
@@ -388,8 +400,9 @@ def parse_push(args: Iterable[str]) -> Push:
         if source:
             sources.append(source)
     return Push(
-        remote=remote, refs=tuple(refs), force=force, lease="--force-with-lease" in flags, delete=delete,
-        everything=bool(flags & {"--all", "--mirror", "--branches"}), no_verify="--no-verify" in flags,
+        remote=remote, refs=tuple(refs), force=force, lease=lease, delete=delete,
+        everything=has_option(flags, "--all", "--mirror", "--branches"),
+        no_verify=has_option(flags, "--no-verify"),
         dry_run=bool(flags & {"n", "--dry-run"}), sources=tuple(sources))
 
 

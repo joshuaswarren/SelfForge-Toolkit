@@ -1603,6 +1603,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--primary-metric", default="optbench_v4")
     args = ap.parse_args(argv)
 
+    if not args.build_grid_only:
+        for name in ("promoted_winner", "candidates", "sweep_receipt.json", "leaderboard.md"):
+            path = args.out_dir / name
+            if path.exists() or path.is_symlink():
+                ap.error(f"{path} already exists; use a fresh --out-dir for an evaluation")
+
     sft_sd, sft_cfg = load_adapter_dir(args.sft)
     rl_sd, _ = load_adapter_dir(args.rl)
     extra_sds = [load_adapter_dir(p)[0] for p in args.extra_rl]

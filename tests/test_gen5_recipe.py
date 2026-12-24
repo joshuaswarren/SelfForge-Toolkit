@@ -296,3 +296,15 @@ def test_assert_training_ids_flags_leaks():
     held = {"a/1", "b/2"}
     assert gr.assert_training_ids(["a/1", "c/3"], held) == ["a/1"]
     assert gr.assert_training_ids(["c/3"], held) == []
+
+
+def test_rl_step_records_valid_hybrid_swa_and_refuses_an_invalid_one():
+    """WB #335: the receipt must not echo a hybrid SWA plan nothing can apply."""
+    task = _train_task()
+    good = gr.RecipeConfig(hybrid_swa={"pattern": "3L2G", "swa_window": 512})
+    rec = gr.rl_step(task, _group(task), good)
+    assert rec["hybrid_swa"] == {
+        "pattern": "3L2G", "swa_window": 512, "pin_terminal_global_layer": True}
+    for bad in ({"pattern": "2L3G"}, {"swa_window": 0}, {"swa_windw": 512}):
+        with pytest.raises(ValueError):
+            gr.rl_step(task, _group(task), gr.RecipeConfig(hybrid_swa=bad))

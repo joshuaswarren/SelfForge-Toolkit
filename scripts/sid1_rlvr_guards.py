@@ -1,8 +1,8 @@
 """SID-1 RLVR collapse guards (workbook #81, Joshua #14223)."""
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Sequence
+from dataclasses import dataclass, fields
+from typing import Mapping, Sequence
 
 import torch
 
@@ -206,11 +206,32 @@ def stack_rollout_last_logits(rollouts, valid_vocab_size: int) -> torch.Tensor |
     return torch.stack(rows)
 
 
+HYBRID_SWA_PATTERNS = ("3L2G",)
+
+
 @dataclass(frozen=True)
 class HybridSwaConfig:
     pattern: str = "3L2G"
     swa_window: int = 1024
     pin_terminal_global_layer: bool = True
+
+    def validate(self) -> None:
+        """Refuse a plan no attention stack can apply.
+
+        ``swa_window`` follows the usual sliding-window convention (a query
+        sees keys less than ``swa_window`` positions away), so it is a
+        positive int: MLX rejects 0 and reads -1 as "no window".
+        """
+        if self.pattern not in HYBRID_SWA_PATTERNS:
+            raise ValueError(f"unsupported hybrid pattern {self.pattern!r}")
+        window = self.swa_window
+        if isinstance(window, bool) or not isinstance(window, int) or window < 1:
+            raise ValueError(f"swa_window must be a positive int, got {window!r}")
+        if not isinstance(self.pin_terminal_global_layer, bool):
+            raise ValueError(
+                "pin_terminal_global_layer must be true or false, got "
+                f"{self.pin_terminal_global_layer!r}"
+            )
 
 
 def attention_modes_for_stack(n_layers: int, cfg: HybridSwaConfig) -> list[str]:
@@ -222,8 +243,7 @@ def attention_modes_for_stack(n_layers: int, cfg: HybridSwaConfig) -> list[str]:
     """
     if n_layers < 1:
         raise ValueError("n_layers must be >= 1")
-    if cfg.pattern != "3L2G":
-        raise ValueError(f"unsupported hybrid pattern {cfg.pattern!r}")
+    cfg.validate()
     modes: list[str] = []
     for i in range(n_layers):
         if cfg.pin_terminal_global_layer and i == n_layers - 1:
@@ -237,10 +257,23 @@ def attention_modes_for_stack(n_layers: int, cfg: HybridSwaConfig) -> list[str]:
 
 
 def hybrid_swa_from_dict(raw: dict | None) -> HybridSwaConfig | None:
+    """Build the config from a recipe dict; ``None`` or ``{}`` means no hybrid.
+
+    Values are taken as written, never coerced: ``int(1.5)`` would shrink a
+    window and ``bool("false")`` would pin the layer. A key this function
+    does not know is an error, so a misspelled key cannot fall back to a
+    default.
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"hybrid_swa must be a mapping, got {type(raw).__name__}")
     if not raw:
         return None
-    return HybridSwaConfig(
-        pattern=str(raw.get("pattern", "3L2G")),
-        swa_window=int(raw.get("swa_window", 1024)),
-        pin_terminal_global_layer=bool(raw.get("pin_terminal_global_layer", True)),
-    )
+    known = {f.name for f in fields(HybridSwaConfig)}
+    unknown = sorted(str(k) for k in raw if k not in known)
+    if unknown:
+        raise ValueError(f"unknown hybrid_swa keys {unknown}; known: {sorted(known)}")
+    cfg = HybridSwaConfig(**raw)
+    cfg.validate()
+    return cfg

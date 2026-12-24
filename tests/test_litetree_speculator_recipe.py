@@ -157,6 +157,103 @@ def test_swa_average_rejects_mismatched_keys_and_nonfinite():
         lt.swa_average([])
 
 
+# WB #335 audit: edges the averaging finish used to accept ------------------
+
+
+def test_ema_update_refuses_nonfinite_param_and_keeps_shadow():
+    ema = {"w": torch.tensor([1.0, 2.0])}
+    for bad in (float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="non-finite"):
+            lt.ema_update(ema, [("w", torch.tensor([bad, 0.0]))], decay=0.9)
+        with pytest.raises(ValueError, match="non-finite"):
+            lt.ema_update({}, [("w", torch.tensor([bad, 0.0]))], decay=0.9)
+    assert torch.equal(ema["w"], torch.tensor([1.0, 2.0]))
+
+
+def test_ema_update_refuses_shape_change_instead_of_broadcasting():
+    ema = {"w": torch.zeros(2, 3)}
+    with pytest.raises(ValueError, match="shape"):
+        lt.ema_update(ema, [("w", torch.ones(3))], decay=0.9)
+    with pytest.raises(ValueError, match="shape"):
+        lt.ema_update(ema, [("w", torch.ones(1))], decay=0.9)
+
+
+def test_ema_update_copies_integer_state_without_changing_dtype():
+    ema = lt.ema_update({}, [("steps", torch.tensor(3))], decay=0.9)
+    ema = lt.ema_update(ema, [("steps", torch.tensor(7))], decay=0.9)
+    assert ema["steps"].dtype == torch.int64
+    assert ema["steps"].item() == 7
+
+
+def test_ema_update_does_not_mutate_the_input_shadow():
+    start = {"w": torch.tensor([2.0])}
+    lt.ema_update(start, [("w", torch.tensor([4.0]))], decay=0.5)
+    assert start["w"].item() == 2.0
+
+
+def test_swa_average_key_order_follows_first_state_dict():
+    names = [f"layer.{i}.weight" for i in range(40)]
+    sds = [{n: torch.full((1,), float(j)) for n in names} for j in range(3)]
+    assert list(lt.swa_average(sds)) == names
+
+
+def test_swa_average_refuses_shape_and_dtype_mismatch():
+    with pytest.raises(ValueError, match="shape"):
+        lt.swa_average([{"w": torch.zeros(2, 3)}, {"w": torch.zeros(3)}])
+    with pytest.raises(ValueError, match="shape"):
+        lt.swa_average([{"w": torch.zeros(2)}, {"w": torch.zeros(1)}])
+    with pytest.raises(ValueError, match="dtype"):
+        lt.swa_average([
+            {"w": torch.zeros(2, dtype=torch.float32)},
+            {"w": torch.zeros(2, dtype=torch.bfloat16)},
+        ])
+
+
+def test_swa_average_takes_newest_integer_state_instead_of_truncating_a_mean():
+    sds = [
+        {"w": torch.tensor([0.0]), "steps": torch.tensor(100), "on": torch.tensor(False)},
+        {"w": torch.tensor([2.0]), "steps": torch.tensor(201), "on": torch.tensor(True)},
+    ]
+    out = lt.swa_average(sds)
+    assert out["w"].item() == 1.0
+    assert out["steps"].dtype == torch.int64 and out["steps"].item() == 201
+    assert out["on"].dtype == torch.bool and out["on"].item() is True
+    out["steps"] += 1
+    assert sds[1]["steps"].item() == 201  # a copy, not the caller's tensor
+
+
+def test_swa_average_keeps_float64_precision():
+    a, b = 1.0, 1.0 + 2.0**-40  # the gap is below float32 resolution
+    out = lt.swa_average([
+        {"w": torch.tensor([a], dtype=torch.float64)},
+        {"w": torch.tensor([b], dtype=torch.float64)},
+    ])
+    assert out["w"].dtype == torch.float64
+    assert out["w"].item() == (a + b) / 2
+
+
+def test_swa_average_low_precision_dtypes_average_in_float32():
+    for dtype in (torch.float16, torch.bfloat16):
+        big = torch.tensor([60000.0], dtype=dtype)  # 2 * big overflows float16
+        out = lt.swa_average([{"w": big}, {"w": big}])
+        assert out["w"].dtype == dtype
+        assert torch.equal(out["w"], big)
+
+
+def test_swa_average_refuses_complex():
+    z = torch.zeros(1, dtype=torch.complex64)
+    with pytest.raises(ValueError, match="complex"):
+        lt.swa_average([{"w": z}, {"w": z}])
+
+
+@pytest.mark.parametrize("steps", [2.5, True, "5", 0, -1])
+def test_recipe_refuses_non_integer_swa_tail(steps):
+    r = lt._recipe_for_target("gen7-35b-spark")
+    r.swa_tail_steps = steps
+    with pytest.raises(ValueError, match="swa_tail_steps"):
+        r.validate()
+
+
 # --- LiteTree ----------------------------------------------------------------
 
 

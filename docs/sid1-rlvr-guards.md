@@ -28,3 +28,9 @@ valid_vocab_size=<in_vocab>)`.
 
 Optional `HybridSwaConfig` / `configs/hybrid-swa-3l2g.example.yaml` for
 `3L2G` local SWA + pinned terminal global layer (jina-reranker-v3.5).
+
+`hybrid_swa_from_dict` refuses what it cannot apply: an unknown key, an
+unsupported `pattern`, a `swa_window` that is not a positive int, or a
+`pin_terminal_global_layer` that is not `true`/`false`. See
+[wb335-swa-nax-audit.md](wb335-swa-nax-audit.md) for the audit, including how
+MLX runs windowed layers during training.

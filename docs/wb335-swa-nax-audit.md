@@ -18,6 +18,10 @@ part of this audit is a host-only check of those kernels' block arithmetic,
 Nothing here was run on a GPU. The harness is integer arithmetic in Python;
 what it can and cannot show is under [Limits](#limits).
 
+**MLX `main` has moved since v0.33.0.** Read [On MLX main](#on-mlx-main)
+before using findings 3 and 4: the first is fixed there, and the second now
+holds on the M5 family only.
+
 ## Recipe findings (fixed here)
 
 | Where | Before | Now |
@@ -93,6 +97,39 @@ state is kept). Float results are unchanged for inputs that loaded before.
    combinations; `--cover steel` prints 37 for all 136. That list is the
    input for a hardware run.
 
+## On MLX main
+
+Read against `3495c554` (2026-12-24). The harness models both revisions, and
+`--header` says which one a file has.
+
+| Finding | On `main` |
+|---------|-----------|
+| 1, the arithmetic equals the definition | Holds, on the same shapes and with windows up to `INT_MAX`. |
+| 2, the host's length test is needed | Holds. #5182 did not touch the clamp of `q_min`. |
+| 3, a window near `INT_MAX` wraps | Fixed by [#5182](https://github.com/ml-explore/mlx/pull/5182): the window's upper end is worked out in `int64_t`. |
+| 4, windowed layers train on the unfused path | Only on GPUs with Neural Accelerators. [#5214](https://github.com/ml-explore/mlx/pull/5214) added a fused backward for windows and array masks, so the M1 Ultra gets it and the M5 Max does not. |
+| 5, upstream's window tests on NAX | Unchanged for inference. The new gradient test skips NAX GPUs ("NYI on NAX GPUs"). |
+
+#5214 keeps NAX GPUs out "until their separate forward path is validated".
+What reading the source and the harness can say about that path:
+
+- **The masks are right.** `attention_nax` and `attention_nax_dsplit` mask by
+  the arithmetic of finding 1, whether or not they also store the logsumexp.
+- **The backward's tile skip is right.** It leaves out a tile exactly when no
+  query in it sees a key there: 0 mismatches and 0 tiles run for nothing over
+  6,712 small shapes. That code does not depend on the GPU family.
+- **A row with no visible key gives the same logsumexp on both kernels.** They
+  mask with the same `finite_min`, so NAX adds no case that the steel kernel
+  does not have.
+- **The NAX host rounds a ragged `kL` up** to whole key blocks for causal
+  calls at head dim 256 and 512 on slices of a longer cache. The causal mask
+  hides the added rows, with a window too.
+- **The refusal is wider than the NAX kernel.** Head dims 72, 80 and 192, and
+  float32 with TF32 off, take the steel kernel on an M5 as well, which #5214
+  already covers. They are refused too.
+
+What is left needs the hardware.
+
 ## Running it
 
 ```
@@ -106,8 +143,8 @@ python3 scripts/steel_attention_nax_harness.py \
 `--header` checks that the file still contains each statement the mirror
 models, the expected number of times, ignoring comments and layout. It exits
 1 on drift; the mirror must then be re-read against the new text before its
-sweep means anything for that file. Both v0.33.0 headers pass and match the
-recorded sha256.
+sweep means anything for that file. The headers of v0.33.0 and of `main` at
+`3495c554` pass and match the recorded sha256.
 
 To try a change to the kernel arithmetic before it goes to hardware: make the
 same change in `block_plan` / `block_flags` / `_element_hidden`, run

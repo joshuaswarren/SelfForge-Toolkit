@@ -256,6 +256,18 @@ def test_oracle_reference_passes_and_wrong_twin_fails():
     assert not res["ok"] and "pinned reference disagrees with its golden vector" in res["reason"]
 
 
+def test_oracle_accepts_equivalent_tuple_and_list_outputs():
+    task = dataclasses.replace(
+        TASKS["apl-hld-001"],
+        ref_python="def forward(history, vocab, n):\n    return history, [vocab, n]",
+        vectors=({"inputs": {"history": [[0, 1, 2]]}, "expect": [[[0, 1, 2]], [5, 2]],
+                  "constants": {"vocab": 5, "n": 2}},),
+    )
+    twin = "def forward(history, vocab, n):\n    return [history, [vocab, n]]"
+    assert oa.run_oracle(task, twin)["ok"]
+    assert not oa.run_oracle(task, twin.replace("[vocab, n]", "[vocab]"))["ok"]
+
+
 def test_heldout_split_is_disjoint_from_the_public_benchmark():
     """The public OptBench-Apple (#15987, scripts/optbench_apple.py) is safe to
     train on; nothing in the held-out split may restate one of its kernels."""

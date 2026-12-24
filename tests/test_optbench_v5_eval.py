@@ -10,7 +10,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
+import muse_glimmer_optbench_v4_endpoint as v4_endpoint  # noqa: E402
 import negative_kernel_traces as nkt  # noqa: E402
+import optbench_apple_eval as apple_eval  # noqa: E402
 import optbench_v5 as v5  # noqa: E402
 import optbench_v5_eval as ev  # noqa: E402
 import optbench_v5_hf as hf_export  # noqa: E402
@@ -215,6 +217,16 @@ def test_extract_candidate_source_fenced_and_bare():
     bare = ev.extract_candidate_source("def forward(x):\n    return x\n")
     assert bare.startswith("def forward")
     assert ev.extract_candidate_source("no code at all") == ""
+
+
+@pytest.mark.parametrize("extract", [v4_endpoint.extract, apple_eval.extract_candidate_source,
+                                     ev.extract_candidate_source], ids=["v4", "apple", "v5"])
+def test_candidate_extraction_prefers_a_forward_block_to_trailing_examples(extract):
+    kernel = "def forward(x):\n    return x + 1"
+    body = f"```python\n{kernel}\n```\nExample:\n```python\nresult = 2\n```"
+    assert extract(body) == kernel
+    correction = "def forward(x):\n    return x + 2"
+    assert extract(body + f"\nCorrection:\n```python\n{correction}\n```") == correction
 
 
 def test_summary_carries_total_tokens_to_solve_and_wall():

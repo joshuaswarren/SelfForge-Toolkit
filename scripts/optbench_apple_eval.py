@@ -36,10 +36,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import ast
 import json
 import os
-import re
 import sys
 import time
 import urllib.request
@@ -52,6 +50,7 @@ import optbench_apple as v5  # noqa: E402
 import optbench_apple_diagnostics as diag  # noqa: E402
 import optbench_apple_hf as hf_export  # noqa: E402
 import token_accounting as ta  # noqa: E402
+from optbench_candidate import extract_candidate_source as extract_candidate_source  # noqa: E402
 
 SCHEMA = "optbench-apple-eval/1"
 DATASET_ID = "joshuaswarren/OptBench-Apple"
@@ -233,30 +232,6 @@ def chat_with_usage(
     sample = ta.extract_usage_tokens(
         payload, text=text, prompt_text=prompt_text, reasoning_text=reasoning)
     return text, sample, gen_s
-
-
-def extract_candidate_source(body: str) -> str:
-    """Pull the candidate's forward() source out of a model reply."""
-    m = re.findall(r"```(?:python)?\s*(.*?)```", body, re.S)
-    src = (m[-1] if m else
-           body[body.index("def forward"):] if "def forward" in body else body)
-    src = re.sub(r"<\|[^|]*\|>", "", src)
-    keep = [ln for ln in src.splitlines()
-            if not ln.lstrip().startswith(("import ", "from "))]
-    while keep:
-        try:
-            tree = ast.parse("\n".join(keep))
-            break
-        except SyntaxError:
-            keep.pop()
-    if not keep:
-        return ""
-    ends = [n.end_lineno for n in tree.body
-            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef,
-                              ast.ClassDef, ast.Assign, ast.AnnAssign))]
-    if ends:
-        keep = keep[: max(ends)]
-    return "\n".join(keep)
 
 
 def feedback_msg_v5(verdict: Mapping[str, Any], *,

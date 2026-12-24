@@ -357,9 +357,9 @@ def _shape_of(node: Any) -> list[int]:
 
 def _close(got: Any, want: Any, tol: float) -> bool:
     if isinstance(want, (list, tuple)) or isinstance(got, (list, tuple)):
-        if type(want) is not type(got) or len(want) != len(got):
-            return False
-        return all(_close(g, w, tol) for g, w in zip(got, want))
+        return (isinstance(want, (list, tuple)) and isinstance(got, (list, tuple))
+                and len(want) == len(got)
+                and all(_close(g, w, tol) for g, w in zip(got, want)))
     if isinstance(want, (int, float)) and not isinstance(want, bool) \
             and isinstance(got, (int, float)) and not isinstance(got, bool):
         return abs(float(got) - float(want)) <= tol + tol * abs(float(want))

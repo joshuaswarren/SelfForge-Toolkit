@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import sys
 import time
 import urllib.request
@@ -17,6 +16,7 @@ from urllib.parse import urlencode
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import quiet_host_gate as qhg  # noqa: E402
 import token_accounting as ta  # noqa: E402
+from optbench_candidate import extract_candidate_source as extract  # noqa: E402
 
 
 def server_props(endpoint: str, timeout: float = 5.0, *, model: str | None = None) -> dict | None:
@@ -83,27 +83,6 @@ def chat_with_usage(
 def chat(endpoint: str, model: str, messages: list, max_tokens: int = 2048) -> str:
     text, _, _ = chat_with_usage(endpoint, model, messages, max_tokens=max_tokens)
     return text
-
-
-def extract(body: str) -> str:
-    m = re.findall(r"```(?:python)?\s*(.*?)```", body, re.S)
-    src = m[-1] if m else (body[body.index("def forward"):] if "def forward" in body else body)
-    src = re.sub(r"<\|[^|]*\|>", "", src)
-    keep = [ln for ln in src.splitlines() if not ln.lstrip().startswith(("import ", "from "))]
-    import ast
-    while keep:
-        try:
-            tree = ast.parse("\n".join(keep))
-            break
-        except SyntaxError:
-            keep.pop()
-    if not keep:
-        return ""
-    ends = [n.end_lineno for n in tree.body
-            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Assign, ast.AnnAssign))]
-    if ends:
-        keep = keep[: max(ends)]
-    return "\n".join(keep)
 
 
 def main() -> int:

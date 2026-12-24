@@ -452,7 +452,8 @@ def main(argv=None) -> int:
         return 0
     if args.smoke_parity:
         fails = []
-        for family in sorted(H_FAMILY_SPECS):
+        families = sorted({t.family for t in tasks})
+        for family in families:
             t = next(t for t in tasks if t.family == family)
             smoke = H_FAMILY_SPECS[family]["smoke_shapes"]
             verdict = v5.verify_v5_pair(t.bench_impl, t, device="cpu",
@@ -462,7 +463,7 @@ def main(argv=None) -> int:
                   f"err={verdict.get('max_abs_err', 0.0):.2e}")
             if status != "PASS":
                 fails.append((family, verdict.get("reason")))
-        print(f"smoke parity: {len(H_FAMILY_SPECS) - len(fails)}/{len(H_FAMILY_SPECS)} families")
+        print(f"smoke parity: {len(families) - len(fails)}/{len(families)} families")
         return 0 if not fails else 1
     ap.print_help()
     return 0

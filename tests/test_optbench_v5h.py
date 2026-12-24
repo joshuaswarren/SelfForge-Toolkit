@@ -60,6 +60,21 @@ def test_tier_and_family_filters():
         v5h.load_tasks_v5h(tier="nope")
 
 
+def test_smoke_parity_only_runs_families_in_the_selected_tier(monkeypatch, capsys):
+    seen = []
+
+    def verify(source, task, **kwargs):
+        assert source == task.bench_impl
+        assert kwargs["shapes_override"] == v5h.H_FAMILY_SPECS[task.family]["smoke_shapes"]
+        seen.append(task.family)
+        return {"verdict": "pass"}
+
+    monkeypatch.setattr(v5, "verify_v5_pair", verify)
+    assert v5h.main(["--smoke-parity", "--tier", "attention_gqa_mla"]) == 0
+    assert seen == ["paged_kv_gather", "rotary_partial_apply"]
+    assert "smoke parity: 2/2 families" in capsys.readouterr().out
+
+
 def test_every_variant_regime_and_six_shapes():
     for fam, meta in v5h.H_FAMILY_SPECS.items():
         assert len(meta["shapes"]) == 6, fam

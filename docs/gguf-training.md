@@ -64,6 +64,10 @@ Things to watch in the log:
   is from before Qwen's MTP update of 2026-12-07, or is damaged.
   [`docs/wb338-gguf-delta-graft.md`](wb338-gguf-delta-graft.md) has the
   594 MB fix; `--skip-cache-check` trains on the file as it is.
+- `row N is malformed`, `line N is not JSON`, or a missing shard of a local
+  `--model` directory. The run stops here too, before the 36 GB are read.
+  Numbers that train nothing (`--epochs 0`, `--lr 0`, `--max-steps 0`) are
+  refused with exit status 2.
 - `N/M conversations fit 1024 tokens`. A conversation longer than
   `--seq-len` is dropped whole, never truncated. If N is far below M,
   raise `--seq-len` (more VRAM) or shorten the corpus.
@@ -83,6 +87,17 @@ Things to watch in the log:
 | Batch | 1, gradient accumulation 4, `--seq-len 1024` | Unsloth's recommended first run |
 | Optimizer | `adamw_8bit`, lr 2e-4, warmup 5, weight decay 0.001 | Unsloth Qwen4 recipe |
 | Export | `save_method="lora"`, `q8_0` | adapter only; the base GGUF is never rewritten |
+
+## Going on in Gen-7
+
+`--lora-mode attention` trains the recipe of the Gen-7 `qwen4_lora` preset:
+rank 32, alpha 64, on the full-attention projections. `gen7_qwen4.load`
+takes `OUT/adapter` of such a run as the policy to go on from. It refuses an
+adapter of the default mode, which has another rank and other layers.
+`tests/test_wb330_338_cross_module.py` checks this on a tiny Qwen4 with
+Unsloth replaced by a stand-in. On the real model the module names that
+Unsloth saves have not been compared; `load` refuses names it does not
+expect.
 
 ## Published measurements, by VRAM class
 

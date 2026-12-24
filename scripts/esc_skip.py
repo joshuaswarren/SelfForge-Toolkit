@@ -332,8 +332,10 @@ class EmbeddingSkip(torch.nn.Module):
             raise Refused(f"layer {index} was called without a hidden-state tensor")
         normed = self._normed
         if normed is None:
+            named = ("" if self.embedding_path is None else
+                     f", and embedding= must name the table they are looked up in (it names {self.embedding_path!r})")
             raise Refused(f"layer {index} ran before any token embedding was looked up; ESC "
-                          "needs input_ids, not inputs_embeds")
+                          "needs input_ids, not inputs_embeds" + named)
         if h.shape[-1] != streams * hidden or h.shape[:-1] != normed.shape[:-1]:
             raise Refused(f"layer {index} got a stream of shape {tuple(h.shape)} for an "
                           f"embedding of shape {tuple(normed.shape)} and {streams} stream(s) "
@@ -405,6 +407,16 @@ def _replace(path: Path, write: Callable[[Path], Any]) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def _home(table: torch.nn.Module, weight: torch.Tensor) -> torch.device:
+    """Where the ESC parameters live: with the token embedding. A table that accelerate keeps on disk, or
+    in the memory of another device, has a ``meta`` placeholder for a weight: a shape and no values.
+    Parameters moved there could not be read, saved or trained. Then it is where accelerate runs the table."""
+    if weight.device.type != "meta":
+        return weight.device
+    runs_on = getattr(getattr(table, "_hf_hook", None), "execution_device", None)
+    return torch.device("cpu" if runs_on is None else runs_on)
+
+
 def attach(model: torch.nn.Module, *, layers: str | None = None, embedding: str | None = None,
            streams: int | None = None, embedding_scale: bool = True,
            eps: float = EPS) -> EmbeddingSkip:
@@ -445,7 +457,7 @@ def attach(model: torch.nn.Module, *, layers: str | None = None, embedding: str 
     plan = EscPlan(modules=len(modules), streams=streams, hidden=int(weight.shape[1]),
                    invocations=loop_invocations(config, len(modules)),
                    embedding_scale=embedding_scale)
-    esc = EmbeddingSkip(plan, layers=path, embedding=embedding, eps=eps).to(weight.device)
+    esc = EmbeddingSkip(plan, layers=path, embedding=embedding, eps=eps).to(_home(table, weight))
     esc._handles = [model.register_forward_pre_hook(esc._reset, with_kwargs=True),
                     model.register_forward_hook(esc._finish, always_call=True),
                     table.register_forward_hook(esc._capture)]

@@ -216,6 +216,30 @@ def _on_pool(gate: torch.nn.Module, forward: Callable, pool: Sequence[int]) -> C
     return run
 
 
+def _own_forward(gate: torch.nn.Module) -> str:
+    """The attribute that holds the router's own forward. accelerate puts a ``forward`` of its own on a
+    module whose weights it keeps on disk or on another device. That one reads the weights in and then
+    calls ``_old_forward``, and the pool's rows can only be cut from weights that have been read."""
+    return "_old_forward" if hasattr(gate, "_hf_hook") and "_old_forward" in gate.__dict__ else "forward"
+
+
+def _full_router(gate: torch.nn.Module) -> Callable:
+    """The router's forward as it is now, for a caller that needs the full router while a pool is in front of it.
+    Under accelerate the pool goes behind accelerate's ``forward``, so that one would route within the pool."""
+    if _own_forward(gate) == "forward":
+        return gate.forward
+    own = gate._old_forward
+
+    def route(x: torch.Tensor):
+        pooled, gate._old_forward = gate._old_forward, own
+        try:
+            return gate.forward(x)
+        finally:
+            gate._old_forward = pooled
+
+    return route
+
+
 @contextlib.contextmanager
 def restrict_routing(model: torch.nn.Module, pools: Pools) -> Generator[None]:
     """Route every MoE block within its pool, as an exported model with only those experts would.
@@ -226,21 +250,22 @@ def restrict_routing(model: torch.nn.Module, pools: Pools) -> Generator[None]:
     gates = [block.gate for block in moe_blocks(model)]
     if len(pools) != len(gates):
         raise ValueError(f"{len(pools)} pools for {len(gates)} MoE blocks")
-    for gate, pool in zip(gates, pools):
+    slots = [_own_forward(gate) for gate in gates]
+    for gate, slot, pool in zip(gates, slots, pools):
         if list(pool) != sorted(set(pool)) or not gate.top_k <= len(pool) or pool[0] < 0 or pool[-1] >= gate.num_experts:
             raise ValueError(f"a pool must be ascending ids of {gate.top_k} to {gate.num_experts} experts, got {pool}")
-        if hasattr(gate.forward, "nested_pool"):
+        if hasattr(getattr(gate, slot), "nested_pool"):
             raise ValueError("the routing is already restricted")
-    before = [(gate, gate.__dict__.get("forward")) for gate in gates]
+    before = [(gate, slot, gate.__dict__.get(slot)) for gate, slot in zip(gates, slots)]
     try:
-        for gate, pool in zip(gates, pools):
-            gate.forward = _on_pool(gate, gate.forward, pool)
+        for gate, slot, pool in zip(gates, slots, pools):
+            setattr(gate, slot, _on_pool(gate, getattr(gate, slot), pool))
         yield
     finally:
-        for gate, forward in before:
-            gate.__dict__.pop("forward", None)
+        for gate, slot, forward in before:
+            gate.__dict__.pop(slot, None)
             if forward is not None:
-                gate.forward = forward
+                setattr(gate, slot, forward)
 
 
 def calibration_masks(input_ids: torch.Tensor, response: torch.Tensor, end_ids: Iterable[int], *,
@@ -284,7 +309,7 @@ def collect_stats(model: torch.nn.Module, batches: Iterable[tuple[Mapping, tuple
     masks: tuple[torch.Tensor, ...] = ()
 
     def observe(block: torch.nn.Module, layer: LayerStats):
-        route = block.gate.forward  # the full router, taken before restrict_routing replaces it
+        route = _full_router(block.gate)  # taken before restrict_routing replaces it
 
         def hook(_gate, args):
             sampled, response, ending = (m.reshape(-1).to(args[0].device) for m in masks)

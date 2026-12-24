@@ -23,7 +23,8 @@ claim, like QAD before it):
 - ``stratified accuracy`` of that slice: the solve rate per DEPTH STRATUM.
   The range a contract may sit in is cut into ``CLOSED_SLICE_STRATA`` equal
   quarters, stratum 0 the farthest from the question, and tasks fill them
-  round-robin. The gate holds in every stratum, not only on the total.
+  round-robin. The gate holds in every stratum, not only on the total. The
+  scorer finds a task's stratum from its tokens, not from its label.
 - ``weight-outlier ratio`` of a tensor: ``max|w| / median|w|``. The dispatch
   names it the Coreglass max/median weight-outlier metric; Coreglass itself
   defines no such ratio, so this is the definition. The largest weight sets
@@ -57,6 +58,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import functools
 import hashlib
 import json
 import math
@@ -76,6 +78,7 @@ DEFAULT_DT_POINTS = 5
 CLOSED_SLICE_MIN_CONTEXT = 5120
 CLOSED_SLICE_FLOOR = 5000  # below this a slice is not "Closed 5k+"
 CLOSED_SLICE_STRATA = 4
+NIAH_FLOOR = 4096  # the needle fixture's own length, loopres_recall_gate.NTK_4K_CTX
 OUTLIER_GROWTH_LIMIT = 2.0  # one bit of dynamic range
 CLOSED_SLICE_MARKER = 205
 HOLDOUT_SEED_BASE = 326_000
@@ -127,6 +130,22 @@ def _looped_pair(model: torch.nn.Module) -> tuple[torch.nn.Module, torch.nn.Modu
     return looped, block
 
 
+def _keeps_training_mode(fn):
+    """Scoring switches the model to eval; hand every module back in the mode
+    it came in, so a gate run in the middle of training does not end dropout."""
+    @functools.wraps(fn)
+    def wrapped(model: torch.nn.Module, *args, **kwargs):
+        modes = [(module, module.training) for module in model.modules()]
+        try:
+            return fn(model, *args, **kwargs)
+        finally:
+            for module, mode in modes:
+                module.training = mode
+
+    return wrapped
+
+
+@_keeps_training_mode
 def extract_loop_directions(
     model: torch.nn.Module,
     batches: Sequence[torch.Tensor],
@@ -146,12 +165,22 @@ def extract_loop_directions(
     if any(int(batch.shape[1]) != seq_len for batch in batches):
         raise Refused("calibration batches must share one sequence length")
 
+    rows = sum(int(batch.shape[0]) for batch in batches)
+    positions = rows * seq_len
+    if not positions:
+        raise Refused("the calibration batches are empty")
+
     looped, block = _looped_pair(model)
+    residual = getattr(looped, "residual", True)
+    moved = 0.0  # what the loop adds to the residual stream, summed over every pass
     open_pass: list[torch.Tensor] = []
     completed: list[list[torch.Tensor]] = []
     calls = {"n": 0}
 
-    def hook(_module, _inputs, output):
+    def hook(_module, inputs, output):
+        nonlocal moved
+        step = output if residual else output - inputs[0]
+        moved = moved + step.detach().sum(dim=(0, 1)).double()
         index = calls["n"]
         calls["n"] += 1
         if index == len(open_pass):
@@ -167,7 +196,6 @@ def extract_loop_directions(
 
     handle_out = block.register_forward_hook(hook)
     handle_reset = looped.register_forward_pre_hook(reset)
-    was_training = model.training
     model.eval()
     try:
         with torch.no_grad():
@@ -178,7 +206,6 @@ def extract_loop_directions(
     finally:
         handle_out.remove()
         handle_reset.remove()
-        model.train(was_training)
 
     if not completed:
         raise Refused("the looped block never ran; nothing to extract from")
@@ -198,14 +225,12 @@ def extract_loop_directions(
     for pass_ in completed[1:]:
         for k, part in enumerate(pass_):
             per_loop_sums[k] += part
-    positions = len(batches) * int(batches[0].shape[0]) * seq_len
     closing = (per_loop_sums[-1] - per_loop_sums[0]) / positions
-    loop = sum((b - a) for a, b in zip(per_loop_sums, per_loop_sums[1:]))
-    loop = loop / (positions * (n_loops - 1))
+    loop = moved / (positions * n_loops)
     return DirectionSet(closing.float(), loop.float(), {
         "seed": seed,
         "n_batches": len(batches),
-        "batch_size": int(batches[0].shape[0]),
+        "rows": rows,
         "seq_len": seq_len,
         "n_loops": n_loops,
         "model_digest": model_digest(model),
@@ -218,6 +243,10 @@ def placebo_directions(directions: DirectionSet, seed: int) -> DirectionSet:
     parts = []
     for vec in (directions.closing, directions.loop):
         norm = float(vec.norm())
+        if not math.isfinite(norm):
+            raise Refused("a direction is not finite: there is nothing to placebo against")
+        if vec.shape[0] < 2:
+            raise Refused("a direction of width 1 has no orthogonal placebo")
         if not norm > 0.0:
             raise Refused("a direction is identically zero: the extraction saw "
                           "no loop contrast, so there is nothing to placebo against")
@@ -289,9 +318,8 @@ def build_lora_patch(
     used = _budget_bytes(plan)
     if used > budget_bytes:
         raise Refused(f"the patch needs {used} bytes, over the {budget_bytes} "
-                      "budget: raise --budget-bytes or drop a target. Do NOT "
-                      "widen the budget to sneak past it — the whole point is a "
-                      "patch small enough to never merge into a 4-bit build")
+                      "budget: drop a target. The whole point is a patch small "
+                      "enough to never merge into a 4-bit build")
     return {
         "schema": SCHEMA,
         "scale": scale,
@@ -355,37 +383,57 @@ def apply_lora_patch(model: torch.nn.Module, patch: Mapping) -> list[str]:
     """Add the delta to the live weights, in memory, for measurement.
 
     Only for evaluation on a copy — the saved artifact stays unmerged, and the
-    caller must not save the resulting model as base weights.
+    caller must not save the resulting model as base weights. Every target is
+    checked before the first weight changes: a refusal leaves the model as is.
     """
-    modules = dict(model.named_modules())
-    touched = []
-    a_keys = [key for key in patch["tensors"] if key.endswith("lora_A.weight")]
-    for key in a_keys:
-        a = patch["tensors"][key]
-        name = key.removeprefix("base_model.model.").removesuffix(".lora_A.weight")
-        b = patch["tensors"][f"base_model.model.{name}.lora_B.weight"]
+    modules, tensors = dict(model.named_modules()), patch["tensors"]
+    names = sorted({key.removeprefix("base_model.model.").removesuffix(".weight")
+                    .removesuffix(".lora_A").removesuffix(".lora_B") for key in tensors})
+    deltas = []
+    for name in names:
+        a = tensors.get(f"base_model.model.{name}.lora_A.weight")
+        b = tensors.get(f"base_model.model.{name}.lora_B.weight")
+        if a is None or b is None:
+            raise Refused(f"patch target {name!r} does not have both LoRA factors")
         linear = modules.get(name)
         if not isinstance(linear, torch.nn.Linear):
             raise Refused(f"patch target {name!r} is not in this model")
+        if (b.shape[0], a.shape[1]) != linear.weight.shape or b.shape[1] != a.shape[0]:
+            raise Refused(f"patch target {name!r} is {b.shape[0]}x{a.shape[1]} but the "
+                          f"layer is {'x'.join(map(str, linear.weight.shape))}")
         delta = (b.to(a.dtype) @ a).to(linear.weight.dtype)
-        with torch.no_grad():
+        if not delta.isfinite().all():
+            raise Refused(f"the delta for {name!r} is not finite")
+        deltas.append((linear, delta))
+    with torch.no_grad():
+        for linear, delta in deltas:
             linear.weight.add_(delta)
-        touched.append(name)
-    return sorted(touched)
+    return names
+
+
+def patch_digest(patch: Mapping) -> str:
+    """A short content hash of the adapter's weights; the same before and
+    after ``save_lora_patch`` / ``load_lora_patch``."""
+    digest = hashlib.sha256()
+    for key, value in sorted(patch["tensors"].items()):
+        digest.update(key.encode())
+        digest.update(value.detach().cpu().to(torch.float16).contiguous().numpy().tobytes())
+    return digest.hexdigest()[:16]
 
 
 # ---------------------------------------------------------------------------
 # GDN dt_bias sweeps
 
 
+def _is_dt_bias(name: str) -> bool:
+    return (name.endswith("dt_bias") or name.endswith(".dt.bias")
+            or ("ssm_dt" in name and name.endswith(".bias")))
+
+
 def gdn_dt_params(model: torch.nn.Module) -> list[str]:
     """Every decay-bias parameter: names ending ``dt_bias`` or carrying an
     ``ssm_dt``/``dt`` bias inside a GDN/linear-attention block."""
-    names = []
-    for name, _param in model.named_parameters():
-        if (name.endswith("dt_bias") or name.endswith(".dt.bias")
-                or ("ssm_dt" in name and name.endswith(".bias"))):
-            names.append(name)
+    names = [name for name, _param in model.named_parameters() if _is_dt_bias(name)]
     if not names:
         raise Refused("no GDN dt_bias parameter found: this sweep is for "
                       "gated-delta-net blocks, and this model exposes none")
@@ -426,9 +474,18 @@ def monotonic_effort_gate(quality: Sequence[float], chosen: int,
 
 def judge_dt_curve(curve: Sequence[Mapping[str, float]]) -> tuple[int, dict]:
     """(chosen index, monotonic gate) of a sweep curve. Best recall wins; a
-    tie goes to the smallest offset, so a flat curve chooses no edit."""
+    tie goes to the smallest offset, so a flat curve chooses no edit.
+
+    The gate reads the bounds and the rise from the row order, so the rows must
+    run from the lowest offset to the highest, with 0 (no edit) among them."""
+    if any("recall" not in row for row in curve):
+        raise Refused("every point of a sweep needs a 'recall' score")
+    offsets = [row["offset"] for row in curve]
+    if 0.0 not in offsets or not all(a < b for a, b in zip(offsets, offsets[1:])):
+        raise Refused(f"a sweep curve runs from its lowest offset to its highest "
+                      f"through 0, got {offsets}")
     recall = [row["recall"] for row in curve]
-    effort = [abs(row["offset"]) for row in curve]
+    effort = [abs(offset) for offset in offsets]
     chosen = max(range(len(curve)), key=lambda i: (recall[i], -effort[i]))
     return chosen, monotonic_effort_gate(recall, chosen, effort)
 
@@ -461,7 +518,9 @@ def gdn_dt_sweep(
         with torch.no_grad():
             for n in names:
                 named[n].copy_(original[n] + offset)
-        curve.append({"offset": offset, **dict(score_fn(work, offset))})
+        curve.append({**dict(score_fn(work, offset)), "offset": offset})
+        if "recall" not in curve[-1]:
+            raise Refused("score_fn must return a 'recall' score")
     chosen, gate = judge_dt_curve(curve)
     return {
         "schema": "wsp-dt-sweep/1",
@@ -478,20 +537,44 @@ def gdn_dt_sweep(
 
 
 def apply_dt_patch(model: torch.nn.Module, patch: Mapping) -> list[str]:
-    """Apply the exported JSON config patch to a live model (loader-time)."""
+    """Apply the exported JSON config patch to a live model (loader-time).
+    Every entry is checked before the first one lands: a refusal leaves the
+    model as is."""
     named = dict(model.named_parameters())
-    touched = []
-    for name, offset in patch["per_param_offsets"].items():
+    offsets = {name: float(offset) for name, offset in patch["per_param_offsets"].items()}
+    for name, offset in offsets.items():
         if name not in named:
             raise Refused(f"dt patch names {name!r}, which this model does not have")
-        with torch.no_grad():
-            named[name].add_(float(offset))
-        touched.append(name)
-    return sorted(touched)
+        if not _is_dt_bias(name):
+            raise Refused(f"dt patch names {name!r}, which is not a dt_bias parameter")
+        if not math.isfinite(offset):
+            raise Refused(f"dt patch offset for {name!r} is not finite")
+    with torch.no_grad():
+        for name, offset in offsets.items():
+            named[name].add_(offset)
+    return sorted(offsets)
 
 
 # ---------------------------------------------------------------------------
 # fixtures and gates
+
+
+def _contract_range(ctx_len: int) -> tuple[int, int]:
+    """(first position, width) of the range a contract may start in."""
+    return ctx_len // 64, ctx_len // 8 - ctx_len // 64
+
+
+def contract_stratum(task: Mapping) -> int:
+    """The depth stratum a contract really sits in, read from the tokens: a
+    wrong label would let one depth stand in for all four."""
+    tokens, answer = task["tokens"], task["answer"]
+    lo, span = _contract_range(len(tokens))
+    offset = tokens.index(answer) - 1 - lo if tokens.count(answer) == 1 else -1
+    if not 0 <= offset < span or tokens[lo + offset] != CLOSED_SLICE_MARKER:
+        raise Refused(f"task {task.get('task_id')!r} does not state its answer exactly once, "
+                      "after the marker, in the first eighth of its context")
+    return max(k for k in range(CLOSED_SLICE_STRATA)
+               if k * span // CLOSED_SLICE_STRATA <= offset)
 
 
 def build_closed_slice(
@@ -516,7 +599,7 @@ def build_closed_slice(
         raise Refused("n_tasks must be >= 1")
     rng = random.Random(seed)
     vocab_hi, value_base = 200, 210  # filler stays below the marker and the values
-    lo, span = min_context // 64, min_context // 8 - min_context // 64
+    lo, span = _contract_range(min_context)
     tasks = []
     for i in range(n_tasks):
         tokens = [rng.randrange(3, vocab_hi) for _ in range(min_context)]
@@ -548,13 +631,16 @@ def lt2_policy(model: torch.nn.Module, n_loops: int | None = None):
 
 def score_closed_slice(policy: Callable[[Sequence[int]], int], tasks: Sequence[dict]) -> dict:
     """Solve fraction over the slice, and the count per depth stratum;
-    effort = one answer token per task."""
+    effort = one answer token per task. ``slice_digest`` names the tasks."""
+    depths = [contract_stratum(task) for task in tasks]
     hits = [policy(task["tokens"]) == task["answer"] for task in tasks]
     strata = [{"n": 0, "solved": 0} for _ in range(CLOSED_SLICE_STRATA)]
-    for task, hit in zip(tasks, hits):
-        strata[task["stratum"]]["n"] += 1
-        strata[task["stratum"]]["solved"] += hit
-    return {"n": len(tasks), "solved": sum(hits),
+    for depth, hit in zip(depths, hits):
+        strata[depth]["n"] += 1
+        strata[depth]["solved"] += hit
+    digest = hashlib.sha256(json.dumps(
+        [[list(task["tokens"]), task["answer"]] for task in tasks]).encode()).hexdigest()[:16]
+    return {"n": len(tasks), "solved": sum(hits), "slice_digest": digest,
             "solve_rate": sum(hits) / len(hits) if hits else 0.0,
             "effort": float(len(tasks)), "strata": strata}
 
@@ -565,6 +651,9 @@ def closed_slice_gate(base: Mapping, edit: Mapping) -> dict:
     total can hide far contracts lost for near ones gained. 0 against 0 is
     not a pass: in one stratum it is listed as unmeasured, which costs the
     battery its plain ``pass`` (``gate_verdict``), and over all it fails."""
+    if base["slice_digest"] != edit["slice_digest"]:
+        raise Refused("base and edit were scored on different slices: a harder or easier "
+                      "slice would look like a regression or hide one")
     pairs = list(zip(base["strata"], edit["strata"], strict=True))
     if any(b["n"] != e["n"] for b, e in pairs):
         raise Refused("base and edit were scored on different task counts: solving "
@@ -576,6 +665,7 @@ def closed_slice_gate(base: Mapping, edit: Mapping) -> dict:
     regressed = [k for k, (b, e) in enumerate(pairs) if e["solved"] < b["solved"]]
     return {
         "base": base["solve_rate"], "edit": edit["solve_rate"],
+        "slice_digest": base["slice_digest"],
         "strata": [{"n": b["n"], "base": b["solved"] / b["n"], "edit": e["solved"] / b["n"]}
                    for b, e in pairs],
         "regressed_strata": regressed,
@@ -587,12 +677,21 @@ def closed_slice_gate(base: Mapping, edit: Mapping) -> dict:
     }
 
 
-def weight_outlier_ratio(weight: torch.Tensor) -> float | None:
-    """``max|w| / median|w|`` of one tensor. None when the median is 0: more
-    than half the tensor is exactly zero, so it has no typical weight."""
+def _max_and_median(weight: torch.Tensor) -> tuple[float, float]:
     magnitude = weight.detach().abs().flatten().double()
-    median = float(magnitude.median())
-    return float(magnitude.max()) / median if median > 0.0 else None
+    if not magnitude.isfinite().all():
+        raise Refused("a weight is not finite, so its tensor has no max/median ratio")
+    return float(magnitude.max()), float(magnitude.median())
+
+
+def _ratio(largest: float, median: float) -> float | None:
+    return largest / median if median > 0.0 else None
+
+
+def weight_outlier_ratio(weight: torch.Tensor) -> float | None:
+    """``max|w| / median|w|`` of one tensor. None when the median is 0: at
+    least half the tensor is exactly zero, so it has no typical weight."""
+    return _ratio(*_max_and_median(weight))
 
 
 def weight_outlier_gate(
@@ -605,12 +704,15 @@ def weight_outlier_gate(
     """The edit may not raise a named parameter's weight-outlier ratio past
     ``limit`` times its base value. A tensor whose base has no ratio is
     reported as unmeasured (``base: None``) and does not fail; ``measured``
-    counts the tensors the gate did judge."""
+    counts the tensors the gate did judge. Each row also has the ``[base,
+    edit]`` max and median: a ratio can grow from either one."""
     base_params, edit_params = dict(base.named_parameters()), dict(edited.named_parameters())
     rows = {}
     for name in tensors:
-        b, e = weight_outlier_ratio(base_params[name]), weight_outlier_ratio(edit_params[name])
-        rows[name] = {"base": b, "edit": e,
+        arms = _max_and_median(base_params[name]), _max_and_median(edit_params[name])
+        b, e = (_ratio(*arm) for arm in arms)
+        largest, median = zip(*arms)
+        rows[name] = {"base": b, "edit": e, "max": list(largest), "median": list(median),
                       "pass": b is None or (e is not None and e <= limit * b)}
     return {"limit": limit, "per_tensor": rows,
             "measured": sum(row["base"] is not None for row in rows.values()),
@@ -621,10 +723,12 @@ def score_niah_recall(model: torch.nn.Module, *, ctx_len: int = 4096,
                       n_loops: int | None = None, seed: int = 10815) -> dict:
     """4-key needle recall through loopres_recall_gate's own fixture, probe
     and scorer (Workbook #71/#239 lineage). Each needle is read at the
-    position of its own key, so the key is part of the prompt."""
+    position of its own key, so the key is part of the prompt. The values are
+    shuffled, so a value cannot be worked out from its key."""
     import loopres_recall_gate as lrg
 
-    fixture = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(seed), ctx_len=ctx_len)
+    fixture = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(seed), ctx_len=ctx_len,
+                                                   shuffle_values=True)
     model.eval()
     return lrg.probe_lt2_model(
         lambda ids: model.head(model.forward_hidden(ids, n_loops=n_loops)), fixture, seed=seed)
@@ -661,16 +765,21 @@ def paired_seed_gate(
 
 
 def gate_verdict(gates: Mapping[str, Mapping | None], ctx_len: int) -> str:
-    """``fail`` when an active gate fails. Otherwise ``pass``, with two
+    """``fail`` when an active gate fails. Otherwise ``pass``, with three
     exceptions. On a slice whose shortest task has fewer than
     ``CLOSED_SLICE_FLOOR`` tokens the Closed 5k+ gate never ran, and the word
-    is ``pass-below-5k``. With a depth stratum that neither model solves, no
-    regression could show there, and it is ``pass-unmeasured-depth``."""
+    is ``pass-below-5k``. With needles in fewer than ``NIAH_FLOOR`` tokens the
+    long-context recall gate never ran, and it is ``pass-short-niah``. With a
+    depth stratum that neither model solves, no regression could show there,
+    and it is ``pass-unmeasured-depth``."""
     active = [gate for gate in gates.values() if gate is not None]
     if not all(gate["pass"] for gate in active):
         return "fail"
     if ctx_len < CLOSED_SLICE_FLOOR:
         return "pass-below-5k"
+    niah = gates.get("niah_recall_nonregression")
+    if niah is not None and niah["ctx_len"] < NIAH_FLOOR:
+        return "pass-short-niah"
     return "pass-unmeasured-depth" if any(
         gate.get("unmeasured_strata") for gate in active) else "pass"
 
@@ -707,6 +816,7 @@ def placebo_lora_patch(
     return placebo
 
 
+@_keeps_training_mode
 def run_gates(
     model: torch.nn.Module,
     *,
@@ -722,11 +832,13 @@ def run_gates(
 
     - paired seeds: the LoRA edit beats an orthogonal placebo that changes
       each weight as much as it does, at every seed, on a slice drawn for
-      that seed alone (Concept Country control);
+      that seed alone (Concept Country control). A dt patch goes on both
+      arms, so the LoRA edit is not credited with what the dt patch gains;
     - closed slice: the edit does not regress the Closed 5k+ slice in any
       depth stratum. Only a slice of 5,000+ tokens earns ``pass``: a clean
       run on a shorter one is ``pass-below-5k``, and one with a stratum that
-      neither model solves is ``pass-unmeasured-depth``;
+      neither model solves is ``pass-unmeasured-depth``. Needles in fewer than
+      4,096 tokens are ``pass-short-niah``;
     - weight outliers: the LoRA edit does not raise the max/median ratio of
       a weight it touches past ``OUTLIER_GROWTH_LIMIT`` times its base;
     - NIAH recall: the edit loses no key the base model recalls;
@@ -757,6 +869,9 @@ def run_gates(
                           "on its own sweep curve")
         if offset == 0.0:
             raise Refused("run_gates needs something to gate: the sweep chose offset 0")
+        if set(dt_patch["per_param_offsets"]) != set(gdn_dt_params(model)):
+            raise Refused("the dt patch does not name every parameter its sweep moved, "
+                          "so its curve does not describe it")
 
     work = copy.deepcopy(model)
     touched = []
@@ -785,6 +900,8 @@ def run_gates(
         placebo_patch = placebo_lora_patch(model, directions, patch, seed)
         placebo_model = copy.deepcopy(model)
         apply_lora_patch(placebo_model, placebo_patch)
+        if dt_patch is not None:
+            apply_dt_patch(placebo_model, dt_patch)
         return {
             "edit": score_closed_slice(lt2_policy(work, n_loops), tasks)["solve_rate"],
             "placebo": score_closed_slice(lt2_policy(placebo_model, n_loops),
@@ -806,6 +923,11 @@ def run_gates(
     }
     return {
         "schema": "wsp-gate-report/1",
+        "model_digest": model_digest(model),
+        "adapter_digest": patch_digest(patch) if patch is not None else None,
+        "directions_model_digest": (directions.provenance.get("model_digest")
+                                    if directions is not None else None),
+        "dt_offsets": dict(dt_patch["per_param_offsets"]) if dt_patch is not None else None,
         "touched": sorted(set(touched)),
         "directions_digest": directions.digest() if directions is not None else None,
         "gates": gates,

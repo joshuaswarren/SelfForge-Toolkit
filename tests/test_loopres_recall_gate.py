@@ -40,6 +40,24 @@ def test_default_prompt_is_unchanged():
         "169babd96b6aabfdd42af2f64b9ca8c4362e1c30034ef8add91bfc79525e6e60")
 
 
+def test_shuffled_values_move_only_the_values():
+    """The default prompt can be answered as key + 10 without reading it."""
+    guessed = []
+    for seed in range(24):
+        plain, shuffled = (lrg.build_multi_needle_ntk4k_fixture(
+            rng=random.Random(seed), ctx_len=512, shuffle_values=on) for on in (False, True))
+        guess = {n.label: n.key_id + 10 for n in plain.needles}
+        assert lrg.score_needle_hits(plain, guess)["hits"] == 4
+        guessed.append(lrg.score_needle_hits(shuffled, guess)["hits"])
+        spots = {n.position + 1 for n in plain.needles}
+        assert [n.position for n in shuffled.needles] == [n.position for n in plain.needles]
+        assert sorted(n.value_id for n in shuffled.needles) == [220, 221, 222, 223]
+        assert all(shuffled.tokens[n.position + 1] == n.value_id for n in shuffled.needles)
+        assert all(a == b for i, (a, b) in enumerate(zip(plain.tokens, shuffled.tokens))
+                   if i not in spots)
+    assert sum(guessed) / len(guessed) < 2  # chance is 1 of 4
+
+
 def test_a_redrawn_prompt_is_stable():
     """Seed 23 draws adjacent keys first, so this pins the second draw."""
     fix = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(23), ctx_len=512)
@@ -151,6 +169,28 @@ def test_regression_gate_rejects_per_key_set_mismatch():
     assert rec["ok"] is False
     assert rec["key_sets_match"] is False
     assert rec["regressions"][0]["reason"] == "key_set_mismatch"
+
+
+@pytest.mark.parametrize("value", ["false", "true", float("nan"), -1, 2, None])
+@pytest.mark.parametrize("side", ["baseline", "candidate"])
+def test_regression_gate_refuses_a_hit_that_is_not_true_or_false(side, value):
+    """A receipt that says "false" in quotes used to count as a recalled key."""
+    fix = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(15), ctx_len=512)
+    good = lrg.eval_fixture_with_lookup(fix, lrg.perfect_table_from_fixture(fix), seed=15)
+    bad = {**good, "per_key": {**good["per_key"], "k2": value}}
+    pair = {"baseline": good, "candidate": good, side: bad}
+    rec = lrg.recall_regression_gate(**pair)
+    assert rec["ok"] is False and rec[f"{side}_hits"] == 3
+    assert {"key": "k2", "reason": "not_true_or_false", "receipt": side} in rec["regressions"]
+
+
+def test_regression_gate_accepts_zero_and_one():
+    fix = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(16), ctx_len=512)
+    good = lrg.eval_fixture_with_lookup(fix, lrg.perfect_table_from_fixture(fix), seed=16)
+    ones = {**good, "per_key": dict.fromkeys(good["per_key"], 1)}
+    assert lrg.recall_regression_gate(good, ones)["ok"] is True
+    zero = {**ones, "per_key": {**ones["per_key"], "k0": 0}}
+    assert lrg.recall_regression_gate(good, zero)["regressions"] == [{"key": "k0", "reason": "regressed"}]
 
 
 def test_cli_demo_json():

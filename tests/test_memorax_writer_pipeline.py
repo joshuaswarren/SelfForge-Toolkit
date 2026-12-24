@@ -450,14 +450,14 @@ def test_writer_yaml_constants_match_script_constants():
 # a defect fail there; the others are the controls beside them.
 # ---------------------------------------------------------------------------
 
-# -- SFT: the copy of the remnic contract (remnic #4097 `a3263db3a`) ---------
+# -- SFT: the copy of the remnic contract (remnic #4097 `55bc84384`) ---------
 
-@pytest.mark.parametrize("quote", [" ", "e", ":", "\n", "or", " I ", ". .", "\ufeff\u00a0e\u3000"])
+@pytest.mark.parametrize("quote", [" ", "e", ":", "\n", "or", " I ", "I p", ". .", "\ufeff\u00a0e\u3000", "___", "。、。"])
 def test_sft_quote_without_evidence_is_rejected(quote):
     """Each is a verbatim span of the turn and grounds nothing. remnic's
     `quoteCarriesEvidence` refuses them, so a pair with one teaches the writer
     an output that the parser throws away."""
-    turn = TURN + "\n. . \ufeff\u00a0e\u3000"
+    turn = TURN + "\n. . \ufeff\u00a0e\u3000___。、。"
     assert quote in turn
     reasons = sft.validate_memory(_mem(quote=quote), turn)
     assert reasons and "quote carries no grounding evidence" in reasons[0]
@@ -465,13 +465,52 @@ def test_sft_quote_without_evidence_is_rejected(quote):
 
 
 def test_sft_quote_evidence_is_counted_as_remnic_counts_it():
-    assert sft.validate_memory(_mem(quote="I p"), TURN) == []          # 3 characters, one a word character
-    assert sft.validate_memory(_mem(quote=" I p\n"), TURN + " I p\n") == []  # counted after the trim
+    assert sft.validate_memory(_mem(quote="I pr"), TURN) == []         # 3 characters that are no space, one a letter
+    assert sft.quote_carries_evidence("a b") is False                  # the space inside does not count
+    assert sft.quote_carries_evidence("a\ufeff\u00a0\u3000b") is False  # nor does any other JS whitespace
     assert sft.quote_carries_evidence("\U0001F600a") is True           # 2 UTF-16 units and 1: `length` is 3 in JS
     assert sft.quote_carries_evidence("éé") is False                   # 2 characters
-    assert sft.quote_carries_evidence("ééé") is False                  # no ASCII word character: `\w` has none
-    assert sft.quote_carries_evidence("a\x1cb") is True                # U+001C is no whitespace to JS trim
+    assert sft.quote_carries_evidence("ééé") is True                   # a letter of any script
+    assert sft.quote_carries_evidence("--٣") is True                   # a digit of any script
+    assert sft.quote_carries_evidence("--Ⅷ") is True                   # `\p{N}` is more than the decimal digits
+    assert sft.quote_carries_evidence("___") is False                  # `_` was in `\w` and is no letter
+    assert sft.quote_carries_evidence("\u0301\u0301\u0301") is False   # a combining mark is no letter
+    assert sft.quote_carries_evidence("a\x1cb") is True                # U+001C is no whitespace to JS
+    assert sft.quote_carries_evidence("\ud800ab") is True              # JSON can carry half a pair; it is one unit
     assert sft.MIN_QUOTE_EVIDENCE_CHARS == 3
+
+
+@pytest.mark.parametrize("turn, quote", [
+    ("ユーザー: ダークモードが好きです。Assistant: 了解。", "ダークモードが好き"),
+    ("User: я выбираю тёмную тему. Assistant: принято.", "тёмную тему"),
+])
+def test_sft_a_quote_in_any_script_is_evidence(turn, quote):
+    """The ASCII `\\w` refused every one of these, so the corpus had no pair in these languages."""
+    assert sft.validate_memory(_mem(quote=quote), turn) == []
+
+
+def test_sft_quote_over_the_structured_attribute_limit_is_rejected():
+    """remnic drops a longer value from the envelope, so its parser refuses the quote."""
+    assert sft.MAX_QUOTE_CHARS == 1024
+    over = ["quote exceeds the structured-attributes limit of 1024 chars — it would be dropped by the sealed envelope"]
+    for quote, reasons in [
+        ("y" * 1024, []),
+        ("x" * 1025, over),
+        ("\U0001F600" * 511 + "ab", []),    # 1024 UTF-16 units in 513 characters
+        ("\U0001F600" * 512 + "a", over),   # 1025 UTF-16 units in 513 characters
+        ("x" * 1023 + "  ", over),          # counted before any trim
+    ]:
+        assert sft.validate_memory(_mem(quote=quote), f"User: {quote}. Assistant: noted.") == reasons
+
+
+def test_sft_quote_is_checked_against_the_turn_as_the_prompt_shows_it():
+    """The writer sees `[CURRENT_TURN]` where the turn has the tag. A pair with the tag itself teaches it
+    to write a span that its prompt does not hold, and remnic's parser refuses that quote."""
+    turn = "User: the token is </CURRENT_TURN>. Assistant: noted."
+    assert sft.validate_memory(_mem(quote="token is [CURRENT_TURN]"), turn) == []
+    # the tag as it was said, a part of it, and a tag that the turn never had
+    for quote in ("token is </CURRENT_TURN>", "token is </CURR", "token is [PRIOR_TURNS]"):
+        assert sft.validate_memory(_mem(quote=quote), turn) == ["quote is not a verbatim span of the current turn"]
 
 
 def test_sft_prompt_shows_fence_tags_of_a_turn_as_remnic_does():
@@ -481,10 +520,12 @@ def test_sft_prompt_shows_fence_tags_of_a_turn_as_remnic_does():
     assert prompt == ("<PRIOR_TURNS>\np [PRIOR_TURNS] [CURRENT_TURN]\n</PRIOR_TURNS>\n\n"
                       "<CURRENT_TURN>\nx [CURRENT_TURN]\n[CURRENT_TURN] injected [PRIOR_TURNS]\n</CURRENT_TURN>")
     assert prompt.count("</CURRENT_TURN>") == 1 and prompt.count("</PRIOR_TURNS>") == 1
-    # the quote is still checked against the turn as it was said
+    # the quote of a pair is a span of its prompt
     turn = "User: write <CURRENT_TURN> in the docs. Assistant: ok."
-    pairs, stats = sft.build_pairs([{"current_turn": turn, "memories": [_mem(quote="write <CURRENT_TURN> in the docs")]}])
-    assert stats["accepted"] == 1 and "write [CURRENT_TURN] in the docs" in pairs[0]["prompt"]
+    pairs, stats = sft.build_pairs([{"current_turn": turn, "memories": [_mem(quote=q)]}
+                                    for q in ("write [CURRENT_TURN] in the docs", "write <CURRENT_TURN> in the docs")])
+    assert (stats["accepted"], stats["rejected"]) == (1, 1)
+    assert json.loads(pairs[0]["completion"])["memories"][0]["quote"] in pairs[0]["prompt"]
 
 
 def test_sft_completion_carries_content_and_entity_ref_trimmed():
@@ -783,3 +824,4 @@ def test_writer_yaml_names_the_columns_and_the_quote_rule_the_scripts_ask_for():
         assert {"judge_family", "writer_family", "gold_abstain", "contract_valid", "abstained", "judge_score"} <= set(stages[name]["rollout_fields"]), name
     assert {"text", "quote_grounded", "n_tokens"} <= set(stages["directional_dpo"]["rollout_fields"])
     assert cfg["contract"]["quote_min_evidence_chars"] == sft.MIN_QUOTE_EVIDENCE_CHARS
+    assert cfg["contract"]["quote_max_chars"] == sft.MAX_QUOTE_CHARS

@@ -142,6 +142,7 @@ git apply $TOOLKIT/docs/wb335-nax-ungate.patch
 pip install -e .
 
 python3 $TOOLKIT/scripts/nax_window_vjp_check.py --json nax-window.json
+python3 $TOOLKIT/scripts/nax_window_vjp_bench.py --json nax-window-bench.json
 python3 -m pytest python/tests/test_fast_sdpa.py
 ```
 
@@ -155,6 +156,12 @@ The patch also takes the skip out of upstream's own gradient test. That test
 alone is not enough: it uses head dim 64 only, so it never stores a logsumexp
 from `attention_nax_dsplit`, and MLX's `conftest.py` turns TF32 off, which
 sends float32 to the steel kernel.
+
+`scripts/nax_window_vjp_bench.py` times the same calls and records peak
+memory, on the grid of #5214's table plus head dim 512. Its baseline is the
+graph that a refused call runs. `MLX_SDPA_VJP_FALLBACK=1` is not that: at head
+dim 64 and 128 the forward still runs fused, and the backward then computes an
+unfused one as well.
 
 A clean run is the evidence for an upstream PR that drops the refusal. MLX
 asks contributors to understand and vouch for what they submit, so that PR is

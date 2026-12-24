@@ -115,6 +115,15 @@ def test_order_matches_brute_force(seed, every):
     assert sorted(s.expert for s in steps) == list(range(E))
 
 
+def test_the_last_removal_is_not_a_fallback():
+    # It leaves no expert, so both shares are 0. Worked out here, 1 - (0.3 + 0.2 + 0.1) / 0.6 is 2e-16 and not 0.
+    s = nm.LayerStats(3)
+    s.all = s.response = torch.diag(torch.tensor([0.1, 0.2, 0.3], dtype=torch.float64))
+    s.ending = torch.eye(3, dtype=torch.float64)
+    last = nm.remove_experts(s, 3)[-1]
+    assert (last.fallback, last.r_ending, last.r_response) == (False, 0.0, 0.0)
+
+
 def test_cases_cover_the_floor_and_the_fallback():
     # The comparison above proves little unless the floor changes orders and the fallback runs.
     parts = [outputs(seed, every=every) for seed, every in CASES]

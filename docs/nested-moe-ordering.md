@@ -17,7 +17,7 @@ the paper's. This repo has not trained or evaluated a model with it yet.
 ```python
 import nested_moe as nm
 
-ends = [tok.convert_tokens_to_ids(t) for t in ("</think>", "<|im_end|>")]
+ends = [tok.convert_tokens_to_ids(t) for t in ("</think>", "<|im_end|>", "<|endoftext|>")]
 batches = [({"input_ids": ids, "attention_mask": am},
             nm.calibration_masks(ids, response, ends, attention_mask=am)) for ids, am, response in traces]
 order = nm.order_model(model.eval(), batches, budgets=(256, 192, 128, 64))
@@ -31,7 +31,8 @@ with nm.restrict_routing(model, order.pools(64)):   # the 64-expert model, witho
 - `batches` must be a list. It is read once per budget step, because removing experts from early layers changes what
   later layers read.
 - `order.removals` has the cost of each removal, both retention values, and whether no expert met the floor
-  (`fallback`). Many fallbacks mean that the endings depend on experts that the budget cannot hold.
+  (`fallback`). Many fallbacks mean that the endings depend on experts that the budget cannot hold. The last removal
+  of a layer is never one: it leaves nothing, so both retention values are 0.
 - Leave `output_router_logits` off inside `restrict_routing`: the router returns one logit per kept expert, and an
   auxiliary load-balancing loss would expect all of them.
 - `order.to_json()` writes the budgets, the order and the removals. The run that trains or evaluates the budgets

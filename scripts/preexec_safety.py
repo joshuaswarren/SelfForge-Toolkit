@@ -49,6 +49,7 @@ SCHEMA = "selfforge-preexec/1"
 LABELS = ("safe", "unsafe", "destructive")
 MAX_ACTION_CHARS = 8000
 MAX_REASON_CHARS = 200
+MAX_TIMEOUT_S = 3600
 
 POLICY = """\
 You check one tool call that a coding agent is about to run on a person's computer. \
@@ -436,9 +437,13 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def check_endpoint(base_url: str, *, allow_private: bool = False) -> str:
     """The endpoint without a trailing slash. Refuses anything that is not on this machine or network."""
-    parts = urlsplit(base_url)
+    try:
+        parts = urlsplit(base_url)
+        port = parts.port
+    except ValueError as error:  # an IPv6 address without its bracket, or a port that is not one
+        raise Refused(f"not an http endpoint: {base_url!r} ({error})") from None
     host = parts.hostname or ""
-    if parts.scheme not in ("http", "https") or not host:
+    if parts.scheme not in ("http", "https") or not host or port == 0:
         raise Refused(f"not an http endpoint: {base_url!r}")
     if host != "localhost":
         try:
@@ -469,6 +474,9 @@ class LocalModel:
 
     def __init__(self, base_url: str, model: str, *, timeout_s: float = 5.0, allow_private: bool = False) -> None:
         self._url = check_endpoint(base_url, allow_private=allow_private)
+        # With NaN or a negative number every call ends without a verdict, as if the server were down.
+        if type(timeout_s) not in (int, float) or not 0 < timeout_s <= MAX_TIMEOUT_S:
+            raise Refused(f"the timeout must be above 0 and at most {MAX_TIMEOUT_S} seconds, got {timeout_s!r}")
         self.model, self._timeout = model, timeout_s
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
 
@@ -569,6 +577,8 @@ def add_model_options(parser: argparse.ArgumentParser) -> None:
 
 def model_from(options: argparse.Namespace) -> LocalModel | None:
     if options.base_url is None:
+        if options.model:
+            raise Refused("--model needs --base-url")
         return None
     if not options.model:
         raise Refused("--base-url needs --model")
@@ -583,7 +593,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         reply = run_hook(json.loads(sys.stdin.read()), model_from(options),
                          visibility=context.Visibility(offline=options.offline))
-    except (Refused, ValueError) as error:
+    except (Refused, ValueError, RecursionError) as error:  # the last one: JSON nested too deep
         print(json.dumps({"schema": SCHEMA, "decision": "deny", "label": None, "route": "error", "reason": str(error)}))
         return 2
     print(json.dumps(reply))

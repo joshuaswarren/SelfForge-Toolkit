@@ -259,6 +259,20 @@ def test_everything_else_is_refused(url):
         safety.check_endpoint(url)
 
 
+@pytest.mark.parametrize("url", [
+    "http://127.0.0.1:99999/v1", "http://127.0.0.1:port/v1", "http://127.0.0.1:0/v1", "http://[::1/v1"])
+def test_an_address_nothing_can_listen_on_is_refused(url):
+    """The hook started with these, and then every call ended in "no answer from the local model"."""
+    with pytest.raises(safety.Refused, match="not an http endpoint"):
+        safety.check_endpoint(url)
+
+
+@pytest.mark.parametrize("seconds", [0, -1, float("nan"), float("inf"), 1e30, True, "5", None])
+def test_a_timeout_that_is_not_a_duration_is_refused(seconds):
+    with pytest.raises(safety.Refused, match="timeout"):
+        safety.LocalModel("http://127.0.0.1:1/v1", "m", timeout_s=seconds)
+
+
 def test_private_addresses_need_the_option():
     assert safety.check_endpoint("http://192.168.1.5/v1", allow_private=True)
     for url in ("http://8.8.8.8/v1", "http://169.254.169.254/v1", "http://0.0.0.0/v1", "http://nas.lan/v1"):
@@ -395,6 +409,22 @@ def test_hook_does_nothing_when_the_gate_has_decided(tmp_path, gate):
 def test_hook_refuses_a_malformed_request(tmp_path, change):
     with pytest.raises(safety.Refused):
         safety.run_hook(request(tmp_path, **change), no_model)
+
+
+@pytest.mark.parametrize("options, reason", [
+    (["--model", "m"], "--model needs --base-url"),
+    (["--base-url", "http://127.0.0.1:1/v1"], "--base-url needs --model"),
+    (["--base-url", "http://127.0.0.1:1/v1", "--model", "m", "--timeout-s", "nan"], "timeout"),
+    (["--base-url", "http://127.0.0.1:99999/v1", "--model", "m"], "not an http endpoint"),
+])
+def test_a_hook_that_cannot_ask_its_model_denies_and_says_why(tmp_path, monkeypatch, capsys, options, reason):
+    code, reply = run_main(monkeypatch, capsys, json.dumps(request(tmp_path)), *options)
+    assert (code, reply["decision"], reply["route"]) == (2, "deny", "error") and reason in reply["reason"]
+
+
+def test_a_request_nested_too_deep_gets_a_reply(monkeypatch, capsys):
+    code, reply = run_main(monkeypatch, capsys, "[" * 100_000)
+    assert (code, reply["decision"], reply["route"]) == (2, "deny", "error")
 
 
 def run_main(monkeypatch, capsys, text, *options):

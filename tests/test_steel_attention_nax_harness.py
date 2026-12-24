@@ -391,3 +391,21 @@ def test_cli_text_output_and_empty_invocation(capsys):
     assert "BQ32_BK16: upstream runs 36 of 68" in text
     with pytest.raises(SystemExit):
         h.main([])
+
+
+@pytest.mark.parametrize("length", ["0", "-3"])
+def test_cli_refuses_a_sweep_without_a_grid(length, capsys):
+    """The exhaustive grids had 0 cases and the command printed "ok" for them."""
+    with pytest.raises(SystemExit) as stop:
+        h.main(["--sweep", "--max-len", length])
+    assert stop.value.code == 2 and "--max-len" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("name, reason", [("steel_attention_nax.h", "No such file"), ("renamed.h", "unknown kernel file")])
+def test_cli_tells_an_unreadable_header_from_a_drifted_one(tmp_path, name, reason, capsys):
+    """Exit 1 means that the header no longer has the audited statements. A traceback exits 1 too."""
+    if name == "renamed.h":
+        (tmp_path / name).write_text("int x;")
+    with pytest.raises(SystemExit) as stop:
+        h.main(["--header", str(tmp_path / name)])
+    assert stop.value.code == 2 and reason in capsys.readouterr().err

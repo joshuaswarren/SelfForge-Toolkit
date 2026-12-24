@@ -549,7 +549,8 @@ def diagnose(model: torch.nn.Module, esc: EmbeddingSkip, examples: Sequence[Mapp
                     "(dropout in train mode) also causes this; run in eval mode")
         # Nothing checked is nothing proven: no claim, as for a trained ESC.
         identity = {"examples": len(checked), "equal": True} if checked else None
-    sums = {name: torch.zeros_like(p, dtype=torch.float64) for name, p in parameters.items()}
+    # Summed on the CPU: Metal (MPS) has no float64.
+    sums = {name: torch.zeros(p.shape, dtype=torch.float64) for name, p in parameters.items()}
     probe: dict[int, dict[str, Any]] = {}
     tokens = 0.0
     loss_sum = 0.0
@@ -562,7 +563,7 @@ def diagnose(model: torch.nn.Module, esc: EmbeddingSkip, examples: Sequence[Mapp
         grads = torch.autograd.grad(loss, list(parameters.values()), allow_unused=True)
         for name, grad in zip(parameters, grads):
             if grad is not None:
-                sums[name] += grad.detach().double() * count
+                sums[name] += grad.detach().cpu().double() * count
         tokens += count
         loss_sum += float(loss.detach()) * count
     grads = {name: total / tokens for name, total in sums.items()}
@@ -574,9 +575,9 @@ def diagnose(model: torch.nn.Module, esc: EmbeddingSkip, examples: Sequence[Mapp
         if slot is None:
             raise Refused(f"layer {index} never ran; is {esc.layers_path!r} the layer list the "
                           "model uses?")
-        rms = (slot["rms"] / slot["calls"]).double().cpu()
-        cosine = (slot["cosine"] / slot["calls"]).double().cpu()
-        grad = grads["alpha"][index - 1].cpu()
+        rms = (slot["rms"] / slot["calls"]).cpu().double()
+        cosine = (slot["cosine"] / slot["calls"]).cpu().double()
+        grad = grads["alpha"][index - 1]
         layers.append({
             "layer": index, "calls_per_example": slot["calls"] / len(examples),
             "grad": grad.tolist(), "stream_rms": rms.tolist(), "cosine": cosine.tolist(),
@@ -614,6 +615,9 @@ def cmd_diagnose(args) -> int:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import gen81_train
 
+    dtype = getattr(torch, args.dtype, None)
+    if not isinstance(dtype, torch.dtype) or not dtype.is_floating_point:
+        raise Refused(f"--dtype {args.dtype} is not a floating-point type of torch")
     source = Path(args.model)
     rows = gen81_train.read_jsonl(Path(args.corpus))
     if args.max_examples <= 0:

@@ -222,6 +222,14 @@ def test_v4_does_not_report_unverified_or_insufficient_speed_as_solved(shootout,
     assert row["speedup"] == saved and row["solved"] is False
     summary = json.loads(out.with_suffix(".summary.json").read_text())
     assert summary["parity_pass"] == 1 and summary["gpu_wins"] == 0
+@pytest.mark.parametrize(("flag", "value"), [("--turns", "0"), ("--tasks", "-1")])
+def test_shootout_rejects_invalid_run_sizes_before_contacting_the_endpoint(shootout, flag, value):
+    run, out = shootout
+    with pytest.raises(SystemExit) as exc:
+        run(flag, value)
+    assert exc.value.code == 2
+    assert not _Handler.props_queries and not _Handler.requests
+    assert not out.exists()
 
 
 def test_server_default_still_runs_without_advertised_capabilities(shootout, capsys):

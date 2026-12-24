@@ -36,6 +36,8 @@ import random
 import sys
 import time
 
+import memorax_cli
+
 SCHEMA = "selfforge-spec-head/1"
 
 DEFAULT_HIDDEN = 2560      # Qwen3-4B-class hidden size
@@ -154,4 +156,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(memorax_cli.run(main))

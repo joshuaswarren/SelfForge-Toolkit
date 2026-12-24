@@ -48,11 +48,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import re
 import sys
 import unicodedata
 from typing import Any, Iterable, Mapping
+
+import memorax_cli
 
 SCHEMA = "memorax-writer-sft/1"
 
@@ -113,7 +114,7 @@ def validate_memory(raw: Any, current_turn: str) -> list[str]:
     if not isinstance(raw["entityRef"], str):
         reasons.append("entityRef must be a string (empty allowed)")
     conf = raw["confidence"]
-    if not isinstance(conf, (int, float)) or isinstance(conf, bool) or not math.isfinite(conf) or not 0 <= conf <= 1:
+    if not isinstance(conf, (int, float)) or isinstance(conf, bool) or not 0 <= conf <= 1:
         reasons.append("confidence must be a finite number in [0, 1]")
     quote = raw["quote"]
     if not isinstance(quote, str) or not quote:
@@ -227,11 +228,6 @@ def build_pairs(
     return pairs, stats
 
 
-def _read_jsonl(path: str) -> list[Any]:
-    with open(path, encoding="utf-8") as fh:
-        return [json.loads(line) for line in fh if line.strip()]
-
-
 def _selftest() -> None:
     turn = "User: I prefer dark mode in every editor. Assistant: Noted."
     segments = [
@@ -286,7 +282,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if not args.inp or not args.out:
         ap.error("--in and --out are required")
-    pairs, stats = build_pairs(_read_jsonl(args.inp))
+    pairs, stats = build_pairs(memorax_cli.read_jsonl(args.inp))
     with open(args.out, "w", encoding="utf-8") as fh:
         for p in pairs:
             fh.write(json.dumps(p, ensure_ascii=False) + "\n")
@@ -295,4 +291,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(memorax_cli.run(main))

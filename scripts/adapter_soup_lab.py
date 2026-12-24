@@ -191,10 +191,16 @@ def _normalize_weights(weights: Sequence[float], n: int) -> list[float]:
     # model by its truthiness
     if any(isinstance(w, bool) for w in weights):
         raise ValueError(f"Weights must be numbers, not bools, got {weights!r}")
+    if any(isinstance(w, bool) for w in weights):
+        raise ValueError(f"Weights must be numbers, not bools, got {weights!r}")
     vals = [float(w) for w in weights]
     if any(not math.isfinite(w) or w < 0.0 for w in vals):
         raise ValueError(f"Weights must be finite and >= 0, got {weights!r}")
     total = sum(vals)
+    if not math.isfinite(total):
+        peak = max(vals)
+        vals = [w / peak for w in vals]
+        total = sum(vals)
     if total <= 0.0:
         raise ValueError("Sum of weights must be > 0")
     return [w / total for w in vals]
@@ -414,6 +420,9 @@ def merge_ties(
     if base_sd is not None:
         _validate_same_schema([base_sd, state_dicts[0]])
     ws = _normalize_weights(weights, len(state_dicts))
+    scale = float(scale)
+    if not math.isfinite(scale):
+        raise ValueError("scale must be finite")
 
     out: dict[str, torch.Tensor] = {}
     agree_rates: list[float] = []
@@ -472,7 +481,7 @@ def merge_ties(
         "method": "ties",
         "density": float(density),
         "weights": ws,
-        "scale": float(scale),
+        "scale": scale,
         "merged_keys": merged_keys,
         "mean_sign_agreement": round(sum(agree_rates) / len(agree_rates), 4) if agree_rates else 1.0,
         "mean_active_fraction": round(sum(nonzero_rates) / len(nonzero_rates), 4) if nonzero_rates else 0.0,

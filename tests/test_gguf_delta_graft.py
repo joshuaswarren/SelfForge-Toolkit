@@ -674,6 +674,20 @@ def test_a_rollback_that_cannot_be_done_says_where_the_old_file_is(files, monkey
     assert backup.read_bytes() == files["old_bytes"]
 
 
+def test_a_rollback_with_a_failed_directory_sync_is_not_reported_as_durable(files, monkeypatch, capsys):
+    target = files["old"]
+    monkeypatch.setattr(g, "tensor_state", _states(g.tensor_state, ["pre", "unknown"]))
+    _fail_once(monkeypatch, g, "_fsync_dir", lambda n, *_: n == 3, OSError(5, "Input/output error"))
+
+    assert g.main(["graft", "--target", str(target), "--patch", str(files["patch"])]) == 1
+
+    captured = capsys.readouterr()
+    assert "rollback durability could not be confirmed" in captured.err
+    assert str(target) in captured.err
+    assert "rolled back:" not in captured.out
+    assert unchanged(files)
+
+
 def test_a_failure_of_the_disk_is_a_message_and_exit_1_not_a_traceback(files, monkeypatch, capsys):
     assert g.main(["make-patch", "--old", str(files["old"]), "--new", str(files["new"]), "--out", str(files["tmp"] / "absent" / "p.gguf")]) == 1
     assert capsys.readouterr().err.startswith("FAILED  [Errno 2]")

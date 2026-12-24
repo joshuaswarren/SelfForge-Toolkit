@@ -122,6 +122,15 @@ def test_token_counts_in_half_precision_are_refused(dtype):
     assert batch[0].grad.abs().sum() > 0
 
 
+@pytest.mark.parametrize("cap", [2**64 - 1, 2**64, int(qwen.MAX_CAP)])
+def test_a_whole_number_cap_that_validate_takes_works_at_the_first_step(cap):
+    """The cap went to torch as a whole number. From 2**64 on, the preset passed and the first step did not."""
+    cfg, tokens = CFG | {"effort_weight_cap": cap}, torch.tensor([90, 9, 1])
+    qwen.validate(cfg)
+    assert torch.equal(qwen.effort_weights(tokens, cap), qwen.effort_weights(tokens, float(cap)))
+    assert torch.isfinite(qwen.grpo_loss(cfg, "compression", *_batch(5)))
+
+
 @pytest.mark.parametrize("tokens", [
     [float("nan"), 5., 5.], [float("inf"), 5., 5.], [5., -1., 5.], [0., 0., 0.], [2e38, 2e38, 2e38],
 ])
@@ -497,11 +506,12 @@ def _solved_rows(policy, solved_per_task):
 def test_checkpoints_with_the_same_result_tie_instead_of_being_ranked_by_rounding():
     # Each checkpoint solves one attempt of twelve more than the base, on different tasks: +8.33 points.
     # Summed in task order that is 8.333333333333336, ...334 and ...332, and the largest float used to win.
+    # Python 3.11, whose sum() does not compensate, gives two values and not three.
     solved = {"step-90": (0, 0, 1, 2), "step-100": (0, 3, 0, 0), "step-110": (0, 0, 0, 3)}
     rows = _solved_rows("base", (0, 0, 1, 1)) + [r for p, k in solved.items() for r in _solved_rows(p, k)]
     out = _report(rows)
     means = {p: out["candidates"][p]["mean_delta"] for p in solved}
-    assert len(set(means.values())) == 3 and max(means, key=means.get) == "step-110"
+    assert len(set(means.values())) > 1 and max(means, key=means.get) != "step-90"
     assert all(m == pytest.approx(100 / 12) for m in means.values())
     assert (out["chosen"], out["tied"]) == ("step-90", ["step-100", "step-110"])
     # The names do not matter, only the order they give: the earliest step.

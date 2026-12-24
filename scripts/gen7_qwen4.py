@@ -258,7 +258,8 @@ def effort_weights(tokens: torch.Tensor, cap: float) -> torch.Tensor:
     if tokens.is_floating_point() and not torch.isfinite(total):
         raise ValueError("the total number of trained tokens must be finite")
     fair = total / present.sum() / counts.clamp_min(1)
-    return torch.where(present, fair.clamp_max(cap), 0.)
+    # As a float: torch cannot take a whole number past 64 bits, and `validate` allows any up to MAX_CAP.
+    return torch.where(present, fair.clamp_max(float(cap)), 0.)
 
 
 def grpo_loss(cfg, mode, logp, old_logp, mask, passed, tools, clip=0.2, step_tokens=None):

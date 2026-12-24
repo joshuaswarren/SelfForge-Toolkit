@@ -46,6 +46,7 @@ class LayerStats:
         """Add ``[N, k, d]`` weighted outputs of the experts ``ids`` ``[N, k]``; the masks are ``[N]`` bools."""
         if outputs.ndim != 3 or ids.shape != outputs.shape[:2] or not response.shape == ending.shape == ids.shape[:1]:
             raise ValueError("expected outputs [N, k, d], ids [N, k] and two masks [N]")
+        _check_masks((response, ending))
         if bool((ending & ~response).any()):
             raise ValueError("every ending position must be a response position")
         if bool(((ids < 0) | (ids >= self.experts)).any()):  # index_add_ would raise with half of the batch added
@@ -56,6 +57,12 @@ class LayerStats:
         cells = ids[:, :, None] * self.experts + ids[:, None, :]
         for gram, mask in ((self.all, slice(None)), (self.response, response), (self.ending, ending)):
             gram.view(-1).index_add_(0, cells[mask].reshape(-1), blocks[mask].reshape(-1))
+
+
+def _check_masks(masks: Iterable[torch.Tensor]) -> None:
+    # To an index, a mask of int64 zeros and ones is a list of rows: it would measure rows 0 and 1 over and over.
+    if any(mask.dtype != torch.bool for mask in masks):
+        raise ValueError("the masks must be bool, as calibration_masks returns them")
 
 
 @dataclass(frozen=True)
@@ -219,6 +226,17 @@ def _on_pool(gate: torch.nn.Module, forward: Callable, pool: Sequence[int]) -> C
     return run
 
 
+def _check_pools(model: torch.nn.Module, pools: Pools) -> list[torch.nn.Module]:
+    """The gates of the MoE blocks, or a refusal of ``pools`` that they cannot route within."""
+    gates = [block.gate for block in moe_blocks(model)]
+    if len(pools) != len(gates):
+        raise ValueError(f"{len(pools)} pools for {len(gates)} MoE blocks")
+    for gate, pool in zip(gates, pools):
+        if list(pool) != sorted(set(pool)) or not gate.top_k <= len(pool) or pool[0] < 0 or pool[-1] >= gate.num_experts:
+            raise ValueError(f"a pool must be ascending ids of {gate.top_k} to {gate.num_experts} experts, got {pool}")
+    return gates
+
+
 @contextlib.contextmanager
 def restrict_routing(model: torch.nn.Module, pools: Pools) -> Generator[None]:
     """Route every MoE block within its pool, as an exported model with only those experts would.
@@ -226,14 +244,9 @@ def restrict_routing(model: torch.nn.Module, pools: Pools) -> Generator[None]:
     Run the backward pass inside the context too when the model uses gradient checkpointing. A deep copy
     made inside is a model of that budget for good: leaving the context frees the original only.
     """
-    gates = [block.gate for block in moe_blocks(model)]
-    if len(pools) != len(gates):
-        raise ValueError(f"{len(pools)} pools for {len(gates)} MoE blocks")
-    for gate, pool in zip(gates, pools):
-        if list(pool) != sorted(set(pool)) or not gate.top_k <= len(pool) or pool[0] < 0 or pool[-1] >= gate.num_experts:
-            raise ValueError(f"a pool must be ascending ids of {gate.top_k} to {gate.num_experts} experts, got {pool}")
-        if hasattr(gate.forward, "nested_pool"):
-            raise ValueError("the routing is already restricted")
+    gates = _check_pools(model, pools)
+    if any(hasattr(gate.forward, "nested_pool") for gate in gates):
+        raise ValueError("the routing is already restricted")
     before = [(gate, gate.__dict__.get("forward")) for gate in gates]
     try:
         for gate, pool in zip(gates, pools):
@@ -304,6 +317,7 @@ def collect_stats(model: torch.nn.Module, batches: Iterable[tuple[Mapping, tuple
     try:
         with restrict_routing(model, pools):
             for inputs, masks in batches:
+                _check_masks(masks)
                 seen += int(masks[0].sum())
                 model(**inputs)
     finally:
@@ -325,6 +339,7 @@ def order_model(model: torch.nn.Module, batches: Sequence, budgets: Iterable[int
 
 def _maskable(model: torch.nn.Module, small: Pools) -> list[tuple[torch.nn.Parameter, torch.Tensor]]:
     """Every trainable expert parameter with the rows of its layer's small pool, or a refusal."""
+    _check_pools(model, small)
     found = []
     for block, pool in zip(moe_blocks(model), small, strict=True):
         for p in (p for p in block.experts.parameters() if p.requires_grad):
@@ -358,7 +373,9 @@ def paired_backward(model: torch.nn.Module, small: Pools, large: Pools,
     """
     if any(not set(s) < set(b) for s, b in zip(small, large, strict=True)):
         raise ValueError("each small pool must be a strict subset of its large pool")
-    _maskable(model, small)  # before the first backward: a refusal after it would leave half a gradient in .grad
+    # Both before the first backward: a refusal after it would leave half a gradient in .grad.
+    _maskable(model, small)
+    _check_pools(model, large)
     losses = []
     for pools, mask in ((small, contextlib.nullcontext()), (large, mask_shared_experts(model, small))):
         with restrict_routing(model, pools), mask:

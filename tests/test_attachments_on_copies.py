@@ -162,6 +162,62 @@ def test_the_wrapper_and_the_model_inside_it_have_one_esc(wrapped):
         es.attach(model)
 
 
+def test_the_wrapper_refuses_a_call_without_token_ids(wrapped):
+    """The embedding stored for the last prompt has the right shape, so such a call could take it unnoticed."""
+    model, wrap = wrapped
+    randomize(es.attach(model))
+    policy = wrap()
+    first, second = prompts()
+    want = logits(policy, second)
+    logits(policy, first)
+    with pytest.raises(es.Refused, match="inputs_embeds"), torch.no_grad():
+        policy(inputs_embeds=model.get_input_embeddings().weight[second])
+    assert torch.equal(logits(policy, second), want)
+
+
+def test_an_esc_taken_off_through_the_wrapper_is_gone_and_a_new_one_starts_at_zero(wrapped):
+    model, wrap = wrapped
+    ids = next(prompts())
+    base = logits(model, ids)
+
+    def hooks():
+        return sum(len(m._forward_hooks) + len(m._forward_pre_hooks) for m in model.modules())
+
+    before = hooks()
+    esc = es.attach(model)
+    randomize(esc)
+    policy = wrap()
+    assert not torch.equal(logits(policy, ids), base)
+    es.attached(policy).remove()
+    esc.remove()  # a second time, by the caller that still holds it
+    assert es.attached(policy) is None and hooks() == before
+    assert torch.equal(logits(policy, ids), base)
+
+    again = es.attach(policy, layers="base_model.model.model.language_model.layers")
+    assert again is not esc and again.is_zero()
+    assert torch.equal(logits(policy, ids), base)
+
+
+def test_the_base_model_behind_a_trained_wrapper_needs_both_switched_off(wrapped):
+    model, wrap = wrapped
+    ids = next(prompts())
+    base = logits(model, ids)
+    esc = es.attach(model)
+    randomize(esc)
+    with_esc = logits(model, ids)
+    policy = wrap()
+    with torch.no_grad():
+        for name, p in policy.named_parameters():
+            if "lora_B" in name:
+                p.fill_(0.01)
+    trained = logits(policy, ids)
+    with policy.disable_adapter():
+        assert torch.equal(logits(policy, ids), with_esc)  # the LoRA only
+        with esc.disabled():
+            assert torch.equal(logits(policy, ids), base)
+    assert not torch.equal(trained, with_esc) and torch.equal(logits(policy, ids), trained)
+
+
 def test_a_reference_policy_stays_put_while_a_nested_policy_trains(wrapped):
     """Everything at once: LoRA and ESC on a tiny Qwen4, routed within a budget, one step of the
     multi-effort GRPO loss. The reference is a deep copy, and its log-probs are the old ones."""

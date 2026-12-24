@@ -1319,7 +1319,10 @@ class _Hub(http.server.BaseHTTPRequestHandler):
         body = s.data if s.ignore_range else s.data[first:last + 1]
         self.send_response(200 if s.ignore_range else 206)
         if not s.ignore_range:
-            self.send_header("Content-Range", f"bytes {first}-{last}/{len(s.data)}")
+            # lie_range answers 206 with a well-formed Content-Range that is not the one the
+            # client asked for, and the body it did ask for: only the header lies.
+            self.send_header("Content-Range", f"bytes 0-{len(s.data) - 1}/{len(s.data)}"
+                             if s.lie_range else f"bytes {first}-{last}/{len(s.data)}")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if s.drops:
@@ -1337,7 +1340,7 @@ def hub(files, monkeypatch):
     """`files`, with the published file behind a loopback server and a release table that names it."""
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Hub)
     server.data, server.seen, server.sent = files["new"].read_bytes(), [], 0
-    server.drops, server.drop_after, server.ignore_range, server.status = 0, 0, False, None
+    server.drops, server.drop_after, server.ignore_range, server.status, server.lie_range = 0, 0, False, None, False
     threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
     monkeypatch.setattr(g, "HUB", f"http://127.0.0.1:{server.server_port}")
     monkeypatch.setattr(g, "RETRY_WAIT", 0)
@@ -1545,6 +1548,41 @@ def test_the_table_in_the_repository_describes_the_update_of_7_december():
     assert shard.format(1) in changed and shard.format(2) not in changed
     assert files[shard.format(1)]["size"] + files[shard.format(2)]["size"] == 36_239_364_384
     assert (len(files), len(changed)) == (51, 24)
+
+
+@pytest.mark.parametrize("break_it, error, says", [
+    # 206 whose Content-Range names bytes the client did not ask for, body correct: only the header lies.
+    (lambda s: vars(s).update(lie_range=True), g.Refused, "asked for"),
+    (lambda s: vars(s).update(status=416), g.Refused, "416"),
+])
+def test_a_range_answer_that_does_not_name_the_asked_bytes_writes_no_patch(files, hub, break_it, error, says):
+    break_it(hub)
+    with pytest.raises(error, match=says):
+        g.fetch_patch(files["old"], hub.out, hub.release, log=lambda _: None)
+    assert no_patch(hub) and files["old"].read_bytes() == files["old_bytes"]
+
+
+def test_a_corrupt_patch_or_target_header_refuses_and_leaves_the_target_whole(files, tmp_path):
+    """A header that no reader accepts must fail before anything is written, on either file."""
+    target = files["tmp"] / "cache" / "model.gguf"
+    good_patch = tmp_path / "patches" / "good.patch.gguf"
+    g.make_patch(files["old"], files["new"], good_patch)
+
+    raw = bytearray(files["patch"].read_bytes())
+    raw[0:8] = b"NOTGGUF!"
+    files["patch"].write_bytes(raw)
+    whole = sha(target)
+    with pytest.raises(g.BadInput, match="not a GGUF file that can be read"):
+        g.graft(target, files["patch"])
+    assert sha(target) == whole and litter(target.parent) == []
+
+    raw = bytearray(target.read_bytes())
+    raw[0:8] = b"NOTGGUF!"
+    target.write_bytes(raw)
+    corrupt = sha(target)
+    with pytest.raises(g.BadInput, match="not a GGUF file that can be read"):
+        g.graft(target, good_patch)
+    assert sha(target) == corrupt and litter(target.parent) == []
 
 
 @pytest.mark.parametrize("change", [

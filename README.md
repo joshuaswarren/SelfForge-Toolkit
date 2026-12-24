@@ -503,6 +503,10 @@ licenses + provenance beside each tree):
 - `scripts/replay_curator.py`: turns raw model traces into labeled replay rows
   for the Gen-8.1 recipe gate. Drops failed, cut-off, looping, leaked and
   duplicate answers with a counted reason; see `docs/replay-curator.md`
+- `scripts/repo_curriculum.py`: slices a git history into PR/kernel change
+  slices, emits each in five curriculum formats (whole, resume, plan,
+  discover, repair) and mixes the long and short rows into one joint SFT set;
+  see `docs/repo-curriculum.md`
 - `scripts/general_replay_log.py`: picks general prompts from OASST2 and records
   the base model's own answers, as input for the replay curator
 - `scripts/export_gguf.sh` — merged → Q4_K_M GGUF (gates included)

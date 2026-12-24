@@ -40,6 +40,8 @@ with nm.restrict_routing(model, order.pools(64)):   # the 64-expert model, witho
   permutation per layer or that was taken on a model of another size.
 - `calibration_masks` refuses a `response` or `attention_mask` of another shape than `input_ids` (it would
   broadcast), a `stride` that is not a whole number of at least 1, and an empty `end_ids`.
+- Masks that you make yourself must be `bool`. Zeros and ones of an integer type are refused: PyTorch reads them as
+  row numbers.
 
 The cost of removing `e` after the set `D` is `G[e,e] + 2 * sum(G[e,d] for d in D)`. Its sign matters: when two
 experts nearly cancel and one is gone, removing the other lowers the error, and the cost is negative. The floor needs
@@ -65,9 +67,10 @@ much training on the two backbones measured, and on Qwen3.5-35B-A3B it keeps 67%
 On Qwen3-VL-30B-A3B the default's whole gain is 0.16 points, of which "All" keeps 0.03.
 
 The mask refuses adapters on the expert weights (LoRA factors have no row per expert) and models whose experts are
-frozen. `paired_backward` checks that before its first backward pass, so that refusal leaves no gradient behind. A
-loss that is not finite is different: when it is the larger budget's, the smaller one's half gradient is already in
-`.grad`, and the error says to call `zero_grad()` before going on. The
+frozen. It also refuses a pool that `restrict_routing` would refuse. `paired_backward` checks that and both pools
+before its first backward pass, so those refusals leave no gradient behind. A loss that is not finite is different:
+when it is the larger budget's, the smaller one's half gradient is already in `.grad`, and the error says to call
+`zero_grad()` before going on. The
 Gen-7 Qwen4 LoRA (`gen7_qwen4.attach`) freezes the experts, so there the pair has nothing to mask and says so.
 AdamW still applies weight decay and momentum to the shared experts.
 

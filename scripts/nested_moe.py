@@ -93,6 +93,8 @@ def remove_experts(stats: LayerStats, count: int, removed: Sequence[int] = ()) -
         margin = alone + 2 * cross
         cost = margin[0].tolist()
         _, response, ending = (1 - (error[:, None] + margin) / energy[:, None]).tolist()
+        if len(left) == 1:  # nothing stays, so both shares are 0 and the floor holds; here they are rounding noise
+            response = ending = [0.0] * stats.experts
         admissible = [e for e in left if ending[e] >= response[e]]
         if admissible:
             pick = min(admissible, key=lambda e: (cost[e], e))
@@ -245,7 +247,8 @@ def calibration_masks(input_ids: torch.Tensor, response: torch.Tensor, end_ids: 
     """``(sampled, response, ending)`` masks ``[B, S]``: every ``stride``-th token, and its two subsets.
 
     ``response`` marks the assistant's tokens. A position is an ending when the *next* token is in ``end_ids``: give
-    the ids of ``</think>`` and of the end-of-turn tokens. The paper samples endings on the same grid.
+    the ids of ``</think>`` and of the end-of-turn tokens (the paper: ``<|im_end|>`` and ``<|endoftext|>``). The
+    paper samples endings on the same grid.
     """
     valid = torch.ones_like(input_ids, dtype=torch.bool) if attention_mask is None else attention_mask.bool()
     ends = torch.tensor(sorted(end_ids), dtype=torch.long, device=input_ids.device)

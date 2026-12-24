@@ -96,6 +96,20 @@ def test_every_reference_passes_its_own_rules_oracle_and_vectors():
 # inputs + rule engine
 # ---------------------------------------------------------------------------
 
+@pytest.mark.parametrize(("task_id", "outputs"), [
+    ("apl-hld-003", "seq_ids, pos_ids"),
+    ("apl-hld-004", "q, scale"),
+])
+def test_oracle_accepts_list_form_of_correct_multiple_outputs(task_id, outputs):
+    task = TASKS[task_id]
+    original, literal = f"return {outputs}", f"return [{outputs}]"
+    assert original in task.ref_python
+    twin = task.ref_python.replace(original, literal)
+    assert oa.run_oracle(task, twin)["ok"]
+    short = task.ref_python.replace(original, f"return [{outputs.split(',')[0]}]")
+    assert not oa.run_oracle(task, short)["ok"]
+
+
 def test_gen_inputs_deterministic_and_shaped():
     t = TASKS["apl-hld-012"]
     a, b = oa.gen_inputs(t, 0), oa.gen_inputs(t, 0)

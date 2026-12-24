@@ -193,6 +193,10 @@ def _normalize_weights(weights: Sequence[float], n: int) -> list[float]:
     total = sum(vals)
     if total <= 0.0:
         raise ValueError("Sum of weights must be > 0")
+    if math.isinf(total):
+        largest = max(vals)
+        vals = [w / largest for w in vals]
+        total = sum(vals)
     return [w / total for w in vals]
 
 
@@ -382,7 +386,10 @@ def _trim_tensor(delta: torch.Tensor, density: float) -> torch.Tensor:
         return delta.clone()
     # kthvalue finds the (N - k + 1)-th smallest element = k-th largest threshold.
     thresh = torch.kthvalue(flat_abs, flat_abs.numel() - k + 1).values
-    return torch.where(delta.abs() >= thresh, delta, torch.zeros_like(delta))
+    keep = flat_abs > thresh
+    ties = (flat_abs == thresh).nonzero(as_tuple=True)[0]
+    keep[ties[:k - int(keep.sum())]] = True  # choose tied entries in flat index order
+    return torch.where(keep.reshape(delta.shape), delta, 0)
 
 
 def merge_ties(
@@ -428,7 +435,7 @@ def merge_ties(
         mass = torch.zeros_like(base)
         for tr, w in zip(trimmed, ws):
             mass = mass + tr * w
-        anchor_sign = torch.sign(trimmed[anchor_idx])
+        anchor_sign = torch.sign(trimmed[anchor_idx]) if ws[anchor_idx] else torch.zeros_like(mass)
         elected_sign = torch.where(mass != 0, torch.sign(mass), anchor_sign)
 
         # Disjoint merge: weighted mean over strictly sign-agreeing non-zero trimmed entries
@@ -438,6 +445,8 @@ def merge_ties(
         agreed = 0.0
         total_nz = 0.0
         for tr, w in zip(trimmed, ws):
+            if not w:
+                continue
             nz = tr != 0
             same_sign = nz & (torch.sign(tr) == elected_sign) & (elected_sign != 0)
             num = num + torch.where(same_sign, tr * w, torch.zeros_like(base))
@@ -446,7 +455,7 @@ def merge_ties(
             agreed += float(same_sign.sum().item())
             total_nz += float(nz.sum().item())
 
-        merged_delta = torch.where(active, num / den.clamp(min=1e-12), torch.zeros_like(base))
+        merged_delta = num / torch.where(active, den, 1.0)
         out[k] = (base + float(scale) * merged_delta).to(dtype=t_anchor.dtype)
         merged_keys += 1
         if total_nz > 0:

@@ -65,6 +65,8 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from adapter_soup_lab import merge_ties  # noqa: E402
+
 StateDict = Mapping[str, torch.Tensor]
 
 # SelfForge TIES floor (WB #284): never plan a trim thinner than 30%.
@@ -341,6 +343,12 @@ def materialize(
 
     sds = {c: checkpoints[c] for c in plan.window}
     float_keys = _validate_schema(anchor, sds)
+    if plan.merge == "ties":
+        merged, _ = merge_ties(
+            [sds[c] for c in plan.window], plan.weights,
+            density=plan.density, base_sd=anchor, scale=plan.t_star,
+        )
+        return merged
     _check_finite(anchor, float_keys, "anchor")
     for name in plan.window:
         _check_finite(checkpoints[name], float_keys, name)
@@ -356,52 +364,11 @@ def materialize(
             continue
         base = a.to(torch.float64)
         deltas = [checkpoints[c][k].to(torch.float64) - base for c in plan.window]
-        if plan.merge == "ties":
-            merged_delta = _ties_merge_deltas(deltas, plan.weights, plan.density)
-        else:
-            merged_delta = torch.zeros_like(base)
-            for d, w in zip(deltas, plan.weights):
-                merged_delta = merged_delta + d * w
+        merged_delta = torch.zeros_like(base)
+        for d, w in zip(deltas, plan.weights):
+            merged_delta = merged_delta + d * w
         out[k] = (base + plan.t_star * merged_delta).to(dtype=a.dtype)
     return out
-
-
-def _trim_top_density(delta: torch.Tensor, density: float) -> torch.Tensor:
-    """Keep the top-``density`` fraction of entries by |delta|; zero the rest."""
-    flat_abs = delta.abs().reshape(-1)
-    k = max(1, int(math.ceil(flat_abs.numel() * density)))
-    if k >= flat_abs.numel():
-        return delta.clone()
-    thresh = torch.kthvalue(flat_abs, flat_abs.numel() - k + 1).values
-    return torch.where(delta.abs() >= thresh, delta, torch.zeros_like(delta))
-
-
-def _ties_merge_deltas(
-    deltas: Sequence[torch.Tensor],
-    weights: Sequence[float],
-    density: float,
-) -> torch.Tensor:
-    """Trim, Elect Sign, Disjoint Merge (Yadav et al. 2023) over task deltas.
-
-    Same semantics as ``adapter_soup_lab.merge_ties`` restricted to delta
-    space: per-checkpoint magnitude trim at ``density``, weighted-mass sign
-    election, then a weighted mean over strictly sign-agreeing kept entries.
-    """
-    trimmed = [_trim_top_density(d, density) for d in deltas]
-    mass = torch.zeros_like(deltas[0])
-    for tr, w in zip(trimmed, weights):
-        mass = mass + tr * w
-    elected_sign = torch.where(mass != 0, torch.sign(mass), torch.sign(trimmed[0]))
-
-    num = torch.zeros_like(mass)
-    den = torch.zeros_like(mass)
-    active = torch.zeros_like(mass, dtype=torch.bool)
-    for tr, w in zip(trimmed, weights):
-        same = (tr != 0) & (torch.sign(tr) == elected_sign) & (elected_sign != 0)
-        num = num + torch.where(same, tr * w, torch.zeros_like(mass))
-        den = den + torch.where(same, torch.full_like(mass, w), torch.zeros_like(mass))
-        active = active | same
-    return torch.where(active, num / den.clamp(min=1e-12), torch.zeros_like(mass))
 
 
 # ---------------------------------------------------------------------------

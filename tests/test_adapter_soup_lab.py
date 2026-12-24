@@ -54,6 +54,26 @@ def test_classify_tensor_key_and_layer_index():
     assert lab.classify_tensor_key("lm_head.weight") == "embed_head"
 
 
+def test_ties_keeps_only_its_trim_budget_when_magnitudes_tie():
+    merged, _ = lab.merge_ties([{"w": torch.tensor([3., -2., 2., 2., 1.])}], [1.], density=0.4)
+    torch.testing.assert_close(merged["w"], torch.tensor([3., -2., 0., 0., 0.]))
+
+
+def test_ties_ignores_zero_weight_anchor_but_does_not_shrink_a_small_positive_weight():
+    states = [{"w": torch.tensor(t)} for t in ([9., 9.], [1., 0.], [-1., 0.], [0., 4.])]
+    merged, stats = lab.merge_ties(states, [0., 1., 1., 1e-16], density=1.)
+    torch.testing.assert_close(merged["w"], torch.tensor([0., 4.]))
+    assert stats["mean_active_fraction"] == 0.5
+    assert stats["mean_sign_agreement"] == pytest.approx(1 / 3, abs=1e-4)
+
+
+def test_ties_normalizes_large_finite_weights_without_overflow():
+    states = [{"w": torch.tensor(t)} for t in ([2.], [6.])]
+    merged, stats = lab.merge_ties(states, [1e308, 1e308], density=1.)
+    torch.testing.assert_close(merged["w"], torch.tensor([4.]))
+    assert stats["weights"] == [0.5, 0.5]
+
+
 def test_ties_strips_opposing_signs_and_scopes_to_full_attn_layers():
     sft = {
         "model.layers.3.self_attn.v_proj.weight": torch.tensor([1.0, -1.0, 0.01, 2.0]),

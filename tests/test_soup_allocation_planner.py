@@ -216,6 +216,16 @@ def test_materialize_ties_trims_below_top_density():
     assert torch.allclose(out["layers.0.w"], torch.tensor([0.0, 0.0, 1.9]))
 
 
+def test_materialize_ties_respects_the_same_trim_budget_on_ties():
+    anchor, ckpts = _anchor_and_ckpts([0.] * 4, [2.] * 4, [4.] * 4)
+    plan = sap.AllocationPlan(
+        name="ties50", strategy="uniform", window=("ckpt0", "ckpt1"),
+        weights=(0.5, 0.5), t_star=1.0, cos_theta=1.0, density=0.5, merge="ties",
+    )
+    torch.testing.assert_close(sap.materialize(plan, anchor, ckpts)["layers.0.w"],
+                               torch.tensor([3., 3., 0., 0.]))
+
+
 def test_materialize_ties_refuses_sub_floor_density():
     anchor, ckpts = _anchor_and_ckpts([0.0], [1.0], [1.1])
     plan = sap.AllocationPlan(

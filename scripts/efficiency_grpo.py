@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Efficiency GRPO shaping for the MemoraX writer (WB #355).
+
+Third pipeline stage (SFT -> Quality GRPO -> Efficiency GRPO). Quality
+pressure is already installed by the previous stage; this stage buys
+cheapness without selling correctness. Each harvested rollout carries:
+
+  * ``contract_valid`` — 5-field contract + verbatim quote check
+  * ``judge_score``    — cross-family quality in [0, 1]
+  * ``n_tokens``       — completion token count (including JSON overhead)
+  * ``abstained`` / ``gold_abstain`` — as in the quality stage
+
+Reward:
+
+  * invalid contract          -> 0.0 — no length reward can rescue drift.
+  * correct abstention        -> ABSTAIN_REWARD (cheap AND correct).
+  * wrong abstention          -> 0.0.
+  * valid write               -> judge_score * length_factor, where
+    length_factor = 1 / (1 + LENGTH_COEF * rel_len) with rel_len the
+    write's token count relative to the group's SHORTEST valid write.
+    The shortest valid sibling keeps ~full quality credit; longer ones
+    decay smoothly. Unlabeled abstentions get ABSTAIN_NEUTRAL.
+
+Advantages are group-relative GRPO, same as the quality stage.
+
+Stdlib only. ``python3 efficiency_grpo.py --selftest`` runs a smoke check.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+from typing import Any, Iterable, Mapping, Sequence
+
+SCHEMA = "efficiency-grpo/1"
+
+_EPS = 1e-8
+LENGTH_COEF = 2.0          # decay rate vs the group's shortest valid write
+ABSTAIN_REWARD = 0.7       # correct abstention: cheap and right
+ABSTAIN_NEUTRAL = 0.3      # unlabeled abstention
+
+
+def _num(x: Any, name: str) -> float:
+    if isinstance(x, bool) or not isinstance(x, (int, float)):
+        raise ValueError(f"{name} must be a number, got {x!r}")
+    v = float(x)
+    if not math.isfinite(v):
+        raise ValueError(f"{name} must be finite, got {x!r}")
+    return v
+
+
+def admit_rollout(row: Mapping[str, Any], i: int) -> dict[str, Any]:
+    if not isinstance(row.get("contract_valid"), bool):
+        raise ValueError(f"rollout {i}: missing bool 'contract_valid'")
+    if not isinstance(row.get("abstained"), bool):
+        raise ValueError(f"rollout {i}: missing bool 'abstained'")
+    n_tokens = _num(row.get("n_tokens"), f"rollout {i}: n_tokens")
+    if n_tokens < 0:
+        raise ValueError(f"rollout {i}: n_tokens must be >= 0")
+    gold = row.get("gold_abstain")
+    if gold is not None and not isinstance(gold, bool):
+        raise ValueError(f"rollout {i}: 'gold_abstain' must be bool or absent")
+    return {
+        "contract_valid": row["contract_valid"],
+        "abstained": row["abstained"],
+        "n_tokens": n_tokens,
+        "gold_abstain": gold,
+        "judge_score": _num(row.get("judge_score", 0.0), f"rollout {i}: judge_score"),
+    }
+
+
+def efficiency_rewards(rows: Sequence[Mapping[str, Any]]) -> list[float]:
+    """Rewards for one admitted group (length factor is group-relative)."""
+    shortest = min(
+        (r["n_tokens"] for r in rows if not r["abstained"] and r["contract_valid"]),
+        default=None,
+    )
+    rewards: list[float] = []
+    for r in rows:
+        if r["abstained"]:
+            if r["gold_abstain"] is None:
+                rewards.append(ABSTAIN_NEUTRAL)
+            else:
+                rewards.append(ABSTAIN_REWARD if r["gold_abstain"] else 0.0)
+            continue
+        if not r["contract_valid"]:
+            rewards.append(0.0)
+            continue
+        rel = (r["n_tokens"] - shortest) / (shortest + _EPS) if shortest else 0.0
+        rewards.append(r["judge_score"] / (1.0 + LENGTH_COEF * rel))
+    return rewards
+
+
+def group_advantages(rewards: Sequence[float]) -> list[float]:
+    n = len(rewards)
+    if n == 0:
+        return []
+    mean = sum(rewards) / n
+    std = math.sqrt(sum((r - mean) ** 2 for r in rewards) / n)
+    return [(r - mean) / (std + _EPS) for r in rewards]
+
+
+def shape_groups(
+    groups: Iterable[Sequence[Mapping[str, Any]]],
+) -> list[list[dict[str, float]]]:
+    out: list[list[dict[str, float]]] = []
+    for g, group in enumerate(groups):
+        rows = [admit_rollout(r, f"{g}.{i}") for i, r in enumerate(group)]
+        rewards = efficiency_rewards(rows)
+        out.append(
+            [{"advantage": a, "reward": r} for a, r in zip(group_advantages(rewards), rewards)]
+        )
+    return out
+
+
+def _selftest() -> None:
+    groups = [
+        [  # equal judge scores: the shorter valid write wins
+            {"contract_valid": True, "abstained": False, "judge_score": 0.9, "n_tokens": 20},
+            {"contract_valid": True, "abstained": False, "judge_score": 0.9, "n_tokens": 60},
+            {"contract_valid": True, "abstained": True, "gold_abstain": False,
+             "judge_score": 0.0, "n_tokens": 15},
+        ],
+    ]
+    shaped = shape_groups(groups)
+    advs = [r["advantage"] for r in shaped[0]]
+    assert advs[0] > advs[1], "shorter valid write must beat longer at equal quality"
+    assert advs[1] > advs[2], "any valid write beats wrong abstention"
+    print("selftest ok")
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--in", dest="inp", help="groups JSONL: {group: [rollouts]}")
+    ap.add_argument("--out", dest="out", help="shaped advantages JSONL")
+    ap.add_argument("--selftest", action="store_true")
+    args = ap.parse_args(argv)
+    if args.selftest:
+        _selftest()
+        return 0
+    if not args.inp or not args.out:
+        ap.error("--in and --out are required")
+    with open(args.inp, encoding="utf-8") as fh:
+        groups = [json.loads(line)["group"] for line in fh if line.strip()]
+    shaped = shape_groups(groups)
+    with open(args.out, "w", encoding="utf-8") as fh:
+        for advs in shaped:
+            fh.write(json.dumps({"schema": SCHEMA, "group": advs}) + "\n")
+    print(json.dumps({"schema": SCHEMA, "groups": len(shaped)}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

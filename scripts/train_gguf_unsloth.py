@@ -23,11 +23,14 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import glob
+import re
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from gguf_delta_graft import BadInput, check_cache, hf_snapshots, load_release
 from prepare_corpus import row_to_messages
 from train_qlora import load_rows, log
 
@@ -82,6 +85,43 @@ def encode_rows(rows: list[dict], tokenizer, max_len: int) -> list[dict]:
     return out
 
 
+def cached_shards(model: str, gguf_file: str) -> list[Path]:
+    """The shards of `gguf_file` on this disk: in the local dir `model`, or in
+    the hub cache at the revision it last resolved `main` to."""
+    root = Path(model)
+    if not root.is_dir():
+        snapshots = hf_snapshots(model)
+        ref = snapshots.parent / "refs" / "main"
+        if not ref.is_file():
+            return []
+        root = snapshots / ref.read_text().strip()
+    first = root / gguf_file
+    split = re.fullmatch(r"(.+-)\d{5}(-of-\d{5}\.gguf)", first.name)
+    if not split:
+        return [first] if first.is_file() else []
+    return sorted(first.parent.glob(
+        glob.escape(split[1]) + "[0-9]" * 5 + glob.escape(split[2])))
+
+
+def cache_is_current(model: str, gguf_file: str) -> bool:
+    """False when a cached shard is not the file published on 2026-12-07 or
+    unchanged by it (WB #338). Hashes every shard; uses no network."""
+    release = load_release()
+    known = Path(gguf_file).name in {Path(f["path"]).name
+                                     for f in release["files"]}
+    if not known or not (Path(model).is_dir() or model == release["repo"]):
+        log(f"cache check: {model} {gguf_file} is not in the table of "
+            f"{release['repo']}; not checked")
+        return True
+    shards = cached_shards(model, gguf_file)
+    if not shards:
+        log("cache check: no shard on this disk yet")
+        return True
+    log(f"cache check: hashing {len(shards)} shards, "
+        f"{sum(p.stat().st_size for p in shards)} bytes")
+    return check_cache(shards, release=release, log=log)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="unsloth/Qwen4-35B-A3B-GGUF",
@@ -103,6 +143,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--lora-r", type=int, default=None)
     ap.add_argument("--lora-alpha", type=int, default=None)
     ap.add_argument("--seed", type=int, default=10815)
+    ap.add_argument("--skip-cache-check", action="store_true",
+                    help="train without comparing the cached GGUF with the "
+                         "published one (docs/wb338-gguf-delta-graft.md)")
     args = ap.parse_args(argv)
     targets, lora_r, lora_alpha = resolve_lora(args.lora_mode, args.lora_r, args.lora_alpha)
 
@@ -110,6 +153,16 @@ def main(argv: list[str] | None = None) -> int:
     if not rows:
         log("empty corpus; aborting before the model download")
         return 1
+    if not args.skip_cache_check:
+        try:
+            current = cache_is_current(args.model, args.gguf_file)
+        except (BadInput, OSError) as e:
+            log(f"cache check failed: {e}")
+            return 1
+        if not current:
+            log("the cached GGUF is not the published one; aborting before "
+                "the load (docs/wb338-gguf-delta-graft.md)")
+            return 1
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     log(f"run dir {out}")

@@ -1,13 +1,14 @@
 """The GGUF delta graft and the cache check (WB #338), on synthetic GGUF files of a few hundred kilobytes.
 
 Every file here is written by the test with GGUFWriter: a model with 41 block names' worth of tensor names but only
-a handful of tensors, in float32, float16 and a block-quantized type. No model is downloaded and nothing leaves the
-temporary directory. `CHUNK` is cut to 4 KiB so that tensors and the gaps between them cross many read boundaries.
+a handful of tensors, in float32, float16 and a block-quantized type. No model is downloaded: the "hub" of the
+fetch-patch tests is a loopback server. Nothing leaves the temporary directory. `CHUNK` is cut to 4 KiB so that tensors and the gaps between them cross many read boundaries.
 """
 from __future__ import annotations
 
 import fcntl
 import hashlib
+import http.server
 import json
 import os
 import signal
@@ -15,6 +16,7 @@ import struct
 import subprocess
 import sys
 import textwrap
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -838,3 +840,256 @@ def test_the_commands_end_to_end_with_their_exit_codes(tmp_path, capsys):
     assert g.main(["check"]) == 2
     assert g.main(["check", str(tmp_path / "cache"), "--cutoff", "soon"]) == 2
     assert g.main(["check", "--repo", "unsloth/Qwen4-35B-A3B-GGUF", "--hf-cache", str(tmp_path / "hub")]) == 2
+
+
+# ---- fetch-patch: the changed tensors alone, by byte range ----------------------------------------------------------
+REPO, REVISION = "org/Tiny-GGUF", "b" * 40
+
+
+class _Hub(http.server.BaseHTTPRequestHandler):
+    """Serves one file the way the hub does: `resolve` redirects, and the second address answers byte ranges."""
+
+    def do_GET(self):  # noqa: N802  (the name http.server calls)
+        s = self.server
+        s.seen.append((self.path, self.headers.get("Range"), dict(self.headers)))
+        if self.path == f"/{REPO}/resolve/{REVISION}/Q4/model.gguf":
+            self.send_response(302)
+            self.send_header("Location", "/cdn/blob")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if self.path != "/cdn/blob" or s.status:
+            self.send_error(s.status or 404)
+            return
+        first, last = map(int, self.headers["Range"].removeprefix("bytes=").split("-"))
+        body = s.data if s.ignore_range else s.data[first:last + 1]
+        self.send_response(200 if s.ignore_range else 206)
+        if not s.ignore_range:
+            self.send_header("Content-Range", f"bytes {first}-{last}/{len(s.data)}")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if s.drops:
+            s.drops -= 1
+            body = body[:s.drop_after]
+        self.wfile.write(body)
+        s.sent += len(body)
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def hub(files, monkeypatch):
+    """`files`, with the published file behind a loopback server and a release table that names it."""
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Hub)
+    server.data, server.seen, server.sent = files["new"].read_bytes(), [], 0
+    server.drops, server.drop_after, server.ignore_range, server.status = 0, 0, False, None
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+    monkeypatch.setattr(g, "HUB", f"http://127.0.0.1:{server.server_port}")
+    monkeypatch.setattr(g, "RETRY_WAIT", 0)
+    other = write_model(files["tmp"] / "upstream" / "other.gguf", title="a shard the update left alone")
+    server.other = other
+    server.table = files["tmp"] / "release.json"
+    server.release = release_table(server.table, {"Q4/model.gguf": (files["old"], files["new"]), "Q4/other.gguf": (other, other)})
+    server.out = files["tmp"] / "patches" / "fetched.gguf"
+    yield server
+    server.shutdown()
+    server.server_close()
+
+
+def release_table(path: Path, pairs: dict[str, tuple[Path, Path]]) -> dict:
+    path.write_text(json.dumps({
+        "schema": g.RELEASE_SCHEMA, "repo": REPO, "old_revision": "a" * 40, "new_revision": REVISION, "select": ["blk.40.*"],
+        "files": [{"path": name, "size": new.stat().st_size, "old_sha256": sha(old), "new_sha256": sha(new)}
+                  for name, (old, new) in pairs.items()]}))
+    return g.load_release(path)
+
+
+def no_patch(hub) -> bool:
+    return not hub.out.exists() and not Path(f"{hub.out}.json").exists() and litter(hub.out.parent) == []
+
+
+@pytest.mark.parametrize("gap", [64 << 10, 0])  # one request for the block, or one for each tensor
+def test_a_fetched_patch_is_the_one_made_from_both_files_for_the_price_of_its_tensors(files, hub, monkeypatch, gap):
+    monkeypatch.setattr(g, "MERGE_GAP", gap)
+    monkeypatch.setenv("HF_TOKEN", "hf_not_to_be_sent")
+    manifest = g.fetch_patch(files["old"], hub.out, hub.release, log=lambda _: None)
+    assert manifest["tensors"] == files["manifest"]["tensors"]
+    for side in ("base", "result"):
+        assert manifest[side]["sha256"] == files["manifest"][side]["sha256"]
+    changed = sum(t["n_bytes"] for t in manifest["tensors"])
+    assert changed <= hub.sent < changed + 32 * len(BLK40)  # the tensors and at most their padding
+    assert not any("Authorization" in headers for _, _, headers in hub.seen)
+    assert files["old"].read_bytes() == files["old_bytes"] and litter(hub.out.parent) == []
+
+    g.graft(files["old"], hub.out, log=lambda _: None)
+    assert files["old"].read_bytes() == files["new"].read_bytes()
+
+
+def test_tensors_far_apart_are_fetched_without_what_lies_between(files, hub, monkeypatch):
+    monkeypatch.setattr(g, "MERGE_GAP", 32)
+    names = ["blk.0.attn_q.weight", "blk.40.ffn_up.weight", "output.weight"]
+    new = write_model(files["new"], {name: 1 for name in names})
+    hub.data = new.read_bytes()
+    release = release_table(hub.table, {"Q4/model.gguf": (files["old"], new)})
+    release["select"] = names
+    manifest = g.fetch_patch(files["old"], hub.out, release, log=lambda _: None)
+    assert hub.sent == sum(t["n_bytes"] for t in manifest["tensors"])
+    g.graft(files["old"], hub.out, log=lambda _: None)
+    assert files["old"].read_bytes() == new.read_bytes()
+
+
+def test_a_dropped_download_goes_on_where_it_stopped(files, hub):
+    hub.drops, hub.drop_after = g.TRIES + 3, 1000  # each try gets somewhere, so none of them is the last
+    g.fetch_patch(files["old"], hub.out, hub.release, log=lambda _: None)
+    starts = [int(r.removeprefix("bytes=").split("-")[0]) for path, r, _ in hub.seen if path == "/cdn/blob"]
+    assert [b - a for a, b in zip(starts, starts[1:])] == [1000] * (g.TRIES + 3)
+    g.graft(files["old"], hub.out, log=lambda _: None)
+    assert files["old"].read_bytes() == files["new"].read_bytes()
+
+
+@pytest.mark.parametrize("break_it, error, says, tries", [
+    (lambda s: vars(s).update(drops=99, drop_after=0), OSError, "closed early", g.TRIES),
+    (lambda s: vars(s).update(status=503), OSError, "503", g.TRIES),
+    (lambda s: vars(s).update(status=403), g.Refused, "403", 1),
+    (lambda s: vars(s).update(ignore_range=True), g.Refused, "answered 200", 1),
+    (lambda s: vars(s).update(data=s.data + b"\0"), g.Refused, "asked for", 1),
+])
+def test_a_download_that_cannot_be_had_leaves_nothing(files, hub, break_it, error, says, tries):
+    break_it(hub)
+    with pytest.raises(error, match=says):
+        g.fetch_patch(files["old"], hub.out, hub.release, log=lambda _: None)
+    assert sum(path == "/cdn/blob" for path, _, _ in hub.seen) == tries
+    assert no_patch(hub) and files["old"].read_bytes() == files["old_bytes"]
+
+
+def test_damage_on_the_way_and_a_change_outside_the_block_make_no_patch(files, hub):
+    good = hub.data
+    at = files["manifest"]["tensors"][1]["offset"] + 5
+    hub.data = good[:at] + bytes([good[at] ^ 1]) + good[at + 1:]
+    with pytest.raises(g.Refused, match="is not the published file"):
+        g.fetch_patch(files["old"], hub.out, hub.release, log=lambda _: None)
+    assert no_patch(hub)
+
+    for versions, title in (({"output.weight": 1}, "tiny-qwen4"), ({"blk.0.attn_q.weight": 1}, "tiny-qwen4"), ({}, "tiny-qwen5")):
+        new = write_model(files["new"], {**{name: 1 for name in BLK40}, **versions}, title=title)
+        hub.data = new.read_bytes()
+        with pytest.raises(g.Refused, match="changed more than blk.40"):
+            g.fetch_patch(files["old"], hub.out, release_table(hub.table, {"Q4/model.gguf": (files["old"], new)}), log=lambda _: None)
+        assert no_patch(hub)
+
+
+def test_nothing_is_downloaded_for_a_file_a_patch_cannot_help(files, hub, monkeypatch):
+    cache = files["old"].parent
+    data = bytearray(files["old_bytes"])
+    data[-1] ^= 1
+    files["old"].write_bytes(data)
+    with pytest.raises(g.Refused, match="from before the update"):
+        g.fetch_patch(files["old"], hub.out, hub.release)
+    files["old"].write_bytes(files["new"].read_bytes())
+    with pytest.raises(g.Refused, match="already the published file"):
+        g.fetch_patch(files["old"], hub.out, hub.release)
+    (cache / "other.gguf").write_bytes(hub.other.read_bytes())
+    with pytest.raises(g.Refused, match="did not change"):
+        g.fetch_patch(cache / "other.gguf", hub.out, hub.release)
+    (cache / "renamed.gguf").write_bytes(files["old_bytes"])
+    with pytest.raises(g.BadInput, match="not the name of a file"):
+        g.fetch_patch(cache / "renamed.gguf", hub.out, hub.release)
+    files["old"].write_bytes(files["old_bytes"])
+    monkeypatch.setattr(g, "_free_bytes", lambda _: g.SPACE_MARGIN)
+    with pytest.raises(g.Refused, match="bytes free"):
+        g.fetch_patch(files["old"], hub.out, hub.release)
+    assert hub.seen == [] and no_patch(hub)
+
+
+def test_a_patch_is_not_written_over_a_file_it_is_made_from(files, hub):
+    link = files["tmp"] / "patches" / "link.gguf"
+    os.link(files["old"], link)
+    for out in (files["old"], link):
+        with pytest.raises(g.BadInput, match="made from"):
+            g.make_patch(files["old"], files["new"], out)
+        with pytest.raises(g.BadInput, match="made from"):
+            g.fetch_patch(files["old"], out, hub.release)
+    with pytest.raises(g.BadInput, match="made from"):
+        g.make_patch(files["old"], files["new"], files["new"])
+    assert files["old"].read_bytes() == files["old_bytes"] and hub.seen == []
+
+
+# ---- check --release: every shard by its hash -----------------------------------------------------------------------
+def test_a_shard_the_update_left_alone_passes_by_its_hash_and_not_by_its_date(files, hub):
+    """The Qwen4 cache after a graft: shard 1 is new, shard 2 is right and was written before the cutoff."""
+    cache = files["old"].parent
+    shard2 = cache / "other.gguf"
+    shard2.write_bytes(hub.other.read_bytes())
+    os.utime(shard2, (BEFORE, BEFORE))
+    said = []
+    assert not g.check_cache([cache], release=hub.release, log=said.append)
+    assert [line.split()[0] for line in said] == ["STALE", "PASS"] and "did not change" in said[1]
+
+    g.graft(files["old"], files["patch"], log=lambda _: None)
+    assert g.check_cache([cache], release=hub.release, log=lambda _: None)
+    said.clear()
+    assert not g.check_cache([cache], manifest=files["manifest"], log=said.append)  # a manifest knows one file only
+    assert "--release" in said[1]
+
+    shard2.write_bytes(shard2.read_bytes()[:-1] + b"?")
+    said.clear()
+    assert not g.check_cache([cache], release=hub.release, log=said.append)
+    assert [line.split()[0] for line in said] == ["PASS", "UNKNOWN"]
+
+
+def test_a_release_table_is_not_mixed_with_weaker_evidence(files, hub):
+    for more in ({"manifest": files["manifest"]}, {"date_only": True}):
+        with pytest.raises(g.BadInput, match="settles every file"):
+            g.check_cache([files["new"]], release=hub.release, **more)
+
+
+def test_a_blob_linked_from_two_snapshots_is_hashed_once(files, hub, monkeypatch):
+    for name in ("one", "two"):
+        (files["tmp"] / "snapshots" / name).mkdir(parents=True)
+        (files["tmp"] / "snapshots" / name / "model.gguf").symlink_to(files["new"])
+    hashed = []
+    whole = g.hash_file
+    monkeypatch.setattr(g, "hash_file", lambda path: hashed.append(path) or whole(path))
+    assert g.check_cache([files["tmp"] / "snapshots"], release=hub.release, log=lambda _: None)
+    assert len(hashed) == 1
+
+
+def test_the_commands_fetch_graft_and_check(files, hub, capsys):
+    cache, table = str(files["old"].parent), ["--release-file", str(hub.table)]
+    assert g.main(["check", cache, *table]) == 1
+    assert g.main(["fetch-patch", "--target", str(files["old"]), "--out", str(hub.out), *table]) == 0
+    assert f"new sha256 {sha(files['new'])}" in capsys.readouterr().out
+    assert g.main(["graft", "--target", str(files["old"]), "--patch", str(hub.out)]) == 0
+    assert g.main(["check", cache, *table]) == 0
+    assert g.main(["fetch-patch", "--target", str(files["old"]), "--out", str(hub.out), *table]) == 1
+    assert g.main(["check", cache, *table, "--date-only"]) == 2
+    assert g.main(["check", cache, "--release"]) == 1  # the table in the repository does not know this file
+    assert "unsloth/Qwen4-35B-A3B-GGUF" in capsys.readouterr().out
+
+
+def test_the_table_in_the_repository_describes_the_update_of_7_december():
+    release = g.load_release()
+    files = {f["path"]: f for f in release["files"]}
+    changed = {path for path, f in files.items() if f["old_sha256"] != f["new_sha256"]}
+    shard = "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-0000{}-of-00002.gguf"
+    assert shard.format(1) in changed and shard.format(2) not in changed
+    assert files[shard.format(1)]["size"] + files[shard.format(2)]["size"] == 36_239_364_384
+    assert (len(files), len(changed)) == (51, 24)
+
+
+@pytest.mark.parametrize("change", [
+    {"schema": "x"}, {"repo": "nope"}, {"repo": "a/b/../c"}, {"new_revision": "main"}, {"select": []}, {"files": []},
+    {"files": [{"path": "a.gguf", "size": 1, "old_sha256": "0" * 64}]},
+    {"files": [{"path": p, "size": 1, "old_sha256": "0" * 64, "new_sha256": "1" * 64} for p in ("x/a.gguf", "y/a.gguf")]},
+])
+def test_a_damaged_release_table_is_bad_input(tmp_path, change):
+    path = tmp_path / "release.json"
+    path.write_text(json.dumps({**json.loads(g.DEFAULT_RELEASE.read_text()), **change}))
+    with pytest.raises(g.BadInput, match="not a release table"):
+        g.load_release(path)
+    path.write_text("{not json")
+    with pytest.raises(g.BadInput, match="not JSON"):
+        g.load_release(path)
+    with pytest.raises(g.BadInput):
+        g.load_release(tmp_path / "missing.json")

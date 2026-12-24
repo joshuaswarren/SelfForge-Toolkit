@@ -98,8 +98,8 @@ def _mutant(edit):
     """``block_plan`` with one field changed after the fact."""
     real = h.block_plan
 
-    def plan(p, tid_x, *, do_causal, window_size):
-        base = real(p, tid_x, do_causal=do_causal, window_size=window_size)
+    def plan(p, tid_x, *, do_causal, window_size, range64=False):
+        base = real(p, tid_x, do_causal=do_causal, window_size=window_size, range64=range64)
         return edit(base, p, window_size)
 
     return plan
@@ -127,11 +127,12 @@ MUTANTS = {
 }
 
 
+@pytest.mark.parametrize("range64", [False, True])
 @pytest.mark.parametrize("name", sorted(MUTANTS))
-def test_sweep_catches_a_planted_boundary_error(name, monkeypatch):
+def test_sweep_catches_a_planted_boundary_error(name, range64, monkeypatch):
     """The comparison is not vacuous: each off-by-one block edge is caught."""
     monkeypatch.setattr(h, "block_plan", _mutant(MUTANTS[name]))
-    rep = h.sweep(h.grid(7, [(4, 2)]))
+    rep = h.sweep(h.grid(7, [(4, 2)], range64=range64))
     assert rep.mismatches_in_domain > 0
     assert not rep.ok
 
@@ -173,6 +174,20 @@ def test_fused_refusal_mirrors_the_length_tests():
     assert h.fused_refusal(64, 64, has_arr_mask=True, output_logsumexp=True) == (
         "the backward pass does not support an array mask")
     assert h.fused_refusal(64, 64, do_causal=True, output_logsumexp=True) is None
+
+
+def test_main_refuses_a_windowed_backward_on_nax_gpus_only():
+    """ml-explore/mlx#5214. The M1 Ultra gets the fused backward, the M5 Max does not."""
+    nyi = "the backward pass with a window or an array mask is NYI on NAX GPUs"
+    training = dict(output_logsumexp=True, revision="main")
+    for call in (dict(window_size=1024, do_causal=True), dict(window_size=16), dict(has_arr_mask=True)):
+        assert h.fused_refusal(4096, 4096, **call, **training, nax=True) == nyi
+        assert h.fused_refusal(4096, 4096, **call, **training, nax=False) is None
+        assert h.fused_refusal(4096, 4096, **call, revision="main") is None  # inference is fused on both
+    assert h.fused_refusal(4096, 4096, do_causal=True, **training) is None
+    assert h.fused_refusal(8, 64, **training) == "the vector attention kernel does not produce a logsumexp"
+    with pytest.raises(ValueError, match="unknown revision"):
+        h.fused_refusal(64, 64, revision="v0.1")
 
 
 def test_hybrid_swa_layers_train_on_the_unfused_path():
@@ -217,6 +232,66 @@ def test_window_near_int_max_wraps_the_key_range_without_a_causal_mask():
     assert h.check_case(h.Case(64, 64, 64, 32, False, h.INT_MAX - 64 - 32 + 3)) is not None
 
 
+def test_main_takes_every_window_an_int_holds():
+    """ml-explore/mlx#5182: the lengths and windows that wrap above are right on ``main``."""
+    for less in (0, 1, 64, 93, 94, 95):
+        for causal in (False, True):
+            for lengths in ((64, 64), (9, 130), (65, 97)):
+                case = h.Case(*lengths, 64, 32, causal, h.INT_MAX - less, range64=True)
+                assert h.check_case(case) is None and h.wasted_blocks(case) == 0, case
+    # A window that did not overflow reads the same key blocks on both.
+    for case in h.edge_cases("nax"):
+        p = h.host_params(case.qL, case.kL, case.bq, case.bk)
+        for tid_x in range(p.NQ):
+            old, new = (h.block_plan(p, tid_x, do_causal=case.do_causal, window_size=case.window_size, range64=wide)
+                        for wide in (False, True))
+            assert (old.kb_start, old.kb_lim, old.kb_win_lo) == (new.kb_start, new.kb_lim, new.kb_win_lo)
+            assert min(old.kb_win_hi, p.NK) == min(new.kb_win_hi, p.NK)
+
+
+def test_main_still_needs_the_length_test_of_the_host():
+    """#5182 did not touch ``q_min``: finding 2 of the audit holds on ``main``."""
+    assert h.check_case(h.Case(3, 1, 4, 2, False, 2, range64=True)).extra == [0]
+    assert h.fused_refusal(64, 32, window_size=4, revision="main") == "full attention with a window needs qL <= kL"
+
+
+def test_a_widened_key_length_shows_no_row_past_the_end():
+    """The NAX host rounds ``kL`` up for causal calls on slices of a longer cache (head dim 256 and 512)."""
+    for bq, bk in ((4, 2), (4, 4), (2, 4), (8, 4)):
+        for kL in range(1, 14):
+            for qL in range(1, kL + 1):
+                for window in (-1, *range(1, kL + 2)):
+                    p = h.host_params(qL, kL, bq, bk, widen=True)
+                    assert p.align_K and p.qL_off == kL - qL
+                    for range64 in (False, True):
+                        got = h.kernel_visible(p, do_causal=True, window_size=window, range64=range64)
+                        assert got == h.reference_visible(qL, kL, do_causal=True, window_size=window)
+
+
+# --- the backward on main -----------------------------------------------------
+
+
+def test_the_backward_skips_only_tiles_without_a_visible_key():
+    report = h.sweep(h.grid(12, [(4, 2), (4, 4), (2, 4), (8, 2)], element_masks=("per_flag",)), backward=True)
+    assert report.ok and report.in_domain > 5000 and report.wasted_blocks_in_domain == 0
+
+
+@pytest.mark.parametrize("off", [1, -1])
+def test_the_backward_sweep_catches_a_tile_edge_that_is_one_off(monkeypatch, off):
+    real = h.vjp_tile_skipped
+
+    def shifted(*args, do_causal, window_size):
+        return real(*args, do_causal=do_causal, window_size=window_size + off if window_size > 1 else window_size)
+
+    monkeypatch.setattr(h, "vjp_tile_skipped", shifted)
+    report = h.sweep(h.grid(9, [(4, 2)], element_masks=("per_flag",)), backward=True)
+    # A skip that comes too late only runs tiles for nothing. One that comes too early loses keys.
+    if off > 0:
+        assert report.ok and report.wasted_blocks_in_domain > 0
+    else:
+        assert report.mismatches_in_domain > 0
+
+
 def test_a_window_as_long_as_the_sequences_hides_nothing():
     """So the host could drop it (``window_size = -1``) before picking a kernel."""
     for qL in range(1, 9):
@@ -246,11 +321,11 @@ def test_split_kernel_skips_only_blocks_left_of_every_diagonal():
 # --- header anchors -----------------------------------------------------------
 
 
-def _synthetic_header(kernel, *, edit=None):
+def _synthetic_header(kernel, *, edit=None, revision="v0.33.0"):
     """A file holding each anchor the expected number of times, in a layout
     unlike the original (comments, indentation, joined lines)."""
     parts = ["// Copyright header\n#pragma once\n"]
-    for name, (snippet, count) in h.ANCHORS[kernel].items():
+    for name, (snippet, count) in h.anchors(kernel, revision).items():
         for i in range(count):
             body = snippet
             if edit and edit[0] == name and i == 0:
@@ -266,8 +341,20 @@ def _synthetic_header(kernel, *, edit=None):
 @pytest.mark.parametrize("kernel", sorted(h.ANCHORS))
 def test_verify_header_ignores_layout_and_comments(kernel):
     rep = h.verify_header(_synthetic_header(kernel), kernel)
-    assert rep.ok and rep.problems == []
+    assert rep.ok and rep.problems == [] and rep.revision == "v0.33.0"
     assert not rep.audited_revision  # same statements, but not the audited bytes
+    rep = h.verify_header(_synthetic_header(kernel, revision="main"), kernel)
+    assert rep.ok and rep.revision == "main"
+
+
+def test_verify_header_reports_drift_from_the_closest_revision():
+    kernel = "steel_attention_nax.h"
+    edit = ("key range", "int64_t(q_min) + window_size", "int64_t(q_min) + window_size - 1")
+    rep = h.verify_header(_synthetic_header(kernel, edit=edit, revision="main"), kernel)
+    assert rep.revision == "main" and rep.problems == ["key range: expected 2 occurrence(s), found 1"]
+    # One of the two kernels with the old range: no revision has that.
+    half = _synthetic_header(kernel, edit=("key range", h._RANGE64, h._RANGE), revision="main")
+    assert not h.verify_header(half, kernel).ok
 
 
 @pytest.mark.parametrize(
@@ -300,6 +387,10 @@ def test_verify_header_reports_missing_and_extra_copies():
 
 def test_anchor_tables_cover_the_audited_files():
     assert set(h.ANCHORS) == set(h.AUDITED_SHA256)
+    assert all(set(shas) == set(h.REVISIONS) for shas in h.AUDITED_SHA256.values())
+    # Each replacement in _RANGE64 took: the 32-bit forms are gone.
+    assert "auto common" not in h._RANGE64 and "int k_max" not in h._RANGE64
+    assert "int64_t k_max" in h._RANGE64 and "int64_t common_k_max" in h._RANGE64
     # The two kernels of steel_attention_nax.h share the range arithmetic.
     assert h.ANCHORS["steel_attention_nax.h"]["key range"][1] == 2
     assert h.ANCHORS["steel_attention.h"]["key range"][1] == 1
@@ -370,7 +461,7 @@ def test_cli_sweep_and_header_report(tmp_path, capsys):
     out = json.loads(capsys.readouterr().out)
     assert rc == 0
     assert out["mlx_version"] == "0.33.0"
-    assert [s["ok"] for s in out["sweeps"]] == [True, True]
+    assert [s["ok"] for s in out["sweeps"]] == [True] * 6
     assert all(s["mismatches_in_domain"] == 0 and s["in_domain"] > 0 for s in out["sweeps"])
     assert out["headers"][0]["ok"] and not out["headers"][0]["audited_revision"]
     assert out["coverage"][0]["backend"] == "nax"

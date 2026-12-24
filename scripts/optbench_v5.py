@@ -1620,10 +1620,13 @@ def make_inputs_v5(
     seed: int = 0,
 ) -> list[Any]:
     """Generate valid typed inputs for any OptBench-v5 task across distributions."""
+    chosen_shapes = task.shapes if shapes_override is None else shapes_override
+    if len(chosen_shapes) != len(task.inputs):
+        raise ValueError("OptBench inputs need exactly one shape per input")
+    shapes = tuple(tuple(int(d) for d in s) for s in chosen_shapes)
     import torch
 
     gen = torch.Generator(device="cpu").manual_seed(seed)
-    shapes = tuple(tuple(int(d) for d in s) for s in (shapes_override or task.shapes))
     meta = task.input_meta or {}
     tensors: list[torch.Tensor] = []
 

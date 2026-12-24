@@ -13,14 +13,14 @@ Input JSONL (one segment per line):
      "memories": [{                           # teacher labels; [] = abstain
         "category": "...", "content": "...",
         "entityRef": "...", "confidence": 0.0,
-        "quote": "<verbatim span of current_turn>"}]}
+        "quote": "<verbatim span of current_turn, tags as the prompt shows them>"}]}
 
 Validation rules (mirror remnic `grounded-write-contract.ts` and
-`grounded-write-prompt.ts` at remnic #4097 `6922e875e`):
+`grounded-write-prompt.ts` at remnic #4097 `55bc84384`):
 
   * exactly the five contract fields — missing or extra keys reject the pair
-  * `quote` must be a verbatim contiguous span of `current_turn`, as it was
-    said or as the prompt shows it (see the tags below)
+  * `quote` must be a verbatim contiguous span of `current_turn` as the prompt
+    shows it (see the tags below): the writer never sees another text
   * `quote` must carry evidence: 3 or more characters that are no whitespace,
     one of them a letter or a digit of any script (remnic
     `quoteCarriesEvidence`). A space or one letter is a span of almost every
@@ -128,7 +128,7 @@ def validate_memory(raw: Any, current_turn: str) -> list[str]:
             f"quote exceeds the structured-attributes limit of {MAX_QUOTE_CHARS} chars "
             f"— it would be dropped by the sealed envelope"
         )
-    elif quote not in current_turn and quote not in neutralize_fences(current_turn):
+    elif quote not in neutralize_fences(current_turn):
         reasons.append("quote is not a verbatim span of the current turn")
     return reasons
 

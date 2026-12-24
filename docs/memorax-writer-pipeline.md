@@ -17,15 +17,16 @@ out-of-range confidences reject the pair. `memories: []` segments teach
 abstention.
 
 The builder copies more rules of the contract as it stands at remnic
-#4097 `6922e875e`. A quote must carry evidence: 3 or more characters that are
+#4097 `55bc84384`. A quote must carry evidence: 3 or more characters that are
 no whitespace, one of them a letter or a digit of any script; a space or one
 letter is a span of almost every turn. A quote has at most 1024 characters,
-because remnic's envelope drops a longer one. It may be copied from the turn
-as it was said or as the prompt shows it. A `<CURRENT_TURN>` or
+because remnic's envelope drops a longer one. A `<CURRENT_TURN>` or
 `<PRIOR_TURNS>` tag inside a turn is shown as `[CURRENT_TURN]` or
-`[PRIOR_TURNS]`, as remnic renders the prompt at inference. The completion
-carries `content` and `entityRef` trimmed, as the remnic parser returns them.
-A segment whose `id` an earlier segment has is rejected.
+`[PRIOR_TURNS]`, as remnic renders the prompt at inference, and a quote has to
+be a span of the turn in that form: a teacher quote with the tag itself is
+rejected. The completion carries `content` and `entityRef` trimmed, as the
+remnic parser returns them. A segment whose `id` an earlier segment has is
+rejected.
 
 ```sh
 python3 scripts/memorax_writer_sft.py \

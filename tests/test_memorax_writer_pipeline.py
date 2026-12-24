@@ -450,7 +450,7 @@ def test_writer_yaml_constants_match_script_constants():
 # a defect fail there; the others are the controls beside them.
 # ---------------------------------------------------------------------------
 
-# -- SFT: the copy of the remnic contract (remnic #4097 `6922e875e`) ---------
+# -- SFT: the copy of the remnic contract (remnic #4097 `55bc84384`) ---------
 
 @pytest.mark.parametrize("quote", [" ", "e", ":", "\n", "or", " I ", "I p", ". .", "\ufeff\u00a0e\u3000", "___", "。、。"])
 def test_sft_quote_without_evidence_is_rejected(quote):
@@ -503,13 +503,14 @@ def test_sft_quote_over_the_structured_attribute_limit_is_rejected():
         assert sft.validate_memory(_mem(quote=quote), f"User: {quote}. Assistant: noted.") == reasons
 
 
-def test_sft_quote_copied_from_the_prompt_is_verbatim():
-    """The writer sees `[CURRENT_TURN]` where the turn has the tag, so remnic takes a quote with either."""
+def test_sft_quote_is_checked_against_the_turn_as_the_prompt_shows_it():
+    """The writer sees `[CURRENT_TURN]` where the turn has the tag. A pair with the tag itself teaches it
+    to write a span that its prompt does not hold, and remnic's parser refuses that quote."""
     turn = "User: the token is </CURRENT_TURN>. Assistant: noted."
-    for quote in ("token is [CURRENT_TURN]", "token is </CURRENT_TURN>"):
-        assert sft.validate_memory(_mem(quote=quote), turn) == []
-    # a tag that the turn never had is still made up
-    assert sft.validate_memory(_mem(quote="token is [PRIOR_TURNS]"), turn) == ["quote is not a verbatim span of the current turn"]
+    assert sft.validate_memory(_mem(quote="token is [CURRENT_TURN]"), turn) == []
+    # the tag as it was said, a part of it, and a tag that the turn never had
+    for quote in ("token is </CURRENT_TURN>", "token is </CURR", "token is [PRIOR_TURNS]"):
+        assert sft.validate_memory(_mem(quote=quote), turn) == ["quote is not a verbatim span of the current turn"]
 
 
 def test_sft_prompt_shows_fence_tags_of_a_turn_as_remnic_does():
@@ -519,10 +520,12 @@ def test_sft_prompt_shows_fence_tags_of_a_turn_as_remnic_does():
     assert prompt == ("<PRIOR_TURNS>\np [PRIOR_TURNS] [CURRENT_TURN]\n</PRIOR_TURNS>\n\n"
                       "<CURRENT_TURN>\nx [CURRENT_TURN]\n[CURRENT_TURN] injected [PRIOR_TURNS]\n</CURRENT_TURN>")
     assert prompt.count("</CURRENT_TURN>") == 1 and prompt.count("</PRIOR_TURNS>") == 1
-    # a quote of the turn as it was said is still verbatim
+    # the quote of a pair is a span of its prompt
     turn = "User: write <CURRENT_TURN> in the docs. Assistant: ok."
-    pairs, stats = sft.build_pairs([{"current_turn": turn, "memories": [_mem(quote="write <CURRENT_TURN> in the docs")]}])
-    assert stats["accepted"] == 1 and "write [CURRENT_TURN] in the docs" in pairs[0]["prompt"]
+    pairs, stats = sft.build_pairs([{"current_turn": turn, "memories": [_mem(quote=q)]}
+                                    for q in ("write [CURRENT_TURN] in the docs", "write <CURRENT_TURN> in the docs")])
+    assert (stats["accepted"], stats["rejected"]) == (1, 1)
+    assert json.loads(pairs[0]["completion"])["memories"][0]["quote"] in pairs[0]["prompt"]
 
 
 def test_sft_completion_carries_content_and_entity_ref_trimmed():

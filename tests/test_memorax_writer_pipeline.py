@@ -59,6 +59,15 @@ def test_sft_rejects_ungrounded_and_noncontract_writes():
     assert bad_quotes[1]["rejected"] == 1 and extra_fields[1]["rejected"] == 1
 
 
+def test_sft_rejects_oversized_integer_confidence_without_aborting_the_batch():
+    pairs, stats = sft.build_pairs([
+        {"id": "too-large", "current_turn": TURN, "memories": [_mem(confidence=10**400)]},
+        {"id": "valid", "current_turn": TURN, "memories": [_mem()]},
+    ])
+    assert stats["reject_reasons"]["too-large"] == ["confidence must be a finite number in [0, 1]"]
+    assert [row["id"] for row in pairs] == ["valid"]
+
+
 def test_sft_rejects_prior_turn_quote():
     prior = "I like dark mode (from last week)"
     pairs, stats = sft.build_pairs([

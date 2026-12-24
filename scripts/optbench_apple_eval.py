@@ -225,10 +225,7 @@ def chat_with_usage(
     with urllib.request.urlopen(req, timeout=1800) as r:
         payload = json.loads(r.read())
     gen_s = time.monotonic() - t0
-    msg = payload["choices"][0]["message"]
-    content = msg.get("content") or ""
-    reasoning = msg.get("reasoning_content") or ""
-    text = content or reasoning
+    text, reasoning = ta.completion_text(payload)
     prompt_text = "\n".join(str(m.get("content") or "") for m in messages)
     sample = ta.extract_usage_tokens(
         payload, text=text, prompt_text=prompt_text, reasoning_text=reasoning)

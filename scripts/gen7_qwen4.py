@@ -1,9 +1,11 @@
 """Gen-7 Qwen4 harness adapters (workbook #125, #331)."""
 from __future__ import annotations
 
+import json
 import math
 import random
 import re
+from pathlib import Path
 
 import torch
 
@@ -105,23 +107,81 @@ def targets(config: dict) -> tuple[str, ...]:
                  for i, kind in enumerate(layers) if kind in full for p in "qkvo")
 
 
-def attach(model, cfg: dict):
-    """Attach only to exact module paths. PEFT list targets would also match suffixes."""
-    from peft import LoraConfig, get_peft_model
-
+def _adapted(model, cfg: dict) -> dict:
+    """The modules that get a LoRA, by exact path, after every check that leaves the model alone."""
     validate(cfg)
     paths = targets(model.config.to_dict())
     qsa_geometry(model.config.to_dict())  # refuse a shape the deterministic backward cannot serve
-    for path in paths:
-        model.get_submodule(path)
+    return {path: model.get_submodule(path) for path in paths}
+
+
+def _lora_config(cfg: dict, paths):
+    """Exact module paths: PEFT list targets would also match suffixes."""
+    from peft import LoraConfig
+
+    return LoraConfig(r=cfg["rank"], lora_alpha=cfg["alpha"], bias="none", lora_dropout=0, task_type="CAUSAL_LM",
+                      target_modules="|".join(map(re.escape, paths)))
+
+
+def attach(model, cfg: dict):
+    """A fresh policy. ``load`` goes on from a saved one."""
+    from peft import get_peft_model
+
+    paths = _adapted(model, cfg)
     model.requires_grad_(False)
-    policy = get_peft_model(model, LoraConfig(
-        r=cfg["rank"], lora_alpha=cfg["alpha"], bias="none", lora_dropout=0, task_type="CAUSAL_LM",
-        target_modules="|".join(map(re.escape, paths)),
-    ))
+    policy = get_peft_model(model, _lora_config(cfg, paths))
     expected = {f"base_model.model.{path}.lora_{side}.default.weight" for path in paths for side in "AB"}
     if {name for name, p in policy.named_parameters() if p.requires_grad} != expected:
         raise ValueError("unexpected Qwen4 trainable parameters; refusing to train")
+    return policy
+
+
+# Fields of adapter_config.json that do not change what the tensors compute. `load` checks the names itself.
+_NOT_COMPARED = {"target_modules", "base_model_name_or_path", "inference_mode", "revision", "task_type", "auto_mapping",
+                 "peft_version"}
+
+
+def load(model, cfg: dict, source: Path | str):
+    """The policy saved at ``source`` by ``save_pretrained``, ready to train. ``model`` is a fresh copy of the base.
+
+    ``PeftModel.from_pretrained`` only warns when a tensor is missing or named for another layout, and puts a
+    fresh adapter in its place. It takes a NaN and another alpha without a warning. This refuses all of
+    them before it touches the model. The optimizer's state is the caller's to save and load.
+    """
+    from safetensors.torch import load_file
+
+    source = Path(source)
+    modules = _adapted(model, cfg)
+    try:
+        saved = json.loads((source / "adapter_config.json").read_text())
+        state = load_file(str(source / "adapter_model.safetensors"))
+    except Exception as err:  # safetensors raises its own error types for a damaged file
+        raise ValueError(f"{source}: cannot read the adapter: {err}") from err
+    if not isinstance(saved, dict):
+        raise ValueError(f"{source}/adapter_config.json must be a JSON object")
+    want = _lora_config(cfg, modules).to_dict()
+    # A field this PEFT does not know may be left at an off value, and nothing else.
+    other = sorted(key for key in (saved.keys() | {"r", "lora_alpha"}) - _NOT_COMPARED
+                   if (saved.get(key) != want[key] if key in want else saved[key]))
+    if other:
+        raise ValueError(f"{source}: the adapter was saved with other settings: "
+                         + ", ".join(f"{key} {saved.get(key)!r}" for key in other))
+    shapes = {f"base_model.model.{path}.lora_{side}.weight": shape for path, module in modules.items()
+              for side, shape in (("A", (cfg["rank"], module.in_features)), ("B", (module.out_features, cfg["rank"])))}
+    if state.keys() != shapes.keys():
+        raise ValueError(f"{source}: the adapter is for other layers: missing {sorted(shapes.keys() - state.keys())[:2]}, "
+                         f"not expected {sorted(state.keys() - shapes.keys())[:2]}")
+    for name, shape in shapes.items():
+        tensor = state[name]
+        if tuple(tensor.shape) != shape or not tensor.is_floating_point():
+            raise ValueError(f"{source}: {name} is {tensor.dtype} {tuple(tensor.shape)}, expected floating point {shape}")
+        if not torch.isfinite(tensor.float()).all():  # in float32, which is what the policy trains in
+            raise ValueError(f"{source}: {name} is not finite")
+    policy = attach(model, cfg)
+    with torch.no_grad():
+        for name, parameter in policy.named_parameters():
+            if parameter.requires_grad:
+                parameter.copy_(state[name.replace(".default.", ".")])
     return policy
 
 

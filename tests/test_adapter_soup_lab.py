@@ -124,6 +124,15 @@ def test_dare_ties_is_deterministic_with_seed_and_preserves_anchor():
     assert i1["preserve_anchor"] is True
 
 
+def test_dare_ties_preserves_the_last_anchor_with_a_negative_index():
+    anchor = {"w": torch.arange(1.0, 9.0)}
+    other = {"w": torch.zeros_like(anchor["w"])}
+    merged, _ = lab.merge_dare_ties(
+        [other, anchor], [0.0, 1.0], anchor_idx=-1, drop_rate=0.5, density=1.0,
+    )
+    assert torch.equal(merged["w"], anchor["w"])
+
+
 def test_breadcrumbs_strips_both_noise_tail_and_outlier_spikes():
     sft = {"w": torch.zeros(100)}
     delta = torch.linspace(0.01, 1.0, 100)

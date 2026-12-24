@@ -54,12 +54,11 @@ class TaskTokenRecord:
 
 
 def _as_nonneg_int(val: Any) -> int | None:
-    if isinstance(val, bool) or val is None:
+    if isinstance(val, bool):
         return None
-    if isinstance(val, (int, float)):
-        n = int(val)
-        return n if n >= 0 else None
-    return None
+    if isinstance(val, float) and val.is_integer():
+        val = int(val)
+    return val if isinstance(val, int) and val >= 0 else None
 
 
 def _estimate_tokens(text: str) -> int:

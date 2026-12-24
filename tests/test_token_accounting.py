@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
 
 import bugfix_gauntlet as bg  # noqa: E402
 import eval_heldout as eh  # noqa: E402
@@ -45,6 +45,20 @@ def test_extract_usage_llama_timings_and_top_level_reasoning():
     assert s.reasoning_tokens == 40
     assert s.total_tokens == 310
     assert s.estimated is False
+
+
+@pytest.mark.parametrize("count,expected", [
+    (float("nan"), (12, 0, 12)), (float("inf"), (12, 0, 12)), (-0.5, (12, 0, 12)),
+    (4.5, (12, 0, 12)), (True, (12, 0, 12)), (0.5, (12, 0, 12)), (-1, (12, 0, 12)),
+    (0, (0, 0, 0)),
+])
+def test_extract_usage_ignores_invalid_counts_and_uses_timings(count, expected):
+    sample = ta.extract_usage_tokens({
+        "usage": {"prompt_tokens": count, "completion_tokens": 0.0, "total_tokens": count},
+        "timings": {"prompt_n": 12, "predicted_n": 7},
+    })
+    assert (sample.prompt_tokens, sample.completion_tokens, sample.total_tokens) == expected
+    assert sample.estimated is False
 
 
 def test_extract_usage_fallback_estimation_flagged():

@@ -159,13 +159,23 @@ def _iter_source_rows(path: Path) -> Iterable[Mapping[str, Any]]:
             return
         raise ValueError(f"{path}: no public_benchmark.jsonl or {PARQUET_GLOB}")
     if path.suffix == ".jsonl":
-        with path.open(encoding="utf-8") as f:
-            for n, line in enumerate(f, 1):
-                if line.strip():
-                    try:
-                        yield json.loads(line)
-                    except ValueError as exc:
-                        raise ValueError(f"{path}:{n}: {exc}") from exc
+        # Decode one physical line at a time so a bad byte cannot be reported
+        # against an unrelated line read into the text stream's buffer.
+        with path.open("rb") as f:
+            for n, raw in enumerate(f, 1):
+                try:
+                    line = raw.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise ValueError(f"{path}:{n}: invalid UTF-8: {exc.reason}") from exc
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except (ValueError, RecursionError) as exc:
+                    raise ValueError(f"{path}:{n}: not valid JSON: {exc}") from exc
+                if not isinstance(row, dict):
+                    raise ValueError(f"{path}:{n}: expected a JSON object")
+                yield row
         return
     if path.suffix == ".parquet":
         try:

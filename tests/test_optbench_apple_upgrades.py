@@ -14,6 +14,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import optbench_apple as v5  # noqa: E402
 import optbench_apple_compare as cmp  # noqa: E402
@@ -23,6 +25,25 @@ import token_accounting as ta  # noqa: E402
 
 TASKS = v5.load_tasks_apple()
 TASK = TASKS[0]
+
+
+@pytest.mark.parametrize(("bad", "reason"), [
+    (b"[]", "expected a JSON object"),
+    (b"\xff", "invalid UTF-8"),
+    (b"[1", "not valid JSON"),
+])
+def test_public_apple_jsonl_names_the_file_and_physical_line(tmp_path, bad, reason):
+    path = tmp_path / "public_benchmark.jsonl"
+    path.write_bytes(b"\n" + bad + b"\n")
+    with pytest.raises(ValueError, match=rf"public_benchmark\.jsonl:2: .*{reason}"):
+        ev.load_public_tasks(path)
+
+
+def test_public_apple_jsonl_accepts_a_pinned_row_after_a_blank_line(tmp_path):
+    path = tmp_path / "public_benchmark.jsonl"
+    path.write_text("\n" + json.dumps(TASK.to_public_row(), ensure_ascii=False) + "\n", encoding="utf-8")
+    assert ev.load_public_tasks(path) == [TASK]
+
 
 PASS = {"verdict": "pass", "reason": "ok", "speedup": 2.0,
         "max_abs_err": 0.0, "cand_median_s": 1.0, "ref_median_s": 2.0}

@@ -1732,30 +1732,48 @@ def parse_apple_reply(body: str, backend: str) -> tuple[str, str | None, str | N
     the non-Python block carrying its required marker (#version /
     metal_stdlib) and its twin is the Python block; an MLX/ane_mil kernel
     and twin are the first and second Python blocks. Fenced prose asides
-    (```text) are neither, whichever side of the kernel they arrive on."""
+    (```text) are neither, whichever side of the kernel they arrive on, and a
+    ```json fence is never taken as a kernel block."""
+    def _fields(data: dict) -> tuple[str | None, str | None]:
+        """(source, twin) of a parsed object; an empty or whitespace source is
+        absent, exactly like an empty twin — `isinstance(x, str)` alone would
+        accept "" and grade a blank kernel as an extraction success."""
+        source = data.get("source")
+        src = source.strip() if isinstance(source, str) and source.strip() else None
+        twin = data.get("python_twin")
+        twin_src = twin.strip() if isinstance(twin, str) and twin.strip() else None
+        return src, twin_src
+
+
     for text in reversed(re.findall(r"```json\s*(.*?)```", body, re.S)):
         try:
             data = json.loads(text)
         except ValueError:
             continue
-        if isinstance(data, dict) and isinstance(data.get("source"), str):
-            twin = data.get("python_twin")
-            twin_src = twin.strip() if isinstance(twin, str) and twin.strip() else None
-            return data["source"].strip(), twin_src, None
+        if isinstance(data, dict):
+            src, twin_src = _fields(data)
+            if src is not None:
+                return src, twin_src, None
     data = _unfenced_json_object(body)
-    if isinstance(data, dict) and isinstance(data.get("source"), str):
-        # a reply that skipped the fence: the same object, never the twin-free
-        # "whole reply used as source" fallback that left every twin empty
-        twin = data.get("python_twin")
-        twin_src = twin.strip() if isinstance(twin, str) and twin.strip() else None
-        return data["source"].strip(), twin_src, "unfenced json object"
+    if isinstance(data, dict):
+        src, twin_src = _fields(data)
+        if src is not None:
+            # a reply that skipped the fence: the same object, never the twin-free
+            # "whole reply used as source" fallback that left every twin empty
+            return src, twin_src, "unfenced json object"
     blocks = re.findall(r"```([a-zA-Z0-9_+-]*)[^\n]*\n(.*?)```", body, re.S)
     if not blocks:
         return body.strip(), None, "no fenced block; whole reply used as source"
 
     def _is_py(lang: str, code: str) -> bool:
-        return lang.lower() in ("python", "py") or (not lang and "def " in code)
+        lang = lang.lower()
+        return lang in ("python", "py") or (
+            lang not in ("text", "txt", "json", "md", "markdown")
+            and re.search(r"^\s*def \w+\s*\(", code, re.M) is not None)
 
+    # a json fence is metadata: it already had its chance above; as a block it
+    # would otherwise become a "source" of raw json
+    blocks = [(lang, code) for lang, code in blocks if lang.lower() != "json"]
     shader = backend in ("vulkan", "metal")
     mark = "#version" if backend == "vulkan" else "metal_stdlib" if shader else None
     py_blocks = [code for lang, code in blocks if _is_py(lang, code)]

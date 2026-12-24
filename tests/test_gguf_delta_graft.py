@@ -371,6 +371,40 @@ def test_graft_does_not_reap_a_live_input_with_a_staging_name(files, reserved_in
 
     assert target.read_bytes() == base_bytes and patch.read_bytes() == patch_bytes
     assert litter(target.parent) == [reserved.name]
+@pytest.mark.parametrize("dry_run", [False, True], ids=["graft", "dry-run"])
+@pytest.mark.parametrize("change", ["direct", "cache-link", "cache-blob"])
+def test_a_replacement_during_graft_is_not_clobbered(files, monkeypatch, dry_run, change):
+    target = files["old"]
+    symlink = change != "direct"
+    if symlink:
+        blob = target.with_name("cached-blob")
+        target.rename(blob)
+        target.symlink_to(blob.name)
+    other = write_model(target.with_name("other.gguf"), {"output.weight": 2})
+    other_bytes = other.read_bytes()
+    write_grafted = g._write_grafted
+
+    def replace_after_copy(*args, **kwargs):
+        hashes = write_grafted(*args, **kwargs)
+        if change == "cache-link":
+            target.unlink()
+            target.symlink_to(other.name)
+        elif change == "cache-blob":
+            os.replace(other, blob)
+        else:
+            os.replace(other, target)
+        return hashes
+
+    monkeypatch.setattr(g, "_write_grafted", replace_after_copy)
+    with pytest.raises(g.Refused, match="target changed while the graft was being prepared"):
+        g.graft(target, files["patch"], replace_symlink=symlink, dry_run=dry_run, log=lambda _: None)
+    assert target.is_symlink() == symlink and target.read_bytes() == other_bytes
+    assert litter(target.parent) == []
+    assert not Path(str(target) + g.RECEIPT_SUFFIX).exists()
+    if change == "cache-link":
+        assert blob.read_bytes() == files["old_bytes"]
+    elif change == "cache-blob":
+        assert target.readlink() == Path(blob.name)
 
 
 def test_a_file_the_patch_was_not_made_from_is_refused_before_anything_is_written(files):

@@ -50,11 +50,15 @@ class LayerStats:
         _check_masks((response, ending))
         if bool((ending & ~response).any()):
             raise ValueError("every ending position must be a response position")
+        if ids.dtype not in (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64):
+            raise ValueError("expert ids must use an integer dtype")
+        # Widen packed router IDs before the bounds check and the pair-index multiply.
+        ids = ids.to(device="cpu", dtype=torch.int64)
         if bool(((ids < 0) | (ids >= self.experts)).any()):  # index_add_ would raise with half of the batch added
             raise ValueError(f"expert ids must be from 0 to {self.experts - 1}")
         values = outputs.float()
         blocks = (values @ values.transpose(1, 2)).cpu().double()  # in this order: Metal (MPS) has no float64
-        ids, response, ending = ids.cpu(), response.cpu(), ending.cpu()
+        response, ending = response.cpu(), ending.cpu()
         cells = ids[:, :, None] * self.experts + ids[:, None, :]
         for gram, mask in ((self.all, slice(None)), (self.response, response), (self.ending, ending)):
             gram.view(-1).index_add_(0, cells[mask].reshape(-1), blocks[mask].reshape(-1))

@@ -400,13 +400,11 @@ def _ties_merge_deltas(
 
     num = torch.zeros_like(mass)
     den = torch.zeros_like(mass)
-    active = torch.zeros_like(mass, dtype=torch.bool)
     for tr, w in zip(trimmed, weights):
         same = (tr != 0) & (torch.sign(tr) == elected_sign) & (elected_sign != 0)
         num = num + torch.where(same, tr * w, torch.zeros_like(mass))
         den = den + torch.where(same, torch.full_like(mass, w), torch.zeros_like(mass))
-        active = active | same
-    return torch.where(active, num / den.clamp(min=1e-12), torch.zeros_like(mass))
+    return num / torch.where(den > 0, den, torch.ones_like(den))
 
 
 # ---------------------------------------------------------------------------

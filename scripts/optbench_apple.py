@@ -998,6 +998,10 @@ def load_private_confirm_manifest(
             f"Unexpected private confirm manifest schema: {data.get('schema')!r}"
         )
     raw_tasks = data.get("tasks") or []
+    if not isinstance(raw_tasks, list):
+        raise ValueError(
+            f"Private confirm manifest 'tasks' must be a list, got {type(raw_tasks).__name__}"
+        )
     tasks: list[TaskApple] = []
     for i, row in enumerate(raw_tasks):
         family = row["family"]

@@ -297,6 +297,24 @@ def test_a_nan_log_prob_on_a_trained_token_is_refused_and_a_large_finite_ratio_i
     assert torch.isfinite(loss) and torch.isfinite(grad).all() and grad[1, 1, 1] == 0
 
 
+def test_fp16_refuses_a_finite_loss_with_an_unrepresentable_gradient():
+    batch = _batch(6, seed=4, dtype=torch.float16)
+    failed = int((~batch[3][1]).nonzero()[0])
+    passed = int(batch[3][1].nonzero()[0])
+    batch[1][1, failed, 0] = -35.0  # unclipped negative advantage; fp16 backward would be inf
+    with pytest.raises(ValueError, match="float16.*gradient"):
+        qwen.grpo_loss(CFG, "compression", *batch)
+
+    logp32 = batch[0].detach().float().requires_grad_()
+    grad, = torch.autograd.grad(qwen.grpo_loss(CFG, "compression", logp32, *batch[1:]), logp32)
+    assert torch.isfinite(grad).all() and grad[1, failed, 0] > torch.finfo(torch.float16).max
+
+    batch[1][1, failed, 0] = batch[0][1, failed, 0].detach()
+    batch[1][1, passed, 0] = -35.0  # high ratio, but the positive advantage is clipped
+    grad, = torch.autograd.grad(qwen.grpo_loss(CFG, "compression", *batch), batch[0])
+    assert torch.isfinite(grad).all() and grad[1, passed, 0] == 0
+
+
 def test_large_finite_surrogates_are_normalized_before_summing():
     batch = _batch(6, seed=4)
     # Each failed rollout has a finite per-token surrogate, but their sum overflows float32.

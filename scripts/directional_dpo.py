@@ -49,6 +49,8 @@ import math
 import sys
 from typing import Any, Iterable, Mapping, Optional
 
+from eval_artifacts import atomic_text
+
 SCHEMA = "directional-dpo/1"
 
 DIRECTIONS = ("abstention", "grounding", "brevity")
@@ -255,9 +257,10 @@ def main(argv: list[str] | None = None) -> int:
     with open(args.inp, encoding="utf-8") as fh:
         cases = [json.loads(line) for line in fh if line.strip()]
     pairs, stats = build_pairs(cases)
-    with open(args.out, "w", encoding="utf-8") as fh:
-        for p in pairs:
-            fh.write(json.dumps(p, ensure_ascii=False) + "\n")
+    if pairs:
+        with atomic_text(args.out) as fh:
+            for p in pairs:
+                fh.write(json.dumps(p, ensure_ascii=False) + "\n")
     print(json.dumps({"schema": SCHEMA, "stats": stats}))
     return 0 if stats["emitted"] > 0 else 1  # as the SFT builder: an empty corpus is not a result
 

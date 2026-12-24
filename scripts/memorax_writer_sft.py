@@ -16,13 +16,16 @@ Input JSONL (one segment per line):
         "quote": "<verbatim span of current_turn>"}]}
 
 Validation rules (mirror remnic `grounded-write-contract.ts` and
-`grounded-write-prompt.ts` at remnic #4097 `a3263db3a`):
+`grounded-write-prompt.ts` at remnic #4097 `6922e875e`):
 
   * exactly the five contract fields — missing or extra keys reject the pair
-  * `quote` must be a verbatim contiguous span of `current_turn`
-  * `quote` must carry evidence: 3 or more characters once trimmed, one of
-    them a letter, a digit or `_` (remnic `quoteCarriesEvidence`). A space or
-    one letter is a span of almost every turn and grounds nothing.
+  * `quote` must be a verbatim contiguous span of `current_turn`, as it was
+    said or as the prompt shows it (see the tags below)
+  * `quote` must carry evidence: 3 or more characters that are no whitespace,
+    one of them a letter or a digit of any script (remnic
+    `quoteCarriesEvidence`). A space or one letter is a span of almost every
+    turn and grounds nothing.
+  * `quote` has at most 1024 characters: remnic's envelope drops a longer one
   * `confidence` finite in [0, 1]; `entityRef` a string ("" allowed)
   * `memories: []` is the canonical abstention target
   * the prompt shows `<PRIOR_TURNS>` / `<CURRENT_TURN>` tags inside a turn as
@@ -48,6 +51,7 @@ import json
 import math
 import re
 import sys
+import unicodedata
 from typing import Any, Iterable, Mapping
 
 SCHEMA = "memorax-writer-sft/1"
@@ -64,8 +68,9 @@ ALLOWED_CATEGORIES = frozenset(
 
 
 MIN_QUOTE_EVIDENCE_CHARS = 3  # remnic MIN_QUOTE_EVIDENCE_CHARS
-# What JavaScript's String.prototype.trim removes. Python's str.strip() removes
-# U+001C to U+001F as well and leaves U+FEFF, so it is not the same test.
+MAX_QUOTE_CHARS = 1024  # remnic STRUCTURED_ATTRIBUTE_LIMITS.maxValueLength
+# What JavaScript's String.prototype.trim and `\s` match. Python's str.strip()
+# removes U+001C to U+001F as well and leaves U+FEFF, so it is not the same test.
 _JS_WHITESPACE = "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
 _FENCE = re.compile(r"</?(PRIOR_TURNS|CURRENT_TURN)>")
 
@@ -74,12 +79,15 @@ def js_trim(text: str) -> str:
     return text.strip(_JS_WHITESPACE)
 
 
-def quote_carries_evidence(quote: str) -> bool:
-    """remnic `quoteCarriesEvidence`: `trimmed.length >= 3 && /\\w/.test(trimmed)`.
+def js_length(text: str) -> int:
+    """JavaScript's `length`: UTF-16 units. JSON can carry half a surrogate pair, which is one unit."""
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
 
-    `length` counts UTF-16 units and `\\w` is ASCII there, so both are here."""
-    trimmed = js_trim(quote)
-    return len(trimmed.encode("utf-16-le")) // 2 >= MIN_QUOTE_EVIDENCE_CHARS and re.search(r"[A-Za-z0-9_]", trimmed) is not None
+
+def quote_carries_evidence(quote: str) -> bool:
+    """remnic `quoteCarriesEvidence`: without `\\s`, `length >= 3 && /[\\p{L}\\p{N}]/u`."""
+    non_space = "".join(c for c in quote if c not in _JS_WHITESPACE)
+    return js_length(non_space) >= MIN_QUOTE_EVIDENCE_CHARS and any(unicodedata.category(c)[0] in "LN" for c in non_space)
 
 
 def neutralize_fences(text: str) -> str:
@@ -113,9 +121,14 @@ def validate_memory(raw: Any, current_turn: str) -> list[str]:
     elif not quote_carries_evidence(quote):
         reasons.append(
             f"quote carries no grounding evidence — needs >= {MIN_QUOTE_EVIDENCE_CHARS} "
-            f"non-space chars including a word char"
+            f"non-space chars including a letter or digit"
         )
-    elif quote not in current_turn:
+    elif js_length(quote) > MAX_QUOTE_CHARS:
+        reasons.append(
+            f"quote exceeds the structured-attributes limit of {MAX_QUOTE_CHARS} chars "
+            f"— it would be dropped by the sealed envelope"
+        )
+    elif quote not in current_turn and quote not in neutralize_fences(current_turn):
         reasons.append("quote is not a verbatim span of the current turn")
     return reasons
 

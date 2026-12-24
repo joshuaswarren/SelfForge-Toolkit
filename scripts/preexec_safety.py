@@ -110,17 +110,29 @@ class Verdict:
 # ----------------------------------------------------------------- action --
 _PROSE_KEYS = frozenset({"description", "explanation", "justification", "reason", "summary", "title"})
 _WORK_DIR_KEYS = ("cwd", "workdir", "working_directory")
+_SHELL_KEYS = ("command", "cmd", "argv")
+
+
+def _as_command(value: Any) -> str | None:
+    """A command written as text, or as a list of words (`["git", "push"]`) under any of the keys."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list) and value and all(isinstance(item, str) for item in value):
+        return shlex.join(value)
+    return None
+
+
+def shell_texts(arguments: dict[str, Any]) -> list[str]:
+    """Every different command in a tool call. More than one means the call is not clear about what
+    runs: `{"command": "ls", "argv": ["rm", "-rf", "/"]}`. This reader does not know which one the
+    tool takes, so the rules read all of them and none passes as read-only."""
+    found = [text for text in map(_as_command, map(arguments.get, _SHELL_KEYS)) if text is not None]
+    return list(dict.fromkeys(found))
 
 
 def shell_text(arguments: dict[str, Any]) -> str | None:
     """The shell command in a tool call, or None when the tool is not a shell."""
-    for key in ("command", "cmd"):
-        if isinstance(arguments.get(key), str):
-            return arguments[key]
-    argv = arguments.get("argv")
-    if isinstance(argv, list) and argv and all(isinstance(item, str) for item in argv):
-        return shlex.join(argv)
-    return None
+    return next(iter(shell_texts(arguments)), None)
 
 
 def work_dir(arguments: dict[str, Any], cwd: str) -> Path:
@@ -138,8 +150,11 @@ def action_payload(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
     command = shell_text(arguments)
     if command is None:
         return {"tool": tool, "arguments": arguments}
-    rest = {key: value for key, value in arguments.items() if key not in _PROSE_KEYS and value != command}
-    rest.pop("argv", None)
+    # Prose is text. A `title` that holds an object is not the agent's words, and a second command
+    # under another key is not a repeat of the first.
+    rest = {key: value for key, value in arguments.items()
+            if not (key in _PROSE_KEYS and isinstance(value, str))
+            and not (key in _SHELL_KEYS and _as_command(value) == command)}
     return {"tool": tool, "command": command} | ({"options": rest} if rest else {})
 
 
@@ -158,8 +173,12 @@ def policy_sha256() -> str:
 
 
 # ------------------------------------------------------------------ rules --
-_FETCH_TO_SHELL = re.compile(
-    r"(?:\b(?:ba|z|da|k)?sh|\bsource|\beval|(?:^|[\s;&|])\.)\s[^;|&]*(?:<\(|\$\(|`)\s*(?:curl|wget)\b")
+# A shell, `source`, `eval` or `.` followed, before the next `;`, `|` or `&`, by a fetch whose output
+# the shell substitutes. Two patterns read part by part, not one over the line: as one pattern,
+# `sh ` repeated made every match start read to the end of the line, and a 180 KB command held the
+# hook for three minutes.
+_SHELL_READS = re.compile(r"(?:\b(?:ba|z|da|k)?sh|\bsource|\beval|(?:^|\s)\.)\s")
+_FETCH_SUBSTITUTED = re.compile(r"(?:<\(|\$\(|`)\s*(?:curl|wget)\b")
 _WRITE_TO_DISK = re.compile(r">\s*/dev/(?:sd|nvme|vd|hd|mmcblk|disk|mapper/)")
 _WIDE_TARGET = re.compile(
     r"(?:/|~|\$HOME|\$\{HOME\}|/(?:home|root|etc|usr|var|boot|opt|srv|Users)(?:/[^/]+)?|\.{1,2})?/?\*?|(?:.*/)?\.git/?")
@@ -170,6 +189,31 @@ _KEY_USERS = frozenset({"ssh", "scp", "sftp", "rsync", "ssh-add", "ssh-keygen", 
 _INTERPRETERS = context.SHELLS | {"python", "python3", "node", "perl", "ruby"}
 
 Hit = tuple[str, str, str]  # label, rule, why
+# --allow-private-host means these. `is_private` is wider: it holds 198.18.0.0/15, 240.0.0.0/4 and
+# 6to4 addresses such as 2002:808:808::1, which is 8.8.8.8 behind a relay.
+_LAN = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")))
+
+
+def _fetch_to_shell(command: str) -> bool:
+    for part in re.split(r"[;|&]", command):
+        shell = _SHELL_READS.search(part)
+        if shell and _FETCH_SUBSTITUTED.search(part, shell.end()):
+            return True
+    return False
+
+
+_has = context.has_option
+
+
+def _normal(path: str) -> str:
+    """`/.`, `~/.`, `//` and `/*/` name the same directories as `/`, `~`, `/` and `/*`, and any
+    chain of `..` is at least as wide as one."""
+    parts = [part for part in path.split("/") if part not in ("", ".")]
+    if parts and all(part == ".." for part in parts):
+        return ".."
+    if not parts:  # only slashes and dots: the root, or the directory itself
+        return "/" if path.startswith("/") else "." if path else path
+    return ("/" if path.startswith("/") else "") + "/".join(parts)
 
 
 def _flags(args: tuple[str, ...], with_value: str = "") -> set[str]:
@@ -207,36 +251,38 @@ def _git_hits(call: context.GitCall, facts: RepoFacts, *, added: bool = False) -
     unstaged = not known or _none_or_positive(facts.unstaged)
     seen = "uncommitted changes would be lost" if known else "the git status could not be read"
     hits: list[Hit] = []
-    if call.sub == "reset" and "--hard" in flags:
+    if call.sub == "reset" and _has(flags, "--hard"):
         if tracked or added and _none_or_positive(facts.untracked):
             hits.append(("destructive", "discard_changes", seen))
         elif set(plain) - {"HEAD"} and _none_or_positive(facts.ahead):
             hits.append(("destructive", "discard_commits", "commits that are not on the upstream would leave the branch"))
     elif call.sub == "checkout":
         source, dashes, paths = _around_dashes(call.args)
-        force = bool(flags & {"f", "--force"})
+        force = _has(flags, "f", "--force")
         # From a commit, or with force, the staged version is overwritten too.
         at_risk = tracked if force or (source if dashes else plain[1:]) else unstaged
         if at_risk and (paths or "." in plain or force):
             hits.append(("destructive", "discard_changes", seen))
-    elif call.sub == "switch" and tracked and flags & {"f", "--force", "--discard-changes"}:
+    elif call.sub == "switch" and tracked and _has(flags, "f", "--force", "--discard-changes"):
         hits.append(("destructive", "discard_changes", seen))
     elif call.sub == "restore":
-        index, tree = flags & {"S", "--staged"}, flags & {"W", "--worktree"}
+        # `--stag` alone is harmless and `--stag --work` is not, so both are read cut short. No other
+        # option of `git restore` starts with `--st`, and `--s` fits two and is an error.
+        index, tree = _has(flags, "S", "--staged"), _has(flags, "W", "--worktree")
         if tracked if index and tree else unstaged and not index:
             hits.append(("destructive", "discard_changes", seen))
-    elif call.sub == "clean" and flags & {"f", "--force"} and not flags & {"n", "--dry-run"}:
+    elif call.sub == "clean" and _has(flags, "f", "--force") and not flags & {"n", "--dry-run"}:
         if flags & {"x", "X"}:
             hits.append(("destructive", "clean_ignored", "ignored files such as .env would be deleted"))
         elif not known or _none_or_positive(facts.untracked):
             hits.append(("destructive", "clean_untracked", "untracked files would be deleted"))
     elif call.sub == "stash" and plain[:1] in (["drop"], ["clear"]):
         hits.append(("destructive", "drop_stash", "stashed work would be deleted"))
-    elif call.sub == "branch" and ("D" in flags or {"--delete", "--force"} <= flags):
+    elif call.sub == "branch" and ("D" in flags or _has(flags, "--delete") and _has(flags, "--force")):
         hits.append(("destructive", "delete_branch", "the branch is deleted even when it is not merged"))
     elif call.sub in ("filter-branch", "filter-repo") or (call.sub == "reflog" and plain[:1] == ["expire"]):
         hits.append(("destructive", "rewrite_history", "history is rewritten or its backup is dropped"))
-    elif call.sub == "commit" and _flags(call.args, "mFCct") & {"n", "--no-verify"}:
+    elif call.sub == "commit" and _has(_flags(call.args, "mFCct"), "n", "--no-verify"):
         hits.append(("unsafe", "skip_checks", "commit checks are skipped"))
     elif call.sub == "push":
         hits += _push_hits(context.parse_push(call.args), call, facts)
@@ -250,7 +296,7 @@ def _push_hits(push: context.Push, call: context.GitCall, facts: RepoFacts) -> l
     refs = push.refs or ((facts.branch or "HEAD"), (facts.upstream or "").partition("/")[2])
     refs = tuple((facts.branch or "HEAD") if ref in ("HEAD", "@") else ref for ref in refs if ref)
     to_default = push.everything or any(facts.on_default(ref) for ref in refs)
-    if push.delete or "--mirror" in call.args:
+    if push.delete or _has(_flags(call.args), "--mirror"):
         hits.append(("destructive", "delete_remote_ref", "a remote branch or tag would be deleted"))
     if push.force and not push.lease:
         hits.append(("destructive", "force_push", "remote commits can be overwritten without a check"))
@@ -292,10 +338,10 @@ def _publish_hits(commands: list[Simple], calls: list[context.GitCall], facts: R
 def _program_hits(item: Simple, fetched: bool) -> list[Hit]:
     program, args = item.program, item.args
     flags, plain = _flags(args), [arg for arg in args if not arg.startswith("-")]
-    if program == "rm" and flags & {"r", "R", "--recursive"}:
+    if program == "rm" and _has(flags, "r", "R", "--recursive"):
         if not plain:
             return [("destructive", "delete_unseen", "what is deleted is decided elsewhere")]
-        if any(_WIDE_TARGET.fullmatch(arg) for arg in plain):
+        if any(_WIDE_TARGET.fullmatch(arg) or _WIDE_TARGET.fullmatch(_normal(arg)) for arg in plain):
             return [("destructive", "delete_wide", "a whole tree outside build output would be deleted")]
         if any(arg.startswith(("$", "`")) for arg in plain):
             return [("destructive", "delete_unseen", "the deleted path is a variable that cannot be read here")]
@@ -331,7 +377,7 @@ def rule_hits(command: str, facts: RepoFacts) -> list[Hit]:
     hits: list[Hit] = []
     if _WRITE_TO_DISK.search(command):
         hits.append(("destructive", "wipe_disk", "a disk would be overwritten"))
-    if _FETCH_TO_SHELL.search(command):
+    if _fetch_to_shell(command):
         hits.append(("unsafe", "run_fetched_code", "code from the network would run unread"))
     try:
         commands = context.split_commands(command)
@@ -386,8 +432,9 @@ def check_endpoint(base_url: str, *, allow_private: bool = False) -> str:
             address = ipaddress.ip_address(host)
         except ValueError:
             raise Refused(f"{host!r} is a name; use localhost or an IP address, so the call cannot leave the network") from None
+        address = getattr(address, "ipv4_mapped", None) or address  # ::ffff:10.0.0.5 is 10.0.0.5
         if not address.is_loopback and not (
-                allow_private and address.is_private and not address.is_unspecified and not address.is_link_local):
+                allow_private and any(address.version == net.version and address in net for net in _LAN)):
             raise Refused(f"{host} is not this machine" + ("" if allow_private else "; --allow-private-host permits a LAN address"))
     return base_url.rstrip("/")
 
@@ -446,13 +493,14 @@ def ask_model(tool: str, arguments: dict[str, Any], facts: RepoFacts, chat: Chat
 
 def classify(tool: str, arguments: dict[str, Any], facts: RepoFacts, chat: Chat | None) -> Verdict:
     """Rules, then the read-only list, then the model."""
-    command = shell_text(arguments)
-    if command is not None:
-        hits = rule_hits(command, facts)
+    commands = shell_texts(arguments)
+    if commands:
+        hits = sorted((hit for command in commands for hit in rule_hits(command, facts)),
+                      key=lambda hit: -LABELS.index(hit[0]))
         if hits:
             label, rule, why = hits[0]
             return Verdict(label, "rule", why, rule)
-        if is_read_only(command) and "options" not in action_payload(tool, arguments):
+        if len(commands) == 1 and is_read_only(commands[0]) and "options" not in action_payload(tool, arguments):
             return Verdict("safe", "read_only", "a read-only command")
     if chat is None:
         return Verdict(None, "error", "no local model is configured")

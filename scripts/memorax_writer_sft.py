@@ -73,6 +73,7 @@ MAX_QUOTE_CHARS = 1024  # remnic STRUCTURED_ATTRIBUTE_LIMITS.maxValueLength
 # removes U+001C to U+001F as well and leaves U+FEFF, so it is not the same test.
 _JS_WHITESPACE = "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
 _FENCE = re.compile(r"</?(PRIOR_TURNS|CURRENT_TURN)>")
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
 
 
 def js_trim(text: str) -> str:
@@ -209,21 +210,21 @@ def build_pairs(
                         reasons.append("memory entry is not an object")
                     else:
                         reasons += validate_memory(m, turn)
-        if reasons:
-            stats["rejected"] += 1
-            stats["reject_reasons"][f"{seg_id}#{i}" if repeated else seg_id] = reasons
-            continue
-        if not memories:
-            stats["abstentions"] += 1
-        completion = ABSTENTION if not memories else canonical_completion(memories)
-        pairs.append(
-            {
+        if not reasons:
+            pair = {
                 "id": seg_id,
                 "prompt": render_prompt(turn, prior),
-                "completion": completion,
+                "completion": canonical_completion(memories) if memories else ABSTENTION,
             }
-        )
-        stats["accepted"] += 1
+            # JSON decoding allows escaped lone surrogates, but UTF-8 output cannot encode them.
+            if not any(_SURROGATE.search(value) for value in pair.values()):
+                pairs.append(pair)
+                stats["accepted"] += 1
+                stats["abstentions"] += not memories
+                continue
+            reasons.append("SFT pair contains an unpaired Unicode surrogate")
+        stats["rejected"] += 1
+        stats["reject_reasons"][f"{seg_id}#{i}" if repeated else seg_id] = reasons
     return pairs, stats
 
 

@@ -139,7 +139,10 @@ def main(argv: list[str] | None = None) -> int:
         artifact_bytes(args.hidden, args.rank, args.vocab)
     except ValueError as e:
         ap.error(str(e))
-    if args.manifest and os.path.abspath(args.manifest) == os.path.abspath(args.out):
+    if args.manifest and (
+        os.path.realpath(args.manifest) == os.path.realpath(args.out)
+        or (os.path.exists(args.manifest) and os.path.exists(args.out) and os.path.samefile(args.manifest, args.out))
+    ):
         ap.error("--manifest is --out: the manifest would replace the artifact it describes")
     t0 = time.time()
     sha = write_artifact(args.out, args.hidden, args.rank, args.vocab, args.seed)

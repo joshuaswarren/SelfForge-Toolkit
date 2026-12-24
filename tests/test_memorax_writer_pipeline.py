@@ -464,6 +464,27 @@ def test_sft_quote_without_evidence_is_rejected(quote):
     assert sft.build_pairs([{"current_turn": turn, "memories": [_mem(quote=quote)]}])[1]["rejected"] == 1
 
 
+@pytest.mark.parametrize("bad_field", [
+    {"id": "\ud800"},
+    {"current_turn": TURN + "\ud800"},
+    {"prior_turns": ["\ud800"]},
+    {"memories": [_mem(content="Text \ud800")]},
+], ids=["id", "current-turn", "prior-turn", "completion"])
+def test_sft_cli_rejects_unpaired_surrogates_without_losing_good_pairs(tmp_path, capsys, bad_field):
+    src, out = tmp_path / "segments.jsonl", tmp_path / "pairs.jsonl"
+    base = {"current_turn": TURN, "memories": [_mem()]}
+    good = {**base, "id": "good", "current_turn": TURN + " 😀"}
+    src.write_text(json.dumps({**base, **bad_field}) + "\n" + json.dumps(good) + "\n", encoding="utf-8")
+
+    assert sft.main(["--in", str(src), "--out", str(out)]) == 0
+    pairs = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
+    assert [pair["id"] for pair in pairs] == ["good"]
+    assert "😀" in pairs[0]["prompt"]
+    stats = json.loads(capsys.readouterr().out)["stats"]
+    assert stats["accepted"] == stats["rejected"] == 1
+    assert list(stats["reject_reasons"].values()) == [["SFT pair contains an unpaired Unicode surrogate"]]
+
+
 def test_sft_quote_evidence_is_counted_as_remnic_counts_it():
     assert sft.validate_memory(_mem(quote="I pr"), TURN) == []         # 3 characters that are no space, one a letter
     assert sft.quote_carries_evidence("a b") is False                  # the space inside does not count
@@ -805,8 +826,27 @@ def test_spec_head_manifest_cannot_be_the_artifact(tmp_path, capsys):
     with pytest.raises(SystemExit) as stop:
         spec.main(["--out", str(out), "--manifest", str(tmp_path / "." / "head.bin"), "--hidden", "4", "--rank", "2", "--vocab", "8"])
     assert stop.value.code == 2 and "--manifest is --out" in capsys.readouterr().err and not out.exists()
+    out.write_bytes(b"previous artifact")  # distinct paths, with only one present
     assert spec.main(["--out", str(out), "--manifest", str(tmp_path / "head.json"), "--hidden", "4", "--rank", "2", "--vocab", "8"]) == 0
     assert out.stat().st_size == spec.artifact_bytes(4, 2, 8) == json.loads((tmp_path / "head.json").read_text())["bytes"]
+
+
+@pytest.mark.parametrize("link_kind", ["symlink", "hardlink"])
+def test_spec_export_refuses_manifest_alias_before_writing_artifact(tmp_path, capsys, link_kind):
+    out, alias = tmp_path / "head.bin", tmp_path / "head.json"
+    if link_kind == "symlink":
+        alias.symlink_to(out.name)  # even before the artifact exists
+    else:
+        out.write_bytes(b"previous artifact")
+        alias.hardlink_to(out)
+
+    with pytest.raises(SystemExit) as stop:
+        spec.main(["--out", str(out), "--manifest", str(alias), "--hidden", "4", "--rank", "2", "--vocab", "8"])
+    assert stop.value.code == 2 and "--manifest is --out" in capsys.readouterr().err
+    if link_kind == "symlink":
+        assert alias.is_symlink() and not out.exists()
+    else:
+        assert out.read_bytes() == alias.read_bytes() == b"previous artifact"
 
 
 # -- the config names what the scripts ask for -------------------------------

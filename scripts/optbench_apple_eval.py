@@ -44,6 +44,7 @@ import sys
 import time
 import urllib.request
 from collections.abc import Iterable, Mapping, Sequence
+from itertools import combinations
 from pathlib import Path
 from typing import Any
 
@@ -159,13 +160,23 @@ def _iter_source_rows(path: Path) -> Iterable[Mapping[str, Any]]:
             return
         raise ValueError(f"{path}: no public_benchmark.jsonl or {PARQUET_GLOB}")
     if path.suffix == ".jsonl":
-        with path.open(encoding="utf-8") as f:
-            for n, line in enumerate(f, 1):
-                if line.strip():
-                    try:
-                        yield json.loads(line)
-                    except ValueError as exc:
-                        raise ValueError(f"{path}:{n}: {exc}") from exc
+        # Decode one physical line at a time so a bad byte cannot be reported
+        # against an unrelated line read into the text stream's buffer.
+        with path.open("rb") as f:
+            for n, raw in enumerate(f, 1):
+                try:
+                    line = raw.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise ValueError(f"{path}:{n}: invalid UTF-8: {exc.reason}") from exc
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except (ValueError, RecursionError) as exc:
+                    raise ValueError(f"{path}:{n}: not valid JSON: {exc}") from exc
+                if not isinstance(row, dict):
+                    raise ValueError(f"{path}:{n}: expected a JSON object")
+                yield row
         return
     if path.suffix == ".parquet":
         try:
@@ -201,6 +212,10 @@ def load_public_tasks(source: str | Path) -> list[v5.TaskApple]:
 # Endpoint + candidate extraction
 # ---------------------------------------------------------------------------
 
+class ChatReplyError(ValueError):
+    """The provider did not return a usable completion envelope."""
+
+
 def chat_with_usage(
     endpoint: str, model: str, messages: list[dict[str, str]],
     max_tokens: int = 8192,
@@ -223,9 +238,25 @@ def chat_with_usage(
     )
     t0 = time.monotonic()
     with urllib.request.urlopen(req, timeout=1800) as r:
-        payload = json.loads(r.read())
+        try:
+            payload = json.loads(r.read())
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise ChatReplyError("chat reply is not valid JSON") from None
     gen_s = time.monotonic() - t0
-    text, reasoning = ta.completion_text(payload)
+    if not isinstance(payload, dict):
+        raise ChatReplyError("chat reply: expected a JSON object")
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise ChatReplyError("chat reply must contain a choice object")
+    msg = choices[0].get("message")
+    if not isinstance(msg, dict):
+        raise ChatReplyError("chat reply: expected a message object")
+    for field in ("content", "reasoning_content"):
+        if msg.get(field) is not None and not isinstance(msg[field], str):
+            raise ChatReplyError(f"chat reply: {field} must be text or null")
+    content = msg.get("content") or ""
+    reasoning = msg.get("reasoning_content") or ""
+    text = content or reasoning
     prompt_text = "\n".join(str(m.get("content") or "") for m in messages)
     sample = ta.extract_usage_tokens(
         payload, text=text, prompt_text=prompt_text, reasoning_text=reasoning)
@@ -322,6 +353,11 @@ def run_task_eval(
             # MPS tensor state) — that is a failed task, not a dead run.
             verdict = {"verdict": "fail",
                        "reason": f"verify error: {type(exc).__name__}: {exc}"}
+        speedup = verdict.get("speedup")
+        if (verdict.get("verdict") == "pass" and speedup is not None
+                and speedup < task.min_speedup):
+            verdict["verdict"] = "fail"
+            verdict["reason"] = f"speedup {speedup:.3f}x < required {task.min_speedup}x"
         if include_trace:
             trace_turns.append({
                 "turn": turn + 1,
@@ -337,19 +373,6 @@ def run_task_eval(
                 {"role": "user", "content": feedback_msg_v5(verdict)},
             ]
     wall_s = time.monotonic() - t0
-    speedup = verdict.get("speedup")
-    # A parity pass below the floor is not solved — emit verdict='fail' so
-    # solved and verdict never disagree on the receipt row (the trace
-    # harvester raises on conflicting rows).
-    if (verdict.get("verdict") == "pass" and speedup is not None
-            and speedup < task.min_speedup):
-        verdict["verdict"] = "fail"
-        verdict["reason"] = (verdict.get("reason")
-                             or f"speedup {speedup:.3f}x < required "
-                             f"{task.min_speedup}x")
-        if trace_turns:
-            trace_turns[-1]["verdict"] = "fail"
-            trace_turns[-1]["reason"] = verdict["reason"]
     solved = verdict.get("verdict") == "pass"
     row: dict[str, Any] = {
         "dataset": DATASET_ID,
@@ -362,7 +385,7 @@ def run_task_eval(
         "verdict": verdict.get("verdict"),
         "solved": solved,
         "reason": verdict.get("reason"),
-        "speedup": speedup,
+        "speedup": verdict.get("speedup"),
         "max_abs_err": verdict.get("max_abs_err"),
         "cand_median_s": verdict.get("cand_median_s"),
         "ref_median_s": verdict.get("ref_median_s"),
@@ -408,7 +431,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--endpoint", required=True)
     ap.add_argument("--model", required=True)
     ap.add_argument("--out", type=Path, required=True,
-                    help="JSONL receipt rows; <out>.summary.json gets the run summary")
+                    help="JSONL receipt rows; .summary.json replaces the suffix for the run summary")
     ap.add_argument("--tasks", type=int, default=0,
                     help="cap the number of tasks (0 = all 93)")
     ap.add_argument("--tier", choices=v5.TIERS)
@@ -438,6 +461,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                     help="Bearer token for authenticated endpoints "
                     "(or set OPTBENCH_API_KEY)")
     args = ap.parse_args(argv)
+    summary_path = args.out.with_suffix(".summary.json")
+    destinations = [args.out, summary_path]
+    if args.trace_out:
+        destinations.append(args.trace_out)
+    for a, b in combinations(destinations, 2):
+        same = a.resolve() == b.resolve()
+        if not same:
+            try:
+                same = a.samefile(b)
+            except FileNotFoundError:
+                pass
+        if same:
+            ap.error(f"receipt, summary, and trace outputs must be distinct: {a} and {b}")
 
     tasks = load_public_tasks(args.source)
     if args.tier:
@@ -456,8 +492,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             ap.error(str(e))
 
     def chat_fn(messages, max_tokens):
-        return chat_with_usage(args.endpoint, args.model, messages,
-                               max_tokens, api_key=args.api_key)
+        try:
+            return chat_with_usage(args.endpoint, args.model, messages,
+                                   max_tokens, api_key=args.api_key)
+        except ChatReplyError as exc:
+            # A malformed provider reply is not a failed solve and must not be scored.
+            ap.error(str(exc))
 
     def verify_fn(src, task):
         return v5.verify_apple_pair(
@@ -517,8 +557,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "timing_iters": args.timing_iters,
         "diagnostics": diag.diagnose(rows, audit),
     })
-    args.out.with_suffix(".summary.json").write_text(
-        json.dumps(summary, indent=2) + "\n")
+    summary_path.write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary, indent=2))
     return 0
 

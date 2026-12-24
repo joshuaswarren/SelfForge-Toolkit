@@ -111,7 +111,7 @@ class BadInput(Exception):
 
 
 class RollbackFailed(Exception):
-    """The graft failed after the rename and the old file could not be put back under its name."""
+    """The graft failed after the rename and the rollback could not be completed durably."""
 
 
 @dataclass
@@ -850,8 +850,11 @@ def graft(target: Path, patch: Path, *, keep_backup: bool = False, replace_symli
                 except OSError as e:
                     raise RollbackFailed(f"the graft failed after the rename, and the old file could not be put back "
                                          f"({e.strerror}). It is whole at {backup}: move it to {target} by hand") from None
-                with contextlib.suppress(OSError):
+                try:
                     _fsync_dir(directory)
+                except OSError as e:
+                    raise RollbackFailed(f"the old file was put back at {target}, but rollback durability could "
+                                         f"not be confirmed ({e.strerror}); check the target before using it") from e
                 log(f"rolled back: {target} is the file from before the graft")
             else:
                 with contextlib.suppress(OSError):

@@ -80,6 +80,28 @@ def test_ties_strips_opposing_signs_and_scopes_to_full_attn_layers():
     assert info["merged_keys"] == 1
 
 
+def test_ties_keeps_the_magnitude_of_a_small_but_only_agreeing_weight():
+    out, _ = lab.merge_ties(
+        [{"x": torch.tensor([0.0])}, {"x": torch.tensor([2.0])}],
+        [1.0, 1e-14], density=1.0,
+    )
+    assert out["x"].item() == pytest.approx(2.0)
+
+
+def test_ties_normalizes_finite_weights_whose_sum_would_overflow():
+    out, info = lab.merge_ties(
+        [{"x": torch.tensor([2.0])}, {"x": torch.tensor([4.0])}],
+        [1e308, 1e308], density=1.0,
+    )
+    assert info["weights"] == [0.5, 0.5]
+    assert out["x"].item() == pytest.approx(3.0)
+
+
+def test_ties_refuses_non_finite_scaling():
+    with pytest.raises(ValueError, match="scale"):
+        lab.merge_ties([{"x": torch.tensor([1.0])}], [1.0], scale=float("nan"))
+
+
 def test_ties_keeps_the_value_of_a_coordinate_with_one_small_positive_weight():
     import soup_allocation_planner as planner
 
@@ -308,6 +330,22 @@ def test_cli_build_grid_only_roundtrip(tmp_path):
         adir = Path(entry["adapter_dir"])
         assert (adir / "adapter_model.safetensors").is_file()
         assert (adir / "adapter_config.json").is_file()
+
+
+@pytest.mark.parametrize(("method", "param"), [
+    ("ties", "w_sft"),
+    ("ties", "density"),
+    ("ties", "scale"),
+    ("dare_ties", "density"),
+    ("dare_ties", "drop_rate"),
+    ("breadcrumbs_ties", "density"),
+])
+@pytest.mark.parametrize("value", [False, True])
+def test_ties_spec_does_not_coerce_a_boolean_to_a_number(method, param, value):
+    key = "model.layers.3.self_attn.v_proj.weight"
+    sft, rl = {key: torch.tensor([1.0, 2.0])}, {key: torch.tensor([2.0, 4.0])}
+    with pytest.raises(ValueError, match=f"{param} must be a number"):
+        lab.build_soup_candidate(lab.SoupSpec("bad", method, {param: value}), sft, rl)
 
 
 def test_build_soup_candidate_dense_ties_and_dare_ties_use_sft_anchor():

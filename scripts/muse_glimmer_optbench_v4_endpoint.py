@@ -122,6 +122,10 @@ def main() -> int:
     ap.add_argument("--llama-server-flags", default="",
                     help="exact llama-server launch flags, stamped into the summary")
     args = ap.parse_args()
+    if args.turns < 1:
+        ap.error("--turns must be at least 1")
+    if args.tasks < 0:
+        ap.error("--tasks must be nonnegative")
 
     props = server_props(args.endpoint, model=args.model)
     effort_levels = reasoning_effort_levels(props)

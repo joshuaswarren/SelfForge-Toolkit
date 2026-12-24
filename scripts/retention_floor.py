@@ -46,6 +46,8 @@ import sys
 from decimal import Decimal
 from typing import Any, Iterable, Mapping
 
+import memorax_cli
+
 SCHEMA = "retention-floor/1"
 
 SUITES = ("gpqa-d", "lcb")
@@ -204,12 +206,11 @@ def main(argv: list[str] | None = None) -> int:
     twice = sorted({suite for suite, _ in args.floor if [s for s, _ in args.floor].count(suite) > 1})
     if twice:
         ap.error(f"--floor is given more than once for {', '.join(twice)}: the last one would replace the others")
-    with open(args.inp, encoding="utf-8") as fh:
-        rows = [json.loads(line) for line in fh if line.strip()]
+    rows = memorax_cli.read_jsonl(args.inp)
     report = evaluate_floors(collect_scores(rows, args.checkpoint), dict(args.floor))
     print(json.dumps(report))
     return 0 if report["pass"] else 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(memorax_cli.run(main))

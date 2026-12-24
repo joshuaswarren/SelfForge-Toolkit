@@ -108,8 +108,14 @@ def main(argv: list[str] | None = None) -> int:
                     help="full export + validation in a temp dir; writes nothing, uploads nothing")
     args = ap.parse_args(argv)
 
-    receipt = run_publish(args.out, dry_run=args.dry_run,
-                          upload=args.upload, repo=args.repo)
+    try:
+        receipt = run_publish(args.out, dry_run=args.dry_run,
+                              upload=args.upload, repo=args.repo)
+    except (OSError, ValueError) as exc:
+        # a refused staging dir or unreadable export is a gate failure with a
+        # message, not a traceback; nothing uploads either way
+        print(f"publish_optbench_apple: {exc}", file=sys.stderr)
+        return 2
     print(json.dumps(receipt, indent=2))
     return 0 if receipt["ok"] else 1
 

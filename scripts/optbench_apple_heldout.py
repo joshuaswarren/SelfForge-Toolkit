@@ -1728,8 +1728,11 @@ def parse_apple_reply(body: str, backend: str) -> tuple[str, str | None, str | N
     """(source, twin, parse_note) from a model reply.
 
     A ```json object with ``source`` / ``python_twin`` is canonical; without
-    one, the first non-Python fenced block is the source and the first Python
-    block after it is the twin (an MLX/ane_mil reply may be a single block)."""
+    one, the fenced blocks are split by language: a shader task's kernel is
+    the non-Python block carrying its required marker (#version /
+    metal_stdlib) and its twin is the Python block; an MLX/ane_mil kernel
+    and twin are the first and second Python blocks. Fenced prose asides
+    (```text) are neither, whichever side of the kernel they arrive on."""
     for text in reversed(re.findall(r"```json\s*(.*?)```", body, re.S)):
         try:
             data = json.loads(text)
@@ -1749,20 +1752,29 @@ def parse_apple_reply(body: str, backend: str) -> tuple[str, str | None, str | N
     blocks = re.findall(r"```([a-zA-Z0-9_+-]*)[^\n]*\n(.*?)```", body, re.S)
     if not blocks:
         return body.strip(), None, "no fenced block; whole reply used as source"
-    source = twin = None
-    for lang, code in blocks:
-        is_py = lang.lower() in ("python", "py") or (not lang and "def " in code)
-        if backend in ("vulkan", "metal") and is_py:
-            # a shader task's Python block can only be the twin
-            if twin is None:
-                twin = code
-            continue
-        if source is None:
-            source = code
-        elif twin is None:
-            twin = code
+
+    def _is_py(lang: str, code: str) -> bool:
+        return lang.lower() in ("python", "py") or (not lang and "def " in code)
+
+    shader = backend in ("vulkan", "metal")
+    mark = "#version" if backend == "vulkan" else "metal_stdlib" if shader else None
+    py_blocks = [code for lang, code in blocks if _is_py(lang, code)]
+    if shader:
+        non_py = [code for lang, code in blocks if not _is_py(lang, code)]
+        # Prefer the block carrying the marker the task's own rules require,
+        # so a ```text aside in front of the shader does not take the kernel
+        # slot and push the real shader into the twin.
+        marked = [code for code in non_py if mark in code]
+        source = (marked or non_py)[0] if non_py else None
+        # a shader task's Python block can only be the twin, before or after
+        twin = py_blocks[0] if py_blocks else None
+    else:
+        # an MLX/ane_mil kernel and its twin are both Python: first is the
+        # kernel, second the twin; a ```text aside is neither
+        source = py_blocks[0] if py_blocks else None
+        twin = py_blocks[1] if len(py_blocks) > 1 else None
     if source is None:
-        return "", (twin.strip() if twin else None), "no kernel block found for a shader task"
+        return "", (twin.strip() if twin else None), "no kernel block found"
     return source.strip(), (twin.strip() if twin else None), "fallback block parsing"
 
 
@@ -1800,6 +1812,10 @@ def grade_submission(submission: Mapping[str, Any], *, live_runner: Callable[...
     """Offline grading of ``{"apl-hld-001": {"source", "python_twin"}, "knowledge": {...}}``.
 
     A task missing from the submission is a fail with reason ``not_attempted``."""
+    if not isinstance(submission, Mapping):
+        raise ValueError(
+            f"submission must be a JSON object of task_id -> "
+            f"{{source, python_twin}}; got {type(submission).__name__}")
     rows: list[dict[str, Any]] = []
     for task in load_tasks_apple():
         item = submission.get(task.task_id)
@@ -1818,7 +1834,12 @@ def grade_submission(submission: Mapping[str, Any], *, live_runner: Callable[...
             "wall_s": 0.0, "gen_s": 0.0, "turns": 0, "prompt_tokens": 0, "completion_tokens": 0,
             "reasoning_tokens": 0, "total_tokens": 0, "tokens_estimated": False,
         })
-    know = grade_knowledge(submission.get("knowledge") or {})
+    know_raw = submission.get("knowledge")
+    if know_raw is not None and not isinstance(know_raw, Mapping):
+        raise ValueError(
+            f"submission['knowledge'] must be an object of item id -> letter; "
+            f"got {type(know_raw).__name__}")
+    know = grade_knowledge(know_raw or {})
     for rec in know["items"]:
         rows.append({
             "dataset": DATASET_ID, "license": LICENSE_ID, "split": APPLE_SPLIT,
@@ -1837,7 +1858,8 @@ def run_apple_leg(endpoint: str, model: str, out_path: str | Path | None = None,
                   live_runner: Callable[[AppleTask, str], Mapping[str, Any]] | None = None,
                   tasks: Sequence[AppleTask] | None = None, with_knowledge: bool = True,
                   max_tokens: int = 4096, min_pass: int = DEFAULT_MIN_PASS,
-                  min_knowledge: float = DEFAULT_MIN_KNOWLEDGE) -> dict[str, Any]:
+                  min_knowledge: float = DEFAULT_MIN_KNOWLEDGE,
+                  seed: int = 0) -> dict[str, Any]:
     """Drive one endpoint through the held-out split; rows land on disk as they finish.
 
     ``chat_fn(messages, max_tokens) -> (text, TokenSample, gen_s)`` defaults to the
@@ -1860,7 +1882,8 @@ def run_apple_leg(endpoint: str, model: str, out_path: str | Path | None = None,
             t0 = time.monotonic()
             body, sample, gen_s = chat_fn([{"role": "user", "content": task_prompt(task)}], max_tokens)
             source, twin, note = parse_apple_reply(body, task.backend)
-            verdict = verify_apple_candidate(task, source, twin=twin, live_runner=live_runner)
+            verdict = verify_apple_candidate(task, source, twin=twin,
+                                             live_runner=live_runner, seed=seed)
             row = {
                 "dataset": DATASET_ID, "license": LICENSE_ID, "split": APPLE_SPLIT,
                 "task_id": task.task_id, "domain": task.domain, "backend": task.backend,
@@ -1908,7 +1931,9 @@ def run_apple_leg(endpoint: str, model: str, out_path: str | Path | None = None,
             fh.close()
     summary = apple_summary(rows, knowledge, min_pass=min_pass, min_knowledge=min_knowledge)
     summary.update({"endpoint": endpoint, "model": model, "tasks_attempted": len(tasks),
-                    "wall_s": round(time.monotonic() - t_start, 3)})
+                    "wall_s": round(time.monotonic() - t_start, 3),
+                    # the oracle input seed actually used, for reproducibility
+                    "seed": seed})
     summary["knowledge_items"] = knowledge.get("items", [])
     return {"rows": rows, "summary": summary}
 
@@ -1964,6 +1989,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--min-pass", type=int, default=DEFAULT_MIN_PASS)
     ap.add_argument("--min-knowledge", type=float, default=DEFAULT_MIN_KNOWLEDGE)
     ap.add_argument("--max-tokens", type=int, default=4096)
+    ap.add_argument("--seed", type=int, default=0,
+                    help="oracle input seed for the leg (0 keeps the pinned default)")
     args = ap.parse_args(argv)
 
     if args.verify_manifest:
@@ -1985,11 +2012,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if report["ok"] else 1
     if args.grade:
         try:
-            rows, know = grade_submission(json.loads(args.grade.read_text(encoding="utf-8")))
+            rows, know = grade_submission(json.loads(args.grade.read_text(encoding="utf-8")),
+                                          seed=args.seed)
         except (OSError, ValueError) as exc:
             print(f"optbench_apple_heldout: {exc}", file=sys.stderr)
             return 2
         summary = apple_summary(rows, know, min_pass=args.min_pass, min_knowledge=args.min_knowledge)
+        summary["seed"] = args.seed
         out = args.out or args.grade.with_suffix(".rows.jsonl")
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
@@ -2000,7 +2029,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.endpoint and args.model and args.out:
         try:
             run = run_apple_leg(args.endpoint, args.model, args.out, max_tokens=args.max_tokens,
-                                min_pass=args.min_pass, min_knowledge=args.min_knowledge)
+                                min_pass=args.min_pass, min_knowledge=args.min_knowledge,
+                                seed=args.seed)
         except Exception as exc:  # noqa: BLE001 - an endpoint/parse failure must not promote or traceback
             print(f"optbench_apple_heldout: leg failed: {type(exc).__name__}: {exc}", file=sys.stderr)
             return 2

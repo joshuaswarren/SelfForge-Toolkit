@@ -1243,6 +1243,19 @@ def verify_apple_pair(
 agent_visible_reason = v5.agent_visible_reason
 
 
+def row_solved(row: Mapping[str, Any]) -> bool:
+    """Whether a receipt row genuinely records a solve.
+
+    ``solved`` counts only when it is a real boolean. Anything else — a
+    hand-edited receipt with ``"solved": "false"``, a null — falls back to
+    the row's ``verdict``, so a corrupt value can never flip a fail into a
+    pass, and verdict-only summary inputs still score as before."""
+    solved = row.get("solved")
+    if isinstance(solved, bool):
+        return solved
+    return row.get("verdict") == "pass"
+
+
 def summarize_apple_run(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """Summarize an OptBench-Apple run: pass rate per tier + tokens-to-solve."""
     by_tier: dict[str, dict[str, int]] = {
@@ -1251,7 +1264,7 @@ def summarize_apple_run(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     passed = 0
     for r in rows:
         tier = str(r.get("tier") or "")
-        ok = bool(r.get("solved", r.get("verdict") == "pass"))
+        ok = row_solved(r)
         passed += int(ok)
         if tier in by_tier:
             by_tier[tier]["tasks"] += 1

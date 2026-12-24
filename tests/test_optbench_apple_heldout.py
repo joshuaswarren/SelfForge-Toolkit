@@ -402,6 +402,72 @@ def test_parse_apple_reply_unfenced_json_keeps_the_twin():
 # summary + submission grading + leg runner
 # ---------------------------------------------------------------------------
 
+def test_parse_apple_reply_fallback_ignores_fenced_prose_asides():
+    """A ```text aside before the code must not take the kernel slot: the old
+    first-block rule graded the aside on MLX tasks and pushed the shader of a
+    Vulkan task into the twin. The language-aware split puts both back."""
+    tv = TASKS["apl-hld-008"]
+    aside = "```text\nHere is my approach, a tiled scan:\n```\n"
+    body = aside + "```glsl\n" + tv.ref_impl + "\n```\n```python\n" + tv.ref_python + "\n```"
+    src, twin, note = oa.parse_apple_reply(body, "vulkan")
+    assert src == tv.ref_impl.strip() and twin == tv.ref_python.strip()
+    assert note == "fallback block parsing"
+    # an aside before an MLX kernel + twin no longer grades the aside
+    t1 = TASKS["apl-hld-001"]
+    body = ("```text\nMy MLX plan:\n```\n```python\n" + t1.ref_impl
+            + "\n```\n```python\n" + t1.ref_python + "\n```")
+    src, twin, _ = oa.parse_apple_reply(body, "mlx")
+    assert src == t1.ref_impl.strip() and twin == t1.ref_python.strip()
+    # a fenced aside is not a twin either: the twin stays honestly absent
+    src, twin, _ = oa.parse_apple_reply("```python\n" + t1.ref_impl + "\n```\n```text\nnote\n```", "mlx")
+    assert src == t1.ref_impl.strip() and twin is None
+    # the shapes that already worked are unchanged
+    src, twin, note = oa.parse_apple_reply("```python\n" + tv.ref_python + "\n```", "vulkan")
+    assert src == "" and twin == tv.ref_python.strip() and note == "no kernel block found"
+    src, twin, _ = oa.parse_apple_reply("```\n" + t1.ref_impl + "```\n```python\n" + t1.ref_python + "```", "mlx")
+    assert src == t1.ref_impl.strip() and twin == t1.ref_python.strip()
+
+
+def test_grade_submission_refuses_corrupt_submission_shapes():
+    """A submission JSON that is not an object (or whose knowledge payload
+    is not an object) is a named failure, not an AttributeError; the CLI
+    grades nothing and exits 2."""
+    with pytest.raises(ValueError, match="must be a JSON object"):
+        oa.grade_submission([1, 2])
+    with pytest.raises(ValueError, match="knowledge"):
+        oa.grade_submission({"knowledge": ["apl-knw-001"]})
+
+
+def test_run_apple_leg_plumbs_the_oracle_seed(tmp_path, monkeypatch):
+    """The leg forwards its seed to every verify call instead of silently
+    re-running the split on seed 0."""
+    seeds: list[int] = []
+
+    def fake_verify(task, source, *, twin=None, live_runner=None, seed=0):
+        seeds.append(seed)
+        return {"verdict": "fail", "reason": "seed probe", "failed_rules": [],
+                "oracle_ok": False, "live": None, "pass": False}
+
+    monkeypatch.setattr(oa, "verify_apple_candidate", fake_verify)
+
+    def chat(messages, max_tokens):
+        return "```json\n{}\n```", ta.TokenSample(1, 1, 0, 2, estimated=False), 0.0
+
+    tasks = oa.load_tasks_apple(domains=[oa.DOMAIN_ANE])
+    run = oa.run_apple_leg("http://unused", "cand", tmp_path / "seeded.jsonl",
+                           chat_fn=chat, with_knowledge=False, tasks=tasks, seed=7)
+    assert seeds == [7] * len(tasks) and not run["summary"]["floor"]["ok"]
+    # the seed actually chosen is recorded on the emitted summary
+    assert run["summary"]["seed"] == 7
+    seeds.clear()
+    oa.run_apple_leg("http://unused", "cand", None, chat_fn=chat,
+                     with_knowledge=False, tasks=tasks)
+    assert seeds == [0] * len(tasks)
+    # the default stays the pinned seed 0, on the summary too
+    assert oa.run_apple_leg("http://unused", "cand", None, chat_fn=chat,
+                            with_knowledge=False, tasks=tasks)["summary"]["seed"] == 0
+
+
 def test_grade_submission_from_references_hits_the_floor():
     sub = {t.task_id: {"source": t.ref_impl, "python_twin": t.ref_python} for t in oa.load_tasks_apple()}
     sub["knowledge"] = {k["id"]: k["answer"] for k in oa.APPLE_KNOWLEDGE}
@@ -507,6 +573,7 @@ def test_cli_grade_submission(tmp_path):
     assert len(out.read_text().splitlines()) == 44
     summary = json.loads(out.with_suffix(".summary.json").read_text())
     assert summary["schema"] == oa.SCHEMA_RUN and summary["floor"]["ok"]
+    assert summary["seed"] == 0
     empty = tmp_path / "empty.json"
     empty.write_text("{}")
     r = _cli("--grade", str(empty))

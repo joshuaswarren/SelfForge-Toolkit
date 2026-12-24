@@ -104,6 +104,33 @@ def test_audit_must_cover_every_scored_task(tmp_path):
         diag.diagnose([_row("oa-pub-002", "a", True)], audit)
 
 
+def test_corrupt_solved_values_do_not_score_as_solved():
+    """A foreign receipt with ``"solved": "false"`` (truthy) must land in the
+    failure clusters and the CI denominator as a failure, not a pass."""
+    row = _row("oa-pub-001", "f", False, "runtime boom")
+    row["solved"] = "false"
+    assert diag.failure_clusters([row])[0]["n"] == 1
+    got = diag.solve_rate([row])
+    assert got["pass_rate"] == 0.0 and got["ci95"] == [0.0, 0.0]
+    # a genuine bool still scores
+    assert diag.solve_rate([_row("oa-pub-002", "f", True)])["pass_rate"] == 1.0
+
+
+def test_trajectory_refuses_a_corrupt_trace():
+    """A trace file with a wrong-shaped prompt/turn payload is a named
+    ValueError (the CLI prints it), never a KeyError or a silent export."""
+    base = {"task_id": "oa-pub-001", "solved": True}
+    with pytest.raises(ValueError, match="prompt_messages"):
+        diag._trajectory({**base, "trace": {"prompt_messages": {"role": "user"},
+                                            "turns_detail": []}})
+    with pytest.raises(ValueError, match="turns_detail"):
+        diag._trajectory({**base, "trace": {"prompt_messages": [],
+                                            "turns_detail": {"turn": 1}}})
+    with pytest.raises(ValueError, match="response"):
+        diag._trajectory({**base, "trace": {"prompt_messages": [],
+                                            "turns_detail": [{"turn": 1}]}})
+
+
 @pytest.mark.parametrize("payload", [
     {"schema": "something-else", "documents": {}},
     {"schema": "checkpoint-contamination-audit/1"},

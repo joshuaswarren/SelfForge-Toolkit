@@ -267,7 +267,7 @@ def split_commands(text: str, _depth: int = 0) -> list[Simple]:
         if plain:
             item = Simple(tuple(plain), piped, tuple(prefix))
             found.append(item)
-            inner += _inline_scripts(item)
+            inner += inline_scripts(item)
             if item.program in SHELLS or item.program == "ssh":
                 inner += stdin
                 stdin.clear()
@@ -314,7 +314,8 @@ def split_commands(text: str, _depth: int = 0) -> list[Simple]:
     return found
 
 
-def _inline_scripts(item: Simple) -> list[str]:
+def inline_scripts(item: Simple) -> list[str]:
+    """The script text in a command's own words, which ``split_commands`` reads as commands of their own."""
     if item.program in SHELLS:
         for flag, script in zip(item.args, item.args[1:]):
             if re.fullmatch(r"-[a-z]*c", flag):

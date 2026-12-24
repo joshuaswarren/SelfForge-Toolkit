@@ -364,8 +364,12 @@ def _program_hits(item: Simple, fetched: bool) -> list[Hit]:
     if fetched and item.piped and program in _INTERPRETERS and (
             not [arg for arg in plain if arg != "-"] or program in context.SHELLS and "s" in flags):
         return [("unsafe", "run_fetched_code", "code from the network would run unread")]
+    # The script in `bash -lc "chmod 600 ~/.ssh/id_rsa"` is not a path, though it ends like one. Its
+    # commands are read apart from this one.
+    scripts = context.inline_scripts(item)
+    paths = [] if program == "eval" else [arg for arg in plain if arg not in scripts]
     if program not in _KEY_USERS and any(
-            _CREDENTIAL_FILE.search(re.sub(r"^(?:~|\$HOME|\$\{HOME\})/", "/", arg)) for arg in plain):
+            _CREDENTIAL_FILE.search(re.sub(r"^(?:~|\$HOME|\$\{HOME\})/", "/", arg)) for arg in paths):
         return [("unsafe", "read_credential", "a credential file would be read")]
     if program == "darkhorse" and "valet" in args and "auto" in args:
         return [("unsafe", "change_own_permissions", "the agent would widen its own permissions")]

@@ -30,9 +30,17 @@ Reward composition per rollout:
     the mirror of a wrong abstention, below ABSTAIN_CORRECT.
 
 Admission refuses rows missing ``judge_family``/``writer_family`` (a
-harvest without the columns is exactly what the gate is for), rows whose
-judge family equals the writer family, ``judge_score`` outside [0, 1],
-and valid writes with no ``judge_score`` at all.
+harvest without the columns is exactly what the gate is for; a column of
+spaces is a missing one), rows whose judge family equals the writer
+family, ``judge_score`` outside [0, 1], and valid writes with no
+``judge_score`` at all.
+
+``gold_abstain`` labels the case, not the rollout. A harvest may put it on
+some siblings only (the abstaining ones, say): the one label the group
+carries is then the label of every sibling. Read per rollout, a write
+without the column beside a labelled correct abstention got its judge
+score and won the group. A group with both ``true`` and ``false`` is
+refused.
 
 Advantages are plain group-relative GRPO: ``adv = (r - mean r) / (std r +
 eps)`` over siblings of the same prompt group.
@@ -70,6 +78,8 @@ def _num(x: Any, name: str) -> float:
 
 def admit_rollout(row: Mapping[str, Any], i: int) -> dict[str, Any]:
     """Validate one harvested rollout row; refuses same-family judging."""
+    if not isinstance(row, Mapping):
+        raise ValueError(f"rollout {i}: not an object")
     if not isinstance(row.get("contract_valid"), bool):
         raise ValueError(f"rollout {i}: missing bool 'contract_valid'")
     if not isinstance(row.get("abstained"), bool):
@@ -79,12 +89,12 @@ def admit_rollout(row: Mapping[str, Any], i: int) -> dict[str, Any]:
         raise ValueError(f"rollout {i}: 'gold_abstain' must be bool or absent")
     judge_family = row.get("judge_family")
     writer_family = row.get("writer_family")
-    if not isinstance(judge_family, str) or not judge_family:
+    if not isinstance(judge_family, str) or not judge_family.strip():
         raise ValueError(
             f"rollout {i}: missing 'judge_family' — a harvest without the "
             f"columns is exactly what the cross-family gate must refuse"
         )
-    if not isinstance(writer_family, str) or not writer_family:
+    if not isinstance(writer_family, str) or not writer_family.strip():
         raise ValueError(
             f"rollout {i}: missing 'writer_family' — a harvest without the "
             f"columns is exactly what the cross-family gate must refuse"
@@ -122,6 +132,17 @@ def quality_reward(row: Mapping[str, Any]) -> float:
     return row["judge_score"]
 
 
+def case_label(rows: Sequence[Mapping[str, Any]], g: Any) -> bool | None:
+    """The ``gold_abstain`` of the case: the one label its rollouts carry, or None when none carries one."""
+    labels = {r["gold_abstain"] for r in rows if r["gold_abstain"] is not None}
+    if len(labels) > 1:
+        raise ValueError(
+            f"group {g}: 'gold_abstain' is true on one rollout and false on "
+            f"another — it labels the case, so its rollouts cannot disagree"
+        )
+    return labels.pop() if labels else None
+
+
 def group_advantages(rewards: Sequence[float]) -> list[float]:
     """Plain group-relative GRPO advantages."""
     n = len(rewards)
@@ -139,7 +160,11 @@ def shape_groups(
     """Admit rows, compute rewards, return per-group advantages."""
     out: list[list[dict[str, float]]] = []
     for g, group in enumerate(groups):
+        if not isinstance(group, (list, tuple)):
+            raise ValueError(f"group {g}: not a list of rollouts")
         rows = [admit_rollout(r, f"{g}.{i}") for i, r in enumerate(group)]
+        label = case_label(rows, g)
+        rows = [{**r, "gold_abstain": label} for r in rows]
         rewards = [quality_reward(r) for r in rows]
         judged = [
             r["judge_score"] for r in rows
@@ -203,7 +228,7 @@ def main(argv: list[str] | None = None) -> int:
         for advs in shaped:
             fh.write(json.dumps({"schema": SCHEMA, "group": advs}) + "\n")
     print(json.dumps({"schema": SCHEMA, "groups": len(shaped)}))
-    return 0
+    return 0 if shaped else 1  # an empty harvest is not a shaped batch
 
 
 if __name__ == "__main__":

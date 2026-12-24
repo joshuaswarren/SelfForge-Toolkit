@@ -21,13 +21,29 @@ the NEWEST-STAGE checkpoint in the file when --checkpoint is omitted:
 sft < qgrpo < egrpo). Every suite in SUITES must carry a floor AND rows
 for that checkpoint — a suite with no floor flag, or no rows, is a FAIL;
 a missing floor check is not a pass. ``--selftest`` runs a smoke check.
+
+Edges:
+
+  * A mean AT the floor passes. The comparison is made in decimal, on the
+    numbers as they are written: in binary floating point three scores of
+    0.7 have a mean of 0.6999999999999998, and ten of 0.1 one of
+    0.09999999999999999, and both failed a floor they are equal to.
+  * A floor must be above 0 and at most 1, and a suite gets one floor.
+    ``--floor gpqa-d=0`` (or a negative one) passed every score, and a
+    second ``--floor`` for a suite replaced the first without a word.
+  * Without --checkpoint, the stage names above pick the newest. When the
+    file names several checkpoints and none is a stage name, nothing says
+    which is newest: the gate took the last row's, and now asks for
+    --checkpoint.
 """
 from __future__ import annotations
 
 import argparse
+import decimal
 import json
 import math
 import sys
+from decimal import Decimal
 from typing import Any, Iterable, Mapping
 
 SCHEMA = "retention-floor/1"
@@ -50,6 +66,11 @@ def collect_scores(
 ) -> dict[str, list[float]]:
     """Group suite scores for a checkpoint; None -> newest-stage checkpoint."""
     materialized = list(rows)
+    for i, row in enumerate(materialized):
+        if not isinstance(row, Mapping):
+            raise ValueError(f"row {i}: not an object")
+        if row.get("checkpoint") is not None and not isinstance(row["checkpoint"], str):
+            raise ValueError(f"row {i}: checkpoint must be a name, got {row['checkpoint']!r}")
     target = checkpoint
     if target is None:
         cps = [r["checkpoint"] for r in materialized if isinstance(r.get("checkpoint"), str)]
@@ -57,6 +78,11 @@ def collect_scores(
             target = cps[max(
                 range(len(cps)), key=lambda i: (STAGE_RANK.get(cps[i], -1), i)
             )]
+            if target not in STAGE_RANK and len(set(cps)) > 1:
+                raise ValueError(
+                    f"the file names {len(set(cps))} checkpoints and none is a stage name "
+                    f"({', '.join(sorted(set(STAGE_RANK)))}): name the one to gate with --checkpoint"
+                )
     suites: dict[str, list[float]] = {s: [] for s in SUITES}
     for i, row in enumerate(materialized):
         if target is not None and row.get("checkpoint") != target:
@@ -73,6 +99,28 @@ def collect_scores(
     return suites
 
 
+def _decimal(value: float) -> Decimal:
+    """The number as it is written: repr gives the shortest decimal that reads back as this float."""
+    return Decimal(repr(float(value)))
+
+
+def mean_at_or_above(scores: list[float], floor: float) -> bool:
+    """mean(scores) >= floor, exactly, in decimal.
+
+    `sum(scores) / len(scores) >= floor` in binary floating point is False for three scores of 0.7 against a
+    floor of 0.7. No division is made here: the sum is compared with the floor times the count."""
+    with decimal.localcontext() as context:
+        context.prec = 80  # exact for any count of scores a file can hold
+        return sum(map(_decimal, scores), Decimal(0)) >= _decimal(floor) * len(scores)
+
+
+def decimal_mean(scores: list[float]) -> float:
+    """The mean that the report shows: 0.7 for three scores of 0.7, not 0.6999999999999998 beside a pass."""
+    with decimal.localcontext() as context:
+        context.prec = 80
+        return float(sum(map(_decimal, scores), Decimal(0)) / len(scores))
+
+
 def evaluate_floors(
     suites: Mapping[str, list[float]], floors: Mapping[str, float]
 ) -> dict[str, object]:
@@ -86,12 +134,17 @@ def evaluate_floors(
             detail[suite] = {"pass": False, "reason": "no floor"}
             report["pass"] = False
             continue
+        if isinstance(floor, bool) or not isinstance(floor, (int, float)) or not 0.0 < floor <= 1.0:
+            # also nan. A floor of 0 or below would pass every score: that is no floor.
+            detail[suite] = {"floor": floor, "pass": False, "reason": "floor must be above 0 and at most 1"}
+            report["pass"] = False
+            continue
         if not scores:
             detail[suite] = {"floor": floor, "pass": False, "reason": "no scores"}
             report["pass"] = False
             continue
-        mean = sum(scores) / len(scores)
-        ok = mean >= floor
+        mean = decimal_mean(scores)
+        ok = mean_at_or_above(scores, floor)
         detail[suite] = {"floor": floor, "mean": mean, "n": len(scores), "pass": ok}
         if not ok:
             report["pass"] = False
@@ -122,7 +175,17 @@ def _parse_floor(spec: str) -> tuple[str, float]:
         raise argparse.ArgumentTypeError(
             f"--floor must look like {SUITES}=<score>, got {spec!r}"
         )
-    return suite, float(value)
+    try:
+        floor = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"--floor {spec!r}: {value!r} is not a number") from None
+    # `not 0 < floor <= 1` is also True for nan. A floor of 0 or below passes every score.
+    if not 0.0 < floor <= 1.0:
+        raise argparse.ArgumentTypeError(
+            f"--floor {spec!r}: a floor is a score above 0 and at most 1; "
+            f"0 or less would pass every checkpoint"
+        )
+    return suite, floor
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -138,6 +201,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if not args.inp or not args.floor:
         ap.error("--in and at least one --floor are required")
+    twice = sorted({suite for suite, _ in args.floor if [s for s, _ in args.floor].count(suite) > 1})
+    if twice:
+        ap.error(f"--floor is given more than once for {', '.join(twice)}: the last one would replace the others")
     with open(args.inp, encoding="utf-8") as fh:
         rows = [json.loads(line) for line in fh if line.strip()]
     report = evaluate_floors(collect_scores(rows, args.checkpoint), dict(args.floor))

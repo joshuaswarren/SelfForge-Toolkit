@@ -11,7 +11,9 @@ cheapness without selling correctness. Each harvested rollout carries:
   * ``abstained`` / ``gold_abstain`` / ``judge_family`` / ``writer_family``
     — as in the quality stage, with the same admission rules (families
     required and must differ, ``judge_score`` in [0, 1], valid writes must
-    carry one).
+    carry one). ``gold_abstain`` labels the case: the one label a group
+    carries is the label of every sibling, and a group with both ``true``
+    and ``false`` is refused.
 
 Reward:
 
@@ -64,6 +66,8 @@ def _num(x: Any, name: str) -> float:
 
 
 def admit_rollout(row: Mapping[str, Any], i: int) -> dict[str, Any]:
+    if not isinstance(row, Mapping):
+        raise ValueError(f"rollout {i}: not an object")
     if not isinstance(row.get("contract_valid"), bool):
         raise ValueError(f"rollout {i}: missing bool 'contract_valid'")
     if not isinstance(row.get("abstained"), bool):
@@ -76,12 +80,12 @@ def admit_rollout(row: Mapping[str, Any], i: int) -> dict[str, Any]:
         raise ValueError(f"rollout {i}: 'gold_abstain' must be bool or absent")
     judge_family = row.get("judge_family")
     writer_family = row.get("writer_family")
-    if not isinstance(judge_family, str) or not judge_family:
+    if not isinstance(judge_family, str) or not judge_family.strip():
         raise ValueError(
             f"rollout {i}: missing 'judge_family' — a harvest without the "
             f"columns is exactly what the cross-family gate must refuse"
         )
-    if not isinstance(writer_family, str) or not writer_family:
+    if not isinstance(writer_family, str) or not writer_family.strip():
         raise ValueError(
             f"rollout {i}: missing 'writer_family' — a harvest without the "
             f"columns is exactly what the cross-family gate must refuse"
@@ -106,8 +110,22 @@ def admit_rollout(row: Mapping[str, Any], i: int) -> dict[str, Any]:
     }
 
 
+def case_label(rows: Sequence[Mapping[str, Any]]) -> bool | None:
+    """The ``gold_abstain`` of the case: the one label its rollouts carry, or None when none carries one."""
+    labels = {r.get("gold_abstain") for r in rows} - {None}
+    if len(labels) > 1:
+        raise ValueError(
+            "'gold_abstain' is true on one rollout of the group and false on "
+            "another — it labels the case, so its rollouts cannot disagree"
+        )
+    return labels.pop() if labels else None
+
+
 def efficiency_rewards(rows: Sequence[Mapping[str, Any]]) -> list[float]:
     """Rewards for one admitted group (length factor is group-relative)."""
+    # One label for the case. Read per rollout, a write without the column
+    # beside a labelled correct abstention kept its judge score and won.
+    gold = case_label(rows)
     shortest = min(
         (r["n_tokens"] for r in rows if not r["abstained"] and r["contract_valid"]),
         default=None,
@@ -115,7 +133,7 @@ def efficiency_rewards(rows: Sequence[Mapping[str, Any]]) -> list[float]:
     judged = [
         r["judge_score"] for r in rows
         if r["contract_valid"] and not r["abstained"]
-        and r.get("gold_abstain") is not True
+        and gold is not True
     ]
     ceiling = sum(judged) / len(judged) if judged else None
     rewards: list[float] = []
@@ -123,7 +141,6 @@ def efficiency_rewards(rows: Sequence[Mapping[str, Any]]) -> list[float]:
         if not r["contract_valid"]:
             rewards.append(0.0)
             continue
-        gold = r.get("gold_abstain")
         if r["abstained"]:
             if gold is None:
                 base = ABSTAIN_NEUTRAL
@@ -159,8 +176,13 @@ def shape_groups(
 ) -> list[list[dict[str, float]]]:
     out: list[list[dict[str, float]]] = []
     for g, group in enumerate(groups):
+        if not isinstance(group, (list, tuple)):
+            raise ValueError(f"group {g}: not a list of rollouts")
         rows = [admit_rollout(r, f"{g}.{i}") for i, r in enumerate(group)]
-        rewards = efficiency_rewards(rows)
+        try:
+            rewards = efficiency_rewards(rows)
+        except ValueError as e:
+            raise ValueError(f"group {g}: {e}") from None
         out.append(
             [{"advantage": a, "reward": r} for a, r in zip(group_advantages(rewards), rewards)]
         )
@@ -204,7 +226,7 @@ def main(argv: list[str] | None = None) -> int:
         for advs in shaped:
             fh.write(json.dumps({"schema": SCHEMA, "group": advs}) + "\n")
     print(json.dumps({"schema": SCHEMA, "groups": len(shaped)}))
-    return 0
+    return 0 if shaped else 1  # an empty harvest is not a shaped batch
 
 
 if __name__ == "__main__":

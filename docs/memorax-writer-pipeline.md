@@ -16,6 +16,15 @@ ungrounded quotes, missing/extra fields, non-canonical categories and
 out-of-range confidences reject the pair. `memories: []` segments teach
 abstention.
 
+The builder copies three more rules of the contract as it stands at remnic
+#4097 `a3263db3a`. A quote must carry evidence: 3 or more characters once
+trimmed, one of them a letter, a digit or `_`; a space or one letter is a
+span of almost every turn. A `<CURRENT_TURN>` or `<PRIOR_TURNS>` tag inside
+a turn is shown as `[CURRENT_TURN]` or `[PRIOR_TURNS]`, as remnic renders the
+prompt at inference. The completion carries `content` and `entityRef`
+trimmed, as the remnic parser returns them. A segment whose `id` an earlier
+segment has is rejected.
+
 ```sh
 python3 scripts/memorax_writer_sft.py \
   --in data/memorax_segments.jsonl --out data/memorax_sft_pairs.jsonl
@@ -28,12 +37,23 @@ Rollouts harvested per prompt group are scored by a **cross-family judge**
 contract-valid writes, 0 for contract-invalid, and bounded abstention
 rewards against gold labels. Advantages are plain group-relative GRPO.
 
+`gold_abstain` labels the case. A harvest may write it on some rollouts of
+a group only; the one label the group carries then holds for all of them. A
+group with both `true` and `false` is refused.
+
 ## Stage 2.5 — directional DPO (`directional_dpo.py`)
 
 Between GRPO rounds, preference pairs are mined along ONE direction each:
 `abstention` (emit-vs-abstain decisions vs gold), `grounding` (verbatim
 quote vs fabricated), `brevity` (quality-tied short vs long). Directions
 never mix inside a pair.
+
+What is `chosen` is what the GRPO stages pay. A write is chosen only when
+it is contract-valid and grounded, and never on a gold-abstain case. An
+abstention is chosen only when it is contract-valid. A `grounding` reject
+has an ungrounded quote. The rollouts carry `judge_family` and
+`writer_family`, which must differ, as in the GRPO stages. The run exits 1
+when it emits no pair.
 
 ## Stage 3 — Efficiency GRPO (`efficiency_grpo.py`)
 
@@ -58,6 +78,12 @@ python3 scripts/spec_head_export.py \
 After each stage, GPQA-Diamond and LiveCodeBench scores are gated against
 pinned floors (gpqa-d 0.30, lcb 0.10). A missing suite is a FAIL, not a
 pass — regression below floor stops checkpoint promotion.
+
+A mean at the floor passes: the comparison is made in decimal, so three
+scores of 0.7 meet a floor of 0.7. A floor is above 0 and at most 1, and a
+suite gets one `--floor`. Without `--checkpoint` the newest stage is gated
+(`sft`, `qgrpo`, `egrpo`); a file with several checkpoint names of which
+none is a stage name needs `--checkpoint`.
 
 ```sh
 python3 scripts/retention_floor.py --in evals.jsonl \

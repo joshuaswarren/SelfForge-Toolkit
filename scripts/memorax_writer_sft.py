@@ -15,12 +15,22 @@ Input JSONL (one segment per line):
         "entityRef": "...", "confidence": 0.0,
         "quote": "<verbatim span of current_turn>"}]}
 
-Validation rules (mirror remnic `grounded-write-contract.ts`):
+Validation rules (mirror remnic `grounded-write-contract.ts` and
+`grounded-write-prompt.ts` at remnic #4097 `a3263db3a`):
 
   * exactly the five contract fields — missing or extra keys reject the pair
   * `quote` must be a verbatim contiguous span of `current_turn`
+  * `quote` must carry evidence: 3 or more characters once trimmed, one of
+    them a letter, a digit or `_` (remnic `quoteCarriesEvidence`). A space or
+    one letter is a span of almost every turn and grounds nothing.
   * `confidence` finite in [0, 1]; `entityRef` a string ("" allowed)
   * `memories: []` is the canonical abstention target
+  * the prompt shows `<PRIOR_TURNS>` / `<CURRENT_TURN>` tags inside a turn as
+    `[PRIOR_TURNS]` / `[CURRENT_TURN]`, as remnic renders them at inference
+  * the completion carries `content` and `entityRef` trimmed, as the remnic
+    parser returns them
+  * a segment whose `id` an earlier segment has is rejected: two pairs with
+    one id cannot be told apart, and one's reject reasons replaced the other's
 
 Output JSONL (one pair per line):
 
@@ -36,6 +46,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
 from typing import Any, Iterable, Mapping
 
@@ -52,6 +63,30 @@ ALLOWED_CATEGORIES = frozenset(
 )
 
 
+MIN_QUOTE_EVIDENCE_CHARS = 3  # remnic MIN_QUOTE_EVIDENCE_CHARS
+# What JavaScript's String.prototype.trim removes. Python's str.strip() removes
+# U+001C to U+001F as well and leaves U+FEFF, so it is not the same test.
+_JS_WHITESPACE = "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+_FENCE = re.compile(r"</?(PRIOR_TURNS|CURRENT_TURN)>")
+
+
+def js_trim(text: str) -> str:
+    return text.strip(_JS_WHITESPACE)
+
+
+def quote_carries_evidence(quote: str) -> bool:
+    """remnic `quoteCarriesEvidence`: `trimmed.length >= 3 && /\\w/.test(trimmed)`.
+
+    `length` counts UTF-16 units and `\\w` is ASCII there, so both are here."""
+    trimmed = js_trim(quote)
+    return len(trimmed.encode("utf-16-le")) // 2 >= MIN_QUOTE_EVIDENCE_CHARS and re.search(r"[A-Za-z0-9_]", trimmed) is not None
+
+
+def neutralize_fences(text: str) -> str:
+    """remnic `neutralizeFences`: a fence tag inside a turn cannot close the fence around it."""
+    return _FENCE.sub(r"[\1]", text)
+
+
 def validate_memory(raw: Any, current_turn: str) -> list[str]:
     """Contract-check one teacher memory; returns rejection reasons."""
     reasons: list[str] = []
@@ -65,7 +100,7 @@ def validate_memory(raw: Any, current_turn: str) -> list[str]:
         return reasons
     if not isinstance(raw["category"], str) or raw["category"] not in ALLOWED_CATEGORIES:
         reasons.append(f"category {raw['category']!r} is not allowed")
-    if not isinstance(raw["content"], str) or not raw["content"].strip():
+    if not isinstance(raw["content"], str) or not js_trim(raw["content"]):
         reasons.append("content must be a non-empty string")
     if not isinstance(raw["entityRef"], str):
         reasons.append("entityRef must be a string (empty allowed)")
@@ -75,6 +110,11 @@ def validate_memory(raw: Any, current_turn: str) -> list[str]:
     quote = raw["quote"]
     if not isinstance(quote, str) or not quote:
         reasons.append("quote must be a non-empty verbatim span")
+    elif not quote_carries_evidence(quote):
+        reasons.append(
+            f"quote carries no grounding evidence — needs >= {MIN_QUOTE_EVIDENCE_CHARS} "
+            f"non-space chars including a word char"
+        )
     elif quote not in current_turn:
         reasons.append("quote is not a verbatim span of the current turn")
     return reasons
@@ -82,21 +122,24 @@ def validate_memory(raw: Any, current_turn: str) -> list[str]:
 
 def render_prompt(current_turn: str, prior_turns: Iterable[str]) -> str:
     """Fenced transcript input — mirrors remnic renderCurrentTurnWriteInput."""
-    prior = list(prior_turns)
+    prior = [neutralize_fences(t) for t in prior_turns]
     prior_section = (
         "<PRIOR_TURNS>\n(none)\n</PRIOR_TURNS>\n\n"
         if not prior
         else "<PRIOR_TURNS>\n" + "\n---\n".join(prior) + "\n</PRIOR_TURNS>\n\n"
     )
-    return f"{prior_section}<CURRENT_TURN>\n{current_turn}\n</CURRENT_TURN>"
+    return f"{prior_section}<CURRENT_TURN>\n{neutralize_fences(current_turn)}\n</CURRENT_TURN>"
 
 
 def canonical_completion(memories: list[Mapping[str, Any]]) -> str:
-    """Canonical contract JSON — field order fixed, no drift for SFT."""
+    """Canonical contract JSON — field order fixed, no drift for SFT.
+
+    `content` and `entityRef` are trimmed: the remnic parser stores them so."""
     return json.dumps(
         {
             "memories": [
-                {f: m[f] for f in CONTRACT_FIELDS} for m in memories
+                {f: js_trim(m[f]) if f in ("content", "entityRef") else m[f] for f in CONTRACT_FIELDS}
+                for m in memories
             ]
         },
         ensure_ascii=False,
@@ -115,16 +158,25 @@ def build_pairs(
         "seen": 0, "accepted": 0, "rejected": 0, "abstentions": 0,
         "reject_reasons": {},
     }
+    seen_ids: set[str] = set()
     for i, seg in enumerate(segments):
         stats["seen"] += 1
         seg_id = str(seg.get("id", i)) if isinstance(seg, Mapping) else str(i)
         reasons: list[str] = []
+        repeated = seg_id in seen_ids
+        seen_ids.add(seg_id)
+        if repeated:
+            reasons.append(f'id "{seg_id}" is the id of an earlier segment')
         if not isinstance(seg, Mapping):
             reasons.append("segment is not an object")
         else:
             turn = seg.get("current_turn")
             memories = seg.get("memories")
-            prior = seg.get("prior_turns") or []
+            # Only a missing list is "no prior turns", as remnic's `priorTurns ?? []`.
+            # `or []` took "", 0, {} and false for it too.
+            prior = seg.get("prior_turns")
+            if prior is None:
+                prior = []
             if not isinstance(turn, str) or not turn.strip():
                 reasons.append("current_turn must be a non-empty string")
             if not isinstance(memories, list):
@@ -138,7 +190,7 @@ def build_pairs(
                 not isinstance(t, str) for t in prior
             ):
                 reasons.append("prior_turns must be a list of strings")
-            if not reasons:
+            if not reasons or (repeated and len(reasons) == 1):
                 for m in memories:
                     if not isinstance(m, Mapping):
                         reasons.append("memory entry is not an object")
@@ -146,7 +198,7 @@ def build_pairs(
                         reasons += validate_memory(m, turn)
         if reasons:
             stats["rejected"] += 1
-            stats["reject_reasons"][seg_id] = reasons
+            stats["reject_reasons"][f"{seg_id}#{i}" if repeated else seg_id] = reasons
             continue
         if not memories:
             stats["abstentions"] += 1

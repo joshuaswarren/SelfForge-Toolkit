@@ -220,6 +220,10 @@ def load_public_tasks(source: str | Path) -> list[v5.TaskApple]:
 # Endpoint + candidate extraction
 # ---------------------------------------------------------------------------
 
+class ChatReplyError(ValueError):
+    """The provider did not return a usable completion envelope."""
+
+
 def chat_with_usage(
     endpoint: str, model: str, messages: list[dict[str, str]],
     max_tokens: int = 8192,
@@ -242,9 +246,22 @@ def chat_with_usage(
     )
     t0 = time.monotonic()
     with urllib.request.urlopen(req, timeout=1800) as r:
-        payload = json.loads(r.read())
+        try:
+            payload = json.loads(r.read())
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise ChatReplyError("chat reply is not valid JSON") from None
     gen_s = time.monotonic() - t0
-    msg = payload["choices"][0]["message"]
+    if not isinstance(payload, dict):
+        raise ChatReplyError("chat reply: expected a JSON object")
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise ChatReplyError("chat reply must contain a choice object")
+    msg = choices[0].get("message")
+    if not isinstance(msg, dict):
+        raise ChatReplyError("chat reply: expected a message object")
+    for field in ("content", "reasoning_content"):
+        if msg.get(field) is not None and not isinstance(msg[field], str):
+            raise ChatReplyError(f"chat reply: {field} must be text or null")
     content = msg.get("content") or ""
     reasoning = msg.get("reasoning_content") or ""
     text = content or reasoning
@@ -483,8 +500,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             ap.error(str(e))
 
     def chat_fn(messages, max_tokens):
-        return chat_with_usage(args.endpoint, args.model, messages,
-                               max_tokens, api_key=args.api_key)
+        try:
+            return chat_with_usage(args.endpoint, args.model, messages,
+                                   max_tokens, api_key=args.api_key)
+        except ChatReplyError as exc:
+            # A malformed provider reply is not a failed solve and must not be scored.
+            ap.error(str(exc))
 
     def verify_fn(src, task):
         return v5.verify_apple_pair(

@@ -9,6 +9,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import http.server
+import itertools
 import json
 import os
 import signal
@@ -588,6 +589,153 @@ def test_a_graft_killed_before_the_rename_leaves_the_target_whole_and_the_next_o
     assert sha(files["old"]) == sha(files["new"]) and litter(files["old"].parent) == []
 
 
+class _Disk:
+    """What a directory can hold after the power goes out while the code under test works in it.
+
+    The real directory is what running programs see. This keeps beside it what has been flushed: a file's bytes when the
+    file is flushed, and names when the directory is. A cut keeps what was flushed. Of the changes of names since then it
+    keeps any selection, and a file that was not flushed is there empty, cut short, with zeros where blocks never arrived,
+    or whole. A rename is one change: the new name appears and the old one goes together, or neither."""
+
+    def __init__(self, directory: Path, patcher):
+        self.directory, self.open, self.flushed, self.pending, self.cuts = directory, {}, {}, [], []
+        self.gave_up_the_old = False  # set when the code removes the rollback link on purpose
+        self.names = self._look()
+        self.on_disk = dict(self.names)
+        self.flushed = {inode: self._bytes(inode) for inode in self.open}
+        patcher.setattr(g, "_fsync", self._flush)  # the real one is not needed, and slow
+        for owner, name in ((os, "replace"), (os, "link"), (os, "symlink"), (Path, "unlink")):
+            patcher.setattr(owner, name, self._watched(name, getattr(owner, name)))
+
+    def _look(self) -> dict[str, int | str]:
+        """name -> inode, or the text of a symbolic link. Each inode is held open, so its number is not used again."""
+        names = {}
+        for path in self.directory.iterdir():
+            if path.is_symlink():
+                names[path.name] = os.readlink(path)
+                continue
+            inode = names[path.name] = path.stat().st_ino
+            if inode not in self.open:
+                self.open[inode] = open(path, "rb")
+        return names
+
+    def _bytes(self, inode: int) -> bytes:
+        self.open[inode].seek(0)
+        return self.open[inode].read()
+
+    def _watched(self, name, real):
+        def call(*args, **kwargs):
+            self.cut(f"before {name} {Path(args[0]).name}")
+            if name == "unlink" and args[0].name.endswith(g.BACKUP_SUFFIX):
+                self.gave_up_the_old = True
+            done = real(*args, **kwargs)
+            self.cut(f"after {name} {Path(args[0]).name}")
+            return done
+        return call
+
+    def _flush(self, fd: int) -> None:
+        self.cut("before a flush")
+        inode = os.fstat(fd).st_ino
+        if inode == self.directory.stat().st_ino:
+            self.on_disk, self.pending = dict(self.names), []
+        else:
+            self.flushed[inode] = self._bytes(inode)
+        self.cut("after a flush")
+
+    def cut(self, moment: str) -> list[tuple]:
+        """Every state the disk can be in if the power goes out now: (moment, gave up the old, contents, names)."""
+        names = self._look()
+        change = {name: names.get(name) for name in names.keys() | self.names.keys() if names.get(name) != self.names.get(name)}
+        if change:
+            self.pending.append(change)
+        self.names = names
+        here = []
+        for kept in itertools.product([True, False], repeat=len(self.pending)):
+            after = dict(self.on_disk)
+            for change in itertools.compress(self.pending, kept):
+                after.update(change)
+            after = {name: what for name, what in after.items() if what is not None}
+            for damage in range(4):
+                data = {what: what if isinstance(what, str) else self._after(what, damage) for what in after.values()}
+                here.append((moment, self.gave_up_the_old, data, after))
+        self.cuts += here
+        return here
+
+    def _after(self, inode: int, damage: int) -> bytes:
+        seen = self._bytes(inode)
+        if self.flushed.get(inode) == seen:
+            return seen
+        half = len(seen) // 2
+        return [b"", seen[:half], seen[:half] + bytes(len(seen) - half), seen][damage]
+
+    def distinct(self) -> list[tuple]:
+        return list({(gave_up, tuple(sorted((name, what, data[what]) for name, what in names.items()))): (moment, gave_up, data, names)
+                     for moment, gave_up, data, names in self.cuts}.values())
+
+
+def _power_back(data: dict, names: dict, directory: Path) -> None:
+    """Write out one state of a `_Disk`. Two names of one file are two names of one file again."""
+    directory.mkdir(parents=True)
+    first = {}
+    for name, what in names.items():
+        path = directory / name
+        if isinstance(what, str):
+            path.symlink_to(what)
+        elif what in first:
+            os.link(first[what], path)
+        else:
+            path.write_bytes(data[what])
+            first[what] = path
+
+
+@pytest.mark.parametrize("how", ["plain", "keep-backup", "symlink", "receipt-fails", "rolled-back"])
+def test_a_power_cut_at_any_moment_leaves_a_whole_model_and_the_next_graft_finishes(files, monkeypatch, how):
+    cache, name, old, new = files["old"].parent, files["old"].name, files["old_bytes"], files["new"].read_bytes()
+    options = {"log": lambda _: None, "keep_backup": how == "keep-backup", "replace_symlink": how == "symlink"}
+    if how == "symlink":
+        files["old"].symlink_to(files["old"].rename(files["tmp"] / "blob"))
+    with monkeypatch.context() as patcher:
+        disk = _Disk(cache, patcher)
+        if how == "receipt-fails":  # its flush of the directory is then not there to help
+            patcher.setattr(g, "_write_atomic", lambda *_: (_ for _ in ()).throw(OSError(28, "No space left on device")))
+        if how == "rolled-back":  # what is read after the swap is wrong
+            patcher.setattr(g, "tensor_state", _states(g.tensor_state, ["pre", "unknown"]))
+            with pytest.raises(g.Refused, match="after the swap"):
+                g.graft(files["old"], files["patch"], **options)
+        else:
+            assert g.graft(files["old"], files["patch"], **options)["status"] == "grafted"
+        at_the_end = disk.cut("after the graft returned")
+
+    monkeypatch.setattr(g, "_fsync", lambda fd: None)
+    found = set()
+    for n, (moment, gave_up, data, names) in enumerate(disk.distinct()):
+        target = files["tmp"] / "after" / str(n) / name
+        _power_back(data, names, target.parent)
+        backup, now = Path(f"{target}{g.BACKUP_SUFFIX}"), target.read_bytes()
+        assert now in (old, new), f"{moment}: the model is torn; on the disk: {sorted(names)}"
+        assert gave_up or now == old or (backup.exists() and backup.read_bytes() == old), \
+            f"{moment}: the old file is gone before the new one was checked; on the disk: {sorted(names)}"
+        found.add(now == new)
+        assert g.graft(target, files["patch"], **options)["status"] == ("already" if now == new else "grafted"), moment
+        assert target.read_bytes() == new and not [p for p in target.parent.iterdir() if ".graft-" in p.name], moment
+    assert found == {True, False}, "the cuts fall on both sides of the swap"
+
+    for _, _, data, names in at_the_end:  # what the command reported is still so after a cut
+        assert data[names[name]] == (old if how == "rolled-back" else new)
+        assert how != "keep-backup" or data[names[name + g.BACKUP_SUFFIX]] == old
+
+
+def test_a_power_cut_while_a_patch_is_replaced_leaves_the_old_patch_or_the_new_one(files, monkeypatch):
+    out = files["patch"]
+    before = out.read_bytes()
+    with monkeypatch.context() as patcher:
+        disk = _Disk(out.parent, patcher)
+        g.make_patch(files["old"], files["new"], out, ("blk.40.*", "blk.39.*"))
+    after = out.read_bytes()
+    assert after != before
+    assert {data[names[out.name]] for _, _, data, names in disk.cuts} == {before, after}
+
+
 def test_the_temporary_file_of_a_dead_graft_does_not_take_the_room_of_the_next_one(files, monkeypatch):
     """The disk has room for one copy, and a killed graft's copy is in it. It is removed before the room is measured."""
     cache, need = files["old"].parent, len(files["old_bytes"]) + g.SPACE_MARGIN
@@ -598,6 +746,15 @@ def test_the_temporary_file_of_a_dead_graft_does_not_take_the_room_of_the_next_o
     assert dead.exists(), "a dry run counts it as room and removes nothing"
     assert g.graft(files["old"], files["patch"], log=lambda _: None)["status"] == "grafted"
     assert litter(cache) == [] and sha(files["old"]) == sha(files["new"])
+
+
+def test_the_temporary_file_of_a_dead_graft_goes_even_when_there_is_nothing_left_to_graft(files):
+    """The graft was killed, and then the new file was downloaded in its place."""
+    dead = files["old"].with_name(".model.gguf.graft-99999.tmp")
+    dead.write_bytes(files["old_bytes"])
+    files["old"].write_bytes(files["new"].read_bytes())
+    assert g.graft(files["old"], files["patch"], dry_run=True, log=lambda _: None)["status"] == "already" and dead.exists()
+    assert g.graft(files["old"], files["patch"], log=lambda _: None)["status"] == "already" and not dead.exists()
 
 
 def test_the_temporary_files_of_this_target_are_found_whatever_its_name_and_no_others(files):
@@ -790,7 +947,7 @@ def _hub(root: Path, repo: str, name: str, source: Path, written: float) -> Path
 
 def test_the_hub_cache_is_searched_and_a_link_is_dated_by_the_file_it_names(files, monkeypatch):
     hub = files["tmp"] / "hub"
-    link = _hub(hub, "unsloth/Qwen4-35B-A3B-GGUF", "UD-Q4_K_XL/model-00002-of-00002.gguf", files["old"], BEFORE)
+    link = _hub(hub, "unsloth/Qwen4-35B-A3B-GGUF", "UD-Q4_K_XL/model.gguf", files["old"], BEFORE)
     assert g.hf_snapshots("unsloth/Qwen4-35B-A3B-GGUF", hub) == hub / "models--unsloth--Qwen4-35B-A3B-GGUF" / "snapshots"
     monkeypatch.setenv("HF_HOME", str(files["tmp"]))
     monkeypatch.delenv("HF_HUB_CACHE", raising=False)
@@ -837,14 +994,32 @@ def test_a_link_whose_file_is_gone_is_not_passed_over(files):
     """One shard of two was pruned from the hub cache. The other one is new, and the retrain would still fail."""
     hub = files["tmp"] / "hub"
     first = _hub(hub, "o/m", "model-00001-of-00002.gguf", files["new"], AFTER)
-    assert g.check_cache([hub], manifest=files["manifest"], log=lambda _: None) is True
     second = first.with_name("model-00002-of-00002.gguf")
     os.symlink("../../blobs/0000", second)
     release = release_table(files["tmp"] / "release.json", {"Q4/model.gguf": (files["old"], files["new"])})
     for how in ({"manifest": files["manifest"]}, {"date_only": True}, {"release": release}):
         said = []
         assert g.check_cache([hub], log=said.append, **how) is False
-        assert said[1] == f"MISSING  {second}: a link to ../../blobs/0000, which is not there; download the file again"
+        assert said[1:] == [f"MISSING  {second}: a link to ../../blobs/0000, which is not there; download the file again"]
+
+
+def test_a_shard_that_is_not_there_at_all_is_not_passed_over(files, capsys):
+    """A download that died between the shards: what is there is right, and it is half a model."""
+    cache = files["tmp"] / "download"
+    cache.mkdir()
+    first, second = (cache / f"model-0000{n}-of-00002.gguf" for n in (1, 2))
+    first.write_bytes(files["new"].read_bytes())
+    os.utime(first, (AFTER, AFTER))
+    release = release_table(files["tmp"] / "release.json", {first.name: (files["old"], files["new"])})
+    for how in ({"manifest": files["manifest"]}, {"date_only": True}, {"release": release}):
+        said = []
+        assert g.check_cache([cache], log=said.append, **how) is False
+        assert len(said) == 2 and said[0].startswith("PASS") and said[1].startswith(f"MISSING  {second}: ")
+        assert g.check_cache([first], log=lambda _: None, **how) is True, "a shard asked for by name answers for itself"
+    assert g.main(["check", str(cache), "--release-file", str(files["tmp"] / "release.json")]) == 1
+    assert "REFUSED  do not retrain" in capsys.readouterr().out
+    second.write_bytes(files["new"].read_bytes())
+    assert g.check_cache([cache], release=release, log=lambda _: None) is True
 
 
 def test_a_linked_directory_is_searched_once(files):
@@ -1068,6 +1243,21 @@ def test_a_dropped_download_goes_on_where_it_stopped(files, hub):
     assert [b - a for a, b in zip(starts, starts[1:])] == [1000] * (g.TRIES + 3)
     g.graft(files["old"], hub.out, log=lambda _: None)
     assert files["old"].read_bytes() == files["new"].read_bytes()
+
+
+def test_a_fetch_that_is_killed_leaves_nothing(files, hub):
+    """A real process, killed with SIGKILL when the tensors are on the disk and before there is a patch."""
+    driver = textwrap.dedent(f"""
+        import os, signal, sys
+        sys.path.insert(0, {str(SCRIPTS)!r})
+        import gguf_delta_graft as g
+        g.HUB = {g.HUB!r}
+        g._write_patch = lambda *_: os.kill(os.getpid(), signal.SIGKILL)
+        g.fetch_patch({str(files["old"])!r}, {str(hub.out)!r}, g.load_release({str(hub.table)!r}))
+    """)
+    done = subprocess.run([sys.executable, "-c", driver], capture_output=True, text=True, timeout=120)
+    assert done.returncode == -signal.SIGKILL and hub.sent > 0, done.stderr
+    assert no_patch(hub)
 
 
 @pytest.mark.parametrize("break_it, error, says, tries", [

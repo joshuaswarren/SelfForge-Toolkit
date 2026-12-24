@@ -364,6 +364,8 @@ def merge_linear(
 ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
     """Weighted linear soup ``sum_i w_i * sd[i]`` with optional layer scoping."""
     keys = _validate_same_schema(state_dicts)
+    if type(anchor_idx) is not int or anchor_idx not in range(len(state_dicts)):
+        raise ValueError(f"anchor_idx must name a checkpoint at index 0 to {len(state_dicts) - 1}, got {anchor_idx!r}")
     ws = _normalize_weights(weights, len(state_dicts))
     out: dict[str, torch.Tensor] = {}
     merged_keys = 0
@@ -1072,6 +1074,8 @@ def merge_swudi(
     participation-ratio rank per layer).
     """
     keys = _validate_same_schema(state_dicts)
+    if type(anchor_idx) is not int or anchor_idx not in range(len(state_dicts)):
+        raise ValueError(f"anchor_idx must name a checkpoint at index 0 to {len(state_dicts) - 1}, got {anchor_idx!r}")
     method = "swudi" if rank_ratio is not None else "aswudi"
     out: dict[str, torch.Tensor] = {}
     spectral_keys = 0

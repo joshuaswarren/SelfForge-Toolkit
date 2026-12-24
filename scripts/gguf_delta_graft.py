@@ -68,6 +68,7 @@ import http.client
 import json
 import os
 import re
+import stat
 import sys
 import tempfile
 import time
@@ -703,6 +704,25 @@ def _try_rollback_link(target: Path, name: Path) -> None:
     name.unlink()
 
 
+def _target_generation(target: Path) -> tuple[bool, tuple[int, ...], tuple[int, ...]]:
+    def identity(info: os.stat_result) -> tuple[int, ...]:
+        # Linking/unlinking the rollback name changes ctime, not the data mtime.
+        return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns
+
+    entry = target.lstat()
+    is_link = stat.S_ISLNK(entry.st_mode)
+    return is_link, identity(entry), identity(target.stat() if is_link else entry)
+
+
+def _require_same_target(target: Path, expected: tuple[bool, tuple[int, ...], tuple[int, ...]]) -> None:
+    try:
+        if _target_generation(target) == expected:
+            return
+    except FileNotFoundError:
+        pass
+    raise Refused(f"target changed while the graft was being prepared: {target}")
+
+
 def _verify_swapped(target: Path, verified: os.stat_result, manifest: dict[str, Any]) -> None:
     now = os.stat(target)
     if (now.st_dev, now.st_ino, now.st_size) != (verified.st_dev, verified.st_ino, verified.st_size):
@@ -732,7 +752,8 @@ def graft(target: Path, patch: Path, *, keep_backup: bool = False, replace_symli
     # The target is looked at under the lock, not before it. A running graft's rollback link looks like one that a dead
     # graft left, and by the time the lock is free it can be the only copy of the old file, kept by --keep-backup.
     with _locked(directory):
-        is_link = target.is_symlink()
+        original = _target_generation(target)
+        is_link = original[0]
         if is_link and not replace_symlink:
             raise Refused(f"{target} is a symbolic link to {os.readlink(target)}. A cache that names files by "
                           f"their hash would then hold the new file under the old hash. Pass --replace-symlink to put "
@@ -782,6 +803,7 @@ def graft(target: Path, patch: Path, *, keep_backup: bool = False, replace_symli
             if written_sha != manifest["result"]["sha256"]:
                 raise Refused(f"the grafted file would not hash to the manifest's result: {written_sha[:16]}…, "
                               f"wanted {manifest['result']['sha256'][:16]}…")
+            _require_same_target(target, original)
             log(f"would graft {len(plan)} tensors ({patched} bytes) into {target} ({summary['size']} bytes): the file "
                 f"hashes to the manifest's old file and, with the patch, to its new one; nothing written")
             return {"status": "dry-run", **summary}
@@ -797,12 +819,15 @@ def graft(target: Path, patch: Path, *, keep_backup: bool = False, replace_symli
                 raise Refused(f"the grafted file does not hash to the manifest's result: wrote {written_sha[:16]}…, "
                               f"read back {on_disk[:16]}…, wanted {manifest['result']['sha256'][:16]}…")
             verified = os.stat(tmp)
+            # The flock only coordinates other grafters, not cache updates.
+            _require_same_target(target, original)
             if is_link:
                 os.symlink(os.readlink(target), backup)
             else:
                 os.link(target, backup)
             made_backup = True
             _fsync_dir(directory)
+            _require_same_target(target, original)
             # `swapped` before the rename, and the rollback told by the temporary file: a signal that arrives as
             # `os.replace` returns lands before the next line runs, with the rename committed. Taken for a failure
             # before the swap, its cleanup would remove `backup`, the old file's last other name, and leave the

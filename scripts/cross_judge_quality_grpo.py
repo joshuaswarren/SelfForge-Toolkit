@@ -162,6 +162,8 @@ def shape_groups(
     for g, group in enumerate(groups):
         if not isinstance(group, (list, tuple)):
             raise ValueError(f"group {g}: not a list of rollouts")
+        if not group:
+            raise ValueError(f"group {g}: no rollouts")
         rows = [admit_rollout(r, f"{g}.{i}") for i, r in enumerate(group)]
         label = case_label(rows, g)
         rows = [{**r, "gold_abstain": label} for r in rows]
@@ -224,9 +226,10 @@ def main(argv: list[str] | None = None) -> int:
     with open(args.inp, encoding="utf-8") as fh:
         groups = [json.loads(line)["group"] for line in fh if line.strip()]
     shaped = shape_groups(groups)
-    with open(args.out, "w", encoding="utf-8") as fh:
-        for advs in shaped:
-            fh.write(json.dumps({"schema": SCHEMA, "group": advs}) + "\n")
+    if shaped:
+        with open(args.out, "w", encoding="utf-8") as fh:
+            for advs in shaped:
+                fh.write(json.dumps({"schema": SCHEMA, "group": advs}) + "\n")
     print(json.dumps({"schema": SCHEMA, "groups": len(shaped)}))
     return 0 if shaped else 1  # an empty harvest is not a shaped batch
 

@@ -278,6 +278,33 @@ def test_a_nan_log_prob_on_a_trained_token_is_refused_and_a_large_finite_ratio_i
     assert torch.isfinite(loss) and torch.isfinite(grad).all() and grad[1, 1, 1] == 0
 
 
+LOGP, OLD, MASK, PASSED, TOOLS = range(5)
+
+
+@pytest.mark.parametrize("which, damage", [
+    # One value per rollout or per effort broadcasts, and gives a loss, over tokens or rollouts it does not describe.
+    ((OLD,), lambda t: t[..., :1]), ((MASK,), lambda t: t[..., :1]),
+    ((PASSED,), lambda t: t[:, :1]), ((TOOLS,), lambda t: t[:, :1]),
+    # `~` of an integer mask is not its opposite, and a float pass could be a score.
+    ((MASK,), lambda t: t.long()), ((PASSED,), lambda t: t.float()),
+    ((LOGP, OLD, MASK), lambda t: t[:2]), ((LOGP, OLD, MASK), lambda t: t.unsqueeze(-1)),
+], ids=["old-one-token", "mask-one-token", "passed-one-rollout", "tools-one-rollout", "mask-integer", "passed-float",
+        "two-efforts", "four-dimensions"])
+def test_one_argument_of_the_wrong_shape_or_type_is_refused(which, damage):
+    batch = _batch(5)
+    for i in which:
+        batch[i] = damage(batch[i])
+    with pytest.raises(ValueError, match=r"expected \[effort, rollout, token\]"):
+        qwen.grpo_loss(CFG, "compression", *batch)
+
+
+def test_one_rollout_without_a_trained_token_is_refused():
+    batch = _batch(5)
+    batch[MASK][1, 3] = False
+    with pytest.raises(ValueError, match="empty rollout"):
+        qwen.grpo_loss(CFG, "compression", *batch)
+
+
 def test_nan_counts_and_a_nan_clip_are_refused():
     batch = _batch(6, seed=4)
     tools = batch[4].float()

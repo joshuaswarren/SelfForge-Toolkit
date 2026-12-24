@@ -840,7 +840,8 @@ def test_a_link_whose_file_is_gone_is_not_passed_over(files):
     assert g.check_cache([hub], manifest=files["manifest"], log=lambda _: None) is True
     second = first.with_name("model-00002-of-00002.gguf")
     os.symlink("../../blobs/0000", second)
-    for how in ({"manifest": files["manifest"]}, {"date_only": True}):
+    release = release_table(files["tmp"] / "release.json", {"Q4/model.gguf": (files["old"], files["new"])})
+    for how in ({"manifest": files["manifest"]}, {"date_only": True}, {"release": release}):
         said = []
         assert g.check_cache([hub], log=said.append, **how) is False
         assert said[1] == f"MISSING  {second}: a link to ../../blobs/0000, which is not there; download the file again"
@@ -911,6 +912,8 @@ def test_a_manifest_that_cannot_be_read_exits_as_bad_input_and_not_as_a_refusal(
     path.write_bytes(data)
     assert g.main(["check", str(files["new"]), "--manifest", str(path)]) == 2
     assert "the manifest is not JSON" in capsys.readouterr().err
+    assert g.main(["check", str(files["new"]), "--release-file", str(path)]) == 2
+    assert "not a release table (not JSON" in capsys.readouterr().err
 
 
 def test_a_patch_whose_manifest_text_is_damaged_is_bad_input(files, capsys):

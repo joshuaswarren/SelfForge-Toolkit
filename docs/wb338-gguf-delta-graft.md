@@ -188,15 +188,13 @@ server. No model is downloaded.
 python3 -m pytest tests/test_gguf_delta_graft.py tests/test_train_gguf_unsloth.py -q
 ```
 
-Eleven more cover a retry after a killed graft, a second graft that gets the lock late, a backup
-that cannot be removed, and what `check` does with missing files and unreadable manifests.
-
 They cover: tensor offsets against a second reader written with `struct`; a grafted file equal to
 the published one byte for byte; each refusal with the target unchanged and nothing left beside
 it; a failure at the flush, the rename, the rollback link and after the swap; a real process
 killed at the rename; a fetched patch equal to the one made from both files, for no more bytes than
 its tensors and their padding; dropped, refused, wrong and damaged downloads; and the rows of the
-table above.
+table above. They also cover a retry after a killed graft, a second graft that gets the lock late, a
+backup that cannot be removed, and what `check` does with missing files and unreadable manifests.
 
 On real files, by hand on 2026-12-23: `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` (2,006,805,984 bytes) from
 before the update was STALE, `fetch-patch` downloaded its 30 `blk.40.*` tensors (915,168,256 bytes),

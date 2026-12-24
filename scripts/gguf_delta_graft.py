@@ -273,7 +273,7 @@ def load_release(path: Path = DEFAULT_RELEASE) -> dict[str, Any]:
         release = json.loads(Path(path).read_text(encoding="utf-8"))
     except OSError as e:
         raise BadInput(f"{path}: {e.strerror}") from None
-    except ValueError as e:
+    except (ValueError, RecursionError) as e:
         raise bad(f"not JSON: {e}") from None
     if not isinstance(release, dict) or release.get("schema") != RELEASE_SCHEMA:
         raise bad(f"schema is not {RELEASE_SCHEMA}")
@@ -879,7 +879,7 @@ def check_cache(paths: list[Path], *, manifest: dict[str, Any] | None = None, re
     ok = True
     hashed: dict[str, tuple[str, str]] = {}  # the hub cache links one blob from several snapshots
     for path in files:
-        if release is not None:
+        if release is not None and path.exists():
             real = os.path.realpath(path)
             if real not in hashed:
                 hashed[real] = release_state(path, release)

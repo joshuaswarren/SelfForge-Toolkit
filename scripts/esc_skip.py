@@ -284,13 +284,18 @@ class EmbeddingSkip(torch.nn.Module):
         # would otherwise get the previous prompt's embedding in its shortcuts.
         if not self._enabled or not isinstance(output, torch.Tensor):
             return
-        if self._normed is not None and self._last_runs < self.plan.invocations[-1]:
+        if self._normed is None:
+            self._store(output)
+        elif self._last_runs < self.plan.invocations[-1]:
             # A later lookup of this forward, or the token lookup of a new forward that entered below
             # the attached module after one that never reached the end of its last layer (an error, an
             # interrupt). Only the first layer can tell: it does not run again within one forward.
             self._pending = (output, self._pending[1] + 1)
-            return
-        self._store(output)
+        elif self._pending[0] is None:
+            # The layers are done. This is the next forward's token lookup, or one more of this forward
+            # (a multi-token prediction head). The first layer tells these apart too: until it runs, the
+            # stored embedding stays for the layers that gradient checkpointing runs again.
+            self._pending = (output, 1)
 
     def _store(self, output: torch.Tensor) -> None:
         self._last_runs = self._first_runs = 0
@@ -339,8 +344,11 @@ class EmbeddingSkip(torch.nn.Module):
         if index == 0:
             if self.scale_delta is None:
                 return None
-            factor = (1.0 + self.scale_delta).to(device=h.device, dtype=h.dtype)
-            out = (h.unflatten(-1, (streams, hidden)) * factor.unsqueeze(-1)).flatten(-2)
+            # Only the product is rounded to the stream's type. The factor itself is 1 in bfloat16 for
+            # every scale_delta from -0.0019 to 0.0039, which is all a small learning rate reaches.
+            wide = torch.promote_types(h.dtype, torch.float32)
+            factor = (1.0 + self.scale_delta).to(device=h.device, dtype=wide)
+            out = (h.to(wide).unflatten(-1, (streams, hidden)) * factor.unsqueeze(-1)).flatten(-2).to(h.dtype)
         else:
             coefficient = self.alpha[index - 1].unsqueeze(-1) * (1.0 + self.gain_delta)
             shortcut = normed.unsqueeze(-2) * coefficient.to(h.device)

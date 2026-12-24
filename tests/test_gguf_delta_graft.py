@@ -734,6 +734,82 @@ def test_a_power_cut_while_a_patch_is_replaced_leaves_the_old_patch_or_the_new_o
     after = out.read_bytes()
     assert after != before
     assert {data[names[out.name]] for _, _, data, names in disk.cuts} == {before, after}
+@pytest.mark.parametrize("linked", [False, True], ids=["file", "symlink"])
+def test_a_graft_killed_at_any_step_can_be_run_again(files, linked):
+    """SIGKILL in place of each call that changes the disk or flushes it, one call later every time. The target is
+    always one whole file, and the next graft leaves nothing of the dead one but the only copy of the old file."""
+    target, new_bytes, blob = files["old"], files["new"].read_bytes(), files["tmp"] / "blob"
+    backup, receipt = (Path(str(target) + suffix) for suffix in (g.BACKUP_SUFFIX, g.RECEIPT_SUFFIX))
+    driver = files["tmp"] / "driver.py"
+    driver.write_text(textwrap.dedent(f"""
+        import os, signal, sys
+        sys.path.insert(0, {str(SCRIPTS)!r})
+        import gguf_delta_graft as g
+        left = int(sys.argv[1])
+        def dies(real):
+            def call(*args, **kwargs):
+                global left
+                if left == 0:
+                    os.kill(os.getpid(), signal.SIGKILL)
+                left -= 1
+                return real(*args, **kwargs)
+            return call
+        for name in ("open", "fsync", "link", "symlink", "replace", "unlink"):
+            setattr(os, name, dies(getattr(os, name)))
+        g.graft({str(target)!r}, {str(files["patch"])!r}, replace_symlink={linked})
+    """))
+    killed = {"old": 0, "new": 0}
+    for step in range(100):
+        for path in (target, backup, receipt):
+            path.unlink(missing_ok=True)
+        (blob if linked else target).write_bytes(files["old_bytes"])
+        if linked:
+            target.symlink_to(blob)
+        done = subprocess.run([sys.executable, str(driver), str(step)], capture_output=True, text=True, timeout=120)
+        if done.returncode == 0:
+            break
+        assert done.returncode == -signal.SIGKILL, done.stderr
+        found = {files["old_bytes"]: "old", new_bytes: "new"}.get(target.read_bytes(), "torn")
+        assert found != "torn", f"killed at step {step}"
+        killed[found] += 1
+        kept = [backup.name] if found == "new" and os.path.lexists(backup) else []
+
+        again = g.graft(target, files["patch"], replace_symlink=linked, log=lambda _: None)
+        assert again["status"] == {"old": "grafted", "new": "already"}[found], f"killed at step {step}"
+        assert (sha(target), litter(target.parent)) == (sha(files["new"]), kept), f"killed at step {step}"
+        for old in [backup] * len(kept) + [blob] * linked:
+            assert sha(old) == files["manifest"]["base"]["sha256"], f"{old.name}, killed at step {step}"
+    assert done.returncode == 0 and min(killed.values()) >= 5, killed
+
+
+def test_what_a_dead_graft_left_goes_also_when_the_file_is_the_new_one_by_now(files):
+    """A graft was killed, and the new file was downloaded instead. What it left is as large as the model."""
+    dead = files["old"].with_name(".model.gguf.graft-99999.tmp")
+    dead.write_bytes(files["old_bytes"])
+    files["old"].write_bytes(files["new"].read_bytes())
+    assert g.graft(files["old"], files["patch"], dry_run=True, log=lambda _: None)["status"] == "already"
+    assert dead.exists(), "a dry run removes nothing"
+    said = []
+    assert g.graft(files["old"], files["patch"], log=said.append)["status"] == "already"
+    assert not dead.exists() and dead.name in said[0]
+    assert sha(files["old"]) == sha(files["new"])
+
+
+def test_a_leftover_that_cannot_be_removed_does_not_fail_the_graft(files, monkeypatch):
+    dead, real, said = files["old"].with_name(".model.gguf.graft-99999.tmp"), Path.unlink, []
+    dead.write_bytes(b"x")
+
+    def unlink(self, *args, **kwargs):
+        if self == dead:
+            raise OSError(30, "Read-only file system")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    for status in ("grafted", "already"):
+        assert g.graft(files["old"], files["patch"], log=said.append)["status"] == status
+        assert "could not be removed: Read-only file system" in said[0]
+        said.clear()
+    assert dead.exists() and sha(files["old"]) == sha(files["new"])
 
 
 def test_the_temporary_file_of_a_dead_graft_does_not_take_the_room_of_the_next_one(files, monkeypatch):

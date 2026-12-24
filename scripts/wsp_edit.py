@@ -385,6 +385,8 @@ def apply_lora_patch(model: torch.nn.Module, patch: Mapping) -> list[str]:
     Only for evaluation on a copy — the saved artifact stays unmerged, and the
     caller must not save the resulting model as base weights. Every target is
     checked before the first weight changes: a refusal leaves the model as is.
+    A target gets a weight of its own: PEFT changes only the named layer, so a
+    head tied to the embedding must not change the embedding with it.
     """
     modules, tensors = dict(model.named_modules()), patch["tensors"]
     names = sorted({key.removeprefix("base_model.model.").removesuffix(".weight")
@@ -407,7 +409,8 @@ def apply_lora_patch(model: torch.nn.Module, patch: Mapping) -> list[str]:
         deltas.append((linear, delta))
     with torch.no_grad():
         for linear, delta in deltas:
-            linear.weight.add_(delta)
+            linear.weight = torch.nn.Parameter(linear.weight + delta,
+                                               requires_grad=linear.weight.requires_grad)
     return names
 
 
@@ -573,6 +576,9 @@ def contract_stratum(task: Mapping) -> int:
     if not 0 <= offset < span or tokens[lo + offset] != CLOSED_SLICE_MARKER:
         raise Refused(f"task {task.get('task_id')!r} does not state its answer exactly once, "
                       "after the marker, in the first eighth of its context")
+    if tokens[:-1].count(CLOSED_SLICE_MARKER) != 1:
+        raise Refused(f"task {task.get('task_id')!r} has a second contract, so its question "
+                      "has two answers")
     return max(k for k in range(CLOSED_SLICE_STRATA)
                if k * span // CLOSED_SLICE_STRATA <= offset)
 
@@ -630,8 +636,9 @@ def lt2_policy(model: torch.nn.Module, n_loops: int | None = None):
 
 
 def score_closed_slice(policy: Callable[[Sequence[int]], int], tasks: Sequence[dict]) -> dict:
-    """Solve fraction over the slice, and the count per depth stratum;
-    effort = one answer token per task. ``slice_digest`` names the tasks."""
+    """Solve fraction over the slice, the count per depth stratum, and ``hits``
+    per task; effort = one answer token per task. ``slice_digest`` names the
+    tasks."""
     depths = [contract_stratum(task) for task in tasks]
     hits = [policy(task["tokens"]) == task["answer"] for task in tasks]
     strata = [{"n": 0, "solved": 0} for _ in range(CLOSED_SLICE_STRATA)]
@@ -642,7 +649,7 @@ def score_closed_slice(policy: Callable[[Sequence[int]], int], tasks: Sequence[d
         [[list(task["tokens"]), task["answer"]] for task in tasks]).encode()).hexdigest()[:16]
     return {"n": len(tasks), "solved": sum(hits), "slice_digest": digest,
             "solve_rate": sum(hits) / len(hits) if hits else 0.0,
-            "effort": float(len(tasks)), "strata": strata}
+            "effort": float(len(tasks)), "strata": strata, "hits": hits}
 
 
 def closed_slice_gate(base: Mapping, edit: Mapping) -> dict:
@@ -650,7 +657,9 @@ def closed_slice_gate(base: Mapping, edit: Mapping) -> dict:
     by contract depth: the edit may not solve fewer tasks in any stratum. A
     total can hide far contracts lost for near ones gained. 0 against 0 is
     not a pass: in one stratum it is listed as unmeasured, which costs the
-    battery its plain ``pass`` (``gate_verdict``), and over all it fails."""
+    battery its plain ``pass`` (``gate_verdict``), and over all it fails.
+    ``lost_tasks`` has the index of every task that only the base solves: a
+    trade inside one stratum still passes, but the report shows it."""
     if base["slice_digest"] != edit["slice_digest"]:
         raise Refused("base and edit were scored on different slices: a harder or easier "
                       "slice would look like a regression or hide one")
@@ -671,14 +680,16 @@ def closed_slice_gate(base: Mapping, edit: Mapping) -> dict:
         "regressed_strata": regressed,
         "unmeasured_strata": [k for k, (b, e) in enumerate(pairs)
                               if b["solved"] == e["solved"] == 0],
-        # shortcut: a trade inside one stratum still passes, go per-task (as
-        # NIAH does per key) when a real model shows one
+        "lost_tasks": [i for i, (b, e) in enumerate(zip(base["hits"], edit["hits"], strict=True))
+                       if b and not e],
+        # shortcut: a trade inside one stratum still passes, fail on lost_tasks
+        # (as NIAH does per key) when a real model shows one
         "pass": edit["solved"] >= 1 and not regressed,
     }
 
 
 def _max_and_median(weight: torch.Tensor) -> tuple[float, float]:
-    magnitude = weight.detach().abs().flatten().double()
+    magnitude = weight.detach().abs().flatten().cpu().double()  # Metal has no float64
     if not magnitude.isfinite().all():
         raise Refused("a weight is not finite, so its tensor has no max/median ratio")
     return float(magnitude.max()), float(magnitude.median())
@@ -706,7 +717,13 @@ def weight_outlier_gate(
     reported as unmeasured (``base: None``) and does not fail; ``measured``
     counts the tensors the gate did judge. Each row also has the ``[base,
     edit]`` max and median: a ratio can grow from either one."""
-    base_params, edit_params = dict(base.named_parameters()), dict(edited.named_parameters())
+    # a tied weight has two names, and both must be found
+    base_params, edit_params = (dict(model.named_parameters(remove_duplicate=False))
+                                for model in (base, edited))
+    missing = [name for name in tensors if name not in base_params or name not in edit_params]
+    if missing or not tensors:
+        raise Refused(f"the outlier gate needs the names of weights both models have, "
+                      f"got {missing or 'none'}")
     rows = {}
     for name in tensors:
         arms = _max_and_median(base_params[name]), _max_and_median(edit_params[name])
@@ -841,7 +858,8 @@ def run_gates(
       4,096 tokens are ``pass-short-niah``;
     - weight outliers: the LoRA edit does not raise the max/median ratio of
       a weight it touches past ``OUTLIER_GROWTH_LIMIT`` times its base;
-    - NIAH recall: the edit loses no key the base model recalls;
+    - NIAH recall: the edit loses no key the base model recalls, and recalls
+      two or more, because one constant answer always recalls one;
     - dt monotonicity: judged again here from the sweep's own curve.
 
     A retention gate also needs the edited model to solve something: 0 against
@@ -887,9 +905,10 @@ def run_gates(
                                score_closed_slice(lt2_policy(work, n_loops), slice_tasks))
     # measured, not read from the task's own "ctx_len": the 5k verdict hangs on it
     ctx_len = min(len(task["tokens"]) for task in slice_tasks)
+    # 2 keys: a model that gives one value for every key always recalls 1
     niah = lrg.recall_regression_gate(
         score_niah_recall(model, ctx_len=niah_ctx, n_loops=n_loops),
-        score_niah_recall(work, ctx_len=niah_ctx, n_loops=n_loops), min_keys=1)
+        score_niah_recall(work, ctx_len=niah_ctx, n_loops=n_loops), min_keys=2)
 
     def effect(seed: int) -> dict:
         """Edit vs placebo on the same tasks, which no other seed and no

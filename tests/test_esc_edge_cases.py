@@ -148,6 +148,51 @@ def test_a_backward_through_checkpointed_layers_does_not_look_like_a_new_forward
         assert torch.allclose(plain, replayed, rtol=0, atol=1e-12)
 
 
+def test_a_lookup_after_the_last_layer_leaves_the_checkpointed_gradients_alone():
+    """A multi-token prediction head looks up the shifted tokens when the layers are done. The layers that
+    checkpointing then ran again took that lookup for the token embedding, and the gradients were wrong."""
+    from torch.utils.checkpoint import checkpoint
+
+    class WithHead(LoopedLM):
+        replay = False
+
+        def forward(self, input_ids=None, **_kw):
+            h = self.embed_tokens(input_ids).repeat(1, 1, self.config.hc_count)
+            for index in self.schedule():
+                layer = self.layers[index]
+                h = checkpoint(layer, h, use_reentrant=False) if self.replay else layer(h)
+            logits = self.readout(h)
+            self.embed_tokens(torch.roll(input_ids, -1, 1))
+            return SimpleNamespace(logits=logits)
+
+    model = WithHead().double()
+    esc = es.attach(model).double()
+    randomize(esc)
+    ids = ids_for(model)
+    grads = []
+    for model.replay in (False, True):
+        loss = model(input_ids=ids).logits.logsumexp(-1).mean()
+        grads.append(torch.autograd.grad(loss, list(esc.parameters())))
+    for plain, replayed in zip(*grads):
+        assert torch.allclose(plain, replayed, rtol=0, atol=1e-12)
+
+
+def test_a_small_embedding_scale_reaches_a_bfloat16_stream():
+    """1.003 is 1 in bfloat16. The scale is applied before the rounding, so the stream still moves by 0.3%."""
+    model = LoopedLM(vocab=400, hidden=256, streams=2).to(torch.bfloat16)
+    seen = []
+    esc = es.attach(model)
+    model.layers[0].register_forward_pre_hook(lambda _module, args: seen.append(args[0].double()))
+    ids = torch.arange(400).unsqueeze(0)
+    with torch.no_grad():
+        model(input_ids=ids)
+        esc.scale_delta.copy_(torch.tensor([0.003, -0.003]))
+        model(input_ids=ids)
+    base, scaled = (h.unflatten(-1, (2, 256)) for h in seen)
+    moved = (scaled * base).sum((0, 1, 3)) / base.square().sum((0, 1, 3)) - 1
+    assert moved.tolist() == pytest.approx([0.003, -0.003], rel=0.2)
+
+
 # ---- the handle ----------------------------------------------------------------------------
 
 def test_attached_returns_the_esc_of_a_model_whose_handle_was_dropped():

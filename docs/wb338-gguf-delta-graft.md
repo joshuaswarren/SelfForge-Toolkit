@@ -89,11 +89,11 @@ and in the hub cache it leaves the new bytes in a blob named by the old hash.
 Nothing before step 6 touches the target.
 
 1. The patch's tensors are hashed against its manifest.
-2. The directory is locked (`flock`), so a second graft there is refused. The temporary file of a
-   graft that was killed is removed. The target's selected tensors are hashed. The new ones: nothing
-   to do. The old ones: go on. Neither, or some of each: refused.
-3. The hard link of a graft that was killed is removed. Then free space for one more copy of the
-   file is checked.
+2. The directory is locked (`flock`), so a second graft there is refused. The target's selected
+   tensors are hashed. The new ones: nothing to do. The old ones: go on. Neither, or some of each:
+   refused.
+3. What a graft that was killed left behind is removed, also when the target is already the new
+   file. Then free space for one more copy of the file is checked.
 4. A temporary file is written beside the target: the target's bytes, with the patch's bytes at the
    selected tensors' offsets. The bytes read must hash to the manifest's old file. This is where a
    file that differs from the old one outside `blk.40.*` is caught.

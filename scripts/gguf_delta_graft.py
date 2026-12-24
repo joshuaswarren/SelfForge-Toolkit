@@ -3,8 +3,11 @@
 
 A publisher replaces a few tensors of a large GGUF (the case this was written for: ``blk.40.*`` of a 36 GB
 Qwen4 file, 594 MB of tensors). Every machine that holds the old file would download all of it again. This
-makes a small patch on the one machine that has both files, and applies it everywhere else.
+makes a small patch, on one machine that has both files or from the old file and a download of the changed
+tensors alone, and applies it everywhere else.
 
+    fetch-patch make the patch from the cached old file and the published release: only the selected tensors
+                are downloaded, by byte range. Refused unless old + patch hashes to the published file.
     make-patch  compare the old and the new file, and write the selected tensors of the new one as a small
                 GGUF with a manifest. Refused unless the two files are the same outside those tensors, so
                 that old + patch is the new file to the byte.
@@ -35,13 +38,14 @@ be grafted, and ``make-patch`` refuses to make such a patch. The temporary file 
 the model. One file at a time: for a split model, make and apply a patch for each shard that changed.
 The lock is ``flock`` on the directory, so this runs on Linux and macOS and not on Windows.
 
-``check`` uses two kinds of evidence. With ``--manifest`` it hashes the selected tensors of each file, which
-settles it: new, old, or neither. Without one, or for a file the manifest does not describe, it has only the
-file's modification time. A file last written before ``--cutoff`` (2026-12-07 UTC by default) cannot be a
-file published after it. A file written later proves nothing, because a copy of an old file is new on disk;
-it passes only with ``--date-only``.
+``check`` uses two kinds of evidence. With ``--release`` it hashes each whole file and looks the hash up in a
+table of the published files, which also covers the shards an update did not change. With ``--manifest`` it
+hashes the selected tensors of each file. Either settles it: new, old, or neither. Without them, or for a file
+the manifest does not describe, it has only the file's modification time. A file last written before
+``--cutoff`` (2026-12-07 UTC by default) cannot be a file published after it. A file written later proves
+nothing, because a copy of an old file is new on disk; it passes only with ``--date-only``.
 
-Exit status, all three commands: 0 done, or the cache may be used; 1 refused, the reason printed and the
+Exit status, all four commands: 0 done, or the cache may be used; 1 refused, the reason printed and the
 target unchanged; 2 bad input.
 """
 from __future__ import annotations
@@ -52,15 +56,26 @@ import datetime
 import fcntl
 import fnmatch
 import hashlib
+import http.client
 import json
 import os
 import re
 import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterator
 
 SCHEMA = "selfforge-gguf-graft/1"
+RELEASE_SCHEMA = "selfforge-gguf-release/1"
+DEFAULT_RELEASE = Path(__file__).resolve().parent.parent / "configs" / "qwen4-35b-a3b-gguf-mtp-update.json"
+HUB = "https://huggingface.co"
+TRIES = 5  # in a row without a byte received
+RETRY_WAIT = 2.0  # seconds, times the number of failures in a row
+MERGE_GAP = 64 << 10  # tensors no further apart than this are downloaded in one request
 MANIFEST_KEY = "selfforge.graft.manifest"
 DEFAULT_SELECT = ("blk.40.*",)
 DEFAULT_CUTOFF = "2026-12-07"
@@ -70,6 +85,8 @@ RECEIPT_SUFFIX = ".graft.json"
 CHUNK = 8 << 20
 SPACE_MARGIN = 64 << 20  # room left on the volume beyond the temporary file
 _SHA = re.compile(r"[0-9a-f]{64}\Z")
+_COMMIT = re.compile(r"[0-9a-f]{40}\Z")
+_REPO = re.compile(r"[A-Za-z0-9][\w.-]*/[A-Za-z0-9][\w.-]*")
 _LAYOUT = ("name", "type", "shape", "n_bytes", "offset")
 
 
@@ -248,6 +265,50 @@ def load_manifest(path: Path) -> dict[str, Any]:
         raise BadInput(f"{path}: the manifest inside is not JSON ({e.msg})") from None
 
 
+def load_release(path: Path = DEFAULT_RELEASE) -> dict[str, Any]:
+    """The table of a published update: each file's size and SHA-256 before and after it."""
+    def bad(why: str) -> BadInput:
+        return BadInput(f"{path}: not a release table ({why})")
+
+    try:
+        release = json.loads(Path(path).read_text(encoding="utf-8"))
+    except OSError as e:
+        raise BadInput(f"{path}: {e.strerror}") from None
+    except ValueError as e:
+        raise bad(f"not JSON: {e}") from None
+    if not isinstance(release, dict) or release.get("schema") != RELEASE_SCHEMA:
+        raise bad(f"schema is not {RELEASE_SCHEMA}")
+    if not isinstance(release.get("repo"), str) or not _REPO.fullmatch(release["repo"]):
+        raise bad("repo is not ORG/NAME")
+    if not all(isinstance(release.get(k), str) and _COMMIT.match(release[k]) for k in ("old_revision", "new_revision")):
+        raise bad("old_revision and new_revision must be full commit hashes")
+    globs, files = release.get("select"), release.get("files")
+    if not isinstance(globs, list) or not globs or not all(isinstance(p, str) for p in globs):
+        raise bad("select needs tensor names")
+    if not isinstance(files, list) or not files:
+        raise bad("no files")
+    for f in files:
+        if not (isinstance(f, dict) and isinstance(f.get("path"), str) and type(f.get("size")) is int and f["size"] > 0
+                and all(isinstance(f.get(k), str) and _SHA.match(f[k]) for k in ("old_sha256", "new_sha256"))):
+            raise bad(f"file entry {f.get('path') if isinstance(f, dict) else repr(f)} is incomplete")
+    if len({Path(f["path"]).name for f in files}) != len(files):
+        raise bad("two files have the same name")
+    return release
+
+
+def release_state(path: Path, release: dict[str, Any]) -> tuple[str, str]:
+    """What a file is to a published update, by the hash of all of it: ("post" | "pre" | "unknown", why)."""
+    digest = hash_file(path)
+    for f in release["files"]:
+        if digest == f["new_sha256"]:
+            same = ", which the update did not change" if digest == f["old_sha256"] else ""
+            return "post", f"the whole file is the published {f['path']}{same} (sha256 {digest[:16]}…)"
+    for f in release["files"]:
+        if digest == f["old_sha256"]:
+            return "pre", f"the whole file is {f['path']} from before the update (sha256 {digest[:16]}…)"
+    return "unknown", f"no file of {release['repo']} before or after the update has its sha256 ({digest[:16]}…)"
+
+
 def tensor_state(path: Path, manifest: dict[str, Any]) -> tuple[str, str]:
     """What the manifest's tensors are in this file: ("post" | "pre" | "unknown" | "other", why).
 
@@ -295,11 +356,57 @@ def _regions(gguf: Gguf) -> Iterator[tuple[int, int, str, dict[str, Any] | None]
         yield at, gguf.size - at, "the bytes after the last tensor", None
 
 
+def _refuse_overwrite(out: Path, *inputs: Path) -> None:
+    for path in inputs:
+        if out.exists() and path.exists() and os.path.samefile(out, path):
+            raise BadInput(f"--out {out} is {path}, which the patch is made from")
+
+
+def _write_patch(out: Path, arch: str, reader: Any, data: Callable[[Any], Any], base: dict[str, Any],
+                 result: dict[str, Any], entries: list[dict[str, Any]], patterns: tuple[str, ...]) -> dict[str, Any]:
+    """Write `entries` as a patch GGUF, each laid out as in `reader` with the array `data(tensor)` as its bytes."""
+    manifest = validate_manifest({
+        "schema": SCHEMA,
+        "select": list(patterns),
+        "made": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "base": base,
+        "result": result,
+        "tensors": entries,
+    }, "make-patch")
+
+    from gguf import GGUFWriter
+    by_name = {str(t.name): t for t in reader.tensors}
+    tmp = out.parent / f".{out.name}.{os.getpid()}.tmp"
+    try:
+        writer = GGUFWriter(str(tmp), arch, endianess=reader.endianess)
+        writer.add_string(MANIFEST_KEY, json.dumps(manifest, sort_keys=True))
+        for entry in entries:
+            t = by_name[entry["name"]]
+            writer.add_tensor_info(entry["name"], t.data.shape, t.data.dtype, t.data.nbytes, t.tensor_type)
+        writer.write_header_to_file()
+        writer.write_kv_data_to_file()
+        writer.write_ti_data_to_file()
+        for entry in entries:
+            writer.write_tensor_data(data(by_name[entry["name"]]))
+        writer.close()
+        _patch_plan(manifest, tmp)  # what was written is read back and hashed before it gets its name
+        with open(tmp, "rb") as fh:
+            _fsync(fh.fileno())
+        os.replace(tmp, out)
+        _fsync_dir(out.parent)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+    _write_atomic(Path(str(out) + ".json"), (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode())
+    return manifest
+
+
 def make_patch(old: Path, new: Path, out: Path, patterns: tuple[str, ...] = DEFAULT_SELECT) -> dict[str, Any]:
     """Write the selected tensors of `new` to `out` with a manifest, and the manifest to `out`.json.
 
     Refused unless `old` with those tensors replaced is `new` to the byte."""
     old, new, out = Path(old), Path(new), Path(out)
+    _refuse_overwrite(out, old, new)
     a, b = read_gguf(old), read_gguf(new)
     if a.size != b.size:
         raise Refused(f"{old} is {a.size} bytes and {new} is {b.size}: a graft keeps every offset, "
@@ -339,41 +446,140 @@ def make_patch(old: Path, new: Path, out: Path, patterns: tuple[str, ...] = DEFA
     if all(e["old_sha256"] == e["new_sha256"] for e in entries):
         raise Refused(f"the tensors matching {' '.join(patterns)} are the same in both files: nothing to graft")
 
-    manifest = validate_manifest({
-        "schema": SCHEMA,
-        "select": list(patterns),
-        "made": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "base": {"name": old.name, "size": a.size, "sha256": whole_old.hexdigest()},
-        "result": {"name": new.name, "size": b.size, "sha256": whole_new.hexdigest()},
-        "tensors": entries,
-    }, "make-patch")
+    return _write_patch(out, b.arch, _open_reader(new), lambda t: t.data,
+                        {"name": old.name, "size": a.size, "sha256": whole_old.hexdigest()},
+                        {"name": new.name, "size": b.size, "sha256": whole_new.hexdigest()}, entries, patterns)
 
-    from gguf import GGUFWriter
-    reader = _open_reader(new)
-    by_name = {str(t.name): t for t in reader.tensors}
-    tmp = out.parent / f".{out.name}.{os.getpid()}.tmp"
+
+# ---- fetch-patch ----------------------------------------------------------------------------------------------------
+def _remote_chunks(url: str, offset: int, n_bytes: int, size: int) -> Iterator[bytes]:
+    """`n_bytes` from `offset` of the `size`-byte file at `url`. A dropped connection goes on where it stopped.
+
+    No credentials are sent: the release is public, and a redirect would carry them to another host."""
+    end, failures = offset + n_bytes, 0
+    while offset < end:
+        want = f"bytes {offset}-{end - 1}/{size}"
+        try:
+            request = urllib.request.Request(url, headers={"Range": f"bytes={offset}-{end - 1}"})
+            with urllib.request.urlopen(request, timeout=60) as response:
+                got = response.headers.get("Content-Range")
+                if response.status != 206 or got != want:
+                    raise Refused(f"{url}: asked for {want}, the server answered {response.status} {got}")
+                while offset < end:
+                    block = response.read(min(CHUNK, end - offset))
+                    if not block:
+                        raise ConnectionError("the connection closed early")
+                    offset, failures = offset + len(block), 0
+                    yield block
+        except urllib.error.HTTPError as e:
+            if e.code < 500 and e.code not in (408, 429):
+                raise Refused(f"{url}: {e.code} {e.reason}") from None
+            why: Exception = e
+        except (OSError, http.client.HTTPException) as e:
+            why = e
+        else:
+            return
+        failures += 1
+        if failures == TRIES:
+            raise OSError(f"{url}: {why} ({TRIES} tries)")
+        time.sleep(RETRY_WAIT * failures)
+
+
+def fetch_patch(target: Path, out: Path, release: dict[str, Any], *, log: Callable[[str], None] = print) -> dict[str, Any]:
+    """Write the patch that brings `target` to the published release, downloading only the release's tensors.
+
+    `target` is read and never written. Refused unless it is the file from before the update to the byte, and
+    the same file with the downloaded tensors is the published one to the byte."""
+    target, out = Path(target), Path(out)
+    entry = next((f for f in release["files"] if Path(f["path"]).name == target.name), None)
+    if entry is None:
+        raise BadInput(f"{target.name} is not the name of a file of {release['repo']} in the release table")
+    if entry["old_sha256"] == entry["new_sha256"]:
+        raise Refused(f"the update did not change {entry['path']}: nothing to graft")
+    _refuse_overwrite(out, target)
+    old = read_gguf(target)
+    if old.size != entry["size"]:
+        raise Refused(f"{target} is {old.size} bytes, {entry['path']} is {entry['size']}: download it again")
+    patterns = tuple(release["select"])
+    chosen = select(old.tensors, patterns)
+    if not chosen:
+        raise Refused(f"no tensor in {target} matches {' '.join(patterns)}")
+    first, names = chosen[0]["offset"], {t["name"] for t in chosen}
+    changed = sum(t["n_bytes"] for t in chosen)
+    need, free = 2 * changed + SPACE_MARGIN, _free_bytes(out.parent)
+    if free < need:
+        raise Refused(f"{out.parent} has {free} bytes free and the download and the patch need {need}")
+
+    log(f"hashing {target} ({old.size} bytes)")
+    whole = head = hashlib.sha256()
+    entries = []
+    with open(target, "rb") as fh:
+        for offset, n_bytes, _, tensor in _regions(old):
+            if offset == first:
+                head = whole.copy()  # everything before the first tensor that changes, for the second hash below
+            mine = tensor is not None and tensor["name"] in names
+            part = hashlib.sha256()
+            for block in _chunks(fh, offset, n_bytes, str(target)):
+                whole.update(block)
+                if mine:
+                    part.update(block)
+            if mine:
+                entries.append({**tensor, "old_sha256": part.hexdigest()})
+    if whole.hexdigest() == entry["new_sha256"]:
+        raise Refused(f"{target} is already the published file: nothing to fetch")
+    if whole.hexdigest() != entry["old_sha256"]:
+        raise Refused(f"{target} is not {entry['path']} from before the update (sha256 {whole.hexdigest()[:16]}…, "
+                      f"wanted {entry['old_sha256'][:16]}…): a patch cannot repair it, download it again")
+
+    url = f"{HUB}/{release['repo']}/resolve/{release['new_revision']}/{urllib.parse.quote(entry['path'])}"
+    log(f"downloading {len(chosen)} tensors ({changed} bytes) of {url}")
+    spool = out.parent / f".{out.name}.{os.getpid()}.fetch.tmp"
     try:
-        writer = GGUFWriter(str(tmp), b.arch, endianess=reader.endianess)
-        writer.add_string(MANIFEST_KEY, json.dumps(manifest, sort_keys=True))
-        for entry in entries:
-            t = by_name[entry["name"]]
-            writer.add_tensor_info(entry["name"], t.data.shape, t.data.dtype, t.data.nbytes, t.tensor_type)
-        writer.write_header_to_file()
-        writer.write_kv_data_to_file()
-        writer.write_ti_data_to_file()
-        for entry in entries:
-            writer.write_tensor_data(by_name[entry["name"]].data)
-        writer.close()
-        _patch_plan(manifest, tmp)  # what was written is read back and hashed before it gets its name
-        with open(tmp, "rb") as fh:
-            _fsync(fh.fileno())
-        os.replace(tmp, out)
-        _fsync_dir(out.parent)
+        # One request for tensors that lie side by side. The padding between two of them is fetched and not used.
+        runs: list[list[int]] = []  # [start, end] in the published file
+        where = {}  # tensor name -> its offset in the spool
+        fetched = 0
+        for t in chosen:
+            if not runs or t["offset"] - runs[-1][1] > MERGE_GAP:
+                fetched += runs[-1][1] - runs[-1][0] if runs else 0
+                runs.append([t["offset"], t["offset"]])
+            where[t["name"]] = fetched + t["offset"] - runs[-1][0]
+            runs[-1][1] = t["offset"] + t["n_bytes"]
+        with open(spool, "xb") as fh:
+            for start, end in runs:
+                for block in _remote_chunks(url, start, end - start, old.size):
+                    fh.write(block)
+
+        result = head
+        new_sha = {}
+        with open(target, "rb") as fh, open(spool, "rb") as new:
+            for offset, n_bytes, _, tensor in _regions(old):
+                if offset < first:
+                    continue
+                if tensor is None or tensor["name"] not in names:
+                    for block in _chunks(fh, offset, n_bytes, str(target)):
+                        result.update(block)
+                    continue
+                part = hashlib.sha256()
+                for block in _chunks(new, where[tensor["name"]], n_bytes, str(spool)):
+                    result.update(block)
+                    part.update(block)
+                new_sha[tensor["name"]] = part.hexdigest()
+        if result.hexdigest() != entry["new_sha256"]:
+            raise Refused(f"{target} with the downloaded tensors is not the published file (sha256 "
+                          f"{result.hexdigest()[:16]}…, wanted {entry['new_sha256'][:16]}…): the download is damaged, "
+                          f"or the update changed more than {' '.join(patterns)}. No patch was written")
+
+        import numpy as np
+        return _write_patch(
+            out, old.arch, _open_reader(target),
+            lambda t: np.memmap(spool, dtype=t.data.dtype, mode="r", offset=where[str(t.name)], shape=t.data.shape),
+            {"name": target.name, "size": old.size, "sha256": entry["old_sha256"]},
+            {"name": target.name, "size": old.size, "sha256": entry["new_sha256"], "url": url},
+            [{**e, "new_sha256": new_sha[e["name"]]} for e in entries], patterns)
     finally:
         with contextlib.suppress(OSError):
-            tmp.unlink()
-    _write_atomic(Path(str(out) + ".json"), (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode())
-    return manifest
+            spool.unlink()
 
 
 # ---- graft ----------------------------------------------------------------------------------------------------------
@@ -571,7 +777,7 @@ def parse_cutoff(text: str) -> float:
 
 def hf_snapshots(repo: str, cache: Path | None = None) -> Path:
     """Where the Hugging Face hub cache keeps a model's files."""
-    if not re.fullmatch(r"[A-Za-z0-9][\w.-]*/[A-Za-z0-9][\w.-]*", repo):
+    if not _REPO.fullmatch(repo):
         raise BadInput(f"--repo {repo!r} is not ORG/NAME")
     if cache is None:
         cache = Path(os.environ.get("HF_HUB_CACHE") or Path(os.environ.get("HF_HOME") or Path.home() / ".cache/huggingface") / "hub")
@@ -616,23 +822,35 @@ def check_file(path: Path, manifest: dict[str, Any] | None, cutoff: float, *, fu
             "why": f"{why_date}last written {stamp}, after the cutoff, which a copy of an old file would be too"}
 
 
-def check_cache(paths: list[Path], *, manifest: dict[str, Any] | None = None, cutoff: str = DEFAULT_CUTOFF,
-                full: bool = False, date_only: bool = False, globs: tuple[str, ...] = DEFAULT_GLOBS,
-                log: Callable[[str], None] = print) -> bool:
+def check_cache(paths: list[Path], *, manifest: dict[str, Any] | None = None, release: dict[str, Any] | None = None,
+                cutoff: str = DEFAULT_CUTOFF, full: bool = False, date_only: bool = False,
+                globs: tuple[str, ...] = DEFAULT_GLOBS, log: Callable[[str], None] = print) -> bool:
     """True when every model file found is the new one: by content, or with `date_only` by having been
-    written after the cutoff. Finding no file at all is BadInput, not a pass."""
+    written after the cutoff. Finding no file at all is BadInput, not a pass.
+
+    With `release` each whole file is hashed, and only its hash decides."""
+    if release is not None and (manifest is not None or date_only):
+        raise BadInput("a release table settles every file by its hash: leave out --manifest and --date-only")
     when = parse_cutoff(cutoff)
     files = find_models(paths, globs)
     if not files:
         raise BadInput(f"no file matching {' '.join(globs)} under {' '.join(map(str, paths))}: nothing was checked")
     ok = True
+    hashed: dict[str, tuple[str, str]] = {}  # the hub cache links one blob from several snapshots
     for path in files:
-        result = check_file(path, manifest, when, full=full)
+        if release is not None:
+            real = os.path.realpath(path)
+            if real not in hashed:
+                hashed[real] = release_state(path, release)
+            result = dict(zip(("verdict", "why"), hashed[real]))
+        else:
+            result = check_file(path, manifest, when, full=full)
         verdict = result["verdict"]
         passed = verdict == "post" or (verdict == "after-cutoff" and date_only)
         word = {"post": "PASS", "pre": "STALE", "stale-date": "STALE", "unknown": "UNKNOWN",
                 "after-cutoff": "PASS (date only)" if date_only else "UNVERIFIED"}[verdict]
         hint = {"pre": "; graft the patch, or download the file again",
+                "stale-date": "; --release tells a file the update did not change from an old one",
                 "after-cutoff": "" if date_only else "; pass --manifest to check its content, or --date-only to accept the date"}
         log(f"{word}  {path}: {result['why']}{hint.get(verdict, '')}")
         ok = ok and passed
@@ -644,6 +862,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="command", required=True)
 
+    table = {"type": Path, "metavar": "FILE", "help": f"the table of published files (default {DEFAULT_RELEASE.name})"}
+    fe = sub.add_parser("fetch-patch", help="download only the changed tensors of a published update, as a patch")
+    fe.add_argument("--target", type=Path, required=True, help="the cached GGUF from before the update; it is only read")
+    fe.add_argument("--out", type=Path, required=True, help="the patch to write (a GGUF); its manifest goes to OUT.json")
+    fe.add_argument("--release-file", default=DEFAULT_RELEASE, **table)
+
     mk = sub.add_parser("make-patch", help="write the changed tensors of NEW as a patch for OLD")
     mk.add_argument("--old", type=Path, required=True, help="the file as it is cached")
     mk.add_argument("--new", type=Path, required=True, help="the file as it is published now")
@@ -653,7 +877,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     gr = sub.add_parser("graft", help="apply a patch to a cached file, atomically")
     gr.add_argument("--target", type=Path, required=True, help="the cached GGUF to bring up to date")
-    gr.add_argument("--patch", type=Path, required=True, help="a patch written by make-patch")
+    gr.add_argument("--patch", type=Path, required=True, help="a patch written by fetch-patch or make-patch")
     gr.add_argument("--dry-run", action="store_true", help="check everything and write nothing")
     gr.add_argument("--keep-backup", action="store_true", help=f"keep the old file as TARGET{BACKUP_SUFFIX}")
     gr.add_argument("--replace-symlink", action="store_true",
@@ -664,6 +888,9 @@ def build_parser() -> argparse.ArgumentParser:
     ck.add_argument("--repo", action="append", default=[], metavar="ORG/NAME",
                     help="also search this model in the Hugging Face hub cache")
     ck.add_argument("--hf-cache", type=Path, help="the hub cache (default: HF_HUB_CACHE, HF_HOME/hub, ~/.cache/huggingface/hub)")
+    ck.add_argument("--release", action="store_true",
+                    help="hash each whole file and look it up in the table of published files; no network")
+    ck.add_argument("--release-file", **table)
     ck.add_argument("--manifest", type=Path, help="a patch, or the .json beside it: check content, not dates")
     ck.add_argument("--cutoff", default=DEFAULT_CUTOFF, help=f"when the new files were published (default {DEFAULT_CUTOFF}, UTC)")
     ck.add_argument("--full", action="store_true", help="also hash each whole file against the published one")
@@ -676,13 +903,15 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        if args.command == "make-patch":
-            manifest = make_patch(args.old, args.new, args.out, tuple(args.tensors))
+        if args.command in ("make-patch", "fetch-patch"):
+            manifest = make_patch(args.old, args.new, args.out, tuple(args.tensors)) if args.command == "make-patch" \
+                else fetch_patch(args.target, args.out, load_release(args.release_file))
             patched = sum(t["n_bytes"] for t in manifest["tensors"])
             print(f"wrote {args.out} ({args.out.stat().st_size} bytes): {len(manifest['tensors'])} tensors, {patched} bytes, "
                   f"for a file of {manifest['result']['size']} bytes")
             print(f"old sha256 {manifest['base']['sha256']}")
-            print(f"new sha256 {manifest['result']['sha256']}  (compare with the publisher's)")
+            print(f"new sha256 {manifest['result']['sha256']}  "
+                  f"({'compare with' if args.command == 'make-patch' else 'the same as'} the publisher's)")
             return 0
         if args.command == "graft":
             graft(args.target, args.patch, keep_backup=args.keep_backup, replace_symlink=args.replace_symlink,
@@ -692,8 +921,9 @@ def main(argv: list[str] | None = None) -> int:
         if not paths:
             raise BadInput("check needs a file, a directory or --repo")
         manifest = load_manifest(args.manifest) if args.manifest else None
-        if check_cache(paths, manifest=manifest, cutoff=args.cutoff, full=args.full, date_only=args.date_only,
-                       globs=tuple(args.glob)):
+        release = load_release(args.release_file or DEFAULT_RELEASE) if args.release or args.release_file else None
+        if check_cache(paths, manifest=manifest, release=release, cutoff=args.cutoff, full=args.full,
+                       date_only=args.date_only, globs=tuple(args.glob)):
             print("PASS  the retrain may read this cache")
             return 0
         print("REFUSED  do not retrain on this cache")

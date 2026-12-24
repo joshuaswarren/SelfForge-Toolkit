@@ -255,7 +255,8 @@ def effort_weights(tokens: torch.Tensor, cap: float) -> torch.Tensor:
         raise ValueError("an optimizer step needs trained tokens")
     # Two divisions, not one by K * N_e: that product wraps in int32 and flips the sign.
     fair = tokens.sum() / present.sum() / tokens.clamp_min(1)
-    return torch.where(present, fair.clamp_max(cap), 0.)
+    # As a float: torch cannot take a whole number past 64 bits, and `validate` allows any up to MAX_CAP.
+    return torch.where(present, fair.clamp_max(float(cap)), 0.)
 
 
 def grpo_loss(cfg, mode, logp, old_logp, mask, passed, tools, clip=0.2, step_tokens=None):

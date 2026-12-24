@@ -118,6 +118,35 @@ def test_the_pair_refuses_before_its_first_backward(family):
     assert not _no_gradient(model)
 
 
+@pytest.mark.parametrize("bad", [
+    lambda pool: pool[::-1],  # a slice of `order.order`, which `order.pools(budget)` sorts
+    lambda pool: [*pool, E],
+    lambda pool: [-1, *pool],
+    lambda pool: [*pool, pool[-1]],
+], ids=["not-ascending", "past-the-experts", "negative", "twice"])
+def test_a_bad_large_pool_is_refused_before_the_first_backward(bad):
+    """Each of these holds the small pool, so the subset check passes. Only the second budget's routing
+    refused them, with the first budget's half gradient in the parameters and no word about it."""
+    model, (inputs, _) = tiny(FAMILIES[0]), batch()
+    large = some_pools(model, 6)
+    small = [pool[:3] for pool in large]
+    with pytest.raises(ValueError, match="ascending ids"):
+        nm.paired_backward(model, small, [*large[:-1], bad(large[-1])], loss_fn(inputs))
+    assert _no_gradient(model)
+
+
+@pytest.mark.parametrize("bad", [[], [0, 1, E], [-1, 0, 1]], ids=["empty", "past-the-experts", "negative"])
+def test_the_mask_refuses_experts_the_model_does_not_have(bad):
+    """-1 masked the last expert. The other two failed inside the backward, with some gradients written."""
+    model, (inputs, _) = tiny(FAMILIES[0]), batch()
+    pools = [*some_pools(model, 3)[:-1], bad]
+    with pytest.raises(ValueError, match="ascending ids"):
+        with nm.mask_shared_experts(model, pools):
+            loss_fn(inputs)(model).backward()
+    assert _no_gradient(model)
+    assert all(not p._backward_hooks for block in nm.moe_blocks(model) for p in block.experts.parameters())
+
+
 def test_a_second_loss_that_is_not_finite_says_a_half_gradient_is_left():
     """The first budget has stepped back already, and undoing it would need a copy of every gradient. A
     caller that skips the batch and goes on would add the next pair to that half."""
@@ -165,6 +194,25 @@ def test_the_statistics_reach_the_cpu_before_float64():
 
 
 # ---- inputs that were taken without a word --------------------------------------------------
+
+@pytest.mark.parametrize("dtype", [torch.int64, torch.int32, torch.uint8, torch.float32])
+def test_masks_of_zeros_and_ones_are_refused(dtype):
+    """To an index, an int64 mask is a list of rows: it counted tokens 0 and 1 over and over, and the floor
+    was then judged on those two tokens."""
+    values, ids, response, ending = outputs()
+    for masks in ((response.to(dtype), ending), (response, ending.to(dtype))):
+        stats = nm.LayerStats(E)
+        with pytest.raises(ValueError, match="bool"):
+            stats.add(values, ids, *masks)
+        assert not stats.all.any()
+
+    model, (inputs, masks) = tiny(FAMILIES[0]).eval(), batch()
+    pools = [list(range(E)) for _ in nm.moe_blocks(model)]
+    for which in range(3):
+        damaged = tuple(m.to(dtype) if i == which else m for i, m in enumerate(masks))
+        with pytest.raises(ValueError, match="bool"):
+            nm.collect_stats(model, [(inputs, damaged)], pools)
+
 
 def test_calibration_masks_refuse_a_grid_or_a_mask_nobody_asked_for():
     ids = torch.tensor([[7, 7, 9, 9, 9, THINK_END, 8, 8, TURN_END, 0]])

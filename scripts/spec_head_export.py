@@ -31,6 +31,7 @@ import hashlib
 import itertools
 import json
 import math
+import os
 import random
 import sys
 import time
@@ -60,6 +61,9 @@ def write_artifact(
     path: str, hidden: int, rank: int, vocab: int, seed: int
 ) -> str:
     """Write bf16 factors deterministically; return the file's sha256."""
+    # Before the file is opened: `--rank 0` emptied an artifact that was there,
+    # and `--vocab -5` wrote 2 MB over it, each before the error.
+    artifact_bytes(hidden, rank, vocab)
     rng = random.Random(seed)
     scale = init_scale(hidden)
     n = rank * hidden + vocab * rank
@@ -108,7 +112,6 @@ def _selftest() -> None:
     assert m["bytes"] == b and m["arch"] == "lowrank-head"
     # determinism of the generator on a tiny artifact
     import tempfile
-    import os
     with tempfile.TemporaryDirectory() as td:
         p1, p2 = os.path.join(td, "a.bin"), os.path.join(td, "b.bin")
         s1 = write_artifact(p1, 8, 4, 16, seed=7)
@@ -132,6 +135,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if not args.out:
         ap.error("--out is required")
+    try:
+        artifact_bytes(args.hidden, args.rank, args.vocab)
+    except ValueError as e:
+        ap.error(str(e))
+    if args.manifest and os.path.abspath(args.manifest) == os.path.abspath(args.out):
+        ap.error("--manifest is --out: the manifest would replace the artifact it describes")
     t0 = time.time()
     sha = write_artifact(args.out, args.hidden, args.rank, args.vocab, args.seed)
     m = manifest(args.hidden, args.rank, args.vocab, args.seed, sha)

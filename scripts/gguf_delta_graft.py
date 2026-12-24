@@ -870,6 +870,12 @@ def check_file(path: Path, manifest: dict[str, Any] | None, cutoff: float, *, fu
         if state != "other":
             return {"verdict": state, "evidence": "content", "why": why}
         why_date = f"the manifest does not describe this file ({why}); "
+    if path.suffix == ".gguf":
+        try:
+            read_gguf(path)
+        except Exception as e:
+            return {"verdict": "unknown", "evidence": "content",
+                    "why": f"{why_date}not a whole GGUF ({e}); download the file again"}
     written = os.stat(path).st_mtime
     stamp = datetime.datetime.fromtimestamp(written, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     if written < cutoff:

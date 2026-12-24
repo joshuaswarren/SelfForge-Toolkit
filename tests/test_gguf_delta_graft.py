@@ -989,6 +989,18 @@ def test_without_content_a_date_can_only_prove_a_file_old(files):
     assert g.check_file(files["old"], None, when)["verdict"] == "stale-date"
 
 
+def test_a_half_written_file_is_not_passed_by_its_date(files):
+    when = g.parse_cutoff(g.DEFAULT_CUTOFF)
+    torn = files["tmp"] / "torn.gguf"
+    whole = files["new"].read_bytes()
+    torn.write_bytes(whole[: len(whole) // 2])
+    os.utime(torn, (AFTER, AFTER))
+    result = g.check_file(torn, None, when)
+    assert result["verdict"] == "unknown" and "not a whole GGUF" in result["why"]
+    assert g.check_cache([files["tmp"]], date_only=True, log=lambda _: None) is False, \
+        "a date after the cutoff cannot pass a file the cut left half written"
+
+
 def test_a_file_the_manifest_does_not_describe_falls_back_to_its_date(files):
     when = g.parse_cutoff(g.DEFAULT_CUTOFF)
     other = write_model(files["tmp"] / "q4.gguf", tensors=TENSORS[:6])

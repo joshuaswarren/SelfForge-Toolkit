@@ -273,17 +273,26 @@ def build_lever_grid(
 ) -> dict[str, Any]:
     """Build every (method x scope) candidate adapter dir; return manifest."""
     sft_sd, sft_cfg = load_adapter_dir(sft_dir)
-    rl_sd, _ = load_adapter_dir(rl_dir)
-    extra_sds = [load_adapter_dir(p)[0] for p in extra_rl_dirs]
+    rl_sd, rl_cfg = load_adapter_dir(rl_dir)
+    extra_sds, extra_cfgs = [], []
+    for p in extra_rl_dirs:
+        sd, cfg = load_adapter_dir(p)
+        extra_sds.append(sd)
+        extra_cfgs.append(cfg)
     lora_mode = is_lora_state_dict(sft_sd)
     lora_alpha = float(sft_cfg.get("lora_alpha", 64.0))
+    # Each adapter scales Delta W by its own alpha/r; the SFT alpha must not
+    # be reused for differently-scaled RL/extra adapters.
+    rl_alpha = float(rl_cfg.get("lora_alpha", lora_alpha))
+    extra_alphas = [float(c.get("lora_alpha", lora_alpha)) for c in extra_cfgs]
     rank = int(sft_cfg.get("r", 32))
 
     if lora_mode:
         work_sft, meta = lora_to_effective_deltas(sft_sd, lora_alpha=lora_alpha)
-        work_rl, _ = lora_to_effective_deltas(rl_sd, lora_alpha=lora_alpha)
+        work_rl, _ = lora_to_effective_deltas(rl_sd, lora_alpha=rl_alpha)
         work_extras = [
-            lora_to_effective_deltas(e, lora_alpha=lora_alpha)[0] for e in extra_sds
+            lora_to_effective_deltas(e, lora_alpha=a)[0]
+            for e, a in zip(extra_sds, extra_alphas, strict=True)
         ]
         target_rank = rank
     else:

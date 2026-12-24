@@ -331,3 +331,39 @@ def test_build_soup_candidate_dense_ties_and_dare_ties_use_sft_anchor():
     out_full, _ = lab.build_soup_candidate(spec_full, sft, rl)
     expected = 0.80 * sft["model.layers.3.self_attn.v_proj.weight"] + 0.20 * rl["model.layers.3.self_attn.v_proj.weight"]
     assert torch.allclose(out_full["model.layers.3.self_attn.v_proj.weight"], expected, atol=1e-5)
+
+
+@pytest.mark.parametrize("method", ["linear", "ties"])
+def test_per_adapter_lora_alpha_not_reused_from_sft(method):
+    # Identical raw A/B, RL trained with alpha=16 vs SFT alpha=64 (r=2):
+    # a 50/50 soup must be (32+8)/2 = 20/32 = 0.625 of the SFT delta, not 1.0.
+    g = torch.Generator().manual_seed(0)
+    A = torch.randn(2, 4, generator=g)
+    B = torch.randn(3, 2, generator=g)
+    sft = {"m.lora_A.weight": A.clone(), "m.lora_B.weight": B.clone()}
+    rl = {"m.lora_A.weight": A.clone(), "m.lora_B.weight": B.clone()}
+    out, _ = lab.build_soup_candidate(
+        lab.SoupSpec("alpha", method, {"w_sft": 0.5, "density": 1.0}), sft, rl,
+        lora_alpha=64.0, target_rank=2, rl_lora_alpha=16.0)
+    ratio = (lab.lora_to_effective_deltas(out, lora_alpha=64.0)[0]["m"].norm()
+             / lab.lora_to_effective_deltas(sft, lora_alpha=64.0)[0]["m"].norm()).item()
+    assert ratio == pytest.approx(0.625, abs=1e-6)
+
+
+def test_lora_conversion_refuses_non_lora_and_orphan_tensors():
+    sd = _make_fake_lora_sd(1, rank=2, dim=4)
+    with pytest.raises(ValueError, match="non-LoRA tensors"):
+        lab.lora_to_effective_deltas({**sd, "plain.weight": torch.ones(2, 2)}, lora_alpha=64.0)
+    with pytest.raises(ValueError, match="lora_B without matching"):
+        lab.lora_to_effective_deltas({**sd, "orphan.lora_B.weight": torch.ones(2, 2)}, lora_alpha=64.0)
+    duplicate = {f"m.lora_{factor}.{name}.weight": torch.ones(2, 2)
+                 for factor in ("A", "B") for name in ("one", "two")}
+    with pytest.raises(ValueError, match="multiple LoRA adapter pairs"):
+        lab.lora_to_effective_deltas(duplicate, lora_alpha=64.0)
+
+
+def test_rank_concatenation_refuses_mismatched_parent_alphas():
+    sd = _make_fake_lora_sd(1, rank=2, dim=4)
+    with pytest.raises(ValueError, match="equal parent alphas"):
+        lab.build_soup_candidate(lab.SoupSpec("concat", "concat_lora", {}), sd, sd,
+                                 lora_alpha=64.0, rl_lora_alpha=16.0)

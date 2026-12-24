@@ -16,9 +16,9 @@ makes a small patch on the one machine that has both files, and applies it every
 What ``graft`` does, in order. Nothing before step 6 touches the target.
 
     1. The patch's own tensors are hashed against its manifest.
-    2. The target's selected tensors are hashed: already the new ones (nothing to do), the old ones (go on),
-       or neither (refused).
-    3. Free space for one more copy of the file is checked, and the directory is locked against a second graft.
+    2. The directory is locked against a second graft. The target's selected tensors are hashed: already the new
+       ones (nothing to do), the old ones (go on), or neither (refused).
+    3. What a graft that died left behind is removed, and free space for one more copy of the file is checked.
     4. The temporary file is written: the target's bytes, with the patch's bytes at the selected tensors'
        offsets. The bytes read must hash to the manifest's old file and the bytes written to its new file.
     5. The temporary file is flushed (F_FULLFSYNC where there is one) and read back from the file system;
@@ -129,7 +129,10 @@ def read_gguf(path: Path) -> Gguf:
 
     def text(key: str) -> str | None:
         field = reader.fields.get(key)
-        return None if field is None else str(field.contents())
+        try:
+            return None if field is None else str(field.contents())
+        except UnicodeDecodeError:
+            raise BadInput(f"{path}: the text of {key} is not UTF-8") from None
 
     return Gguf(path, size, data_offset, text("general.architecture") or "unknown", text(MANIFEST_KEY), tensors)
 
@@ -232,20 +235,16 @@ def validate_manifest(manifest: Any, source: str) -> dict[str, Any]:
 def load_manifest(path: Path) -> dict[str, Any]:
     """The manifest in a patch GGUF, or in the JSON file written beside it."""
     path = Path(path)
-    if path.suffix == ".json":
-        try:
-            return validate_manifest(json.loads(path.read_text(encoding="utf-8")), str(path))
-        except OSError as e:
-            raise BadInput(f"{path}: {e.strerror}") from None
-        except json.JSONDecodeError as e:
-            raise BadInput(f"{path}: not JSON ({e.msg})") from None
-    text = read_gguf(path).manifest_text
-    if text is None:
-        raise BadInput(f"{path}: no {MANIFEST_KEY} in this GGUF; it was not written by make-patch")
     try:
-        return validate_manifest(json.loads(text), str(path))
-    except json.JSONDecodeError as e:
-        raise BadInput(f"{path}: the manifest inside is not JSON ({e.msg})") from None
+        text = path.read_text(encoding="utf-8") if path.suffix == ".json" else read_gguf(path).manifest_text
+        if text is None:
+            raise BadInput(f"{path}: no {MANIFEST_KEY} in this GGUF; it was not written by make-patch")
+        manifest = json.loads(text)
+    except OSError as e:
+        raise BadInput(f"{path}: {e.strerror}") from None
+    except (ValueError, RecursionError) as e:  # not JSON, not UTF-8, or nested too deep to read
+        raise BadInput(f"{path}: the manifest is not JSON ({e})") from None
+    return validate_manifest(manifest, str(path))
 
 
 def tensor_state(path: Path, manifest: dict[str, Any]) -> tuple[str, str]:
@@ -409,11 +408,21 @@ def _locked(directory: Path) -> Iterator[None]:
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+        except BlockingIOError:
             raise Refused(f"another graft is running in {directory}") from None
+        except OSError as e:
+            raise Refused(f"{directory} cannot be locked ({e.strerror}), so a second graft could not be kept out") from None
         yield
     finally:
         os.close(fd)
+
+
+def _unfinished(target: Path) -> list[Path]:
+    """The temporary files of grafts of `target` that died. Only the holder of the lock may take them for dead.
+
+    Matched as text and not with a glob, to which the brackets of ``model[Q8_0].gguf`` are a set of characters."""
+    name = re.compile(re.escape(f".{target.name}.graft-") + r"\d+\.tmp")
+    return sorted(p for p in target.parent.iterdir() if name.fullmatch(p.name))
 
 
 def _write_grafted(source: Path, patch: Path, plan: list[tuple[int, int, int, str]], tmp: Path,
@@ -461,50 +470,57 @@ def graft(target: Path, patch: Path, *, keep_backup: bool = False, replace_symli
     target, patch = Path(target), Path(patch)
     manifest = load_manifest(patch)
     plan = _patch_plan(manifest, patch)
-    is_link = target.is_symlink()
     if not target.is_file():
         raise BadInput(f"{target}: no such file")
-    if is_link and not replace_symlink:
-        raise Refused(f"{target} is a symbolic link to {os.readlink(target)}. A cache that names files by "
-                      f"their hash would then hold the new file under the old hash. Pass --replace-symlink to put "
-                      f"the grafted file in the link's place and leave the linked file alone")
-    source = target.resolve()
-    state, why = tensor_state(source, manifest)
     patched = sum(n_bytes for _, n_bytes, _, _ in plan)
     summary = {"target": str(target), "tensors": len(plan), "patched_bytes": patched, "size": manifest["result"]["size"],
                "base_sha256": manifest["base"]["sha256"], "result_sha256": manifest["result"]["sha256"]}
     backup = Path(str(target) + BACKUP_SUFFIX)
-    in_the_way = backup.exists() or backup.is_symlink()
-    if state == "post":
-        log(f"already grafted: {target} ({why}); `check --full` hashes the rest of the file")
-        if in_the_way:
-            log(f"{backup} is the file from before the graft; remove it when it is no longer wanted")
-        return {"status": "already", **summary}
-    if state != "pre":
-        raise Refused(f"{target} is not the file this patch was made from: {why}")
-    # A graft that died between making the rollback link and the rename leaves the target under two names.
-    # That second name holds nothing the target does not, and is removed. Any other file there is not ours to remove.
-    second_name = in_the_way and (os.readlink(backup) == os.readlink(target) if is_link and backup.is_symlink()
-                                  else not is_link and not backup.is_symlink() and os.path.samefile(backup, target))
-    if in_the_way and not second_name:
-        raise Refused(f"{backup} is in the way, left by an earlier graft. It is the file from before that graft: "
-                      f"move it away or remove it, then run again")
-    need, free = manifest["result"]["size"] + SPACE_MARGIN, _free_bytes(target.parent)
-    if free < need:
-        raise Refused(f"{target.parent} has {free} bytes free and the temporary file needs {need}")
-    if dry_run:
-        log(f"would graft {len(plan)} tensors ({patched} bytes) into {target} ({summary['size']} bytes); nothing written")
-        return {"status": "dry-run", **summary}
-
     directory = target.parent
     tmp = directory / f".{target.name}.graft-{os.getpid()}.tmp"
+    # The target is looked at under the lock, not before it. A running graft's rollback link looks like one that a dead
+    # graft left, and by the time the lock is free it can be the only copy of the old file, kept by --keep-backup.
     with _locked(directory):
-        for stale in directory.glob(f".{target.name}.graft-*.tmp"):  # from a graft that died; nobody else holds the lock
+        is_link = target.is_symlink()
+        if is_link and not replace_symlink:
+            raise Refused(f"{target} is a symbolic link to {os.readlink(target)}. A cache that names files by "
+                          f"their hash would then hold the new file under the old hash. Pass --replace-symlink to put "
+                          f"the grafted file in the link's place and leave the linked file alone")
+        source = target.resolve()
+        state, why = tensor_state(source, manifest)
+        in_the_way = backup.exists() or backup.is_symlink()
+        if state == "post":
+            log(f"already grafted: {target} ({why}); `check --full` hashes the rest of the file")
+            if in_the_way:
+                log(f"{backup} is the file from before the graft; remove it when it is no longer wanted")
+            return {"status": "already", **summary}
+        if state != "pre":
+            raise Refused(f"{target} is not the file this patch was made from: {why}")
+        # A graft that died between making the rollback link and the rename leaves the target under two names.
+        # That second name holds nothing the target does not, and is removed. Any other file there is not ours to remove.
+        second_name = in_the_way and (os.readlink(backup) == os.readlink(target) if is_link and backup.is_symlink()
+                                      else not is_link and not backup.is_symlink() and os.path.samefile(backup, target))
+        if in_the_way and not second_name:
+            raise Refused(f"{backup} is in the way, left by an earlier graft. It is the file from before that graft: "
+                          f"move it away or remove it, then run again")
+        # What a dead graft left goes before the free space is read: it is as large as the model, and on a disk with
+        # room for one copy it is the reason there is none. A dry run removes nothing and counts it as free.
+        reclaimable = 0
+        for stale in _unfinished(target):
+            if dry_run:
+                reclaimable += stale.lstat().st_blocks * 512
+                continue
             log(f"removing {stale.name}, left by a graft that did not finish")
             stale.unlink()
-        if second_name:
+        if second_name and not dry_run:
             log(f"removing {backup.name}, a second name for {target.name} left by a graft that did not finish")
             backup.unlink()
+        need, free = manifest["result"]["size"] + SPACE_MARGIN, _free_bytes(directory) + reclaimable
+        if free < need:
+            raise Refused(f"{directory} has {free} bytes free and the temporary file needs {need}")
+        if dry_run:
+            log(f"would graft {len(plan)} tensors ({patched} bytes) into {target} ({summary['size']} bytes); nothing written")
+            return {"status": "dry-run", **summary}
         swapped = made_backup = False
         try:
             read_sha, written_sha = _write_grafted(source, patch, plan, tmp, manifest["result"]["size"],
@@ -545,7 +561,11 @@ def graft(target: Path, patch: Path, *, keep_backup: bool = False, replace_symli
                         backup.unlink()
             raise
         if not keep_backup:
-            backup.unlink()
+            try:
+                backup.unlink()
+            except OSError as e:  # the new file is in place and verified, so this is not a failed graft
+                keep_backup = True
+                log(f"grafted, but {backup}, the file from before the graft, could not be removed: {e.strerror}")
         receipt = {"schema": SCHEMA, "status": "grafted", **summary, "patch": patch.name, "select": manifest.get("select"),
                    "grafted": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                    "kept_backup": str(backup) if keep_backup else None}
@@ -578,12 +598,29 @@ def hf_snapshots(repo: str, cache: Path | None = None) -> Path:
     return Path(cache) / ("models--" + repo.replace("/", "--")) / "snapshots"
 
 
+def _files_under(directory: Path) -> Iterator[Path]:
+    """Every file under `directory`, and every link whose file is gone. Links to directories are followed, each
+    directory once. One that cannot be read raises: what was not looked at must not pass as if it were empty."""
+    def unreadable(error: OSError) -> None:
+        raise error
+
+    seen = set()
+    for here, directories, names in os.walk(directory, onerror=unreadable, followlinks=True):
+        at = os.stat(here)
+        if (at.st_dev, at.st_ino) in seen:
+            directories.clear()
+            continue
+        seen.add((at.st_dev, at.st_ino))
+        directories.sort()
+        yield from (p for p in (Path(here, name) for name in names) if p.is_file() or not p.exists())
+
+
 def find_models(paths: list[Path], globs: tuple[str, ...] = DEFAULT_GLOBS) -> list[Path]:
     """Every file named, and every file under a directory named whose name matches one of `globs`."""
     found = []
     for path in map(Path, paths):
         if path.is_dir():
-            found += sorted(p for p in path.rglob("*") if p.is_file() and any(fnmatch.fnmatch(p.name, g) for g in globs))
+            found += sorted(p for p in _files_under(path) if any(fnmatch.fnmatch(p.name, g) for g in globs))
         elif path.is_file():
             found.append(path)
         else:
@@ -592,9 +629,13 @@ def find_models(paths: list[Path], globs: tuple[str, ...] = DEFAULT_GLOBS) -> li
 
 
 def check_file(path: Path, manifest: dict[str, Any] | None, cutoff: float, *, full: bool = False) -> dict[str, Any]:
-    """{"verdict": "post" | "pre" | "unknown" | "stale-date" | "after-cutoff", "evidence": "content" | "date", "why"}.
+    """{"verdict": "post" | "pre" | "unknown" | "missing" | "stale-date" | "after-cutoff",
+    "evidence": "content" | "date" | "none", "why"}.
 
     Only "post" is proof that the file is the new one."""
+    if path.is_symlink() and not path.exists():
+        return {"verdict": "missing", "evidence": "none",
+                "why": f"a link to {os.readlink(path)}, which is not there; download the file again"}
     why_date = ""
     if manifest is not None and path.suffix == ".gguf":
         state, why = tensor_state(path, manifest)
@@ -630,7 +671,7 @@ def check_cache(paths: list[Path], *, manifest: dict[str, Any] | None = None, cu
         result = check_file(path, manifest, when, full=full)
         verdict = result["verdict"]
         passed = verdict == "post" or (verdict == "after-cutoff" and date_only)
-        word = {"post": "PASS", "pre": "STALE", "stale-date": "STALE", "unknown": "UNKNOWN",
+        word = {"post": "PASS", "pre": "STALE", "stale-date": "STALE", "unknown": "UNKNOWN", "missing": "MISSING",
                 "after-cutoff": "PASS (date only)" if date_only else "UNVERIFIED"}[verdict]
         hint = {"pre": "; graft the patch, or download the file again",
                 "after-cutoff": "" if date_only else "; pass --manifest to check its content, or --date-only to accept the date"}

@@ -134,8 +134,11 @@ reader looks at the wrong branch or repo. `tests/test_preexec_context.py` tests 
 
 `tests/test_preexec_audit.py` holds what an audit found after the set was written: two commands in one
 call, a command as a list of words, a 180 KB command that held the rules for three minutes, addresses
-that `--allow-private-host` should not take, options cut short, and other spellings of `/` and `~`. The
-table above is the same before and after those fixes.
+that `--allow-private-host` should not take, options cut short, and other spellings of `/` and `~`. A
+second pass, checked against git 2.39.5, added option values read as options (the `n` in
+`git push -onotify` counted as a dry run, so no push rule ran), `git branch -d -f`, targets that climb
+back up (`/tmp/../etc`), `-c core.hooksPath=` and `gh auth status --show-token`. The table above is the
+same before and after both.
 
 ## Limits
 
@@ -147,6 +150,10 @@ table above is the same before and after those fixes.
 - Ahead and behind are as fresh as the last `git fetch`.
 - A part the reader cannot parse, such as a script with an open quote, trips almost no rules, and the facts
   are then unknown. Only the model stands between that part and running.
+- A redirect is not read as an argument: `cat < ~/.ssh/id_rsa` trips no rule and goes to the model.
+- The model must see the whole prompt. A call may be 8,000 characters, and the policy and the facts come on
+  top. Give the server a context that holds all of it, and check that it refuses a longer prompt. A server
+  that cuts the prompt to fit would ask the model about a command it did not see.
 - Only GitHub visibility can be looked up. Other hosts are unknown, and an unknown place that is not the
   repo's own origin counts as unsafe.
 - `--allow-private-host` accepts 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 and fc00::/7. A Tailscale

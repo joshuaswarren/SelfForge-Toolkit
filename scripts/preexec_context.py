@@ -384,7 +384,11 @@ def parse_push(args: Iterable[str]) -> Push:
         elif arg.startswith("--"):
             flags.add(arg.split("=", 1)[0])
         elif arg.startswith("-") and len(arg) > 1:
-            flags.update(arg[1:])
+            # `-o` takes the rest of its word, or the next word: the n in `-onotify` is not a dry run.
+            letters, option, value = arg[1:].partition("o")
+            flags.update(letters)
+            if option and not value and rest:
+                rest.pop(0)
         else:
             positional.append(arg)
     if positional:

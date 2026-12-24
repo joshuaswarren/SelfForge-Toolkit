@@ -79,6 +79,8 @@ PLAN_SCHEMA = "selfforge-esc-plan/1"
 DIAGNOSTIC_SCHEMA = "selfforge-esc-diagnostic/1"
 REFUSE = 44
 EPS = 1e-6
+# No model has a count this large. Past it, a config's number would be turned into a tuple that long.
+MAX_COUNT = 1 << 20
 # Where a decoder's layer list lives, tried in order when ``layers`` is not given.
 LAYER_PATHS = ("model.language_model.layers", "language_model.layers", "model.layers",
                "transformer.h", "layers")
@@ -95,15 +97,17 @@ class Refused(ValueError):
 # ---- the plan: what ESC adds to a model, from its config alone -----------------------------
 
 def _count(value: Any, name: str, minimum: int) -> int:
-    if type(value) is not int or value < minimum:
-        raise Refused(f"{name} must be an integer of at least {minimum}, got {value!r}")
+    if type(value) is not int or not minimum <= value <= MAX_COUNT:
+        raise Refused(f"{name} must be an integer from {minimum} to {MAX_COUNT}, got {value!r}")
     return value
 
 
 def loop_invocations(config: Mapping[str, Any], modules: int) -> tuple[int, ...]:
     """How many times each layer module runs per token: all ones unless the
     config describes a looped model, in which case the loop region runs once
-    per cycle. A config naming only some of the loop keys is refused."""
+    per cycle. A config naming only some of the loop keys is refused, and so
+    is one that describes two different loops under the two namings."""
+    found = []
     for keys in LOOP_KEYS:
         present = [k for k in keys if config.get(k) is not None]
         if not present:
@@ -115,8 +119,10 @@ def loop_invocations(config: Mapping[str, Any], modules: int) -> tuple[int, ...]
         if prelude + loop + coda != modules:
             raise Refused(f"loop regions (prelude {prelude} + loop {loop} + coda {coda}) do not "
                           f"add up to the {modules} layers")
-        return (1,) * prelude + (cycles,) * loop + (1,) * coda
-    return (1,) * modules
+        found.append((1,) * prelude + (cycles,) * loop + (1,) * coda)
+    if len(set(found)) > 1:
+        raise Refused("the config describes two different loops, one under each naming")
+    return found[0] if found else (1,) * modules
 
 
 @dataclass(frozen=True)
@@ -208,6 +214,9 @@ class EmbeddingSkip(torch.nn.Module):
         self._handles: list = []
         self._normed: torch.Tensor | None = None
         self._last_runs = 0  # runs of the last layer since the stored embedding was looked up
+        self._first_runs = 0  # runs of the first layer since then
+        # Lookups that were not stored, since the last run of any layer: (the latest, how many).
+        self._pending: tuple[torch.Tensor | None, int] = (None, 0)
         self._enabled = True
         self._probe: dict[int, dict[str, Any]] | None = None
 
@@ -239,17 +248,21 @@ class EmbeddingSkip(torch.nn.Module):
         for handle in self._handles:
             handle.remove()
         self._handles = []
-        self._normed = None
-        self._last_runs = 0
+        self.reset()
         for model, owner in list(_ATTACHED.items()):
             if owner is self:
                 del _ATTACHED[model]
 
+    def reset(self) -> None:
+        """Forget the stored embedding. A forward through the attached model does this itself."""
+        self._normed = None
+        self._last_runs = self._first_runs = 0
+        self._pending = (None, 0)
+
     # -- hooks ------------------------------------------------------------------------------
 
     def _reset(self, _module, _args, _kwargs) -> None:
-        self._normed = None
-        self._last_runs = 0
+        self.reset()
 
     def _finish(self, _module, _args, _output) -> None:
         self._last_runs += 1
@@ -264,8 +277,16 @@ class EmbeddingSkip(torch.nn.Module):
         if not self._enabled or not isinstance(output, torch.Tensor):
             return
         if self._normed is not None and self._last_runs < self.plan.invocations[-1]:
+            # A later lookup of this forward, or the token lookup of a new forward that entered below
+            # the attached module after one that never reached the end of its last layer (an error, an
+            # interrupt). Only the first layer can tell: it does not run again within one forward.
+            self._pending = (output, self._pending[1] + 1)
             return
-        self._last_runs = 0
+        self._store(output)
+
+    def _store(self, output: torch.Tensor) -> None:
+        self._last_runs = self._first_runs = 0
+        self._pending = (None, 0)
         # Half-precision embeddings are normalized in FP32; FP32 and FP64 keep their own width.
         u = output.detach().to(torch.promote_types(output.dtype, torch.float32))
         self._normed = u * torch.rsqrt(u.square().mean(-1, keepdim=True) + self.eps)
@@ -276,6 +297,19 @@ class EmbeddingSkip(torch.nn.Module):
         def pre(_module, args, kwargs):
             if not self._enabled:
                 return None
+            lookup, lookups = self._pending
+            self._pending = (None, 0)
+            if index == 0:
+                # The first layer has run its full count on the stored embedding and is entered again
+                # before the last layer finished: the stored embedding is the previous prompt's.
+                if lookup is not None and self._first_runs >= self.plan.invocations[0]:
+                    if lookups > 1:
+                        self.reset()
+                        raise Refused("the last forward did not finish, and this one looked up "
+                                      f"{lookups} embeddings before its first layer, so the token "
+                                      "embedding cannot be told apart; call reset() after a failed forward")
+                    self._store(lookup)
+                self._first_runs += 1
             if args and isinstance(args[0], torch.Tensor):
                 h = args[0]
             elif isinstance(kwargs.get("hidden_states"), torch.Tensor):
@@ -330,9 +364,10 @@ class EmbeddingSkip(torch.nn.Module):
                 "hidden": self.plan.hidden, "embedding_scale": self.plan.embedding_scale,
                 "eps": self.eps}
 
-    def save(self, out: Path) -> Path:
+    def save(self, out: Path | str) -> Path:
         from safetensors.torch import save_file
 
+        out = Path(out)
         tensors = {f"esc.{name}": p.detach().cpu().contiguous()
                    for name, p in self.named_parameters()}
         for name, tensor in tensors.items():
@@ -367,7 +402,8 @@ def attach(model: torch.nn.Module, *, layers: str | None = None, embedding: str 
     1). The model's own parameters and ``requires_grad`` flags are untouched.
     """
     if model in _ATTACHED:
-        raise Refused("this model already has an ESC attached; remove() it first")
+        raise Refused("this model already has an ESC attached; remove() it first (attached(model) "
+                      "returns it)")
     path = layers
     if path is None:
         path = next((p for p in LAYER_PATHS
@@ -404,11 +440,29 @@ def attach(model: torch.nn.Module, *, layers: str | None = None, embedding: str 
     return esc
 
 
-def load(model: torch.nn.Module, source: Path) -> EmbeddingSkip:
+def attached(model: torch.nn.Module) -> EmbeddingSkip | None:
+    """The ESC attached to ``model``, or None. For a caller that no longer holds what ``attach`` returned."""
+    return _ATTACHED.get(model)
+
+
+def _saved_fields(saved: Mapping[str, Any], source: Path) -> dict[str, Any]:
+    """The ``attach`` arguments in a saved config, each of the type ``save`` wrote. A hand-edited
+    ``"embedding_scale": "false"`` is a true value to ``bool``, and a path that is a number has no parts."""
+    kinds = {"layers": (str,), "embedding": (str, type(None)), "streams": (int,),
+             "embedding_scale": (bool,), "eps": (float,)}
+    for key, kind in kinds.items():
+        if type(saved.get(key)) not in kind:
+            raise Refused(f"{source}: {key} is {saved.get(key)!r}, expected "
+                          f"{' or '.join('null' if k is type(None) else k.__name__ for k in kind)}")
+    return {key: saved[key] for key in kinds}
+
+
+def load(model: torch.nn.Module, source: Path | str) -> EmbeddingSkip:
     """Attach the ESC saved at ``source`` to ``model``. A file written for a
     model of another shape is refused, and the model is left without hooks."""
     from safetensors.torch import load_file
 
+    source = Path(source)
     try:
         saved = json.loads((source / "esc_config.json").read_text())
     except (OSError, ValueError) as error:
@@ -419,9 +473,7 @@ def load(model: torch.nn.Module, source: Path) -> EmbeddingSkip:
         tensors = load_file(str(source / "esc_model.safetensors"))
     except Exception as error:  # safetensors raises its own error types for a damaged file
         raise Refused(f"{source}: cannot read esc_model.safetensors: {error}") from error
-    esc = attach(model, layers=saved.get("layers"), embedding=saved.get("embedding"),
-                 streams=saved.get("streams"), embedding_scale=bool(saved.get("embedding_scale")),
-                 eps=saved.get("eps", EPS))
+    esc = attach(model, **_saved_fields(saved, source))
     try:
         if (esc.plan.modules, esc.plan.hidden) != (saved.get("modules"), saved.get("hidden")):
             raise Refused(f"{source}: saved for {saved.get('modules')} layers of width "
@@ -567,7 +619,7 @@ def cmd_diagnose(args) -> int:
                  "tensors": gen81_train._example_tensors(example, device)}
                 for example in examples]
     train_loss, _score = gen81_train.make_loss_fns(device)
-    esc = attach(model, layers=args.layers, streams=args.streams,
+    esc = attach(model, layers=args.layers, embedding=args.embedding, streams=args.streams,
                  embedding_scale=args.embedding_scale)
     receipt = diagnose(model, esc, prepared, train_loss)
     receipt["model"] = str(source)
@@ -596,6 +648,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     d.add_argument("--corpus", required=True, help="rows as gen81_train reads them")
     d.add_argument("--out", required=True, help="the receipt to write")
     d.add_argument("--layers", help="dotted path of the layer list, when not a standard one")
+    d.add_argument("--embedding", help="dotted path of the token embedding, when it is not the "
+                                       "model's get_input_embeddings()")
     d.add_argument("--streams", type=int, help="residual streams (default: the config's hc_count)")
     d.add_argument("--max-examples", type=int, default=64)
     d.add_argument("--seq-len", type=int, default=2048)

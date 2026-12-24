@@ -113,6 +113,17 @@ def test_ties_keeps_the_value_of_a_coordinate_with_one_small_positive_weight():
     assert torch.equal(planner._ties_merge_deltas(deltas, weights, 1.0), deltas[1])
 
 
+@pytest.mark.parametrize("merge", [lab.merge_ties, lab.merge_dare_ties, lab.merge_breadcrumbs_ties])
+@pytest.mark.parametrize("anchor_idx", [-1, 2, True])
+def test_ties_rejects_an_invalid_anchor_instead_of_copying_the_wrong_checkpoint(merge, anchor_idx):
+    key = "model.layers.0.weight"
+    sft, rl = {key: torch.tensor([1.0])}, {key: torch.tensor([2.0])}
+    with pytest.raises(ValueError, match="anchor_idx"):
+        merge([sft, rl], [0.8, 0.2], anchor_idx=anchor_idx, layer_indices=frozenset())
+    merged, _ = merge([sft, rl], [0.8, 0.2], anchor_idx=1, layer_indices=frozenset())
+    assert torch.equal(merged[key], rl[key])
+
+
 def test_dare_ties_is_deterministic_with_seed_and_preserves_anchor():
     sft = _make_fake_moe_sd(1)
     rl = _make_fake_moe_sd(2)

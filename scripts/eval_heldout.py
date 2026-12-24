@@ -30,6 +30,9 @@ confirm split that was never looked at. Promotion then requires ALL of:
   - the observed pass-rate delta exceeds the A/A identical-seed noise
     floor (2 * sigma_null from --aa-trials repeats), when measured
 
+The A/A repeats are request-identical (temperature 0); pass --seed to
+also send a sampling seed to endpoints that honor one.
+
 Selection happens on dev only — the confirm split is scored exactly once,
 no retries.
 """
@@ -48,15 +51,14 @@ import token_accounting as ta  # noqa: E402
 import winners_curse as wc  # noqa: E402
 
 
-def chat_with_usage(
-    endpoint: str,
+def chat_payload(
     model: str,
     prompt: str,
     system: str = "",
     max_tokens: int = 512,
-    key: str = "",
     no_think: bool = False,
-) -> tuple[str, ta.TokenSample, float]:
+    seed: int = 0,
+) -> dict:
     msgs = []
     if system:
         msgs.append({"role": "system", "content": system})
@@ -70,6 +72,27 @@ def chat_with_usage(
     if no_think:
         # Verdict-style calls on a reasoning judge: ask for the bare word.
         payload["chat_template_kwargs"] = {"enable_thinking": False}
+    if seed:
+        # Sampling seed for endpoints that honor one; 0 = omit. The A/A
+        # repeats are request-identical either way (temperature 0).
+        payload["seed"] = seed
+    return payload
+
+
+def chat_with_usage(
+    endpoint: str,
+    model: str,
+    prompt: str,
+    system: str = "",
+    max_tokens: int = 512,
+    key: str = "",
+    no_think: bool = False,
+    seed: int = 0,
+) -> tuple[str, ta.TokenSample, float]:
+    payload = chat_payload(
+        model, prompt, system=system, max_tokens=max_tokens,
+        no_think=no_think, seed=seed,
+    )
     body = json.dumps(payload).encode()
     headers = {"Content-Type": "application/json"}
     if key:
@@ -104,10 +127,11 @@ def chat(
     max_tokens: int = 512,
     key: str = "",
     no_think: bool = False,
+    seed: int = 0,
 ) -> str:
     text, _, _ = chat_with_usage(
         endpoint, model, prompt, system=system, max_tokens=max_tokens,
-        key=key, no_think=no_think,
+        key=key, no_think=no_think, seed=seed,
     )
     return text
 
@@ -223,7 +247,8 @@ def eval_prompt_for_row(row: dict):
             "prompt": row["prompt"],
             "expect": row["expect"],
         }
-    if row.get("meta", {}).get("source") == "agent-note":
+    meta = row.get("meta")
+    if isinstance(meta, dict) and meta.get("source") == "agent-note":
         try:
             body = json.loads(row["text"])
         except (KeyError, ValueError):
@@ -249,12 +274,31 @@ def eval_prompt_for_row(row: dict):
 
 def load_evals(heldout: str) -> list[dict]:
     evals = []
-    for line in Path(heldout).read_text().splitlines():
+    skipped: list[str] = []
+    for lineno, line in enumerate(Path(heldout).read_text().splitlines(), start=1):
         if not line.strip():
             continue
-        ev = eval_prompt_for_row(json.loads(line))
-        if ev is not None:
-            evals.append(ev)
+        try:
+            row = json.loads(line)
+        except ValueError as e:
+            raise ValueError(f"{heldout}:{lineno}: not valid JSON: {e}") from e
+        if not isinstance(row, dict):
+            skipped.append(f"{heldout}:{lineno}: row is {type(row).__name__}, not an object")
+            continue
+        ev = eval_prompt_for_row(row)
+        if ev is None:
+            skipped.append(
+                f"{heldout}:{lineno}: no prompt/expect pair and not an agent-note row"
+            )
+            continue
+        evals.append(ev)
+    if skipped:
+        raise ValueError(
+            f"{heldout}: {len(skipped)} unusable row(s); fix or remove them:\n  "
+            + "\n  ".join(skipped[:5])
+        )
+    if not evals:
+        raise ValueError(f"{heldout}: no usable eval rows")
     return evals
 
 
@@ -282,6 +326,7 @@ def run_stage(
                     ev["prompt"],
                     max_tokens=1024,
                     key=args.gen_key,
+                    seed=getattr(args, "seed", 0),
                 )
             except Exception as e:  # noqa: BLE001
                 ans = f"<generation error: {e}>"
@@ -343,6 +388,13 @@ def main() -> int:
         help="allowed confirm-vs-dev score drop (default: none)",
     )
     ap.add_argument(
+        "--seed",
+        type=int,
+        default=0,
+        help="sampling seed sent to endpoints that honor one (0 = omit); "
+        "the A/A repeats are request-identical either way",
+    )
+    ap.add_argument(
         "--aa-trials",
         type=int,
         default=0,
@@ -353,6 +405,11 @@ def main() -> int:
     jep = args.judge_endpoint or args.gen_endpoint
     jm = args.judge_model or args.model
     jkey = args.judge_key or args.gen_key
+    if bool(args.confirm_heldout or args.baseline_results) and not args.judge_model:
+        ap.error(
+            "--judge-model is required for gated promotion runs: a same-model "
+            "judge saturates (Cycle-1 scored 0.9913)"
+        )
     out_path = Path(args.out or (args.heldout + ".results.jsonl"))
 
     evals = load_evals(args.heldout)

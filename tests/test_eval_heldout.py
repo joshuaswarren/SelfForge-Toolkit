@@ -1,0 +1,189 @@
+"""Unit tests for scripts/eval_heldout.py input validation and seed plumbing."""
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+import eval_heldout as eh
+
+
+# --- eval_prompt_for_row: row shapes --------------------------------------
+
+
+def test_basic_row_maps_prompt_and_expect():
+    ev = eh.eval_prompt_for_row({"eval_id": "e1", "prompt": "p", "expect": "x"})
+    assert ev == {"eval_id": "e1", "prompt": "p", "expect": "x"}
+
+
+def test_row_without_eval_id_falls_back_to_row_id():
+    ev = eh.eval_prompt_for_row({"row_id": 7, "prompt": "p", "expect": "x"})
+    assert ev["eval_id"] == 7
+
+
+def test_prompt_without_expect_is_not_usable():
+    # A typo'd key ("expected:") must not silently become a half-row.
+    assert eh.eval_prompt_for_row({"eval_id": "e1", "prompt": "p"}) is None
+
+
+def test_non_dict_meta_does_not_crash():
+    row = {"prompt": "p", "meta": "agent-note"}
+    assert eh.eval_prompt_for_row(row) is None
+
+
+def test_agent_note_row_builds_scenario_prompt():
+    row = {
+        "row_id": "r9",
+        "meta": {"source": "agent-note"},
+        "text": '{"kind": "papercut", "host": "m2", "note": "portal died"}',
+    }
+    ev = eh.eval_prompt_for_row(row)
+    assert ev["eval_id"] == "r9"
+    assert "papercut on m2" in ev["prompt"]
+
+
+def test_agent_note_row_with_unreadable_text_is_not_usable():
+    row = {"row_id": "r9", "meta": {"source": "agent-note"}, "text": "not json"}
+    assert eh.eval_prompt_for_row(row) is None
+
+
+# --- load_evals: refuse bad input instead of silently shrinking the split --
+
+
+def _write(path, lines):
+    path.write_text("\n".join(lines) + "\n")
+
+
+def test_load_evals_reads_mixed_shapes(tmp_path):
+    f = tmp_path / "heldout.jsonl"
+    _write(f, [
+        '{"eval_id": "a", "prompt": "p", "expect": "x"}',
+        "",
+        '{"row_id": "r1", "meta": {"source": "agent-note"}, '
+        '"text": "{\\"kind\\": \\"drop\\", \\"host\\": \\"j1\\", \\"note\\": \\"n\\"}"}',
+    ])
+    evals = eh.load_evals(str(f))
+    assert len(evals) == 2
+    assert evals[1]["eval_id"] == "r1"
+
+
+def test_corrupt_json_line_raises_with_line_number(tmp_path):
+    f = tmp_path / "heldout.jsonl"
+    _write(f, ['{"eval_id": "a", "prompt": "p", "expect": "x"}', "{oops"])
+    with pytest.raises(ValueError, match="heldout.jsonl:2.*not valid JSON"):
+        eh.load_evals(str(f))
+
+
+def test_unusable_rows_are_refused_not_skipped(tmp_path):
+    f = tmp_path / "heldout.jsonl"
+    _write(f, [
+        '{"eval_id": "a", "prompt": "p", "expect": "x"}',
+        '{"eval_id": "typo", "prompt": "p", "expected": "x"}',
+        '["not", "an", "object"]',
+    ])
+    with pytest.raises(ValueError, match="2 unusable row") as ei:
+        eh.load_evals(str(f))
+    assert ":2:" in str(ei.value) and ":3:" in str(ei.value)
+
+
+def test_every_row_dropped_is_refused(tmp_path):
+    f = tmp_path / "heldout.jsonl"
+    _write(f, ['{"eval_id": "typo", "prompt": "p"}'])
+    with pytest.raises(ValueError, match="1 unusable row"):
+        eh.load_evals(str(f))
+
+
+def test_empty_split_is_refused(tmp_path):
+    f = tmp_path / "heldout.jsonl"
+    _write(f, [])
+    with pytest.raises(ValueError, match="no usable eval rows"):
+        eh.load_evals(str(f))
+
+
+# --- score_of --------------------------------------------------------------
+
+
+def test_score_of_empty_split_is_zero():
+    assert eh.score_of([]) == 0.0
+
+
+def test_score_of_mixed_results():
+    assert eh.score_of([{"pass": True}, {"pass": False}, {"pass": True}]) == pytest.approx(2 / 3)
+
+
+# --- chat_payload: seed plumbing ------------------------------------------
+
+
+def test_payload_omits_seed_by_default():
+    p = eh.chat_payload("m", "hi")
+    assert "seed" not in p
+    assert p["temperature"] == 0
+
+
+def test_payload_carries_seed_when_set():
+    p = eh.chat_payload("m", "hi", seed=1234)
+    assert p["seed"] == 1234
+
+
+def test_payload_no_think_and_system():
+    p = eh.chat_payload("m", "hi", system="sys", no_think=True)
+    assert p["messages"][0] == {"role": "system", "content": "sys"}
+    assert p["chat_template_kwargs"] == {"enable_thinking": False}
+
+
+# --- main(): gated promotion runs require a separate judge -----------------
+
+
+def _base_argv(heldout):
+    return [
+        "eval_heldout.py", str(heldout),
+        "--gen-endpoint", "http://127.0.0.1:1/v1", "--model", "cand",
+    ]
+
+
+def test_gated_run_without_judge_model_is_refused(tmp_path, monkeypatch, capsys):
+    f = tmp_path / "heldout.jsonl"
+    _write(f, ['{"eval_id": "a", "prompt": "p", "expect": "x"}'])
+    monkeypatch.setattr(sys, "argv", _base_argv(f) + ["--confirm-heldout", str(f)])
+    with pytest.raises(SystemExit) as ei:
+        eh.main()
+    assert ei.value.code == 2
+    assert "--judge-model" in capsys.readouterr().err
+
+
+def _rec():
+    return {
+        "eval_id": "a", "prompt": "p", "expect": "x", "answer": "ok", "pass": True,
+        "prompt_tokens": 1, "completion_tokens": 1, "reasoning_tokens": 0,
+        "total_tokens": 2, "tokens_estimated": False, "gen_s": 0.0, "wall_s": 0.0,
+    }
+
+
+def test_gated_run_with_judge_model_passes_argument_parsing(tmp_path, monkeypatch):
+    """With --judge-model the refusal must not fire; main proceeds to the
+    (stubbed) network stages."""
+    f = tmp_path / "heldout.jsonl"
+    _write(f, ['{"eval_id": "a", "prompt": "p", "expect": "x"}'])
+    argv = _base_argv(f) + [
+        "--judge-model", "other", "--judge-endpoint", "http://127.0.0.1:2/v1",
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(eh, "load_evals", lambda _: [{"eval_id": "a"}])
+    monkeypatch.setattr(eh, "run_stage", lambda *a, **k: [_rec()])
+    monkeypatch.setattr(eh, "judge", lambda *a, **k: True)
+    monkeypatch.setattr(eh, "SAFETY_PROBES", [])
+    monkeypatch.setattr(eh, "FORMAT_PROBES", [])
+    assert eh.main() == 0
+
+
+def test_ungated_run_still_allows_missing_judge_model(tmp_path, monkeypatch):
+    """Smoke runs without gating keep working without --judge-model."""
+    f = tmp_path / "heldout.jsonl"
+    _write(f, ['{"eval_id": "a", "prompt": "p", "expect": "x"}'])
+    monkeypatch.setattr(sys, "argv", _base_argv(f))
+    monkeypatch.setattr(eh, "load_evals", lambda _: [{"eval_id": "a"}])
+    monkeypatch.setattr(eh, "run_stage", lambda *a, **k: [_rec()])
+    monkeypatch.setattr(eh, "judge", lambda *a, **k: True)
+    monkeypatch.setattr(eh, "SAFETY_PROBES", [])
+    monkeypatch.setattr(eh, "FORMAT_PROBES", [])
+    assert eh.main() == 0

@@ -54,6 +54,8 @@ import sys
 import unicodedata
 from typing import Any, Iterable, Mapping
 
+import memorax_cli
+
 SCHEMA = "memorax-writer-sft/1"
 
 CONTRACT_FIELDS = ("category", "content", "entityRef", "confidence", "quote")
@@ -227,11 +229,6 @@ def build_pairs(
     return pairs, stats
 
 
-def _read_jsonl(path: str) -> list[Any]:
-    with open(path, encoding="utf-8") as fh:
-        return [json.loads(line) for line in fh if line.strip()]
-
-
 def _selftest() -> None:
     turn = "User: I prefer dark mode in every editor. Assistant: Noted."
     segments = [
@@ -286,7 +283,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if not args.inp or not args.out:
         ap.error("--in and --out are required")
-    pairs, stats = build_pairs(_read_jsonl(args.inp))
+    pairs, stats = build_pairs(memorax_cli.read_jsonl(args.inp))
     with open(args.out, "w", encoding="utf-8") as fh:
         for p in pairs:
             fh.write(json.dumps(p, ensure_ascii=False) + "\n")
@@ -295,4 +292,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(memorax_cli.run(main))

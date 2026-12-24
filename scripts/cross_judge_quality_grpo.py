@@ -56,6 +56,8 @@ import math
 import sys
 from typing import Any, Iterable, Mapping, Sequence
 
+import memorax_cli
+
 SCHEMA = "cross-judge-quality-grpo/1"
 
 _EPS = 1e-8
@@ -221,8 +223,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if not args.inp or not args.out:
         ap.error("--in and --out are required")
-    with open(args.inp, encoding="utf-8") as fh:
-        groups = [json.loads(line)["group"] for line in fh if line.strip()]
+    groups = memorax_cli.read_jsonl(args.inp, key="group")
     shaped = shape_groups(groups)
     with open(args.out, "w", encoding="utf-8") as fh:
         for advs in shaped:
@@ -232,4 +233,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(memorax_cli.run(main))

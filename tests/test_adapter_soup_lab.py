@@ -438,7 +438,9 @@ def test_build_grid_only_failure_is_all_or_nothing(tmp_path, monkeypatch):
 
 def test_sweep_eval_failure_is_fail_closed_incomplete_row(tmp_path):
     """A crashed eval command must not abort the sweep: the row is INCOMPLETE
-    (never eligible), the decision is HOLD, and the receipt is still written."""
+    (never eligible), the decision is HOLD, and the receipt is still written.
+    When every leg fails the sweep exits nonzero: a mistyped --eval-cmd is an
+    unusable sweep, not a "no candidate was good enough" HOLD."""
     sft_dir, rl_dir, out_dir = tmp_path / "sft", tmp_path / "rl", tmp_path / "sweep"
     cfg = {"r": 4, "lora_alpha": 8, "peft_type": "LORA"}
     lab.save_adapter_dir(_make_fake_lora_sd(1, rank=4, dim=16), sft_dir, cfg_override=cfg)
@@ -452,9 +454,10 @@ def test_sweep_eval_failure_is_fail_closed_incomplete_row(tmp_path):
         "--incumbent-metrics", str(incumbent),
         "--eval-cmd", f"{sys.executable} -c 'import sys; sys.exit(3)'",
     ])
-    assert rc == 0
+    assert rc == 1
     report = json.loads((out_dir / "sweep_receipt.json").read_text())
     assert report["decision"] == "HOLD"
+    assert report["evaluated"] == 0
     assert report["winner"] is None
     assert report["candidates"], "every candidate ran"
     for row in report["candidates"]:
@@ -462,3 +465,31 @@ def test_sweep_eval_failure_is_fail_closed_incomplete_row(tmp_path):
         assert row["gate"]["verdict"] == "INCOMPLETE"
     assert not (out_dir / "promoted_winner").exists()
     assert "INCOMPLETE" in (out_dir / "leaderboard.md").read_text()
+
+
+def test_sweep_with_one_evaluated_candidate_still_exits_zero(tmp_path):
+    """One failed eval leg must not end the sweep (the other rows still
+    compete); only a sweep where NO candidate was evaluated exits nonzero."""
+    sft_dir, rl_dir, out_dir = tmp_path / "sft", tmp_path / "rl", tmp_path / "sweep"
+    cfg = {"r": 4, "lora_alpha": 8, "peft_type": "LORA"}
+    lab.save_adapter_dir(_make_fake_lora_sd(1, rank=4, dim=16), sft_dir, cfg_override=cfg)
+    lab.save_adapter_dir(_make_fake_lora_sd(2, rank=4, dim=16), rl_dir, cfg_override=cfg)
+    incumbent = tmp_path / "incumbent.json"
+    incumbent.write_text(json.dumps(
+        {"optbench_v4": 47.0, "python_bpb": 0.337, "coding_canary": 49.0}))
+    eval_stub = tmp_path / "eval_stub.py"
+    eval_stub.write_text(
+        "import json, sys\n"
+        "if sys.argv[1] != 'uniform_80_20':\n"
+        "    sys.exit(3)\n"
+        "print(json.dumps({'optbench_v4': 50.0, 'python_bpb': 0.30, 'coding_canary': 52.0}))\n")
+
+    rc = lab.main([
+        "--sft", str(sft_dir), "--rl", str(rl_dir), "--out-dir", str(out_dir),
+        "--incumbent-metrics", str(incumbent),
+        "--eval-cmd", f"{sys.executable} {eval_stub} {{name}}",
+    ])
+    assert rc == 0
+    report = json.loads((out_dir / "sweep_receipt.json").read_text())
+    assert report["evaluated"] == 1
+    assert report["decision"] == "PROMOTE" and report["winner"] == "uniform_80_20"

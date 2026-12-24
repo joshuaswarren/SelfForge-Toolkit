@@ -66,6 +66,11 @@ def main() -> int:
     # failure on a late shard (or a crash mid-save) must never leave a partial
     # model dir at --out that looks like a finished soup.
     staging = tempfile.mkdtemp(prefix=f".{os.path.basename(out_path)}.staging-", dir=parent)
+    # mkdtemp is 0700; the rename below must not leave the finished model dir
+    # owner-only — chmod to what os.makedirs would have made under the umask
+    umask = os.umask(0)
+    os.umask(umask)
+    os.chmod(staging, 0o777 & ~umask)
     try:
         bhandles: dict[str, safe_open] = {}
 

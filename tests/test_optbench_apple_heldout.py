@@ -376,6 +376,30 @@ def test_parse_apple_reply_json_and_fallbacks():
     assert src == t1.ref_impl.strip() and twin is None and "whole reply" in note
 
 
+def test_parse_apple_reply_variant_python_tags():
+    """w15: replies fenced as ```python3 / ```mlx / ```coreml scored zero
+    ("no kernel block found") and a shader twin fenced ```python3 was dropped —
+    only bare/python/py counted as Python."""
+    t1 = TASKS["apl-hld-001"]
+    for tag in ("python3", "mlx", "coreml"):
+        body = f"```{tag}\n{t1.ref_impl}\n```\n```python\n{t1.ref_python}\n```"
+        src, twin, _ = oa.parse_apple_reply(body, "mlx")
+        assert src == t1.ref_impl.strip() and twin == t1.ref_python.strip(), tag
+    # shader task: a ```python3 block is still the twin, the shader the source
+    t = TASKS["apl-hld-008"]
+    body = "```python3\n" + t.ref_python + "```\n```glsl\n" + t.ref_impl + "```\n"
+    src, twin, _ = oa.parse_apple_reply(body, "vulkan")
+    assert src == t.ref_impl.strip() and twin == t.ref_python.strip()
+    # a ```text aside stays neither, whichever side of the kernel it arrives on
+    body = "```text\nnote about the shader\n```\n```glsl\n" + t.ref_impl + "```\n```python\n" + t.ref_python + "```"
+    src, twin, _ = oa.parse_apple_reply(body, "vulkan")
+    assert src == t.ref_impl.strip() and twin == t.ref_python.strip()
+    # a json fence is never taken as the kernel
+    body = "```json\n{\"note\": 1}\n```\n```glsl\n" + t.ref_impl + "```\n```python\n" + t.ref_python + "```"
+    src, twin, _ = oa.parse_apple_reply(body, "vulkan")
+    assert src == t.ref_impl.strip() and twin == t.ref_python.strip()
+
+
 def test_parse_apple_reply_unfenced_json_keeps_the_twin():
     """Gen-8.1 answers skipped the ```json fence: the object arrived bare, the
     whole reply was graded as source, and every row read "no python twin

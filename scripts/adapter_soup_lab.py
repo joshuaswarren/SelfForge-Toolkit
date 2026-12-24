@@ -1455,6 +1455,7 @@ def evaluate_soup_sweep(
     grid = list(specs) if specs is not None else default_soup_grid(has_hessians=bool(hessians))
     p_name, p_dir = primary_metric
     rows: list[dict[str, Any]] = []
+    n_evaluated = 0
     best_row: dict[str, Any] | None = None
     best_sd: dict[str, torch.Tensor] | None = None
 
@@ -1485,6 +1486,8 @@ def evaluate_soup_sweep(
             "gate": gate,
         }
         rows.append(row)
+        if gate.get("verdict") != "INCOMPLETE":
+            n_evaluated += 1
         if gate["eligible"]:
             if best_row is None:
                 best_row, best_sd = row, cand_sd
@@ -1507,6 +1510,7 @@ def evaluate_soup_sweep(
         "winner": best_row["name"] if best_row else None,
         "winner_metrics": best_row["metrics"] if best_row else None,
         "winner_state_dict": best_sd,
+        "evaluated": n_evaluated,
         "primary_metric": {"name": p_name, "direction": p_dir},
         "guard_metrics": dict(guard_metrics),
         "incumbent_metrics": dict(incumbent_metrics),
@@ -1701,6 +1705,11 @@ def main(argv: list[str] | None = None) -> int:
     md = render_sweep_markdown(report)
     (args.out_dir / "leaderboard.md").write_text(md)
     print(md)
+    if report["evaluated"] == 0:
+        # every eval leg failed (e.g. a mistyped --eval-cmd): that is an
+        # unusable sweep, not a "no candidate was good enough" HOLD
+        print("[soup] error: no candidate was evaluated", file=sys.stderr)
+        return 1
     return 0
 
 

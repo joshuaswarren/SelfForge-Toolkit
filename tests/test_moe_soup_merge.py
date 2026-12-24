@@ -1,5 +1,6 @@
 """Tests for scripts/moe_soup_merge.py (shard-wise HF-dir implementation of the moe_soup recipe)."""
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -219,3 +220,17 @@ def test_index_shard_path_must_be_a_safetensors_basename(tmp_path):
     (broad / "model.safetensors.index.json").write_text(json.dumps(odd))
     with pytest.raises(SystemExit, match="escapes the model root"):
         _invoke(hq, broad, tmp_path / "out", 0.5)
+
+
+def test_merged_model_dir_respects_the_umask(tmp_path):
+    """w15: mkdtemp makes the staging dir 0700 and the rename kept that mode —
+    the finished model folder must read like a normal makedirs dir."""
+    old_umask = os.umask(0o022)
+    try:
+        hq = _model_dir(tmp_path, "hq", {"w": torch.ones(2)})
+        broad = _model_dir(tmp_path, "broad", {"w": torch.zeros(2)})
+        out = tmp_path / "out"
+        assert _invoke(hq, broad, out, w=0.5) == 0
+    finally:
+        os.umask(old_umask)
+    assert out.stat().st_mode & 0o777 == 0o755

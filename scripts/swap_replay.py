@@ -4,8 +4,8 @@
     python3 scripts/swap_replay.py pack.tar \
         --swap "meta-llama/Meta-Llama-3-8B" --swap "Qwen/Qwen2-7B" --probes recall-probes.jsonl
 
-Exit 0: 100% replay parity on every swap. 1: refused, reason on stderr. 2: wrong arguments.
-4: the replay ran and parity is below 1.0. stdout is one JSON receipt either way.
+Exit 0: 100% replay parity on every swap. 1: refused, reason on stderr, stdout empty. 2: wrong
+arguments. 4: the replay ran and parity is below 1.0; stdout is one JSON receipt.
 """
 from __future__ import annotations
 

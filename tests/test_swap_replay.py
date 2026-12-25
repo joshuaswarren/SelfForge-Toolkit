@@ -160,6 +160,8 @@ def test_a_verified_pack_replays_at_full_parity_on_both_swaps(made):
         assert all(swap["pass"] is True and swap["parity"] == 1.0 for swap in receipt["swaps"])
         assert receipt["evals"]["parity"] == 1.0 and receipt["evals"]["cases"] == 3 and receipt["evals"]["matched"] == 3
         assert receipt["failures"]["parity"] == 1.0 and receipt["failures"]["records"] == 2
+        # f2 was taken from a trace outside the pack: re-derived on its digest, and named
+        assert receipt["failures"]["provenance_outside_the_pack"] == 1
         assert receipt["memory"]["parity"] == 1.0 and receipt["memory"]["probes"] == 2 and receipt["memory"]["passed"] == 2
         assert receipt["memory"]["not_replayed"] == {"opaque_snapshots": ["capsule"]}
         assert receipt["swap_scope"].startswith("pipeline replay parity")

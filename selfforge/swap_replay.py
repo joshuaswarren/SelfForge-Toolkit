@@ -9,8 +9,8 @@ re-derivation matches what was frozen — once per swap model, in a single invoc
         --swap "meta-llama/Meta-Llama-3-8B" --swap "Qwen/Qwen2-7B" --probes recall-probes.jsonl
 
 Exit 0: 100% parity on every swap. 1: refused (the pack, the probes or the replay evidence cannot
-be read; the reason is on stderr). 2: wrong arguments. 4: the replay ran and parity is below 1.0 on
-some swap — a checked failure, printed in the receipt. stdout is one JSON receipt either way.
+be read; the reason is on stderr, stdout stays empty). 2: wrong arguments. 4: the replay ran and
+parity is below 1.0 on some swap — a checked failure, printed in the receipt on stdout.
 
 What parity means here: the replay re-grades the recorded outputs the pack freezes and re-checks
 the frozen failures and memory records. It runs offline against frozen bytes; it does not run either
@@ -163,6 +163,7 @@ def replay_failures(report: up.Report, tree: dict[str, bytes]) -> dict[str, Any]
     """Re-derive every frozen failure record: digest, in-pack provenance, suite case resolution."""
     datasets_out: dict[str, Any] = {}
     records_total = passed_total = 0
+    external = 0
     for dataset in sorted(report.manifest["failure_datasets"], key=lambda entry: entry["id"]):
         root = f"failures/{dataset['id']}/"
         records = up._parse_failures(tree[f"{root}records.jsonl"], f"{root}records.jsonl")
@@ -172,6 +173,8 @@ def replay_failures(report: up.Report, tree: dict[str, bytes]) -> dict[str, Any]
         for name in sorted(records):
             record, reasons = records[name], []
             checked += 1
+            if not record["provenance"]["source"].startswith("pack:"):
+                external += 1
             if up._digest(record) != frozen[name]:
                 reasons.append("the record no longer digests to what the manifest froze")
             provenance = record["provenance"]
@@ -190,7 +193,8 @@ def replay_failures(report: up.Report, tree: dict[str, bytes]) -> dict[str, Any]
         datasets_out[dataset["id"]] = {"records": checked, "passed": passed,
                                        **({"failing": failing[:20]} if failing else {})}
     return {"datasets": len(datasets_out), "records": records_total, "passed": passed_total,
-            "parity": passed_total / records_total if records_total else None, "detail": datasets_out}
+            "parity": passed_total / records_total if records_total else None, "detail": datasets_out,
+            "provenance_outside_the_pack": external}
 
 
 def _recall(contents: dict[str, str], query: str) -> list[str]:

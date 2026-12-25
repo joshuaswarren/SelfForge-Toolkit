@@ -50,8 +50,9 @@ its 100% is a re-derivation result, not a score.
 ## The checked-in run
 
 `scripts/build_swap_replay_pack.py` writes `data/swap-replay/` (suite, reference baseline, curated
-failures, a real Remnic snapshot, probes, the export request). The pack built from those sources at
-a pinned `--created-at` is byte-identical on rebuild. `data/receipts/swap_replay_2026-12-25.json`
+failures, a real Remnic snapshot, probes, the export request; the request bakes the current
+`git rev-parse HEAD` into `source_model.revision`). Rebuilt at the same repo revision and the same
+pinned `--created-at`, the pack is byte-identical. `data/receipts/swap_replay_2026-12-25.json`
 holds the run receipt: both swaps at parity 1.0 (158/158 eval cases re-graded, 3/3 failure records
 re-derived, 3/3 memory records re-verified, 4/4 recall probes), exit 0 — and the negative control:
 a flipped frozen verdict in the same pack misses at 0.9937 and names the case, exit 4.

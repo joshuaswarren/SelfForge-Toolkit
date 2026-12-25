@@ -25,7 +25,7 @@
       {"model": "Qwen/Qwen2-7B", "parity": 1.0, "pass": true}
     ],
     "evals": {"baselines": 1, "cases": 158, "matched": 158, "parity": 1.0},
-    "failures": {"datasets": 1, "records": 3, "passed": 3, "parity": 1.0},
+    "failures": {"datasets": 1, "records": 3, "passed": 3, "parity": 1.0, "provenance_outside_the_pack": 0},
     "memory": {"snapshots": 1, "records": 3, "records_verified": 3, "probes": 4, "passed": 4, "parity": 1.0}
   },
   "negative_control": {

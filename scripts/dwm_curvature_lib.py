@@ -26,6 +26,7 @@ SelfForge additions on top of the upstream file (this section only):
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Sequence
 from typing import Iterable
 
 import numpy as np
@@ -271,3 +272,105 @@ def apply_curvature_dwm_matrix(
         "signed_ret_q0": round(signed_ret, 5),
         "benign_energy_ratio": round(benign_ratio, 5),
     }
+
+# --- Routed-expert diagonal curvature --------------------------------------------------
+
+class RoutedExpertDiagonalCurvature:
+    """Track one module's per-expert input second moments in O(experts × in_features)."""
+
+    def __init__(self, dim: int, expert_ids: Sequence[str | int]):
+        if type(dim) is not int or dim < 1:
+            raise ValueError("input dimension must be a positive integer")
+        ids = tuple(expert_ids)
+        if not ids or len(set(ids)) != len(ids):
+            raise ValueError("expert IDs must be nonempty and unique")
+        self.dim = dim
+        self._sum = {e: np.zeros(dim, dtype=np.float64) for e in ids}
+        self._n = dict.fromkeys(ids, 0)
+
+    def update(self, expert_id: str | int, activations: np.ndarray) -> None:
+        """Accumulate only the tokens routed to this expert."""
+        current = self._sum[expert_id]
+        x = np.asarray(activations, dtype=np.float64)
+        if x.ndim < 1 or x.shape[-1] != self.dim:
+            raise ValueError("activations have the wrong input dimension")
+        x = x.reshape(-1, self.dim)
+        with np.errstate(over="ignore", invalid="ignore"):
+            updated = current + np.einsum("ij,ij->j", x, x)
+        if not np.isfinite(updated).all():
+            raise ValueError("non-finite expert second moment")
+        self._sum[expert_id] = updated
+        self._n[expert_id] += len(x)
+
+    def finalize(self, expert_id: str | int) -> tuple[np.ndarray, int]:
+        """Return the diagonal and token count; unseen experts carry a zero count."""
+        count = self._n[expert_id]
+        return self._sum[expert_id] / max(count, 1), count
+
+
+def routed_diagonal_curvature_update(
+    W: np.ndarray,
+    Q: np.ndarray,
+    h_diag: np.ndarray,
+    n_tokens: int,
+    *,
+    alpha: float = 2.0,
+    rho: float = 10.0,
+    min_tokens: int = 16,
+    cap_rel_fro: float | None = None,
+) -> tuple[np.ndarray, dict]:
+    """Opt-in diagonal DWM for one routed residual writer, with low-traffic shrinkage.
+
+    ``W`` is [out, in] and ``Q`` is an orthonormal [out, rank] basis already
+    projected away from protected directions. The cap applies before dtype
+    conversion; telemetry measures the actual deployed delta after conversion.
+    This function does not widen the dense bake's tensor selection.
+    """
+    src = np.asarray(W)
+    w, q, h = (np.asarray(a, dtype=np.float64) for a in (src, Q, h_diag))
+    if (src.dtype.kind != "f" or w.ndim != 2 or not w.size or q.ndim != 2
+            or q.shape[0] != w.shape[0] or not q.shape[1] or h.shape != (w.shape[1],)):
+        raise ValueError("expected floating W[out,in], Q[out,rank], and H diagonal[in]")
+    if not all(np.isfinite(a).all() for a in (w, q, h)) or np.any(h < 0):
+        raise ValueError("non-finite input or negative curvature")
+    if not np.allclose(q.T @ q, np.eye(q.shape[1]), rtol=0, atol=1e-6):
+        raise ValueError("Q must have orthonormal columns")
+    if type(n_tokens) is not int or n_tokens < 0 or type(min_tokens) is not int or min_tokens < 1:
+        raise ValueError("expected n_tokens >= 0 and min_tokens >= 1")
+    for value in (alpha, rho, cap_rel_fro if cap_rel_fro is not None else 0.0):
+        if not np.isfinite(value) or value < 0:
+            raise ValueError("alpha, rho and cap must be finite and nonnegative")
+
+    shrink = min(n_tokens / min_tokens, 1.0)
+    h_bar = float(np.mean(h))
+    if n_tokens == 0 or h_bar == 0:
+        h = np.ones_like(h)
+        shrink = 0.0
+    else:
+        h = shrink * h + (1 - shrink) * h_bar
+    damp = max(rho * float(h.mean()), 1e-12)
+    if alpha == 0 or cap_rel_fro == 0 or not np.any(w.T @ q):
+        return src.copy(), dict(
+            n_tokens=n_tokens, empirical_weight=shrink, lambda_used=damp,
+            alpha_eff=0.0, rel_fro=0.0, capped=bool(alpha and cap_rel_fro == 0),
+        )
+
+    u = w.T @ q
+    z = u / (h + damp)[:, None]
+    gram = u.T @ z
+    # A zero or dependent projected direction is harmless. Solve on the
+    # supported subspace rather than inventing curvature for the nullspace.
+    correction = np.linalg.lstsq(gram.T, (u.T @ u).T, rcond=None)[0].T
+    step = q @ (correction @ z.T)
+    wfro = max(float(np.linalg.norm(w)), 1e-30)
+    uncapped = alpha * float(np.linalg.norm(step)) / wfro
+    capped = cap_rel_fro is not None and uncapped > cap_rel_fro
+    effective = alpha * cap_rel_fro / uncapped if capped else alpha
+    with np.errstate(over="ignore", invalid="ignore"):
+        out = (w - effective * step).astype(src.dtype)
+    if not np.isfinite(out).all():
+        raise ValueError("routed curvature update is not representable in the source dtype")
+    return out, dict(
+        n_tokens=n_tokens, empirical_weight=shrink, lambda_used=damp,
+        alpha_eff=effective, rel_fro=float(np.linalg.norm(out - w)) / wfro, capped=capped,
+    )

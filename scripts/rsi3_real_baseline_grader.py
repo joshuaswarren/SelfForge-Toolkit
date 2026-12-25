@@ -31,6 +31,7 @@ injectable so tests need no GPU.
 """
 from __future__ import annotations
 
+import math
 import re
 import sys
 from dataclasses import dataclass
@@ -104,15 +105,19 @@ def default_baseline_registry() -> dict[tuple[str, str], CompiledBaseline]:
 
 
 def _first_number(row: dict[str, Any], keys: tuple[str, ...]) -> tuple[str | None, float | None]:
+    # NaN and Infinity are not measurements (the rd_trajectory._number rule):
+    # a receipt carrying the bare Infinity/NaN JSON literal — which json.loads
+    # accepts — must grade as evidence-free, never as a win through
+    # _bucket(inf, min_speedup) or a silently-nan rebase.
     for k in keys:
         v = row.get(k)
-        if isinstance(v, (int, float)) and not isinstance(v, bool):
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
             return k, float(v)
     timing = row.get("timing")
     if isinstance(timing, dict):
         for k in keys:
             v = timing.get(k)
-            if isinstance(v, (int, float)) and not isinstance(v, bool):
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
                 return f"timing.{k}", float(v)
     return None, None
 
@@ -161,6 +166,8 @@ def rebase_speedup(cand_speedup_vs_eager: float, compiled_speedup_vs_eager: floa
     compiled_ms/eager_ms, so compiled/cand = cand_vs_eager / compiled_vs_eager.
     The 4.74x false win: 4.74 vs eager / 4.70 compiled vs eager ≈ 1.009 — a tie.
     """
+    if not (math.isfinite(cand_speedup_vs_eager) and math.isfinite(compiled_speedup_vs_eager)):
+        raise ValueError("rebase refuses a non-finite speedup or factor")
     if compiled_speedup_vs_eager <= 0:
         raise ValueError("compiled_speedup_vs_eager must be > 0")
     return cand_speedup_vs_eager / compiled_speedup_vs_eager

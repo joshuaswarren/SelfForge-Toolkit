@@ -1238,13 +1238,16 @@ def test_a_link_whose_file_is_gone_is_not_passed_over(files):
         assert said[1:] == [f"MISSING  {second}: a link to ../../blobs/0000, which is not there; download the file again"]
 
 
-def test_a_shard_that_is_not_there_at_all_is_not_passed_over(files, capsys):
+@pytest.mark.parametrize("blocked_shard", [False, True], ids=["absent", "directory"])
+def test_a_missing_shard_is_not_passed_over(files, capsys, blocked_shard):
     """A download that died between the shards: what is there is right, and it is half a model."""
     cache = files["tmp"] / "download"
     cache.mkdir()
     first, second = (cache / f"model-0000{n}-of-00002.gguf" for n in (1, 2))
     first.write_bytes(files["new"].read_bytes())
     os.utime(first, (AFTER, AFTER))
+    if blocked_shard:
+        second.mkdir()
     release = release_table(files["tmp"] / "release.json", {first.name: (files["old"], files["new"])})
     for how in ({"manifest": files["manifest"]}, {"date_only": True}, {"release": release}):
         said = []
@@ -1253,6 +1256,8 @@ def test_a_shard_that_is_not_there_at_all_is_not_passed_over(files, capsys):
         assert g.check_cache([first], log=lambda _: None, **how) is True, "a shard asked for by name answers for itself"
     assert g.main(["check", str(cache), "--release-file", str(files["tmp"] / "release.json")]) == 1
     assert "REFUSED  do not retrain" in capsys.readouterr().out
+    if blocked_shard:
+        second.rmdir()
     second.write_bytes(files["new"].read_bytes())
     assert g.check_cache([cache], release=release, log=lambda _: None) is True
 

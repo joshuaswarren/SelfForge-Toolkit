@@ -260,8 +260,11 @@ def _check_pools(model: torch.nn.Module, pools: Pools) -> list[torch.nn.Module]:
     if len(pools) != len(gates):
         raise ValueError(f"{len(pools)} pools for {len(gates)} MoE blocks")
     for gate, pool in zip(gates, pools):
-        if list(pool) != sorted(set(pool)) or not gate.top_k <= len(pool) or pool[0] < 0 or pool[-1] >= gate.num_experts:
-            raise ValueError(f"a pool must be ascending ids of {gate.top_k} to {gate.num_experts} experts, got {pool}")
+        if (any(type(e) is not int for e in pool) or list(pool) != sorted(set(pool))
+                or not gate.top_k <= len(pool) or pool[0] < 0 or pool[-1] >= gate.num_experts):
+            raise ValueError(
+                f"a pool must be ascending ids (integers) of {gate.top_k} to {gate.num_experts} experts, got {pool}"
+            )
     return gates
 
 

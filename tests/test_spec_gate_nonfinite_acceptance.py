@@ -66,3 +66,11 @@ def test_the_headline_audit_never_sees_a_nan_tau():
     with pytest.raises(ValueError, match="finite"):
         gate.tau_report([{"regime": "live", "accepted": float("nan")}],
                         depth=3, draft_cost=0.3)
+
+
+def test_a_json_int_too_large_for_a_float_is_refused_not_a_crash():
+    # json parses a 400-digit accepted count as int; math.isfinite raises
+    # OverflowError on it - the refusal must land as ValueError.
+    huge = json.loads('{"regime": "live", "accepted": ' + "9" * 400 + "}")
+    with pytest.raises(ValueError, match="finite"):
+        gate.tau_by_regime([huge])

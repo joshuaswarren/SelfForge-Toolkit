@@ -60,3 +60,16 @@ def test_the_rebase_still_refuses_a_nonpositive_factor_and_scores_finite_pairs()
     # the documented 4.74x-vs-4.70x tie
     assert grader.rebase_speedup(4.74, 4.70) == pytest.approx(1.0085, rel=1e-3)
     assert math.isfinite(grader.rebase_speedup(4.74, 4.70))
+
+
+def test_a_json_int_too_large_for_a_float_is_not_a_crash():
+    # math.isfinite raises OverflowError (not ValueError) on an int past the
+    # float range - a receipt can carry one without it ever being a float.
+    huge = 10 ** 400
+    assert grader._first_number({"abba_speedup_vs_ref_impl": huge}, grader._COMPILED_SPEEDUP_KEYS) == (None, None)
+    assert grader._first_number({"timing": {"speedup_vs_prod": huge}}, grader._COMPILED_SPEEDUP_KEYS) == (None, None)
+    assert grader._bucket(huge, 2.0, 0.05) == "ungradeable"
+    with pytest.raises(ValueError):
+        grader.rebase_speedup(huge, 2.0)
+    with pytest.raises(ValueError):
+        grader.rebase_speedup(3.0, huge)

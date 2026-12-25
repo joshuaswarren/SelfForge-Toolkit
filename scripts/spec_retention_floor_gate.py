@@ -26,6 +26,14 @@ from __future__ import annotations
 import argparse
 import json
 import math
+
+
+def _finite(v) -> bool:
+    # a JSON integer too large for a float raises OverflowError, not ValueError
+    try:
+        return math.isfinite(v)
+    except OverflowError:
+        return False
 import sys
 from pathlib import Path
 
@@ -147,7 +155,7 @@ def tau_by_regime(acceptance: list[dict[str, object]]) -> dict[str, object]:
         # would make the regime's mean_tau and every speedup estimate inf,
         # while a nan tau makes _headline_audit's comparison silently pass.
         if not isinstance(value, (int, float)) or isinstance(value, bool) \
-                or not math.isfinite(value) or value < 0:
+                or not _finite(value) or value < 0:
             raise ValueError("acceptance rows need a finite numeric accepted >= 0")
         buckets[str(regime)].append(value)
     report: dict[str, object] = {"schema": SCHEMA, "regimes": {}}

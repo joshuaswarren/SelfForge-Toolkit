@@ -356,10 +356,11 @@ def _shape_of(node: Any) -> list[int]:
 
 
 def _close(got: Any, want: Any, tol: float) -> bool:
-    if isinstance(want, (list, tuple)) or isinstance(got, (list, tuple)):
-        if type(want) is not type(got) or len(want) != len(got):
-            return False
-        return all(_close(g, w, tol) for g, w in zip(got, want))
+    got_sequence = isinstance(got, (list, tuple))
+    if got_sequence != isinstance(want, (list, tuple)):
+        return False
+    if got_sequence:
+        return len(got) == len(want) and all(_close(g, w, tol) for g, w in zip(got, want))
     if isinstance(want, (int, float)) and not isinstance(want, bool) \
             and isinstance(got, (int, float)) and not isinstance(got, bool):
         return abs(float(got) - float(want)) <= tol + tol * abs(float(want))

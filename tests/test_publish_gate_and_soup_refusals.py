@@ -226,3 +226,44 @@ class BoolAsNumberAndBpbRefusals(unittest.TestCase):
         # the real knobs still merge
         self.assertEqual(soup._normalize_weights([0.8, 0.2], 2), [0.8, 0.2])
         self.assertEqual(soup._trim_tensor(torch.randn(16), 1.0).numel(), 16)
+
+
+class PublishGateRowContent(unittest.TestCase):
+    """The gate read check["ok"] but never the row count: a syntactically
+    valid export with 0 rows validated ok=True and the uploader shipped an
+    empty benchmark with a passing receipt. A missing validation_ok also
+    defaulted to True — a shape change read as a pass."""
+
+    def _publish(self, export, check, **kw):
+        with mock.patch.object(publish.hf_export, "export_hf_dataset", return_value=export), \
+             mock.patch.object(publish.hf_export, "validate_public_jsonl", return_value=check):
+            return publish.run_publish("exports/x", upload=True, **kw)
+
+    def test_zero_rows_refuses_upload_with_named_refusal(self):
+        receipt = self._publish({"validation_ok": True, "rows": 44},
+                                {"ok": True, "rows": 0})
+        self.assertFalse(receipt["ok"])
+        self.assertIn("0 rows", receipt["refusal"])
+        self.assertEqual(receipt["upload"], {"status": "skipped", "reason": "validation failed"})
+
+    def test_missing_validation_ok_refuses_to_guess(self):
+        receipt = self._publish({"rows": 44}, {"ok": True, "rows": 44})
+        self.assertFalse(receipt["ok"])
+        self.assertIn("no validation_ok", receipt["refusal"])
+
+    def test_non_integer_rows_refuse(self):
+        for bad in ("44", True, None):
+            receipt = self._publish({"validation_ok": True, "rows": 44},
+                                    {"ok": True, "rows": bad})
+            self.assertFalse(receipt["ok"], bad)
+            self.assertIn("rows", receipt["refusal"])
+
+    def test_rows_from_the_validation_seal_pass_the_gate(self):
+        calls = []
+        receipt = self._publish({"validation_ok": True, "rows": 44},
+                                {"ok": True, "rows": 44},
+                                uploader=lambda stage, repo: calls.append(stage) or "u/1")
+        self.assertTrue(receipt["ok"])
+        self.assertIsNone(receipt["refusal"])
+        self.assertEqual(receipt["upload"]["status"], "uploaded")
+        self.assertEqual(len(calls), 1)

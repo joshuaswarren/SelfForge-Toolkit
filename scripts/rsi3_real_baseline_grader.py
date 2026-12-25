@@ -295,9 +295,10 @@ def grade_proposal(
 
 
 def _bucket(speedup: float, min_speedup: float, tie_band: float) -> str:
-    if not math.isfinite(speedup):
+    if not _finite(speedup):
         # a non-finite number is not a measurement: it grades evidence-free,
         # never "win" (inf >= min_speedup) and never a misleading "regression"
+        # (the contract_probe path does not check finiteness on the way in).
         return "ungradeable"
     if speedup >= min_speedup:
         return "win"

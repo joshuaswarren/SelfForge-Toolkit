@@ -25,8 +25,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
+
+
+def _finite(v) -> bool:
+    # a JSON integer too large for a float raises OverflowError, not ValueError
+    try:
+        return math.isfinite(v)
+    except OverflowError:
+        return False
+
 
 SCHEMA = "selfforge-spec-retention-floor/1"
 REFUSE = 44
@@ -141,8 +151,13 @@ def tau_by_regime(acceptance: list[dict[str, object]]) -> dict[str, object]:
                 "unlabeled acceptance is how a structured tau becomes a headline"
             )
         value = row.get("accepted")
-        if not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0:
-            raise ValueError("acceptance rows need a numeric accepted >= 0")
+        # NaN/Infinity are not measurements (the memorax_cli.unit_score rule):
+        # json.loads admits the bare literals, and an inf accepted-draft count
+        # would make the regime's mean_tau and every speedup estimate inf,
+        # while a nan tau makes _headline_audit's comparison silently pass.
+        if not isinstance(value, (int, float)) or isinstance(value, bool) \
+                or not _finite(value) or value < 0:
+            raise ValueError("acceptance rows need a finite numeric accepted >= 0")
         buckets[str(regime)].append(value)
     report: dict[str, object] = {"schema": SCHEMA, "regimes": {}}
     means: dict[str, float] = {}

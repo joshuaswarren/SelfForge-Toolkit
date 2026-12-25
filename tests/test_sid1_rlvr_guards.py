@@ -23,11 +23,15 @@ class TestTito:
     def test_labels_from_ids_only_no_retokenize(self):
         p, g = [1, 2, 3], [40, 41, 42]
         labels = sid1.labels_for_continuation_training(p, g)
-        seq = sid1.concat_prompt_gen(p, g)
-        assert labels == [-100, -100, 40, 41, 42, -100]
-        for i, lab in enumerate(labels):
-            if lab != -100:
-                assert lab == seq[i + 1]
+        # Aligned with the ids. The losses shift: logits[:, :-1] against labels[:, 1:].
+        assert labels == [-100, -100, -100, 40, 41, 42]
+
+    def test_train_label_positions_counts_what_the_loss_can_train(self):
+        def count(prompt, gen):
+            return sid1.validate_policy_rollout_tito(
+                _Rollout(prompt_ids=prompt, gen_ids=gen))["train_label_positions"]
+        assert count([1, 2, 3], [40, 41, 42]) == 3
+        assert count([], [40, 41, 42]) == 2  # nothing comes before the first id to predict it
 
     def test_roundtrip_drift_raises(self):
         stored = [10, 11, 12]

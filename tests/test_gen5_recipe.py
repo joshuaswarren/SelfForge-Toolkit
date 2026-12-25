@@ -14,6 +14,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
 import fineenvs  # noqa: E402
 import gen5_recipe as gr  # noqa: E402
+import sid1_rlvr_guards as sid1  # noqa: E402
 
 
 FIXTURE_ROOT = Path(__file__).parent / "fixtures" / "fineenvs"
@@ -162,9 +163,54 @@ def test_invariant_gap_fails_step_when_train_logits_diverge():
     assert "logp gap" in rec["error"]
 
 
-def test_rl_step_sid1_tito_strict_and_dr_grpo_watchdog():
-    import sid1_rlvr_guards as sid1
+PROMPT_IDS, GEN_IDS = [1, 2, 3], [10, 11, 12, 13]
+ALIGNED = [-100, -100, -100, 10, 11, 12, 13]
 
+
+def _sampled_group(task, labels):
+    """A right and a wrong rollout over the same ids, each with a live trainer tensor."""
+    g = torch.Generator().manual_seed(0)
+    rollouts = []
+    for response in (task["verifier"].get("answer", "x"), "definitely wrong"):
+        logits = torch.randn(len(labels), 24, generator=g)
+        rollouts.append(gr.PolicyRollout(
+            harness="h", response=response, logits=logits, labels=torch.tensor(labels),
+            train_logits=logits.clone().requires_grad_(),
+            prompt_ids=PROMPT_IDS, gen_ids=GEN_IDS))
+    return rollouts
+
+
+def _trained_targets(rollout):
+    """{position: token} the update makes more likely. The gradient of -logp on a row of logits
+    is negative at the trained token alone, and a row that is not trained has none."""
+    return {t: int(row.argmin()) for t, row in enumerate(rollout.train_logits.grad) if row.any()}
+
+
+def test_tito_strict_trains_each_sampled_token_at_the_position_before_it():
+    rollouts = _sampled_group(
+        _train_task(), sid1.labels_for_continuation_training(PROMPT_IDS, GEN_IDS))
+    rec = gr.rl_step(_train_task(), rollouts, gr.RecipeConfig(tito_strict=True, opd_weight=0.0))
+    assert rec["ok"] is True
+    rec["loss"].backward()
+    # The logits at position 2, the end of the prompt, sampled the first token.
+    assert _trained_targets(rollouts[0]) == {2: 10, 3: 11, 4: 12, 5: 13}
+
+
+def test_tito_strict_checks_the_labels_and_does_not_change_the_loss():
+    losses = [gr.rl_step(_train_task(), _sampled_group(_train_task(), ALIGNED),
+                         gr.RecipeConfig(tito_strict=strict, opd_weight=0.0))["loss"].item()
+              for strict in (False, True)]
+    assert losses[0] == losses[1] != 0.0
+
+
+def test_tito_strict_refuses_labels_that_are_already_shifted():
+    shifted = [-100, -100, 10, 11, 12, 13, -100]
+    with pytest.raises(sid1.TitoIntegrityError, match="labels disagree"):
+        gr.rl_step(_train_task(), _sampled_group(_train_task(), shifted),
+                   gr.RecipeConfig(tito_strict=True, opd_weight=0.0))
+
+
+def test_rl_step_sid1_tito_strict_and_dr_grpo_watchdog():
     task = _train_task()
     rollouts = _group(task)
     prompt_ids, gen_ids = [1, 2, 3], [10, 11, 12, 13]

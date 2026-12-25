@@ -63,6 +63,21 @@ def test_parse_verdict_unparseable_is_error_not_crash():
     assert vd.aggregate == 0.0
 
 
+def test_parse_verdict_nan_scores_zero_not_poisoned():
+    # json.loads accepts a NaN literal and min/max clipping cannot see it:
+    # max(nan, 0) is nan, so a NaN score used to flow into scores and the
+    # weighted aggregate with ok=True. It scores like a missing criterion.
+    vd = v.parse_verdict('{"scores": {"correct": NaN, "tools": 0.5}}', CRITERIA)
+    assert vd.ok
+    assert vd.scores == {"correct": 0.0, "tools": 0.5}
+    assert vd.aggregate == pytest.approx(0.5 / 3, abs=1e-6)
+    vd = v.parse_verdict({"scores": {"correct": float("nan")}}, CRITERIA)
+    assert vd.scores["correct"] == 0.0 and vd.aggregate == 0.0
+    # the documented clip contract is unchanged for real extremes
+    vd = v.parse_verdict({"scores": {"correct": float("inf")}}, CRITERIA)
+    assert vd.scores == {"correct": 1.0, "tools": 0.0}
+
+
 def test_judge_fn_exception_becomes_error_verdict():
     j = v.AgenticJudge(lambda p: 1 / 0, CRITERIA)
     vd = j.score({"prompt": "x", "messages": []})
@@ -124,6 +139,26 @@ def test_prune_zero_signal_groups():
     assert any("judge error" in r for r in reasons)
     assert any("completions empty" in r for r in reasons)
     assert len(pruned) == 5
+
+
+def test_prune_zero_signal_groups_refuses_non_finite_and_bad_rewards():
+    # nan != nan, so set() never collapses an all-NaN group to one value and
+    # comparisons never trip on a mixed one - non-finite rewards sailed
+    # through to poison GRPO advantages; a malformed row crashed float().
+    groups = [
+        {"rewards": [float("nan"), float("nan")]},
+        {"rewards": [float("nan"), 1.0]},
+        {"rewards": [float("inf"), 1.0]},
+        {"rewards": ["high", 1.0]},
+        {"rewards": "12"},  # a string iterated as chars used to read [1.0, 2.0]
+        {"rewards": [0.0, 1.0, 2.0]},
+    ]
+    kept, pruned = v.prune_zero_signal_groups(groups)
+    assert kept == [{"rewards": [0.0, 1.0, 2.0]}]
+    reasons = [r for _g, r in pruned]
+    assert reasons.count("non-finite reward — untrustworthy") == 3
+    assert "rewards are not all numeric" in reasons
+    assert "rewards is not a list" in reasons
 
 
 # ----------------------------------------------------------------- kk_pack

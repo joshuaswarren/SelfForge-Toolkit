@@ -249,17 +249,20 @@ def test_verify_refuses_a_base_that_gained_an_index_while_the_old_file_remains(m
     file verified the OLD weights and certified the pair against a checkpoint
     the receipt never named. The receipt must match the inventory the
     directory selects now - and an honest directory still verifies."""
+    receipt = _fuse(model)
     base = Path(model["base"])
+    # The shard is a readable safetensors file that the index describes exactly, so the only
+    # thing wrong with the directory is that its inventory is no longer the receipt's.
     shard = base / "model-00001-of-00001.safetensors"
-    shard.write_bytes(b"\x00" * 64)
+    save_np({"layer.0.scales": np.ones(4, dtype=np.float16)}, str(shard))
     index = {"metadata": {},
              "weight_map": {"layer.0.scales": "model-00001-of-00001.safetensors"}}
     (base / "model.safetensors.index.json").write_text(json.dumps(index))
-    with pytest.raises(ValueError, match="inventory"):
+    with pytest.raises(ValueError, match="no longer holds the receipt's inventory"):
         rpf.verify_fusion(model["out"], base)
     (base / "model.safetensors.index.json").unlink()
     shard.unlink()
-    rpf.verify_fusion(model["out"], base)
+    assert rpf.verify_fusion(model["out"], base) == receipt
 
 
 @pytest.mark.parametrize("where, name", [("base", "model.safetensors"), ("base", "config.json"),

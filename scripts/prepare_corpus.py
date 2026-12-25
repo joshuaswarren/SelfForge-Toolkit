@@ -268,6 +268,10 @@ def main() -> int:
         ap.error("--jaccard must be in (0, 1]")
     if args.shingle < 1 or args.ngram < 1:
         ap.error("--shingle and --ngram must be >= 1")
+    # --valid-frac 1.5 sends every record to the valid slice and writes an
+    # empty train.jsonl; --valid-frac nan crashes int() below. Both refuse.
+    if not 0 <= args.valid_frac < 1:
+        ap.error("--valid-frac must be in [0, 1)")
 
     out = Path(args.out)
     (out / "mlx").mkdir(parents=True, exist_ok=True)
@@ -315,7 +319,10 @@ def main() -> int:
 
     rng = random.Random(args.seed)
     rng.shuffle(records)
-    n_valid = max(1, int(len(records) * args.valid_frac))
+    # The valid slice must never consume the training set: max(1, ...) on
+    # its own already empties train for a one-record corpus.
+    n_valid = min(max(0, len(records) - 1),
+                  max(1, int(len(records) * args.valid_frac)))
     valid, train = records[:n_valid], records[n_valid:]
 
     def emit(f, pairs):

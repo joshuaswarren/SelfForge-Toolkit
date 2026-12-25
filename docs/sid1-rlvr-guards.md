@@ -10,7 +10,9 @@ Multi-turn tool-call rollouts must train on the exact `prompt_ids` and
 `tokenizer.apply_chat_template(parse(response))` between sample and loss.
 
 - `validate_policy_rollout_tito` — refuses missing ids or label drift
-- `labels_for_continuation_training` — canonical masked labels from ids only
+- `labels_for_continuation_training` — canonical masked labels from ids only,
+  aligned with `prompt_ids + gen_ids`: `-100` for each prompt id, then `gen_ids`.
+  Do not shift them, because the losses do
 
 Enable on Gen-5 RL: `RecipeConfig(tito_strict=True)`.
 

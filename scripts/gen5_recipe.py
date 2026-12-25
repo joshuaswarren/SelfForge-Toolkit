@@ -118,7 +118,7 @@ class PolicyRollout:
     harness: str = "policy"
     response: str = ""
     logits: torch.Tensor | None = None      # [T, V] rollout-engine logits
-    labels: torch.Tensor | None = None      # [T] next-token labels
+    labels: torch.Tensor | None = None      # [T] aligned with the ids, -100 = masked; the losses shift
     train_logits: torch.Tensor | None = None  # [T, V] trainer-recomputed
     hidden: torch.Tensor | None = None      # [T, d] student backbone out
     teacher_hidden: torch.Tensor | None = None

@@ -9,6 +9,12 @@ No checkpoint downloads; intended to drive ``speculators train`` for tiny
 Reference: https://github.com/vllm-project/speculators
   - ``src/speculators/losses/utils.py`` (``dpace_loss_decay``)
   - ``docs/cli/train.md`` (CLI knobs)
+
+WB #374 (Baidu OmegaLoop, arXiv:2612.35519) adds the alternate drafter
+path: a single-loop attention-only MTP head on uniform first-pass KV,
+stop-gradient MTP loss (lambda*CE + (1-lambda)*L1, exp(-(j-1)/7)
+position weights), and FLOPs-aligned stratified stochastic loop
+training (28, 16, 12, 8 for B=64, k_fix=2).
 """
 from __future__ import annotations
 
@@ -207,6 +213,250 @@ def dflash2_kv_bridge_loss(
     return total, stats
 
 
+# ---------------------------------------------------------------------------
+# OmegaLoop MTP drafter (WB #374, arXiv:2612.35519). A single-loop,
+# attention-only MTP head shares the frozen backbone, adds only its own
+# attention projections plus M-1 learned mask embeddings (0.70% of backbone
+# params), reads ONLY the first-pass KV cache so the context depth is uniform
+# across committed and draft tokens, and trains stop-gradient — the backbone
+# never receives MTP gradients. Stochastic Loop Training assigns each batch
+# a fixed per-depth sequence count (28, 16, 12, 8 for B=64, k_fix=2) so the
+# batch's core-pass FLOPs match the fixed-depth baseline exactly.
+# ---------------------------------------------------------------------------
+FIRST_PASS_KV_INDEX = 0  # the drafter reads only pass-1 KV entries
+DEFAULT_MTP_BLOCK_SIZE = 8  # M draft tokens per block
+DEFAULT_MTP_LAMBDA = 0.1  # CE vs L1 distribution-matching mix
+DEFAULT_MTP_WEIGHT_DECAY = 7.0  # w_j = exp(-(j-1)/7)
+DEFAULT_DRAFTER_PARAM_FRACTION = 0.007  # attention-only head: 0.70% of backbone
+DEFAULT_LOOP_BATCH_SIZE = 64
+DEFAULT_LOOP_K_FIX = 2
+DEFAULT_LOOP_DEPTH_COUNTS: tuple[int, ...] = (28, 16, 12, 8)
+
+
+def mtp_position_weights(
+    block_size: int = DEFAULT_MTP_BLOCK_SIZE,
+    *,
+    decay: float = DEFAULT_MTP_WEIGHT_DECAY,
+) -> list[float]:
+    """Per-draft-position weights w_j = exp(-(j-1)/decay): the first rejection
+    invalidates the suffix, so earlier positions weigh more."""
+    if isinstance(block_size, bool) or not isinstance(block_size, int) or block_size < 1:
+        raise ValueError(f"mtp block_size must be an integer >= 1, got {block_size!r}")
+    if not math.isfinite(decay) or decay <= 0:
+        raise ValueError(f"mtp weight decay must be finite and positive, got {decay!r}")
+    return [math.exp(-j / decay) for j in range(block_size)]
+
+
+def omegaloop_mtp_loss(
+    draft_logits: torch.Tensor,
+    target_ids: torch.Tensor,
+    teacher_probs: torch.Tensor,
+    *,
+    lam: float = DEFAULT_MTP_LAMBDA,
+    decay: float = DEFAULT_MTP_WEIGHT_DECAY,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """OmegaLoop MTP loss: per-position w_j[lambda * CE + (1 - lambda) * ||p - q||_1].
+
+    ``draft_logits`` [batch, M, vocab]: the drafter's distribution per draft
+    position. ``teacher_probs`` [batch, M, vocab]: the backbone's exit
+    distribution at its loop depth — it MUST arrive detached: stop-gradient
+    means MTP gradients never update backbone parameters. ``target_ids``
+    [batch, M] are the ground-truth next tokens.
+    """
+    if draft_logits.ndim != 3:
+        raise ValueError("draft_logits must be [batch, mtp_block, vocab]")
+    if teacher_probs.shape != draft_logits.shape:
+        raise ValueError("teacher_probs and draft_logits must share shape")
+    b, m, vocab = draft_logits.shape
+    if target_ids.shape != (b, m):
+        raise ValueError(f"target_ids must be [batch, mtp_block] = {(b, m)}")
+    if teacher_probs.requires_grad:
+        raise ValueError(
+            "teacher_probs carries grad: detach it first — stop-gradient forbids "
+            "MTP gradients from reaching the backbone"
+        )
+    if not math.isfinite(lam) or not 0 <= lam <= 1:
+        raise ValueError(f"mtp lambda must lie in [0, 1], got {lam!r}")
+    log_q = F.log_softmax(draft_logits, dim=-1)
+    q = log_q.exp()
+    ce = -log_q.gather(-1, target_ids.clamp_min(0).unsqueeze(-1)).squeeze(-1)
+    l1 = (teacher_probs.to(q.dtype) - q).abs().sum(dim=-1)
+    weights = draft_logits.new_tensor(mtp_position_weights(m, decay=decay))
+    per_pos = lam * ce + (1.0 - lam) * l1
+    loss = (per_pos * weights).sum() / (weights.sum() * b)
+    stats = {
+        "loss": float(loss.detach()),
+        "ce_mean": float(ce.mean().detach()),
+        "l1_mean": float(l1.mean().detach()),
+        "weight_sum": float(weights.sum()),
+    }
+    return loss, stats
+
+
+def validate_loop_depth_counts(
+    depth_counts: Sequence[int],
+    batch_size: int,
+    k_fix: int,
+) -> tuple[int, ...]:
+    """FLOPs-aligned stratified depth counts: positive ints summing to the
+    batch, with sum(k * n_k) = B * k_fix so core passes match the baseline."""
+    counts = tuple(depth_counts)
+    if not counts or any(
+        isinstance(n, bool) or not isinstance(n, int) or n < 1 for n in counts
+    ):
+        raise ValueError(f"loop depth counts must be positive integers, got {counts!r}")
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+        raise ValueError(f"loop batch_size must be an integer >= 1, got {batch_size!r}")
+    if isinstance(k_fix, bool) or not isinstance(k_fix, int) or k_fix < 1:
+        raise ValueError(f"loop k_fix must be an integer >= 1, got {k_fix!r}")
+    if sum(counts) != batch_size:
+        raise ValueError(
+            f"loop depth counts sum to {sum(counts)}, batch is {batch_size}: "
+            "every sequence needs a depth assignment"
+        )
+    passes = sum((k + 1) * n for k, n in enumerate(counts))
+    if passes != batch_size * k_fix:
+        raise ValueError(
+            f"loop depth counts spend {passes} core passes, baseline spends "
+            f"{batch_size * k_fix}: allocation is not FLOPs-aligned"
+        )
+    return counts
+
+
+def loop_depth_assignments(
+    depth_counts: Sequence[int],
+    batch_size: int,
+    k_fix: int,
+    *,
+    seed: int | None = None,
+) -> list[int]:
+    """One depth per sequence, shuffled across the batch each step (paper §2.4)."""
+    counts = validate_loop_depth_counts(depth_counts, batch_size, k_fix)
+    depths = [d for d, n in enumerate(counts, start=1) for _ in range(n)]
+    import random
+
+    random.Random(seed).shuffle(depths)
+    return depths
+
+
+def mtp_drafter_param_budget(
+    backbone_params: int,
+    *,
+    fraction: float = DEFAULT_DRAFTER_PARAM_FRACTION,
+) -> int:
+    """Trainable-parameter ceiling for the attention-only MTP head."""
+    if isinstance(backbone_params, bool) or not isinstance(backbone_params, int) \
+            or backbone_params < 1:
+        raise ValueError(f"backbone_params must be an integer >= 1, got {backbone_params!r}")
+    if not math.isfinite(fraction) or not 0 < fraction < 1:
+        raise ValueError(f"drafter param fraction must lie in (0, 1), got {fraction!r}")
+    return int(backbone_params * fraction)
+
+
+def check_drafter_param_budget(
+    trainable_params: int,
+    backbone_params: int,
+    *,
+    fraction: float = DEFAULT_DRAFTER_PARAM_FRACTION,
+) -> None:
+    """Refuse a drafter heavier than the paper's 0.70% attention-only head."""
+    budget = mtp_drafter_param_budget(backbone_params, fraction=fraction)
+    if not (isinstance(trainable_params, int) and trainable_params >= 0):
+        raise ValueError(f"trainable_params must be an integer >= 0, got {trainable_params!r}")
+    if trainable_params > budget:
+        raise ValueError(
+            f"drafter trains {trainable_params} params, above the {fraction:.2%} "
+            f"attention-only budget of {budget} on a {backbone_params}-param backbone"
+        )
+
+
+def assert_first_pass_kv(kv_pass_index: int) -> int:
+    """The drafter reads only the backbone's first-pass KV cache — deeper or
+    mixed contexts tie it to one target depth (LoopMax's mismatch)."""
+    if kv_pass_index != 1:
+        raise ValueError(
+            f"uniform first-pass KV context requires kv_pass_index 1, got {kv_pass_index!r}"
+        )
+    return FIRST_PASS_KV_INDEX
+
+
+@dataclass
+class OmegaLoopOptions:
+    """Knobs a recipe card carries when OmegaLoop MTP training is on."""
+
+    mtp_block_size: int = DEFAULT_MTP_BLOCK_SIZE
+    mtp_lambda: float = DEFAULT_MTP_LAMBDA
+    mtp_weight_decay: float = DEFAULT_MTP_WEIGHT_DECAY
+    kv_context_pass: int = 1
+    stop_gradient: bool = True
+    drafter_param_fraction: float = DEFAULT_DRAFTER_PARAM_FRACTION
+    loop_batch_size: int = DEFAULT_LOOP_BATCH_SIZE
+    loop_k_fix: int = DEFAULT_LOOP_K_FIX
+    loop_depth_counts: tuple[int, ...] = DEFAULT_LOOP_DEPTH_COUNTS
+
+    def validate(self) -> None:
+        for name in ("mtp_lambda", "mtp_weight_decay", "drafter_param_fraction"):
+            value = getattr(self, name)
+            if not math.isfinite(value):
+                raise ValueError(f"omegaloop {name} must be finite, got {value!r}")
+        if not 0 <= self.mtp_lambda <= 1:
+            raise ValueError("omegaloop mtp_lambda must lie in [0, 1]")
+        if self.mtp_weight_decay <= 0:
+            raise ValueError("omegaloop mtp_weight_decay must be positive")
+        if not 0 < self.drafter_param_fraction < 1:
+            raise ValueError("omegaloop drafter_param_fraction must lie in (0, 1)")
+        if isinstance(self.mtp_block_size, bool) or not isinstance(self.mtp_block_size, int) \
+                or self.mtp_block_size < 1:
+            raise ValueError(f"omegaloop mtp_block_size must be an integer >= 1, got {self.mtp_block_size!r}")
+        if not isinstance(self.stop_gradient, bool) or not self.stop_gradient:
+            raise ValueError(
+                "omegaloop requires stop_gradient: the backbone is frozen against MTP loss"
+            )
+        assert_first_pass_kv(self.kv_context_pass)
+        validate_loop_depth_counts(
+            self.loop_depth_counts, self.loop_batch_size, self.loop_k_fix
+        )
+
+    def to_yaml_dict(self) -> dict[str, Any]:
+        self.validate()
+        return {
+            "drafter": {
+                "arch": "single-loop attention-only MTP head",
+                "shares_backbone": True,
+                "trainable_modules": ["attention_projections", "mask_embeddings"],
+                "mask_embeddings": self.mtp_block_size - 1,
+                "param_fraction": self.drafter_param_fraction,
+                "kv_context": "first-pass",
+                "stop_gradient": True,
+            },
+            "loss": {
+                "lambda": self.mtp_lambda,
+                "position_weight": "exp(-(j-1)/decay)",
+                "decay": self.mtp_weight_decay,
+            },
+            "stochastic_loop_training": {
+                "batch_size": self.loop_batch_size,
+                "k_fix": self.loop_k_fix,
+                "depth_counts": list(self.loop_depth_counts),
+                "shuffle": "per-step",
+            },
+        }
+
+    def cli_argv(self) -> list[str]:
+        self.validate()
+        return [
+            "--omegaloop-mtp-block-size", str(self.mtp_block_size),
+            "--omegaloop-mtp-lambda", str(self.mtp_lambda),
+            "--omegaloop-mtp-decay", str(self.mtp_weight_decay),
+            "--omegaloop-kv-context-pass", str(self.kv_context_pass),
+            "--omegaloop-drafter-param-fraction", str(self.drafter_param_fraction),
+            "--omegaloop-loop-batch-size", str(self.loop_batch_size),
+            "--omegaloop-loop-k-fix", str(self.loop_k_fix),
+            "--omegaloop-loop-depth-counts",
+            *[str(n) for n in self.loop_depth_counts],
+        ]
+
+
 def resolve_tap_layer_ids(
     tap_layer_ids: Sequence[int] | None,
     verifier_num_layers: int,
@@ -329,6 +579,9 @@ class DFlash2TrainRecipe:
     kv_bridge_tap_layer_ids: list[int] | None = None
     # FuseSpec (Workbook #328): its two-round TV+CE loss replaces D-PACE CE.
     fusespec: fusespec_lib.FuseSpecOptions | None = None
+    # OmegaLoop (WB #374): single-loop attention-only MTP drafter on uniform
+    # first-pass KV + stop-gradient + stratified stochastic loop training.
+    omegaloop: OmegaLoopOptions | None = None
     # Looped verifier (model_type glm_loop_text): taps are execution slots, not
     # physical layers. GLM-5.4 runs 26 + 2*28 = 82 slots before its coda, so its
     # post-loop taps run 82..106 (Inferact/GLM-5.4-DFlash2, vllm #77269).
@@ -428,6 +681,8 @@ class DFlash2TrainRecipe:
             self.resolved_kv_bridge_tap_layers()
         if self.fusespec is not None:
             self.fusespec.validate()
+        if self.omegaloop is not None:
+            self.omegaloop.validate()
         self.resolved_tap_layers()
 
     def to_dict(self) -> dict[str, Any]:
@@ -435,6 +690,8 @@ class DFlash2TrainRecipe:
         d["resolved_tap_layer_ids"] = self.resolved_tap_layers()
         if self.fusespec is None:
             del d["fusespec"]
+        if self.omegaloop is None:
+            del d["omegaloop"]
         if self.kv_bridge:
             d["resolved_kv_bridge_tap_layer_ids"] = self.resolved_kv_bridge_tap_layers()
         return d
@@ -485,6 +742,11 @@ class DFlash2TrainRecipe:
                 **(
                     {"fusespec": self.fusespec.to_yaml_dict()}
                     if self.fusespec is not None
+                    else {}
+                ),
+                **(
+                    {"omegaloop": self.omegaloop.to_yaml_dict()}
+                    if self.omegaloop is not None
                     else {}
                 ),
                 **(
@@ -545,6 +807,11 @@ class DFlash2TrainRecipe:
                     *[str(i) for i in self.resolved_kv_bridge_tap_layers()],
                 ]
                 if self.kv_bridge
+                else []
+            ),
+            *(
+                self.omegaloop.cli_argv()
+                if self.omegaloop is not None
                 else []
             ),
             "--target-layer-ids", *[str(i) for i in taps],
@@ -675,11 +942,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--emit-yaml", type=Path)
     ap.add_argument("--demo-loss", action="store_true")
     ap.add_argument("--fusespec", action="store_true", help="two-round FuseSpec training")
+    ap.add_argument("--omegaloop", action="store_true",
+                    help="OmegaLoop attention-only MTP drafter on first-pass KV + stratified loop training (WB #374)")
     args = ap.parse_args(argv)
 
     recipe = _recipe_for_target(args.preset)
     if args.fusespec:
         recipe.fusespec = fusespec_lib.FuseSpecOptions()
+    if args.omegaloop:
+        recipe.omegaloop = OmegaLoopOptions()
     recipe.validate()
     receipt = recipe.to_dict()
     print(json.dumps({k: receipt[k] for k in sorted(receipt) if k != "fp8_bf16_ignore"}, indent=2))

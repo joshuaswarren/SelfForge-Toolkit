@@ -348,6 +348,22 @@ def test_glm_loop_taps_span_coda_to_pre_norm():
         d2.glm_loop_taps(82, 3)
 
 
+def test_glm_loop_taps_single_count():
+    # count=1 has no intervals to space over; it must not divide by
+    # count - 1 = 0. The single tap sits at the committed loop output.
+    assert d2.glm_loop_taps(82, 24, count=1) == [82]
+    assert d2.glm_loop_taps(82, 0, count=1) == [82]
+
+
+@pytest.mark.parametrize("count", [0, -1, -5])
+def test_glm_loop_taps_count_below_one_refused(count):
+    # count <= 0 used to fall through to `coda_layers / (count - 1)`
+    # and either crash (ZeroDivisionError at count=1) or silently
+    # return an empty tap list (count <= 0).
+    with pytest.raises(ValueError, match="tap count"):
+        d2.glm_loop_taps(82, 24, count=count)
+
+
 @pytest.mark.parametrize("tap", [81, 107])
 def test_a_tap_outside_the_coda_is_refused(tap):
     r = d2.DFlash2TrainRecipe(verifier_num_hidden_layers=78, tap_layer_ids=[82, tap], **GLM_54)

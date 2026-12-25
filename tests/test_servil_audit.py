@@ -193,3 +193,16 @@ def test_recovery_cli_distinguishes_retry_from_exhaustion(capsys):
     assert json.loads(capsys.readouterr().out) == {"action": "retry-split"}
     assert main(["recovery", "length", "length", "length"]) == 2
     assert json.loads(capsys.readouterr().out) == {"action": "exhausted"}
+
+@pytest.mark.parametrize("field", ["id", "evidence_refs"])
+def test_ledger_refuses_empty_string_identifiers(field):
+    # _ref("") was True because "".isprintable() holds and any() over an empty
+    # string is False: an empty finding id or evidence ref slipped the
+    # nonblank rule the schema promises.
+    entry = {"id": "F-1", "status": "FIXED", "evidence_refs": ["receipt:tests.json#F-1"]}
+    if field == "id":
+        entry["id"] = ""
+    else:
+        entry["evidence_refs"] = [""]
+    with pytest.raises(AuditError):
+        validate_ledger({"findings": [entry]}, ["F-1"])

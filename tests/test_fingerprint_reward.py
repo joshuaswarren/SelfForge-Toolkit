@@ -1,5 +1,6 @@
 """Tests for scripts/fingerprint_reward.py: anti-farming fingerprint-keyed
 delta reward (argus-vr-agent port, Joshua #14477)."""
+import json
 import sys
 from pathlib import Path
 

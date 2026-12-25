@@ -421,7 +421,10 @@ def bake_checkpoint(base_model, output, *, alpha, rho, cap_pct, norm_restore, la
             del tensors
         if index is not None:
             shutil.copyfile(index, stage / index.name)
-        for path in _metadata(root, {q_file, h_file}):
+        # Inventory is authoritative: a tokenizer-like basename must not
+        # let the metadata pass overwrite a baked shard with its source.
+        weight_paths = {root / rel for rel in shards}
+        for path in _metadata(root, weight_paths | {index, q_file, h_file}):
             shutil.copyfile(path, stage / path.name)
             report["metadata_files"].append(path.name)
         report["changed_tensors"] = sum(entry["changed"] for entry in report["tensors"].values())

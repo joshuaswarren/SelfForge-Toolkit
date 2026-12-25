@@ -26,6 +26,7 @@ ReplayBuffer
 from __future__ import annotations
 
 import json
+import math
 from collections import deque
 from pathlib import Path
 from typing import Any
@@ -92,6 +93,8 @@ class CollapseWatchdog:
         self.alert: dict[str, Any] | None = None
 
     def normalized(self, mismatch: float, baseline: float) -> float:
+        if not math.isfinite(mismatch) or not math.isfinite(baseline):
+            raise ValueError(f"mismatch and baseline must be finite, got {mismatch!r} / {baseline!r}")
         if baseline <= 0:
             raise ValueError(f"baseline must be positive, got {baseline!r}")
         return mismatch / baseline
@@ -102,6 +105,10 @@ class CollapseWatchdog:
         if not (WATCHDOG_FIRST_STEP <= step <= WATCHDOG_LAST_STEP):
             # Outside the canary window the streak does not carry.
             self.streak.clear()
+            return None
+        if self.streak and step <= self.streak[-1][0]:
+            # Async workers can re-emit a step or report out of order; only an
+            # advancing step is a new observation of the "consecutive" streak.
             return None
         value = self.normalized(mismatch, baseline)
         if value < self.collapse_floor:

@@ -113,6 +113,34 @@ def test_watchdog_baseline_normalization_and_guard():
         w.observe(11, 0.0, 0.0)
 
 
+def test_watchdog_repeated_step_cannot_build_a_streak():
+    w = CollapseWatchdog()
+    for _ in range(3):
+        assert w.observe(11, 0.0, 1.0) is None
+    assert w.streak == [(11, 0.0)]  # one re-emitted step is one observation
+    w.observe(12, 0.0, 1.0)
+    assert w.observe(13, 0.0, 1.0) is not None
+
+
+def test_watchdog_out_of_order_step_does_not_extend_the_streak():
+    w = CollapseWatchdog()
+    w.observe(11, 0.0, 1.0)
+    w.observe(12, 0.0, 1.0)
+    assert w.observe(11, 0.0, 1.0) is None  # late replay of 11, not a third step
+    assert w.streak == [(11, 0.0), (12, 0.0)]
+    assert w.observe(13, 0.0, 1.0) is not None
+
+
+def test_watchdog_nonfinite_mismatch_is_refused_not_healthy():
+    w = CollapseWatchdog()
+    w.observe(11, 0.0, 1.0)
+    with pytest.raises(ValueError, match="must be finite"):
+        w.observe(12, float("nan"), 1.0)
+    assert w.streak == [(11, 0.0)]  # NaN neither clears nor extends the streak
+    with pytest.raises(ValueError, match="must be finite"):
+        w.observe(12, 0.0, float("inf"))
+
+
 # --- WB #361: replay-buffer queue persistence --------------------------
 
 

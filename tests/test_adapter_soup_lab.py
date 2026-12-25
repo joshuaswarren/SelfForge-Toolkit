@@ -135,13 +135,14 @@ def test_dare_ties_is_deterministic_with_seed_and_preserves_anchor():
     assert i1["preserve_anchor"] is True
 
 
-def test_dare_ties_preserves_the_last_anchor_with_a_negative_index():
+@pytest.mark.parametrize("anchor_idx", [-1, 2, True, 0.5])
+def test_dare_ties_rejects_an_invalid_anchor(anchor_idx):
     anchor = {"w": torch.arange(1.0, 9.0)}
     other = {"w": torch.zeros_like(anchor["w"])}
-    merged, _ = lab.merge_dare_ties(
-        [other, anchor], [0.0, 1.0], anchor_idx=-1, drop_rate=0.5, density=1.0,
-    )
-    assert torch.equal(merged["w"], anchor["w"])
+    with pytest.raises(ValueError, match="anchor_idx"):
+        lab.merge_dare_ties(
+            [other, anchor], [0.0, 1.0], anchor_idx=anchor_idx, drop_rate=0.5, density=1.0,
+        )
 
 
 def test_breadcrumbs_strips_both_noise_tail_and_outlier_spikes():

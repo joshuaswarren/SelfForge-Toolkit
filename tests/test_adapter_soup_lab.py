@@ -113,6 +113,16 @@ def test_ties_keeps_the_value_of_a_coordinate_with_one_small_positive_weight():
     assert torch.equal(planner._ties_merge_deltas(deltas, weights, 1.0), deltas[1])
 
 
+def test_normalize_weights_refuses_whole_numbers_past_the_float_range():
+    # a JSON weights list can carry a whole number past the float range;
+    # float() raises OverflowError on it, which must land in the same
+    # named refusal as any other non-weight, not a traceback
+    huge = 10 ** 400
+    for bad in ([1.0, huge], [huge, 0.5]):
+        with pytest.raises(ValueError, match="finite and >= 0"):
+            lab._normalize_weights(bad, 2)
+
+
 @pytest.mark.parametrize("merge", [lab.merge_ties, lab.merge_dare_ties, lab.merge_breadcrumbs_ties])
 @pytest.mark.parametrize("anchor_idx", [-1, 2, True])
 def test_ties_rejects_an_invalid_anchor_instead_of_copying_the_wrong_checkpoint(merge, anchor_idx):

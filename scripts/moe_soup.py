@@ -43,8 +43,12 @@ BpbByDomain = Mapping[str, float]
 def _check_weight(w_hq: float) -> float:
     # a bool is not a weight: float(True) is 1.0, so a config that wrote
     # w_hq: true would silently mean "ignore the HQ model entirely"
-    if isinstance(w_hq, bool) or not isinstance(w_hq, (int, float)) \
-            or not math.isfinite(w_hq) or not 0.0 <= w_hq <= 1.0:
+    try:
+        judged = isinstance(w_hq, (int, float)) and not isinstance(w_hq, bool) \
+            and math.isfinite(w_hq) and 0.0 <= w_hq <= 1.0
+    except OverflowError:
+        judged = False  # a whole number past the float range is not a weight in [0, 1]
+    if not judged:
         raise ValueError(f"w_hq must be a finite number in [0, 1], got {w_hq!r}")
     return float(w_hq)
 

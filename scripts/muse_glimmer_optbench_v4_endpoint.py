@@ -26,6 +26,16 @@ def _bar_met(verdict: dict, min_speedup: float) -> bool:
     return verdict.get("verdict") == "pass" and (verdict.get("speedup") or 0) >= min_speedup
 
 
+def _slow_pass_feedback(verdict: dict, min_speedup: float) -> str:
+    """A pass under the bar is a miss on speed, not a failure: feedback_msg
+    is written for failing verdicts (the in-repo v5 forms tell the model the
+    kernel "did not pass verification", and read a "reason" a pass lacks), so
+    this case builds its own message with the two numbers that matter."""
+    return (f"The submitted kernel passed verification, but its measured "
+            f"speedup {verdict.get('speedup') or 0:.3g}x is below the "
+            f"{min_speedup:g}x bar. Keep it correct and make it faster.")
+
+
 def server_props(endpoint: str, timeout: float = 5.0, *, model: str | None = None) -> dict | None:
     """llama-server's own /props (default_generation_settings, build_info,
     total_slots) — the serving host's reported truth. None when the
@@ -207,9 +217,11 @@ def main() -> int:
                 if _bar_met(verdict, MIN_SPEEDUP):
                     break
                 if turn + 1 < args.turns:
+                    feedback = (feedback_msg(verdict) if verdict["verdict"] != "pass"
+                                else _slow_pass_feedback(verdict, MIN_SPEEDUP))
                     messages += [
                         {"role": "assistant", "content": body},
-                        {"role": "user", "content": feedback_msg(verdict)},
+                        {"role": "user", "content": feedback},
                     ]
             wall_s = time.monotonic() - t0
             solved = _bar_met(verdict, MIN_SPEEDUP)

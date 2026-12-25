@@ -256,7 +256,9 @@ def test_verifier_fault_is_a_failed_task_not_a_dead_run(shootout, monkeypatch):
 
 def test_a_pass_below_the_speedup_bar_gets_feedback_not_a_break(shootout, monkeypatch):
     # a pass under MIN_SPEEDUP used to end the retry loop and leave the task
-    # unsolved; it must feed back like any other miss until the bar is met
+    # unsolved; it must feed back like any other miss until the bar is met.
+    # The fixture's feedback_msg reads verdict["reason"] — a KeyError on a
+    # pass — so a slow pass must build its own message, never reach it.
     run, out = shootout
     calls = []
 
@@ -268,16 +270,19 @@ def test_a_pass_below_the_speedup_bar_gets_feedback_not_a_break(shootout, monkey
 
     monkeypatch.setitem(sys.modules, "kernel_verifier",
                         SimpleNamespace(verify_kernel=verify))
-    monkeypatch.setitem(sys.modules, "optbench_eval", SimpleNamespace(
-        task_prompt=lambda task: "test task",
-        feedback_msg=lambda verdict: verdict.get("reason")
-        or f"speedup {verdict.get('speedup')} below the bar",
-    ))
     assert run() == 0
     assert len(calls) == 2  # the slow pass fed back instead of ending the loop
     rows = [json.loads(line) for line in out.read_text().splitlines()]
     assert len(rows) == 1
     assert rows[0]["verdict"] == "pass" and rows[0]["solved"] is True
+
+
+def test_slow_pass_feedback_names_the_pass_the_speedup_and_the_bar():
+    msg = v4ep._slow_pass_feedback({"verdict": "pass", "speedup": 1.0}, 1.1)
+    assert "passed verification" in msg
+    assert "1x" in msg and "1.1x" in msg
+    # a pass verdict carries no reason; nothing here may read one
+    assert "reason" not in msg
 
 
 def test_bar_met_only_when_the_speedup_clears_the_floor():

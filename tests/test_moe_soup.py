@@ -165,3 +165,12 @@ def test_soup_and_gate_runs_the_three_evals_and_reports_the_verdict():
     res = ms.soup_and_gate(hq, broad, eval_fn)
     assert res.ok is False
     assert ("hq", "code") in res.report["failing"]
+
+
+def test_check_weight_refuses_whole_numbers_past_the_float_range():
+    # a JSON config can carry a whole number past the float range;
+    # math.isfinite raises OverflowError on it, which must land in the
+    # same named refusal as any other out-of-range weight
+    with pytest.raises(ValueError, match=r"finite number in \[0, 1\]"):
+        ms._check_weight(10 ** 400)
+    assert ms._check_weight(0.8) == 0.8

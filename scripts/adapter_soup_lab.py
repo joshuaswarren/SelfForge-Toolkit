@@ -196,7 +196,11 @@ def _normalize_weights(weights: Sequence[float], n: int) -> list[float]:
         raise ValueError(f"Weights must be numbers, not bools, got {weights!r}")
     if any(isinstance(w, bool) for w in weights):
         raise ValueError(f"Weights must be numbers, not bools, got {weights!r}")
-    vals = [float(w) for w in weights]
+    try:
+        vals = [float(w) for w in weights]
+    except OverflowError:
+        # a JSON whole number past the float range is not a weight we can scale by
+        raise ValueError(f"Weights must be finite and >= 0, got {weights!r}") from None
     if any(not math.isfinite(w) or w < 0.0 for w in vals):
         raise ValueError(f"Weights must be finite and >= 0, got {weights!r}")
     total = sum(vals)

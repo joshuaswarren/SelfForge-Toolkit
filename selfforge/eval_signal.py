@@ -9,8 +9,9 @@ Controls and canaries
     needs both, next to its ordinary ``case`` rows.
 Regression whitelist
     The cases that caught a real bug in the last 30 days. They must stay in the
-    suite, whoever prunes it, and they must pass. The list never excuses a
-    failure. An entry names its evidence and its reason, and it expires 30 days
+    suite, whoever prunes it, and they must pass. A canary cannot stand in for
+    a protected regression: its success criterion is the opposite. An entry
+    names its evidence and its reason, and it expires 30 days
     after the catch. An expired entry is refused until someone removes it or
     records a new catch, so the list cannot go stale unnoticed.
 
@@ -178,7 +179,9 @@ def check(suite: Iterable[Mapping[str, Any]], results: Iterable[Mapping[str, Any
             protected.append({"case_id": case_id, "until": until.isoformat()})
         if case_id not in kinds:
             found.append("was removed from the suite")
-        elif kinds[case_id] == "case" and not _passes(counts[case_id]):
+        elif kinds[case_id] == "canary":
+            found.append("is marked as a canary; protected regressions must pass")
+        elif not _passes(counts[case_id]):
             found.append("fails: the bug it caught is back")
         problems += [f"whitelisted {case_id}: {problem}" for problem in found]
 

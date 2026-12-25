@@ -221,9 +221,10 @@ python3 scripts/eval_signal_gate.py --suite suite.jsonl \
 
 The whitelist names the cases that caught a real bug in the last 30 days, each
 with a date, a link or commit, and a reason. Those cases must stay in the suite
-and must pass; the list never excuses a failure. The gate also refuses an entry
-that is older than 30 days or has no reason. The file formats are at the top of
-the script. No SelfForge suite runs this gate yet.
+and must pass; a protected ID cannot be marked as a `canary`, where failure is
+the expected result. The gate also refuses an entry that is older than 30 days
+or has no reason. The file formats are at the top of the script. No SelfForge
+suite runs this gate yet.
 
 **Gen-8.1 preflight.** `scripts/gen81_preflight.py` refuses a Gen-8.1 run that
 breaks a standing rule, before anything is allocated on a GPU. It reads only the

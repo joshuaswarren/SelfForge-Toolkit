@@ -95,6 +95,16 @@ def _standardize(X: list[list[float]]) -> tuple[list[list[float]], list[float], 
     return [[(row[j] - mean[j]) / std[j] for j in range(d)] for row in X], mean, std
 
 
+def _sigmoid(z: float) -> float:
+    """1/(1+e^-z): exp is only ever called on a non-positive argument, so a
+    standardized feature far from the training set saturates instead of
+    raising OverflowError."""
+    if z >= 0:
+        return 1.0 / (1.0 + math.exp(-z))
+    e = math.exp(z)
+    return e / (1.0 + e)
+
+
 def fit_logistic(X: list[list[float]], y: list[int], *,
                  epochs: int = 400, lr: float = 0.5,
                  l2: float = 1e-3) -> tuple[list[float], float, list[float], list[float]]:
@@ -109,7 +119,7 @@ def fit_logistic(X: list[list[float]], y: list[int], *,
         gw = [0.0] * d
         gb = 0.0
         for row, yi in zip(Xs, y):
-            p = 1.0 / (1.0 + math.exp(-(sum(wj * xj for wj, xj in zip(w, row)) + b)))
+            p = _sigmoid(sum(wj * xj for wj, xj in zip(w, row)) + b)
             err = p - yi
             for j in range(d):
                 gw[j] += err * row[j]
@@ -127,7 +137,7 @@ def predict_proba(texts: list[str], w: list[float], b: float,
         feats = surface_features(t)
         x = [(feats[FEATURE_NAMES[j]] - mean[j]) / std[j] for j in range(len(FEATURE_NAMES))]
         z = sum(wj * xj for wj, xj in zip(w, x)) + b
-        out.append(1.0 / (1.0 + math.exp(-z)))
+        out.append(_sigmoid(z))
     return out
 
 
@@ -191,6 +201,19 @@ def _stratified_folds(labels: list[int], k: int, seed: int) -> list[list[int]]:
     return folds
 
 
+def _finite_score(value: Any) -> float:
+    """A learned critic score must be a finite number. Infinity wins every AUC
+    comparison (sp > sn for every sn), so it cannot pass through as a perfect
+    score; a row it poisons is malformed input, not a measurement."""
+    try:
+        s = float(value)
+    except (TypeError, ValueError, OverflowError):
+        s = math.nan
+    if not math.isfinite(s):
+        raise ValueError(f"critic_score must be a finite number, got {value!r}")
+    return s
+
+
 def evaluate(rows: list[dict[str, Any]], *, text_field: str = "text",
              label_field: str = "label", score_field: str = "critic_score",
              folds: int = 5, seed: int = 0,
@@ -207,7 +230,7 @@ def evaluate(rows: list[dict[str, Any]], *, text_field: str = "text",
         texts.append(str(r[text_field]))
         labels.append(1 if r[label_field] else 0)
         if learned is not None:
-            learned.append(float(r[score_field]))
+            learned.append(_finite_score(r[score_field]))
     if len(rows) < 2:
         raise ValueError("need at least 2 rows for a baseline")
 

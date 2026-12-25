@@ -73,7 +73,6 @@ def test_evaluate_heldout_finite_logps_still_score(monkeypatch):
 
 
 def test_run_ab_experiment_runs_all_three_arms_deterministically():
-def test_run_ab_experiment_runs_all_three_arms_deterministically():
     rows = _sample_rows()
     tr, ev = ab.split_by_task(rows, eval_frac=0.25)
     r1 = ab.run_ab_experiment(tr, ev, seeds=[0, 1], sft_epochs=2, rl_epochs=2,

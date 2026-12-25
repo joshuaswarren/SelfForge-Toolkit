@@ -229,6 +229,7 @@ def run_optbench_leg(
     timing_iters: int,
     turns: int,
     max_tokens: int,
+    verify_timeout_s: float = v5.DEFAULT_VERIFY_TIMEOUT_S,
     chat_fn=None,
     verify_fn=None,
 ) -> list[dict[str, Any]]:
@@ -243,7 +244,7 @@ def run_optbench_leg(
     if verify_fn is None:
         def verify_fn(src, task):
             return v5.verify_v5_pair(
-                src, task, device=device, timing_iters=timing_iters,
+                src, task, device=device, timing_iters=timing_iters, timeout_s=verify_timeout_s,
                 min_speedup=task.min_speedup if timing_iters else 0.0)
 
     rows = []
@@ -434,6 +435,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--timing-iters", type=int, default=0,
                     help="ABBA timing iterations (0 = parity only)")
+    ap.add_argument("--verify-timeout", type=v5.parse_verify_timeout, default=v5.DEFAULT_VERIFY_TIMEOUT_S,
+                    help="max seconds for each verification subprocess (default: %(default)s)")
     ap.add_argument("--turns", type=int, default=1)
     ap.add_argument("--max-tokens", type=int, default=8192)
     ap.add_argument("--apple-leg", action="store_true",
@@ -465,12 +468,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         cand_rows = run_optbench_leg(
             tasks, args.candidate_endpoint, args.candidate_model,
             args.out_dir / "cand-optbench.jsonl",
-            device=args.device, timing_iters=args.timing_iters,
+            device=args.device, timing_iters=args.timing_iters, verify_timeout_s=args.verify_timeout,
             turns=args.turns, max_tokens=args.max_tokens)
         base_rows = run_optbench_leg(
             tasks, args.baseline_endpoint, args.baseline_model,
             args.out_dir / "base-optbench.jsonl",
-            device=args.device, timing_iters=args.timing_iters,
+            device=args.device, timing_iters=args.timing_iters, verify_timeout_s=args.verify_timeout,
             turns=args.turns, max_tokens=args.max_tokens)
         legs["optbench_v5"] = {
             "decision": confirm_decision(
@@ -513,6 +516,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                           baseline_model=args.baseline_model,
                           meta={"device": args.device,
                                 "timing_iters": args.timing_iters,
+                                "verify_timeout_s": args.verify_timeout,
                                 "turns": args.turns})
     with atomic_texts(args.out_dir / "confirm-report.md", args.out_dir / "confirm-report.json") as (out_md, out_json):
         out_json.write(json.dumps(report, indent=2, sort_keys=True) + "\n")

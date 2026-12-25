@@ -381,6 +381,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--timing-iters", type=int, default=16,
                     help="ABBA timing iterations per task (0 = parity only)")
+    ap.add_argument("--verify-timeout", type=v5.parse_verify_timeout, default=v5.DEFAULT_VERIFY_TIMEOUT_S,
+                    help="max seconds for each verification subprocess (default: %(default)s)")
     args = ap.parse_args(argv)
 
     summary_path = args.out.with_suffix(".summary.json")
@@ -410,7 +412,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     def verify_fn(src, task):
         return v5.verify_v5_pair(
             src, task, device=args.device,
-            timing_iters=args.timing_iters,
+            timing_iters=args.timing_iters, timeout_s=args.verify_timeout,
             min_speedup=task.min_speedup if args.timing_iters else 0.0)
 
     rows: list[dict[str, Any]] = []
@@ -436,6 +438,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "device": args.device,
             "turns": args.turns,
             "timing_iters": args.timing_iters,
+            "verify_timeout_s": args.verify_timeout,
         })
         summary_out.write(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary, indent=2))

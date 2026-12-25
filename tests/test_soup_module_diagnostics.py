@@ -37,6 +37,64 @@ def _sd() -> dict[str, torch.Tensor]:
     }
 
 
+Q_KEY = "base_model.model.model.layers.3.self_attn.q_proj.lora_A.weight"
+
+
+def test_nan_in_rl_tensor_is_excluded_not_confident_wrong():
+    sft = {Q_KEY: torch.tensor([[1.0, 0.5], [-0.5, 2.0]])}
+    rl = {Q_KEY: torch.tensor([[1.5, 0.4], [-0.4, 2.5]])}
+    rl[Q_KEY][0][0] = float("nan")
+    report = smd.analyze_pair(sft, rl, density=0.5)
+    assert report["nonfinite_tensors"] == 1
+    assert report["skipped_tensors"] == 0
+    assert report["shared_tensors"] == 0
+    assert report["by_type"] == {}
+    assert report["total_delta_fro"] == 0.0
+    rep = {
+        "schema": smd.SCHEMA,
+        "generated_at": "2026-12-25T00:00:00Z",
+        "sft": "/x/sft",
+        "density": 0.35,
+        "pairs": [report],
+    }
+    rep["pairs"][0]["rl"] = "/x/rl"
+    assert "non-finite 1" in smd.render_markdown(rep)
+
+
+def test_inf_sft_tensor_excluded_clean_tensor_still_scored():
+    sft = {
+        Q_KEY: torch.tensor([[float("inf"), 0.5], [-0.5, 2.0]]),
+        "base_model.model.model.layers.7.mlp.experts.0.gate_proj.lora_A.weight": torch.tensor(
+            [[1.0, 0.0], [0.0, 1.0]]
+        ),
+    }
+    rl = {
+        Q_KEY: torch.tensor([[1.5, 0.4], [-0.4, 2.5]]),
+        "base_model.model.model.layers.7.mlp.experts.0.gate_proj.lora_A.weight": torch.tensor(
+            [[2.0, 0.0], [0.0, 2.0]]
+        ),
+    }
+    report = smd.analyze_pair(sft, rl, density=0.5)
+    assert report["nonfinite_tensors"] == 1
+    assert report["shared_tensors"] == 1
+    g = report["by_type"]["moe_routed_expert"]
+    assert g["tensors"] == 1
+    assert g["cosine"] == 1.0
+    assert g["delta_share"] == 1.0
+    assert g["trim_mass_retention"] == 1.0
+
+
+def test_finite_pair_has_zero_nonfinite_tally():
+    sft = {Q_KEY: torch.tensor([[1.0, 0.5], [-0.5, 2.0]])}
+    rl = {Q_KEY: torch.tensor([[1.5, 0.4], [-0.4, 2.5]])}
+    report = smd.analyze_pair(sft, rl, density=0.5)
+    assert report["nonfinite_tensors"] == 0
+    assert report["shared_tensors"] == 1
+    g = report["by_type"]["full_attn_q"]
+    assert 0.0 < g["cosine"] <= 1.0
+    assert g["sign_agree_rate"] == 1.0
+
+
 def test_analyze_pair_groups_by_module_type():
     sft = _sd()
     rl = {

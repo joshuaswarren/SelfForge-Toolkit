@@ -98,6 +98,14 @@ def _tensor_pair_stats(
     nb = float(b64.norm())
     nd = float(d.norm())
     dot = float(torch.dot(a64, b64))
+    total_l1 = float(d.abs().sum())
+    if not all(math.isfinite(v) for v in (na, nb, nd, dot, total_l1)):
+        # NaN/inf adapter weights must not flow into confident-wrong stats:
+        # the norm guard below would report cosine 0.0 ("fights the SFT"),
+        # sign agreement 0.0, TIES retention 1.0 ("perfect retention") and
+        # an NaN l1/delta_fro row. Exclude the tensor instead and let the
+        # caller count it as nonfinite_tensors in the report.
+        return {"nonfinite": True, "numel": numel}
     cosine = dot / (na * nb) if na > 0 and nb > 0 else 0.0
 
     a_nz = a64 != 0
@@ -118,12 +126,10 @@ def _tensor_pair_stats(
     )
     zero_union_frac = 1.0 - union_count / numel
 
-    abs_d = d.abs()
-    total_l1 = float(abs_d.sum())
     if total_l1 > 0:
         k = max(1, int(math.ceil(numel * density)))
         if k < numel:
-            kept = float(abs_d.topk(k).values.sum())
+            kept = float(d.abs().topk(k).values.sum())
         else:
             kept = total_l1
         trim_retention = kept / total_l1
@@ -226,12 +232,16 @@ def analyze_pair(
     by_type: dict[str, dict[str, float]] = {}
     by_layer: dict[tuple[str, int | None], dict[str, float]] = {}
     skipped = 0
+    nonfinite = 0
     total_delta_sq = 0.0
 
     for key in shared:
         st = _tensor_pair_stats(sft_sd[key], rl_sd[key], density)
         if st is None:
             skipped += 1
+            continue
+        if st.get("nonfinite"):
+            nonfinite += 1
             continue
         total_delta_sq += st["delta_sq"]
         ltype = _classify_module(key)
@@ -247,8 +257,9 @@ def analyze_pair(
     }
     report: dict[str, Any] = {
         "density": float(density),
-        "shared_tensors": len(shared) - skipped,
+        "shared_tensors": len(shared) - skipped - nonfinite,
         "skipped_tensors": skipped,
+        "nonfinite_tensors": nonfinite,
         "sft_only_tensors": len(sft_only),
         "rl_only_tensors": len(rl_only),
         "total_delta_fro": round(math.sqrt(total_delta_sq), 6),
@@ -320,6 +331,7 @@ def render_markdown(report: Mapping[str, Any]) -> str:
             "",
             f"Shared tensors: {pair.get('shared_tensors', '—')} "
             f"(skipped {pair.get('skipped_tensors', 0)}; "
+            f"non-finite {pair.get('nonfinite_tensors', 0)}; "
             f"schema-only SFT {pair.get('sft_only_tensors', 0)} / "
             f"RL {pair.get('rl_only_tensors', 0)}) — "
             f"total ||Δ||_F = {_fmt(pair.get('total_delta_fro'), 3)}",

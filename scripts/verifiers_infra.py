@@ -124,11 +124,11 @@ def parse_verdict(text, criteria: list[Criterion]) -> JudgeVerdict:
     for c in criteria:
         try:
             s = float(raw.get(c.name, 0.0))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             s = 0.0
         # min/max clipping cannot see NaN - it survives both comparisons and
         # poisons the aggregate with ok=True; score it like a missing criterion
-        s = 0.0 if math.isnan(s) else min(max(s, 0.0), 1.0)
+        s = 0.0 if not math.isfinite(s) else min(max(s, 0.0), 1.0)
         scores[c.name] = s
         num += s * c.weight
         den += c.weight
@@ -206,7 +206,7 @@ def prune_zero_signal_groups(groups) -> tuple[list, list[tuple[dict, str]]]:
             continue
         try:
             rewards = [float(r) for r in raw_rewards]
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             pruned.append((g, "rewards are not all numeric"))
             continue
         comps = g.get("completions", [])

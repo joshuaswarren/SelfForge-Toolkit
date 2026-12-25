@@ -73,9 +73,13 @@ def test_parse_verdict_nan_scores_zero_not_poisoned():
     assert vd.aggregate == pytest.approx(0.5 / 3, abs=1e-6)
     vd = v.parse_verdict({"scores": {"correct": float("nan")}}, CRITERIA)
     assert vd.scores["correct"] == 0.0 and vd.aggregate == 0.0
-    # the documented clip contract is unchanged for real extremes
+    # Infinity is as unmeasurable as NaN — clipping it to 1.0 used to hand a
+    # malformed judge reply full marks on the criterion
     vd = v.parse_verdict({"scores": {"correct": float("inf")}}, CRITERIA)
-    assert vd.scores == {"correct": 1.0, "tools": 0.0}
+    assert vd.scores == {"correct": 0.0, "tools": 0.0}
+    # an integer past the float range overflows float() itself
+    vd = v.parse_verdict({"scores": {"correct": 10**400}}, CRITERIA)
+    assert vd.scores == {"correct": 0.0, "tools": 0.0}
 
 
 def test_judge_fn_exception_becomes_error_verdict():
@@ -150,6 +154,7 @@ def test_prune_zero_signal_groups_refuses_non_finite_and_bad_rewards():
         {"rewards": [float("nan"), 1.0]},
         {"rewards": [float("inf"), 1.0]},
         {"rewards": ["high", 1.0]},
+        {"rewards": [10**400, 1.0]},  # int past float range overflows float()
         {"rewards": "12"},  # a string iterated as chars used to read [1.0, 2.0]
         {"rewards": [0.0, 1.0, 2.0]},
     ]
@@ -157,7 +162,7 @@ def test_prune_zero_signal_groups_refuses_non_finite_and_bad_rewards():
     assert kept == [{"rewards": [0.0, 1.0, 2.0]}]
     reasons = [r for _g, r in pruned]
     assert reasons.count("non-finite reward — untrustworthy") == 3
-    assert "rewards are not all numeric" in reasons
+    assert reasons.count("rewards are not all numeric") == 2
     assert "rewards is not a list" in reasons
 
 

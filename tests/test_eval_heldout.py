@@ -284,3 +284,41 @@ def test_run_stage_records_tokens_writes_jsonl_and_judges_generation_errors(tmp_
     lines = out_path.read_text().strip().splitlines()
     assert [json.loads(line)["eval_id"] for line in lines] == ["a", "b"]
     assert "2/2 pass=1" in capsys.readouterr().out
+
+
+# --- check_gated_args: gate knobs that must not silently open ------------
+
+
+def _gated(**kw):
+    base = dict(alpha=0.05, trials=1, confirm_max_drop=0.0, aa_trials=0)
+    base.update(kw)
+    return argparse.Namespace(**base)
+
+
+def test_gate_args_accept_defaults():
+    assert eh.check_gated_args(_gated()) is None
+    assert eh.check_gated_args(_gated(alpha=0.001, trials=20,
+                                      confirm_max_drop=0.02, aa_trials=3)) is None
+
+
+def test_nan_alpha_refused_before_it_opens_the_significance_gate():
+    # p >= NaN is False forever: the "not significant" reason would never fire.
+    assert eh.check_gated_args(_gated(alpha=float("nan"))) is not None
+    for bad in (0.0, -0.1, 1.0, 2.0, float("inf")):
+        assert eh.check_gated_args(_gated(alpha=bad)) is not None
+
+
+def test_nan_confirm_max_drop_refused_before_it_opens_the_inflation_check():
+    # confirm < score - NaN is False forever: dev inflation would never be caught.
+    assert eh.check_gated_args(_gated(confirm_max_drop=float("nan"))) is not None
+    assert eh.check_gated_args(_gated(confirm_max_drop=float("inf"))) is not None
+    assert eh.check_gated_args(_gated(confirm_max_drop=-0.5)) is not None
+
+
+def test_negative_aa_trials_refused_before_it_fakes_a_measured_floor():
+    # range(-1) runs no repeats, sigma_null of one run is 0.0, and the
+    # caller treats 0.0 as "floor not measured" - but noise_floor being not
+    # None also skips the WARN, so the floor silently went unmeasured.
+    assert eh.check_gated_args(_gated(aa_trials=-1)) is not None
+    assert eh.check_gated_args(_gated(trials=0)) is not None
+    assert eh.check_gated_args(_gated(trials=-3)) is not None

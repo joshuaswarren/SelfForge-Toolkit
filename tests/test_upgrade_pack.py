@@ -287,6 +287,27 @@ def test_import_of_a_damaged_pack_writes_nothing(made, tmp_path):
     assert not (tmp_path / "into").exists() and leftovers(tmp_path) == []
 
 
+def test_import_checks_again_when_into_appears_while_the_pack_is_read(made, tmp_path, monkeypatch):
+    """`into` is taken between the first check and the rename: POSIX rename replaces
+    an empty directory, so without a second look `into must not exist` is broken."""
+    into = tmp_path / "into"
+    real_verify = up.verify_pack
+    calls = 0
+
+    def racing(path):
+        nonlocal calls
+        calls += 1
+        report = real_verify(path)
+        if calls == 2:  # the staged copy just verified; `into` arrives only now
+            into.mkdir()
+        return report
+
+    monkeypatch.setattr(up, "verify_pack", racing)
+    with pytest.raises(up.PackError, match="exists already"):
+        up.import_pack(made.tar, into)
+    assert into.is_dir() and not list(into.iterdir()) and leftovers(tmp_path) == []
+
+
 # ---- the files of a directory pack ---------------------------------------------------
 
 def _flip(pack):

@@ -209,6 +209,58 @@ def test_compare_main_cli(tmp_path, capsys):
     assert rep["labels"] == {"a": "a", "b": "b"}
 
 
+def test_load_rows_rejects_corrupt_receipt_lines(tmp_path):
+    """A receipt line that is not a JSON object (or not JSON at all) is a
+    clean path:line failure, not an AttributeError/JSONDecodeError."""
+    bad_object = tmp_path / "obj.jsonl"
+    bad_object.write_text(json.dumps(_row("oa-pub-001", True)) + "\n" + "null\n")
+    with pytest.raises(SystemExit, match="not a JSON object"):
+        cmp.load_rows(bad_object)
+    bad_json = tmp_path / "json.jsonl"
+    bad_json.write_text('{"task_id": "oa-pub-001",\n')
+    with pytest.raises(SystemExit, match="invalid JSON"):
+        cmp.load_rows(bad_json)
+
+
+def test_compare_never_scores_a_string_solved_as_a_solve():
+    """``"solved": "false"`` (truthy) in a foreign receipt must not count as
+    a solve in the 2x2 table or the cost split; the verdict decides."""
+    rows = {"oa-pub-001": {"task_id": "oa-pub-001", "solved": "false", "verdict": "fail",
+                           "prompt_tokens": 1, "completion_tokens": 1,
+                           "reasoning_tokens": 0, "total_tokens": 2,
+                           "gen_s": 0.1, "wall_s": 1.0}}
+    assert cmp.cost_report(rows, "x")["n_solved"] == 0
+    table = cmp.compare(rows, rows, "a", "b")["table_2x2"]
+    assert table["neither"]["n"] == 1 and table["both"]["n"] == 0
+
+
+def test_extract_candidate_source_survives_a_prose_def_forward_mention():
+    """An unfenced reply whose prose restates the signature (the prompt does)
+    used to slice from the mention and submit nothing; every occurrence is
+    tried and the first parseable function wins."""
+    body = ("Write def forward(a, w) as discussed.\n\n"
+            "def forward(a, w):\n    return a @ w\n"
+            "This is faster because of blocking.")
+    assert ev.extract_candidate_source(body) == "def forward(a, w):\n    return a @ w"
+    # the fenced path and the no-signature path are unchanged
+    assert ev.extract_candidate_source("```python\ndef forward(x):\n    return x\n```\nnoise") \
+        == "def forward(x):\n    return x"
+    assert ev.extract_candidate_source("x = 1") == "x = 1"
+    assert ev.extract_candidate_source("no code here, mentions def forward twice: def forward") == ""
+
+
+def test_load_tasks_from_rows_flags_a_non_object_input_meta():
+    """A hub row with a corrupt ``input_meta`` (parquet drift) is a named
+    schema failure, not a TypeError from the normalizer."""
+    row = dict(TASK.to_public_row())
+    row["input_meta"] = 5
+    with pytest.raises(ValueError, match="input_meta must be an object"):
+        ev.load_tasks_from_rows([row])
+    # a missing input_meta still loads
+    plain = {k: v for k, v in TASK.to_public_row().items() if k != "input_meta"}
+    assert len(ev.load_tasks_from_rows([plain])) == 1
+
+
 def test_compare_same_file_stem_keeps_all_cells(tmp_path, capsys):
     """Two receipts named rows.jsonl in different dirs must not collapse
     the 2x2 table (labels are display values, not keys)."""

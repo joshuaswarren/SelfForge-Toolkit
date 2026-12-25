@@ -265,7 +265,7 @@ def test_the_gen7_loss_refuses_a_log_prob_of_plus_infinity(name, rollout):
 def test_the_gen7_rewards_refuse_a_count_that_is_nan_or_negative(count, bad):
     counts = {name: torch.ones(len(g7.EFFORTS), 8) for name in ("tokens", "tools")}
     counts[count][1, 3] = bad
-    with pytest.raises(ValueError, match="counts must be at least 0"):
+    with pytest.raises(ValueError, match="counts must be finite and at least 0"):
         g7.rewards(gen7_config(), "capability", torch.ones(len(g7.EFFORTS), 8, dtype=torch.bool), **counts)
 
 
@@ -383,12 +383,15 @@ def test_the_gen7_reward_is_bounded_for_any_count_and_zero_for_a_fail():
         passed = torch.rand(shape, generator=rng) < 0.5
         tokens = torch.randint(1, 2 ** 40, shape, generator=rng)
         tools = torch.randint(0, 2 ** 40, shape, generator=rng).float()
-        tools[torch.rand(shape, generator=rng) < 0.2] = INF
         tools[torch.rand(shape, generator=rng) < 0.3] = 0.0
         reward = g7.rewards(gen7_config(), "capability", passed, tokens, tools)
         assert finite(reward)
         assert not reward[~passed].any()
         assert ((reward[passed] >= 0.8) & (reward[passed] <= 1.2)).all()
+    # an infinite count is refused outright: clamping it would hide it
+    tools[0, 0] = INF
+    with pytest.raises(ValueError, match="counts must be finite and at least 0"):
+        g7.rewards(gen7_config(), "capability", passed, tokens, tools)
 
 
 # ---- loss receipt -> update scale -----------------------------------------------------------

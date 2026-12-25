@@ -35,6 +35,15 @@ def test_holdout_larger_than_rows_refused():
         serve_slice([1, 2], 5, "train")
 
 
+def test_negative_holdout_refused():
+    # rows[-holdout_n:] with a negative n labels the FIRST |n| rows as
+    # validation - the boundary must be refused, not silently moved.
+    with pytest.raises(ValueError):
+        serve_slice(list(range(10)), -3, "validation")
+    with pytest.raises(ValueError):
+        serve_slice(list(range(10)), -3, "train")
+
+
 def test_split_is_stable_under_late_row_drops():
     # The boundary is in file order before filtering: dropping a train row
     # later never moves a validation row into train.

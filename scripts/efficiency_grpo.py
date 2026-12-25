@@ -56,6 +56,7 @@ LENGTH_COEF = 2.0          # decay rate vs the group's shortest valid write
 ABSTAIN_REWARD = 0.7       # correct abstention: cheap and right
 ABSTAIN_NEUTRAL = 0.3      # unlabeled abstention
 QUALITY_TIE = 0.15         # max reward a write may lose to length
+MAX_TOKEN_COUNT = (1 << 63) - 1
 
 
 def _num(x: Any, name: str) -> float:
@@ -74,9 +75,9 @@ def admit_rollout(row: Mapping[str, Any], i: int) -> dict[str, Any]:
         raise ValueError(f"rollout {i}: missing bool 'contract_valid'")
     if not isinstance(row.get("abstained"), bool):
         raise ValueError(f"rollout {i}: missing bool 'abstained'")
-    n_tokens = _num(row.get("n_tokens"), f"rollout {i}: n_tokens")
-    if n_tokens < 0:
-        raise ValueError(f"rollout {i}: n_tokens must be >= 0")
+    n_tokens = row.get("n_tokens")
+    if type(n_tokens) is not int or not 0 <= n_tokens <= MAX_TOKEN_COUNT:
+        raise ValueError(f"rollout {i}: n_tokens must be a non-negative integer through {MAX_TOKEN_COUNT}")
     gold = row.get("gold_abstain")
     if gold is not None and not isinstance(gold, bool):
         raise ValueError(f"rollout {i}: 'gold_abstain' must be bool or absent")
@@ -180,6 +181,8 @@ def shape_groups(
     for g, group in enumerate(groups):
         if not isinstance(group, (list, tuple)):
             raise ValueError(f"group {g}: not a list of rollouts")
+        if not group:
+            raise ValueError(f"group {g}: no rollouts")
         rows = [admit_rollout(r, f"{g}.{i}") for i, r in enumerate(group)]
         try:
             rewards = efficiency_rewards(rows)
@@ -223,9 +226,10 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--in and --out are required")
     groups = memorax_cli.read_jsonl(args.inp, key="group")
     shaped = shape_groups(groups)
-    with open(args.out, "w", encoding="utf-8") as fh:
-        for advs in shaped:
-            fh.write(json.dumps({"schema": SCHEMA, "group": advs}) + "\n")
+    if shaped:
+        with open(args.out, "w", encoding="utf-8") as fh:
+            for advs in shaped:
+                fh.write(json.dumps({"schema": SCHEMA, "group": advs}) + "\n")
     print(json.dumps({"schema": SCHEMA, "groups": len(shaped)}))
     return 0 if shaped else 1  # an empty harvest is not a shaped batch
 

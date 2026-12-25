@@ -71,6 +71,29 @@ def test_a_damaged_order_file_is_refused(change, reason):
         nm.NestedOrder.from_json(_order_record(**change))
 
 
+@pytest.mark.parametrize("field,value", [
+    ("expert", -1),
+    ("cost", float("nan")),
+    ("r_ending", float("inf")),
+    ("r_response", "0.8"),
+    ("fallback", 0),
+])
+def test_a_corrupt_removal_receipt_is_refused(field, value):
+    data = json.loads(_order_record())
+    data["removals"][0][0][field] = value
+    with pytest.raises(ValueError, match="malformed removals"):
+        nm.NestedOrder.from_json(json.dumps(data))
+
+
+def test_removal_receipts_are_optional_but_cannot_be_partial():
+    data = json.loads(_order_record())
+    data["removals"][0].pop()
+    with pytest.raises(ValueError, match="malformed removals"):
+        nm.NestedOrder.from_json(json.dumps(data))
+    del data["removals"]
+    assert nm.NestedOrder.from_json(json.dumps(data)).pools(4) == nm.NestedOrder.from_json(_order_record()).pools(4)
+
+
 def test_an_order_for_another_model_is_refused():
     text = _order_record()
     assert nm.NestedOrder.from_json(text).budgets == (E, 4)

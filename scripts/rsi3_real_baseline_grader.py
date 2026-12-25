@@ -104,6 +104,14 @@ def default_baseline_registry() -> dict[tuple[str, str], CompiledBaseline]:
     return out
 
 
+def _finite(v) -> bool:
+    # a JSON integer too large for a float raises OverflowError, not ValueError
+    try:
+        return math.isfinite(v)
+    except OverflowError:
+        return False
+
+
 def _first_number(row: dict[str, Any], keys: tuple[str, ...]) -> tuple[str | None, float | None]:
     # NaN and Infinity are not measurements (the rd_trajectory._number rule):
     # a receipt carrying the bare Infinity/NaN JSON literal — which json.loads
@@ -111,13 +119,13 @@ def _first_number(row: dict[str, Any], keys: tuple[str, ...]) -> tuple[str | Non
     # _bucket(inf, min_speedup) or a silently-nan rebase.
     for k in keys:
         v = row.get(k)
-        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and _finite(v):
             return k, float(v)
     timing = row.get("timing")
     if isinstance(timing, dict):
         for k in keys:
             v = timing.get(k)
-            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and _finite(v):
                 return f"timing.{k}", float(v)
     return None, None
 
@@ -166,7 +174,7 @@ def rebase_speedup(cand_speedup_vs_eager: float, compiled_speedup_vs_eager: floa
     compiled_ms/eager_ms, so compiled/cand = cand_vs_eager / compiled_vs_eager.
     The 4.74x false win: 4.74 vs eager / 4.70 compiled vs eager ≈ 1.009 — a tie.
     """
-    if not (math.isfinite(cand_speedup_vs_eager) and math.isfinite(compiled_speedup_vs_eager)):
+    if not (_finite(cand_speedup_vs_eager) and _finite(compiled_speedup_vs_eager)):
         raise ValueError("rebase refuses a non-finite speedup or factor")
     if compiled_speedup_vs_eager <= 0:
         raise ValueError("compiled_speedup_vs_eager must be > 0")
@@ -179,13 +187,13 @@ def _compiled_factor_for(
     """The compiled baseline's eager-relative factor from row or registry."""
     for k in ("baseline_speedup_vs_eager", "ref_speedup_vs_eager", "compiled_speedup_vs_eager"):
         v = row.get(k)
-        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0:
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and _finite(v) and v > 0:
             return float(v)
     timing = row.get("timing")
     if isinstance(timing, dict):
         for k in ("baseline_speedup_vs_eager", "ref_speedup_vs_eager"):
             v = timing.get(k)
-            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0:
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and _finite(v) and v > 0:
                 return float(v)
     # Raw median pair: baseline_ms vs eager_ms in the same run.
     timing_or_row = timing if isinstance(timing, dict) else row
@@ -193,13 +201,13 @@ def _compiled_factor_for(
     eager_ms = timing_or_row.get("eager_median_ms") or timing_or_row.get("eager_ms")
     if (isinstance(base_ms, (int, float)) and isinstance(eager_ms, (int, float))
             and not isinstance(base_ms, bool) and not isinstance(eager_ms, bool)
-            and math.isfinite(base_ms) and math.isfinite(eager_ms)
+            and _finite(base_ms) and _finite(eager_ms)
             and base_ms > 0 and eager_ms > 0):
         return float(eager_ms) / float(base_ms)
     factor = baseline.speedup_vs_eager if baseline else None
     # a non-finite or nonpositive factor has no row to come from and rebase_speedup
     # refuses it with a raise — absent is the answer, so the row grades ungradeable
-    if isinstance(factor, (int, float)) and math.isfinite(factor) and factor > 0:
+    if isinstance(factor, (int, float)) and _finite(factor) and factor > 0:
         return factor
     return None
 
@@ -252,7 +260,7 @@ def grade_proposal(
             return out("reject", None, baseline.name, "contract_probe")
         try:
             sp = float(vres["speedup_vs_compiled_baseline"])
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
             sp = None
         if sp is None or not math.isfinite(sp):
             # an ok probe that reports no finite speedup is evidence-free:

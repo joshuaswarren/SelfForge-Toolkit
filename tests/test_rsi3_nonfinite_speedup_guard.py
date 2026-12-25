@@ -60,3 +60,20 @@ def test_the_rebase_still_refuses_a_nonpositive_factor_and_scores_finite_pairs()
     # the documented 4.74x-vs-4.70x tie
     assert grader.rebase_speedup(4.74, 4.70) == pytest.approx(1.0085, rel=1e-3)
     assert math.isfinite(grader.rebase_speedup(4.74, 4.70))
+
+
+def test_a_huge_json_int_is_evidence_free_not_a_crash():
+    # json parses a 400-digit number as int; float() and math.isfinite
+    # both raise OverflowError on it, which must land in the same
+    # evidence-free refusals instead of a traceback (wD CHANGES, #338 class)
+    huge = 10 ** 400
+    assert grader._first_number({"abba_speedup_vs_ref_impl": huge}, grader._COMPILED_SPEEDUP_KEYS) == (None, None)
+    assert grader._first_number({"timing": {"speedup_vs_prod": huge}}, grader._COMPILED_SPEEDUP_KEYS) == (None, None)
+    with pytest.raises(ValueError):
+        grader.rebase_speedup(huge, 2.0)
+    with pytest.raises(ValueError):
+        grader.rebase_speedup(2.0, huge)
+    # the compiled factor falls through every source and grades ungradeable
+    assert grader._compiled_factor_for({"baseline_speedup_vs_eager": huge}, None) is None
+    assert grader._compiled_factor_for({"timing": {"baseline_speedup_vs_eager": huge}}, None) is None
+    assert grader._compiled_factor_for({"baseline_ms": huge, "eager_ms": 1.0}, None) is None

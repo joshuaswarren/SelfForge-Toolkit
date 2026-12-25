@@ -1,9 +1,11 @@
 """Tests for scripts/token_accounting.py and total_tokens_to_solve harness wiring (#15595)."""
 from __future__ import annotations
 
+import io
 import json
 import sys
 import threading
+import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -14,6 +16,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import bugfix_gauntlet as bg  # noqa: E402
 import eval_heldout as eh  # noqa: E402
 import muse_glimmer_optbench_v4_endpoint as ob4  # noqa: E402
+import optbench_apple_eval as apple  # noqa: E402
+import optbench_v5_eval as ob5  # noqa: E402
 import token_accounting as ta  # noqa: E402
 
 
@@ -45,6 +49,27 @@ def test_extract_usage_llama_timings_and_top_level_reasoning():
     assert s.reasoning_tokens == 40
     assert s.total_tokens == 310
     assert s.estimated is False
+
+
+@pytest.mark.parametrize("count", [-0.5, 1.9, float("nan"), float("inf"), 2**63])
+def test_invalid_usage_counts_use_timing_or_estimation(count):
+    usage = {"prompt_tokens": count, "completion_tokens": count, "total_tokens": count}
+    sample = ta.extract_usage_tokens(
+        {"usage": usage, "timings": {"prompt_n": 7}}, text="abcdefgh")
+    assert (sample.prompt_tokens, sample.completion_tokens, sample.total_tokens) == (7, 2, 9)
+    assert sample.estimated
+
+
+@pytest.mark.parametrize("evaluator", [ob4, ob5, apple], ids=["v4", "v5", "apple"])
+@pytest.mark.parametrize("payload", [
+    {"error": {"message": "upstream unavailable"}},
+    {"choices": []},
+    {"choices": [{"message": {"content": ["not a text completion"]}}]},
+])
+def test_invalid_http_completion_is_distinguished_from_model_output(monkeypatch, evaluator, payload):
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: io.BytesIO(json.dumps(payload).encode()))
+    with pytest.raises(ValueError, match="invalid chat completion"):
+        evaluator.chat_with_usage("http://localhost/v1", "test", [{"role": "user", "content": "test"}])
 
 
 def test_extract_usage_fallback_estimation_flagged():

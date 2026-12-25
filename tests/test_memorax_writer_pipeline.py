@@ -767,11 +767,25 @@ def test_dpo_a_broken_case_is_refused_and_not_counted_as_skipped():
 
 def test_dpo_a_run_that_emits_no_pair_exits_nonzero(tmp_path):
     src, out = tmp_path / "cases.jsonl", tmp_path / "pairs.jsonl"
+    out.write_text("previous preference batch\n")
     src.write_text(json.dumps(_case("brevity", _roll("only"))[0]) + "\n")
     assert dpo.main(["--in", str(src), "--out", str(out)]) == 1
+    assert out.read_text() == "previous preference batch\n"
     src.write_text(json.dumps(_case("brevity", _roll("short"), _roll("long", n_tokens=80))[0]) + "\n")
     assert dpo.main(["--in", str(src), "--out", str(out)]) == 0
     assert json.loads(out.read_text())["chosen"] == "short"
+
+
+def test_dpo_encoding_failure_does_not_replace_an_existing_batch(tmp_path):
+    src, out = tmp_path / "cases.jsonl", tmp_path / "pairs.jsonl"
+    good = _case("brevity", _roll("short"), _roll("long", n_tokens=80))[0]
+    bad = _case("brevity", _roll("\ud800"), _roll("long", n_tokens=80))[0]
+    src.write_text("".join(json.dumps(case) + "\n" for case in (good, bad)))
+    out.write_text("previous preference batch\n")
+    with pytest.raises(UnicodeEncodeError):
+        dpo.main(["--in", str(src), "--out", str(out)])
+    assert out.read_text() == "previous preference batch\n"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["cases.jsonl", "pairs.jsonl"]
 
 
 # -- retention floor ---------------------------------------------------------
@@ -866,6 +880,20 @@ def test_spec_head_bad_dims_leave_the_artifact_that_is_there(flags, tmp_path, ca
     with pytest.raises(ValueError, match="must be positive"):
         spec.write_artifact(str(out), 0, 4, 16, seed=7)
     assert out.read_bytes() == b"an earlier artifact"
+
+
+def test_spec_head_write_failure_keeps_existing_artifact(tmp_path, monkeypatch):
+    out = tmp_path / "head.bin"
+    out.write_bytes(b"last good head")
+
+    def fail_chunk(*_args, **_kwargs):
+        raise OSError("simulated failure while generating a shard")
+
+    monkeypatch.setattr(spec.array, "array", fail_chunk)
+    with pytest.raises(OSError, match="simulated failure"):
+        spec.write_artifact(str(out), 8, 4, 16, seed=7)
+    assert list(tmp_path.iterdir()) == [out]
+    assert out.read_bytes() == b"last good head"
 
 
 def test_spec_head_manifest_cannot_be_the_artifact(tmp_path, capsys):

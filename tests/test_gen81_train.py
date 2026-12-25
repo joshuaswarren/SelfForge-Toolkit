@@ -502,6 +502,33 @@ def test_cli_returns_44_on_bad_corpus(tmp_path):
     assert rc == gt.REFUSE
 
 
+def test_catalyst_recipe_distinguishes_training_overrides(tmp_path, monkeypatch):
+    from catalyst_cache import cache_key
+
+    corpus = tmp_path / "corpus.jsonl"
+    corpus.write_text('{"text":"1 2 3"}\n')
+    (tmp_path / "weights.safetensors").write_bytes(b"test identity only")
+    keys = []
+
+    class CaptureCache:
+        def __init__(self, root):
+            self.root = root
+
+        def get_or_build(self, post, recipe, build):
+            keys.append(cache_key(post, recipe))
+            return self.root / keys[-1]
+
+    monkeypatch.setattr(gt, "CatalystCache", CaptureCache)
+    monkeypatch.setattr(gt, "load_model", lambda *_a, **_kw: pytest.fail("no model work expected"))
+    command = ["catalyst", "--post", str(tmp_path), "--corpus", str(corpus),
+               "--cache", str(tmp_path / "cache"), "--device", "cpu"]
+    assert gt.main(command) == gt.main(command + ["--epochs", "1.0"]) == 0
+    assert keys[0] == keys[1]
+    for flags in (["--epochs", "2"], ["--steps", "1"], ["--tau", "5"], ["--contrast", "0"]):
+        assert gt.main(command + flags) == 0
+    assert len(set(keys)) == 5
+
+
 @pytest.mark.parametrize(("flags", "why"), [
     (["--rho", "0"], "rho"), (["--rho", "1.01"], "rho"), (["--rho", "nan"], "rho"),
     (["--lambdas", "0.5", "0.5"], "lambdas"), (["--lambdas", "1.5"], "lambdas"),

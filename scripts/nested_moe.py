@@ -361,8 +361,19 @@ def collect_stats(model: torch.nn.Module, batches: Iterable[tuple[Mapping, tuple
     try:
         with restrict_routing(model, pools):
             for inputs, masks in batches:
+                if len(masks) != 3:
+                    raise ValueError("calibration masks must contain sampled, response and ending")
                 _check_masks(masks)
-                seen += int(masks[0].sum())
+                sampled, response, ending = masks
+                tokens = inputs.get("input_ids")
+                if tokens is None:
+                    tokens = inputs.get("inputs_embeds")
+                if (sampled.ndim != 2 or any(m.shape != sampled.shape or m.device != sampled.device for m in masks)
+                        or (isinstance(tokens, torch.Tensor) and tokens.shape[:2] != sampled.shape)):
+                    raise ValueError("calibration masks must share the input [B, S] grid and a device")
+                if (response & ~sampled).any() or (ending & ~response).any():
+                    raise ValueError("calibration masks must nest ending within response within sampled")
+                seen += int(sampled.sum())
                 model(**inputs)
     finally:
         for handle in handles:

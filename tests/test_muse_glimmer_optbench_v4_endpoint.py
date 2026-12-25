@@ -186,6 +186,23 @@ def test_low_floor_refuses_unverified_or_unsupported_effort(shootout, monkeypatc
     assert _Handler.requests == [] and not out.parent.exists()
 
 
+def test_v4_late_failure_preserves_the_prior_receipt_and_summary(shootout, monkeypatch):
+    run, out = shootout
+    out.parent.mkdir()
+    summary = out.with_suffix(".summary.json")
+    out.write_text("last good rows\n")
+    summary.write_text("last good summary\n")
+
+    def failed_inventory():
+        raise RuntimeError("accelerator inventory unavailable")
+
+    monkeypatch.setattr(v4ep.qhg, "gpu_names", failed_inventory)
+    with pytest.raises(RuntimeError, match="inventory unavailable"):
+        run("--gpu-name", "")
+    assert len(_Handler.requests) == 2
+    assert out.read_text() == "last good rows\n"
+    assert summary.read_text() == "last good summary\n"
+    assert set(out.parent.iterdir()) == {out, summary}
 @pytest.mark.parametrize(("flag", "value"), [("--turns", "0"), ("--tasks", "-1")])
 def test_shootout_rejects_invalid_run_sizes_before_contacting_the_endpoint(shootout, flag, value):
     run, out = shootout

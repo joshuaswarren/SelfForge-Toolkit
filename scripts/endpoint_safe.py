@@ -12,7 +12,7 @@ def _segment_has_sensitive_credentials(segment: str) -> bool:
     if not segment:
         return False
     for key, _ in parse_qsl(segment.lstrip("#"), keep_blank_values=True):
-        if key.lower() in _SENSITIVE_QUERY_KEYS:
+        if key.strip().lower() in _SENSITIVE_QUERY_KEYS:
             return True
     return False
 
@@ -37,7 +37,7 @@ def sanitize_endpoint_url(url: str) -> str:
         host = f"{host}:{p.port}"
     safe_pairs = [
         (k, v) for k, v in parse_qsl(p.query, keep_blank_values=True)
-        if k.lower() not in _SENSITIVE_QUERY_KEYS
+        if k.strip().lower() not in _SENSITIVE_QUERY_KEYS
     ]
     query = urlencode(safe_pairs)
     # shortcut: never log URL fragments; credential fragments are rejected in main()
@@ -48,6 +48,6 @@ def visible_chat_answer(choice: dict) -> tuple[str, str]:
     """Score only the user-visible assistant `content` field, never reasoning traces."""
     msg = choice.get("message") or {}
     text = msg.get("content")
-    if not isinstance(text, str):
+    if not isinstance(text, str):  # bool/None/number are protocol abuse, not prose
         text = ""
     return text, str(choice.get("finish_reason") or "")

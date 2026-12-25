@@ -6,6 +6,7 @@ fetch-patch tests is a loopback server. Nothing leaves the temporary directory. 
 """
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import http.server
@@ -351,6 +352,26 @@ def unchanged(files) -> bool:
 
 
 @pytest.mark.parametrize("dry_run", [False, True], ids=["graft", "dry-run"])
+@pytest.mark.parametrize("reserved_input", ["patch", "patch-link", "target-blob"])
+def test_graft_does_not_reap_a_live_input_with_a_staging_name(files, reserved_input, dry_run):
+    target, patch = files["old"], files["patch"]
+    reserved = target.with_name(".model.gguf.graft-99999.tmp")
+    if reserved_input == "patch":
+        patch = patch.rename(reserved)
+    elif reserved_input == "patch-link":
+        patch.rename(reserved)
+        patch.symlink_to(reserved)
+    else:
+        target.rename(reserved)
+        target.symlink_to(reserved)
+    base_bytes, patch_bytes = target.read_bytes(), patch.read_bytes()
+
+    with pytest.raises(g.Refused, match="input .* has the name of a graft temporary file"):
+        g.graft(target, patch, dry_run=dry_run, replace_symlink=True, log=lambda _: None)
+
+    assert target.read_bytes() == base_bytes and patch.read_bytes() == patch_bytes
+    assert litter(target.parent) == [reserved.name]
+@pytest.mark.parametrize("dry_run", [False, True], ids=["graft", "dry-run"])
 @pytest.mark.parametrize("change", ["direct", "cache-link", "cache-blob"])
 def test_a_replacement_during_graft_is_not_clobbered(files, monkeypatch, dry_run, change):
     target = files["old"]
@@ -563,6 +584,29 @@ def test_a_temporary_file_that_does_not_read_back_as_written_is_refused(files, m
     with pytest.raises(g.Refused, match="does not hash to the manifest's result"):
         g.graft(files["old"], files["patch"], log=lambda _: None)
     assert unchanged(files)
+
+
+def test_a_temp_mode_failure_releases_the_graft_descriptor(files, monkeypatch):
+    opened = []
+
+    def fail_mode(fd, mode):
+        opened.append(fd)
+        raise OSError(1, "cannot set temporary mode")
+
+    monkeypatch.setattr(g.os, "fchmod", fail_mode)
+    with pytest.raises(OSError, match="cannot set temporary mode"):
+        g.graft(files["old"], files["patch"], log=lambda _: None)
+    try:
+        assert unchanged(files) and len(opened) == 1
+        with pytest.raises(OSError) as caught:
+            os.fstat(opened[0])
+        assert caught.value.errno == errno.EBADF
+    finally:
+        for fd in opened:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def test_a_rename_that_fails_leaves_the_target_alone(files, monkeypatch):
@@ -1238,13 +1282,16 @@ def test_a_link_whose_file_is_gone_is_not_passed_over(files):
         assert said[1:] == [f"MISSING  {second}: a link to ../../blobs/0000, which is not there; download the file again"]
 
 
-def test_a_shard_that_is_not_there_at_all_is_not_passed_over(files, capsys):
+@pytest.mark.parametrize("blocked_shard", [False, True], ids=["absent", "directory"])
+def test_a_missing_shard_is_not_passed_over(files, capsys, blocked_shard):
     """A download that died between the shards: what is there is right, and it is half a model."""
     cache = files["tmp"] / "download"
     cache.mkdir()
     first, second = (cache / f"model-0000{n}-of-00002.gguf" for n in (1, 2))
     first.write_bytes(files["new"].read_bytes())
     os.utime(first, (AFTER, AFTER))
+    if blocked_shard:
+        second.mkdir()
     release = release_table(files["tmp"] / "release.json", {first.name: (files["old"], files["new"])})
     for how in ({"manifest": files["manifest"]}, {"date_only": True}, {"release": release}):
         said = []
@@ -1253,6 +1300,8 @@ def test_a_shard_that_is_not_there_at_all_is_not_passed_over(files, capsys):
         assert g.check_cache([first], log=lambda _: None, **how) is True, "a shard asked for by name answers for itself"
     assert g.main(["check", str(cache), "--release-file", str(files["tmp"] / "release.json")]) == 1
     assert "REFUSED  do not retrain" in capsys.readouterr().out
+    if blocked_shard:
+        second.rmdir()
     second.write_bytes(files["new"].read_bytes())
     assert g.check_cache([cache], release=release, log=lambda _: None) is True
 

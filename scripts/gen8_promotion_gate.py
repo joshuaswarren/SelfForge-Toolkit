@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -221,10 +222,30 @@ def _rows_for(items: Sequence[tuple[str, bool]]) -> list[dict[str, Any]]:
     return [{"task_id": rid, "solved": ok} for rid, ok in items]
 
 
+def _check_alpha(alpha: Any) -> float:
+    """A significance level: finite, in (0, 1). Anything else silently moves
+    the McNemar decision instead of refusing it."""
+    if (isinstance(alpha, bool) or not isinstance(alpha, (int, float))
+            or not math.isfinite(alpha) or not 0.0 < float(alpha) < 1.0):
+        raise ValueError(f"alpha must be a finite number in (0, 1), got {alpha!r}")
+    return float(alpha)
+
+
+def _check_min_knowledge(value: Any) -> float | None:
+    """The knowledge-suite floor is a fraction of the 24 items."""
+    if value is None:
+        return None
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value) or not 0.0 <= float(value) <= 1.0):
+        raise ValueError(f"min_knowledge must be None or a finite number in [0, 1], got {value!r}")
+    return float(value)
+
+
 def decide_leg(leg: str, cand: Mapping[str, Any], base: Mapping[str, Any] | None = None, *,
                min_pass: int | None = None, min_knowledge: float | None = None,
                alpha: float = DEFAULT_ALPHA) -> dict[str, Any]:
     """Coverage + floor + (optional) paired decision for one leg."""
+    alpha = _check_alpha(alpha)
     defaults = DEFAULT_FLOORS[leg]
     min_pass = defaults["min_pass"] if min_pass is None else min_pass
     if leg == LEG_APPLE:
@@ -278,8 +299,22 @@ def build_gate(candidate: Mapping[str, Any], baseline: Mapping[str, Any] | None 
     """The full ``gen8-promotion-gate/1`` receipt from already-normalized legs.
 
     ``candidate`` / ``baseline`` map leg name -> ``load_leg`` output."""
-    baseline = baseline or {}
+    alpha = _check_alpha(alpha)
+    min_knowledge = _check_min_knowledge(min_knowledge)
+    require = list(require)
+    unknown = sorted({str(leg) for leg in require if leg not in LEGS})
+    if unknown:
+        raise ValueError(f"unknown legs in require: {unknown}; known: {', '.join(LEGS)}")
+    if not require:
+        raise ValueError("require is empty; the gate would promote with nothing "
+                         f"required (known legs: {', '.join(LEGS)})")
     floors = dict(floors or {})
+    for leg, floor in floors.items():
+        if leg not in LEGS:
+            raise ValueError(f"unknown leg in floors: {leg!r}; known: {', '.join(LEGS)}")
+        if isinstance(floor, bool) or not isinstance(floor, int) or floor < 0:
+            raise ValueError(f"floors[{leg}] must be a non-negative integer, got {floor!r}")
+    baseline = baseline or {}
     legs: dict[str, Any] = {}
     reasons: list[str] = []
     for leg in LEGS:
@@ -380,10 +415,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         floors: dict[str, int] = {}
         for item in args.min_pass:
             leg, sep, n = item.partition("=")
-            if not sep or leg not in LEGS or not n.strip().lstrip("-").isdigit():
-                raise ValueError(f"--min-pass expects LEG=N, got {item!r}")
+            if not sep or leg not in LEGS or not n.strip().isdigit():
+                raise ValueError(f"--min-pass expects a non-negative integer LEG=N, got {item!r}")
             floors[leg] = int(n)
+        if args.min_knowledge is not None:
+            _check_min_knowledge(args.min_knowledge)
         require = [r for r in args.require.split(",") if r.strip()]
+        if not require:
+            raise ValueError('--require names no legs; pass leg names such as '
+                             f'--require "{",".join(LEGS)}"')
         unknown = [r for r in require if r not in LEGS]
         if unknown:
             raise ValueError(f"unknown legs in --require: {unknown}")

@@ -81,8 +81,12 @@ def validate_task_row(row: Mapping[str, Any]) -> list[str]:
     try:
         shapes = json.loads(row.get("shapes_json") or "")
     except (TypeError, json.JSONDecodeError):
+        shapes = None
+    if not isinstance(shapes, list):
+        # also a bare "{}" / "3" / "\"x\"" that parses but is not a list:
+        # the old check silently validated such a row
         issues.append("shapes_json must be a JSON list of int lists")
-    if isinstance(shapes, list) and isinstance(inputs, list) and isinstance(dtypes, list):
+    elif isinstance(inputs, list) and isinstance(dtypes, list):
         if not (len(inputs) == len(dtypes) == len(shapes)):
             issues.append(
                 f"inputs/dtypes/shapes arity mismatch: {len(inputs)}/{len(dtypes)}/{len(shapes)}"
@@ -124,9 +128,11 @@ def validate_result_row(row: Mapping[str, Any]) -> list[str]:
     for key in ("prompt_tokens", "completion_tokens", "reasoning_tokens", "total_tokens"):
         if key in row and not _is_nonneg_int(row[key]):
             issues.append(f"{key} must be a non-negative int")
-    if all(_is_nonneg_int(row.get(key))
-           for key in ("prompt_tokens", "completion_tokens", "total_tokens")):
-        if row["total_tokens"] < row["prompt_tokens"] + row["completion_tokens"]:
+    if "prompt_tokens" in row and "completion_tokens" in row and "total_tokens" in row:
+        if all(_is_nonneg_int(row[k]) for k in
+               ("prompt_tokens", "completion_tokens", "total_tokens")) and (
+            row["total_tokens"] < row["prompt_tokens"] + row["completion_tokens"]
+        ):
             issues.append("total_tokens must cover prompt_tokens + completion_tokens")
     for key in ("wall_s", "gen_s"):
         if key in row and not _is_nonneg_num(row[key]):
@@ -150,7 +156,7 @@ def validate_public_jsonl(path: str | Path) -> dict[str, Any]:
                 issues.append(f"line {n}: invalid JSON ({exc.msg})")
                 continue
             if not isinstance(row, dict):
-                issues.append(f"line {n}: not a JSON object ({type(row).__name__})")
+                issues.append(f"line {n}: row is not a JSON object ({type(row).__name__})")
                 continue
             rows.append(row)
     except OSError as exc:
@@ -314,6 +320,24 @@ def export_hf_dataset(
     tasks = list(tasks if tasks is not None else oa.load_tasks_apple())
     out = Path(out_dir)
     data_dir, task_root = out / "data", out / "tasks"
+    # MANIFEST.json below hashes every file under ``out``, so a reused
+    # staging dir must not carry anything from an earlier export: a stale
+    # task dir (a renamed/removed task) or a stray data file would ship to
+    # the hub next to the fresh split while every check stays green.
+    if task_root.is_dir():
+        stale = sorted(p.name for p in task_root.iterdir()
+                       if p.name not in {t.task_id for t in tasks})
+        if stale:
+            raise ValueError(
+                f"{task_root} holds {len(stale)} entries outside this export "
+                f"(e.g. {stale[:3]}); stage from a clean directory")
+    if data_dir.is_dir():
+        strays = sorted(p.name for p in data_dir.iterdir()
+                        if p.name not in ("public_benchmark.jsonl", PARQUET_NAME))
+        if strays:
+            raise ValueError(
+                f"{data_dir} holds unexpected files {strays[:3]}; "
+                "stage from a clean directory")
     data_dir.mkdir(parents=True, exist_ok=True)
     task_root.mkdir(parents=True, exist_ok=True)
 

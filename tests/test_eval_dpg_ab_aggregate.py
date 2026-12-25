@@ -68,7 +68,10 @@ def test_a_nan_metric_delta_is_refused_not_a_loss():
 
 
 def test_finite_paired_records_still_score():
-    per = [_seed(1.0, 0.6), _seed(2.0, 0.7)]
+    # a real A/B: the arms differ inside each seed (same-seed arms equal
+    # would tie at delta 0, which is the point the guard refuses to fake)
+    per = [{"delight_pg": _arm(1.0, 0.6), "standard_pg": _arm(1.0, 0.5)},
+           {"delight_pg": _arm(2.0, 0.7), "standard_pg": _arm(2.0, 0.5)}]
     rec = ab.paired_record(per, "delight_pg", "standard_pg", "eval", "win_at_1", True)
     assert rec == {"wins": 2, "ties": 0, "losses": 0,
-                   "mean_delta": pytest.approx(0.1)}
+                   "mean_delta": pytest.approx(0.15)}

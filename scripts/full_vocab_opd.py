@@ -1772,6 +1772,9 @@ def full_vocab_opd_trainer_cls():
             **kwargs,
         ):
             super().__init__(*args, **kwargs)
+            # compute_loss returns a per-batch mean. Trainer reads this flag from the model's
+            # signature, and when it is true it does not divide by gradient_accumulation_steps.
+            self.model_accepts_loss_kwargs = False
             opd.validate()
             self.opd_cfg = opd
             self.delight_cfg = delight

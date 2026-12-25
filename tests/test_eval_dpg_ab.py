@@ -37,6 +37,42 @@ def test_split_by_task_is_strictly_disjoint():
     assert tr_ids.isdisjoint(ev_ids)
 
 
+def _encoded_item(group, task_id, outcome, reward):
+    return ab.EncodedRollout(group_key=group, task_id=task_id, family="gemv",
+                             outcome=outcome, correct=outcome == "win", speedup=None,
+                             reward=reward, input_ids=[1, 2], labels=[2, 3], source="x")
+
+
+def test_evaluate_heldout_refuses_nan_policy_logp(monkeypatch):
+    # A diverged fp8/bf16 step can emit NaN logps; without the guard the NaN
+    # wins the argmax and every metric downstream compares False (fail-open).
+    items = [_encoded_item("g1", "t1", "win", 1.0), _encoded_item("g1", "t1", "fail", 0.0)]
+    monkeypatch.setattr(ab, "score_rollouts",
+                        lambda model, its, device, batch_size=32: [float("nan"), -1.0])
+    with pytest.raises(ValueError, match="non-finite policy logp .* 't1'"):
+        ab.evaluate_heldout(None, items, [-0.5, -1.0], None)
+
+
+def test_evaluate_heldout_refuses_nan_baseline_logp(monkeypatch):
+    items = [_encoded_item("g1", "t1", "win", 1.0), _encoded_item("g1", "t1", "fail", 0.0)]
+    monkeypatch.setattr(ab, "score_rollouts",
+                        lambda model, its, device, batch_size=32: [-1.0, -2.0])
+    with pytest.raises(ValueError, match="non-finite baseline logp"):
+        ab.evaluate_heldout(None, items, [float("nan"), -1.0], None)
+
+
+def test_evaluate_heldout_finite_logps_still_score(monkeypatch):
+    items = [_encoded_item("g1", "t1", "win", 1.0), _encoded_item("g1", "t1", "fail", 0.0)]
+    monkeypatch.setattr(ab, "score_rollouts",
+                        lambda model, its, device, batch_size=32: [-1.0, -2.0])
+    r = ab.evaluate_heldout(None, items, [-0.5, -1.5], None)
+    assert r["eval_rollouts"] == 2 and r["pairwise_total"] == 1
+    assert r["pairwise_win_acc"] == 1.0
+    assert r["logp_margin"] == pytest.approx(1.0)  # policy -1.0 - policy (-2.0)
+    assert r["selected_reward_mean"] == 1.0  # the best logp is the winner
+
+
+def test_run_ab_experiment_runs_all_three_arms_deterministically():
 def test_run_ab_experiment_runs_all_three_arms_deterministically():
     rows = _sample_rows()
     tr, ev = ab.split_by_task(rows, eval_frac=0.25)

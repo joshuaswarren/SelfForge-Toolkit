@@ -222,7 +222,7 @@ def mine_task(
     for c in pool:
         v = c.get("calls", 1)
         if isinstance(v, bool) or not isinstance(v, (int, float)) \
-                or not math.isfinite(v) or v < 0:
+                or (isinstance(v, float) and not math.isfinite(v)) or v < 0:
             raise ValueError(
                 "task %s: candidate calls must be a finite non-negative "
                 "number, got %r" % (tid, v))

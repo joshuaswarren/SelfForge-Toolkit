@@ -206,6 +206,30 @@ def test_gate_parity_with_adapter_soup_lab(tmp_path):
     assert mine["beats_primary"] == theirs["beats_primary"]
     assert mine["regressions"] == theirs["regressions"]
 
+    huge = 10 ** 400
+    with pytest.raises(ValueError, match="not a finite number"):
+        sge.zero_regression_gate(
+            _metrics(optbench_v4=huge, python_bpb=0.88, coding_canary=41),
+            INCUMBENT)
+    # the adapter_soup_lab twin refuses the same way since #365; the parity
+    # holdout above pins sge alone
+
+
+def test_first_metric_treats_an_out_of_range_whole_number_as_absent():
+    huge = 10 ** 400
+    assert sge._first_metric({"optbench_v4": huge, "primary": 12},
+                             ["optbench_v4", "primary"]) == 12.0
+    assert sge._first_metric({"optbench_v4": huge}, ["optbench_v4"]) is None
+
+
+def test_tokens_summary_ignores_a_nonfinite_total():
+    assert sge._tokens_summary({"total_tokens_to_solve": float("inf")}) is None
+    assert sge._tokens_summary({"total_tokens_to_solve": 1234}) == \
+        {"tasks": 1, "solved": 0, "total_tokens": 1234}
+    huge = 10 ** 400
+    assert sge._tokens_summary({"total_tokens_to_solve": huge}) == \
+        {"tasks": 1, "solved": 0, "total_tokens": huge}
+
 
 def test_gate_refuses_a_huge_int_metric_not_a_traceback():
     # A candidate receipt with a whole number past the float range must fail

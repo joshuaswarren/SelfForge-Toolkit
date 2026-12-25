@@ -266,6 +266,20 @@ def evaluate_heldout(model: TinyCodeLM, eval_items: list[EncodedRollout],
                      device: torch.device) -> dict:
     """Evaluate policy log-probabilities strictly on held-out rollouts."""
     logps = score_rollouts(model, eval_items, device)
+    # The repo invariant is "a NaN or inf anywhere fails closed" (see the
+    # moe_soup gate), and an eval scorer is where a diverged fp8/bf16 step
+    # actually produces one. A NaN policy logp would win the argmax (NaN
+    # comparisons are False, so the real candidates after it never beat it),
+    # exp(nan - nan) poisons the Boltzmann rewards, and every downstream
+    # metric would compare False - the A/B verdict would silently flip.
+    for it, lp in zip(eval_items, logps):
+        if not math.isfinite(lp):
+            raise ValueError(f"non-finite policy logp {lp!r} for task "
+                             f"{it.task_id!r}; the policy diverged on held-out rollouts")
+    for it, lp in zip(eval_items, base_logps):
+        if not math.isfinite(lp):
+            raise ValueError(f"non-finite baseline logp {lp!r} for task "
+                             f"{it.task_id!r}; the baseline scoring diverged")
     lp_map = {id(it): lp for it, lp in zip(eval_items, logps)}
     base_map = {id(it): lp for it, lp in zip(eval_items, base_logps)}
     groups = group_rollouts(eval_items)

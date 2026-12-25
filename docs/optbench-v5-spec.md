@@ -30,6 +30,17 @@ Every OptBench-v5 evaluation summary (`summarize_v5_run`) reports:
 - Per-tier and overall pass rate (parity across `uniform`, `sparse`, and `unaligned` distributions + real-GPU speedup `>= 1.5x`).
 - **`total_tokens_to_solve`** (`scripts/token_accounting.py`): `prompt_tokens`, `completion_tokens`, `reasoning_tokens`, `total_tokens`, `tokens_per_solved_task`, `median_tokens_solved`, `total_wall_s`, `total_gen_s`, and `effective_solve_tps`.
 
+## Verification worker
+
+`verify_v5_pair` runs compilation, parity and ABBA timing in a fresh Python subprocess for
+each candidate, including OptBench-v5h tasks. A device-side assertion, crash or timeout fails
+that candidate without reusing its CUDA context on the next task. ABBA medians measure the
+kernels inside the worker; the process startup is not included in those medians.
+
+The default deadline is 180 seconds per candidate, including startup and teardown. Set
+`--verify-timeout SECONDS` on `optbench_v5_eval.py` or `optbench_v5_confirm.py` to adjust it.
+Process isolation is for CUDA-context and crash containment, not a sandbox for untrusted code.
+
 ## Quick Commands
 
 ```bash

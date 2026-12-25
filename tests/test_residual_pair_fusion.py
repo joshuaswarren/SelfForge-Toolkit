@@ -243,6 +243,24 @@ def test_the_base_is_untouched_and_the_receipt_pins_it(model):
     assert receipt["pair_bytes"] == 2 * (12 * 128 + 4 * 96)
     assert rpf.verify_fusion(model["out"], model["base"]) == receipt
 
+def test_verify_refuses_a_base_that_gained_an_index_while_the_old_file_remains(model):
+    """wR: verify hashed the receipt's old file list under the directory, so a
+    base that gained an index and shards while keeping its old single weights
+    file verified the OLD weights and certified the pair against a checkpoint
+    the receipt never named. The receipt must match the inventory the
+    directory selects now - and an honest directory still verifies."""
+    base = Path(model["base"])
+    shard = base / "model-00001-of-00001.safetensors"
+    shard.write_bytes(b"\x00" * 64)
+    index = {"metadata": {},
+             "weight_map": {"layer.0.scales": "model-00001-of-00001.safetensors"}}
+    (base / "model.safetensors.index.json").write_text(json.dumps(index))
+    with pytest.raises(ValueError, match="inventory"):
+        rpf.verify_fusion(model["out"], base)
+    (base / "model.safetensors.index.json").unlink()
+    shard.unlink()
+    rpf.verify_fusion(model["out"], base)
+
 
 @pytest.mark.parametrize("where, name", [("base", "model.safetensors"), ("base", "config.json"),
                                          ("out", "adapter_model.safetensors"), ("out", "adapter_config.json")])

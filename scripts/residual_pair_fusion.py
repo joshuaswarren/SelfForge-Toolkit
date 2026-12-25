@@ -365,10 +365,23 @@ def verify_fusion(out: str | Path, base: str | Path) -> dict:
     receipt = ckpt._json_object(Path(out) / RECEIPT)
     if receipt.get("schema") != SCHEMA:
         raise ValueError(f"unknown receipt schema {receipt.get('schema')!r}")
-    for key, root in (("base", ckpt._weight_path(Path(base)).parent), ("output", Path(out))):
+    # wR: verify against the inventory the directory selects *now*. Hashing the
+    # receipt's old list under the parent passed a directory that had gained an
+    # index and new shards while keeping its old single weights file, certifying
+    # the pair against weights the receipt never named.
+    weights = ckpt._weight_path(Path(base))
+    shards, index = ckpt._inventory(weights)
+    base_files = {*(rel.as_posix() for rel in shards), "config.json",
+                  *([index.name] if index else [])}
+    for key, root in (("base", weights.parent), ("output", Path(out))):
         want = receipt.get(key)
         if not isinstance(want, dict) or not want:
             raise ValueError(f"the receipt lists no {key} files")
+        if key == "base" and set(want) != base_files:
+            raise ValueError(
+                "the base directory no longer holds the receipt's inventory: "
+                f"receipt-only {sorted(set(want) - base_files)[:4]}, "
+                f"dir-only {sorted(base_files - set(want))[:4]}")
         have = _digests(root, want)
         if changed := sorted(name for name in want if have[name] != want[name]):
             raise ValueError(f"{key} files differ from the receipt: {changed[:4]}")

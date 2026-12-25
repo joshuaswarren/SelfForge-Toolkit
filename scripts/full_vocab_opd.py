@@ -92,22 +92,18 @@ class OPDConfig:
             raise ValueError(f"token_chunk_size must be > 0, got {self.token_chunk_size}")
         if self.vocab_tile_size <= 0:
             raise ValueError(f"vocab_tile_size must be > 0, got {self.vocab_tile_size}")
-        if self.student_temperature <= 0.0:
-            raise ValueError(
-                f"student_temperature must be > 0, got {self.student_temperature}"
-            )
-        if self.teacher_temperature <= 0.0:
-            raise ValueError(
-                f"teacher_temperature must be > 0, got {self.teacher_temperature}"
-            )
-        if self.student_softcap is not None and self.student_softcap <= 0.0:
-            raise ValueError(
-                f"student_softcap must be > 0 or None, got {self.student_softcap}"
-            )
-        if self.teacher_softcap is not None and self.teacher_softcap <= 0.0:
-            raise ValueError(
-                f"teacher_softcap must be > 0 or None, got {self.teacher_softcap}"
-            )
+        # json.loads admits NaN/Infinity literals and both slip past a bare
+        # <= 0 comparison (NaN compares false): an inf temperature turns the
+        # scaled logits uniform, a NaN one poisons every divergence. The
+        # scaling fields must be finite as well as positive.
+        for _name in ("student_temperature", "teacher_temperature"):
+            _v = getattr(self, _name)
+            if not math.isfinite(_v) or _v <= 0.0:
+                raise ValueError(f"{_name} must be a finite number > 0, got {_v!r}")
+        for _name in ("student_softcap", "teacher_softcap"):
+            _v = getattr(self, _name)
+            if _v is not None and (not math.isfinite(_v) or _v <= 0.0):
+                raise ValueError(f"{_name} must be a finite number > 0 or None, got {_v!r}")
         if self.transport_dtype not in _DTYPE_NAME_TO_TORCH:
             raise ValueError(
                 f"transport_dtype must be one of {tuple(_DTYPE_NAME_TO_TORCH)}, "
@@ -228,7 +224,7 @@ class LMHeadRef:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "LMHeadRef":
-        return cls(
+        ref = cls(
             vocab_size=int(data["vocab_size"]),
             hidden_size=int(data["hidden_size"]),
             has_bias=bool(data["has_bias"]),
@@ -237,6 +233,15 @@ class LMHeadRef:
             softcap=None if data.get("softcap") is None else float(data["softcap"]),
             temperature=float(data.get("temperature", 1.0)),
         )
+        if not math.isfinite(ref.temperature) or ref.temperature <= 0.0:
+            raise ValueError(
+                f"head reference temperature must be a finite number > 0, "
+                f"got {ref.temperature!r}")
+        if ref.softcap is not None and (not math.isfinite(ref.softcap) or ref.softcap <= 0.0):
+            raise ValueError(
+                f"head reference softcap must be a finite number > 0 or None, "
+                f"got {ref.softcap!r}")
+        return ref
 
     def verify_matches(self, expected: "LMHeadRef") -> None:
         if self.vocab_size != expected.vocab_size or self.hidden_size != expected.hidden_size:

@@ -91,6 +91,10 @@ def test_counters_validate_and_trend(tmp_path):
     for bad in (float("nan"), float("inf"), float("-inf")):
         with pytest.raises(ValueError):
             cs.add_counters(tmp_path, c, {"tok_s": bad})
+    # an int too big for a double (10**400) overflows math.isfinite's
+    # conversion; it must be refused like any other non-finite value
+    with pytest.raises(ValueError):
+        cs.add_counters(tmp_path, c, {"tok_s": 10**400})
 
 
 def test_counter_trend_skips_nonfinite_legacy_values(tmp_path):
@@ -104,6 +108,20 @@ def test_counter_trend_skips_nonfinite_legacy_values(tmp_path):
     assert trend["tok_s"] == {"n": 1, "first": 400.0, "last": 400.0,
                             "min": 400.0, "max": 400.0}
     assert "gpu_w" not in trend
+
+
+def test_counter_trend_skips_huge_int_legacy_values(tmp_path):
+    c = new(tmp_path)["id"]
+    cs.add_counters(tmp_path, c, {"tok_s": 400.0})
+    # a legacy or hand-edited row can carry an integer too big for a
+    # double; isfinite would raise OverflowError, so the trend skips it
+    with cs.counters_path(tmp_path, c).open("a", encoding="utf-8") as fh:
+        fh.write('{"counters": {"tok_s": ' + str(10**400) + ', "gpu_w": 9}}\n')
+    trend = cs.counter_trend(tmp_path, c)
+    assert trend["tok_s"] == {"n": 1, "first": 400.0, "last": 400.0,
+                            "min": 400.0, "max": 400.0}
+    assert trend["gpu_w"] == {"n": 1, "first": 9, "last": 9,
+                             "min": 9, "max": 9}
 
 
 # ---- ancestry DAG -----------------------------------------------------------------

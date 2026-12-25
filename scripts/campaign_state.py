@@ -105,6 +105,13 @@ def _now() -> float:
     return round(time.time(), 3)
 
 
+def _finite(value: Any) -> bool:
+    try:
+        return math.isfinite(value)
+    except OverflowError:  # an int too big for a double, e.g. 10**400
+        return False
+
+
 # ---- campaigns --------------------------------------------------------------
 
 
@@ -250,7 +257,7 @@ def add_counters(root: Path, cid: str, counters: Mapping[str, Any],
         raise ValueError("counters must be a non-empty mapping")
     for key, value in counters.items():
         if not isinstance(key, str) or not isinstance(value, (int, float)) \
-                or isinstance(value, bool) or not math.isfinite(value):
+                or isinstance(value, bool) or not _finite(value):
             raise ValueError(f"counter {key!r} must map a string key to a finite number")
     row = {"id": f"ct_{secrets.token_hex(6)}", "ts": _now(), "campaign": cid,
            "phase": phase, "source": source, "kind": "counters",
@@ -268,7 +275,7 @@ def counter_trend(root: Path, cid: str, key: str | None = None) -> dict[str, dic
     for row in _jsonl_rows(counters_path(root, cid)):
         for k, v in (row.get("counters") or {}).items():
             if isinstance(v, (int, float)) and not isinstance(v, bool) \
-                    and math.isfinite(v) and (key is None or k == key):
+                    and _finite(v) and (key is None or k == key):
                 series.setdefault(k, []).append(v)
     return {k: {"n": len(vs), "first": vs[0], "last": vs[-1],
                 "min": min(vs), "max": max(vs)} for k, vs in sorted(series.items())}

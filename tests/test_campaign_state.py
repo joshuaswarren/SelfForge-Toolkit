@@ -88,6 +88,22 @@ def test_counters_validate_and_trend(tmp_path):
         cs.add_counters(tmp_path, c, {})
     with pytest.raises(ValueError):
         cs.add_counters(tmp_path, c, {"tok_s": "fast"})
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            cs.add_counters(tmp_path, c, {"tok_s": bad})
+
+
+def test_counter_trend_skips_nonfinite_legacy_values(tmp_path):
+    c = new(tmp_path)["id"]
+    cs.add_counters(tmp_path, c, {"tok_s": 400.0})
+    # a row written before the finite guard (or edited by hand) can carry
+    # NaN/Infinity, which json.loads accepts; the trend must not fold it in
+    with cs.counters_path(tmp_path, c).open("a", encoding="utf-8") as fh:
+        fh.write('{"counters": {"tok_s": NaN, "gpu_w": Infinity}}\n')
+    trend = cs.counter_trend(tmp_path, c)
+    assert trend["tok_s"] == {"n": 1, "first": 400.0, "last": 400.0,
+                            "min": 400.0, "max": 400.0}
+    assert "gpu_w" not in trend
 
 
 # ---- ancestry DAG -----------------------------------------------------------------

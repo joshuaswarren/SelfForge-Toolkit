@@ -58,6 +58,8 @@ class ScaledFP16AdamW(torch.optim.AdamW):
         # an fp32 one (e.g. migrated from a plain AdamW checkpoint) holds
         # unscaled values. Preserve saved dtypes so round-trips keep the
         # fp16 buffers fp16 instead of upcasting them to param dtype.
+        # So a plain AdamW checkpoint of fp16 params cannot be migrated: its
+        # fp16 exp_avg_sq is unscaled but would be read as scaled.
         with torch.optim.preserve_state_dtype_on_load():
             super().load_state_dict(state_dict)
 
@@ -91,10 +93,12 @@ class ScaledFP16AdamW(torch.optim.AdamW):
                         # Saturate: an inf here would reach the params next step.
                         st["exp_avg"] = buf.float().mul_(self.momentum_scale).clamp_(
                             -_FP16_MAX, _FP16_MAX).half()
-                    sq = st.get("exp_avg_sq")
-                    if isinstance(sq, torch.Tensor) and sq.dtype in (torch.float16, torch.bfloat16):
-                        # AdamW creates it in the param dtype.
-                        st["exp_avg_sq"] = sq.float()
+                    # AdamW creates these in the param dtype; amsgrad divides by the max.
+                    for key in ("exp_avg_sq", "max_exp_avg_sq"):
+                        sq = st.get(key)
+                        if isinstance(sq, torch.Tensor) and sq.dtype in (
+                                torch.float16, torch.bfloat16):
+                            st[key] = sq.float()
         return loss
 
 

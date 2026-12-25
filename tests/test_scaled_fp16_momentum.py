@@ -131,12 +131,13 @@ def test_only_the_first_moment_is_compressed():
         assert opt.state[p]["exp_avg_sq"].dtype == torch.float32
 
 
+@pytest.mark.parametrize("amsgrad", [False, True])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_low_precision_params_step(dtype):
+def test_low_precision_params_step(dtype, amsgrad):
     # AdamW refuses an exp_avg whose dtype differs from the grad's.
     p = torch.nn.Parameter(torch.zeros(3, dtype=dtype))
     grad = torch.tensor([1.0, -0.5, 0.25], dtype=dtype)
-    opt = ScaledFP16AdamW([p], lr=1e-3, weight_decay=0.0)
+    opt = ScaledFP16AdamW([p], lr=1e-3, weight_decay=0.0, amsgrad=amsgrad)
     _drive(opt, p, grad, 5)
     st = opt.state[p]
     assert p.dtype == dtype
@@ -145,9 +146,10 @@ def test_low_precision_params_step(dtype):
     scale = 1.0 if dtype == torch.float16 else DEFAULT_SCALE
     assert torch.allclose(st["exp_avg"].float() / scale,
                           (1 - 0.9 ** 5) * grad.float(), rtol=3e-2)
-    assert st["exp_avg_sq"].dtype == torch.float32
-    assert torch.allclose(st["exp_avg_sq"],
-                          (1 - 0.999 ** 5) * grad.float().square(), rtol=1e-2)
+    # amsgrad divides by the running max, so it must not round in FP16 either.
+    for key in ("exp_avg_sq", "max_exp_avg_sq") if amsgrad else ("exp_avg_sq",):
+        assert st[key].dtype == torch.float32
+        assert torch.allclose(st[key], (1 - 0.999 ** 5) * grad.float().square(), rtol=1e-2)
 
 
 def test_sgd_momentum_buffer_scaled_fp16():

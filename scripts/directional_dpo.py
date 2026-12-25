@@ -47,6 +47,7 @@ import argparse
 import json
 import math
 import sys
+from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
 import memorax_cli
@@ -258,6 +259,10 @@ def main(argv: list[str] | None = None) -> int:
     cases = memorax_cli.read_jsonl(args.inp)
     pairs, stats = build_pairs(cases)
     if pairs:
+        if not Path(args.out).parent.is_dir():
+            # atomic_text would create the parent; an absent parent is the
+            # documented unwritable-output error, not a mkdir
+            raise FileNotFoundError(f"{args.out}: parent directory does not exist")
         with atomic_text(args.out) as fh:
             for p in pairs:
                 fh.write(json.dumps(p, ensure_ascii=False) + "\n")

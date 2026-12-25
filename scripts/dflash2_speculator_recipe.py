@@ -626,8 +626,12 @@ def glm_loop_taps(effective: int, coda_layers: int, count: int = 5) -> list[int]
     ``effective + coda_layers`` is the residual stream before the final norm.
     DFlash-2 drafts from five aux streams, evenly spaced between the two.
     """
+    if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+        raise ValueError(f"tap count must be an integer >= 1, got {count!r}")
     if coda_layers < count - 1:
         raise ValueError(f"{count} taps need at least {count - 1} coda layers, got {coda_layers}")
+    if count == 1:
+        return [effective]
     step = coda_layers / (count - 1)
     taps = sorted({effective + round(i * step) for i in range(count)})
     if len(taps) != count:

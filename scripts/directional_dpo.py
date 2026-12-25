@@ -45,7 +45,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import sys
 from fractions import Fraction
 from typing import Any, Iterable, Mapping, Optional
@@ -93,13 +92,7 @@ def _rollout(row: Mapping[str, Any], i: int) -> dict[str, Any]:
     score = row.get("judge_score")
     if contract_valid and not abstained and score is None:
         raise ValueError(f"rollout {i}: valid write has no 'judge_score'")
-    if score is None:
-        score = 0.0
-    if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score):
-        raise ValueError(f"rollout {i}: judge_score must be a finite number")
-    judge_score = float(score)
-    if not 0.0 <= judge_score <= 1.0:
-        raise ValueError(f"rollout {i}: judge_score {judge_score!r} outside [0, 1]")
+    judge_score = memorax_cli.unit_score(score if score is not None else 0.0, f"rollout {i}: judge_score")
     n_tokens = row.get("n_tokens")
     if type(n_tokens) is not int or not 0 <= n_tokens <= MAX_TOKEN_COUNT:
         raise ValueError(f"rollout {i}: n_tokens must be a non-negative integer through {MAX_TOKEN_COUNT}")

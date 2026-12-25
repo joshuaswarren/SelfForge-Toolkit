@@ -41,7 +41,6 @@ from __future__ import annotations
 import argparse
 import decimal
 import json
-import math
 import sys
 from decimal import Decimal
 from typing import Any, Iterable, Mapping
@@ -94,11 +93,7 @@ def collect_scores(
         score = row.get("score")
         if suite not in SUITES:
             continue
-        if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score):
-            raise ValueError(f"row {i}: score must be a finite number")
-        if not 0.0 <= float(score) <= 1.0:
-            raise ValueError(f"row {i}: score {score!r} outside [0, 1]")
-        suites[suite].append(float(score))
+        suites[suite].append(memorax_cli.unit_score(score, f"row {i}: score"))
     return suites
 
 

@@ -113,7 +113,7 @@ def partition_diff(diff: bytes, max_bytes: int = MAX_CHUNK_BYTES) -> list[bytes]
 
 
 def _ref(value: object) -> bool:
-    return isinstance(value, str) and value.isprintable() and not any(c.isspace() for c in value)
+    return bool(value) and isinstance(value, str) and value.isprintable() and not any(c.isspace() for c in value)
 
 
 def validate_ledger(ledger: object, expected_ids: object) -> None:

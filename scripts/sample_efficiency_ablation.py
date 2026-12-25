@@ -264,6 +264,8 @@ def advantages(
     else:
         raw = [c for trace in traces for c in raw_credit(trace, arm, seed)]
     judged = [c for c in raw if c]
+    if not judged:
+        return [0.0] * len(raw)
     mean, spread = statistics.fmean(judged), statistics.pstdev(judged)
     # No spread (e.g. nothing solved yet) means this arm has learned nothing to act on.
     return [(c - mean) / spread if c and spread else 0.0 for c in raw]

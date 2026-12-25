@@ -202,6 +202,14 @@ def test_all_failed_sparse_cell_gives_no_signal_instead_of_crashing():
     assert ablation.advantages(pool, "sparse_outcome", 0) == [0.0] * 6
 
 
+def test_all_unjudged_cell_gives_no_signal_instead_of_crashing():
+    # Every step unjudged (ok is None, e.g. the first error stopped the
+    # verifier): the judged set is empty, so there is nothing to centre.
+    pool = [Trace(str(i), "a", False, (Step(0, 0, None), Step(1, 0, None))) for i in range(3)]
+    for arm in ("causal_localization", "shuffled_localization"):
+        assert ablation.advantages(pool, arm, 0) == [0.0] * 6
+
+
 # --- the run ----------------------------------------------------------------
 
 

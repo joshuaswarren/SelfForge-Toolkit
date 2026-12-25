@@ -11,22 +11,18 @@ class TitoIntegrityError(ValueError):
     """Round-trip tokenization disagrees with the stored rollout ids."""
 
 
-def concat_prompt_gen(prompt_ids: Sequence[int], gen_ids: Sequence[int]) -> list[int]:
-    return list(prompt_ids) + list(gen_ids)
-
-
 def labels_for_continuation_training(
     prompt_ids: Sequence[int],
     gen_ids: Sequence[int],
     *,
     ignore_index: int = -100,
 ) -> list[int]:
-    seq = concat_prompt_gen(prompt_ids, gen_ids)
-    labels = [ignore_index] * len(seq)
-    start = max(0, len(prompt_ids) - 1)
-    for i in range(start, len(seq) - 1):
-        labels[i] = seq[i + 1]
-    return labels
+    """Labels aligned with ``prompt_ids + gen_ids``: the prompt masked, each sampled id its own label.
+
+    They are not shifted. The losses do that: ``logits[:, :-1]`` against ``labels[:, 1:]``. Shifted
+    here as well, the logits at position ``t`` would learn the id at ``t + 2``.
+    """
+    return [ignore_index] * len(prompt_ids) + list(gen_ids)
 
 
 def continuation_drift_positions(
@@ -74,12 +70,13 @@ def validate_policy_rollout_tito(
         if lab != expected:
             raise TitoIntegrityError(
                 "TI/TO: labels disagree with ids-only construction "
-                "(chat re-tokenization or manual drift)"
+                "(chat re-tokenization, manual drift, or labels already shifted: "
+                "they must line up with prompt_ids + gen_ids)"
             )
     return {
         "prompt_len": len(prompt_ids),
         "gen_len": len(gen_ids),
-        "train_label_positions": sum(1 for x in expected if x != -100),
+        "train_label_positions": sum(1 for x in expected[1:] if x != -100),
     }
 
 

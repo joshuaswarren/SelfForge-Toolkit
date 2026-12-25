@@ -1425,9 +1425,16 @@ def _finite_metric(metrics: Mapping[str, Any], key: str, label: str) -> float:
     if key not in metrics:
         raise ValueError(f"{label} missing required metric {key!r}")
     val = metrics[key]
-    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{label} metric {key!r} is not a number: {val!r}")
+    try:
+        fval = float(val)
+    except OverflowError:
+        # a whole number past the float range: float("9"*400)-scale ingress
+        raise ValueError(f"{label} metric {key!r} is not finite: {val!r}") from None
+    if not math.isfinite(fval):
         raise ValueError(f"{label} metric {key!r} is not finite: {val!r}")
-    return float(val)
+    return fval
 
 
 def evaluate_promotion_gate(

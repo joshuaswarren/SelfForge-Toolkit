@@ -207,6 +207,26 @@ def test_gate_parity_with_adapter_soup_lab(tmp_path):
     assert mine["regressions"] == theirs["regressions"]
 
 
+def test_gate_refuses_a_huge_int_metric_not_a_traceback():
+    # A candidate receipt with a whole number past the float range must fail
+    # the gate's named ValueError, not overflow float() with a traceback.
+    pytest.importorskip("torch")
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+    import adapter_soup_lab as lab  # noqa: E402
+
+    huge = 10 ** 400
+    with pytest.raises(ValueError, match="is not finite"):
+        lab._finite_metric({"optbench_v4": huge}, "optbench_v4", "candidate")
+    with pytest.raises(ValueError, match="is not finite"):
+        lab.evaluate_promotion_gate(
+            _metrics(optbench_v4=huge, python_bpb=0.88, coding_canary=41),
+            INCUMBENT)
+    with pytest.raises(ValueError, match="is not finite"):
+        lab.evaluate_promotion_gate(
+            _metrics(optbench_v4=12, python_bpb=0.88, coding_canary=41),
+            {**INCUMBENT, "python_bpb": huge})
+
+
 # ---------------------------------------------------------------------------
 # evaluate_adapter + run_grid_eval + render + CLI
 # ---------------------------------------------------------------------------

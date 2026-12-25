@@ -1,0 +1,112 @@
+name: Swap replay
+
+on:
+  pull_request:
+    paths:
+      # Model selectors use several keys and filenames across recipes.
+      - 'configs/**'
+      - 'data/swap-replay/**'
+      - 'specs/base_model_upgrade_pack.schema.json'
+      - 'selfforge/swap_replay.py'
+      - 'selfforge/upgrade_pack.py'
+      - 'scripts/replay_upgrade_pack.py'
+      - '.github/workflows/swap-replay.yml'
+
+permissions: {}
+concurrency:
+  group: swap-replay-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      parity: ${{ steps.parity.outputs.summary }}
+      rate: ${{ steps.rate.outputs.summary }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Export checked-in reference evidence
+        id: pack
+        run: |
+          python3 -m selfforge.upgrade_pack export --base data/swap-replay \
+            --request data/swap-replay/request.json --out "$RUNNER_TEMP/g07.tar" \
+            --created-at 2026-12-25T09:00:00Z
+      - name: Check parity under both reference swaps
+        id: parity
+        run: |
+          rc=0
+          python3 -m selfforge.swap_replay "$RUNNER_TEMP/g07.tar" \
+            --swap meta-llama/Meta-Llama-3-8B --swap Qwen/Qwen2-7B \
+            --probes data/swap-replay/recall-probes.jsonl --run-graders \
+            > "$RUNNER_TEMP/parity.json" || rc=$?
+          # Exit 4 still carries a useful receipt. Never mask the gate failure.
+          if [[ $rc == 0 || $rc == 4 ]]; then
+            summary=$(jq -ce '[.swaps[].parity]' "$RUNNER_TEMP/parity.json")
+            echo "summary=$summary" >> "$GITHUB_OUTPUT"
+            cat "$RUNNER_TEMP/parity.json"
+          fi
+          exit "$rc"
+      - name: Report frozen pass rate even on a parity miss
+        id: rate
+        if: ${{ !cancelled() && steps.pack.outcome == 'success' }}
+        run: |
+          python3 scripts/replay_upgrade_pack.py "$RUNNER_TEMP/g07.tar" > "$RUNNER_TEMP/rate.json"
+          summary=$(jq -ce '.aggregate | [.passed, .cases, .pass_rate]' "$RUNNER_TEMP/rate.json")
+          echo "summary=$summary" >> "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/rate.json"
+
+  # Graders execute PR code. Never check out the PR in the write-capable job.
+  comment:
+    needs: replay
+    if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/github-script@v7
+        env:
+          RESULT: ${{ needs.replay.result }}
+          PARITY: ${{ needs.replay.outputs.parity }}
+          RATE: ${{ needs.replay.outputs.rate }}
+        with:
+          script: |
+            function numbers(raw, length) {
+              try {
+                const values = JSON.parse(raw)
+                if (Array.isArray(values) && values.length === length && values.every(Number.isFinite))
+                  return values
+              } catch {} // No receipt on export failure or refusal.
+              return null
+            }
+            const parity = numbers(process.env.PARITY, 2)
+            const rate = numbers(process.env.RATE, 3)
+            const percent = n => `${(100 * n).toFixed(2)}%`
+            const pr = context.payload.pull_request
+            const run = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${context.runId}`
+            const marker = '<!-- g07-swap-replay -->'
+            const body = [
+              marker,
+              `### Swap replay: ${process.env.RESULT} · [${pr.head.sha.slice(0, 8)}](${run})`,
+              '',
+              `Parity — Llama 3 8B: ${parity ? percent(parity[0]) : 'unavailable'} · Qwen2 7B: ${parity ? percent(parity[1]) : 'unavailable'}`,
+              `Frozen pass rate: ${rate ? `${rate[0]}/${rate[1]} (${percent(rate[2])})` : 'unavailable'}`,
+              '',
+              'Offline reference evidence only. Parity includes correctly reproduced failures; neither model ran.'
+            ].join('\n')
+            const issue = {...context.repo, issue_number: pr.number}
+            for await (const {data} of github.paginate.iterator(github.rest.issues.listComments, {...issue, per_page: 100})) {
+              const prior = data.find(c => c.user?.login === 'github-actions[bot]' && c.body?.startsWith(marker))
+              if (prior) {
+                return github.rest.issues.updateComment({...context.repo, comment_id: prior.id, body})
+              }
+            }
+            return github.rest.issues.createComment({...issue, body})

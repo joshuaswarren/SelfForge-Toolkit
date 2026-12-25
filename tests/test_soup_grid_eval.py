@@ -424,3 +424,20 @@ def test_main_no_legs_errors_and_all_fail_returns_1(tmp_path):
         "--optbench-cmd", f"{sys.executable} {bad} --out {{out}}",
     ])
     assert rc == 1
+
+
+@pytest.mark.parametrize("text,match", [
+    ("{oops", "invalid JSON"),
+    (json.dumps({"adapters": []}), "expected a list of adapter entries"),
+    (json.dumps(["ties"]), "entry 1 needs a non-empty string"),
+    (json.dumps([{"name": "x", "method": "m"}]), "entry 1 needs a non-empty string"),
+    (json.dumps([{"adapter_dir": 5}]), "entry 1 needs a non-empty string"),
+    (json.dumps([{"adapter_dir": ""}]), "entry 1 needs a non-empty string"),
+    (json.dumps([{"adapter_dir": "ties"}, "dare_ties"]), "entry 2 needs a non-empty string"),
+])
+def test_discover_names_a_malformed_manifest(tmp_path, text, match):
+    gdir = tmp_path / "grid"
+    (gdir / "ties").mkdir(parents=True)
+    (gdir / "sweep_manifest.json").write_text(text)
+    with pytest.raises(ValueError, match=match):
+        sge.discover_adapters(gdir)

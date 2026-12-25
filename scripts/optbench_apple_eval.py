@@ -96,13 +96,24 @@ def task_from_public_row(row: Mapping[str, Any]) -> v5.TaskApple:
 
 
 def _normalized_public_row(row: Mapping[str, Any]) -> dict[str, Any]:
-    """Canonical dict shape matching ``TaskV5.to_public_row()`` output."""
+    """Canonical dict shape matching ``TaskV5.to_public_row()`` output.
+
+    ``input_meta`` arrives as an object (JSONL) or as a JSON string (parquet).
+    Anything else — a list, a number, a string that is not a JSON object — is
+    left as it is, so ``validate_task_row`` reports it as an issue instead of
+    this function raising TypeError or JSONDecodeError on the way there.
+    """
     out = dict(row)
-    out["input_meta"] = (
-        json.loads(out["input_meta"])
-        if isinstance(out.get("input_meta"), str)
-        else dict(out.get("input_meta") or {})
-    )
+    meta = out.get("input_meta")
+    if isinstance(meta, str):
+        try:
+            parsed = json.loads(meta)
+        except json.JSONDecodeError:
+            parsed = meta
+        meta = parsed if isinstance(parsed, dict) else meta
+    if meta is None:
+        meta = {}
+    out["input_meta"] = dict(meta) if isinstance(meta, dict) else meta
     return out
 
 

@@ -322,3 +322,39 @@ def test_load_dataset_reads_exported_parquet(tmp_path):
     assert row["split"] == "public_benchmark"
     assert json.loads(row["input_meta"]) == {} or isinstance(
         json.loads(row["input_meta"]), dict)
+
+
+# ------------------------------------- malformed input is a report, not a crash
+
+@pytest.mark.parametrize("raw,kind", [("[1, 2]", "list"), ("42", "int"), ('"text"', "str"),
+                                      ("null", "NoneType"), ("true", "bool")])
+def test_validate_public_jsonl_names_a_line_that_is_not_an_object(tmp_path, raw, kind):
+    rows = [t.to_public_row() for t in v5.load_tasks_v5()]
+    path = tmp_path / "public_benchmark.jsonl"
+    path.write_text(json.dumps(rows[0]) + "\n" + raw + "\n", encoding="utf-8")
+    report = hf.validate_public_jsonl(path)
+    assert report["ok"] is False
+    assert f"line 2: not a JSON object ({kind})" in report["issues"]
+    assert report["rows"] == 1
+
+
+@pytest.mark.parametrize("bad_id", [["v5-pub-001"], {"id": "v5-pub-001"}])
+def test_validate_public_jsonl_reports_an_unhashable_task_id(tmp_path, bad_id):
+    rows = [t.to_public_row() for t in v5.load_tasks_v5()]
+    path = tmp_path / "public_benchmark.jsonl"
+    path.write_text(json.dumps(rows[0]) + "\n"
+                    + json.dumps({**rows[1], "task_id": bad_id}) + "\n", encoding="utf-8")
+    report = hf.validate_public_jsonl(path)
+    assert report["ok"] is False
+    assert any("task_id" in issue and "must match" in issue for issue in report["issues"])
+    assert report["rows"] == 2
+
+
+@pytest.mark.parametrize("bad", [None, "10", [10], {"n": 10}])
+def test_validate_result_row_token_sum_skips_a_non_number(bad):
+    # total_tokens is a valid int, so the coverage sum used to run on the raw operands
+    # and raised TypeError; the row must be reported instead.
+    row = {"task_id": "v5-pub-001", "solved": True, "prompt_tokens": bad,
+           "completion_tokens": 20, "total_tokens": 30}
+    issues = hf.validate_result_row(row)
+    assert any("prompt_tokens must be a non-negative int" in issue for issue in issues)

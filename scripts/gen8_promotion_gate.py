@@ -11,10 +11,10 @@ Composes the held-out legs a Gen-8 candidate must clear before it promotes:
 
 Each leg is a receipt file. A leg is **ok** when its coverage is complete
 (every expected id answered, nothing unknown), its floor is met, and - when a
-baseline receipt is given for that leg - the paired exact McNemar decision
-(``optbench_v5_confirm.confirm_decision``) does not show a significant loss.
-The gate promotes only when every leg is present and ok; every failing check
-is listed as a reason, nothing is silently waived.
+baseline receipt is given for that leg - it passes the paired exact McNemar
+decision (``optbench_v5_confirm.confirm_decision``). A requested comparison
+needs per-item outcomes from both arms; aggregate counts alone cannot supply
+pairs. The gate promotes only when every required leg is present and ok.
 
 Floors (overridable per leg): v5h has no floor of its own (promotion there is
 the paired comparison), canary >= 40/50 (the canary script's own rule),
@@ -277,20 +277,27 @@ def decide_leg(leg: str, cand: Mapping[str, Any], base: Mapping[str, Any] | None
         if not knowledge_ok:
             reasons.append(f"knowledge: {score:.3f} < {min_knowledge}")
     paired = None
-    if base is not None and cand["items"] and base["items"]:
-        paired = _confirm.confirm_decision(
-            _rows_for(cand["items"]), _rows_for(base["items"]), "task_id",
-            expect_n=len(cand["expected"]) if cand["coverage"]["ok"] else 0,
-            min_pass=min_pass or 0, alpha=alpha)
-        if not paired["ok"]:
-            reasons.extend(f"paired: {r}" for r in paired["reasons"])
-    ok = cov["ok"] and floor_ok and knowledge_ok and (paired is None or paired["ok"])
+    pairing_required = base is not None
+    if base is not None:
+        missing = [side for side, arm in (("candidate", cand), ("baseline", base)) if not arm["items"]]
+        if missing:
+            reasons.append("paired: per-item outcomes unavailable for " + " and ".join(missing))
+        else:
+            paired = _confirm.confirm_decision(
+                _rows_for(cand["items"]), _rows_for(base["items"]), "task_id",
+                expect_n=len(cand["expected"]) if cand["coverage"]["ok"] else 0,
+                min_pass=min_pass or 0, alpha=alpha)
+            if not paired["ok"]:
+                reasons.extend(f"paired: {r}" for r in paired["reasons"])
+    pairing_ok = not pairing_required or (paired is not None and paired["ok"])
+    ok = cov["ok"] and floor_ok and knowledge_ok and pairing_ok
     return {"leg": leg, "label": LEG_LABELS[leg], "passed": passed, "of": of,
             "pass_rate": round(passed / of, 4) if of else 0.0,
             "coverage_ok": cov["ok"], "floor": {"min_pass": min_pass, "ok": floor_ok},
             "knowledge": ({"score": cand["meta"].get("knowledge_score"), "min": min_knowledge,
                            "ok": knowledge_ok} if leg == LEG_APPLE else None),
-            "paired": paired, "ok": ok, "reasons": reasons, "meta": cand["meta"]}
+            "pairing_required": pairing_required, "paired": paired,
+            "ok": ok, "reasons": reasons, "meta": cand["meta"]}
 
 
 def build_gate(candidate: Mapping[str, Any], baseline: Mapping[str, Any] | None = None, *,
@@ -360,9 +367,11 @@ def render_markdown(report: Mapping[str, Any]) -> str:
                          f"{'n/a' if leg not in report['require'] else 'FAIL'} |")
             continue
         paired = d["paired"]
-        ptxt = "n/a" if paired is None else (
-            f"b={paired['b_cand_only']} c={paired['c_base_only']} p={paired['mcnemar_p']:.3g}"
-            + ("" if paired["ok"] else " (loss)"))
+        if paired is None:
+            ptxt = "unavailable" if d.get("pairing_required") else "n/a"
+        else:
+            ptxt = (f"b={paired['b_cand_only']} c={paired['c_base_only']} p={paired['mcnemar_p']:.3g}"
+                    + ("" if paired["ok"] else " (loss)"))
         know = d["knowledge"]
         ktxt = "n/a" if know is None else f"{_fmt(know['score'])} >= {_fmt(know['min'])}"
         verdict = "PASS" if d["ok"] else "FAIL"
@@ -397,7 +406,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--candidate", action="append", default=[], metavar="LEG=PATH",
                     help="candidate receipt for a leg (repeatable)")
     ap.add_argument("--baseline", action="append", default=[], metavar="LEG=PATH",
-                    help="baseline receipt for the paired McNemar decision (repeatable)")
+                    help="require a paired McNemar decision for this leg; both arms need per-item outcomes")
     ap.add_argument("--min-pass", action="append", default=[], metavar="LEG=N",
                     help="override a leg's pass floor")
     ap.add_argument("--min-knowledge", type=float, default=None,

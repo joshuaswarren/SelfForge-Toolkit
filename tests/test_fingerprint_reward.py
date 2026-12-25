@@ -109,7 +109,8 @@ def test_load_refuses_string_sightings_that_would_crash_record(tmp_path):
     p = tmp_path / "ledger.json"
     p.write_text(json.dumps({"abc": {"gates": ["ane"], "sightings": "1",
                                      "first_seen": None, "last_seen": None}}))
-    with pytest.raises(ValueError, match="is not a ledger entry")
+    with pytest.raises(ValueError, match="is not a ledger entry"):
+        fr.load(p)
 
 
 def test_well_formed_ledger_still_loads(tmp_path):

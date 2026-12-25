@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import urllib.request
@@ -357,6 +358,24 @@ def score_of(results: list[dict]) -> float:
     return sum(1 for r in results if r["pass"]) / len(results) if results else 0.0
 
 
+def check_gated_args(args) -> str | None:
+    """None, or why a gate knob is unusable. These floats and counts compare
+    into refusal decisions: a NaN alpha never satisfies `p >= alpha` (the
+    significance reason never fires), a NaN --confirm-max-drop never trips
+    the dev-inflation check, and a negative --aa-trials leaves sigma_null
+    measuring a single run (floor 0.0) while skipping the unmeasured-floor
+    warning - each silently opens the gate it names."""
+    if not math.isfinite(args.alpha) or not 0 < args.alpha < 1:
+        return "--alpha must be a finite probability in (0, 1)"
+    if not isinstance(args.trials, int) or args.trials < 1:
+        return "--trials must be a whole trial count of at least 1"
+    if not math.isfinite(args.confirm_max_drop) or args.confirm_max_drop < 0:
+        return "--confirm-max-drop must be a finite non-negative score drop"
+    if not isinstance(args.aa_trials, int) or args.aa_trials < 0:
+        return "--aa-trials must be a non-negative repeat count"
+    return None
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("heldout")
@@ -403,6 +422,9 @@ def main() -> int:
         help="identical-seed A/A repeats of the dev stage for sigma_null",
     )
     args = ap.parse_args()
+    bad = check_gated_args(args)
+    if bad:
+        ap.error(bad)
 
     jep = args.judge_endpoint or args.gen_endpoint
     jm = args.judge_model or args.model

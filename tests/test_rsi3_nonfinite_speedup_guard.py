@@ -38,7 +38,7 @@ def test_an_infinity_literal_in_a_receipt_is_evidence_free():
 
 def test_infinity_never_grades_a_win():
     # the shape of the bug: _bucket(inf, min_speedup) returned "win"
-    assert grader._bucket(float("inf"), 2.0, 0.05) != "win"
+    assert grader._bucket(float("inf"), 2.0, 0.05) == "ungradeable"
     with pytest.raises(ValueError):
         grader.rebase_speedup(float("inf"), 2.0)
 

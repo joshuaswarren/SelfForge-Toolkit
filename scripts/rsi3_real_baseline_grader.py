@@ -271,6 +271,10 @@ def grade_proposal(
 
 
 def _bucket(speedup: float, min_speedup: float, tie_band: float) -> str:
+    if not math.isfinite(speedup):
+        # NaN/Infinity are not measurements — refuse them here too (the
+        # contract_probe path does not check finiteness on the way in).
+        return "ungradeable"
     if speedup >= min_speedup:
         return "win"
     return "tie" if abs(speedup - 1.0) <= tie_band else "regression"

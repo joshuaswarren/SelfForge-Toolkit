@@ -16,6 +16,13 @@ Layout (deterministic, idempotent):
     <out>/patches/<op>-<trace_id>.patch
     <out>/receipts/<op>-<trace_id>.json
     <out>/staging-manifest.json      # staged + skipped rows, with reasons
+
+``--trajectory-out FILE`` also writes one ``selfforge-rd-trajectory/1`` row
+(``selfforge/rd_trajectory.py``) per harvested row that closed the whole loop,
+wins and dead ends alike. The hypothesis, commit and Coreglass profile are read
+from the row's ``hypothesis``, ``commit_sha`` and ``coreglass_profile`` fields
+and the hardware from ``hardware_id`` or the host; a row without them gets no
+trajectory and the manifest names what it lacks.
 """
 from __future__ import annotations
 
@@ -32,6 +39,9 @@ from typing import Any
 
 import rsi3_promote_wins as _promote  # noqa: E402 — same scripts/ dir, stdlib-only
 import rsi3_real_baseline_grader as _grader  # noqa: E402 — same scripts/ dir, stdlib-only
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from selfforge import rd_trajectory as _trajectory  # noqa: E402 — repo root, stdlib-only
 
 SCHEMA_MANIFEST = "selfforge-rsi3-staging/1"
 SCHEMA_RECEIPT = "selfforge-rsi3-abba-receipt/1"
@@ -194,6 +204,49 @@ def build_receipt(
     }
 
 
+# What only the loop knows about a turn. No harvested number stands in for these.
+_LOOP_KEYS = ("trace_id", "hypothesis", "commit_sha", "coreglass_profile")
+_HARDWARE_KEYS = ("hardware_id", "host", "machine", "hostname", "box")
+
+
+def trajectory_row(row: dict[str, Any], grade: dict[str, Any], *,
+                   min_speedup: float) -> tuple[dict[str, Any] | None, str]:
+    """The row's R&D trajectory, or the reason it has none.
+
+    The patch, parity and ABBA medians come from the extractors the receipt uses,
+    so both artifacts carry the same numbers. A decision that disagrees with the
+    compiled-baseline grade is not emitted.
+    """
+    hardware = next((row[k] for k in _HARDWARE_KEYS if isinstance(row.get(k), str) and row[k].strip()), None)
+    missing = [k for k in _LOOP_KEYS if row.get(k) in (None, "")] + ([] if hardware else ["hardware_id"])
+    if missing:
+        return None, "missing_" + "+".join(missing)
+    patch = build_patch(row)
+    if patch is None:
+        return None, "patch_missing"
+    parity_ok, parity_err = _promote.extract_parity(row)
+    evidence = abba_evidence(row) if parity_ok else None
+    if parity_ok and evidence is None:
+        return None, "missing_matched_abba_medians"
+    try:
+        trajectory = _trajectory.build(
+            trajectory_id=f"rsi3:{row['trace_id']}", loop="rsi3", hardware_id=hardware,
+            commit_sha=row["commit_sha"], hypothesis=row["hypothesis"],
+            coreglass_profile=row["coreglass_profile"], patch_diff=patch,
+            bit_parity={"ok": parity_ok, "max_abs_err": parity_err},
+            matched_abba=evidence and {
+                "rounds": evidence["rounds"], "unit": "ms", "higher_is_better": False,
+                "before_median": evidence["baseline_median_ms"],
+                "after_median": evidence["candidate_median_ms"]},
+            min_speedup=min_speedup)
+    except _trajectory.TrajectoryError as why:
+        return None, f"invalid: {why}"
+    verdict = trajectory["decision"]["verdict"]
+    if (verdict == "keep") != (grade["grade"] == "win"):
+        return None, f"decision_{verdict}_but_grade={grade['grade']}"
+    return dict(trajectory), ""
+
+
 def _write_atomic(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".stg-", suffix=path.suffix)
@@ -228,6 +281,7 @@ def stage_wins(
     *,
     min_speedup: float = _grader.MIN_SPEEDUP,
     registry: dict | None = None,
+    trajectory_out: Path | None = None,
 ) -> dict[str, Any]:
     """Grade every harvested row and stage patch+receipt for compiled-baseline wins."""
     out_dir = Path(out_dir)
@@ -236,18 +290,28 @@ def stage_wins(
     skipped: list[dict[str, Any]] = []
     files: set[str] = set()
     seen: set[str] = set()
+    trajectories: dict[str, dict[str, Any]] = {}
+    no_trajectory: list[dict[str, Any]] = []
 
     for source, raw_row in sorted(rows, key=lambda sr: (str(sr[1].get("op") or ""), str(sr[1].get("trace_id") or ""))):
         row = dict(raw_row)
         # Harvesters serialize sub-objects as Python-repr strings; the grader
         # and extractors only read real dicts — materialize them up front.
-        for key in ("timing", "parity", "shape", "meta", "sweep", "compile_stats"):
+        for key in ("timing", "parity", "shape", "meta", "sweep", "compile_stats", "coreglass_profile"):
             parsed = _dict_field(row, key)
             if parsed is not None:
                 row[key] = parsed
         trace_id = str(row.get("trace_id") or "unknown")
         stem = _safe_stem(row)
         grade = _grader.grade_proposal(row, registry=registry, min_speedup=min_speedup)
+        if trajectory_out is not None:
+            trajectory, reason = trajectory_row(row, grade, min_speedup=min_speedup)
+            if trajectory is not None and trajectory["trajectory_id"] in trajectories:
+                trajectory, reason = None, "duplicate_trace_id"
+            if trajectory is None:
+                no_trajectory.append({"trace_id": trace_id, "source": source, "reason": reason})
+            else:
+                trajectories[trajectory["trajectory_id"]] = trajectory
         if grade["grade"] != "win":
             skipped.append({"trace_id": trace_id, "source": source,
                             "reason": f"grade={grade['grade']}", "grade": grade})
@@ -291,6 +355,10 @@ def stage_wins(
         "pruned": removed,
         "counts": {"staged": len(staged), "skipped": len(skipped), "pruned": len(removed)},
     }
+    if trajectory_out is not None:
+        _trajectory.write(trajectory_out, trajectories.values())
+        manifest["trajectories"] = {"schema": _trajectory.SCHEMA, "path": str(trajectory_out),
+                                    "emitted": len(trajectories), "skipped": no_trajectory}
     _write_atomic(out_dir / "staging-manifest.json", json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     return manifest
 
@@ -303,10 +371,16 @@ def main(argv: list[str] | None = None) -> int:
                         help="staging directory for patches/, receipts/ and the manifest")
     parser.add_argument("--min-speedup", type=float, default=_grader.MIN_SPEEDUP,
                         help="minimum speedup vs the compiled baseline (default %(default)s)")
+    parser.add_argument("--trajectory-out", type=Path,
+                        help="also write one selfforge-rd-trajectory/1 row per closed loop turn here")
     args = parser.parse_args(argv)
-    manifest = stage_wins(list(args.traces), args.out, min_speedup=args.min_speedup)
+    manifest = stage_wins(list(args.traces), args.out, min_speedup=args.min_speedup,
+                          trajectory_out=args.trajectory_out)
     c = manifest["counts"]
     print(f"staged {c['staged']} win(s), skipped {c['skipped']}, pruned {c['pruned']} stale -> {args.out}")
+    if args.trajectory_out is not None:
+        t = manifest["trajectories"]
+        print(f"wrote {t['emitted']} trajectories, {len(t['skipped'])} row(s) without one -> {args.trajectory_out}")
     return 0
 
 

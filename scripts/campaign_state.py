@@ -15,6 +15,10 @@ directory carries:
   counters/<cid>.jsonl    Coreglass counter snapshots, one row per capture
   ancestry/<cid>.jsonl    promoted-kernel ancestry DAG (node -> parents)
   gates/<cid>.jsonl       Winner's-Curse gate verdicts (single-shot)
+  trajectories/<cid>.jsonl  closed loop turns, one selfforge-rd-trajectory/1
+                          row each (selfforge/rd_trajectory.py): hypothesis,
+                          Coreglass profile, patch, bit parity, matched ABBA
+                          and the keep/revert decision
   memory.jsonl            Remnic-shaped memory records emitted per event
 
 Remnic memory-store hooks: every mutation also emits a record shaped like a
@@ -46,6 +50,7 @@ Selection happens on dev only; the gate fails closed on missing inputs.
         --candidate qmm_v3 --dev-score 0.91 --confirm-score 0.90 \
         --trials 7 --cand-results c.jsonl --baseline-results b.jsonl \
         --aa-ratios 1.012,0.998,1.004
+    python3 scripts/campaign_state.py trajectory --campaign gen9-fp8-a1b2 --row turn.json
     python3 scripts/campaign_state.py resume --campaign gen9-fp8-a1b2
 """
 
@@ -63,6 +68,9 @@ from typing import Any, Mapping, Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import winners_curse as wc  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from selfforge import rd_trajectory as rd  # noqa: E402
 
 SCHEMA = 1
 SOURCE = "selfforge.campaign"
@@ -265,6 +273,45 @@ def counter_trend(root: Path, cid: str, key: str | None = None) -> dict[str, dic
                 "min": min(vs), "max": max(vs)} for k, vs in sorted(series.items())}
 
 
+# ---- R&D trajectories ----------------------------------------------------------
+
+
+def trajectories_path(root: Path, cid: str) -> Path:
+    return root / "trajectories" / f"{cid}.jsonl"
+
+
+def add_trajectory(root: Path, cid: str, row: Mapping[str, Any],
+                   memory: Path | None = None) -> dict[str, Any]:
+    """Record one closed loop turn. The row must conform to selfforge-rd-trajectory/1
+    and be measured on this campaign's GPU. A turn tagged a dead end also enters the
+    dead-end corpus, so `deadend check` finds its hypothesis. Recording the same row
+    again changes nothing; the same trajectory_id with other content is refused."""
+    campaign = require_campaign(root, cid)
+    turn = rd.check(dict(row))
+    if turn["hardware_id"] != campaign["gpu"]:
+        raise ValueError(f"trajectory {turn['trajectory_id']!r} was measured on "
+                         f"{turn['hardware_id']!r}; campaign {cid} is for {campaign['gpu']!r}")
+    path = trajectories_path(root, cid)
+    for old in rd.load(path) if path.is_file() else []:
+        if old["trajectory_id"] == turn["trajectory_id"]:
+            if old != turn:
+                raise ValueError(f"trajectory {turn['trajectory_id']!r} is already recorded "
+                                 "with different content")
+            return {**turn, "duplicate": True}
+    tag, abba = turn["decision"]["dead_end"], turn["matched_abba"]
+    if tag:
+        # First, so a crash before the append leaves a row a retry completes.
+        measured = f": {abba['before_median']} -> {abba['after_median']} {abba['unit']}" if abba else ""
+        add_deadend(root, cid, turn["hypothesis"]["text"], tag + measured,
+                    f"trajectory {turn['trajectory_id']}", memory)
+    rd.append(path, turn)
+    emit_memory(root, "trajectory", cid,
+                f"{turn['decision']['verdict']}: {turn['hypothesis']['text']}",
+                {"trajectory_id": turn["trajectory_id"], "verdict": turn["decision"]["verdict"],
+                 "dead_end": tag, "fingerprint": turn["hypothesis"]["fingerprint"]}, memory)
+    return dict(turn)
+
+
 # ---- promoted-kernel ancestry DAG --------------------------------------------
 
 
@@ -446,6 +493,7 @@ def resume(root: Path, cid: str, limit: int = 8,
     heads = [k for k in kernels
              if not any(k in n["parents"] for n in kernels.values())]
     gates = _jsonl_rows(gates_path(root, cid))
+    turns = trajectories_path(root, cid)
     memories = [r for r in _jsonl_rows(memory_path(root, memory))
                 if r.get("kind") == REMNIC_KIND and r.get("subject") == cid]
     return {
@@ -454,6 +502,7 @@ def resume(root: Path, cid: str, limit: int = 8,
         "counters": trend,
         "kernels": {"n": len(kernels), "heads": sorted(heads)},
         "gates": {"n": len(gates), "last": gates[-1] if gates else None},
+        "trajectories": rd.summary(rd.load(turns) if turns.is_file() else []),
         "memory_records": len(memories),
     }
 
@@ -526,6 +575,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--aa-ratios", help="comma-separated identical-seed A/A ratios")
     s.add_argument("--floor-k", type=float, default=2.0)
 
+    s = sub.add_parser("trajectory", help="record one closed loop turn (selfforge-rd-trajectory/1)")
+    s.add_argument("--campaign", required=True)
+    s.add_argument("--row", required=True, type=Path, help="JSON file holding the one row")
+
     s = sub.add_parser("resume", help="session-start briefing")
     s.add_argument("--campaign", required=True)
     s.add_argument("--limit", type=int, default=8)
@@ -595,6 +648,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                                args.floor_k)
         out(record_gate(root, args.campaign, verdict, mem))
         return 0 if verdict["promoted"] else 1
+
+    if args.cmd == "trajectory":
+        try:
+            out(add_trajectory(root, args.campaign,
+                               rd.loads(args.row.read_text(encoding="utf-8")), mem))
+        except (OSError, ValueError) as why:
+            raise SystemExit(f"trajectory not recorded: {why}") from None
+        return 0
 
     if args.cmd == "resume":
         out(resume(root, args.campaign, args.limit, mem))

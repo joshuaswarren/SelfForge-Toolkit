@@ -478,6 +478,13 @@ licenses + provenance beside each tree):
   OptBench-v5h + OptBench-Apple holdouts, and looped depth with marginal-NLL
   halting and orthogonal-cluster budget allocation; identical traces and
   optimizer steps per cell, CPU-simulable; see `docs/efficiency-lab.md`
+- `selfforge/rd_trajectory.py` — `selfforge-rd-trajectory/1`: one strict JSONL
+  row per closed RSI loop turn (hypothesis, Coreglass profile, patch, bit
+  parity, matched ABBA, keep/revert decision) with hardware id, commit SHA,
+  before/after medians and a dead-end tag. The decision is derived from the
+  measurements. Recorded by `campaign_state.py trajectory` (RSI-1) and
+  `rsi3_stage_verified_wins.py --trajectory-out` (RSI-3); see
+  `docs/rd-trajectory.md`
 - `scripts/sample_efficiency_ablation.py`: does step-level credit need fewer
   verified traces than outcome reward? Same three budgets, scored by solve rate
   on the OptBench-v5h and OptBench-Apple held-out tasks, with a shuffled-credit

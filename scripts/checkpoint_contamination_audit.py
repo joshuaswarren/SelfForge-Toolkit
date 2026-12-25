@@ -76,13 +76,21 @@ def load_losses(rows: Iterable[Mapping[str, Any]]) -> tuple[dict[str, dict[int, 
             raise ValueError(f"loss row needs a doc_id and a category: {dict(row)}")
         if type(step) is not int:
             raise ValueError(f"{doc}: checkpoint must be an integer step, got {step!r}")
-        if type(loss) not in (int, float) or not math.isfinite(loss) or loss <= 0:
+        if type(loss) not in (int, float):
+            raise ValueError(f"{doc}: loss at checkpoint {step} must be finite and > 0, got {loss!r}")
+        try:
+            loss_f = float(loss)
+        except OverflowError:
+            # a whole number past the float range overflows isfinite itself;
+            # it is refused under the same named error as any other bad loss
+            raise ValueError(f"{doc}: loss at checkpoint {step} must be finite and > 0, got {loss!r}") from None
+        if not math.isfinite(loss_f) or loss_f <= 0:
             raise ValueError(f"{doc}: loss at checkpoint {step} must be finite and > 0, got {loss!r}")
         if categories.setdefault(doc, cat) != cat:
             raise ValueError(f"{doc}: listed under two categories")
         if step in losses[doc]:
             raise ValueError(f"{doc}: two losses for checkpoint {step}")
-        losses[doc][step] = float(loss)
+        losses[doc][step] = loss_f
     steps = set().union(*losses.values())
     if len(steps) < 2:
         raise ValueError("need losses at two or more checkpoints")

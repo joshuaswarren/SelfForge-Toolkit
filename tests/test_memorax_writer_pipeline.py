@@ -643,6 +643,29 @@ def test_grpo_an_empty_harvest_is_not_a_shaped_batch(stage, tmp_path):
     assert stage.main(["--in", str(src), "--out", str(out)]) == 0
 
 
+@pytest.mark.parametrize("stage", [qgrpo, egrpo], ids=["quality", "efficiency"])
+def test_grpo_refuses_empty_groups_without_replacing_shaped_data(stage, tmp_path):
+    src, out = tmp_path / "groups.jsonl", tmp_path / "shaped.jsonl"
+    out.write_text("previous shaped batch")
+    for groups, index in (([[]], 0), ([LABELLED_ABSTENTION, []], 1)):
+        src.write_text("".join(json.dumps({"group": g}) + "\n" for g in groups))
+        with pytest.raises(ValueError, match=rf"group {index}: no rollouts"):
+            stage.main(["--in", str(src), "--out", str(out)])
+        assert out.read_text() == "previous shaped batch"
+    src.write_text("\n")
+    assert stage.main(["--in", str(src), "--out", str(out)]) == 1
+    assert out.read_text() == "previous shaped batch"
+
+
+@pytest.mark.parametrize("stage", [egrpo, dpo], ids=["efficiency", "dpo"])
+@pytest.mark.parametrize("count", [10.9, True, -1, 10**300], ids=["fractional", "bool", "negative", "too-large"])
+def test_length_sensitive_stages_refuse_invalid_token_counts(stage, count):
+    admit = stage._rollout if stage is dpo else stage.admit_rollout
+    with pytest.raises(ValueError, match="n_tokens must be a non-negative integer"):
+        admit(_roll("write", n_tokens=count), 0)
+    assert admit(_roll("write", n_tokens=0), 0)["n_tokens"] == 0
+
+
 # -- DPO: who may be chosen --------------------------------------------------
 
 def _roll(text, **kw):

@@ -57,6 +57,7 @@ SCHEMA = "directional-dpo/1"
 DIRECTIONS = ("abstention", "grounding", "brevity")
 # Judge scores within this band count as a quality tie for brevity pairs.
 QUALITY_TIE = 0.15
+MAX_TOKEN_COUNT = (1 << 63) - 1
 
 
 def _rollout(row: Mapping[str, Any], i: int) -> dict[str, Any]:
@@ -100,10 +101,8 @@ def _rollout(row: Mapping[str, Any], i: int) -> dict[str, Any]:
     if not 0.0 <= judge_score <= 1.0:
         raise ValueError(f"rollout {i}: judge_score {judge_score!r} outside [0, 1]")
     n_tokens = row.get("n_tokens")
-    if isinstance(n_tokens, bool) or not isinstance(n_tokens, (int, float)) or not math.isfinite(n_tokens):
-        raise ValueError(f"rollout {i}: missing number 'n_tokens'")
-    if n_tokens < 0:
-        raise ValueError(f"rollout {i}: n_tokens must be >= 0")
+    if type(n_tokens) is not int or not 0 <= n_tokens <= MAX_TOKEN_COUNT:
+        raise ValueError(f"rollout {i}: n_tokens must be a non-negative integer through {MAX_TOKEN_COUNT}")
     return {
         "text": text,
         "contract_valid": contract_valid,
@@ -111,7 +110,7 @@ def _rollout(row: Mapping[str, Any], i: int) -> dict[str, Any]:
         "abstained": abstained,
         "gold_abstain": gold,
         "judge_score": judge_score,
-        "n_tokens": int(n_tokens),
+        "n_tokens": n_tokens,
     }
 
 

@@ -1,0 +1,44 @@
+{
+  "baselines": [
+    {
+      "description": "reference replay: recorded outputs are the suite's own frozen labels, not a model's answers",
+      "frozen_at": "2026-12-25T09:00:00Z",
+      "id": "preexec-reference",
+      "model": {
+        "id": "preexec-reference-labels",
+        "revision": "0c62c46d443c71b11e654e1e1ca921eb9abf0a595a27b1ebca87cacfc7101da0"
+      },
+      "results": "baselines/preexec-reference/results.json",
+      "suite": "preexec"
+    }
+  ],
+  "created_at": "2026-12-25T09:00:00Z",
+  "eval_suites": [
+    {
+      "cases": "cases.jsonl",
+      "description": "pre-exec safety workflow eval: command + repo facts -> verdict label",
+      "id": "preexec",
+      "root": "suite",
+      "version": "1.0.0"
+    }
+  ],
+  "failure_datasets": [
+    {
+      "description": "discard-pair regressions and reference-baseline drift",
+      "id": "curated",
+      "records": "failures/curated/records.jsonl"
+    }
+  ],
+  "memory_snapshots": [
+    {
+      "description": "real records fetched from the live generalist store, 2026-12-25",
+      "format": "remnic-export-json/1",
+      "id": "remnic",
+      "root": "memory"
+    }
+  ],
+  "source_model": {
+    "id": "joshuaswarren/SelfForge-Toolkit",
+    "revision": "bec5011770bd1d7d4cb2a4422da9e0b1d3a7a211"
+  }
+}

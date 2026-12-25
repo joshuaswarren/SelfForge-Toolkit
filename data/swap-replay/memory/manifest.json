@@ -1,0 +1,22 @@
+{
+  "createdAt": "2026-12-25T09:00:00Z",
+  "files": [
+    {
+      "bytes": 313,
+      "path": "facts/2026-12-19/entity-1797670133581-aebb713b-c3fe-495b-808a-21ba92d11647.md",
+      "sha256": "c9ce6f48de033716f2ff6b60dd45bd5540a026ccfb950fbbf20b91f49db1f105"
+    },
+    {
+      "bytes": 121,
+      "path": "facts/2026-12-19/fact-1797691943455-be91ecdf-a9b8-4c25-bcf1-fc1b34aae2a9.md",
+      "sha256": "4c2c1ce099daee68b32cdec3337e5bc34117a83dba342dbcd1936c8027777b0f"
+    },
+    {
+      "bytes": 215,
+      "path": "facts/2026-12-25/fact-1798163746799-e252fff4-0604-40da-8a83-03a7b16612b5.md",
+      "sha256": "fc0a64704abab75600bbf05f5163e72ff3975d3d399682f7095a70b03874587f"
+    }
+  ],
+  "format": "openclaw-engram-export",
+  "schemaVersion": 1
+}

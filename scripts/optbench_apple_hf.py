@@ -156,7 +156,7 @@ def validate_public_jsonl(path: str | Path) -> dict[str, Any]:
                 issues.append(f"line {n}: invalid JSON ({exc.msg})")
                 continue
             if not isinstance(row, dict):
-                issues.append(f"line {n}: row is not a JSON object")
+                issues.append(f"line {n}: not a JSON object ({type(row).__name__})")
                 continue
             rows.append(row)
     except OSError as exc:
@@ -167,14 +167,15 @@ def validate_public_jsonl(path: str | Path) -> dict[str, Any]:
         for issue in validate_task_row(row):
             issues.append(f"row {n} ({row.get('task_id', '?')}): {issue}")
 
-    ids = [r.get("task_id") for r in rows]
+    ids = [r["task_id"] for r in rows if isinstance(r.get("task_id"), str)]
     if len(ids) != len(set(ids)):
         issues.append("duplicate task_id values in export")
 
     canonical = [t.to_public_row() for t in oa.load_tasks_apple()]
     canon_by_id = {r["task_id"]: r for r in canonical}
     for row in rows:
-        ref = canon_by_id.get(row.get("task_id"))
+        task_id = row.get("task_id")
+        ref = canon_by_id.get(task_id) if isinstance(task_id, str) else None
         if ref is None:
             continue  # already flagged by the schema checks
         if row != ref:

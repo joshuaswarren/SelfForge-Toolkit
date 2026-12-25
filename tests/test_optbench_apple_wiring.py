@@ -258,7 +258,7 @@ def test_hf_validator_flags_non_object_jsonl_rows(tmp_path):
                  + "\nnull\n[1]\n")
     check = hf.validate_public_jsonl(p)
     assert not check["ok"]
-    assert sum("row is not a JSON object" in i for i in check["issues"]) == 2
+    assert sum("not a JSON object" in i for i in check["issues"]) == 2
     clean = tmp_path / "good.jsonl"
     public_apple.export_public_jsonl(public_apple.load_tasks_apple(), clean)
     assert hf.validate_public_jsonl(clean)["issues"] == []

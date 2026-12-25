@@ -98,8 +98,18 @@ def discover_adapters(grid_dir: Path, adapter_glob: str = "*") -> list[dict[str,
     manifest_path = grid_dir / "sweep_manifest.json"
     adapters: list[dict[str, Any]] = []
     if manifest_path.is_file():
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        for entry in manifest:
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{manifest_path}: invalid JSON ({exc.msg})") from exc
+        if not isinstance(manifest, list):
+            raise ValueError(f"{manifest_path}: expected a list of adapter entries, "
+                             f"got {type(manifest).__name__}")
+        for n, entry in enumerate(manifest, 1):
+            if not isinstance(entry, dict) or not isinstance(entry.get("adapter_dir"), str) \
+                    or not entry["adapter_dir"]:
+                raise ValueError(f"{manifest_path}: entry {n} needs a non-empty string "
+                                 "'adapter_dir'")
             d = Path(entry["adapter_dir"])
             if not d.is_absolute():
                 d = grid_dir / d

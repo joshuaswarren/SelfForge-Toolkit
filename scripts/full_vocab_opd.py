@@ -693,19 +693,28 @@ def _online_softmax_stats_tiled_proj(
     softcap: float | None,
     temperature: float,
     work_dtype: torch.dtype,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """O(C * B) online softmax stats projecting W[v0:v1] per vocab tile."""
+    targets: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """O(C * B) softmax stats and optional target scores from the same tiles."""
     c = h_chunk.shape[0]
     vocab = weight.shape[0]
     device = h_chunk.device
     h_w = h_chunk if h_chunk.dtype == weight.dtype else h_chunk.to(weight.dtype)
     m = torch.empty((c,), dtype=work_dtype, device=device)
     s = torch.empty((c,), dtype=work_dtype, device=device)
+    target_u = torch.zeros_like(m) if targets is not None else None
     for v0 in range(0, vocab, vocab_tile_size):
         v1 = min(v0 + vocab_tile_size, vocab)
         b_tile = None if bias is None else bias[v0:v1]
         a_tile = _project_chunk(h_w, weight[v0:v1], b_tile)
         u = _apply_softcap_and_temp(a_tile.to(work_dtype), softcap, temperature)
+        if targets is not None:
+            # Use the projected score, not a separate dot product: low-precision
+            # products and a separately added bias can round differently.
+            local = targets - v0
+            inside = (local >= 0) & (local < v1 - v0)
+            col = local.clamp(0, v1 - v0 - 1).unsqueeze(-1)
+            target_u = torch.where(inside, u.gather(-1, col).squeeze(-1), target_u)
         tile_max = u.max(dim=-1).values
         if v0 == 0:
             m = tile_max
@@ -714,7 +723,7 @@ def _online_softmax_stats_tiled_proj(
             m_new = torch.maximum(m, tile_max)
             s = s * torch.exp(m - m_new) + torch.exp(u - m_new.unsqueeze(-1)).sum(dim=-1)
             m = m_new
-    return m, torch.log(s)
+    return m, torch.log(s), target_u
 
 
 class _BlockwiseOPDFunction(torch.autograd.Function):
@@ -772,14 +781,14 @@ class _BlockwiseOPDFunction(torch.autograd.Function):
                 h_t_c = teacher_hidden[i0:i1]
 
                 if tile_projection:
-                    m_s, lam_s = _online_softmax_stats_tiled_proj(
+                    m_s, lam_s, _ = _online_softmax_stats_tiled_proj(
                         h_s_c, student_weight, student_bias,
                         vocab_tile_size=vocab_tile_size,
                         softcap=student_softcap,
                         temperature=student_temperature,
                         work_dtype=work_dtype,
                     )
-                    m_t, lam_t = _online_softmax_stats_tiled_proj(
+                    m_t, lam_t, _ = _online_softmax_stats_tiled_proj(
                         h_t_c, teacher_weight, teacher_bias,
                         vocab_tile_size=vocab_tile_size,
                         softcap=teacher_softcap,
@@ -1295,19 +1304,14 @@ class _BlockwiseTargetLogpFunction(torch.autograd.Function):
                 tgt_c = targets[i0:i1]
 
                 if tile_projection:
-                    m, lam = _online_softmax_stats_tiled_proj(
+                    m, lam, u_tgt = _online_softmax_stats_tiled_proj(
                         h_c, weight, bias,
                         vocab_tile_size=vocab_tile_size,
                         softcap=softcap,
                         temperature=temperature,
                         work_dtype=work_dtype,
+                        targets=tgt_c,
                     )
-                    # Direct dot product with target rows only (O(C * d), zero [C, V]).
-                    w_tgt = weight.index_select(0, tgt_c)
-                    h_w = h_c if h_c.dtype == weight.dtype else h_c.to(weight.dtype)
-                    a_tgt = (h_w * w_tgt).sum(dim=-1).to(work_dtype)
-                    if bias is not None:
-                        a_tgt = a_tgt + bias.index_select(0, tgt_c).to(work_dtype)
                 else:
                     z_c = _project_chunk(h_c, weight, bias)
                     m, lam = _online_softmax_stats_from_logits(
@@ -1318,9 +1322,9 @@ class _BlockwiseTargetLogpFunction(torch.autograd.Function):
                         work_dtype=work_dtype,
                     )
                     a_tgt = z_c.gather(-1, tgt_c.unsqueeze(-1)).squeeze(-1).to(work_dtype)
+                    u_tgt = _apply_softcap_and_temp(a_tgt, softcap, temperature)
                     del z_c
 
-                u_tgt = _apply_softcap_and_temp(a_tgt, softcap, temperature)
                 logp_out[i0:i1] = (u_tgt - m) - lam
                 m_all[i0:i1] = m
                 lam_all[i0:i1] = lam
@@ -1474,9 +1478,12 @@ def blockwise_target_logp(
     if active_idx.numel() == 0:
         return (student_hidden[:1, :1, :1].sum() * 0.0).to(work_dtype).expand(bsz, seq_len - 1)
 
+    targets = tgt_shift.index_select(0, active_idx).long()
+    if ((targets < 0) | (targets >= student_weight.shape[0])).any():
+        raise ValueError("active labels must be token IDs in the student vocabulary")
     active_lp = _BlockwiseTargetLogpFunction.apply(
         h_shift.index_select(0, active_idx),
-        tgt_shift.index_select(0, active_idx).long(),
+        targets,
         student_weight,
         student_bias,
         config.token_chunk_size,

@@ -22,7 +22,9 @@ What the replay re-derives, per component kind:
 
 - frozen workflow evals — for every baseline, the suite directory must carry exactly one grader
   module at evals/<suite>/graders/<name>.py defining `grade(output, case) -> bool`; the grader is
-  code shipped by the pack and runs in this process. Every frozen result row must carry a string
+  code shipped by the pack and runs in this process, which only happens behind the explicit
+  `--run-graders` flag: without it the replay refuses, because importing a pack's Python runs
+  whatever the tar carries with the caller's rights. Every frozen result row must carry a string
   `output`; the grader's verdict on it, given the suite's case, must equal the frozen `passed`.
   A case without a recorded output, or a suite without exactly one grader, refuses the run.
 - failure datasets — every record re-digests to what the manifest froze; in-pack provenance
@@ -31,6 +33,11 @@ What the replay re-derives, per component kind:
   against the snapshot's own manifest, and every recall probe re-runs: a record is recalled when
   every token of the query is a substring of its path or content; the recalled paths must equal
   the probe's `expect`. A snapshot without probes is a vacuous pass, so it is refused.
+
+A swap model is bound into the receipt and is an input to no check: every swap re-derives the same
+frozen bytes, so their entries match by construction, and that is the claim — the replay pipeline
+does not branch on the base-model identity. Swapping onto the pack's own frozen source model is
+refused; that is not a swap.
 
 Probes: JSON Lines, one object per line, exactly {"id": ..., "snapshot": ..., "query": ...,
 "expect": [record paths]}. Required when the pack holds a Remnic snapshot. Opaque snapshots are not
@@ -123,8 +130,12 @@ def _grader_bytes(tree: dict[str, bytes], extra: dict[str, bytes], files: dict[s
     return path, raw
 
 
-def replay_evals(report: up.Report, tree: dict[str, bytes], extra: dict[str, bytes]) -> dict[str, Any]:
+def replay_evals(report: up.Report, tree: dict[str, bytes], extra: dict[str, bytes],
+                 run_graders: bool) -> dict[str, Any]:
     """Re-grade every frozen recorded output and compare with the frozen verdict, per baseline."""
+    if not run_graders:
+        raise SwapError("re-grading imports the grader modules the pack ships, which runs pack code "
+                        "with the caller's rights; pass --run-graders to allow it")
     baselines_out: dict[str, Any] = {}
     cases_total = matched_total = 0
     for entry in sorted(report.manifest["baselines"], key=lambda entry: entry["id"]):
@@ -275,14 +286,17 @@ def replay_memory(report: up.Report, tree: dict[str, bytes], probes: list[dict[s
 
 
 def replay_pack(pack: Path | str, swaps: list[str], probes_path: Path | str | None = None,
-                created_at: str | None = None) -> dict[str, Any]:
+                created_at: str | None = None, run_graders: bool = False) -> dict[str, Any]:
     """The replay receipt for the verified pack at `pack`, one entry per swap model."""
     report = up.verify_pack(pack)
+    if any(model == report.manifest["source_model"]["id"] for model in swaps):
+        raise SwapError(f"{report.manifest['source_model']['id']!r} is the pack's frozen source model; "
+                        "replaying onto it is not a swap")
     _, tree = up._read_pack(Path(pack))
     probes = parse_probes(Path(probes_path).read_bytes(), str(probes_path)) if probes_path else None
     listed = {entry["path"]: entry for entry in report.manifest["files"]}
-    extra = _pack_members(Path(pack), listed) if report.manifest["baselines"] else {}
-    evals = replay_evals(report, tree, extra) if report.manifest["baselines"] else {
+    extra = _pack_members(Path(pack), listed) if report.manifest["baselines"] and run_graders else {}
+    evals = replay_evals(report, tree, extra, run_graders) if report.manifest["baselines"] else {
         "baselines": 0, "cases": 0, "matched": 0, "parity": None, "detail": {}}
     failures = replay_failures(report, tree) if report.manifest["failure_datasets"] else {
         "datasets": 0, "records": 0, "passed": 0, "parity": None, "detail": {}}
@@ -319,6 +333,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="the base-model identity this replay runs as; repeat for several swaps")
     parser.add_argument("--probes", help="JSONL recall probes; required when the pack holds a Remnic snapshot")
     parser.add_argument("--created-at", help="UTC, as 2026-12-24T20:00:00Z; pins the receipt (default: now)")
+    parser.add_argument("--run-graders", action="store_true", dest="run_graders",
+                        help="import and run the grader modules the pack ships; they are pack code "
+                             "and run in this process with the caller's rights. Without this flag the "
+                             "replay refuses")
     arguments = parser.parse_args(argv)
     try:
         swaps = []
@@ -328,7 +346,7 @@ def main(argv: list[str] | None = None) -> int:
             if model in swaps:
                 raise SwapError(f"--swap {model!r} is given twice")
             swaps.append(model)
-        receipt = replay_pack(arguments.pack, swaps, arguments.probes, arguments.created_at)
+        receipt = replay_pack(arguments.pack, swaps, arguments.probes, arguments.created_at, arguments.run_graders)
     except up.PackError as error:
         print(f"REFUSED: {error}", file=sys.stderr)
         return EXIT_REFUSED

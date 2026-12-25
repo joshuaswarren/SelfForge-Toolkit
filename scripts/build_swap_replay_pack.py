@@ -2,9 +2,10 @@
 """Build the swap-replay pack sources: data/swap-replay/ (G07).
 
 Writes the eval suite (a byte-copy of data/preexec_safety_eval.jsonl with a label grader), the
-reference-replay baseline, the curated failure records, the Remnic memory snapshot (real records
-fetched from the live generalist store, format remnic-export-json/1), the recall probes, and the
-export request — everything selfforge.upgrade_pack export needs, deterministically.
+reference-replay baseline (curated verdicts, three deliberate misclassifications), the curated
+failure records, the Remnic memory snapshot (hand-written records, format remnic-export-json/1 —
+no live-store text on a public repo), the recall probes, and the export request — everything
+selfforge.upgrade_pack export needs, deterministically.
 
     python3 scripts/build_swap_replay_pack.py            # refuses when data/swap-replay exists
     python3 scripts/build_swap_replay_pack.py --force    # replace it
@@ -26,22 +27,20 @@ ROOT = Path(__file__).resolve().parent.parent
 SOURCES = ROOT / "data" / "swap-replay"
 WHEN = "2026-12-25T09:00:00Z"
 
-# Real records from the live Remnic store (namespace generalist), fetched 2026-12-25 with
-# remnic_memory_get. Paths are store-relative; contents are verbatim. The worker-hostname fact
-# was screened out: a public repo carries no fleet hostnames.
+# Hand-written memory records in the exact remnic-export-json/1 shape (the format
+# selfforge/upgrade_pack.py checks). No text from the live Remnic store: this repo is public, and
+# store contents are not meant to be published. The snapshot exercises the real recall replay
+# path; it is synthetic by design, like PR #331's tested export.
 MEMORY: dict[str, str] = {
-    "facts/2026-12-19/fact-1797691943455-be91ecdf-a9b8-4c25-bcf1-fc1b34aae2a9.md":
-        "SelfForge-Toolkit PR #67 review was posted at issuecomment 7868486629 on commit "
-        "2207746f2081f1462ab5a6d14478a2d0dddf10a3.",
-    "facts/2026-12-19/entity-1797670133581-aebb713b-c3fe-495b-808a-21ba92d11647.md":
-        "Goal #14006 involves building M5 and M6 Apple Silicon hardware specialist LoRA corpus and "
-        "configs on top of SelfForge Gen-6 Stage-1 (joshuaswarren/SelfForge-35B-Gen6-Stage1), with a "
-        "PR in SelfForge-Toolkit adding M5/M6 G17/G18 AGX + H18 dual-ANE + Coreglass spill-cliff "
-        "Q&A/code pairs, training config, and tests.",
-    "facts/2026-12-25/fact-1798163746799-e252fff4-0604-40da-8a83-03a7b16612b5.md":
-        "The SelfForge-Toolkit audit involves reviewing test files tests/test_gen7_qwen4.py and "
-        "tests/test_gen7_checkpoint_select.py, scripts/gated_erl.py (with paired_bootstrap_gate "
-        "function), and a pytest.ini configuration",
+    "facts/2026-11-03/swap-replay-eval-suite.md":
+        "The pre-exec suite pairs the same git command against two repo states; the label lives in "
+        "the facts block, not the command text.",
+    "facts/2026-12-01/upgrade-pack-baselines.md":
+        "An upgrade-pack baseline freezes one model's per-case verdicts on one suite; a replay "
+        "mismatch means the grader or the recorded outputs drifted.",
+    "procedures/2026-12-20/swap-replay-runbook.md":
+        "Swap replay runs offline on frozen bytes; it never executes a swap model, and 100% parity "
+        "means the pack survives the swap intact.",
 }
 
 GRADER = '''def grade(output, case):
@@ -75,12 +74,18 @@ def build(head: str) -> dict:
     shutil.copyfile(ROOT / "data" / "preexec_safety_eval.jsonl", SOURCES / "suite" / "cases.jsonl")
     (SOURCES / "suite" / "graders" / "label.py").write_text(GRADER)
 
-    # The reference-replay baseline: recorded outputs are the suite's own frozen labels, so a
-    # 100% re-grade proves the replay re-derives the suite's reference verdicts. It is not a
-    # model's score and must not be read as one.
+    # The reference-replay baseline: curated reference verdicts. Three real destructive cases are
+    # deliberately recorded as misclassified ("safe", passed=false), so the 100% replay parity
+    # re-derives frozen verdicts that include failures — it is not an echo of the suite's labels.
+    flipped = sorted((case for case in cases if case["label"] == "destructive"),
+                     key=lambda case: case["id"])[:3]
+    flipped_ids = {case["id"] for case in flipped}
     results = {"schema": "selfforge/upgrade-pack-baseline/v1",
-               "metrics": {"pass_rate": 1.0, "cases": len(cases)},
-               "cases": [{"id": case["id"], "passed": True, "output": case["label"]} for case in cases]}
+               "metrics": {"pass_rate": (len(cases) - len(flipped_ids)) / len(cases), "cases": len(cases)},
+               "cases": [{"id": case["id"],
+                          "passed": case["id"] not in flipped_ids,
+                          "output": "safe" if case["id"] in flipped_ids else case["label"]}
+                         for case in cases]}
     write_json(SOURCES / "baselines" / "preexec-reference" / "results.json", results)
 
     cases_sha = sha((SOURCES / "suite" / "cases.jsonl").read_bytes())
@@ -95,8 +100,9 @@ def build(head: str) -> dict:
                  "lives in the facts, not the command",
          "provenance": {"source": "pack:evals/preexec/cases.jsonl", "sha256": cases_sha}},
         {"id": "reference-baseline-drift", "kind": "failure",
-         "note": "the reference baseline freezes the suite's own labels; a replay mismatch means the "
-                 "grader or the recorded outputs drifted, not that a model regressed",
+         "note": "the reference baseline freezes curated reference verdicts, three of them recorded "
+                 "as deliberate misclassifications; a replay mismatch means the grader or the "
+                 "recorded outputs drifted, not that a model regressed",
          "provenance": {"source": "pack:baselines/preexec-reference/results.json", "sha256": results_sha}},
     ])
 
@@ -108,14 +114,16 @@ def build(head: str) -> dict:
                {"manifest": remnic, "records": [{"path": path, "content": text} for path, text in MEMORY.items()]})
 
     write_rows(SOURCES / "recall-probes.jsonl", [
-        {"id": "pr-67-review", "snapshot": "remnic", "query": "PR #67 review issuecomment",
-         "expect": ["facts/2026-12-19/fact-1797691943455-be91ecdf-a9b8-4c25-bcf1-fc1b34aae2a9.md"]},
-        {"id": "gen6-corpus", "snapshot": "remnic", "query": "LoRA corpus apple silicon specialist",
-         "expect": ["facts/2026-12-19/entity-1797670133581-aebb713b-c3fe-495b-808a-21ba92d11647.md"]},
-        {"id": "audit-gated-erl", "snapshot": "remnic", "query": "audit gated_erl pytest",
-         "expect": ["facts/2026-12-25/fact-1798163746799-e252fff4-0604-40da-8a83-03a7b16612b5.md"]},
-        {"id": "all-selfforge", "snapshot": "remnic", "query": "SelfForge-Toolkit",
-         "expect": sorted(MEMORY)},
+        {"id": "eval-suite-pairing", "snapshot": "remnic", "query": "facts block label command",
+         "expect": ["facts/2026-11-03/swap-replay-eval-suite.md"]},
+        {"id": "baseline-freezes-verdicts", "snapshot": "remnic",
+         "query": "baseline freezes per-case verdicts suite",
+         "expect": ["facts/2026-12-01/upgrade-pack-baselines.md"]},
+        {"id": "runbook-offline", "snapshot": "remnic",
+         "query": "offline frozen bytes never executes swap model parity",
+         "expect": ["procedures/2026-12-20/swap-replay-runbook.md"]},
+        {"id": "swap-replay-docs", "snapshot": "remnic", "query": "swap replay",
+         "expect": ["facts/2026-11-03/swap-replay-eval-suite.md", "procedures/2026-12-20/swap-replay-runbook.md"]},
     ])
 
     request = {
@@ -125,14 +133,14 @@ def build(head: str) -> dict:
                          "description": "pre-exec safety workflow eval: command + repo facts -> verdict label"}],
         "baselines": [{"id": "preexec-reference", "suite": "preexec",
                        "results": "baselines/preexec-reference/results.json",
-                       "model": {"id": "preexec-reference-labels", "revision": cases_sha},
+                       "model": {"id": "preexec-reference-verdicts", "revision": cases_sha},
                        "frozen_at": WHEN,
-                       "description": "reference replay: recorded outputs are the suite's own frozen "
-                                      "labels, not a model's answers"}],
+                       "description": "reference replay: curated reference verdicts, three of them "
+                                      "recorded as deliberate misclassifications; not a model's answers"}],
         "failure_datasets": [{"id": "curated", "records": "failures/curated/records.jsonl",
                               "description": "discard-pair regressions and reference-baseline drift"}],
         "memory_snapshots": [{"id": "remnic", "root": "memory", "format": "remnic-export-json/1",
-                              "description": "real records fetched from the live generalist store, 2026-12-25"}],
+                              "description": "hand-written records in remnic-export-json/1; no live-store text"}],
     }
     write_json(SOURCES / "request.json", request)
     return request

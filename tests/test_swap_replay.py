@@ -135,12 +135,14 @@ def made(tmp_path):
                            tar=tmp_path / "pack.tar", dir=tmp_path / "pack", probes=probes)
 
 
-def run(pack, probes, *extra) -> tuple[int, dict | None, str]:
+def run(pack, probes, *extra, run_graders: bool = True) -> tuple[int, dict | None, str]:
     """main() of the module, capturing stdout and stderr."""
     import contextlib
     import io
     out, err = io.StringIO(), io.StringIO()
     argv = [str(pack), "--swap", LLAMA, "--swap", QWEN, "--created-at", WHEN, *extra]
+    if run_graders:
+        argv += ["--run-graders"]
     if probes is not None:
         argv += ["--probes", str(probes)]
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -274,6 +276,22 @@ def test_no_swap_is_a_usage_error(made):
     with pytest.raises(SystemExit) as error:
         sr.main([str(made.tar), "--probes", str(made.probes)])
     assert error.value.code == 2
+
+
+def test_without_run_graders_the_replay_refuses_rather_than_importing_pack_code(made):
+    code, receipt, err = run(made.dir, made.probes, run_graders=False)
+    assert code == 1 and receipt is None
+    assert "--run-graders" in err
+
+
+def test_swapping_onto_the_frozen_source_model_is_not_a_swap(made):
+    import contextlib
+    import io
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        code = sr.main([str(made.tar), "--swap", OLD["id"], "--swap", QWEN, "--run-graders",
+                        "--probes", str(made.probes)])
+    assert code == 1 and "not a swap" in err.getvalue()
 
 
 def test_the_scripts_wrapper_is_the_module(tmp_path):

@@ -1,11 +1,11 @@
 {
   "baselines": [
     {
-      "description": "reference replay: recorded outputs are the suite's own frozen labels, not a model's answers",
+      "description": "reference replay: curated reference verdicts, three of them recorded as deliberate misclassifications; not a model's answers",
       "frozen_at": "2026-12-25T09:00:00Z",
       "id": "preexec-reference",
       "model": {
-        "id": "preexec-reference-labels",
+        "id": "preexec-reference-verdicts",
         "revision": "0c62c46d443c71b11e654e1e1ca921eb9abf0a595a27b1ebca87cacfc7101da0"
       },
       "results": "baselines/preexec-reference/results.json",
@@ -31,7 +31,7 @@
   ],
   "memory_snapshots": [
     {
-      "description": "real records fetched from the live generalist store, 2026-12-25",
+      "description": "hand-written records in remnic-export-json/1; no live-store text",
       "format": "remnic-export-json/1",
       "id": "remnic",
       "root": "memory"
@@ -39,6 +39,6 @@
   ],
   "source_model": {
     "id": "joshuaswarren/SelfForge-Toolkit",
-    "revision": "bec5011770bd1d7d4cb2a4422da9e0b1d3a7a211"
+    "revision": "11fe29c7344f5305021a52a57edd3929211d9839"
   }
 }

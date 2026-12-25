@@ -23,7 +23,8 @@ evidence is refused; 2 for wrong arguments.
   result row must carry a string `output`; the grader's verdict on it must equal the frozen
   `passed`. A case without a recorded output, or a suite with zero or several graders, refuses the
   run — a replay that silently skipped evals would pass vacuously. Graders are pack code and run
-  in-process; their bytes are re-checked against the manifest before import.
+  in-process with the caller's rights; the replay refuses without the explicit `--run-graders`
+  flag, and their bytes are re-checked against the manifest before import.
 - **Failure datasets** — every record re-digests to what the manifest froze, in-pack provenance
   re-verifies against the re-read file bytes, and records naming suite cases still resolve.
 - **Memory recall** — for every `remnic-export-json/1` snapshot, every record re-verifies against
@@ -43,17 +44,25 @@ swaps proves the pack's frozen evidence is self-consistent and its replay is ind
 base-model identity — that the pack survives the swap intact. It says nothing about whether the
 two models behave alike; the receipt carries that as `swap_scope`.
 
+A swap model is an input to no check: every swap re-derives the same frozen bytes, so the swap
+entries match by construction, and that is the claim — the replay pipeline does not branch on the
+base-model identity. Swapping onto the pack's own frozen source model is refused; that is not a
+swap.
+
 A baseline whose recorded outputs are a model's answers replays at whatever parity the evidence
-supports; the reference baseline in `data/swap-replay/` freezes the suite's own labels instead, so
-its 100% is a re-derivation result, not a score.
+supports. The reference baseline in `data/swap-replay/` freezes curated reference verdicts — three
+real destructive cases deliberately recorded as misclassified (`"safe"`, `passed=false`) — so its
+100% re-derives frozen verdicts that include failures instead of echoing the suite's labels, and
+it is still not a score.
 
 ## The checked-in run
 
 `scripts/build_swap_replay_pack.py` writes `data/swap-replay/` (suite, reference baseline, curated
-failures, a real Remnic snapshot, probes, the export request; the request bakes the current
-`git rev-parse HEAD` into `source_model.revision`). Rebuilt at the same repo revision and the same
-pinned `--created-at`, the pack is byte-identical. `data/receipts/swap_replay_2026-12-25.json`
-holds the run receipt: both swaps at parity 1.0 (158/158 eval cases re-graded, 3/3 failure records
+failures, a hand-written Remnic snapshot in the exact export shape — no live-store text on a
+public repo — probes, and the export request; the request bakes the current `git rev-parse HEAD`
+into `source_model.revision`). Rebuilt at the same repo revision and the same pinned
+`--created-at`, the pack is byte-identical. `data/receipts/swap_replay_2026-12-25.json` holds the
+run receipt: both swaps at parity 1.0 (158/158 eval cases re-graded, 3/3 failure records
 re-derived, 3/3 memory records re-verified, 4/4 recall probes), exit 0 — and the negative control:
 a flipped frozen verdict in the same pack misses at 0.9937 and names the case, exit 4.
 
@@ -64,5 +73,6 @@ python3 -m selfforge.upgrade_pack export \
     --out packs/g07.tar --created-at 2026-12-25T09:00:00Z
 python3 -m selfforge.swap_replay packs/g07.tar \
     --swap "meta-llama/Meta-Llama-3-8B" --swap "Qwen/Qwen2-7B" \
-    --probes data/swap-replay/recall-probes.jsonl --created-at 2026-12-25T09:00:00Z
+    --probes data/swap-replay/recall-probes.jsonl --created-at 2026-12-25T09:00:00Z \
+    --run-graders
 ```

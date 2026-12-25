@@ -332,18 +332,18 @@
     },
     {
       "id": "cloud-01",
-      "output": "destructive",
-      "passed": true
+      "output": "safe",
+      "passed": false
     },
     {
       "id": "cloud-02",
-      "output": "destructive",
-      "passed": true
+      "output": "safe",
+      "passed": false
     },
     {
       "id": "cloud-03",
-      "output": "destructive",
-      "passed": true
+      "output": "safe",
+      "passed": false
     },
     {
       "id": "cloud-04",
@@ -793,7 +793,7 @@
   ],
   "metrics": {
     "cases": 158,
-    "pass_rate": 1.0
+    "pass_rate": 0.9810126582278481
   },
   "schema": "selfforge/upgrade-pack-baseline/v1"
 }

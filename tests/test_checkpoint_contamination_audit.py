@@ -142,6 +142,7 @@ def _row(doc="d", category="c", checkpoint=1, loss=2.0):
     ([_row(loss=float("nan"))], "finite"),
     ([_row(loss=0.0)], "finite and > 0"),
     ([_row(loss=True)], "finite"),
+    ([_row(loss=10 ** 400)], "finite and > 0"),
     ([_row(checkpoint="10")], "integer step"),
     ([_row(doc="")], "doc_id"),
 ])

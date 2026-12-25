@@ -27,10 +27,28 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Sequence
+from functools import wraps
+from pathlib import Path
 from typing import Iterable
 
 import numpy as np
-import torch
+
+try:
+    import torch
+except ModuleNotFoundError as exc:
+    if exc.name != "torch":
+        raise
+    torch = None
+
+
+def _torch_no_grad(func):
+    if torch is not None:
+        return torch.no_grad()(func)
+
+    @wraps(func)
+    def unavailable(*args, **kwargs):
+        raise RuntimeError(f"{func.__name__} requires PyTorch")
+    return unavailable
 
 # --- SelfForge layer-scope guard --------------------------------------------------------
 
@@ -157,22 +175,22 @@ class BenignHessianAccumulator:
         self.H = torch.zeros((self.in_features, self.in_features), dtype=torch.float64, device=self.device)
         self.n_tokens = 0
 
-    @torch.no_grad()
+    @_torch_no_grad
     def update(self, x: torch.Tensor) -> None:
         """Accumulate a batch of activations x of shape [..., in_features]."""
         x2d = x.reshape(-1, self.in_features).float()
         self.H.add_((x2d.T @ x2d).double())
         self.n_tokens += int(x2d.shape[0])
 
-    @torch.no_grad()
-    def finalize(self, out_dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    @_torch_no_grad
+    def finalize(self, out_dtype: torch.dtype | None = None) -> torch.Tensor:
         if self.n_tokens <= 0:
             raise RuntimeError("BenignHessianAccumulator finalized with 0 tokens")
         H_norm = self.H / float(self.n_tokens)
         H_sym = 0.5 * (H_norm + H_norm.T)
         if not torch.isfinite(H_sym).all():
             raise RuntimeError("Non-finite values in finalized benign Hessian")
-        return H_sym.to(dtype=out_dtype)
+        return H_sym.to(dtype=torch.float32 if out_dtype is None else out_dtype)
 
 
 def solve_damped_cholesky(H_f64: torch.Tensor, rho: float = 10.0) -> torch.Tensor:
@@ -191,7 +209,22 @@ def solve_damped_cholesky(H_f64: torch.Tensor, rho: float = 10.0) -> torch.Tenso
     raise RuntimeError(f"FP64 Cholesky failed for shape={tuple(H_f64.shape)}, rho={rho}")
 
 
-@torch.no_grad()
+def _torch_curvature_factors(W, Q, H, rho):
+    """Unscaled factors for the dense update; the bake also accepts diagonal H."""
+    U = W.T @ Q
+    if H.ndim == 1:
+        damp = max(float(rho) * float(H.mean().item()), 1e-8)
+        Z = U / (H + damp)[:, None]
+    else:
+        Z = torch.cholesky_solve(U, solve_damped_cholesky(H, rho=rho))
+
+    # Minimum benign-curvature update with <dU, U> = -alpha * U^T U.
+    UtU, UtZ = U.T @ U, U.T @ Z
+    M = torch.linalg.solve(UtZ.T, UtU.T).T
+    return U, M @ Z.T
+
+
+@_torch_no_grad
 def apply_curvature_dwm_matrix(
     W_src: torch.Tensor,
     Q_np: np.ndarray,
@@ -226,15 +259,7 @@ def apply_curvature_dwm_matrix(
     H = 0.5 * (H + H.T)
 
     wfro = float(torch.linalg.norm(W).item())
-    U = W.T @ Q  # [d_in, r]
-    L = solve_damped_cholesky(H, rho=rho)
-    Z = torch.cholesky_solve(U, L)  # [d_in, r]
-
-    # Closed-form minimum benign-curvature update matching <dU, U> = -alpha * U^T U
-    UtU = U.T @ U  # [r, r]
-    UtZ = U.T @ Z  # [r, r]
-    M = torch.linalg.solve(UtZ.T, UtU.T).T  # UtU @ inv(UtZ)
-    F_unit = M @ Z.T  # [r, d_in]
+    U, F_unit = _torch_curvature_factors(W, Q, H, rho)
     dW_unit = Q @ F_unit  # [d_out, d_in]
 
     uncap_pct = float(alpha * torch.linalg.norm(dW_unit).item() / max(wfro, 1e-12) * 100.0)
@@ -381,3 +406,37 @@ def routed_diagonal_curvature_update(
         n_tokens=n_tokens, empirical_weight=shrink, lambda_used=damp,
         alpha_eff=effective, rel_fro=float(np.linalg.norm(out - w)) / wfro, capped=capped,
     )
+
+
+def abliterate_checkpoint(
+    base_model: str | Path,
+    output: str | Path,
+    *,
+    alpha: float = 2.0,
+    rho: float = 10.0,
+    cap_pct: float = 7.0,
+    norm_restore: str = "none",
+    layer_window: tuple[int, int] | None = None,
+    backend: str = "auto",
+    directions_json: str | Path | None = None,
+    hessian_json: str | Path | None = None,
+) -> dict:
+    """Bake selected checkpoint matrices and publish an output directory atomically.
+
+    Calibrations are keyed by full tensor name. Directions are a vector or
+    column basis, and Hessians are a diagonal vector or dense matrix. If
+    omitted, look for ``directions.json`` and ``hessian.json`` next to the
+    weights. Both are required for a nonzero alpha.
+    """
+    if __package__:
+        from .dwm_checkpoint import bake_checkpoint
+    else:
+        from dwm_checkpoint import bake_checkpoint
+    return bake_checkpoint(
+        base_model, output, alpha=alpha, rho=rho, cap_pct=cap_pct,
+        norm_restore=norm_restore, layer_window=layer_window, backend=backend,
+        directions_json=directions_json, hessian_json=hessian_json,
+    )
+
+
+run_curvature_dwm = abliterate_checkpoint

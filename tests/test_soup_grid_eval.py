@@ -403,6 +403,14 @@ def test_tokens_per_solved_unifies_receipt_shapes(tmp_path):
         {"total_tokens_to_solve": {"total_tokens": 1500, "solved": 0}}) is None
 
 
+def test_pos_finite_treats_a_whole_number_past_the_float_range_as_absent():
+    huge = 10 ** 400
+    assert sge._pos_finite(huge) is None
+    assert sge.tco_multiplier({"tok_per_s": huge, "cost_per_h": 4.0},
+                              {"tok_per_s": 90.0, "cost_per_h": 4.0}) is None
+    assert sge._pos_finite(120.0) == 120.0
+
+
 def test_main_end_to_end(tmp_path, capsys):
     cand = {
         "ties": {"optbench": {"optbench_v4": 12}, "canary": {"coding_canary": 41},

@@ -120,18 +120,27 @@ def beats_all(candidate: BpbByDomain, references: Mapping[str, BpbByDomain],
             if isinstance(v, bool) or not isinstance(v, (int, float)):
                 raise ValueError(
                     f"{owner} BPB for {d!r} must be a number, got {v!r}")
-    margins: dict[str, dict[str, float]] = {}
+    def _num(v):
+        # a whole number past the float range overflows float(); treat it as
+        # signed infinity so the pair lands in the nonfinite report as the
+        # docstring promises, instead of crashing the check
+        try:
+            return float(v)
+        except OverflowError:
+            return math.inf if v > 0 else -math.inf
+
+    margins: dict[str, dict[str, float]] = {name: {} for name in references}
     failing: list[tuple[str, str]] = []
     nonfinite: list[tuple[str, str]] = []
     for d in domains:
-        if not math.isfinite(candidate[d]):
+        cand = _num(candidate[d])
+        if not math.isfinite(cand):
             nonfinite.append(("candidate", d))
-    for name, ref in references.items():
-        margins[name] = {}
-        for d in domains:
-            if not math.isfinite(ref[d]):
+        for name, ref in references.items():
+            rv = _num(ref[d])
+            if not math.isfinite(rv):
                 nonfinite.append((name, d))
-            margin = ref[d] - candidate[d]
+            margin = rv - cand
             margins[name][d] = margin
             if not (math.isfinite(margin) and margin > min_margin):
                 failing.append((name, d))

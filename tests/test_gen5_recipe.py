@@ -12,6 +12,7 @@ import pytest
 import torch
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
+import delight  # noqa: E402
 import fineenvs  # noqa: E402
 import gen5_recipe as gr  # noqa: E402
 import sid1_rlvr_guards as sid1  # noqa: E402
@@ -208,6 +209,45 @@ def test_tito_strict_refuses_labels_that_are_already_shifted():
     with pytest.raises(sid1.TitoIntegrityError, match="labels disagree"):
         gr.rl_step(_train_task(), _sampled_group(_train_task(), shifted),
                    gr.RecipeConfig(tito_strict=True, opd_weight=0.0))
+
+
+def _masked_group(task, n_prompt, n_pad=0):
+    """A right and a wrong rollout. The logits that sampled GEN_IDS are the same for every
+    prompt length and padding; only the number of masked positions around them changes."""
+    g = torch.Generator().manual_seed(0)
+    labels = torch.tensor([-100] * n_prompt + GEN_IDS + [-100] * n_pad)
+    first = n_prompt - 1  # the logits here sampled GEN_IDS[0]
+    rollouts = []
+    for response in (task["verifier"].get("answer", "x"), "definitely wrong"):
+        logits = torch.zeros(len(labels), 24)
+        logits[first:first + len(GEN_IDS)] = torch.randn(len(GEN_IDS), 24, generator=g)
+        rollouts.append(gr.PolicyRollout(
+            harness="h", response=response, logits=logits, labels=labels,
+            train_logits=logits.clone().requires_grad_()))
+    return rollouts
+
+
+@pytest.mark.parametrize("n_prompt, n_pad", [(1, 0), (3, 0), (300, 0), (1, 200)])
+def test_pg_loss_averages_logp_over_the_sampled_tokens_only(n_prompt, n_pad):
+    """Same average as delight.per_example_logp, which divides by the labeled tokens. With
+    n_prompt=1 and no padding nothing masked is scored, so any average gives this value."""
+    rollouts = _masked_group(_train_task(), n_prompt, n_pad)
+    rec = gr.rl_step(_train_task(), rollouts, gr.RecipeConfig(opd_weight=0.0))
+    assert rec["ok"] is True and rec["rewards"] == [1.0, 0.0]
+    logp = torch.cat([delight.per_example_logp(r.logits[None], r.labels[None]) for r in rollouts])
+    adv, _ = delight.group_advantages(torch.tensor(rec["rewards"]))
+    assert rec["loss"].item() == pytest.approx(delight.dg_pg_loss(logp, adv).item(), rel=1e-5)
+
+
+def test_pg_update_does_not_depend_on_the_prompt_length():
+    grads = []
+    for n_prompt in (3, 300):
+        rollouts = _masked_group(_train_task(), n_prompt)
+        gr.rl_step(_train_task(), rollouts, gr.RecipeConfig(opd_weight=0.0))["loss"].backward()
+        sampled = slice(n_prompt - 1, n_prompt - 1 + len(GEN_IDS))
+        grads.append(torch.stack([r.train_logits.grad[sampled] for r in rollouts]))
+    assert grads[0].abs().max() > 0.01
+    torch.testing.assert_close(grads[1], grads[0])
 
 
 def test_rl_step_sid1_tito_strict_and_dr_grpo_watchdog():

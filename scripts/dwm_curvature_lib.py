@@ -119,9 +119,16 @@ def safe_dinv_dir(
     sig = float(np.std(v))
     if winsor_sigma > 0 and sig > 0:
         v = np.clip(v, -winsor_sigma * sig, winsor_sigma * sig)
+    keep = float(np.linalg.norm(v))
     for _ in range(2):
         v = v - Q_prot @ (Q_prot.T @ v)
-    return v / np.linalg.norm(v)
+    n = float(np.linalg.norm(v))
+    # A zero residual has no direction, a dead D channel leaves NaN/inf in v, and a
+    # residual inside the protected span projects to nothing. Normalizing any of
+    # those returns NaN or a noise unit vector — refuse instead of emitting either.
+    if not np.isfinite(n) or n <= 1e-8 * keep:
+        raise ValueError("safe_dinv_dir received a degenerate residual direction")
+    return v / n
 
 
 def orth_basis(vecs: Iterable[np.ndarray], Q_prot: np.ndarray) -> np.ndarray:

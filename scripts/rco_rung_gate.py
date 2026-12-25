@@ -143,6 +143,14 @@ def _dig(obj: dict, dotted: str):
     return cur
 
 
+def _finite(v) -> bool:
+    # a JSON integer too large for a float raises OverflowError, not ValueError
+    try:
+        return math.isfinite(v)
+    except OverflowError:
+        return False
+
+
 def check_evals(evals: list[tuple[str, dict]], metric: str,
                 tolerance: float) -> dict:
     """The named metric must be non-decreasing across rungs ordered by
@@ -152,7 +160,7 @@ def check_evals(evals: list[tuple[str, dict]], metric: str,
         score = _dig(blob, metric)
         try:
             score = float(score)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             raise SystemExit(f"{name}: metric {metric!r} is not a number: {score!r}")
         # NaN/inf can never violate x < y - tolerance, so one would pass the
         # gate unchecked; refuse instead of passing on a score that says nothing.
@@ -164,7 +172,7 @@ def check_evals(evals: list[tuple[str, dict]], metric: str,
         # A rung with no bpw used to sort as 0 (the lowest), silently
         # reordering the comparison; every file needs a finite bpw, or none.
         if not all(isinstance(r["bpw"], (int, float)) and not isinstance(r["bpw"], bool)
-                   and math.isfinite(r["bpw"]) for r in rows):
+                   and _finite(r["bpw"]) for r in rows):
             raise SystemExit("rungs order by bpw: every eval needs a finite 'bpw', or none")
         rows.sort(key=lambda r: r["bpw"])
     violations = []

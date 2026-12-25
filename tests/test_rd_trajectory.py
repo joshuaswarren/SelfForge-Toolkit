@@ -415,6 +415,42 @@ def test_a_row_that_did_not_record_the_whole_loop_gets_no_trajectory(tmp_path):
     assert manifest["trajectories"]["emitted"] == 2
 
 
+@pytest.mark.parametrize("trajectory_enabled", [False, True])
+@pytest.mark.parametrize(("baseline", "candidate", "trace_claim", "min_speedup", "stages"), [
+    (0.010, 0.012, 1.35, 1.02, False),  # measured regression with stale winning scalar
+    (0.010, 0.010, 1.35, 1.0, False),  # equal medians are never an improvement
+    (0.0101, 0.010, 1.02, 1.02, False),  # gain below the floor despite the scalar
+    (0.0102, 0.010, 1.02, 1.02, True),  # exact decimal boundary, inclusive
+    (0.012, 0.010, 1.2, 1.02, True),
+])
+def test_win_staging_requires_the_same_measured_gain_as_the_trajectory(
+    tmp_path, trajectory_enabled, baseline, candidate, trace_claim, min_speedup, stages
+):
+    traces = tmp_path / "traces.jsonl"
+    traces.write_text(json.dumps(harvested(
+        baseline_median_ms=baseline, cand_median_ms=candidate, speedup_vs_prod=trace_claim,
+    )) + "\n")
+    out = tmp_path / "staged"
+    trajectory_out = tmp_path / "trajectories.jsonl" if trajectory_enabled else None
+
+    manifest = stager.stage_wins([traces], out, min_speedup=min_speedup, trajectory_out=trajectory_out)
+
+    assert manifest["counts"]["staged"] == int(stages)
+    if stages:
+        assert len(manifest["files"]) == 2
+        assert all((out / name).is_file() for name in manifest["files"])
+    else:
+        [skip] = manifest["skipped"]
+        assert skip["grade"]["grade"] == "win"
+        assert skip["reason"] == "matched_abba_does_not_clear_speedup_floor"
+        assert manifest["files"] == []
+        assert not (out / "patches").exists() and not (out / "receipts").exists()
+    if trajectory_out is not None:
+        assert [row["decision"]["verdict"] for row in rd.load(trajectory_out)] == (["keep"] if stages else [])
+        if not stages:
+            assert manifest["trajectories"]["skipped"][0]["reason"] == "decision_revert_but_grade=win"
+
+
 def test_the_stager_is_unchanged_without_the_flag_and_repeatable_with_it(tmp_path, capsys):
     traces = tmp_path / "traces.jsonl"
     traces.write_text(json.dumps(harvested(coreglass_profile=repr(PROFILE))) + "\n")

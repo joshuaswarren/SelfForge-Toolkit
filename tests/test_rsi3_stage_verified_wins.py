@@ -124,6 +124,19 @@ def test_missing_matched_medians_never_gets_fabricated(tmp_path):
     assert manifest["skipped"][0]["reason"] == "missing_matched_abba_medians"
 
 
+def test_nonfinite_medians_are_not_evidence_and_do_not_pin_a_previous_win(tmp_path):
+    traces = _write_jsonl(tmp_path / "t.jsonl", [vk_win_row()])
+    out = tmp_path / "staged"
+    first = stg.stage_wins([traces], out)
+    assert first["counts"]["staged"] == 1
+
+    _write_jsonl(traces, [vk_win_row(baseline_median_ms=float("inf"))])
+    second = stg.stage_wins([traces], out)
+    assert second["counts"] == {"staged": 0, "skipped": 1, "pruned": 2}
+    assert second["skipped"][0]["reason"] == "missing_matched_abba_medians"
+    assert not any((out / rel).exists() for rel in first["files"])
+
+
 def test_one_sided_source_stages_receipt_without_a_patch(tmp_path):
     row = vk_win_row()
     del row["baseline_code"]

@@ -472,6 +472,127 @@ def test_the_stager_is_unchanged_without_the_flag_and_repeatable_with_it(tmp_pat
     assert out.read_bytes() == b""  # a stale trajectory does not outlive its row
 
 
+# ---- RSI-3: the loop-context journal ------------------------------------------------
+
+
+def journal_file(path, entries):
+    path.write_text("".join(json.dumps(entry) + "\n" for entry in entries))
+    return path
+
+
+def test_the_loop_context_journal_closes_the_remaining_verified_wins(tmp_path):
+    """225 turns the rows close on their own, plus 75 whose loop fields live only in the journal."""
+    closed = [harvested(trace_id=f"closed-{n:03d}") for n in range(225)]
+    remaining = [harvested(trace_id=f"win-{n:03d}", hypothesis=MISSING, commit_sha=MISSING,
+                           coreglass_profile=MISSING, host=MISSING) for n in range(75)]
+    journal = journal_file(tmp_path / "loop-context.jsonl", [
+        {"trace_id": f"win-{n:03d}", "hypothesis": f"Win {n} hypothesis",
+         "commit_sha": SHA, "coreglass_profile": PROFILE, "hardware_id": "bench-host-1"}
+        for n in range(75)])
+
+    manifest, rows = stage(tmp_path, closed + remaining, loop_context=journal)
+
+    assert manifest["counts"]["staged"] == 300
+    assert manifest["trajectories"]["emitted"] == 300
+    assert manifest["trajectories"]["loop_context"] == {
+        "path": str(journal), "entries": 75,
+        "sha256": hashlib.sha256(journal.read_text().encode()).hexdigest(),
+    }
+    assert manifest["trajectories"]["skipped"] == []
+    assert len(rows) == 300
+    assert sum(1 for row in rows if row["trajectory_id"].startswith("rsi3:win-")) == 75
+    win = next(row for row in rows if row["trajectory_id"] == "rsi3:win-000")
+    assert (win["loop"], win["hypothesis"]["text"], win["commit_sha"], win["hardware_id"]) == \
+        ("rsi3", "Win 0 hypothesis", SHA, "bench-host-1")
+    assert win["coreglass_profile"] == PROFILE
+    assert win["decision"] == {"verdict": "keep", "min_speedup": 1.02, "dead_end": None}
+    # the validation gate passes on every one of the 300 rows
+    assert rd.main(["validate", manifest["trajectories"]["path"]]) == 0
+
+
+def test_the_journal_fills_only_what_the_row_lacks(tmp_path):
+    journal = journal_file(tmp_path / "loop-context.jsonl", [
+        {"trace_id": "aaa111bbb222", "hypothesis": "Journal hypothesis", "commit_sha": "f" * 40}])
+
+    manifest, rows = stage(tmp_path, [harvested()], loop_context=journal)
+
+    assert manifest["trajectories"]["emitted"] == 1
+    # the row's own loop fields win; the journal never overrides them
+    assert rows[0]["hypothesis"]["text"] == "Sum the row with one subgroup add"
+    assert rows[0]["commit_sha"] == SHA
+
+
+def test_the_journal_cannot_complete_a_row_it_only_half_knows(tmp_path):
+    journal = journal_file(tmp_path / "loop-context.jsonl", [
+        {"trace_id": "a", "hypothesis": "Half a journal"},
+        {"trace_id": "b", "commit_sha": SHA},
+        {"trace_id": "c", "hypothesis": "Journal", "commit_sha": SHA,
+         "coreglass_profile": PROFILE, "hardware_id": "gpu-journal-9"},
+        {"trace_id": "d", "hypothesis": "Journal", "commit_sha": SHA,
+         "coreglass_profile": PROFILE, "hardware_id": "gpu-journal-9"},
+    ])
+    manifest, rows = stage(tmp_path, [
+        harvested(trace_id="a", hypothesis=MISSING, commit_sha=MISSING, coreglass_profile=MISSING),
+        harvested(trace_id="b", hypothesis=MISSING, host=MISSING),
+        harvested(trace_id="c", hypothesis=MISSING, host=MISSING),
+        harvested(trace_id="d", hypothesis=MISSING, commit_sha=MISSING, coreglass_profile=MISSING,
+                  host=MISSING, hardware_id="gpu-row-7"),
+    ], loop_context=journal)
+
+    assert {skip["trace_id"]: skip["reason"] for skip in manifest["trajectories"]["skipped"]} == {
+        "a": "missing_commit_sha+coreglass_profile",
+        "b": "missing_hypothesis+hardware_id",
+    }
+    assert [row["trajectory_id"] for row in rows] == ["rsi3:c", "rsi3:d"]
+    # the journal fills a missing device, and never overrides the row's own
+    assert rows[0]["hardware_id"] == "gpu-journal-9"
+    assert rows[1]["hardware_id"] == "gpu-row-7"
+
+
+def test_a_broken_journal_is_refused_loudly(tmp_path):
+    journal = tmp_path / "loop-context.jsonl"
+    for lines, why in (
+        ([{"hypothesis": "no trace_id"}], "needs a trace_id string"),
+        (["{not json"], "not JSON"),
+        (['"a bare string"'], "not a JSON object"),
+        ([{"trace_id": "x", "hypothesis": "y"}, {"trace_id": "x", "commit_sha": SHA}],
+         "recorded twice with different context"),
+    ):
+        journal.write_text("".join(
+            line if isinstance(line, str) else json.dumps(line) + "\n" for line in lines))
+        with pytest.raises(SystemExit, match=why):
+            stager.load_loop_context(journal)
+    same = {"trace_id": "x", "hypothesis": "y", "commit_sha": SHA}
+    journal.write_text(json.dumps(same) + "\n" + json.dumps(dict(same)) + "\n")
+    assert stager.load_loop_context(journal) == {"x": {"hypothesis": "y", "commit_sha": SHA}}
+
+
+def test_the_stager_command_takes_the_loop_context_journal(tmp_path, capsys):
+    traces = tmp_path / "traces.jsonl"
+    traces.write_text(json.dumps(harvested(hypothesis=MISSING, commit_sha=MISSING,
+                                           coreglass_profile=MISSING, host=MISSING)) + "\n")
+    journal = journal_file(tmp_path / "loop-context.jsonl", [
+        {"trace_id": "aaa111bbb222", "hypothesis": "Journal", "commit_sha": SHA,
+         "coreglass_profile": repr(PROFILE), "hardware_id": "bench-host-1"}])
+    arguments = ["--traces", str(traces), "--out", str(tmp_path / "staged"),
+                 "--trajectory-out", str(tmp_path / "trajectories.jsonl"),
+                 "--loop-context", str(journal)]
+
+    assert stager.main(arguments) == 0
+
+    out = tmp_path / "trajectories.jsonl"
+    assert capsys.readouterr().out.endswith(f"wrote 1 trajectories, 0 row(s) without one -> {out}\n")
+    manifest = json.loads((tmp_path / "staged" / "staging-manifest.json").read_text())
+    assert manifest["trajectories"]["loop_context"] == {
+        "path": str(journal), "entries": 1,
+        "sha256": hashlib.sha256(journal.read_text().encode()).hexdigest(),
+    }
+    [row] = rd.load(out)
+    assert row["hardware_id"] == "bench-host-1"  # the journal's device, the row named none
+    assert row["hypothesis"]["text"] == "Journal"
+    assert row["coreglass_profile"] == PROFILE  # a Python-repr sub-object in the journal, too
+
+
 # ---- RSI-1: the per-GPU campaign journal --------------------------------------------
 
 

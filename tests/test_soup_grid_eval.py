@@ -231,6 +231,26 @@ def test_tokens_summary_ignores_a_nonfinite_total():
         {"tasks": 1, "solved": 0, "total_tokens": huge}
 
 
+def test_gate_refuses_a_huge_int_metric_not_a_traceback():
+    # A candidate receipt with a whole number past the float range must fail
+    # the gate's named ValueError, not overflow float() with a traceback.
+    pytest.importorskip("torch")
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+    import adapter_soup_lab as lab  # noqa: E402
+
+    huge = 10 ** 400
+    with pytest.raises(ValueError, match="is not finite"):
+        lab._finite_metric({"optbench_v4": huge}, "optbench_v4", "candidate")
+    with pytest.raises(ValueError, match="is not finite"):
+        lab.evaluate_promotion_gate(
+            _metrics(optbench_v4=huge, python_bpb=0.88, coding_canary=41),
+            INCUMBENT)
+    with pytest.raises(ValueError, match="is not finite"):
+        lab.evaluate_promotion_gate(
+            _metrics(optbench_v4=12, python_bpb=0.88, coding_canary=41),
+            {**INCUMBENT, "python_bpb": huge})
+
+
 # ---------------------------------------------------------------------------
 # evaluate_adapter + run_grid_eval + render + CLI
 # ---------------------------------------------------------------------------
@@ -405,6 +425,14 @@ def test_tokens_per_solved_unifies_receipt_shapes(tmp_path):
     assert sge.tokens_per_solved({}) is None
     assert sge.tokens_per_solved(
         {"total_tokens_to_solve": {"total_tokens": 1500, "solved": 0}}) is None
+
+
+def test_pos_finite_treats_a_whole_number_past_the_float_range_as_absent():
+    huge = 10 ** 400
+    assert sge._pos_finite(huge) is None
+    assert sge.tco_multiplier({"tok_per_s": huge, "cost_per_h": 4.0},
+                              {"tok_per_s": 90.0, "cost_per_h": 4.0}) is None
+    assert sge._pos_finite(120.0) == 120.0
 
 
 def test_main_end_to_end(tmp_path, capsys):

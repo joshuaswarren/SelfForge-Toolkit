@@ -107,7 +107,7 @@ content is refused. `resume` reports the campaign's keep / revert / dead-end cou
 
 ```bash
 python3 scripts/rsi3_stage_verified_wins.py --traces traces.jsonl --out staged \
-    --trajectory-out staged/trajectories.jsonl
+    --trajectory-out staged/trajectories.jsonl --loop-context loop-context.jsonl
 ```
 
 Writes one row per harvested row that closed the whole loop, wins and dead ends alike, with
@@ -117,9 +117,14 @@ extractors the receipt uses. The stager fills in nothing the loop did not record
 - `hypothesis`, `commit_sha` and `coreglass_profile` are read from fields of those names on
   the harvested row, and the hardware from `hardware_id`, else `host` / `machine` / `hostname`
   / `box`. A GPU model name is not a hardware id.
-- A row without them gets no trajectory, and `staging-manifest.json` lists it under
+- `--loop-context FILE` joins the loop's own turn journal (one JSON object per line, keyed by
+  `trace_id`) for wins whose trace rows were harvested before those fields went in-band. Journal
+  values are copied verbatim, fill only what the row lacks, and never override the row. A
+  malformed journal line, or one `trace_id` recorded twice with different context, stops the run.
+- A row still without them gets no trajectory, and `staging-manifest.json` lists it under
   `trajectories.skipped` with what it lacks. So does a row with no patch, no parity evidence
   or no matched medians, and one whose decision disagrees with the compiled-baseline grade.
 
 The trace files harvested before this schema carry none of the four loop fields, so they yield
-no trajectories: `data/receipts/gen7_r6_triton_verified_traces_all.jsonl` gives 0 of 56.
+no trajectories unless the journal supplies them: `data/receipts/gen7_r6_triton_verified_traces_all.jsonl`
+gives 0 of 56 on its own.

@@ -1,0 +1,4 @@
+{"expect": ["facts/2026-11-03/swap-replay-eval-suite.md"], "id": "eval-suite-pairing", "query": "facts block label command", "snapshot": "remnic"}
+{"expect": ["facts/2026-12-01/upgrade-pack-baselines.md"], "id": "baseline-freezes-verdicts", "query": "baseline freezes per-case verdicts suite", "snapshot": "remnic"}
+{"expect": ["procedures/2026-12-20/swap-replay-runbook.md"], "id": "runbook-offline", "query": "offline frozen bytes never executes swap model parity", "snapshot": "remnic"}
+{"expect": ["facts/2026-11-03/swap-replay-eval-suite.md", "procedures/2026-12-20/swap-replay-runbook.md"], "id": "swap-replay-docs", "query": "swap replay", "snapshot": "remnic"}

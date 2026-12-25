@@ -17,6 +17,7 @@ path, as regular files with zeroed times and owners. The same inputs give the sa
     python3 -m selfforge.upgrade_pack verify gen8.tar          (also: scripts/verify_upgrade_pack.py gen8.tar)
     python3 -m selfforge.upgrade_pack import gen8.tar --into packs/gen8
     python3 -m selfforge.upgrade_pack diff gen8.tar gen9.tar
+    python3 -m selfforge.upgrade_pack replay packs/gen8        (also: scripts/replay_upgrade_pack.py packs/gen8)
 
 Exit 0: done, verified, or the two packs hold the same. 1: refused. 2: wrong arguments. 3: the packs differ.
 
@@ -38,6 +39,13 @@ snapshot beyond their hashes. It counts both in its report. `manifest_sha256` is
 `import` verifies the pack, writes it out as a directory beside the destination, verifies that directory,
 and only then renames it into place. It does not load memory into a Remnic store: that is
 `remnic import --format json --from <dir>/memory/<id>`.
+
+`replay` reports the pass rates a completed swap froze: the pack is verified first, then every baseline
+gives one entry with its pass rate recomputed from the frozen per-case results and the cases that failed
+named, plus an aggregate over all of them, as `selfforge/upgrade-pack-replay/v1` JSON. A metric the
+results.json records under a name the report also gives (`pass_rate`, `cases`, `passed`, `failed`) must
+match what the per-case results give: a pack whose recorded metrics disagree with its frozen results is
+refused, so the report cannot contradict what was frozen.
 
 File formats inside a pack:
 
@@ -66,6 +74,7 @@ from typing import Any, BinaryIO, Iterator
 
 SCHEMA = "selfforge/base-model-upgrade-pack/v1"
 BASELINE_SCHEMA = "selfforge/upgrade-pack-baseline/v1"
+REPLAY_SCHEMA = "selfforge/upgrade-pack-replay/v1"
 SCHEMA_PATH = Path(__file__).resolve().parent.parent / "specs" / "base_model_upgrade_pack.schema.json"
 MANIFEST = "manifest.json"
 MAX_MANIFEST_BYTES = 16 << 20
@@ -848,6 +857,97 @@ def diff_packs(left: Report, right: Report) -> dict[str, Any]:
     return out
 
 
+# ---- replay: the frozen pass rates --------------------------------------------------
+
+# Metric names this report derives from the per-case results itself. Where a frozen results.json
+# records one of them, it must agree with those results, or the replay would not match what was
+# frozen and the pack is refused.
+REPLAY_METRICS = ("cases", "failed", "pass_rate", "passed")
+_PASS_RATE_TOLERANCE = 1e-9
+
+
+def replay_report(path: Path | str) -> dict[str, Any]:
+    """The frozen pass rates of a completed swap, per eval and in aggregate, or PackError.
+
+    The pack at `path`, a directory or a tar, is verified first. Every baseline then gives one entry
+    of `evals` - its pass rate, recomputed from the frozen per-case results, with the failed cases
+    named - and `aggregate` sums the entries over all baselines. The report holds no path of its own,
+    so the same pack gives the same JSON however it is stored.
+    """
+    report = verify_pack(path)
+    manifest = report.manifest
+    if not manifest["baselines"]:
+        raise PackError(f"{path}: the pack freezes no baseline, so there is no pass rate to replay")
+    suite_of = {suite["id"]: suite for suite in manifest["eval_suites"]}
+    evals: list[dict[str, Any]] = []
+    total_cases = total_passed = 0
+    for entry in sorted(manifest["baselines"], key=lambda item: item["id"]):
+        root = f"baselines/{entry['id']}/"
+        metrics, results = report.baselines[entry["id"]]
+        cases, passed = len(results), sum(results.values())
+        failed, rate = cases - passed, passed / cases
+        derived = {"cases": cases, "passed": passed, "failed": failed, "pass_rate": rate}
+        for name in REPLAY_METRICS:
+            if name not in metrics:
+                continue
+            want, got = metrics[name], derived[name]
+            alike = abs(want - got) <= _PASS_RATE_TOLERANCE if isinstance(got, float) else want == got
+            if not alike:
+                raise PackError(f"{root}results.json: metrics {name!r} = {want!r} is not what the frozen results "
+                                f"give ({got!r}); the replay would not match the frozen eval results")
+        suite = suite_of[entry["suite"]]
+        evals.append({"eval": entry["id"], "suite": entry["suite"], "suite_version": suite["version"],
+                      "model": entry["model"], "frozen_at": entry["frozen_at"], "cases": cases,
+                      "passed": passed, "failed": failed, "pass_rate": rate, "metrics": dict(metrics),
+                      "failed_cases": sorted(case for case, ok in results.items() if not ok)})
+        total_cases, total_passed = total_cases + cases, total_passed + passed
+    out: dict[str, Any] = {
+        "schema": REPLAY_SCHEMA, "manifest_sha256": manifest["manifest_sha256"],
+        "created_at": manifest["created_at"], "source_model": manifest["source_model"],
+        "evals": evals,
+        "aggregate": {"evals": len(evals), "suites": len({item["suite"] for item in evals}),
+                      "cases": total_cases, "passed": total_passed, "failed": total_cases - total_passed,
+                      "pass_rate": total_passed / total_cases},
+    }
+    if "target_model" in manifest:
+        out["target_model"] = manifest["target_model"]
+    if manifest.get("description"):
+        out["description"] = manifest["description"]
+    return out
+
+
+def _replay_json(report: dict[str, Any]) -> str:
+    return json.dumps(report, indent=2, sort_keys=True) + "\n"
+
+
+def _replay_summary(path: str, report: dict[str, Any]) -> None:
+    source, aggregate = report["source_model"], report["aggregate"]
+    print(f"replay: {path}")
+    print(f"  {report['schema']}, manifest sha256 {report['manifest_sha256']}")
+    print(f"  source model {source['id']} @ {source['revision']}, {aggregate['evals']} evals on "
+          f"{aggregate['suites']} suites")
+    for item in report["evals"]:
+        model = item["model"]
+        print(f"  {item['eval']}: suite {item['suite']} {item['suite_version']}, "
+              f"model {model['id']} @ {model['revision']}, frozen {item['frozen_at']}")
+        print(f"    {item['passed']}/{item['cases']} passed, pass rate {item['pass_rate']:.6f}"
+              + (f"; failed: {', '.join(item['failed_cases'])}" if item["failed_cases"] else ""))
+    print(f"  aggregate: {aggregate['passed']}/{aggregate['cases']} cases over {aggregate['evals']} evals, "
+          f"pass rate {aggregate['pass_rate']:.6f}")
+
+
+def _print_replay(path: str, report: dict[str, Any], out: str | None, summary: bool) -> None:
+    if out:
+        target = Path(out)
+        if os.path.lexists(target):
+            raise PackError(f"{target}: exists already")
+        target.write_text(_replay_json(report), encoding="utf-8")
+    if out or summary:
+        _replay_summary(path, report)
+    else:
+        sys.stdout.write(_replay_json(report))
+
+
 # ---- command line ------------------------------------------------------------------
 
 def _print_report(path: str, report: Report, as_json: bool) -> None:
@@ -880,6 +980,8 @@ def _run(arguments: argparse.Namespace) -> int:
         _print_report(arguments.out, report, arguments.json)
     elif arguments.command == "import":
         _print_report(arguments.into, import_pack(arguments.pack, arguments.into), arguments.json)
+    elif arguments.command == "replay":
+        _print_replay(arguments.pack, replay_report(arguments.pack), arguments.out, arguments.summary)
     else:
         difference = diff_packs(verify_pack(arguments.left), verify_pack(arguments.right))
         print(json.dumps(difference, indent=None if arguments.json else 2, sort_keys=True))
@@ -915,9 +1017,28 @@ def main(argv: list[str] | None = None) -> int:
     diff = commands.add_parser("diff", help="what differs between two packs; exit 3 when they differ")
     diff.add_argument("left")
     diff.add_argument("right")
+    replay = commands.add_parser("replay", help="the frozen pass rates of a pack, as JSON; "
+                                 "exit 1 when a recorded metric disagrees with them")
+    replay.add_argument("pack")
+    replay.add_argument("--out", help="write the JSON report to this file; must not exist")
+    replay.add_argument("--summary", action="store_true", help="print a summary, not the JSON")
     for command in (verify, export, importer, diff):
         command.add_argument("--json", action="store_true", help="print JSON")
     return _guarded(parser.parse_args(argv))
+
+
+def replay_main(argv: list[str] | None = None) -> int:
+    """scripts/replay_upgrade_pack.py: the frozen pass rates of a completed swap, as JSON."""
+    parser = argparse.ArgumentParser(prog="replay_upgrade_pack", description="Replay the frozen eval "
+                                     "results of a BaseModelUpgradePack: per-eval and aggregate pass rates "
+                                     "as JSON. Exit 0: the report matches the frozen results. 1: refused, "
+                                     "with the reason on stderr. 2: wrong arguments.")
+    parser.add_argument("pack", help="a pack: a directory, or a .tar")
+    parser.add_argument("--out", help="write the JSON report to this file; must not exist")
+    parser.add_argument("--summary", action="store_true", help="print a summary, not the JSON")
+    arguments = parser.parse_args(argv)
+    arguments.command = "replay"
+    return _guarded(arguments)
 
 
 def verify_main(argv: list[str] | None = None) -> int:

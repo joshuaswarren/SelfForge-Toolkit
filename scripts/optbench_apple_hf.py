@@ -156,7 +156,7 @@ def validate_public_jsonl(path: str | Path) -> dict[str, Any]:
                 issues.append(f"line {n}: invalid JSON ({exc.msg})")
                 continue
             if not isinstance(row, dict):
-                issues.append(f"line {n}: row is not a JSON object ({type(row).__name__})")
+                issues.append(f"line {n}: not a JSON object ({type(row).__name__})")
                 continue
             rows.append(row)
     except OSError as exc:

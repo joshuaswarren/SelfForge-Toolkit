@@ -31,6 +31,7 @@ import ast
 import difflib
 import hashlib
 import json
+import math
 import re
 import sys
 import tempfile
@@ -96,11 +97,16 @@ def extract_baseline_source(row: dict[str, Any]) -> str:
     return ""
 
 
+def _positive_measurement(value: Any) -> bool:
+    return ((type(value) is int and 0 < value < 2**63)
+            or (type(value) is float and 0 < value < math.inf))
+
+
 def abba_evidence(row: dict[str, Any]) -> dict[str, Any] | None:
     """The measured ABBA block, or None when the row lacks a matched pair.
 
-    Never invents numbers: medians come only from measured fields on the row
-    (top level or ``timing``), and rounds come only from an explicit count.
+    Medians come only from measured fields on the row (top level or ``timing``).
+    Older traces without a round count record one pairing.
     """
     timing = _dict_field(row, "timing")
     containers: list[dict[str, Any]] = [row] + ([timing] if timing is not None else [])
@@ -109,30 +115,38 @@ def abba_evidence(row: dict[str, Any]) -> dict[str, Any] | None:
         for container in containers:
             for key in keys:
                 v = container.get(key)
-                if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
-                    found[out_key] = float(v)
+                if _positive_measurement(v):
+                    found[out_key] = v
                     break
             if out_key in found:
                 break
     if set(found) != {k for k, _ in _ABBA_MEDIAN_KEYS}:
         return None
     rounds = row.get("abba_rounds")
-    if not isinstance(rounds, (int, float)) or isinstance(rounds, bool) or rounds < 1:
+    if not _positive_measurement(rounds) or not 1 <= rounds < 2**63:
         rounds = timing.get("abba_rounds") if timing is not None else None
-        if not isinstance(rounds, (int, float)) or isinstance(rounds, bool) or rounds < 1:
+        if not _positive_measurement(rounds) or not 1 <= rounds < 2**63:
             # Timed pairs in the trace without a round count still count as
             # one matched ABBA pairing — the receipt says exactly that.
             rounds = 1
     for container in containers:
         for key in ("eager_median_ms", "eager_ms", "do_bench_eager_ms"):
             v = container.get(key)
-            if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
-                found["eager_median_ms"] = float(v)
+            if _positive_measurement(v):
+                found["eager_median_ms"] = v
                 break
         if "eager_median_ms" in found:
             break
     found["rounds"] = int(rounds)
     return found
+
+
+def _matched_abba(evidence: dict[str, Any]) -> _trajectory.MatchedAbba:
+    return {
+        "rounds": evidence["rounds"], "unit": "ms", "higher_is_better": False,
+        "before_median": evidence["baseline_median_ms"],
+        "after_median": evidence["candidate_median_ms"],
+    }
 
 
 def build_patch(row: dict[str, Any]) -> str | None:
@@ -234,10 +248,7 @@ def trajectory_row(row: dict[str, Any], grade: dict[str, Any], *,
             commit_sha=row["commit_sha"], hypothesis=row["hypothesis"],
             coreglass_profile=row["coreglass_profile"], patch_diff=patch,
             bit_parity={"ok": parity_ok, "max_abs_err": parity_err},
-            matched_abba=evidence and {
-                "rounds": evidence["rounds"], "unit": "ms", "higher_is_better": False,
-                "before_median": evidence["baseline_median_ms"],
-                "after_median": evidence["candidate_median_ms"]},
+            matched_abba=_matched_abba(evidence) if evidence is not None else None,
             min_speedup=min_speedup)
     except _trajectory.TrajectoryError as why:
         return None, f"invalid: {why}"
@@ -283,7 +294,9 @@ def stage_wins(
     registry: dict | None = None,
     trajectory_out: Path | None = None,
 ) -> dict[str, Any]:
-    """Grade every harvested row and stage patch+receipt for compiled-baseline wins."""
+    """Stage graded wins whose matched ABBA medians also clear the promotion floor."""
+    if not _positive_measurement(min_speedup) or min_speedup < 1:
+        raise ValueError("min_speedup must be a finite number >= 1")
     out_dir = Path(out_dir)
     rows = _promote.load_jsonl([Path(p) for p in trace_paths])
     staged: list[dict[str, Any]] = []
@@ -323,6 +336,12 @@ def stage_wins(
         if evidence is None:
             skipped.append({"trace_id": trace_id, "source": source,
                             "reason": "missing_matched_abba_medians"})
+            continue
+        # A stale/rounded speedup can win the grader while its measured pair
+        # fails the trajectory's gate. Do not publish that pair as a win.
+        if _trajectory.decide(True, _matched_abba(evidence), min_speedup)["verdict"] != "keep":
+            skipped.append({"trace_id": trace_id, "source": source,
+                            "reason": "matched_abba_does_not_clear_speedup_floor", "grade": grade})
             continue
         patch = build_patch(row)
         receipt = build_receipt(row, grade, evidence, source_trace=source)

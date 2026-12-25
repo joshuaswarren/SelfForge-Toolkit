@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import sys
 import threading
 import urllib.request
@@ -126,6 +127,36 @@ def test_aggregate_zero_solved_handles_gracefully():
     assert agg["total_tokens"] == 140
     assert agg["tokens_per_solved_task"] is None
     assert agg["median_tokens_solved"] is None
+
+
+def test_malformed_wall_clock_fields_count_as_zero_not_a_crash():
+    """wall_s/gen_s/turns bypassed _as_nonneg_*: a non-numeric value crashed
+    the whole aggregate and a JSON NaN/Infinity poisoned every sum."""
+    agg = ta.aggregate_tokens_to_solve([
+        {"task_id": "ok", "solved": True, "prompt_tokens": 100, "completion_tokens": 50,
+         "wall_s": 2.0, "gen_s": 1.0},
+        {"task_id": "bad-wall", "solved": True, "prompt_tokens": 10, "completion_tokens": 5,
+         "wall_s": "fast", "gen_s": {"n": 1}, "turns": "many"},
+        {"task_id": "nan-wall", "solved": True, "prompt_tokens": 10, "completion_tokens": 5,
+         "wall_s": float("nan"), "gen_s": float("inf")},
+        {"task_id": "neg-wall", "solved": True, "prompt_tokens": 10, "completion_tokens": 5,
+         "wall_s": -3.5, "gen_s": 4.0},
+    ])
+    # the bad rows contribute their tokens but zero wall/gen time
+    assert agg["solved"] == 4
+    assert agg["total_tokens"] == 195  # 150 + 15 + 15 + 15: only wall/gen are malformed, tokens stay
+    assert agg["total_wall_s"] == pytest.approx(6.0, abs=1e-9)  # 2.0 + 0 + 0 + 4.0(gen fallback)
+    assert agg["total_gen_s"] == pytest.approx(5.0, abs=1e-9)    # 1.0 + 0 + 0 + 4.0
+    assert all(math.isfinite(v) for v in (agg["total_wall_s"], agg["total_gen_s"],
+                                          agg["median_wall_s_solved"]))
+
+
+def test_wall_s_zero_falls_through_to_gen_s_as_before():
+    agg = ta.aggregate_tokens_to_solve([
+        {"task_id": "a", "solved": True, "prompt_tokens": 1, "completion_tokens": 1,
+         "wall_s": 0.0, "gen_s": 3.5},
+    ])
+    assert agg["total_wall_s"] == pytest.approx(3.5, abs=1e-9)
 
 
 def test_merge_token_summaries_across_legs():

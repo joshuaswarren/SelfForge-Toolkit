@@ -49,6 +49,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from eval_artifacts import atomic_texts, require_distinct_paths  # noqa: E402
 import optbench_apple as v5  # noqa: E402
 import optbench_apple_diagnostics as diag  # noqa: E402
 import optbench_apple_hf as hf_export  # noqa: E402
@@ -492,6 +493,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         if same:
             ap.error(f"receipt, summary, and trace outputs must be distinct: {a} and {b}")
 
+    summary_path = args.out.with_suffix(".summary.json")
+    paths = {"--out": args.out, "summary": summary_path}
+    if args.trace_out:
+        paths["--trace-out"] = args.trace_out
+    if args.audit:
+        paths["--audit"] = args.audit
+    source = Path(args.source)
+    if source.is_file():
+        paths["--source"] = source
+    try:
+        require_distinct_paths(paths)
+    except ValueError as exc:
+        ap.error(str(exc))
+
     tasks = load_public_tasks(args.source)
     if args.tier:
         tasks = [t for t in tasks if t.tier == args.tier]
@@ -500,6 +515,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         tasks = [t for t in tasks if t.family in keep]
     if args.tasks:
         tasks = tasks[: args.tasks]
+    if not tasks:
+        ap.error("no Apple tasks selected")
     audit = None
     if args.audit:
         try:  # fail before any tokens are spent
@@ -532,49 +549,41 @@ def main(argv: Sequence[str] | None = None) -> int:
           f"completion_cap={args.completion_cap})", flush=True)
 
     rows: list[dict[str, Any]] = []
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    trace_fh = None
-    if args.trace_out:
-        args.trace_out.parent.mkdir(parents=True, exist_ok=True)
-        trace_fh = args.trace_out.open("w")
-    try:
-        with args.out.open("w") as out:
-            for i, task in enumerate(tasks):
-                row = run_task_eval(
-                    task, chat_fn, verify_fn,
-                    turns=args.turns, max_tokens=base,
-                    completion_cap=cap,
-                    include_trace=bool(trace_fh))
-                rows.append({k: v for k, v in row.items() if k != "trace"})
-                out.write(json.dumps(rows[-1]) + "\n")
-                if trace_fh:
-                    trace_fh.write(json.dumps(row) + "\n")
-                    trace_fh.flush()
-                out.flush()
-                solved = sum(1 for r in rows if r["solved"])
-                print(f"[{i + 1}/{len(tasks)}] {task.task_id} "
-                      f"{row['verdict']} solved={solved} "
-                      f"tok={row['total_tokens']} "
-                      f"wall_s={row['wall_s']}", flush=True)
-    finally:
-        if trace_fh:
-            trace_fh.close()
+    outputs = [args.out, args.trace_out, summary_path] if args.trace_out else [args.out, summary_path]
+    with atomic_texts(*outputs) as streams:
+        out, summary_out = streams[0], streams[-1]
+        trace_fh = streams[1] if args.trace_out else None
+        for i, task in enumerate(tasks):
+            row = run_task_eval(
+                task, chat_fn, verify_fn,
+                turns=args.turns, max_tokens=base,
+                completion_cap=cap,
+                include_trace=bool(trace_fh))
+            rows.append({k: v for k, v in row.items() if k != "trace"})
+            out.write(json.dumps(rows[-1]) + "\n")
+            if trace_fh:
+                trace_fh.write(json.dumps(row) + "\n")
+            solved = sum(1 for r in rows if r["solved"])
+            print(f"[{i + 1}/{len(tasks)}] {task.task_id} "
+                  f"{row['verdict']} solved={solved} "
+                  f"tok={row['total_tokens']} "
+                  f"wall_s={row['wall_s']}", flush=True)
 
-    summary = v5.summarize_apple_run(rows)
-    summary.update({
-        "eval_schema": SCHEMA,
-        "dataset": DATASET_ID,
-        "license": LICENSE_ID,
-        "endpoint": args.endpoint,
-        "model": args.model,
-        "device": args.device,
-        "turns": args.turns,
-        "max_tokens": budget,
-        "completion_cap": cap,
-        "timing_iters": args.timing_iters,
-        "diagnostics": diag.diagnose(rows, audit),
-    })
-    summary_path.write_text(json.dumps(summary, indent=2) + "\n")
+        summary = v5.summarize_apple_run(rows)
+        summary.update({
+            "eval_schema": SCHEMA,
+            "dataset": DATASET_ID,
+            "license": LICENSE_ID,
+            "endpoint": args.endpoint,
+            "model": args.model,
+            "device": args.device,
+            "turns": args.turns,
+            "max_tokens": budget,
+            "completion_cap": cap,
+            "timing_iters": args.timing_iters,
+            "diagnostics": diag.diagnose(rows, audit),
+        })
+        summary_out.write(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary, indent=2))
     return 0
 

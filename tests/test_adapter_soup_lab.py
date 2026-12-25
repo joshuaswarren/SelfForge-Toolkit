@@ -319,6 +319,20 @@ def test_zero_cost_soup_evaluator_promotes_only_strict_zero_regression_winner():
     assert report_hold["winner_state_dict"] is None
 
 
+def test_eval_refuses_to_reuse_a_published_winner_directory(tmp_path, monkeypatch, capsys):
+    out = tmp_path / "sweep"
+    winner = out / "promoted_winner" / "adapter_model.safetensors"
+    winner.parent.mkdir(parents=True)
+    winner.write_bytes(b"last promoted adapter")
+    monkeypatch.setattr(lab, "load_adapter_dir", lambda *_: pytest.fail("existing output was accepted"))
+    with pytest.raises(SystemExit) as err:
+        lab.main(["--sft", "sft", "--rl", "rl", "--out-dir", str(out),
+                  "--incumbent-metrics", "incumbent.json", "--eval-cmd", "eval {adapter_dir}"])
+    assert err.value.code == 2
+    assert "fresh" in capsys.readouterr().err
+    assert winner.read_bytes() == b"last promoted adapter"
+
+
 def test_cli_build_grid_only_roundtrip(tmp_path):
     sft_dir = tmp_path / "sft"
     rl_dir = tmp_path / "rl"

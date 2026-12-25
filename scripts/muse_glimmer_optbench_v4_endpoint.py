@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from eval_artifacts import atomic_texts, require_distinct_paths  # noqa: E402
 import quiet_host_gate as qhg  # noqa: E402
 import token_accounting as ta  # noqa: E402
 
@@ -127,6 +128,11 @@ def main() -> int:
     if args.tasks < 0:
         ap.error("--tasks must be nonnegative")
 
+    summary_path = args.out.with_suffix(".summary.json")
+    try:
+        require_distinct_paths({"--out": args.out, "summary": summary_path})
+    except ValueError as exc:
+        ap.error(str(exc))
     props = server_props(args.endpoint, model=args.model)
     effort_levels = reasoning_effort_levels(props)
     effort = args.reasoning_effort
@@ -150,6 +156,8 @@ def main() -> int:
     tasks = load_tasks_v4()
     if args.tasks:
         tasks = tasks[: args.tasks]
+    if not tasks:
+        ap.error("no OptBench-v4 tasks selected")
 
     sampling = {"temperature": args.temperature}
     if args.top_p is not None:
@@ -159,8 +167,7 @@ def main() -> int:
 
     passed = gpu_wins = failed = 0
     token_records: list[ta.TaskTokenRecord] = []
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    with args.out.open("w") as out:
+    with atomic_texts(args.out, summary_path) as (out, summary_out):
         for i, task in enumerate(tasks):
             t0 = time.monotonic()
             messages = [{"role": "user", "content": task_prompt(task)}]
@@ -232,35 +239,35 @@ def main() -> int:
                 f"pass={passed} gpu_wins={gpu_wins} tok={tot_toks}",
                 flush=True,
             )
-    tokens_summary = ta.aggregate_tokens_to_solve(token_records)
-    gpu_names = [args.gpu_name] if args.gpu_name else qhg.gpu_names()
-    summary = {
-        "schema": "muse-glimmer-optbench-v4/1",
-        "endpoint": args.endpoint,
-        "model": args.model,
-        "environment": {
-            "gpu_names": gpu_names,
-            "llama_server_flags": args.llama_server_flags or None,
-            "server_props": props,
-            "reasoning_effort_levels": effort_levels,
-            "reasoning_effort_mode": "pinned" if effort is not None else "server-default",
-            "request_payload": {
-                **sampling,
-                "max_tokens": 2048,
-                "top_p": sampling.get("top_p"),
-                "reasoning_effort": sampling.get("reasoning_effort"),
+        tokens_summary = ta.aggregate_tokens_to_solve(token_records)
+        gpu_names = [args.gpu_name] if args.gpu_name else qhg.gpu_names()
+        summary = {
+            "schema": "muse-glimmer-optbench-v4/1",
+            "endpoint": args.endpoint,
+            "model": args.model,
+            "environment": {
+                "gpu_names": gpu_names,
+                "llama_server_flags": args.llama_server_flags or None,
+                "server_props": props,
+                "reasoning_effort_levels": effort_levels,
+                "reasoning_effort_mode": "pinned" if effort is not None else "server-default",
+                "request_payload": {
+                    **sampling,
+                    "max_tokens": 2048,
+                    "top_p": sampling.get("top_p"),
+                    "reasoning_effort": sampling.get("reasoning_effort"),
+                },
             },
-        },
-        "tasks": len(tasks),
-        "parity_pass": passed,
-        "gpu_wins": gpu_wins,
-        "fail": failed,
-        "min_speedup": MIN_SPEEDUP,
-        "gen4_baseline_gpu_wins": 34,
-        "total_tokens_to_solve": tokens_summary,
-    }
+            "tasks": len(tasks),
+            "parity_pass": passed,
+            "gpu_wins": gpu_wins,
+            "fail": failed,
+            "min_speedup": MIN_SPEEDUP,
+            "gen4_baseline_gpu_wins": 34,
+            "total_tokens_to_solve": tokens_summary,
+        }
+        summary_out.write(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary, indent=2))
-    args.out.with_suffix(".summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     return 0
 
 

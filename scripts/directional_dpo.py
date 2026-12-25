@@ -47,10 +47,12 @@ import argparse
 import json
 import math
 import sys
+from pathlib import Path
 from fractions import Fraction
 from typing import Any, Iterable, Mapping, Optional
 
 import memorax_cli
+from eval_artifacts import atomic_text
 
 SCHEMA = "directional-dpo/1"
 
@@ -258,9 +260,14 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--in and --out are required")
     cases = memorax_cli.read_jsonl(args.inp)
     pairs, stats = build_pairs(cases)
-    with open(args.out, "w", encoding="utf-8") as fh:
-        for p in pairs:
-            fh.write(json.dumps(p, ensure_ascii=False) + "\n")
+    if pairs:
+        if not Path(args.out).parent.is_dir():
+            # atomic_text would create the parent; an absent parent is the
+            # documented unwritable-output error, not a mkdir
+            raise FileNotFoundError(f"{args.out}: parent directory does not exist")
+        with atomic_text(args.out) as fh:
+            for p in pairs:
+                fh.write(json.dumps(p, ensure_ascii=False) + "\n")
     print(json.dumps({"schema": SCHEMA, "stats": stats}))
     return 0 if stats["emitted"] > 0 else 1  # as the SFT builder: an empty corpus is not a result
 

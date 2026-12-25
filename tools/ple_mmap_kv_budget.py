@@ -94,6 +94,10 @@ def estimate_budget(
     touch_fraction: float = 0.10,
 ) -> BudgetReport:
     """Project RSS for a PLE-mmap streaming run and check it against the host."""
+    if kv.bytes_per_token() < 0:
+        raise ValueError(f"KV plan dims must not be negative, got {kv}")
+    if context_tokens < 0:
+        raise ValueError(f"context_tokens must not be negative, got {context_tokens}")
     tables_total = sum(t.table_bytes for t in tables)
     resident = mmap_resident_bytes(tables, touch_fraction)
     kv_bytes = kv.bytes_per_token() * context_tokens
@@ -131,8 +135,8 @@ def largest_safe_context(tables: list[PLETable], kv: KVPlan, host: HostProfile, 
     fixed = int(host.fixed_rss_gb * 1e9)
     resident = mmap_resident_bytes(tables, touch_fraction)
     per_tok = kv.bytes_per_token()
-    if per_tok == 0:
-        raise ValueError("KV plan has zero bytes per token")
+    if per_tok <= 0:
+        raise ValueError(f"KV plan has non-positive bytes per token, got {per_tok}")
     slack = host.budget_bytes - resident - fixed
     if slack < 0:
         return 0
@@ -165,6 +169,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--touch-fraction", type=float, default=0.10)
     p.add_argument("--json", action="store_true")
     a = p.parse_args(argv)
+    for flag, value in (("--layers", a.layers), ("--kv-heads", a.kv_heads),
+                        ("--head-dim", a.head_dim), ("--kv-dtype-bytes", a.kv_dtype_bytes),
+                        ("--context-tokens", a.context_tokens)):
+        if value < 0:
+            # a negative KV rate or context makes kv_bytes negative, the
+            # projected RSS under-reports and the gate can print FITS for a
+            # run that does not fit
+            p.error(f"{flag} must not be negative, got {value}")
     tables = [parse_table_spec(s) for s in a.table]
     kv = KVPlan(a.layers, a.kv_heads, a.head_dim, a.kv_dtype_bytes)
     host = HostProfile(name=a.host_name, total_gb=a.host_gb)

@@ -118,6 +118,45 @@ def test_largest_safe_context_rejects_zero_kv_rate():
         pmb.largest_safe_context([make_table()], kv, host)
 
 
+def test_largest_safe_context_rejects_negative_kv_rate():
+    # a negative dim makes bytes_per_token negative: slack // per_tok then
+    # reports a context count derived from a cost that pays the budget back
+    kv = pmb.KVPlan(-1, 1, 1, 1)
+    host = pmb.HostProfile(name="h", total_gb=16)
+    with pytest.raises(ValueError):
+        pmb.largest_safe_context([make_table()], kv, host)
+
+
+# ---- negative inputs must not report FITS ---------------------------------
+
+def test_estimate_budget_rejects_negative_kv_rate():
+    # before the guard, kv_bytes went negative, projected RSS under-reported
+    # and a too-tight run could come back fits=True
+    kv = pmb.KVPlan(80, -8, 128, 2)
+    host = pmb.HostProfile(name="h", total_gb=16)
+    with pytest.raises(ValueError):
+        pmb.estimate_budget([make_table()], kv, host, 8192)
+
+
+def test_estimate_budget_rejects_negative_context():
+    kv = make_kv()
+    host = pmb.HostProfile(name="h", total_gb=16)
+    with pytest.raises(ValueError):
+        pmb.estimate_budget([make_table()], kv, host, -8192)
+
+
+def test_cli_rejects_negative_dims():
+    for flag in ("--layers", "--kv-heads", "--head-dim", "--kv-dtype-bytes"):
+        args = ["--layers", "2", "--kv-heads", "2", "--head-dim", "4",
+                "--context-tokens", "256", "--host-gb", "64"]
+        args[args.index(flag) + 1] = "-1"
+        with pytest.raises(SystemExit):
+            pmb.main(args)
+    with pytest.raises(SystemExit):
+        pmb.main(["--layers", "2", "--kv-heads", "2", "--head-dim", "4",
+                  "--context-tokens", "-256", "--host-gb", "64"])
+
+
 # ---- spec parsing ----------------------------------------------------------
 
 def test_parse_table_spec_roundtrip():

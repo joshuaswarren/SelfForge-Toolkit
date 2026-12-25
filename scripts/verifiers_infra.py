@@ -50,6 +50,13 @@ class Criterion:
     description: str
     weight: float = 1.0
 
+    def __post_init__(self) -> None:
+        if (not isinstance(self.weight, (int, float)) or isinstance(self.weight, bool)
+                or not math.isfinite(self.weight) or self.weight < 0):
+            raise ValueError(
+                f"criterion {self.name!r} weight must be a finite non-negative number, "
+                f"got {self.weight!r}")
+
 
 @dataclass
 class JudgeVerdict:

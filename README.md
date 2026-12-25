@@ -205,6 +205,26 @@ Prime Intellect's [INTELLECT-5-mini report](https://www.primeintellect.ai/pretra
 the 10% overlap limit is our own choice. Neither tool has been run on a real
 SelfForge checkpoint series yet.
 
+**Eval signal gate.** Checks that a prompt or tool eval can tell good from bad
+before you use its score:
+
+```bash
+python3 scripts/eval_signal_gate.py --suite suite.jsonl \
+    --results results.jsonl --whitelist whitelist.json
+```
+
+| Row kind | Rule |
+|---|---|
+| `case` | must be graded; a failure counts in the score |
+| `control` | ordinary work, "all clear" is right: more than half of its samples must pass |
+| `canary` | an answer known to be wrong: every sample must fail |
+
+The whitelist names the cases that caught a real bug in the last 30 days, each
+with a date, a link or commit, and a reason. Those cases must stay in the suite
+and must pass; the list never excuses a failure. The gate also refuses an entry
+that is older than 30 days or has no reason. The file formats are at the top of
+the script. No SelfForge suite runs this gate yet.
+
 **Gen-8.1 preflight.** `scripts/gen81_preflight.py` refuses a Gen-8.1 run that
 breaks a standing rule, before anything is allocated on a GPU. It reads only the
 config and the rows file and imports no torch:

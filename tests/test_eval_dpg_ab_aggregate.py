@@ -105,6 +105,8 @@ def test_a_gate_metric_missing_in_some_seeds_means_the_rest():
 
 def test_a_non_finite_gate_metric_is_refused_not_averaged():
     per = [{"delight_pg": _arm(), "standard_pg": _arm()} for _ in range(2)]
-    per[1]["delight_pg"]["opt"]["gate"] = _gate(ess_ratio=float("nan"))
+    for s in per:
+        s["delight_pg"]["opt"]["gate"] = _gate()
+    per[1]["delight_pg"]["opt"]["gate"]["ess_ratio"] = float("nan")
     with pytest.raises(ValueError, match=r"seed 1: delight_pg\.opt\.gate\.ess_ratio is not finite"):
         ab.aggregate_seeds(per, "delight_pg")

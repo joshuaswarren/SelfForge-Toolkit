@@ -484,6 +484,8 @@ def run_rl_arm(
 
 
 def aggregate_seeds(per_seed: list[dict], arm: str) -> dict:
+    if not per_seed:
+        raise ValueError(f"aggregate needs at least one seed, got none for arm {arm!r}")
     keys = [
         ("opt", "fixed_grad_norm_mean"),
         ("opt", "fixed_grad_variance"),
@@ -503,6 +505,17 @@ def aggregate_seeds(per_seed: list[dict], arm: str) -> dict:
     out: dict[str, dict] = {}
     for sec, k in keys:
         vals = [s[arm][sec][k] for s in per_seed]
+        # a dead gradient stream scores snr inf/nan, and statistics.mean
+        # carried that straight into the A/B report (verifiers_infra's rule:
+        # a non-finite score is refused, not scored)
+        bad = [(i, v) for i, v in enumerate(vals)
+               if isinstance(v, (int, float)) and not isinstance(v, bool)
+               and not math.isfinite(v)]
+        if bad:
+            i, v = bad[0]
+            raise ValueError(
+                f"seed {i}: {arm}.{sec}.{k} is not finite ({v!r}); "
+                "the seed's run blew up and its metrics are not evidence")
         out[k] = {
             "mean": statistics.mean(vals),
             "std": statistics.pstdev(vals) if len(vals) > 1 else 0.0,
@@ -522,10 +535,17 @@ def paired_record(per_seed: list[dict], arm_a: str, arm_b: str,
                   section: str, metric: str, higher_better: bool = True) -> dict:
     wins = ties = losses = 0
     deltas = []
-    for s in per_seed:
+    for i, s in enumerate(per_seed):
         va = s[arm_a][section][metric]
         vb = s[arm_b][section][metric]
         d = va - vb
+        # inf - inf (and a nan metric) is nan, which both comparisons count
+        # as a LOSS: a measurement failure was silently scored as the arm
+        # losing. Refuse it by name instead (verifiers_infra's rule).
+        if not math.isfinite(d):
+            raise ValueError(
+                f"seed {i}: {arm_a}.{section}.{metric} vs {arm_b} is not "
+                f"finite ({va!r} - {vb!r}); the delta is not evidence")
         deltas.append(d)
         if abs(d) < 1e-12:
             ties += 1

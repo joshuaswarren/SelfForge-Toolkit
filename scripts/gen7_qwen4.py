@@ -227,9 +227,9 @@ def rewards(cfg, mode, passed, tokens, tools):
     # tokens and more tool calls; a tool budget of 0 gives 0 / 0.
     if not (limits > 0).all():
         raise ValueError(f"{mode} budgets must be positive")
-    # NaN fails both tests. A negative count would earn more than the largest reward.
-    if not ((tokens >= 0).all() and (tools >= 0).all()):
-        raise ValueError("token and tool counts must be at least 0")
+    # Clamping below would hide an infinite count or reward a negative one.
+    if not all((torch.isfinite(count) & (count >= 0)).all() for count in (tokens, tools)):
+        raise ValueError("token and tool counts must be finite and at least 0")
     length, calls = limits.T.unsqueeze(-1).unbind()
     return passed.float() * (1 + .2 * (1 - tools / calls).clamp_min(0) - .2 * (tokens / length).clamp_max(1))
 
@@ -274,8 +274,8 @@ def grpo_loss(cfg, mode, logp, old_logp, mask, passed, tools, clip=0.2, step_tok
             or logp.ndim != 3 or logp.shape[:2] != shape or mask.shape != logp.shape or old_logp.shape != logp.shape):
         raise ValueError("expected [effort, rollout, token] log-probs and mask, [effort, rollout] passes and tools")
     counts = mask.sum(-1)
-    if (counts == 0).any() or not (tools >= 0).all():
-        raise ValueError("empty rollout or negative tool count")
+    if (counts == 0).any():
+        raise ValueError("empty rollout")
     if not 0 <= clip <= MAX_CAP:
         raise ValueError("clip must be between 0 and the largest finite float32 value")
     trained = counts.sum(-1)

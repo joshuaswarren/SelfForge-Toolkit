@@ -55,6 +55,7 @@ from adapter_soup_lab import (  # noqa: E402
     merge_swudi,
     merge_ties,
     save_adapter_dir,
+    staged_grid,
 )
 from soup_module_diagnostics import _classify_module  # noqa: E402
 
@@ -307,58 +308,57 @@ def build_lever_grid(
     params_by_method = {m: dict((method_params or {}).get(m, {})) for m in methods}
 
     manifest: list[dict[str, Any]] = []
-    out_dir.mkdir(parents=True, exist_ok=True)
-    for method in methods:
-        cand_sd, info = merge_scoped(
-            method,
-            params_by_method.get(method, {}),
-            work_sft,
-            work_rl,
-            work_extras,
-            lora_mode=lora_mode,
-            in_scope=in_scope,
-        )
-        if lora_mode:
-            cand_sd, svd_err = effective_deltas_to_lora(
-                cand_sd,
-                meta,
-                target_rank=target_rank,
-                lora_alpha=lora_alpha,
+    with staged_grid(out_dir) as staging:
+        for method in methods:
+            cand_sd, info = merge_scoped(
+                method,
+                params_by_method.get(method, {}),
+                work_sft,
+                work_rl,
+                work_extras,
+                lora_mode=lora_mode,
+                in_scope=in_scope,
             )
-            info["svd_max_fro_error_pct"] = max(svd_err.values()) if svd_err else 0.0
-        dest = save_adapter_dir(
-            cand_sd,
-            out_dir / method,
-            template_dir=template_dir or sft_dir,
-            cfg_override={"r": rank, "lora_alpha": int(lora_alpha)}
-            if lora_mode
-            else None,
-        )
-        row = {
-            "name": method,
-            "method": method,
-            "adapter_dir": str(dest),
-            "params": params_by_method.get(method, {}),
-            "scope": {
-                "focus_types": sorted(focus_types) if focus_types else None,
-                "layers": sorted(scope_layers) if scope_layers else None,
-            },
+            if lora_mode:
+                cand_sd, svd_err = effective_deltas_to_lora(
+                    cand_sd,
+                    meta,
+                    target_rank=target_rank,
+                    lora_alpha=lora_alpha,
+                )
+                info["svd_max_fro_error_pct"] = max(svd_err.values()) if svd_err else 0.0
+            save_adapter_dir(
+                cand_sd,
+                staging / method,
+                template_dir=template_dir or sft_dir,
+                cfg_override={"r": rank, "lora_alpha": int(lora_alpha)}
+                if lora_mode
+                else None,
+            )
+            row = {
+                "name": method,
+                "method": method,
+                "adapter_dir": str(out_dir / method),
+                "params": params_by_method.get(method, {}),
+                "scope": {
+                    "focus_types": sorted(focus_types) if focus_types else None,
+                    "layers": sorted(scope_layers) if scope_layers else None,
+                },
+                "lora_mode": lora_mode,
+                **{k: v for k, v in info.items() if k != "method"},
+            }
+            manifest.append(row)
+        receipt = {
+            "schema": SCHEMA,
+            "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "sft": str(sft_dir),
+            "rl": str(rl_dir),
+            "extra_rl": [str(p) for p in extra_rl_dirs],
             "lora_mode": lora_mode,
-            **{k: v for k, v in info.items() if k != "method"},
+            "candidates": len(manifest),
         }
-        manifest.append(row)
-
-    receipt = {
-        "schema": SCHEMA,
-        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "sft": str(sft_dir),
-        "rl": str(rl_dir),
-        "extra_rl": [str(p) for p in extra_rl_dirs],
-        "lora_mode": lora_mode,
-        "candidates": len(manifest),
-    }
-    (out_dir / "sweep_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    (out_dir / "lever_receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+        (staging / "sweep_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        (staging / "lever_receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
     return receipt
 
 

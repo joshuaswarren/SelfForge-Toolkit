@@ -6,6 +6,7 @@ contracts, efficiency GRPO pays the short valid write, DPO mines
 directional pairs, the spec head artifact is ~130 MB and deterministic,
 and the retention floor fails below floor / on missing suites.
 """
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -342,11 +343,14 @@ def test_spec_head_default_dims_hit_130mb_and_manifest():
 
 
 def test_spec_head_artifact_deterministic(tmp_path):
-    p1, p2 = tmp_path / "a.bin", tmp_path / "b.bin"
+    p1, p2, p3 = (tmp_path / name for name in ("a.bin", "b.bin", "c.bin"))
     s1 = spec.write_artifact(str(p1), 8, 4, 16, seed=7)
     s2 = spec.write_artifact(str(p2), 8, 4, 16, seed=7)
-    assert s1 == s2
-    assert p1.stat().st_size == spec.artifact_bytes(8, 4, 16)
+    s3 = spec.write_artifact(str(p3), 8, 4, 16, seed=8)
+    assert s1 == s2 == hashlib.sha256(p1.read_bytes()).hexdigest()
+    assert p1.read_bytes() == p2.read_bytes() != p3.read_bytes()
+    assert s3 == hashlib.sha256(p3.read_bytes()).hexdigest() != s1
+    assert p1.stat().st_size == p3.stat().st_size == spec.artifact_bytes(8, 4, 16)
 
 
 def test_retention_floor_pass_and_fail():
@@ -407,6 +411,21 @@ def test_retention_floor_unflagged_suite_fails():
         floor.collect_scores(rows, "c1"), {"gpqa-d": 0.30}
     )
     assert rep["pass"] is False  # lcb has rows but no floor
+
+
+@pytest.mark.parametrize("checkpoint_field", [{}, {"checkpoint": None}, {"checkpoint": "  "}])
+def test_retention_floor_requires_checkpoint_provenance(checkpoint_field, tmp_path):
+    rows = [
+        {"suite": "gpqa-d", "score": 1.0, **checkpoint_field},
+        {"suite": "lcb", "score": 1.0, **checkpoint_field},
+    ]
+    with pytest.raises(ValueError, match="checkpoint must be a non-empty name"):
+        floor.collect_scores(rows, None)
+
+    src = tmp_path / "evals.jsonl"
+    src.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    with pytest.raises(ValueError, match="checkpoint must be a non-empty name"):
+        floor.main(["--in", str(src), "--floor", "gpqa-d=0.3", "--floor", "lcb=0.1"])
 
 
 def test_retention_floor_score_out_of_range_rejected():
@@ -635,6 +654,17 @@ def _case(direction, *rollouts):
     return [{"id": "x", "direction": direction, "rollouts": list(rollouts)}]
 
 
+@pytest.mark.parametrize("short_score,long_score", [(0.8, 0.65), (0.65, 0.8)])
+def test_dpo_brevity_threshold_includes_the_exact_decimal_boundary(short_score, long_score):
+    short = _roll("short", judge_score=short_score)
+    long = _roll("long", n_tokens=80, judge_score=long_score)
+    pairs, _ = dpo.build_pairs(_case("brevity", short, long))
+    assert [(p["chosen"], p["rejected"]) for p in pairs] == [("short", "long")]
+
+    worse = {**long, "judge_score": 0.6499999999999999}
+    assert not dpo.build_pairs(_case("brevity", {**short, "judge_score": 0.8}, worse))[0]
+
+
 def test_dpo_refuses_a_judge_of_the_writers_family_and_a_harvest_without_the_columns():
     """The judge score picks `chosen` and holds the brevity tie. The docstring said "same admission as the
     GRPO stages", and a pair judged by the writer's own family came out."""
@@ -795,7 +825,7 @@ def test_retention_floor_asks_for_the_checkpoint_when_no_name_is_a_stage():
 def test_retention_floor_names_a_row_that_is_no_row():
     with pytest.raises(ValueError, match="row 1: not an object"):
         floor.collect_scores([{"suite": "lcb", "checkpoint": "sft", "score": 0.5}, ["x"]], "sft")
-    with pytest.raises(ValueError, match="row 0: checkpoint must be a name"):
+    with pytest.raises(ValueError, match="row 0: checkpoint must be a non-empty name"):
         floor.collect_scores([{"suite": "lcb", "checkpoint": 7, "score": 0.5}], None)
 
 

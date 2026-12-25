@@ -19,8 +19,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import bench_gen7_dense_vs_moe as h2h  # noqa: E402
 import gen8_dataset_hygiene as hy  # noqa: E402
 import gen8_promotion_gate as gate  # noqa: E402
+import optbench_apple as public_apple  # noqa: E402
 import optbench_apple_heldout as apple  # noqa: E402
+import optbench_apple_hf as hf  # noqa: E402
 import optbench_v5_confirm as confirm  # noqa: E402
+import publish_optbench_apple as publish  # noqa: E402
 import token_accounting as ta  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -236,6 +239,84 @@ def test_confirm_cli_knows_the_apple_flags(capsys):
     assert "apple-min-pass" in capsys.readouterr().err
 
 
+# ---------------------------------------------------------------------------
+# HF packager + publish gate boundaries
+# ---------------------------------------------------------------------------
+
+@pytest.fixture(autouse=False)
+def _fake_parquet(monkeypatch):
+    """pyarrow is optional; the staging tree is the thing under test."""
+    monkeypatch.setattr(hf, "_write_parquet",
+                        lambda tasks, path: path.write_bytes(b"parquet-bytes"))
+
+
+def test_hf_validator_flags_non_object_jsonl_rows(tmp_path):
+    """A corrupt line in a staged export is a named issue, not an
+    AttributeError inside the publish gate."""
+    p = tmp_path / "data.jsonl"
+    p.write_text(json.dumps(public_apple.load_tasks_apple()[0].to_public_row())
+                 + "\nnull\n[1]\n")
+    check = hf.validate_public_jsonl(p)
+    assert not check["ok"]
+    assert sum("row is not a JSON object" in i for i in check["issues"]) == 2
+    clean = tmp_path / "good.jsonl"
+    public_apple.export_public_jsonl(public_apple.load_tasks_apple(), clean)
+    assert hf.validate_public_jsonl(clean)["issues"] == []
+
+
+def test_hf_validator_flags_a_shapes_json_that_is_not_a_list():
+    """``shapes_json: "{}"`` parses to JSON, so the old check silently
+    validated the row; a non-list is now a schema failure."""
+    row = public_apple.load_tasks_apple()[0].to_public_row()
+    for bad in ("{}", "3", '"[1, 2]"'):
+        assert any("shapes_json" in i
+                   for i in hf.validate_task_row({**row, "shapes_json": bad})), bad
+    assert hf.validate_task_row(row) == []
+
+
+def test_hf_result_row_validator_reports_garbage_token_counts(tmp_path):
+    """Non-numeric token fields must come back as issues, never as a
+    TypeError from the prompt+completion coverage check."""
+    issues = hf.validate_result_row({"task_id": "oa-pub-001", "solved": True,
+                                     "prompt_tokens": "x", "completion_tokens": 1,
+                                     "total_tokens": 5})
+    assert issues and all("token" in i for i in issues)
+
+
+def test_hf_export_refuses_a_stale_staging_dir(tmp_path, _fake_parquet):
+    """MANIFEST.json hashes every file under the staging dir, so a leftover
+    task dir from an earlier export would ship to the hub unnoticed."""
+    stale = tmp_path / "stage"
+    (stale / "tasks" / "oa-pub-999").mkdir(parents=True)
+    (stale / "tasks" / "oa-pub-999" / "prompt.md").write_text("STALE LEAK")
+    with pytest.raises(ValueError, match="clean directory"):
+        hf.export_hf_dataset(stale)
+    strays = tmp_path / "strays"
+    (strays / "data").mkdir(parents=True)
+    (strays / "data" / "leftover.parquet").write_text("x")
+    with pytest.raises(ValueError, match="clean directory"):
+        hf.export_hf_dataset(strays)
+    # a clean dir stages fine, and re-staging into the same dir stays green
+    clean = tmp_path / "clean"
+    assert hf.export_hf_dataset(clean)["validation_ok"] is True
+    manifest = json.loads((clean / "MANIFEST.json").read_text())
+    assert not [k for k in manifest["files"] if "999" in k]
+    assert hf.export_hf_dataset(clean)["validation_ok"] is True
+
+
+def test_publish_gate_reports_a_refused_staging_dir_without_a_traceback(tmp_path, capsys):
+    """A reused export dir with a stale task dir fails the gate with exit 2
+    and a message; it never uploads and never tracebacks."""
+    out = tmp_path / "exports"
+    (out / "tasks" / "oa-pub-999").mkdir(parents=True)
+    assert publish.main(["--out", str(out)]) == 2
+    err = capsys.readouterr().err
+    assert "clean directory" in err and "Traceback" not in err
+
+
+# ---------------------------------------------------------------------------
+# the composed gate names all four legs
+# ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
 # the composed gate names all four legs
 # ---------------------------------------------------------------------------

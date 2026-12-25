@@ -661,8 +661,8 @@ def _write_grafted(source: Path, patch: Path, plan: list[tuple[int, int, int, st
         out = None
         if tmp is not None:
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            os.fchmod(fd, mode)  # the old file's permissions, whatever the umask
             out = files.enter_context(os.fdopen(fd, "wb"))
+            os.fchmod(out.fileno(), mode)  # the old file's permissions, whatever the umask
         src, pat = files.enter_context(open(source, "rb")), files.enter_context(open(patch, "rb"))
         if os.fstat(src.fileno()).st_size != size:
             raise Refused(f"{source} changed size while the graft was being prepared")
@@ -772,7 +772,19 @@ def graft(target: Path, patch: Path, *, keep_backup: bool = False, replace_symli
         # room for one copy it is the reason there is none. It goes also when the file is the new one by now, or no
         # later graft would remove it. A dry run removes nothing and counts it as free.
         reclaimable = 0
-        for stale in _unfinished(target):
+        leftovers = _unfinished(target)
+        # A caller can give a model or patch a staging-like name, including the
+        # referent of a cache link. Refuse before reaping any of the entries.
+        inputs = {source, patch.resolve(), patch.parent.resolve() / patch.name}
+        cache_dir = directory.resolve()
+        for stale in leftovers:
+            if cache_dir / stale.name in inputs:
+                raise Refused(f"input {stale} has the name of a graft temporary file; move it before grafting")
+        if tmp.is_symlink():
+            raise Refused(f"{tmp} is a symbolic link, not a graft temporary file; move it before grafting")
+        for stale in leftovers:
+            if stale.is_symlink():  # a graft creates files and hard links, never a staging symlink
+                continue
             if dry_run:
                 left = stale.lstat()
                 reclaimable += left.st_blocks * 512 if left.st_nlink == 1 else 0  # a second name frees nothing
@@ -932,13 +944,14 @@ def find_models(paths: list[Path], globs: tuple[str, ...] = DEFAULT_GLOBS) -> li
 
 
 def absent_shards(files: list[Path]) -> list[Path]:
-    """The shards that split models in `files` name in their own file names and that are not beside them."""
+    """The expected shards that are neither regular files nor entries already checked."""
+    checked = set(files)
     absent = {}
     for path in files:
         split = _SPLIT.match(path.name)
         for n in range(1, int(split[3]) + 1) if split else ():
             shard = path.with_name(f"{split[1]}{n:05d}{split[2]}")
-            if not os.path.lexists(shard):  # a link whose file is gone is found, and reported, as a file
+            if shard not in checked and not shard.is_file():
                 absent[shard] = None
     return list(absent)
 

@@ -3,7 +3,10 @@
 Exact section: loss slicing, activation recomputation, checkpoint planning,
 and lossless FP32 storage as BF16 high bits plus INT16 remainder bits.
 CPU tests verify specific shapes and dtypes, not universal GPU bit parity.
-Shape-dependent GEMM and reduction algorithms can change rounding.
+Shape-dependent GEMM and reduction algorithms can change rounding: on
+the CPU fixtures the scored-row logits and weight/hidden gradients
+match bitwise, while the mean loss and bias gradient match to a tight
+tolerance because the full and sliced reductions use different shapes.
 The batch planner does not execute fused kernels or promise GPU speedups.
 
 Approximate section: FP8SqrtVAdamW quantizes first moments and square roots
@@ -42,9 +45,13 @@ def scored_lm_head_loss(
     ``hidden`` is ``[B, T, H]`` (or ``[T, H]``), ``labels`` is aligned to
     positions and already shifted by the caller. Rows whose label is
     ``ignore_index`` never reach the GEMM; kept rows compute the same
-    logits as the full projection — CPU parity is tested for the fixture shapes.
-    With no scored position the loss is 0, with zero gradients; the full
-    projection's mean over nothing is NaN there.
+    logits as the full projection — bitwise, tested on the fixture shapes
+    (with and without a bias).
+    The scalar mean need not be bitwise-stable against ``full_lm_head_loss``:
+    the full path reduces over a padded row set. Tests bound that
+    floating-point difference and pin the per-row losses
+    and gradients bitwise. With no scored position the loss is 0, with
+    zero gradients; the full projection's mean over nothing is NaN there.
     """
     flat_hidden = hidden.reshape(-1, hidden.size(-1))
     flat_labels = labels.reshape(-1)

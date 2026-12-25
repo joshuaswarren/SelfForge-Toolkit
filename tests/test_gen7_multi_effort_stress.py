@@ -166,6 +166,14 @@ def test_effort_weights_refuse_a_cap_that_validate_would_refuse(cap):
 # --- loss: values ----------------------------------------------------------------------------
 
 
+def test_loss_refuses_a_nonfinite_tool_count_instead_of_paying_for_the_rollout():
+    batch = _batch(5)
+    batch[-1] = batch[-1].float()
+    batch[-1][0, 1] = float("inf")  # a verified pass still received credit after the tool term clamped
+    with pytest.raises(ValueError, match="tool counts must be finite"):
+        qwen.grpo_loss(CFG, "compression", *batch)
+
+
 @pytest.mark.parametrize("seed", range(12))
 def test_loss_matches_the_float64_reference_on_random_ragged_steps(seed):
     rng = random.Random(seed)

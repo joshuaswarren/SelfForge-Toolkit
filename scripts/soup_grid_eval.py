@@ -335,9 +335,13 @@ def evaluate_adapter(
 
 
 def _pos_finite(v: Any) -> float | None:
-    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0:
-        return float(v)
-    return None
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    try:
+        fval = float(v)
+    except OverflowError:
+        return None  # a whole number past the float range is not a usable ratio
+    return fval if math.isfinite(fval) and fval > 0 else None
 
 
 def tco_multiplier(metrics: Mapping[str, Any],

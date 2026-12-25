@@ -190,3 +190,46 @@ def test_mine_report_aggregates_outcomes():
     assert rep["outcomes"]["kept"] == 1
     assert rep["outcomes"]["dropped_maj_already_solved"] == 1
     assert rep["outcomes"]["dropped_no_candidates"] == 1
+
+
+def _cand(ans, base=-1.0, plus=0.0, minus=0.0, **extra):
+    d = {"answer": ans, "seq_logp_base": base, "seq_logp_plus": plus,
+         "seq_logp_minus": minus}
+    d.update(extra)
+    return d
+
+
+def test_nonfinite_seq_logp_refused_by_name():
+    task = {"task_id": "t-inf", "gold": "42"}
+    with pytest.raises(ValueError, match=r"non-finite seq_logp.*t-inf"):
+        cbs.mine_task(task, [_cand("42", plus=float("inf"))], verify_fn=lambda t, a: True)
+
+
+def test_nan_base_logp_refused():
+    task = {"task_id": "t-nan", "gold": "42"}
+    with pytest.raises(ValueError, match="non-finite seq_logp"):
+        cbs.mine_task(task, [_cand("42"), _cand("41", base=float("nan"))],
+                      verify_fn=lambda t, a: True)
+
+
+def test_infinite_calls_overflow_refused_by_name():
+    task = {"task_id": "t-calls", "gold": "42"}
+    with pytest.raises(ValueError, match=r"calls.*t-calls"):
+        cbs.mine_task(task, [_cand("42", calls=float("inf"))],
+                      verify_fn=lambda t, a: True)
+
+
+def test_negative_calls_refused():
+    task = {"task_id": "t-neg", "gold": "42"}
+    with pytest.raises(ValueError, match="calls"):
+        cbs.mine_task(task, [_cand("42", calls=-2)],
+                      verify_fn=lambda t, a: True)
+
+
+def test_finite_pool_still_gates_normally():
+    task = {"task_id": "t-ok", "gold": "42"}
+    r = cbs.mine_task(task, [_cand("42", calls=8), _cand("41", calls=2)],
+                      verify_fn=lambda t, a: a == "42")
+    assert r["outcome"] == "dropped_maj_already_solved"
+    assert r["budget"]["maj_calls"] == 10
+    assert r["budget"]["matched"] is True

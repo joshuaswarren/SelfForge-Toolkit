@@ -99,11 +99,20 @@ def task_from_public_row(row: Mapping[str, Any]) -> v5.TaskApple:
 def _normalized_public_row(row: Mapping[str, Any]) -> dict[str, Any]:
     """Canonical dict shape matching ``TaskV5.to_public_row()`` output."""
     out = dict(row)
-    out["input_meta"] = (
-        json.loads(out["input_meta"])
-        if isinstance(out.get("input_meta"), str)
-        else dict(out.get("input_meta") or {})
-    )
+    meta = out.get("input_meta")
+    if isinstance(meta, str):
+        try:
+            meta = json.loads(meta)     # parquet stores it as a JSON string
+        except ValueError:
+            pass                        # validate_task_row reports the non-object
+    elif isinstance(meta, Mapping):
+        meta = dict(meta)
+    elif meta is None:
+        meta = {}
+    # any other value (a number, a list, unparsable JSON) passes through
+    # untouched so validate_task_row reports the non-object instead of
+    # crashing here
+    out["input_meta"] = meta
     return out
 
 
@@ -264,11 +273,9 @@ def chat_with_usage(
     return text, sample, gen_s
 
 
-def extract_candidate_source(body: str) -> str:
-    """Pull the candidate's forward() source out of a model reply."""
-    m = re.findall(r"```(?:python)?\s*(.*?)```", body, re.S)
-    src = (m[-1] if m else
-           body[body.index("def forward"):] if "def forward" in body else body)
+def _trim_to_definitions(src: str) -> str:
+    """Strip chat artifacts, imports and trailing prose from a source slice;
+    "" when nothing parseable is left."""
     src = re.sub(r"<\|[^|]*\|>", "", src)
     keep = [ln for ln in src.splitlines()
             if not ln.lstrip().startswith(("import ", "from "))]
@@ -286,6 +293,26 @@ def extract_candidate_source(body: str) -> str:
     if ends:
         keep = keep[: max(ends)]
     return "\n".join(keep)
+
+
+def extract_candidate_source(body: str) -> str:
+    """Pull the candidate's forward() source out of a model reply."""
+    m = re.findall(r"```(?:python)?\s*(.*?)```", body, re.S)
+    if m:
+        return _trim_to_definitions(m[-1])
+    if "def forward" not in body:
+        return _trim_to_definitions(body)
+    # Unfenced reply: the prompt restates the signature, so prose can
+    # mention `def forward` well before the code. Slice from every
+    # occurrence and keep the first that parses instead of dying on the
+    # first mention (which turned such replies into an empty submission).
+    idx = body.find("def forward")
+    while idx != -1:
+        src = _trim_to_definitions(body[idx:])
+        if src:
+            return src
+        idx = body.find("def forward", idx + 1)
+    return ""
 
 
 def feedback_msg_v5(verdict: Mapping[str, Any], *,

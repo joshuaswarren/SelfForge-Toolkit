@@ -55,12 +55,15 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import shlex
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable, Mapping, Sequence
+import tempfile
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -417,6 +420,8 @@ def merge_ties(
     outside those layers are copied verbatim from ``state_dicts[anchor_idx]``.
     """
     keys = _validate_same_schema(state_dicts)
+    if type(anchor_idx) is not int or anchor_idx not in range(len(state_dicts)):
+        raise ValueError(f"anchor_idx must name a checkpoint at index 0 to {len(state_dicts) - 1}, got {anchor_idx!r}")
     if base_sd is not None:
         _validate_same_schema([base_sd, state_dicts[0]])
     ws = _normalize_weights(weights, len(state_dicts))
@@ -438,7 +443,10 @@ def merge_ties(
         base = base_sd[k].to(torch.float64) if base_sd is not None else torch.zeros_like(t_anchor, dtype=torch.float64)
         trimmed = [_trim_tensor(sd[k].to(torch.float64) - base, density) for sd in state_dicts]
 
-        # Elect sign by weighted total mass (tie-break toward anchor sign)
+        # Elect sign by weighted total mass (tie-break toward anchor sign).
+        # With ``base_sd`` set, the anchor's own task vector is identically
+        # zero, so an exact weighted-mass tie elects sign 0 -> the coordinate
+        # is dropped (no consensus), never silently inherited from one side.
         mass = torch.zeros_like(base)
         for tr, w in zip(trimmed, ws):
             mass = mass + tr * w
@@ -1462,6 +1470,7 @@ def evaluate_soup_sweep(
     grid = list(specs) if specs is not None else default_soup_grid(has_hessians=bool(hessians))
     p_name, p_dir = primary_metric
     rows: list[dict[str, Any]] = []
+    n_evaluated = 0
     best_row: dict[str, Any] | None = None
     best_sd: dict[str, torch.Tensor] | None = None
 
@@ -1473,13 +1482,17 @@ def evaluate_soup_sweep(
             hessians=hessians,
             extra_rl_sds=extra_rl_sds,
         )
-        metrics = dict(eval_fn(spec.name, cand_sd))
-        gate = evaluate_promotion_gate(
-            metrics, incumbent_metrics,
-            sft_metrics=sft_metrics,
-            primary_metric=primary_metric,
-            guard_metrics=guard_metrics,
-        )
+        try:
+            metrics = dict(eval_fn(spec.name, cand_sd))
+            gate = evaluate_promotion_gate(
+                metrics, incumbent_metrics,
+                sft_metrics=sft_metrics,
+                primary_metric=primary_metric,
+                guard_metrics=guard_metrics,
+            )
+        except Exception as exc:  # fail-closed: a failed eval leg is INCOMPLETE, never eligible
+            metrics = {}
+            gate = {"eligible": False, "verdict": "INCOMPLETE", "reason": str(exc)}
         row = {
             "name": spec.name,
             "method": spec.method,
@@ -1488,6 +1501,8 @@ def evaluate_soup_sweep(
             "gate": gate,
         }
         rows.append(row)
+        if gate.get("verdict") != "INCOMPLETE":
+            n_evaluated += 1
         if gate["eligible"]:
             if best_row is None:
                 best_row, best_sd = row, cand_sd
@@ -1510,6 +1525,7 @@ def evaluate_soup_sweep(
         "winner": best_row["name"] if best_row else None,
         "winner_metrics": best_row["metrics"] if best_row else None,
         "winner_state_dict": best_sd,
+        "evaluated": n_evaluated,
         "primary_metric": {"name": p_name, "direction": p_dir},
         "guard_metrics": dict(guard_metrics),
         "incumbent_metrics": dict(incumbent_metrics),
@@ -1535,10 +1551,12 @@ def render_sweep_markdown(report: Mapping[str, Any]) -> str:
     for r in report["candidates"]:
         m = r["metrics"]
         g = r["gate"]
-        reg_metrics = list(dict.fromkeys(x["metric"] for x in g["regressions"]))
+        reg_metrics = list(dict.fromkeys(x["metric"] for x in g.get("regressions") or []))
         verdict = "ELIGIBLE" if g["eligible"] else (
-            "REGRESSED (" + ",".join(reg_metrics) + ")"
-            if reg_metrics else "NO_GAIN"
+            f"INCOMPLETE ({str(g.get('reason') or 'eval failed')[:40]})"
+            if g.get("verdict") == "INCOMPLETE"
+            else ("REGRESSED (" + ",".join(reg_metrics) + ")"
+                  if reg_metrics else "NO_GAIN")
         )
         toks = m.get("total_tokens_to_solve", "—")
         vals = [
@@ -1580,7 +1598,16 @@ def save_adapter_dir(
     from safetensors.torch import save_file
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    save_file(dict(sd), str(out_dir / "adapter_model.safetensors"), metadata={"format": "pt"})
+    # Write through a sibling temp file so a crash mid-save can never leave a
+    # truncated adapter_model.safetensors at the final path.
+    final = out_dir / "adapter_model.safetensors"
+    tmp = out_dir / f".adapter_model.safetensors.tmp-{os.getpid()}"
+    try:
+        save_file(dict(sd), str(tmp), metadata={"format": "pt"})
+        os.replace(tmp, final)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     cfg: dict[str, Any] = {}
     if template_dir is not None and (template_dir / "adapter_config.json").is_file():
         cfg = json.loads((template_dir / "adapter_config.json").read_text())
@@ -1593,6 +1620,20 @@ def save_adapter_dir(
     if cfg:
         (out_dir / "adapter_config.json").write_text(json.dumps(cfg, indent=2) + "\n")
     return out_dir
+
+
+@contextmanager
+def staged_grid(out_dir: Path) -> Iterator[Path]:
+    """Publish a complete grid with one rename, without overwriting an existing run."""
+    if out_dir.is_symlink() or (out_dir.exists() and (not out_dir.is_dir() or any(out_dir.iterdir()))):
+        raise ValueError(f"{out_dir} must be a new or empty directory")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f".{out_dir.name}.staging-", dir=out_dir.parent) as tmp:
+        stage = Path(tmp) / "grid"
+        stage.mkdir()
+        yield stage
+        # Directory rename also refuses a destination that became nonempty meanwhile.
+        os.replace(stage, out_dir)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1631,29 +1672,30 @@ def main(argv: list[str] | None = None) -> int:
     specs = (ties_micro_sweep_grid(full_attn_only=args.full_attn_only)
              if args.grid == "ties-micro"
              else default_soup_grid(full_attn_only=args.full_attn_only))
-    args.out_dir.mkdir(parents=True, exist_ok=True)
 
     if args.build_grid_only:
-        manifest = []
-        for spec in specs:
-            cand_sd, info = build_soup_candidate(
-                spec, sft_sd, rl_sd,
-                lora_alpha=lora_alpha, target_rank=rank, extra_rl_sds=extra_sds,
-            )
-            dest = save_adapter_dir(
-                cand_sd, args.out_dir / spec.name,
-                template_dir=args.sft,
-                cfg_override={"r": rank, "lora_alpha": int(lora_alpha)},
-            )
-            info["adapter_dir"] = str(dest)
-            manifest.append(info)
-        (args.out_dir / "sweep_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        manifest: list[dict[str, Any]] = []
+        with staged_grid(args.out_dir) as staging:
+            for spec in specs:
+                cand_sd, info = build_soup_candidate(
+                    spec, sft_sd, rl_sd,
+                    lora_alpha=lora_alpha, target_rank=rank, extra_rl_sds=extra_sds,
+                )
+                save_adapter_dir(
+                    cand_sd, staging / spec.name,
+                    template_dir=args.sft,
+                    cfg_override={"r": rank, "lora_alpha": int(lora_alpha)},
+                )
+                info["adapter_dir"] = str(args.out_dir / spec.name)
+                manifest.append(info)
+            (staging / "sweep_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         print(json.dumps({"built": len(manifest), "out_dir": str(args.out_dir)}, indent=2))
         return 0
 
     if not args.incumbent_metrics or not args.eval_cmd:
         ap.error("--incumbent-metrics and --eval-cmd are required unless --build-grid-only is set")
 
+    args.out_dir.mkdir(parents=True, exist_ok=True)
     incumbent = json.loads(args.incumbent_metrics.read_text())
     sft_m = json.loads(args.sft_metrics.read_text()) if args.sft_metrics else None
 
@@ -1684,6 +1726,11 @@ def main(argv: list[str] | None = None) -> int:
     md = render_sweep_markdown(report)
     (args.out_dir / "leaderboard.md").write_text(md)
     print(md)
+    if report["evaluated"] == 0:
+        # every eval leg failed (e.g. a mistyped --eval-cmd): that is an
+        # unusable sweep, not a "no candidate was good enough" HOLD
+        print("[soup] error: no candidate was evaluated", file=sys.stderr)
+        return 1
     return 0
 
 

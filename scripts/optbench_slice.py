@@ -19,6 +19,11 @@ T = TypeVar("T")
 
 
 def serve_slice(rows: Sequence[T], holdout_n: int, split: str) -> list[T]:
+    if holdout_n < 0:
+        # A negative holdout would silently move the boundary into the head
+        # of the file (rows[-holdout_n:] is the FIRST |n| rows), so the
+        # train/val split must refuse it like an oversized holdout does.
+        raise ValueError(f"holdout_n={holdout_n} must be non-negative")
     if not holdout_n:
         return list(rows)
     if holdout_n >= len(rows):

@@ -28,6 +28,7 @@ import functools
 import json
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from math import isfinite
 
 import torch
 
@@ -156,9 +157,20 @@ class NestedOrder:
             raise ValueError(f"budgets must fall from all {count} experts to at least 1, got {budgets}")
         if layers not in (None, len(order)) or experts not in (None, count):
             raise ValueError(f"the order is for {len(order)} layers of {count} experts, not {layers} of {experts}")
+        # Older orders may omit the receipt, but a present receipt must describe the same pruning walk.
+        if not isinstance(removals, list) or (removals and (
+                len(removals) != len(order) or any(not isinstance(layer, list) or len(layer) != count
+                                                  for layer in removals))):
+            raise ValueError("malformed removals: expected a complete list per layer")
         try:
             steps = tuple(tuple(Removal(**r) for r in layer) for layer in removals)
-        except TypeError as error:
+            for kept, layer in zip(order, steps):
+                for expert, step in zip(reversed(kept), layer):
+                    if (type(step.expert) is not int or step.expert != expert or type(step.fallback) is not bool
+                            or not all(type(value) in (int, float) and isfinite(value)
+                                       for value in (step.cost, step.r_ending, step.r_response))):
+                        raise ValueError("malformed removals: invalid expert, fallback flag or non-finite score")
+        except (TypeError, OverflowError) as error:
             raise ValueError(f"malformed removals: {error}") from None
         return cls(tuple(budgets), tuple(map(tuple, order)), steps)
 
@@ -260,8 +272,11 @@ def _check_pools(model: torch.nn.Module, pools: Pools) -> list[torch.nn.Module]:
     if len(pools) != len(gates):
         raise ValueError(f"{len(pools)} pools for {len(gates)} MoE blocks")
     for gate, pool in zip(gates, pools):
-        if list(pool) != sorted(set(pool)) or not gate.top_k <= len(pool) or pool[0] < 0 or pool[-1] >= gate.num_experts:
-            raise ValueError(f"a pool must be ascending ids of {gate.top_k} to {gate.num_experts} experts, got {pool}")
+        if (any(type(e) is not int for e in pool) or list(pool) != sorted(set(pool))
+                or not gate.top_k <= len(pool) or pool[0] < 0 or pool[-1] >= gate.num_experts):
+            raise ValueError(
+                f"a pool must be ascending ids (integers) of {gate.top_k} to {gate.num_experts} experts, got {pool}"
+            )
     return gates
 
 

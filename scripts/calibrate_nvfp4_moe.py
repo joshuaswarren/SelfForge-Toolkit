@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import time
 from pathlib import Path
@@ -60,6 +61,11 @@ def build_corpus(corpus_paths: list[Path], slice_path: Path,
         lines += [ln.strip() for ln in p.read_text().splitlines() if ln.strip()]
     if not lines:
         raise SystemExit("calibration corpus is empty")
+    if not math.isfinite(safety_frac) or safety_frac < 0:
+        # NaN compares false against > 0, so it used to skip the safety mix
+        # silently while the receipt still recorded the flag.
+        raise SystemExit(
+            f"--safety-frac must be a finite number >= 0, got {safety_frac!r}")
     if safety_frac > 0:
         lines = safety_calib.interleave(
             lines, safety_calib.load_slice(slice_path), safety_frac, seed)

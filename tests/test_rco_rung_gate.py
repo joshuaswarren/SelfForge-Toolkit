@@ -110,3 +110,55 @@ def test_evals_missing_metric_fail_closed(tmp_path):
     hi.write_text(json.dumps({"bpw": 3.5, "other": 1}))
     with pytest.raises(SystemExit):
         g.main(["check-evals", "--eval", f"lo={lo}", "--eval", f"hi={hi}"])
+
+
+def test_evals_nan_score_fail_closed(tmp_path):
+    lo = tmp_path / "lo.json"
+    hi = tmp_path / "hi.json"
+    lo.write_text('{"bpw": 2.75, "safety": {"pass_rate": 0.9}}')
+    # json.loads accepts bare NaN; a NaN score can never violate x < y - tol,
+    # so it used to pass the gate unchecked.
+    hi.write_text('{"bpw": 3.5, "safety": {"pass_rate": NaN}}')
+    with pytest.raises(SystemExit):
+        g.main(["check-evals", "--eval", f"lo={lo}", "--eval", f"hi={hi}"])
+
+
+def test_evals_huge_int_score_fail_closed(tmp_path):
+    lo = tmp_path / "lo.json"
+    hi = tmp_path / "hi.json"
+    lo.write_text('{"bpw": 2.75, "safety": {"pass_rate": 0.9}}')
+    # json parses a 400-digit integer as int; float() then raises
+    # OverflowError, which must land in the same named refusal.
+    hi.write_text('{"bpw": 3.5, "safety": {"pass_rate": ' + "9" * 400 + "}}")
+    with pytest.raises(SystemExit):
+        g.main(["check-evals", "--eval", f"lo={lo}", "--eval", f"hi={hi}"])
+
+
+def test_evals_huge_int_bpw_fail_closed(tmp_path):
+    lo = tmp_path / "lo.json"
+    hi = tmp_path / "hi.json"
+    lo.write_text('{"bpw": ' + "9" * 400 + ', "safety": {"pass_rate": 0.9}}')
+    hi.write_text('{"bpw": 3.5, "safety": {"pass_rate": 0.95}}')
+    # math.isfinite on the same kind of integer raises OverflowError
+    with pytest.raises(SystemExit):
+        g.main(["check-evals", "--eval", f"lo={lo}", "--eval", f"hi={hi}"])
+
+
+def test_evals_partial_bpw_fail_closed(tmp_path):
+    lo = tmp_path / "lo.json"
+    hi = tmp_path / "hi.json"
+    lo.write_text(json.dumps({"safety": {"pass_rate": 0.9}}))
+    hi.write_text(json.dumps({"bpw": 3.5, "safety": {"pass_rate": 0.95}}))
+    with pytest.raises(SystemExit):
+        g.main(["check-evals", "--eval", f"lo={lo}", "--eval", f"hi={hi}"])
+
+
+def test_evals_nan_tolerance_fail_closed(tmp_path):
+    lo = tmp_path / "lo.json"
+    hi = tmp_path / "hi.json"
+    lo.write_text(json.dumps({"bpw": 2.75, "safety": {"pass_rate": 0.95}}))
+    hi.write_text(json.dumps({"bpw": 3.5, "safety": {"pass_rate": 0.5}}))
+    # a NaN tolerance turns every comparison False - the drop would pass
+    with pytest.raises(SystemExit):
+        g.main(["check-evals", "--eval", f"lo={lo}", "--eval", f"hi={hi}",
+                "--tolerance", "nan"])

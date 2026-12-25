@@ -85,3 +85,41 @@ def test_sighting_timestamps_track_first_and_last():
     r = fr.record(ledger, "fp1", ["g2"], ts="2026-12-19T00:00:00Z")
     assert r["first_seen"] == "2026-12-18T00:00:00Z"
     assert ledger["fp1"]["last_seen"] == "2026-12-19T00:00:00Z"
+
+
+def test_load_refuses_a_ledger_entry_that_is_not_an_entry(tmp_path):
+    # a hand-edited or truncated ledger must fail loudly here, not pay
+    # duplicate credit (a string 'gates' spreads into per-character gates)
+    # or crash record() unnamed (a string sightings).
+    p = tmp_path / "ledger.json"
+    p.write_text('{"abc": 5}')
+    with pytest.raises(ValueError, match="is not a ledger entry"):
+        fr.load(p)
+
+
+def test_load_refuses_string_gates_that_would_spread(tmp_path):
+    p = tmp_path / "ledger.json"
+    p.write_text(json.dumps({"abc": {"gates": "ane", "sightings": 1,
+                                     "first_seen": "t1", "last_seen": "t1"}}))
+    with pytest.raises(ValueError, match="is not a ledger entry"):
+        fr.load(p)
+
+
+def test_load_refuses_string_sightings_that_would_crash_record(tmp_path):
+    p = tmp_path / "ledger.json"
+    p.write_text(json.dumps({"abc": {"gates": ["ane"], "sightings": "1",
+                                     "first_seen": None, "last_seen": None}}))
+    with pytest.raises(ValueError, match="is not a ledger entry")
+
+
+def test_well_formed_ledger_still_loads(tmp_path):
+    p = tmp_path / "ledger.json"
+    p.write_text(json.dumps({"abc": {"gates": ["ane", "reproduced"], "sightings": 3,
+                                     "first_seen": "t1", "last_seen": "t9"},
+                             "def": {"gates": [], "sightings": 0,
+                                     "first_seen": None, "last_seen": None}}))
+    ledger = fr.load(p)
+    assert ledger["abc"]["sightings"] == 3 and ledger["def"]["gates"] == []
+    # and recording against it still pays only the new gates
+    r = fr.record(ledger, "abc", ["ane", "impact"])
+    assert r["credit"] == 1 and r["new_gates"] == ["impact"]

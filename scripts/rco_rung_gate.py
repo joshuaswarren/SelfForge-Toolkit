@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -149,10 +150,23 @@ def check_evals(evals: list[tuple[str, dict]], metric: str,
     rows = []
     for name, blob in evals:
         score = _dig(blob, metric)
-        rows.append({"rung": name, "score": float(score),
+        try:
+            score = float(score)
+        except (TypeError, ValueError):
+            raise SystemExit(f"{name}: metric {metric!r} is not a number: {score!r}")
+        # NaN/inf can never violate x < y - tolerance, so one would pass the
+        # gate unchecked; refuse instead of passing on a score that says nothing.
+        if not math.isfinite(score):
+            raise SystemExit(f"{name}: metric {metric!r} is not a finite number: {score!r}")
+        rows.append({"rung": name, "score": score,
                      "bpw": blob.get("bpw")})
     if any(r["bpw"] is not None for r in rows):
-        rows.sort(key=lambda r: (r["bpw"] if r["bpw"] is not None else 0))
+        # A rung with no bpw used to sort as 0 (the lowest), silently
+        # reordering the comparison; every file needs a finite bpw, or none.
+        if not all(isinstance(r["bpw"], (int, float)) and not isinstance(r["bpw"], bool)
+                   and math.isfinite(r["bpw"]) for r in rows):
+            raise SystemExit("rungs order by bpw: every eval needs a finite 'bpw', or none")
+        rows.sort(key=lambda r: r["bpw"])
     violations = []
     for lo, hi in zip(rows, rows[1:]):
         if hi["score"] < lo["score"] - tolerance:
@@ -186,6 +200,8 @@ def main(argv=None) -> int:
     else:
         if len(a.evals) < 2:
             ap.error("check-evals needs >= 2 --eval entries")
+        if not math.isfinite(a.tolerance):
+            ap.error("--tolerance must be a finite number")
         evals = []
         for spec in a.evals:
             name, _, path = spec.partition("=")

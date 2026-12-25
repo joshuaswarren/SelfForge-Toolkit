@@ -26,6 +26,8 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import sys
+from pathlib import Path
 
 
 def _finite(v) -> bool:
@@ -34,8 +36,7 @@ def _finite(v) -> bool:
         return math.isfinite(v)
     except OverflowError:
         return False
-import sys
-from pathlib import Path
+
 
 SCHEMA = "selfforge-spec-retention-floor/1"
 REFUSE = 44

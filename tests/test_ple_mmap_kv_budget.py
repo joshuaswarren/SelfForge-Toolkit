@@ -148,7 +148,7 @@ def test_estimate_budget_rejects_negative_context():
 def test_cli_rejects_negative_dims():
     for flag in ("--layers", "--kv-heads", "--head-dim", "--kv-dtype-bytes"):
         args = ["--layers", "2", "--kv-heads", "2", "--head-dim", "4",
-                "--context-tokens", "256", "--host-gb", "64"]
+                "--kv-dtype-bytes", "2", "--context-tokens", "256", "--host-gb", "64"]
         args[args.index(flag) + 1] = "-1"
         with pytest.raises(SystemExit):
             pmb.main(args)

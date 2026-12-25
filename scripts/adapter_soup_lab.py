@@ -503,7 +503,8 @@ def merge_dare_ties(
     if not (0.0 <= drop_rate < 1.0):
         raise ValueError(f"drop_rate must be in [0, 1), got {drop_rate!r}")
     keys = _validate_same_schema(state_dicts)
-    anchor_idx = range(len(state_dicts))[anchor_idx]
+    if type(anchor_idx) is not int or anchor_idx not in range(len(state_dicts)):
+        raise ValueError(f"anchor_idx must name a checkpoint at index 0 to {len(state_dicts) - 1}, got {anchor_idx!r}")
     if base_sd is not None:
         _validate_same_schema([base_sd, state_dicts[0]])
 

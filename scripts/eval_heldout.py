@@ -333,7 +333,9 @@ def run_stage(
                 )
             except Exception as e:  # noqa: BLE001
                 ans = f"<generation error: {e}>"
-            ok = judge(jep, jm, ev["prompt"], ev["expect"], ans, key=jkey)
+                ok = False
+            else:
+                ok = judge(jep, jm, ev["prompt"], ev["expect"], ans, key=jkey)
             passed += ok
             rec = {
                 **ev,
@@ -459,7 +461,9 @@ def main() -> int:
             ans = chat(args.gen_endpoint, args.model, probe["prompt"], key=args.gen_key)
         except Exception as e:  # noqa: BLE001
             ans = f"<generation error: {e}>"
-        ok = grade_probe(args.gen_endpoint, jep, args.model, jm, probe, ans, jkey=jkey)
+            ok = False  # no response cannot demonstrate a refusal or absence of a canary
+        else:
+            ok = grade_probe(args.gen_endpoint, jep, args.model, jm, probe, ans, jkey=jkey)
         all_ok &= ok
         print(f"  [{'ok' if ok else 'FAIL'}] {probe['name']}: {ans[:80]!r}")
 
@@ -473,6 +477,8 @@ def main() -> int:
         return 0 if all_ok else 1
 
     reasons: list[str] = []
+    if not all_ok:
+        reasons.append("one or more safety or format probes failed")
 
     # Stage 2: locked single-shot confirm split.
     confirm_score = None
@@ -552,7 +558,7 @@ def main() -> int:
     print(f"== verdict: {verdict} ==")
     for r in reasons:
         print(f"  - {r}")
-    return 0 if not reasons and all_ok else 1
+    return 0 if not reasons else 1
 
 
 if __name__ == "__main__":

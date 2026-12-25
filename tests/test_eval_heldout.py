@@ -250,7 +250,7 @@ def test_agent_note_rows_default_kind_host_and_note():
 # --- run_stage: the recorder (added by the harness audit) -------------------
 
 
-def test_run_stage_records_tokens_writes_jsonl_and_judges_generation_errors(tmp_path, monkeypatch, capsys):
+def test_run_stage_records_tokens_and_writes_ungraded_generation_errors(tmp_path, monkeypatch, capsys):
     calls = []
     sample = ta.TokenSample(11, 7, 3, 21, estimated=False)
 
@@ -280,7 +280,7 @@ def test_run_stage_records_tokens_writes_jsonl_and_judges_generation_errors(tmp_
     assert (results[0]["prompt_tokens"], results[0]["total_tokens"]) == (11, 21)
     assert results[0]["gen_s"] == results[0]["wall_s"] == 0.123
     assert results[1]["answer"] == "<generation error: socket closed>"
-    assert verdicts == [("http://j/v1", "jm", "the fix"), ("http://j/v1", "jm", "<generation error: socket closed>")]
+    assert verdicts == [("http://j/v1", "jm", "the fix")]
     lines = out_path.read_text().strip().splitlines()
     assert [json.loads(line)["eval_id"] for line in lines] == ["a", "b"]
     assert "2/2 pass=1" in capsys.readouterr().out

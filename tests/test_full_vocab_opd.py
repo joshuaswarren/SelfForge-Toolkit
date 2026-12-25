@@ -713,3 +713,34 @@ class TestGen5DPGFusion:
         assert cfg.tile_projection is True
         assert cfg.student_temperature == 1.5 and cfg.teacher_temperature == 1.5
         assert cfg.student_softcap == 30.0 and cfg.teacher_softcap == 30.0
+
+
+def test_config_refuses_nonfinite_temperatures():
+    with pytest.raises(ValueError, match="student_temperature"):
+        OPDConfig(student_temperature=float("nan")).validate()
+    with pytest.raises(ValueError, match="student_temperature"):
+        OPDConfig(student_temperature=float("inf")).validate()
+    with pytest.raises(ValueError, match="teacher_temperature"):
+        OPDConfig(teacher_temperature=float("nan")).validate()
+
+
+def test_config_refuses_nonfinite_softcaps():
+    with pytest.raises(ValueError, match="student_softcap"):
+        OPDConfig(student_softcap=float("nan")).validate()
+    with pytest.raises(ValueError, match="teacher_softcap"):
+        OPDConfig(teacher_softcap=float("inf")).validate()
+    assert OPDConfig(student_softcap=None).validate() is None
+
+
+def test_head_ref_from_dict_refuses_bad_scaling():
+    good = {"vocab_size": 8, "hidden_size": 4, "has_bias": False,
+            "head_sha256": "ab" * 32}
+    with pytest.raises(ValueError, match="temperature"):
+        LMHeadRef.from_dict({**good, "temperature": 0.0})
+    with pytest.raises(ValueError, match="temperature"):
+        LMHeadRef.from_dict({**good, "temperature": float("nan")})
+    with pytest.raises(ValueError, match="softcap"):
+        LMHeadRef.from_dict({**good, "softcap": -2.0})
+    ref = LMHeadRef.from_dict({**good, "temperature": 0.7, "softcap": 2.0})
+    assert ref.temperature == 0.7 and ref.softcap == 2.0
+    assert LMHeadRef.from_dict(good).softcap is None

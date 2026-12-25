@@ -623,6 +623,8 @@ def import_pack(path: Path | str, into: Path | str) -> Report:
         after = verify_pack(stage / "pack")
         if after.manifest != before.manifest:
             raise PackError(f"{path}: changed while it was read")
+        if os.path.lexists(into):  # export does this too: `into` may appear while the pack is read
+            raise PackError(f"{into}: exists already")
         os.rename(stage / "pack", into)
         return after
     finally:

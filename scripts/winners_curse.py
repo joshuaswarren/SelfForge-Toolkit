@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import math
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -32,7 +33,10 @@ def mcnemar_exact_two_sided(b: int, c: int) -> float:
     if n == 0:
         return 1.0
     k = min(b, c)
-    p = 2.0 * sum(math.comb(n, i) for i in range(k + 1)) / float(2.0**n)
+    # The sum stays a big int and 1 << n is the exact denominator; float() runs
+    # once at the end, so n past the float range (n >= 1024, where 2.0**n raises
+    # OverflowError) still yields a p-value.
+    p = float(Fraction(2 * sum(math.comb(n, i) for i in range(k + 1)), 1 << n))
     return min(p, 1.0)
 
 

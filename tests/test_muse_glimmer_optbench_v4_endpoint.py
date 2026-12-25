@@ -252,3 +252,36 @@ def test_verifier_fault_is_a_failed_task_not_a_dead_run(shootout, monkeypatch):
     assert rows[1]["verdict"] == "pass" and rows[1]["solved"] is True
     summary = json.loads(out.with_suffix(".summary.json").read_text())
     assert (summary["parity_pass"], summary["fail"], summary["gpu_wins"]) == (1, 1, 1)
+
+
+def test_a_pass_below_the_speedup_bar_gets_feedback_not_a_break(shootout, monkeypatch):
+    # a pass under MIN_SPEEDUP used to end the retry loop and leave the task
+    # unsolved; it must feed back like any other miss until the bar is met
+    run, out = shootout
+    calls = []
+
+    def verify(source, task, **kwargs):
+        calls.append(source)
+        if len(calls) == 1:
+            return {"verdict": "pass", "speedup": 1.0}  # below the fixture's 1.1 bar
+        return {"verdict": "pass", "speedup": 2.0}
+
+    monkeypatch.setitem(sys.modules, "kernel_verifier",
+                        SimpleNamespace(verify_kernel=verify))
+    monkeypatch.setitem(sys.modules, "optbench_eval", SimpleNamespace(
+        task_prompt=lambda task: "test task",
+        feedback_msg=lambda verdict: verdict.get("reason")
+        or f"speedup {verdict.get('speedup')} below the bar",
+    ))
+    assert run() == 0
+    assert len(calls) == 2  # the slow pass fed back instead of ending the loop
+    rows = [json.loads(line) for line in out.read_text().splitlines()]
+    assert len(rows) == 1
+    assert rows[0]["verdict"] == "pass" and rows[0]["solved"] is True
+
+
+def test_bar_met_only_when_the_speedup_clears_the_floor():
+    assert v4ep._bar_met({"verdict": "pass", "speedup": 2.0}, 1.1)
+    assert not v4ep._bar_met({"verdict": "pass", "speedup": 1.0}, 1.1)
+    assert not v4ep._bar_met({"verdict": "pass"}, 1.1)
+    assert not v4ep._bar_met({"verdict": "fail", "reason": "no_turn"}, 1.1)

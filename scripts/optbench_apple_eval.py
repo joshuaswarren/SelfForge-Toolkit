@@ -252,20 +252,10 @@ def chat_with_usage(
         except (json.JSONDecodeError, UnicodeDecodeError):
             raise ChatReplyError("chat reply is not valid JSON") from None
     gen_s = time.monotonic() - t0
-    if not isinstance(payload, dict):
-        raise ChatReplyError("chat reply: expected a JSON object")
-    choices = payload.get("choices")
-    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-        raise ChatReplyError("chat reply must contain a choice object")
-    msg = choices[0].get("message")
-    if not isinstance(msg, dict):
-        raise ChatReplyError("chat reply: expected a message object")
-    for field in ("content", "reasoning_content"):
-        if msg.get(field) is not None and not isinstance(msg[field], str):
-            raise ChatReplyError(f"chat reply: {field} must be text or null")
-    content = msg.get("content") or ""
-    reasoning = msg.get("reasoning_content") or ""
-    text = content or reasoning
+    try:
+        text, reasoning = ta.completion_text(payload)
+    except ValueError as exc:
+        raise ChatReplyError(str(exc)) from None
     prompt_text = "\n".join(str(m.get("content") or "") for m in messages)
     sample = ta.extract_usage_tokens(
         payload, text=text, prompt_text=prompt_text, reasoning_text=reasoning)

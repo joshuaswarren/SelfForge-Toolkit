@@ -607,7 +607,8 @@ def _shared_flags(args) -> dict:
             "batch": args.batch, "lr": args.lr, "warmup": args.warmup, "schedule": args.schedule,
             "weight_decay": args.weight_decay, "clip": args.clip, "seed": args.seed,
             "seq_len": args.seq_len, "gen8_optimizer": args.gen8_optimizer,
-            "nf4": args.nf4, "dtype": args.dtype}
+            "tau": args.tau, "contrast": args.contrast, "device": args.device,
+            "grad_checkpoint": args.grad_checkpoint, "nf4": args.nf4, "dtype": args.dtype}
 
 
 def _run_stage(model, rows, args, tokenizer_source: Path, epochs: float,
@@ -638,16 +639,16 @@ def _run_stage(model, rows, args, tokenizer_source: Path, epochs: float,
 def cmd_catalyst(args) -> int:
     post = Path(args.post)
     rows = read_jsonl(Path(args.corpus))
+    epochs = args.epochs if args.epochs is not None else 1.0
     recipe = {"stage": "catalyst", "corpus_sha256": sha256_file(Path(args.corpus)),
-              **_shared_flags(args)}
+              "epochs": epochs, "steps": args.steps, **_shared_flags(args)}
     cache = CatalystCache(Path(args.cache))
 
     def build(work: Path) -> None:
         model = load_model(post, dtype=args.dtype, nf4=args.nf4, device=args.device,
                            grad_checkpoint=args.grad_checkpoint)
         try:
-            _run_stage(model, rows, args, post, epochs=args.epochs if args.epochs is not None else 1.0,
-                       cap=args.steps, out=work, stage="catalyst")
+            _run_stage(model, rows, args, post, epochs=epochs, cap=args.steps, out=work, stage="catalyst")
         finally:
             del model
             if torch.cuda.is_available():

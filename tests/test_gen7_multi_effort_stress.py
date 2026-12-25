@@ -100,6 +100,20 @@ def test_effort_weights_do_not_depend_on_the_count_dtype(dtype):
         torch.testing.assert_close(got.double(), expected, rtol=1e-5, atol=0)
 
 
+def test_fractional_optimizer_step_counts_are_refused():
+    batch = _batch(6, seed=4)
+    counts = batch[MASK].sum((1, 2))
+    exact_float = counts.to(torch.float64)
+    torch.testing.assert_close(
+        qwen.grpo_loss(CFG, "compression", *batch, step_tokens=exact_float).float(),
+        qwen.grpo_loss(CFG, "compression", *batch, step_tokens=counts),
+    )
+    exact_float[0] += 0.5
+    with pytest.raises(ValueError, match="step_tokens.*whole"):
+        qwen.grpo_loss(CFG, "compression", *batch, step_tokens=exact_float)
+    assert batch[0].grad is None
+
+
 def test_the_step_total_does_not_wrap_at_int64():
     step = torch.tensor([2**62, 2**62, 2**61])
     torch.testing.assert_close(qwen.effort_weights(step, CAP), torch.tensor([5/6, 5/6, 5/3]))

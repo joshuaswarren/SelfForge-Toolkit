@@ -232,6 +232,17 @@ def _lora_pairs(sd: StateDict) -> list[tuple[str, str, str]]:
             pairs.append((prefix, k, kb))
     if not pairs:
         raise ValueError("No .lora_A. / .lora_B. tensor pairs found")
+    if len({prefix for prefix, _, _ in pairs}) != len(pairs):
+        raise ValueError("multiple LoRA adapter pairs for the same module")
+    paired = {k for _, ka, kb in pairs for k in (ka, kb)}
+    orphan_b = sorted(k for k in sd if ".lora_B." in k and k not in paired)
+    if orphan_b:
+        raise ValueError(f"lora_B without matching lora_A: {orphan_b[:5]}")
+    non_lora = sorted(k for k in sd if k not in paired)
+    if non_lora:
+        raise ValueError(
+            f"LoRA state dict has non-LoRA tensors that delta conversion would "
+            f"silently drop: {non_lora[:5]}")
     return pairs
 
 
@@ -251,6 +262,8 @@ def lora_to_effective_deltas(
         A = sd[ka]
         B = sd[kb]
         rank = int(r) if r is not None else int(A.shape[0])
+        if r is not None and rank != int(A.shape[0]):
+            raise ValueError(f"{prefix}: r={rank} does not match A rank {int(A.shape[0])}")
         if A.shape[0] != B.shape[1]:
             raise ValueError(f"{prefix}: rank mismatch A={tuple(A.shape)} vs B={tuple(B.shape)}")
         scale = float(lora_alpha) / float(rank)
@@ -1234,6 +1247,8 @@ def build_soup_candidate(
     target_rank: int | None = None,
     hessians: Mapping[str, torch.Tensor] | None = None,
     extra_rl_sds: Sequence[StateDict] | None = None,
+    rl_lora_alpha: float | None = None,
+    extra_lora_alphas: Sequence[float] | None = None,
 ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
     """Build one soup candidate from SFT + RL (plus optional extra RL checkpoints).
 
@@ -1257,13 +1272,23 @@ def build_soup_candidate(
 
     # Exact rank-concat fast path for 2-way linear LoRA when requested explicitly
     if lora_mode and spec.method == "concat_lora" and not extra_rl_sds:
+        if rl_lora_alpha is not None and rl_lora_alpha != lora_alpha:
+            raise ValueError("concat_lora requires equal parent alphas; use linear to merge different alphas")
         sd_out = concat_lora_soup(sft_sd, rl_sd, w_sft=w_sft)
         return sd_out, {"name": spec.name, "method": "concat_lora", "w_sft": w_sft, "lora_mode": True}
 
     if lora_mode:
         d_sft, meta = lora_to_effective_deltas(sft_sd, lora_alpha=lora_alpha)
-        d_rl, _ = lora_to_effective_deltas(rl_sd, lora_alpha=lora_alpha)
-        d_extras = [lora_to_effective_deltas(e, lora_alpha=lora_alpha)[0] for e in (extra_rl_sds or [])]
+        # Each adapter's Delta W is (its own alpha / r) * B @ A; reusing the
+        # SFT alpha for a differently-scaled RL/extra adapter silently
+        # rescales its task vector (e.g. alpha 16 read as 64 = 4x weight).
+        d_rl, _ = lora_to_effective_deltas(
+            rl_sd, lora_alpha=float(rl_lora_alpha) if rl_lora_alpha is not None else lora_alpha)
+        alphas = list(extra_lora_alphas) if extra_lora_alphas is not None else [lora_alpha] * len(extra_rl_sds or [])
+        if len(alphas) != len(extra_rl_sds or []):
+            raise ValueError("extra_lora_alphas length must match extra_rl_sds")
+        d_extras = [lora_to_effective_deltas(e, lora_alpha=float(a))[0]
+                    for e, a in zip(extra_rl_sds or [], alphas, strict=True)]
         work_sft, work_rl, work_extras = d_sft, d_rl, d_extras
         in_rank = next(iter(meta.values()))["in_rank"]
         out_rank = int(target_rank or in_rank)
@@ -1469,6 +1494,8 @@ def evaluate_soup_sweep(
     target_rank: int | None = None,
     hessians: Mapping[str, torch.Tensor] | None = None,
     extra_rl_sds: Sequence[StateDict] | None = None,
+    rl_lora_alpha: float | None = None,
+    extra_lora_alphas: Sequence[float] | None = None,
 ) -> dict[str, Any]:
     """Run a zero-training-cost sweep over soup candidates and pick a winner if and only if strictly better."""
     grid = list(specs) if specs is not None else default_soup_grid(has_hessians=bool(hessians))
@@ -1485,6 +1512,8 @@ def evaluate_soup_sweep(
             target_rank=target_rank,
             hessians=hessians,
             extra_rl_sds=extra_rl_sds,
+            rl_lora_alpha=rl_lora_alpha,
+            extra_lora_alphas=extra_lora_alphas,
         )
         try:
             metrics = dict(eval_fn(spec.name, cand_sd))
@@ -1662,9 +1691,15 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     sft_sd, sft_cfg = load_adapter_dir(args.sft)
-    rl_sd, _ = load_adapter_dir(args.rl)
-    extra_sds = [load_adapter_dir(p)[0] for p in args.extra_rl]
+    rl_sd, rl_cfg = load_adapter_dir(args.rl)
+    extra_sds, extra_cfgs = [], []
+    for p in args.extra_rl:
+        sd, cfg = load_adapter_dir(p)
+        extra_sds.append(sd)
+        extra_cfgs.append(cfg)
     lora_alpha = float(sft_cfg.get("lora_alpha", 64.0))
+    rl_lora_alpha = float(rl_cfg.get("lora_alpha", lora_alpha))
+    extra_lora_alphas = [float(c.get("lora_alpha", lora_alpha)) for c in extra_cfgs]
     rank = int(sft_cfg.get("r", 32))
 
     specs = (ties_micro_sweep_grid(full_attn_only=args.full_attn_only)
@@ -1678,6 +1713,7 @@ def main(argv: list[str] | None = None) -> int:
                 cand_sd, info = build_soup_candidate(
                     spec, sft_sd, rl_sd,
                     lora_alpha=lora_alpha, target_rank=rank, extra_rl_sds=extra_sds,
+                    rl_lora_alpha=rl_lora_alpha, extra_lora_alphas=extra_lora_alphas,
                 )
                 save_adapter_dir(
                     cand_sd, staging / spec.name,
@@ -1712,6 +1748,7 @@ def main(argv: list[str] | None = None) -> int:
         specs=specs, sft_metrics=sft_m,
         primary_metric=(args.primary_metric, "higher"),
         lora_alpha=lora_alpha, target_rank=rank, extra_rl_sds=extra_sds,
+        rl_lora_alpha=rl_lora_alpha, extra_lora_alphas=extra_lora_alphas,
     )
     winner_sd = report.pop("winner_state_dict")
     if report["decision"] == "PROMOTE" and winner_sd is not None:

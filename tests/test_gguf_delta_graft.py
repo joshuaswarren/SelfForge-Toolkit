@@ -231,6 +231,20 @@ def test_a_patch_is_refused_when_a_tensor_moved_resized_or_went_missing(tmp_path
         g.make_patch(old, renamed, tmp_path / "p.gguf")
 
 
+def test_patch_publication_never_reuses_an_existing_staging_path(files):
+    out = files["patch"].with_name("new.patch.gguf")
+    old_names = [
+        out.with_name(f".{out.name}.{os.getpid()}.tmp"),
+        out.with_name(f".{out.name}.json.{os.getpid()}.tmp"),
+    ]
+    for path in old_names:
+        path.write_bytes(b"prior file, not ours to overwrite")
+
+    assert g.make_patch(files["old"], files["new"], out)["result"] == files["manifest"]["result"]
+    assert g.load_manifest(out)["tensors"] == files["manifest"]["tensors"]
+    assert all(p.read_bytes() == b"prior file, not ours to overwrite" for p in old_names)
+
+
 def test_a_patch_of_nothing_is_refused(tmp_path):
     old = write_model(tmp_path / "old.gguf")
     same = write_model(tmp_path / "same.gguf")

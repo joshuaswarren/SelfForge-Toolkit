@@ -547,10 +547,10 @@ def test_collect_refuses_a_training_model_and_a_used_up_generator():
 
 
 def test_a_collection_that_fails_leaves_the_model_as_it_was():
-    """The second batch has the masks of a shorter one, so it fails inside the first MoE layer."""
+    """The second batch has the masks of a shorter one and is refused before its forward."""
     model, (inputs, masks) = tiny("qwen3_moe"), batch()
     full = model(**inputs).logits
-    with pytest.raises(IndexError):
+    with pytest.raises(ValueError, match="calibration masks must share"):
         nm.collect_stats(model, [(inputs, masks), (inputs, tuple(m[:, 1:] for m in masks))], some_pools(model, 4))
     assert not any(block.gate._forward_pre_hooks for block in nm.moe_blocks(model))
     assert torch.equal(model(**inputs).logits, full)

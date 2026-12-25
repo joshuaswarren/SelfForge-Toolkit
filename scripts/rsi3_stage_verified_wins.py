@@ -26,7 +26,9 @@ trajectory and the manifest names what it lacks. ``--loop-context FILE`` joins
 the loop's own turn journal (one JSON object per line, keyed by ``trace_id``)
 so wins whose trace rows predate those in-band fields still close the loop: it
 fills only what the row lacks, never overrides the row, and a row still missing
-a field gets no trajectory.
+a field gets no trajectory. With ``--trajectory-target N``, preserve the
+validated output from earlier harvests, add only new turns up to N, and
+exit 1 if the resulting file still falls short.
 """
 from __future__ import annotations
 
@@ -344,6 +346,33 @@ def _prune_stale(out_dir: Path, keep: set[str]) -> list[str]:
     return removed
 
 
+def _extend_trajectories(path: Path, candidates: dict[str, dict[str, Any]], target: int) -> dict[str, int]:
+    """Serialize incremental harvests across the atomic replacement of the JSONL."""
+    import fcntl
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_name(path.name + ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        prior = _trajectory.load(path) if path.exists() else []
+        known = {row["trajectory_id"]: row for row in prior}
+        fresh = []
+        for tid, candidate in candidates.items():
+            if tid not in known:
+                fresh.append(candidate)
+            elif known[tid] != candidate:
+                raise ValueError(f"conflicting trajectory_id {tid!r} in {path}")
+
+        additions = fresh[:max(0, target - len(prior))]
+        if additions or not path.exists():
+            _trajectory.write(path, [*prior, *additions])
+        # Count what a downstream reader can actually load, including the
+        # schema checks on every Coreglass report digest and counter map.
+        verified = _trajectory.load(path)
+        return {"target": target, "previous": len(prior), "added": len(additions),
+                "replayed": len(candidates) - len(fresh), "deferred": len(fresh) - len(additions),
+                "verified": len(verified)}
+
+
 def stage_wins(
     trace_paths: list[Path],
     out_dir: Path,
@@ -352,10 +381,14 @@ def stage_wins(
     registry: dict | None = None,
     trajectory_out: Path | None = None,
     loop_context: Path | None = None,
+    trajectory_target: int | None = None,
 ) -> dict[str, Any]:
     """Stage graded wins whose matched ABBA medians also clear the promotion floor."""
     if not _positive_measurement(min_speedup) or min_speedup < 1:
         raise ValueError("min_speedup must be a finite number >= 1")
+    if trajectory_target is not None:
+        if trajectory_out is None or type(trajectory_target) is not int or trajectory_target < 1:
+            raise ValueError("trajectory_target requires trajectory_out and a positive integer target")
     out_dir = Path(out_dir)
     if loop_context is not None:
         loop_context = Path(loop_context)
@@ -385,6 +418,8 @@ def stage_wins(
             trajectory, reason = trajectory_row(row, grade, min_speedup=min_speedup,
                                                 loop_context=context)
             if trajectory is not None and trajectory["trajectory_id"] in trajectories:
+                if trajectory_target is not None and trajectories[trajectory["trajectory_id"]] != trajectory:
+                    raise ValueError(f"conflicting trajectory_id {trajectory['trajectory_id']!r} in traces")
                 trajectory, reason = None, "duplicate_trace_id"
             if trajectory is None:
                 no_trajectory.append({"trace_id": trace_id, "source": source, "reason": reason})
@@ -440,9 +475,13 @@ def stage_wins(
         "counts": {"staged": len(staged), "skipped": len(skipped), "pruned": len(removed)},
     }
     if trajectory_out is not None:
-        _trajectory.write(trajectory_out, trajectories.values())
         manifest["trajectories"] = {"schema": _trajectory.SCHEMA, "path": str(trajectory_out),
-                                    "emitted": len(trajectories), "skipped": no_trajectory}
+                                    "skipped": no_trajectory}
+        if trajectory_target is None:
+            manifest["trajectories"]["emitted"] = _trajectory.write(trajectory_out, trajectories.values())
+        else:
+            progress = _extend_trajectories(Path(trajectory_out), trajectories, trajectory_target)
+            manifest["trajectories"].update(emitted=progress["added"], progress=progress)
         if loop_context is not None:
             manifest["trajectories"]["loop_context"] = {
                 "path": str(loop_context), "entries": len(context),
@@ -462,16 +501,28 @@ def main(argv: list[str] | None = None) -> int:
                         help="minimum speedup vs the compiled baseline (default %(default)s)")
     parser.add_argument("--trajectory-out", type=Path,
                         help="also write one selfforge-rd-trajectory/1 row per closed loop turn here")
+    parser.add_argument("--trajectory-target", type=int,
+                        help="extend --trajectory-out up to this many unique validated turns; "
+                             "exit 1 if short (default: replace the file)")
     parser.add_argument("--loop-context", type=Path,
                         help="the loop's turn journal (JSONL, keyed by trace_id); fills only "
                              "the loop fields the trace rows lack")
     args = parser.parse_args(argv)
+    if args.trajectory_target is not None and (args.trajectory_out is None or args.trajectory_target < 1):
+        parser.error("--trajectory-target requires --trajectory-out and a positive integer target")
     manifest = stage_wins(list(args.traces), args.out, min_speedup=args.min_speedup,
-                          trajectory_out=args.trajectory_out, loop_context=args.loop_context)
+                          trajectory_out=args.trajectory_out, loop_context=args.loop_context,
+                          trajectory_target=args.trajectory_target)
     c = manifest["counts"]
     print(f"staged {c['staged']} win(s), skipped {c['skipped']}, pruned {c['pruned']} stale -> {args.out}")
     if args.trajectory_out is not None:
         t = manifest["trajectories"]
+        if "progress" in t:
+            p = t["progress"]
+            print(f"verified {p['verified']}/{p['target']} trajectories with schema-valid Coreglass profiles "
+                  f"(previous={p['previous']}, added={p['added']}, replayed={p['replayed']}, "
+                  f"deferred={p['deferred']}, skipped={len(t['skipped'])}) -> {args.trajectory_out}")
+            return 0 if p["verified"] >= p["target"] else 1
         print(f"wrote {t['emitted']} trajectories, {len(t['skipped'])} row(s) without one -> {args.trajectory_out}")
     return 0
 

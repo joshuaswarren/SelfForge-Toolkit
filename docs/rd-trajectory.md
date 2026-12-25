@@ -128,3 +128,15 @@ extractors the receipt uses. The stager fills in nothing the loop did not record
 The trace files harvested before this schema carry none of the four loop fields, so they yield
 no trajectories unless the journal supplies them: `data/receipts/gen7_r6_triton_verified_traces_all.jsonl`
 gives 0 of 56 on its own.
+
+For repeated harvests, use `--trajectory-target 300` with `--trajectory-out` pointing at
+the existing JSONL. Without a target the stager **replaces** that file. Target mode
+validates the prior rows, preserves them, and adds only new IDs up to the target. A
+replayed turn with different evidence is an error. Rerun with the same inputs and a
+higher target to include deferred turns. Use a dedicated output file: the lock coordinates
+incremental stagers, not other writers.
+
+The log and `trajectories.progress` in the manifest count the rows that pass validation
+on disk, not staged wins. Exit 1 means the target was not reached; valid additions are
+retained. Profile validation checks the SHA-256 format and finite counters, not the
+contents of an external report.

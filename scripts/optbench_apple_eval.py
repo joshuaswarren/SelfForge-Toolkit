@@ -38,6 +38,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import math
 import os
 import re
 import sys
@@ -372,10 +373,18 @@ def run_task_eval(
             verdict = {"verdict": "fail",
                        "reason": f"verify error: {type(exc).__name__}: {exc}"}
         speedup = verdict.get("speedup")
-        if (verdict.get("verdict") == "pass" and speedup is not None
-                and speedup < task.min_speedup):
-            verdict["verdict"] = "fail"
-            verdict["reason"] = f"speedup {speedup:.3f}x < required {task.min_speedup}x"
+        if verdict.get("verdict") == "pass" and speedup is not None:
+            # nan/inf slip the `< min_speedup` comparison (nan < x is False)
+            # and a non-number raises TypeError here — a "pass" carrying an
+            # unmeasurable speedup is a fail, not a solve.
+            if (isinstance(speedup, bool)
+                    or not isinstance(speedup, (int, float))
+                    or not math.isfinite(speedup)):
+                verdict["verdict"] = "fail"
+                verdict["reason"] = f"non-finite speedup {speedup!r} on a pass verdict"
+            elif speedup < task.min_speedup:
+                verdict["verdict"] = "fail"
+                verdict["reason"] = f"speedup {speedup:.3f}x < required {task.min_speedup}x"
         if include_trace:
             trace_turns.append({
                 "turn": turn + 1,

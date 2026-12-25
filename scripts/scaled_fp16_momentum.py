@@ -6,20 +6,25 @@ persistently stored in FP16 at a fixed 1,024x scale instead of FP32 —
 halving that state's bytes with zero extra persistent VRAM (no second
 copy kept alongside).
 
-Why the scale: Adam's running mean of squared gradients, ``exp_avg_sq``,
-regularly sits below ~1e-4 where FP16 subnormals lose most of their
-mantissa (and underflow to zero below ~6e-8, which zeroes the effective
-learning rate). Storing ``exp_avg_sq * 1024`` keeps the buffer inside
-FP16's normal range for gradient scales seen in practice; the buffer is
-unscaled to FP32 only transiently inside ``step()``.
+Why the scale: unscaled FP16 is coarse (subnormal) below ~6e-5 and rounds
+anything under ~3e-8 to zero, both ordinary sizes for a mean of gradients.
+Storing ``exp_avg * 1024`` moves those limits to ~6e-8 and ~3e-11; the
+buffer is unscaled only transiently inside ``step()``.
+
+``exp_avg_sq`` stays FP32. It is a mean of *squared* gradients and each step
+adds only ``(1 - beta2) * grad**2``: at 1024x and beta2=0.999, FP16 rounds
+that to zero for every |grad| below ~1.7e-4, step after step, so the buffer
+never accumulates and the update grows to ~sqrt(1 / (1 - beta2)) = 32x the
+learning rate.
 
 Design:
 
-  - ``ScaledFP16AdamW(params, ...)`` — drop-in AdamW; ``state["exp_avg_sq"]``
-    is ``torch.float16`` holding ``true_value * 1024`` between steps.
+  - ``ScaledFP16AdamW(params, ...)`` — drop-in AdamW; ``state["exp_avg"]``
+    is ``torch.float16`` holding ``true_value * 1024`` between steps. FP16
+    params already have an FP16 ``exp_avg``, which is left as AdamW made it.
   - ``ScaledSGDMomentum(params, ...)`` — same scheme for SGD's
     ``momentum_buffer``.
-  - Updates run in FP32 inside ``step()``: unscale -> optimizer math ->
+  - Updates run unscaled inside ``step()``: unscale -> optimizer math ->
     rescale to FP16. Params, grads, and step counts stay in their
     normal dtypes.
   - Both optimizers override ``load_state_dict`` to keep the saved buffer
@@ -35,10 +40,11 @@ from __future__ import annotations
 import torch
 
 DEFAULT_SCALE = 1024.0
+_FP16_MAX = torch.finfo(torch.float16).max
 
 
 class ScaledFP16AdamW(torch.optim.AdamW):
-    """AdamW with ``exp_avg_sq`` held as FP16 * scale between steps."""
+    """AdamW with ``exp_avg`` held as FP16 * scale between steps."""
 
     def __init__(self, params, *args, momentum_scale: float = DEFAULT_SCALE, **kwargs) -> None:
         if momentum_scale <= 0:
@@ -62,18 +68,33 @@ class ScaledFP16AdamW(torch.optim.AdamW):
                 st = self.state.get(p)
                 if not st:
                     continue
-                buf = st.get("exp_avg_sq")
-                if isinstance(buf, torch.Tensor) and buf.dtype == torch.float16:
-                    st["exp_avg_sq"] = buf.float().div_(self.momentum_scale)
+                buf = st.get("exp_avg")
+                if (isinstance(buf, torch.Tensor) and buf.dtype == torch.float16
+                        and p.dtype != torch.float16):
+                    # AdamW's lerp_ needs exp_avg in the grad's dtype.
+                    st["exp_avg"] = buf.float().div_(self.momentum_scale).to(p.dtype)
+                sq = st.get("exp_avg_sq")
+                if isinstance(sq, torch.Tensor) and sq.dtype == torch.float16:
+                    # Checkpoints from before exp_avg_sq moved to FP32 hold it scaled.
+                    st["exp_avg_sq"] = sq.float().div_(self.momentum_scale)
         try:
             loss = super().step(closure)
         finally:
             for group in self.param_groups:
                 for p in group["params"]:
                     st = self.state.get(p)
-                    buf = st.get("exp_avg_sq") if st else None
-                    if isinstance(buf, torch.Tensor) and buf.dtype != torch.float16:
-                        st["exp_avg_sq"] = buf.mul_(self.momentum_scale).half()
+                    if not st:
+                        continue
+                    buf = st.get("exp_avg")
+                    if (isinstance(buf, torch.Tensor) and buf.dtype != torch.float16
+                            and p.dtype != torch.float16):
+                        # Saturate: an inf here would reach the params next step.
+                        st["exp_avg"] = buf.float().mul_(self.momentum_scale).clamp_(
+                            -_FP16_MAX, _FP16_MAX).half()
+                    sq = st.get("exp_avg_sq")
+                    if isinstance(sq, torch.Tensor) and sq.dtype in (torch.float16, torch.bfloat16):
+                        # AdamW creates it in the param dtype.
+                        st["exp_avg_sq"] = sq.float()
         return loss
 
 

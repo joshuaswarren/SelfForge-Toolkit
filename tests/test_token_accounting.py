@@ -144,7 +144,7 @@ def test_malformed_wall_clock_fields_count_as_zero_not_a_crash():
     ])
     # the bad rows contribute their tokens but zero wall/gen time
     assert agg["solved"] == 4
-    assert agg["total_tokens"] == 210
+    assert agg["total_tokens"] == 195  # 150 + 15 + 15 + 15: only wall/gen are malformed, tokens stay
     assert agg["total_wall_s"] == pytest.approx(6.0, abs=1e-9)  # 2.0 + 0 + 0 + 4.0(gen fallback)
     assert agg["total_gen_s"] == pytest.approx(5.0, abs=1e-9)    # 1.0 + 0 + 0 + 4.0
     assert all(math.isfinite(v) for v in (agg["total_wall_s"], agg["total_gen_s"],

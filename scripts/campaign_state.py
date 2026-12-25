@@ -431,29 +431,34 @@ def gate_verdict(candidate: str, dev_score: float | None, confirm_score: float |
                 f"confirm {confirm_score} below dev {dev_score} - {confirm_max_drop}")
 
     mcnemar_ok: bool | None = None
+    base_score: float | None = None
     if cand_rows is None or base_rows is None:
         reasons.append("missing --cand-results/--baseline-results")
     else:
-        b, c = wc.paired_pass_fail(cand_rows, base_rows)
-        p = wc.mcnemar_exact_two_sided(b, c)
-        threshold = wc.adjusted_alpha(alpha, trials, method)
-        # Direction check first: a significant p with b <= c is evidence of a
-        # *regression* (baseline wins more discordant pairs), never a promote.
-        mcnemar_ok = b > c and p < threshold
-        checks.append({"name": "mcnemar", "ok": mcnemar_ok, "b": b, "c": c,
-                       "p": p, "alpha": threshold, "trials": trials, "method": method})
-        if b <= c:
-            reasons.append(
-                f"mcnemar direction wrong: b={b} candidate-only wins <= "
-                f"c={c} baseline-only wins")
-        elif p >= threshold:
-            reasons.append(
-                f"mcnemar p={p:.4g} not below adjusted alpha {threshold:.4g} (N={trials})")
+        try:
+            b, c = wc.paired_pass_fail(cand_rows, base_rows, require_complete=True)
+        except ValueError as exc:
+            mcnemar_ok = False
+            reasons.append(f"invalid paired eval evidence: {exc}")
+            checks.append({"name": "mcnemar", "ok": False, "reason": str(exc)})
+        else:
+            base_score = sum(r["pass"] for r in base_rows) / len(base_rows)
+            p = wc.mcnemar_exact_two_sided(b, c)
+            threshold = wc.adjusted_alpha(alpha, trials, method)
+            # Direction check first: more baseline wins is a regression, not a promote.
+            mcnemar_ok = b > c and p < threshold
+            checks.append({"name": "mcnemar", "ok": mcnemar_ok, "b": b, "c": c,
+                           "p": p, "alpha": threshold, "trials": trials, "method": method})
+            if b <= c:
+                reasons.append(
+                    f"mcnemar direction wrong: b={b} candidate-only wins <= "
+                    f"c={c} baseline-only wins")
+            elif p >= threshold:
+                reasons.append(
+                    f"mcnemar p={p:.4g} not below adjusted alpha {threshold:.4g} (N={trials})")
 
     floor_ok: bool | None = None
-    if base_rows is not None and confirm_score is not None:
-        base_pass = ([bool(r.get("pass")) for r in base_rows] or [False])
-        base_score = sum(base_pass) / len(base_pass)
+    if base_score is not None and confirm_score is not None:
         effect = confirm_score - base_score
         if aa_ratios and len(aa_ratios) >= 2:
             sigma = wc.sigma_null(list(aa_ratios))

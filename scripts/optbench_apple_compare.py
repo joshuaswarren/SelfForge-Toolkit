@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import optbench_apple as apple  # noqa: E402  (the shared row_solved scorer)
 import optbench_apple_diagnostics as diag  # noqa: E402
 
 COST_FIELDS = (
@@ -48,7 +49,12 @@ def load_rows(path: Path) -> dict[str, dict[str, Any]]:
             line = line.strip()
             if not line:
                 continue
-            row = json.loads(line)
+            try:
+                row = json.loads(line)
+            except ValueError as exc:
+                raise SystemExit(f"{path}:{lineno}: invalid JSON ({exc})") from exc
+            if not isinstance(row, dict):
+                raise SystemExit(f"{path}:{lineno}: row is not a JSON object")
             tid = row.get("task_id")
             if not tid:
                 raise SystemExit(f"{path}:{lineno}: row has no task_id")
@@ -84,8 +90,8 @@ def _agg(rows: list[dict[str, Any]]) -> dict[str, float | int]:
 
 
 def cost_report(rows: dict[str, dict[str, Any]], label: str) -> dict[str, Any]:
-    solved = [r for r in rows.values() if r.get("solved")]
-    failed = [r for r in rows.values() if not r.get("solved")]
+    solved = [r for r in rows.values() if apple.row_solved(r)]
+    failed = [r for r in rows.values() if not apple.row_solved(r)]
     return {
         "label": label,
         "n_tasks": len(rows),
@@ -116,14 +122,14 @@ def compare(a_rows: dict[str, dict[str, Any]],
             label_a: str, label_b: str) -> dict[str, Any]:
     common = sorted(set(a_rows) & set(b_rows))
     a_only = sorted(t for t in common
-                    if a_rows[t].get("solved") and not b_rows[t].get("solved"))
+                    if apple.row_solved(a_rows[t]) and not apple.row_solved(b_rows[t]))
     b_only = sorted(t for t in common
-                    if b_rows[t].get("solved") and not a_rows[t].get("solved"))
+                    if apple.row_solved(b_rows[t]) and not apple.row_solved(a_rows[t]))
     both = sorted(t for t in common
-                  if a_rows[t].get("solved") and b_rows[t].get("solved"))
+                  if apple.row_solved(a_rows[t]) and apple.row_solved(b_rows[t]))
     neither = sorted(t for t in common
-                     if not a_rows[t].get("solved")
-                     and not b_rows[t].get("solved"))
+                     if not apple.row_solved(a_rows[t])
+                     and not apple.row_solved(b_rows[t]))
     return {
         "paired_tasks": len(common),
         "labels": {"a": label_a, "b": label_b},

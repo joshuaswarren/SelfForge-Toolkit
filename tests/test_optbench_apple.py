@@ -192,6 +192,24 @@ def test_private_confirm_manifest_rejects_public_prefix_and_missing_tiers(tmp_pa
         oa.load_private_confirm_manifest(p2)
 
 
+def test_row_solved_and_summarize_ignores_a_string_solved_value():
+    """A receipt row whose ``solved`` is not a real boolean (a hand-edited
+    "false", a null) must not flip a failed task into a pass; the verdict
+    decides, and verdict-only rows still score as before."""
+    fail_row = {"task_id": "oa-pub-001", "tier": "decode_bandwidth",
+                "solved": "false", "verdict": "fail"}
+    assert oa.row_solved(fail_row) is False
+    assert oa.summarize_apple_run([fail_row])["passed"] == 0
+    assert oa.row_solved({"task_id": "t", "solved": None, "verdict": "fail"}) is False
+    # a genuine bool is taken verbatim, both ways
+    assert oa.row_solved({"solved": True, "verdict": "fail"}) is True
+    assert oa.row_solved({"solved": False, "verdict": "pass"}) is False
+    # legacy verdict-only rows keep working
+    assert oa.row_solved({"verdict": "pass"}) is True
+    assert oa.summarize_apple_run([{"task_id": "t", "tier": "decode_bandwidth",
+                                    "verdict": "pass"}])["passed"] == 1
+
+
 def test_summarize_apple_run_includes_tiers_and_tokens_to_solve():
     rows = [
         {"task_id": "oa-pub-001", "tier": "decode_bandwidth", "verdict": "pass",

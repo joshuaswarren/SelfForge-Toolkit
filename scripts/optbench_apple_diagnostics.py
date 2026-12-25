@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import optbench_apple as apple  # noqa: E402  (the shared row_solved scorer)
 from checkpoint_contamination_audit import SCHEMA as AUDIT_SCHEMA  # noqa: E402
 from checkpoint_contamination_audit import VERDICTS  # noqa: E402
 from code_bpb_harness import DEFAULT_BOOTSTRAPS, DEFAULT_SEED  # noqa: E402
@@ -65,7 +66,7 @@ def failure_signature(reason: str | None) -> str:
 
 def failure_clusters(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Failed rows grouped by signature, largest cluster first."""
-    failed = sorted((r for r in rows if not r.get("solved")), key=lambda r: r["task_id"])
+    failed = sorted((r for r in rows if not apple.row_solved(r)), key=lambda r: r["task_id"])
     groups: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
     for r in failed:
         groups[failure_signature(r.get("reason"))].append(r)
@@ -83,7 +84,7 @@ def solve_rate(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """Solve rate with a percentile bootstrap 95% CI over task families."""
     families: dict[str, list[bool]] = defaultdict(list)
     for r in rows:
-        families[str(r.get("family"))].append(bool(r.get("solved")))
+        families[str(r.get("family"))].append(apple.row_solved(r))
     tallies = [(sum(v), len(v)) for _, v in sorted(families.items())]
     out: dict[str, Any] = {"n_tasks": len(rows), "n_families": len(tallies),
                            "pass_rate": None, "ci95": None,
@@ -143,10 +144,19 @@ def _trajectory(row: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(trace, Mapping):
         raise ValueError(f"{task_id}: no trace; export the eval's --trace-out file")
     # prompt_messages holds every turn except the last reply.
-    messages = list(trace.get("prompt_messages") or [])
-    if detail := trace.get("turns_detail"):
-        messages.append({"role": "assistant", "content": detail[-1]["response"]})
-    solved = bool(row.get("solved"))
+    messages = trace.get("prompt_messages")
+    if not isinstance(messages, list):
+        raise ValueError(f"{task_id}: trace prompt_messages is not a list")
+    messages = list(messages)
+    detail = trace.get("turns_detail")
+    if detail is not None and not isinstance(detail, list):
+        raise ValueError(f"{task_id}: trace turns_detail is not a list")
+    if detail:
+        last = detail[-1]
+        if not isinstance(last, Mapping) or not isinstance(last.get("response"), str):
+            raise ValueError(f"{task_id}: the last turn detail carries no response text")
+        messages.append({"role": "assistant", "content": last["response"]})
+    solved = apple.row_solved(row)
     meta = {k: row.get(k) for k in ("task_id", "tier", "family", "regime", "reason",
                                     "turns", "total_tokens")}
     meta |= {"score": float(solved),

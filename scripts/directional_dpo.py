@@ -47,6 +47,7 @@ import argparse
 import json
 import math
 import sys
+from fractions import Fraction
 from typing import Any, Iterable, Mapping, Optional
 
 import memorax_cli
@@ -163,7 +164,9 @@ def _pair_brevity(rows: list[dict[str, Any]], gold: Optional[bool]) -> Optional[
     shortest, longest = valid[0], valid[-1]
     if shortest["n_tokens"] == longest["n_tokens"]:
         return None
-    if abs(shortest["judge_score"] - longest["judge_score"]) > QUALITY_TIE:
+    # Compare the decimal scores: binary subtraction can put an exact tie above the band.
+    score_gap = abs(Fraction(str(shortest["judge_score"])) - Fraction(str(longest["judge_score"])))
+    if score_gap > Fraction(str(QUALITY_TIE)):
         return None  # brevity pairs only on quality ties — never trade quality for length
     return shortest["text"], longest["text"]
 

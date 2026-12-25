@@ -427,11 +427,16 @@ def test_omegaloop_mtp_loss_finite_and_front_weighted():
     loss, stats = d2.omegaloop_mtp_loss(logits, targets, teacher)
     assert torch.isfinite(loss).item()
     assert stats["weight_sum"] == pytest.approx(sum(math.exp(-j / 7.0) for j in range(m)))
-    # a perfect drafter scores lower than a wrong one
-    perfect = torch.full((b, m, v), -10.0)
-    perfect.scatter_(-1, targets.unsqueeze(-1), 10.0)
-    loss_perfect, _ = d2.omegaloop_mtp_loss(perfect, targets, teacher)
-    assert loss_perfect.item() < loss.item()
+    # matching the teacher is the loss floor: q=p zeroes the L1 term, and a
+    # teacher concentrated on the targets keeps the CE term near zero, while
+    # a uniform drafter pays both
+    teacher = torch.full((b, m, v), 1e-3)
+    teacher.scatter_(-1, targets.unsqueeze(-1), 0.9)
+    teacher = teacher / teacher.sum(-1, keepdim=True)
+    loss_perfect, stats_perfect = d2.omegaloop_mtp_loss(teacher.log(), targets, teacher)
+    assert stats_perfect["l1_mean"] == pytest.approx(0.0, abs=1e-5)
+    loss_uniform, _ = d2.omegaloop_mtp_loss(torch.zeros(b, m, v), targets, teacher)
+    assert loss_perfect.item() < loss_uniform.item()
 
 
 def test_omegaloop_mtp_loss_refuses_grad_teacher():

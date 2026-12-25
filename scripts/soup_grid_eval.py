@@ -204,7 +204,7 @@ def _tokens_summary(metrics: Mapping[str, Any]) -> dict[str, Any] | None:
         if isinstance(raw, Mapping):
             return dict(raw)
         if isinstance(raw, (int, float)) and not isinstance(raw, bool) \
-                and math.isfinite(raw):
+                and (isinstance(raw, int) or math.isfinite(raw)):
             return {"tasks": 1, "solved": 0, "total_tokens": int(raw)}
     return None
 
@@ -349,8 +349,14 @@ def evaluate_adapter(
 
 
 def _pos_finite(v: Any) -> float | None:
-    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0:
-        return float(v)
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return None
+    try:
+        f = float(v)
+    except OverflowError:
+        return None
+    if math.isfinite(f) and f > 0:
+        return f
     return None
 
 

@@ -271,6 +271,25 @@ def test_exact_lora_delta_space_merge_and_concat_lora_soup():
     assert info["target_rank"] == 8
 
 
+def test_ties_reconstructs_disjoint_effective_deltas_with_mixed_lora_ranks():
+    prefix = "base_model.model.layers.0.self_attn.q_proj"
+    ka, kb = f"{prefix}.lora_A.weight", f"{prefix}.lora_B.weight"
+    sft = {ka: torch.tensor([[1.0, 0.0]]), kb: torch.tensor([[1.0], [0.0]])}
+    rl = {ka: torch.eye(2), kb: torch.diag(torch.tensor([-1.0, 3.0]))}
+    spec = lab.SoupSpec("mixed-rank", "ties", {"w_sft": 0.75, "density": 1.0})
+
+    adapter, receipt = lab.build_soup_candidate(spec, sft, rl, lora_alpha=2.0, target_rank=3)
+    effective, _ = lab.lora_to_effective_deltas(adapter, lora_alpha=2.0)
+
+    # Alpha/r gives SFT diag(2, 0) and RL diag(-1, 3). On the first
+    # coordinate the RL vote loses; on the second the zero SFT delta casts no vote.
+    expected = torch.diag(torch.tensor([2.0, 3.0], dtype=torch.float64))
+    torch.testing.assert_close(effective[prefix], expected)
+    assert adapter[ka].shape == (3, 2) and adapter[kb].shape == (2, 3)
+    assert torch.count_nonzero(adapter[ka][2, :]) == torch.count_nonzero(adapter[kb][:, 2]) == 0
+    assert receipt["target_rank"] == 3 and receipt["svd_max_fro_error_pct"] == pytest.approx(0.0)
+
+
 def test_zero_cost_soup_evaluator_promotes_only_strict_zero_regression_winner():
     sft = _make_fake_lora_sd(1, rank=4, dim=16)
     rl = _make_fake_lora_sd(2, rank=4, dim=16)

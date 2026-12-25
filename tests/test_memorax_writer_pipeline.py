@@ -196,6 +196,49 @@ def test_quality_grpo_abstention_capped_by_mean_judged_write():
     assert shaped[0][1]["reward"] == pytest.approx(0.25)  # capped, not 0.3
 
 
+def test_writer_stages_refuse_oversized_json_integers_by_name():
+    """Check the score bounds before converting JSON integers to float."""
+
+    fam = {"judge_family": "glm", "writer_family": "qwen"}
+    big = 10 ** 400
+    with pytest.raises(ValueError, match=r"rollout 0\.0: judge_score .* outside \[0, 1\]"):
+        qgrpo.admit_rollout(
+            {"contract_valid": True, "abstained": False, "judge_score": big, **fam}, "0.0")
+    with pytest.raises(ValueError, match=r"outside \[0, 1\]"):  # score present on an abstention too
+        qgrpo.admit_rollout(
+            {"contract_valid": True, "abstained": True, "judge_score": big, **fam}, "0.1")
+    with pytest.raises(ValueError, match=r"rollout 0\.0: judge_score .* outside \[0, 1\]"):
+        egrpo.admit_rollout(
+            {"contract_valid": True, "abstained": False, "judge_score": big,
+             "n_tokens": 5, **fam}, "0.0")
+    with pytest.raises(ValueError, match=r"rollout 0\.0: judge_score .* outside \[0, 1\]"):
+        dpo._rollout(
+            {"text": "t", "contract_valid": True, "quote_grounded": True,
+             "abstained": False, "judge_score": big, "n_tokens": 5, **fam}, "0.0")
+    with pytest.raises(ValueError, match=r"row 0: score .* outside \[0, 1\]"):
+        floor.collect_scores(
+            [{"suite": "gpqa-d", "checkpoint": "sft", "score": big}], "sft")
+    with pytest.raises(ValueError, match=r"outside \[0, 1\]"):  # negative side
+        dpo._rollout(
+            {"text": "t", "contract_valid": True, "quote_grounded": True,
+             "abstained": False, "judge_score": -(10 ** 400), "n_tokens": 5, **fam}, "0.0")
+    # boundary integers stay exact and score as themselves
+    assert qgrpo.admit_rollout(
+        {"contract_valid": True, "abstained": False, "judge_score": 1, **fam}, 0
+    )["judge_score"] == 1.0
+    assert dpo._rollout(
+        {"text": "t", "contract_valid": True, "quote_grounded": True,
+         "abstained": False, "judge_score": 0, "n_tokens": 5, **fam}, 0
+    )["judge_score"] == 0.0
+    assert floor.collect_scores(
+        [{"suite": "lcb", "checkpoint": "sft", "score": 1}], "sft")["lcb"] == [1.0]
+    # a float that is infinite is still refused by name, as before
+    with pytest.raises(ValueError, match="must be finite"):
+        qgrpo.admit_rollout(
+            {"contract_valid": True, "abstained": False,
+             "judge_score": float("inf"), **fam}, 0)
+
+
 # ---------------------------------------------------------------------------
 # Efficiency GRPO
 # ---------------------------------------------------------------------------

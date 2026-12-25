@@ -117,6 +117,20 @@ def test_rejects_task_coverage_gap_and_duplicate_ids():
     assert any("duplicate task_id" in issue for issue in report["violations"])
 
 
+@pytest.mark.parametrize(("field", "value"), [
+    ("regime", "sparse"), ("variant", 1), ("dataset", "joshuaswarren/OptBench-v5h"),
+])
+def test_matching_ids_do_not_pair_different_workloads(field, value):
+    gen7 = _rows([1.0, 2.0, 3.0])
+    gen8 = _rows([2.0, 3.0, 4.0])
+    gen8[1][field] = value
+    report = gate.compare_candidates(gen8, gen7)
+    assert report["ok"] is False
+    assert report["tasks"]["gen7_only"] == report["tasks"]["gen8_only"] == []
+    assert report["tasks"]["paired"] == report["speedup"]["n_paired"] == 2
+    assert any("v5-pub-002" in issue and field in issue for issue in report["violations"])
+
+
 def test_requires_two_paired_speedups_and_valid_numbers():
     report = gate.compare_candidates(_rows([2.0]), _rows([1.0]))
     assert report["ok"] is False

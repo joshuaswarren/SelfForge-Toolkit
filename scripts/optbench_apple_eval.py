@@ -479,6 +479,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                     help="Bearer token for authenticated endpoints "
                     "(or set OPTBENCH_API_KEY)")
     args = ap.parse_args(argv)
+    # Refuse counts that would silently change the requested task set or turn budget.
+    if args.tasks < 0:
+        ap.error("--tasks must be nonnegative")
+    if args.turns < 1:
+        ap.error("--turns must be at least 1")
+    if args.completion_cap < 0:
+        ap.error("--completion-cap must be nonnegative")
+
     summary_path = args.out.with_suffix(".summary.json")
     destinations = [args.out, summary_path]
     if args.trace_out:

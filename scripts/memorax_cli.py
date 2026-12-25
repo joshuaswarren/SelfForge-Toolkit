@@ -13,6 +13,7 @@ argparse gives a usage error. Exit 1 keeps meaning "the stage ran and produced n
 from __future__ import annotations
 
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any, Callable
@@ -22,6 +23,18 @@ from typing import Any, Callable
 # that is not shaped as the stage reads it (KeyError, TypeError) and JSON nested past the
 # interpreter's limit (RecursionError).
 BAD_INPUT = (OSError, ValueError, KeyError, TypeError, RecursionError)
+
+
+def unit_score(value: Any, name: str) -> float:
+    """Admit a writer score with a field/row name, before converting to float."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a number, got {value!r}")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    # JSON can hold integers too large to convert to float. Check bounds first.
+    if not 0 <= value <= 1:
+        raise ValueError(f"{name} {value!r} outside [0, 1]")
+    return float(value)
 
 
 def read_jsonl(path: str, *, key: str | None = None) -> list[Any]:

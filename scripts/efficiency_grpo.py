@@ -101,9 +101,7 @@ def admit_rollout(row: Mapping[str, Any], i: int) -> dict[str, Any]:
     score = row.get("judge_score")
     if row["contract_valid"] and not row["abstained"] and score is None:
         raise ValueError(f"rollout {i}: valid write has no 'judge_score'")
-    judge_score = _num(score if score is not None else 0.0, f"rollout {i}: judge_score")
-    if not 0.0 <= judge_score <= 1.0:
-        raise ValueError(f"rollout {i}: judge_score {judge_score!r} outside [0, 1]")
+    judge_score = memorax_cli.unit_score(score if score is not None else 0.0, f"rollout {i}: judge_score")
     return {
         "contract_valid": row["contract_valid"],
         "abstained": row["abstained"],

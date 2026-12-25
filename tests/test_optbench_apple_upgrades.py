@@ -582,3 +582,53 @@ def test_harvest_main_rejects_duplicate_basename_runs(tmp_path):
     with pytest.raises(SystemExit, match="run names must be unique"):
         hv.main(["--traces", str(pa), str(pb),
                  "--out", str(tmp_path / "gen8.jsonl")])
+
+
+# ---------------------------------------------------------------------------
+# eval CLI: numeric selection args must refuse silent mis-slicing
+# ---------------------------------------------------------------------------
+
+def _patch_eval_tasks(monkeypatch, seen, tasks):
+    def fake_chat(endpoint, model, messages, max_tokens, api_key=""):
+        seen.append(max_tokens)
+        return WIN_BODY, _sample(), 0.01
+    monkeypatch.setattr(ev, "load_public_tasks", lambda source: list(tasks))
+    monkeypatch.setattr(ev, "chat_with_usage", fake_chat)
+    monkeypatch.setattr(v5, "verify_apple_pair", lambda *a, **k: dict(PASS))
+
+
+def test_eval_main_refuses_negative_selection_counts(tmp_path, monkeypatch, capsys):
+    """``--tasks -1`` used to slice ``tasks[:-1]`` and quietly drop the last
+    pinned task (only ``<= -93`` hit the empty guard); ``--turns 0`` ran one
+    turn per task while the summary stamped ``turns: 0``; a negative
+    ``--completion-cap`` silently disabled the runaway-spend cap."""
+    import pytest
+    for flag, value, message in [("--tasks", "-1", "--tasks must be nonnegative"),
+                                 ("--turns", "0", "--turns must be at least 1"),
+                                 ("--completion-cap", "-5",
+                                  "--completion-cap must be nonnegative")]:
+        seen = []
+        _patch_eval_tasks(monkeypatch, seen, TASKS[:3])
+        out = tmp_path / "out.jsonl"
+        with pytest.raises(SystemExit) as exc:
+            ev.main(["--source", "export", "--endpoint", "http://e",
+                     "--model", "m", "--out", str(out),
+                     flag, value, "--timing-iters", "0"])
+        assert exc.value.code == 2, (flag, value)
+        assert message in capsys.readouterr().err
+        # refused before any endpoint spend, leaving no receipt or summary
+        assert seen == [], (flag, value)
+        assert not out.exists() and not out.with_suffix(".summary.json").exists()
+
+
+def test_eval_main_tasks_cap_counts_from_the_head(tmp_path, monkeypatch):
+    seen = []
+    _patch_eval_tasks(monkeypatch, seen, TASKS[:3])
+    out = tmp_path / "out.jsonl"
+    assert ev.main(["--source", "export", "--endpoint", "http://e",
+                    "--model", "m", "--out", str(out),
+                    "--tasks", "2", "--timing-iters", "0"]) == 0
+    rows = [json.loads(line) for line in out.read_text().splitlines()]
+    assert [r["task_id"] for r in rows] == [t.task_id for t in TASKS[:2]]
+    summary = json.loads(out.with_suffix(".summary.json").read_text())
+    assert summary["turns"] == 1 and summary["completion_cap"] == 1024

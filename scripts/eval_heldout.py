@@ -521,38 +521,42 @@ def main() -> int:
 
     # Paired McNemar vs the pre-existing baseline, Holm/Sidak over --trials N.
     if args.baseline_results:
-        base_rows = wc.load_result_rows(args.baseline_results)
         comp_rows = confirm_results if args.confirm_heldout else results
         comp_score = confirm_score if args.confirm_heldout else score
-        b, c = wc.paired_pass_fail(comp_rows, base_rows)
-        p = wc.mcnemar_exact_two_sided(b, c)
-        adj_alpha = wc.adjusted_alpha(args.alpha, args.trials, args.adjust)
-        print(
-            f"McNemar vs baseline: b={b} wins / c={c} losses, p={p:.4f}, "
-            f"adjusted alpha={adj_alpha:.4f} ({args.adjust}, N={args.trials})"
-        )
-        if b <= c:
-            reasons.append(
-                f"paired delta +{b - c} is not an improvement (b={b}, c={c})"
-            )
-        elif p >= adj_alpha:
-            reasons.append(
-                f"paired delta +{b - c} not significant: p={p:.4f} >= adjusted "
-                f"alpha {adj_alpha:.4f} ({args.adjust}, N={args.trials})"
-            )
-        if noise_floor is None:
-            print(
-                "WARN: no --aa-trials, so the noise floor was not measured; "
-                "significance-only promotion"
-            )
+        try:
+            base_rows = wc.load_result_rows(args.baseline_results)
+            b, c = wc.paired_pass_fail(comp_rows, base_rows, require_complete=True)
+        except (OSError, ValueError) as exc:
+            reasons.append(f"invalid paired eval evidence: {exc}")
         else:
-            baseline_score = score_of(base_rows)
-            delta = abs(comp_score - baseline_score)
-            if delta <= noise_floor:
+            p = wc.mcnemar_exact_two_sided(b, c)
+            adj_alpha = wc.adjusted_alpha(args.alpha, args.trials, args.adjust)
+            print(
+                f"McNemar vs baseline: b={b} wins / c={c} losses, p={p:.4f}, "
+                f"adjusted alpha={adj_alpha:.4f} ({args.adjust}, N={args.trials})"
+            )
+            if b <= c:
                 reasons.append(
-                    f"observed delta {delta:.4f} does not clear the A/A noise floor "
-                    f"{noise_floor:.4f}"
+                    f"paired delta +{b - c} is not an improvement (b={b}, c={c})"
                 )
+            elif p >= adj_alpha:
+                reasons.append(
+                    f"paired delta +{b - c} not significant: p={p:.4f} >= adjusted "
+                    f"alpha {adj_alpha:.4f} ({args.adjust}, N={args.trials})"
+                )
+            if noise_floor is None:
+                print(
+                    "WARN: no --aa-trials, so the noise floor was not measured; "
+                    "significance-only promotion"
+                )
+            else:
+                baseline_score = score_of(base_rows)
+                delta = abs(comp_score - baseline_score)
+                if delta <= noise_floor:
+                    reasons.append(
+                        f"observed delta {delta:.4f} does not clear the A/A noise floor "
+                        f"{noise_floor:.4f}"
+                    )
 
     verdict = "PROMOTED" if not reasons else "REJECTED"
     print(f"== verdict: {verdict} ==")

@@ -74,3 +74,41 @@ def test_jsonl_row_needs_text(tmp_path):
     bad.write_text(json.dumps({"no_text": 1}))
     with pytest.raises(SystemExit):
         sc.load_slice(bad)
+
+
+def _load_calibrator():
+    import calibrate_nvfp4_moe  # the script wires its own sys.path on import
+    return calibrate_nvfp4_moe
+
+
+def test_build_corpus_refuses_a_nonfinite_or_negative_frac(tmp_path):
+    # NaN compares false against "> 0", so a nonfinite --safety-frac used to
+    # skip the safety mix silently while the receipt still recorded the flag.
+    corpus = tmp_path / "corpus.txt"
+    corpus.write_text("\n".join(f"corpus line {i}" for i in range(10)))
+    cn = _load_calibrator()
+    with pytest.raises(SystemExit, match="finite number >= 0"):
+        cn.build_corpus([corpus], sc.DEFAULT_SLICE, float("nan"), 8)
+    with pytest.raises(SystemExit, match="finite number >= 0"):
+        cn.build_corpus([corpus], sc.DEFAULT_SLICE, float("inf"), 8)
+    with pytest.raises(SystemExit, match="finite number >= 0"):
+        cn.build_corpus([corpus], sc.DEFAULT_SLICE, -0.5, 8)
+
+
+def test_build_corpus_zero_frac_keeps_the_opt_out(tmp_path):
+    corpus = tmp_path / "corpus.txt"
+    corpus.write_text("\n".join(f"corpus line {i}" for i in range(10)))
+    cn = _load_calibrator()
+    sl = {ln for ln in sc.load_slice(sc.DEFAULT_SLICE)}
+    out = cn.build_corpus([corpus], sc.DEFAULT_SLICE, 0, 8)
+    assert out == [f"corpus line {i}" for i in range(8)]
+    assert not any(ln in sl for ln in out)
+
+
+def test_build_corpus_mixes_the_slice_at_a_positive_frac(tmp_path):
+    corpus = tmp_path / "corpus.txt"
+    corpus.write_text("\n".join(f"corpus line {i}" for i in range(10)))
+    cn = _load_calibrator()
+    sl = {ln for ln in sc.load_slice(sc.DEFAULT_SLICE)}
+    out = cn.build_corpus([corpus], sc.DEFAULT_SLICE, 0.10, 8)
+    assert any(ln in sl for ln in out)

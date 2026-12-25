@@ -795,8 +795,9 @@ def _keys(left: dict[str, Any], right: dict[str, Any], prefix: str) -> dict[str,
 
 def diff_packs(left: Report, right: Report) -> dict[str, Any]:
     """What differs between two verified packs. `identical` is about what they hold, not when they were
-    made. A baseline's regressions (passed on the left, failed on the right) are given only when both
-    sides were frozen on the same content of the suite."""
+    made. Baseline outcomes are comparable only with the same suite files and selected case catalog."""
+    left_catalogs = {suite["id"]: suite["cases_path"] for suite in left.manifest["eval_suites"]}
+    right_catalogs = {suite["id"]: suite["cases_path"] for suite in right.manifest["eval_suites"]}
     out: dict[str, Any] = {"same_manifest": left.manifest["manifest_sha256"] == right.manifest["manifest_sha256"]}
     for key in ("source_model", "target_model"):
         if left.manifest.get(key) != right.manifest.get(key):
@@ -806,7 +807,12 @@ def diff_packs(left: Report, right: Report) -> dict[str, Any]:
         theirs = {component["id"]: component for component in right.manifest[key]}
         changed: dict[str, Any] = {}
         for name in sorted(set(ours) & set(theirs)):
-            if ours[name] == theirs[name]:
+            # The suite digest covers every file, but not which file its
+            # manifest selects as the cases. Even byte-identical baseline
+            # results can refer to different cases under the same IDs.
+            catalog_changed = (key == "baselines"
+                               and left_catalogs[ours[name]["suite"]] != right_catalogs[theirs[name]["suite"]])
+            if ours[name] == theirs[name] and not catalog_changed:
                 continue
             detail: dict[str, Any] = {field: [ours[name].get(field), theirs[name].get(field)]
                                       for field in sorted((set(ours[name]) | set(theirs[name])) - _DERIVED)
@@ -816,7 +822,8 @@ def diff_packs(left: Report, right: Report) -> dict[str, Any]:
                 detail |= _keys(left.files[key][name], right.files[key][name], "files")
             elif key == "baselines":
                 (metrics_a, results_a), (metrics_b, results_b) = left.baselines[name], right.baselines[name]
-                detail["comparable"] = ours[name]["suite_content_sha256"] == theirs[name]["suite_content_sha256"]
+                detail["comparable"] = (not catalog_changed
+                                        and ours[name]["suite_content_sha256"] == theirs[name]["suite_content_sha256"])
                 moved = {metric: [metrics_a.get(metric), metrics_b.get(metric)]
                          for metric in sorted(set(metrics_a) | set(metrics_b))
                          if metrics_a.get(metric) != metrics_b.get(metric)}

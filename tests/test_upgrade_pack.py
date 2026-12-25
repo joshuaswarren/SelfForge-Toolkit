@@ -828,6 +828,61 @@ def test_diff_gives_no_regressions_when_the_suite_itself_changed(made, tmp_path)
     assert not difference["identical"]
 
 
+def make_catalog_switch(tmp_path, *, right_ids, same_results=False):
+    """Identical suite files; only the selected catalog in the manifest changes."""
+    paths = (tmp_path / "left.tar", tmp_path / "right")
+    left_ids = ("c1", "c2", "c3")
+    left_results = dict.fromkeys(left_ids, True)
+    right_results = left_results if same_results else dict.fromkeys(right_ids, False)
+    catalogs = {
+        "cases.jsonl": [{"id": case, "prompt": f"primary {case}"} for case in left_ids],
+        "alternate.jsonl": [{"id": case, "prompt": f"alternate {case}"} for case in right_ids],
+    }
+    for side, path, results, catalog in zip(
+        ("left", "right"), paths, (left_results, right_results), catalogs, strict=True,
+    ):
+        source, request = second_pack(tmp_path, name=side, results=results)
+        request["failure_datasets"] = []
+        request["memory_snapshots"] = []
+        request["eval_suites"][0]["cases"] = catalog
+        for name, entries in catalogs.items():
+            put_rows(source / "suite" / name, entries)
+        up.export_pack(request, path, base=source, created_at=WHEN)
+    return paths
+
+
+@pytest.mark.parametrize("right_ids", [("c4", "c5", "c6"), ("c1", "c2", "c3"), ("c1", "c2", "c4")])
+def test_switching_case_catalog_never_compares_baseline_outcomes(tmp_path, right_ids):
+    left_path, right_path = make_catalog_switch(tmp_path, right_ids=right_ids)
+    left, right = up.verify_pack(left_path), up.verify_pack(right_path)
+    assert left.manifest["eval_suites"][0]["content_sha256"] == right.manifest["eval_suites"][0]["content_sha256"]
+    assert left.suites["sixcat"] != right.suites["sixcat"]
+    difference = up.diff_packs(left, right)
+    baseline = difference["baselines"]["changed"]["sixcat"]
+    assert baseline["comparable"] is False
+    assert not ({"regressions", "fixes", "passed"} & baseline.keys())
+    assert baseline["metrics"]["pass_rate"] == [1.0, 0.0]
+    assert difference["eval_suites"]["changed"]["sixcat"]["cases_path"] == ["cases.jsonl", "alternate.jsonl"]
+
+
+def test_changed_catalog_is_visible_even_when_recorded_results_are_identical(tmp_path):
+    paths = make_catalog_switch(tmp_path, right_ids=("c1", "c2", "c3"), same_results=True)
+    left, right = map(up.verify_pack, paths)
+    assert left.manifest["baselines"] == right.manifest["baselines"]
+    difference = up.diff_packs(left, right)
+    assert difference["baselines"]["changed"]["sixcat"] == {"comparable": False}
+
+
+def test_diff_cli_reports_catalog_change_as_a_difference_not_a_refusal(tmp_path):
+    paths = make_catalog_switch(tmp_path, right_ids=("c4", "c5", "c6"))
+    run = subprocess.run(
+        [sys.executable, "-m", "selfforge.upgrade_pack", "diff", *map(str, paths), "--json"],
+        cwd=ROOT, capture_output=True, text=True, timeout=30,
+    )
+    assert (run.returncode, run.stderr) == (up.EXIT_DIFFERENT, "")
+    difference = json.loads(run.stdout)
+    assert difference["baselines"]["changed"]["sixcat"]["comparable"] is False
+
 def test_diff_finds_the_one_component_that_changed_among_those_that_did_not(made, tmp_path):
     source, request = second_pack(tmp_path, memory={"IDENTITY.md": "caf\u00e9 notes, kept across base models\n"})
     del request["failure_datasets"][0]["description"]

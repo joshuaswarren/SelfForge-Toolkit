@@ -407,6 +407,9 @@ licenses + provenance beside each tree):
 - `scripts/eval_heldout.py` — frozen held-out + safety/format probes
 - `scripts/merge_adapter.py` — CPU adapter merge (no GPU needed); casts
   floating-point tensors only, integer buffers pass through bit-exact
+- `scripts/residual_pair_fusion.py` — fuses an RL LoRA into the fp16 low-rank
+  pair of a 2- or 3-bit model; the quantized weights stay as they are
+  (`docs/residual-pair-fusion.md`)
 - `scripts/verify_export.py` — pre-upload integer-tensor integrity gate
 - `scripts/gguf_delta_graft.py` — byte-exact tensor patch for a cached GGUF
   (temporary file, flush, SHA-256 against the published file, one rename,

@@ -177,3 +177,20 @@ def test_pack_report_stats():
     assert rep["n"] == 3 and rep["k"] == 2
     assert rep["max_load"] + rep["min_load"] == 24
     assert rep["max_load"] == pytest.approx(15)   # 9+? -> 9|8+7 or better: 15 vs 9
+
+
+def test_parse_verdict_nan_scores_zero_not_the_aggregate():
+    """Python's json accepts the NaN literal and dict input can carry
+    float("nan") directly; neither max() nor min() can order NaN, so it
+    slipped the [0, 1] clip and contaminated the weighted aggregate."""
+    for bad in ({"scores": {"correct": float("nan"), "tools": 0.5}},
+                '{"scores": {"correct": NaN, "tools": 0.5}}'):
+        vd = v.parse_verdict(bad, CRITERIA)
+        assert vd.scores == {"correct": 0.0, "tools": 0.5}
+        assert vd.aggregate == pytest.approx(0.5 / 3)
+
+
+def test_parse_verdict_inf_still_clips_to_the_bounds():
+    vd = v.parse_verdict({"scores": {"correct": float("inf"),
+                                   "tools": float("-inf")}}, CRITERIA)
+    assert vd.scores == {"correct": 1.0, "tools": 0.0}

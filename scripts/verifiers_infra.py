@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import heapq
 import json
+import math
 import re
 import sys
 from dataclasses import dataclass
@@ -124,6 +125,11 @@ def parse_verdict(text, criteria: list[Criterion]) -> JudgeVerdict:
         try:
             s = float(raw.get(c.name, 0.0))
         except (TypeError, ValueError):
+            s = 0.0
+        if math.isnan(s):
+            # NaN survives the clip — max(nan, 0) and min(nan, 1) both return
+            # nan — and would poison the weighted aggregate. Score it 0, like
+            # a missing or unparseable criterion.
             s = 0.0
         s = min(max(s, 0.0), 1.0)
         scores[c.name] = s

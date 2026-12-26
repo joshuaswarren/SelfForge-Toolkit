@@ -1,0 +1,54 @@
+name: RCO CRT-lattice DP & Newton retraction benchmark
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/rco-benchmark.yml'
+      - 'scripts/rco.py'
+      - 'scripts/bench_rco.py'
+      - 'tests/test_rco.py'
+
+permissions:
+  contents: read
+
+jobs:
+  rco-abba:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install CPU torch + NumPy verification dependencies
+        run: |
+          python -m pip install --only-binary=:all: --index-url https://download.pytorch.org/whl/cpu "torch>=2.6"
+          python -m pip install --only-binary=:all: pytest numpy
+      - name: Verify exact RCO parity and integration tests
+        env:
+          OMP_NUM_THREADS: '2'
+          OPENBLAS_NUM_THREADS: '2'
+        run: python -m pytest -q tests/test_rco.py tests/test_rco_recipe.py tests/test_loop_quant.py
+      - name: Compare with the exact PR base
+        shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          OMP_NUM_THREADS: '2'
+          OPENBLAS_NUM_THREADS: '2'
+        run: |
+          git show "$PR_BASE_SHA:scripts/rco.py" > "$RUNNER_TEMP/rco_before.py"
+          python scripts/bench_rco.py --baseline "$RUNNER_TEMP/rco_before.py" | tee rco-abba.json
+          {
+            printf '### Exact RCO mixed-precision allocation, matched CPU ABBA\n\n'
+            printf 'Base: `%s` · Tested tree: `%s`\n' "$PR_BASE_SHA" "$(git rev-parse HEAD)"
+            printf '\n```json\n'
+            cat rco-abba.json
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rco-abba
+          path: rco-abba.json

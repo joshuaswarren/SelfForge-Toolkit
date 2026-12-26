@@ -84,6 +84,43 @@ def _encode_lane(lane):
     return _pack(codes)
 
 
+def _append_varint(out, value):
+    # A block is at most 2**20 words and zigzag ULP deltas fit in 17 bits.
+    if value >= 128:
+        out.append((value & 127) | 128)
+        value >>= 7
+        if value >= 128:
+            out.append((value & 127) | 128)
+            value >>= 7
+    out.append(value)
+
+
+def _encode_sparse_block(before, after, indices, stripes):
+    """Route only edits to their stripe; untouched words become run lengths."""
+    lanes = min(stripes, len(before))
+    payloads = [bytearray() for _ in range(lanes)]
+    last_row = [-1] * lanes
+    deltas = _ordered(after[indices]) - _ordered(before[indices])
+    literals = ((deltas << 1) ^ (deltas >> 31)).tolist()
+    for index, literal in zip(indices.tolist(), literals):
+        row, lane = divmod(index, stripes)
+        payload = payloads[lane]
+        gap = row - last_row[lane] - 1
+        if gap:
+            payload.append(0)
+            _append_varint(payload, gap)
+        _append_varint(payload, literal)
+        last_row[lane] = row
+
+    rows, extra = divmod(len(before), stripes)
+    for lane, payload in enumerate(payloads):
+        tail = rows + (lane < extra) - last_row[lane] - 1
+        if tail:
+            payload.append(0)
+            _append_varint(payload, tail)
+        yield bytes(payload)
+
+
 def _decode_lane(payload, count):
     tokens = _unpack(payload)
     zero = tokens == 0
@@ -117,9 +154,16 @@ def iter_compressed(base, target, *, stripes=32, block_words=65536):
     for offset in range(0, len(base), 2 * block_words):
         before = np.frombuffer(base[offset:offset + 2 * block_words], dtype="<u2")
         after = np.frombuffer(target[offset:offset + 2 * block_words], dtype="<u2")
-        deltas = _ordered(after) - _ordered(before)
-        for lane in range(min(stripes, len(deltas))):
-            payload = _encode_lane(deltas[lane::stripes])
+        changed = before != after
+        # Sparse checkpoint updates pay per edit rather than setting up all
+        # of the lane-wise NumPy index/varint arrays. Keep the vectorized
+        # encoder when the number of edits would make scalar routing costly.
+        if np.count_nonzero(changed) <= min(len(before) // 32, 64 * stripes):
+            payloads = _encode_sparse_block(before, after, np.flatnonzero(changed), stripes)
+        else:
+            deltas = _ordered(after) - _ordered(before)
+            payloads = (_encode_lane(deltas[lane::stripes]) for lane in range(min(stripes, len(deltas))))
+        for payload in payloads:
             yield LENGTH.pack(len(payload))
             yield payload
 

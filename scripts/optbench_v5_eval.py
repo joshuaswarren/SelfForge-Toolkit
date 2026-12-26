@@ -47,6 +47,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import optbench_eval_pool as pool  # noqa: E402
 import optbench_v5 as v5  # noqa: E402
 import optbench_v5_hf as hf_export  # noqa: E402
 import token_accounting as ta  # noqa: E402
@@ -377,6 +378,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--timing-iters", type=int, default=16,
                     help="ABBA timing iterations per task (0 = parity only)")
+    ap.add_argument("--workers", type=int, default=1,
+                    help="task-eval workers; >1 runs verifies in a sandboxed "
+                    "subprocess pool and overlaps endpoint chats")
+    ap.add_argument("--verify-workers", type=int, default=0,
+                    help="sandboxed verify subprocess pool size (0 = "
+                    "--workers when parallel, else in-process verify)")
+    ap.add_argument("--cache-dir", type=Path, default=None,
+                    help="compiled-kernel verdict cache dir: repeat "
+                    "candidates replay recorded verdicts")
     args = ap.parse_args(argv)
 
     tasks = load_public_tasks(args.source)
@@ -391,25 +401,56 @@ def main(argv: Sequence[str] | None = None) -> int:
     def chat_fn(messages, max_tokens):
         return chat_with_usage(args.endpoint, args.model, messages, max_tokens)
 
-    def verify_fn(src, task):
-        return v5.verify_v5_pair(
-            src, task, device=args.device,
-            timing_iters=args.timing_iters,
-            min_speedup=task.min_speedup if args.timing_iters else 0.0)
+    # Parallel sandboxed verify (#17938): with --workers > 1 every
+    # candidate exec's in a ProcessPoolExecutor child; the verdict cache
+    # replays identical (src, task, params) verifies.
+    sandbox = None
+    if args.workers > 1 or args.verify_workers > 0:
+        sandbox = pool.SandboxedVerifier(args.verify_workers or args.workers)
 
+        def verify_fn(src, task):
+            return sandbox(
+                src, task, device=args.device,
+                timing_iters=args.timing_iters,
+                min_speedup=task.min_speedup if args.timing_iters else 0.0)
+    else:
+        def verify_fn(src, task):
+            return v5.verify_v5_pair(
+                src, task, device=args.device,
+                timing_iters=args.timing_iters,
+                min_speedup=task.min_speedup if args.timing_iters else 0.0)
+
+    cache = pool.VerdictCache(args.cache_dir) if args.cache_dir else None
+    if cache is not None:
+        verify_fn = cache.wrap(
+            verify_fn, device=args.device, timing_iters=args.timing_iters)
+
+    t_run = time.monotonic()
     rows: list[dict[str, Any]] = []
+    solved = 0
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    with args.out.open("w") as out:
-        for i, task in enumerate(tasks):
-            row = run_task_eval(task, chat_fn, verify_fn,
-                                turns=args.turns, max_tokens=args.max_tokens)
-            rows.append(row)
-            out.write(json.dumps(row) + "\n")
-            out.flush()
-            solved = sum(1 for r in rows if r["solved"])
-            print(f"[{i + 1}/{len(tasks)}] {task.task_id} "
-                  f"{row['verdict']} solved={solved} tok={row['total_tokens']} "
-                  f"wall_s={row['wall_s']}", flush=True)
+    try:
+        with args.out.open("w") as out:
+            def emit(i, row):
+                nonlocal solved
+                out.write(json.dumps(row) + "\n")
+                out.flush()
+                solved += int(row["solved"])
+                print(f"[{i + 1}/{len(tasks)}] {tasks[i].task_id} "
+                      f"{row['verdict']} solved={solved} "
+                      f"tok={row['total_tokens']} "
+                      f"wall_s={row['wall_s']}", flush=True)
+
+            def work(task):
+                return run_task_eval(task, chat_fn, verify_fn,
+                                     turns=args.turns,
+                                     max_tokens=args.max_tokens)
+
+            rows = pool.run_eval_ordered(
+                tasks, work, workers=max(1, args.workers), on_row=emit)
+    finally:
+        if sandbox is not None:
+            sandbox.shutdown()
 
     summary = v5.summarize_v5_run(rows)
     summary.update({
@@ -421,7 +462,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         "device": args.device,
         "turns": args.turns,
         "timing_iters": args.timing_iters,
+        "workers": args.workers,
+        "verify_workers": sandbox.workers if sandbox is not None else 0,
+        "run_wall_s": round(time.monotonic() - t_run, 3),
     })
+    if cache is not None:
+        summary["cache_dir"] = str(cache.dir)
+        summary["cache_hits"] = cache.hits
+        summary["cache_misses"] = cache.misses
     args.out.with_suffix(".summary.json").write_text(
         json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary, indent=2))

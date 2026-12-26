@@ -42,6 +42,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import json
 import os
@@ -1683,7 +1684,11 @@ def make_inputs_v5(
     return tensors
 
 
+@functools.lru_cache(maxsize=256)
 def _compile_fn(src: str):
+    # Compiled-kernel caching (#17938): ref_impl/bench_impl resubmit on every
+    # verify call and retry turn; the compiled forward is state-free, so the
+    # exec pays once per unique source per process.
     import math
     import torch
 

@@ -354,8 +354,11 @@ def test_a_huge_reward_weight_is_refused_by_name():
 
 
 def test_a_huge_score_is_refused_by_name():
-    with pytest.raises(gate.GateError):
-        gate.measured_reward_conflicts({"a": [1.0] * 20, "b": [10**400] * 20})
+    # stage "a" must not be a constant list, or the run would stop at
+    # "every completion scored the same" before it ever reached the score.
+    with pytest.raises(gate.GateError, match="finite scores"):
+        gate.measured_reward_conflicts({"a": [float(i) for i in range(20)],
+                                        "b": [10**400] * 20})
 
 
 def test_a_huge_integer_in_the_anti_loop_hook_is_a_named_finding_not_a_traceback(run):
@@ -379,7 +382,9 @@ def test_a_huge_reward_weight_in_the_config_is_cannot_judge_not_blocked(run):
 
 def test_a_huge_integer_in_the_reward_scores_is_cannot_judge_not_blocked(run):
     config, tmp_path, go = run
-    scores = {"rlhf": [1.0] * 20, "math": [float(i) for i in range(20)]}
+    # both stages vary, so neither stops at "every completion scored the same"
+    scores = {"rlhf": [float(i) for i in range(20)],
+              "math": [float(i) for i in range(20)]}
     scores["math"][3] = 10**400
     (tmp_path / "scores.json").write_text(json.dumps(scores))
     config["reward_scores"] = "scores.json"

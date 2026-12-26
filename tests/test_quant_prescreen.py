@@ -28,6 +28,17 @@ def test_fingerprint_error_matches_direct_requantization():
         assert fp.err[bits] == pytest.approx(direct, rel=1e-9)
 
 
+@pytest.mark.parametrize("bits", qp.BIT_WIDTHS)
+def test_quantization_keeps_group_scales_independent_including_zero_group(bits):
+    group = np.array([-1.0, 0.23, -0.59, 0.17], dtype=np.float64)
+    groups = np.stack([group, np.zeros_like(group), 32 * group])
+    with np.errstate(divide="raise", invalid="raise"):
+        recon = qp.quantize_group_absmax(groups, bits)
+    np.testing.assert_array_equal(recon[1], groups[1])
+    np.testing.assert_array_equal(recon[2], 32 * recon[0])
+    np.testing.assert_array_equal(recon[0], qp.quantize_group_absmax(group, bits))
+
+
 def test_group_view_handles_non_multiple_and_tiny():
     w = np.arange(10, dtype=np.float32)
     g = qp.group_view(w, 4)
@@ -102,8 +113,8 @@ def test_unsupported_bit_width_is_refused():
 
 def test_auto_recipes_are_deterministic_and_cover_widths():
     fps = _toy_fps()
-    r_a = qp.auto_recipes(fps, 6, seed=5)
-    r_b = qp.auto_recipes(fps, 6, seed=5)
+    r_a = qp.auto_recipes(fps, 6, rng_seed=5)
+    r_b = qp.auto_recipes(fps, 6, rng_seed=5)
     assert r_a == r_b
     assert len(r_a) == 6
     assert all(set(r) == {fp.name for fp in fps} for r in r_a)
@@ -167,7 +178,7 @@ def test_fast_sweep_equals_naive_sweep(tmp_path):
     """The matched-benchmark correctness pin at unit scale."""
     path, tensors = _write_gguf(tmp_path)
     fps = qp.fingerprint_model(path, "gguf")
-    recipes = qp.auto_recipes(fps, 8, seed=17309)
+    recipes = qp.auto_recipes(fps, 8, rng_seed=17309)
     fast = qp.sweep_fast(fps, recipes)
     naive = qp.sweep_naive(path, "gguf", recipes)
     assert [(r["recipe_index"], r["penalty"]) for r in fast] == \
@@ -178,7 +189,7 @@ def test_fast_sweep_equals_naive_sweep(tmp_path):
 def test_cli_prescreen_writes_report(tmp_path):
     path, _ = _write_gguf(tmp_path)
     fps = qp.fingerprint_model(path, "gguf")
-    recipes = qp.auto_recipes(fps, 3, seed=1)
+    recipes = qp.auto_recipes(fps, 3, rng_seed=1)
     rec_path = tmp_path / "recipes.json"
     rec_path.write_text(json.dumps(recipes))
     out = tmp_path / "report.json"
@@ -187,5 +198,4 @@ def test_cli_prescreen_writes_report(tmp_path):
     assert rc == 0
     report = json.loads(out.read_text())
     assert report["schema"] == qp.SCHEMA
-    assert len(report["ranked"]) == 3
-    assert report["ranked"][0]["recipe_index"] == 0  # all-equal → index order
+    assert report["ranked"] == qp.sweep_naive(path, "gguf", recipes)

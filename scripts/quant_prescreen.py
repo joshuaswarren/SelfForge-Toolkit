@@ -59,10 +59,8 @@ ROLE_WEIGHTS = {
 def quantize_group_absmax(w: np.ndarray, bits: int) -> np.ndarray:
     """Symmetric per-group absmax quantization used by *both* paths."""
     limit = LEVELS[bits]
-    amax = np.max(np.abs(w))
-    if amax == 0.0:
-        return w.copy()
-    scale = amax / limit
+    amax = np.max(np.abs(w), axis=-1, keepdims=True)
+    scale = np.where(amax == 0.0, 1.0, amax / limit)
     return np.round(w / scale).clip(-limit, limit) * scale
 
 

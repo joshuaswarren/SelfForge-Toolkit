@@ -23,12 +23,15 @@ Report schema: ``selfforge/tensor-xray-diff/v1``.
 """
 from __future__ import annotations
 
+import argparse
 import fnmatch
 import hashlib
+import http.client
 import json
 import math
 import re
 import struct
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -1002,6 +1005,32 @@ def _resolve_local_checkpoint(
     raise tx.HubError(f"{p}: cannot auto-select safetensors file (found {[s.name for s in shards[:8]]}); pass --file")
 
 
+def _fetch_index_json(client: tx.HubClient, repo: str, rev: str, path: str) -> str:
+    """Bounded full GET strictly for ``model.safetensors.index.json``."""
+    if path.rsplit("/", 1)[-1] != "model.safetensors.index.json":
+        raise tx.SidecarError(f"{path}: only model.safetensors.index.json is allowed")
+    url = client.resolve_url(repo, rev, path)
+    resp = client._request(url)
+    status = getattr(resp, "status", 200)
+    if status != 200:
+        client._close(resp)
+        raise tx.HubError(f"{path}: HTTP {status}")
+    cap = tx.MAX_SIDECAR
+    length = resp.headers.get("Content-Length")
+    if length is not None and length.isdigit() and int(length) > cap:
+        client._close(resp)
+        raise tx.SidecarError(f"{path}: {length} bytes exceeds the {cap}-byte cap")
+    try:
+        body = tx._read_bounded(resp, cap + 1)
+    finally:
+        client._close(resp)
+    if len(body) > cap:
+        raise tx.SidecarError(f"{path}: exceeds the {cap}-byte cap")
+    client.full_gets.append(url)
+    client.bytes_fetched += len(body)
+    return body.decode("utf-8", "replace")
+
+
 def _resolve_remote_checkpoint(
     client: tx.HubClient,
     spec: str,
@@ -1019,7 +1048,7 @@ def _resolve_remote_checkpoint(
             "single_file": file, "weight_map": None,
         }
     if "model.safetensors.index.json" in tree:
-        raw = client.fetch_sidecar(repo, rev, "model.safetensors.index.json")
+        raw = _fetch_index_json(client, repo, rev, "model.safetensors.index.json")
         try:
             doc = json.loads(raw)
         except json.JSONDecodeError as exc:
@@ -1462,6 +1491,93 @@ def render_lora_svd(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# Standalone CLI: python -m selfforge.tensor_xray_diff diff-weights|lora-svd
+# ---------------------------------------------------------------------------
+
+def _add_shared_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--api", default=tx.DEFAULT_API,
+                        help=f"Hub API base (default {tx.DEFAULT_API})")
+    parser.add_argument("--token", default=None,
+                        help="bearer token; default $HF_TOKEN / $HUGGING_FACE_HUB_TOKEN")
+    parser.add_argument("--timeout", type=float, default=30.0,
+                        help="per-request timeout seconds")
+    parser.add_argument("--format", choices=("text", "json"), default="text")
+    parser.add_argument("--file", default=None,
+                        help="explicit safetensors shard path")
+    parser.add_argument("--tensors", action="append", default=None,
+                        help="repeatable glob pattern selecting tensors/modules")
+    parser.add_argument("--max-tensor-bytes", type=int, default=DEFAULT_MAX_TENSOR_BYTES,
+                        help="per-tensor byte cap (default 32 MiB)")
+    parser.add_argument("--max-total-bytes", type=int, default=DEFAULT_MAX_TOTAL_BYTES,
+                        help="per-side total byte cap (default 128 MiB)")
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="selfforge.tensor_xray_diff",
+        description="Pure-NumPy HTTP byte-range tensor diffing, spectral surgery forensics, and thin-QR LoRA SVD.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_dw = sub.add_parser("diff-weights", help="diff selected tensors between two HF revisions or local files")
+    p_dw.add_argument("spec_a", help="OWNER/NAME[@rev] or local .safetensors/dir")
+    p_dw.add_argument("spec_b", help="OWNER/NAME[@rev] or local .safetensors/dir")
+    _add_shared_args(p_dw)
+    p_dw.add_argument("--max-anchors", type=int, default=6,
+                      help="maximum number of tensors to sample (default 6)")
+    p_dw.add_argument("--max-rows", type=int, default=None,
+                      help="optional leading-dimension row cap for byte-range slicing")
+    p_dw.add_argument("--no-svd", action="store_true",
+                      help="skip spectral SVD and surgery operator decomposition")
+
+    p_ls = sub.add_parser("lora-svd", help="exact thin-QR PEFT LoRA singular spectra over byte ranges")
+    p_ls.add_argument("target", help="OWNER/NAME[@rev] or local adapter dir/.safetensors")
+    _add_shared_args(p_ls)
+    p_ls.add_argument("--max-modules", type=int, default=64,
+                      help="maximum number of LoRA modules to audit (default 64)")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    client = tx.HubClient(
+        api=args.api,
+        token=args.token or (tx._env_token() if args.api == tx.DEFAULT_API else None),
+        timeout=args.timeout,
+    )
+    try:
+        if args.command == "diff-weights":
+            report = cmd_diff_weights(
+                client, args.spec_a, args.spec_b,
+                file=args.file, patterns=args.tensors,
+                max_anchors=args.max_anchors,
+                max_tensor_bytes=args.max_tensor_bytes,
+                max_total_bytes=args.max_total_bytes,
+                max_rows=args.max_rows,
+                compute_svd=not args.no_svd,
+                compute_surgery=not args.no_svd,
+            )
+        else:
+            report = cmd_lora_svd(
+                client, args.target,
+                file=args.file, patterns=args.tensors,
+                max_modules=args.max_modules,
+                max_tensor_bytes=args.max_tensor_bytes,
+                max_total_bytes=args.max_total_bytes,
+            )
+    except (tx.TensorXrayError, http.client.HTTPException, OSError, ValueError) as exc:
+        print(f"tensor-xray-diff: {exc}", file=sys.stderr)
+        return 1
+    if args.format == "json":
+        print(json.dumps(report, indent=2, default=str))
+    else:
+        print(render_diff_weights(report) if report["command"] == "diff-weights"
+              else render_lora_svd(report))
+    return 0
+
+
 __all__ = [
     "DEFAULT_COALESCE_GAP",
     "DEFAULT_MAX_TENSOR_BYTES",
@@ -1483,9 +1599,14 @@ __all__ = [
     "exact_factored_svd_metrics",
     "fetch_tensors_decoded",
     "is_local_spec",
+    "main",
     "render_diff_weights",
     "render_lora_svd",
     "select_anchor_tensors",
     "svd_spectrum_summary",
     "ue8m0_to_float32",
 ]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

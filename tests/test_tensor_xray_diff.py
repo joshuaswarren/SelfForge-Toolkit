@@ -452,7 +452,7 @@ def test_thin_qr_lora_svd_matches_dense_svd_and_cli_works(client, hub, tmp_path,
         "adapter_model.safetensors": adapter_blob,
     })
 
-    code = tx.main(["lora-svd", "acme/lora", "--api", hub.api, "--format", "json"])
+    code = txd.main(["lora-svd", "acme/lora", "--api", hub.api, "--format", "json"])
     assert code == 0
     rep = json.loads(capsys.readouterr().out)
     assert rep["schema"] == txd.SCHEMA
@@ -473,7 +473,7 @@ def test_thin_qr_lora_svd_matches_dense_svd_and_cli_works(client, hub, tmp_path,
     fb.write_bytes(_st_from_arrays({"model.layers.0.self_attn.o_proj.weight": ("F32", w_abl)})[0])
 
     hub.requests.clear()
-    code_dw = tx.main(["diff-weights", str(fa), str(fb), "--format", "json"])
+    code_dw = txd.main(["diff-weights", str(fa), str(fb), "--format", "json"])
     assert code_dw == 0
     assert hub.requests == []
     dw_rep = json.loads(capsys.readouterr().out)

@@ -570,4 +570,5 @@ def test_swudi_solve_2d_repeated_eigenvalue_cut_keeps_primal_selection(order):
             torch.tensor([[0.0, 1.0, 0.0, 0.0]], dtype=torch.float64)]
     merged, _ = lab.swudi_solve_2d(
         [vecs[i] for i in order], exp_time=None, rank_ratio=0.25)
-    assert merged == pytest.approx(torch.tensor([[1.0, 0.5, 0.0, 0.0]], dtype=torch.float64))
+    assert torch.allclose(
+        merged, torch.tensor([[1.0, 0.5, 0.0, 0.0]], dtype=torch.float64), atol=1e-9)

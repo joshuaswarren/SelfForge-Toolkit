@@ -728,7 +728,7 @@ def _online_softmax_stats_tiled_proj(
     for v0 in range(0, vocab, vocab_tile_size):
         v1 = min(v0 + vocab_tile_size, vocab)
         b_tile = None if b_w is None else b_w[v0:v1]
-        a_tile = F.linear(h_w, weight[v0:v1], b_tile)
+        a_tile = _project_chunk(h_w, weight[v0:v1], b_tile)
         u = _apply_softcap_and_temp(_to_work_dtype(a_tile, work_dtype), softcap, temperature)
         if targets is not None:
             # Use the projected score, not a separate dot product: low-precision

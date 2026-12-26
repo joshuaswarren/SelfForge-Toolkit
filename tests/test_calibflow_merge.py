@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -12,7 +13,7 @@ from safetensors.torch import load_file, save_file
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
-from bench_calibflow_merge import MergeCase, benchmark_case, main as bench_main, synthetic_case
+from bench_calibflow_merge import MergeCase, _metrics, benchmark_case, main as bench_main, synthetic_case
 from calibflow_merge import calibflow_merge, main as merge_main
 
 
@@ -191,6 +192,27 @@ def test_npy_merge_and_local_benchmark(tmp_path, capsys):
     assert result["linear-50"]["task_retention"] == pytest.approx(1 - (1 - 0.5 / 4) ** 2)
     assert result["linear-50"]["cosine_interference"] == pytest.approx(0)
     assert all(m["merge_ms"] > 0 for m in result.values())
+
+
+def test_weight_only_control_holds_general_anchor_and_heldout_rows_fixed():
+    case = synthetic_case(4, seed=17)
+    combined = benchmark_case(case, repeats=1, lambda_gen=1)
+    control = benchmark_case(replace(case, activations=None), repeats=1, lambda_gen=1)
+
+    assert "calibflow-weight-only" not in control
+    for metric in ("task_retention", "worst_task_retention", "general_drift", "spectral_drift"):
+        assert combined["calibflow-weight-only"][metric] == control["calibflow"][metric]
+    assert combined["calibflow"]["task_retention"] != combined["calibflow-weight-only"]["task_retention"]
+
+
+def test_heldout_scoring_distinguishes_exact_merge_from_reversed_update():
+    base = torch.zeros((1, 4))
+    experts = [row[None] for row in torch.eye(4)]
+    case = MergeCase(base, experts, None, experts, None, None)
+    merged = sum(experts[1:], experts[0])
+
+    assert _metrics(merged, case)["task_retention"] == 1
+    assert _metrics(-merged, case)["task_retention"] == -3
 
 
 @pytest.mark.parametrize("count", [4, 8, 16])

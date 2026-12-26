@@ -1523,7 +1523,8 @@ def swudi_solve_2d(
 
     m = len(active)
     r_dual = m * d_out
-    if r_dual < d_in:
+    use_dual = r_dual < d_in
+    if use_dual:
         # Exact dual Gram formulation: U = [tau_i / ||tau_i||_F] has shape [r_dual, d_in].
         # G = U @ U^T shares the exact non-zero eigenvalues of C = U^T @ U, and for every
         # eigenvector v_k of G (q_k = lambda_k^{-1/2} U^T v_k), the sqrt(lambda_k) factors
@@ -1535,6 +1536,16 @@ def swudi_solve_2d(
         lam = eigvals.flip(0).clamp(min=0.0)
         kept_rank, h, filter_sum = _swudi_filter_truncated(
             lam, full_dim=d_in, exp_time=exp_time, rank_ratio=rank_ratio)
+        if 0 < kept_rank < d_in:
+            # A degenerate eigenvalue straddling the rank cut leaves the kept
+            # direction inside the repeated-eigenvalue cluster to the
+            # eigensolver's tie-break, which differs between the dual and
+            # primal decompositions. Keep the previous (primal) selection.
+            last_kept = float(lam[min(kept_rank, r_dual) - 1])
+            first_dropped = float(lam[kept_rank]) if kept_rank < r_dual else 0.0
+            if last_kept - first_dropped <= 1e-9 * max(float(lam[0]), 1e-300):
+                use_dual = False
+    if use_dual:
         n_act = int(torch.count_nonzero((lam > _SWUDI_EIG_EPS) & (h > 0.0)).item())
         W_total = torch.zeros((d_out, r_dual), dtype=torch.float64)
         diag_idx = torch.arange(d_out)

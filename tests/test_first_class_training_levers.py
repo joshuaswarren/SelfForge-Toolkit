@@ -75,6 +75,17 @@ def test_hybrid_auto_targets_only_declared_text_attention():
         peft_targets(model, "auto", "original")
 
 
+def test_surgical_target_pattern_does_not_cross_match_projections_between_layers():
+    model = _Hybrid()
+    layers = model.model.language_model.layers
+    layers[1].self_attn = nn.ModuleDict({"qkv_proj": nn.Linear(3, 9)})
+    layers[2].self_attn["dense"] = nn.Linear(3, 3)
+    match = re.compile(peft_targets(model, "auto", "original")).fullmatch
+    first, second = (f"model.language_model.layers.{i}.self_attn." for i in (1, 2))
+    assert match(first + "qkv_proj") and match(second + "dense")
+    assert not match(first + "dense") and not match(second + "qkv_proj")
+
+
 def test_surgical_hook_matches_weight_delta_and_preserves_unselected_modules():
     torch.manual_seed(819)
     model = _Hybrid()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from os.path import commonprefix
 
 LORA_MODES = ("auto", "attention", "all")
 
@@ -46,6 +47,21 @@ def _schedule(config):
     return hybrid, None
 
 
+def _projection_groups(model, layers):
+    projections: dict[str, list[str]] = {}
+    found = set()
+    for name, module in model.named_modules():
+        hit = _TEXT_PROJECTION.fullmatch(name)
+        if hit is None or getattr(getattr(module, "weight", None), "ndim", None) != 2:
+            continue
+        layer = int(hit[1])
+        if layers is None or layer in layers:
+            parent, _, projection = name.rpartition(".")
+            projections.setdefault(parent, []).append(projection)
+            found.add(layer)
+    return projections, found
+
+
 def peft_targets(model, mode: str, legacy: str) -> str:
     """Exact PEFT/Hook regex for full-attention targets, or the legacy policy.
 
@@ -63,16 +79,11 @@ def peft_targets(model, mode: str, legacy: str) -> str:
     if hybrid and layers is None:
         raise ValueError("hybrid LoRA requires a checkpoint-declared full-attention schedule; "
                          "use --lora-mode all for the legacy scope")
-    paths = []
-    found = set()
-    for name, module in model.named_modules():
-        hit = _TEXT_PROJECTION.fullmatch(name)
-        if hit is None or getattr(getattr(module, "weight", None), "ndim", None) != 2:
-            continue
-        layer = int(hit[1])
-        if layers is None or layer in layers:
-            paths.append(name)
-            found.add(layer)
-    if not paths or (layers is not None and found != layers):
+    projections, found = _projection_groups(model, layers)
+    if not projections or (layers is not None and found != layers):
         raise ValueError(f"no supported full-attention LoRA projections for text layers {sorted((layers or set()) - found)}")
-    return r"\A(?:" + "|".join(map(re.escape, paths)) + r")\Z"
+    # Match the shared text path once, then reject each attention parent only once.
+    prefix = commonprefix(list(projections))
+    groups = (re.escape(parent[len(prefix):]) + r"\.(?:" + "|".join(map(re.escape, names)) + ")"
+              for parent, names in projections.items())
+    return rf"\A{re.escape(prefix)}(?:{'|'.join(groups)})\Z"

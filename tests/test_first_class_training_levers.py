@@ -178,3 +178,36 @@ def test_default_exact_soup_loads_in_peft_and_matches_weighted_logits(tmp_path, 
         merged = policy(ids).logits
     assert not torch.equal(merged, unadapted)
     torch.testing.assert_close(merged, 0.8 * logits[0] + 0.2 * logits[1], rtol=1e-5, atol=1e-6)
+
+
+def test_tensor_xray_surgical_and_rank_concat_match_training_contracts():
+    from selfforge import tensor_xray as tx
+    from selfforge.lora_scope import audit_lora_surgical_scope
+
+    model = _Hybrid()
+    auto = peft_targets(model, "auto", "original")
+    selected = sorted(name for name, _ in model.named_modules() if re.fullmatch(auto, name))
+    peft_names = [f"base_model.model.{name}" for name in selected]
+    audit = audit_lora_surgical_scope(peft_names, base_config=model.config)
+    assert audit["surgical_compliant"] is True
+    assert audit["declared_full_attention_layers"] == [1, 2]
+    assert audit["out_of_scope_modules"] == []
+
+    hdr_a = {"tensors": [
+        {"name": f"{m}.lora_A.weight", "dtype": "BF16", "shape": [2, 3]} for m in peft_names
+    ] + [
+        {"name": f"{m}.lora_B.weight", "dtype": "BF16", "shape": [3, 2]} for m in peft_names
+    ]}
+    hdr_b = {"tensors": [
+        {"name": f"{m}.lora_A.weight", "dtype": "BF16", "shape": [3, 3]} for m in peft_names
+    ] + [
+        {"name": f"{m}.lora_B.weight", "dtype": "BF16", "shape": [3, 3]} for m in peft_names
+    ]}
+    compat = tx.lora_rank_concat_compat(
+        hdr_a, {"r": 2, "lora_alpha": 3},
+        hdr_b, {"r": 3, "lora_alpha": 9},
+    )
+    exp_r, exp_alpha = adapter_soup_lab.concat_lora_output_config([2, 3], [3, 9])
+    assert compat["compatible"] is True
+    assert compat["output_r"] == exp_r == 5
+    assert compat["output_lora_alpha"] == pytest.approx(exp_alpha)

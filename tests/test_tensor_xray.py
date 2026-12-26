@@ -534,3 +534,333 @@ def test_cli_error_names_the_refusal(hub, monkeypatch, capsys):
     code = tx.main(["inspect", "acme/empty", "--api", hub.api])
     assert code == 1
     assert "tensor-xray:" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# Fast GGUF reader: scalar/bool/string arrays, huge skip, tight range budget
+# ---------------------------------------------------------------------------
+
+def _gguf_rich_bytes(n_vocab=2048, huge_token_len=0):
+    """Build a GGUF v3 fixture with scalar/bool/string arrays & large vocab."""
+    body = bytearray()
+    # 1) kept string, 2) kept u32, 3) kept f32 array, 4) kept bool array,
+    # 5) kept string array (crossing buffer boundaries when large),
+    # 6) skipped vocab string array, 7) skipped scores f32 array
+    body += _gstr("general.architecture") + struct.pack("<I", 8) + _gstr("qwen4")
+    body += _gstr("general.alignment") + struct.pack("<I", 4) + struct.pack("<I", 32)
+    body += _gstr("custom.floats") + struct.pack("<IIQ3f", 9, 6, 3, 1.5, -2.25, 3.0)
+    body += _gstr("custom.flags") + struct.pack("<IIQ4B", 9, 7, 4, 1, 0, 1, 0)
+    kept_strs = [f"tag-{i:04d}" for i in range(64)]
+    body += _gstr("custom.tags") + struct.pack("<IIQ", 9, 8, len(kept_strs))
+    for item in kept_strs:
+        body += _gstr(item)
+    vocab = [f"tok_{i:05d}" for i in range(n_vocab)]
+    if huge_token_len > 0:
+        vocab[0] = "H" * huge_token_len
+    body += _gstr("tokenizer.ggml.tokens") + struct.pack("<IIQ", 9, 8, len(vocab))
+    for item in vocab:
+        body += _gstr(item)
+    scores_bytes = 4 * n_vocab
+    body += _gstr("tokenizer.ggml.scores") + struct.pack("<IIQ", 9, 6, n_vocab) + (b"\0" * scores_bytes)
+
+    tensors = [
+        ("blk.0.attn_q.weight", [16, 32], 30, 0),
+        ("blk.0.attn_k.weight", [8, 32], 12, 1024),
+        ("output.weight", [32, 16], 1, 2048),
+    ]
+    for name, dims, ttype, off in tensors:
+        body += _gstr(name) + struct.pack("<I", len(dims))
+        body += struct.pack(f"<{len(dims)}Q", *dims)
+        body += struct.pack("<IQ", ttype, off)
+
+    head = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), 7)
+    data_start = (len(head) + len(body) + 31) // 32 * 32
+    raw = head + bytes(body) + b"\0" * (data_start - len(head) - len(body)) + b"\xaa" * 128
+    skipped_expected = sum(len(s.encode()) for s in vocab) + scores_bytes
+    return raw, data_start, kept_strs, skipped_expected
+
+
+def test_gguf_fast_reader_arrays_huge_skip_and_zero_payload(client, hub):
+    raw, data_start, kept_strs, skipped_expected = _gguf_rich_bytes(
+        n_vocab=4096, huge_token_len=300_000,
+    )
+    hub.add_repo("acme/g-rich", "main", {"model.gguf": raw})
+    doc = tx.fetch_gguf(client, "acme/g-rich", "main", "model.gguf")
+    assert doc["version"] == 3 and doc["data_start"] == data_start
+    assert doc["metadata"]["general.architecture"] == "qwen4"
+    assert doc["metadata"]["custom.floats"] == pytest.approx([1.5, -2.25, 3.0])
+    assert doc["metadata"]["custom.flags"] == [True, False, True, False]
+    assert doc["metadata"]["custom.tags"] == kept_strs
+    assert "tokenizer.ggml.tokens" not in doc["metadata"]
+    assert "tokenizer.ggml.scores" not in doc["metadata"]
+    assert doc["skipped"] == 2
+    assert doc["skipped_bytes"] == skipped_expected
+    assert [(t["name"], t["dims"], t["type_name"], t["offset"]) for t in doc["tensors"]] == [
+        ("blk.0.attn_q.weight", [16, 32], "BF16", 0),
+        ("blk.0.attn_k.weight", [8, 32], "Q4_K", 1024),
+        ("output.weight", [32, 16], "F16", 2048),
+    ]
+    # Strict zero-payload contract + huge token body & scores were skipped over HTTP
+    assert max(end for _, end in fetched_ranges(hub)) <= data_start
+    assert doc["http"]["bytes_fetched"] < data_start - 250_000
+    assert doc["http"]["range_requests"] < 20
+
+
+def test_gguf_truncated_file_under_24_bytes_refused(client, hub):
+    hub.add_repo("acme/g-short", "main", {"bad.gguf": b"NOPE1234"})
+    with pytest.raises(tx.FormatError, match="bad GGUF magic"):
+        tx.fetch_gguf(client, "acme/g-short", "main", "bad.gguf",
+                      tree_entry={"size": 8})
+    hub.add_repo("acme/g-trunc", "main", {"trunc.gguf": b"GGUF\x03\x00\x00\x00"})
+    with pytest.raises(tx.FormatError, match="smaller than the 24-byte header"):
+        tx.fetch_gguf(client, "acme/g-trunc", "main", "trunc.gguf",
+                      tree_entry={"size": 8})
+
+
+# ---------------------------------------------------------------------------
+# Sharded safetensors: model.safetensors.index.json + OID-skipping diff
+# ---------------------------------------------------------------------------
+
+def _sharded_repo(n_shards=8, *, changed_shard=None, moved_tensor=False,
+                  extra_unindexed=False):
+    files = {}
+    oids = {}
+    weight_map = {}
+    for i in range(1, n_shards + 1):
+        shard = f"model-{i:05d}-of-{n_shards:05d}.safetensors"
+        tname = f"model.layers.{i}.weight"
+        shape = [8, 16] if (changed_shard == i) else [4, 16]
+        tensors = {tname: ("BF16", shape)}
+        if i == 1 and not moved_tensor:
+            tensors["model.embed_tokens.weight"] = ("BF16", [16, 16])
+            weight_map["model.embed_tokens.weight"] = shard
+        elif i == changed_shard and moved_tensor:
+            tensors["model.embed_tokens.weight"] = ("BF16", [16, 16])
+            weight_map["model.embed_tokens.weight"] = shard
+        weight_map[tname] = shard
+        files[shard] = st_bytes(tensors, metadata={"shard": str(i)})
+        oids[shard] = f"{'ff' if changed_shard == i else 'aa'}{i:062d}"
+    if extra_unindexed:
+        files["stray.safetensors"] = st_bytes({"stray": ("F16", [2, 2])})
+        oids["stray.safetensors"] = "cc" * 32
+    index = {"metadata": {"total_size": 123456}, "weight_map": weight_map}
+    files["model.safetensors.index.json"] = json.dumps(index).encode()
+    oids["model.safetensors.index.json"] = "99" * 32 if changed_shard else "88" * 32
+    return files, oids
+
+
+def test_sharded_safetensors_inspect_and_all_shards(client, hub):
+    files, oids = _sharded_repo(n_shards=4, extra_unindexed=True)
+    hub.add_repo("acme/sharded", "main", files, oids=oids)
+
+    # Default inspect reads ONLY the index sidecar (0 Range requests, 0 payload)
+    report = tx.cmd_inspect(client, "acme/sharded", "main")
+    assert report["artifact"] == {
+        "kind": "safetensors_sharded", "path": "model.safetensors.index.json",
+    }
+    sharded = report["sharded_safetensors"]
+    assert sharded["shard_count"] == 4
+    assert sharded["tensor_count"] == 5
+    assert any("unindexed safetensors shard" in a for a in sharded["anomalies"])
+    assert report["http"]["range_requests"] == 0
+    assert "payload bytes read: 0" in tx._render_inspect(report)
+
+    # --all-shards fetches every indexed shard header via strict 206 Ranges
+    hub.requests.clear()
+    c2 = tx.HubClient(api=hub.api)
+    report_all = tx.cmd_inspect(c2, "acme/sharded", "main", all_shards=True)
+    assert len(report_all["sharded_safetensors"]["shard_headers"]) == 4
+    assert report_all["http"]["range_requests"] == 8  # 2 range reqs per shard
+    for shard_name, hdr in report_all["sharded_safetensors"]["shard_headers"].items():
+        assert hdr["payload_start"] == 8 + st_header_len(files[shard_name])
+
+
+def test_sharded_safetensors_diff_skips_unchanged_shards_by_oid(client, hub):
+    files_a, oids_a = _sharded_repo(n_shards=8)
+    files_b, oids_b = _sharded_repo(n_shards=8, changed_shard=3)
+    hub.add_repo("acme/big", "v1", files_a, oids=oids_a)
+    hub.add_repo("acme/big", "v2", files_b, oids=oids_b)
+
+    report = tx.cmd_diff(client, "acme/big", "v1", "acme/big", "v2")
+    sharded = report["sharded_safetensors"]
+    assert sharded["shard_count"] == [8, 8]
+    assert len(sharded["shards_skipped_unchanged"]) == 7
+    assert sharded["shards_inspected"] == ["model-00003-of-00008.safetensors"]
+    # Exactly 4 Range requests total (2 on v1 + 2 on v2 for shard 3 ONLY!)
+    assert report["http"]["range_requests"] == 4
+    shard_diff = sharded["shard_header_diffs"]["model-00003-of-00008.safetensors"]
+    assert shard_diff["header_diff"]["changed"][0]["name"] == "model.layers.3.weight"
+    assert shard_diff["header_diff"]["changed"][0]["fields"]["shape"] == [[4, 16], [8, 16]]
+    text = tx._render_diff(report)
+    assert "skipped unchanged (identical OID): 7" in text
+
+
+def test_unindexed_sharded_safetensors_still_refuses_without_file(client, hub):
+    hub.add_repo("acme/no-idx", "main", {
+        "shard-1.safetensors": st_bytes({"a": ("F16", [2, 2])}),
+        "shard-2.safetensors": st_bytes({"b": ("F16", [2, 2])}),
+    })
+    with pytest.raises(tx.HubError, match="sharded safetensors"):
+        tx.cmd_inspect(client, "acme/no-idx", "main")
+
+
+# ---------------------------------------------------------------------------
+# #18040 Surgical Full-Attention LoRA Audit & Zero-SVD Rank-Concat Preflight
+# ---------------------------------------------------------------------------
+
+QWEN4_HYBRID_CONFIG = {
+    "model_type": "qwen4_moe",
+    "text_config": {
+        "model_type": "qwen4_moe_text",
+        "num_hidden_layers": 4,
+        "layer_types": [
+            "linear_attention", "indexed_attention",
+            "linear_attention", "full_attention",
+        ],
+    },
+}
+
+
+def _surgical_lora_bytes(layers=(1, 3), *, rank=32, dtype="BF16",
+                         in_dim=64, out_dim=64, extra_modules=(),
+                         extra_raw_tensors=None, mixed_rank_layer=None):
+    tensors = {}
+    for layer in layers:
+        r = mixed_rank_layer if (mixed_rank_layer is not None and layer == layers[-1]) else rank
+        for proj in ("q_proj", "k_proj", "v_proj", "o_proj"):
+            mod = f"base_model.model.model.language_model.layers.{layer}.self_attn.{proj}"
+            tensors[f"{mod}.lora_A.weight"] = (dtype, [r, in_dim])
+            tensors[f"{mod}.lora_B.weight"] = (dtype, [out_dim, r])
+    for mod in extra_modules:
+        tensors[f"{mod}.lora_A.weight"] = (dtype, [rank, in_dim])
+        tensors[f"{mod}.lora_B.weight"] = (dtype, [out_dim, rank])
+    if extra_raw_tensors:
+        tensors.update(extra_raw_tensors)
+    return st_bytes(tensors)
+
+
+def test_surgical_lora_audit_compliant_via_base_repo_and_zero_base_weights(client, hub):
+    adapter = _surgical_lora_bytes(layers=(1, 3), rank=32, dtype="BF16")
+    adapter_cfg = {"r": 32, "lora_alpha": 64, "lora_dropout": 0.0,
+                   "target_modules": ["q_proj", "k_proj", "v_proj", "o_proj"]}
+    hub.add_repo("acme/qwen4-base", "v1", {
+        "config.json": json.dumps(QWEN4_HYBRID_CONFIG).encode(),
+        "model.safetensors": st_bytes({"huge": ("BF16", [16, 16])}),
+    })
+    hub.add_repo("acme/surgical-lora", "main", {
+        "adapter_config.json": json.dumps(adapter_cfg).encode(),
+        "adapter_model.safetensors": adapter,
+    })
+
+    report = tx.cmd_inspect(
+        client, "acme/surgical-lora", "main", base_repo="acme/qwen4-base@v1",
+    )
+    check = report["lora"]["check"]
+    assert check["effective_scale"] == pytest.approx(2.0)
+    scope = check["surgical_scope"]
+    assert scope["config_checked"] is True
+    assert scope["hybrid"] is True
+    assert scope["surgical_compliant"] is True
+    assert scope["declared_full_attention_layers"] == [1, 3]
+    assert scope["covered_full_attention_layers"] == [1, 3]
+    assert scope["missing_full_attention_layers"] == []
+    assert scope["out_of_scope_modules"] == []
+    # Base model's weight file was NEVER requested; only config.json sidecar
+    assert all("qwen4-base" not in req["url"] or req["url"].endswith("/config.json")
+               for req in hub.requests)
+    assert "#18040 surgical scope: compliant" in tx._render_inspect(report)
+
+
+def test_surgical_lora_audit_catches_leaks_and_missing_layers(client, hub):
+    leaks = (
+        "base_model.model.model.language_model.layers.0.self_attn.q_proj",
+        "base_model.model.model.language_model.layers.0.linear_attn.in_proj_qkv",
+        "base_model.model.model.language_model.layers.1.mlp.gate_proj",
+        "base_model.model.model.visual.layers.1.self_attn.q_proj",
+        "base_model.model.model.language_model.mtp.layers.1.self_attn.q_proj",
+    )
+    adapter = _surgical_lora_bytes(layers=(1,), rank=16, extra_modules=leaks)
+    adapter_cfg = {"r": 16, "lora_alpha": 32, "use_rslora": True,
+                   "target_modules": "all-linear"}
+    hub.add_repo("acme/leaky-lora", "main", {
+        "config.json": json.dumps(QWEN4_HYBRID_CONFIG).encode(),
+        "adapter_config.json": json.dumps(adapter_cfg).encode(),
+        "adapter_model.safetensors": adapter,
+    })
+
+    report = tx.cmd_inspect(client, "acme/leaky-lora", "main")
+    check = report["lora"]["check"]
+    assert check["effective_scale"] == pytest.approx(32 / (16 ** 0.5))
+    scope = check["surgical_scope"]
+    assert scope["surgical_compliant"] is False
+    assert scope["missing_full_attention_layers"] == [3]
+    assert set(scope["out_of_scope_modules"]) == set(leaks)
+    assert "#18040 surgical scope: NON-COMPLIANT" in tx._render_inspect(report)
+
+
+def test_surgical_lora_audit_flags_undeclared_hybrid_schedule():
+    from selfforge.lora_scope import audit_lora_surgical_scope
+
+    cfg_missing = {"model_type": "qwen3_5_text", "num_hidden_layers": 4}
+    res = audit_lora_surgical_scope(
+        ["base_model.model.model.layers.1.self_attn.q_proj"], base_config=cfg_missing,
+    )
+    assert res["hybrid"] is True
+    assert res["schedule_missing"] is True
+    assert res["surgical_compliant"] is False
+
+    dense_cfg = {"model_type": "llama", "num_hidden_layers": 2}
+    res_dense = audit_lora_surgical_scope(
+        ["base_model.model.model.layers.0.self_attn.q_proj",
+         "base_model.model.model.layers.1.self_attn.q_proj"],
+        base_config=dense_cfg,
+    )
+    assert res_dense["hybrid"] is False and res_dense["surgical_compliant"] is True
+
+
+def test_lora_diff_zero_svd_rank_concat_compat_and_refusals(client, hub):
+    # Compatible heterogeneous ranks (16 + 32 -> 48) and alphas (32, 96 -> 96.0)
+    hub.add_repo("acme/qwen4-base", "main", {
+        "config.json": json.dumps(QWEN4_HYBRID_CONFIG).encode(),
+    })
+    hub.add_repo("acme/sft", "main", {
+        "adapter_config.json": json.dumps({"r": 16, "lora_alpha": 32}).encode(),
+        "adapter_model.safetensors": _surgical_lora_bytes(rank=16, dtype="BF16"),
+    })
+    hub.add_repo("acme/rl", "main", {
+        "adapter_config.json": json.dumps({"r": 32, "lora_alpha": 96}).encode(),
+        "adapter_model.safetensors": _surgical_lora_bytes(rank=32, dtype="BF16"),
+    })
+
+    report = tx.cmd_diff(
+        client, "acme/sft", "main", "acme/rl", "main", base_repo="acme/qwen4-base",
+    )
+    compat = report["lora"]["rank_concat_compat"]
+    assert compat["compatible"] is True
+    assert compat["output_r"] == 48
+    assert compat["output_lora_alpha"] == pytest.approx(96.0)
+    assert compat["module_count"] == 8
+    # 8 modules * (64 + 64) * 48 * 2 bytes (BF16)
+    assert compat["estimated_payload_bytes"] == 8 * 128 * 48 * 2
+    assert report["lora"]["surgical_scope"]["a"]["surgical_compliant"] is True
+    assert report["lora"]["surgical_scope"]["b"]["surgical_compliant"] is True
+    text = tx._render_diff(report)
+    assert "zero-SVD rank-concat: compatible -> r=48" in text
+
+    # Incompatible cases: DoRA / auxiliary tensor, dtype mismatch, mixed rank, RS-LoRA
+    hub.add_repo("acme/rl-bad", "main", {
+        "adapter_config.json": json.dumps({"r": 16, "lora_alpha": 32, "use_dora": True}).encode(),
+        "adapter_model.safetensors": _surgical_lora_bytes(
+            rank=16, dtype="F32", mixed_rank_layer=8,
+            extra_raw_tensors={"m.lora_magnitude_vector.weight": ("F32", [64])},
+        ),
+    })
+    bad_report = tx.cmd_diff(client, "acme/sft", "main", "acme/rl-bad", "main")
+    bad_compat = bad_report["lora"]["rank_concat_compat"]
+    assert bad_compat["compatible"] is False
+    joined = " | ".join(bad_compat["reasons"])
+    assert "DoRA" in joined
+    assert "auxiliary/non-LoRA" in joined
+    assert "uniform parent rank" in joined
+    assert "dtype mismatch" in joined
+    assert "INCOMPATIBLE" in tx._render_diff(bad_report)

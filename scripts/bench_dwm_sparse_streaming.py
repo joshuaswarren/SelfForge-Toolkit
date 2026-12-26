@@ -28,6 +28,14 @@ BLOCK_MIB = 32
 
 
 def peak_mib():
+    if sys.platform == "linux":
+        # VmHWM describes the worker's current address space. Linux ru_maxrss
+        # can include the parent's high-water mark across fork + exec, which
+        # here would count construction of the synthetic input in both arms.
+        for line in Path("/proc/self/status").read_text().splitlines():
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1]) / 1024
+        raise RuntimeError("Linux process high-water RSS unavailable")
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return peak / (2**20 if sys.platform == "darwin" else 1024)
 
@@ -48,7 +56,6 @@ def worker(module_path, root, dest):
         raise RuntimeError("benchmark requires one actual deployed weight edit")
     after = peak_mib()
     print(json.dumps({"ms": ms, "peak_rss_mib": after, "initialized_peak_rss_mib": before,
-                      "additional_peak_rss_mib": after - before,
                       "codec": report["codec"]}))
 
 
@@ -58,17 +65,23 @@ def make_shard(root, shard_mib):
 
     root.mkdir()
     rng = np.random.default_rng(42013)
-    # Dense nonzero bytes: both arms must produce and carry the same shard.
-    # Reuse the fixture allocation across names to keep generator RSS modest.
+    # Dense nonzero bytes and separate expert storage. Both arms must
+    # produce and carry the same full shard, not a deduplicated toy.
     expert = rng.random((4096, 4096), dtype=np.float32).astype(np.float16)
-    tensors = {f"model.layers.13.mlp.experts.{i}.up_proj.weight": expert
-               for i in range(shard_mib // BLOCK_MIB)}
+    tensors = {}
+    for i in range(shard_mib // BLOCK_MIB):
+        array = expert.copy()
+        array[0, 0] = i + 1
+        tensors[f"model.layers.13.mlp.experts.{i}.up_proj.weight"] = array
     tensors[TARGET] = rng.standard_normal((512, 256), dtype=np.float32).astype(np.float16)
     path = root / "model.safetensors"
     save_file(tensors, path, metadata={"source": "synthetic sparse MoE shard"})
     (root / "directions.json").write_text(json.dumps({TARGET: [1.0, -0.5] + [0.0] * 510}))
     (root / "hessian.json").write_text(json.dumps({TARGET: [1.0 + j * 0.001 for j in range(256)]}))
-    return path.stat().st_size
+    nbytes = path.stat().st_size
+    if nbytes < shard_mib * 2**20 + tensors[TARGET].nbytes:
+        raise RuntimeError("synthetic checkpoint is smaller than its payload")
+    return nbytes
 
 
 def compare(a_dir, b_dir):
@@ -130,7 +143,7 @@ def measure(args):
             pairs.append(pair)
 
     summary = {}
-    for key in ("ms", "peak_rss_mib", "additional_peak_rss_mib"):
+    for key in ("ms", "peak_rss_mib"):
         a = statistics.median(row["base"][key] for row in pairs)
         b = statistics.median(row["head"][key] for row in pairs)
         ratios = [row["base"][key] / row["head"][key] for row in pairs if row["head"][key] > 0]
@@ -142,7 +155,7 @@ def measure(args):
               "pairs": pairs, "summary": summary}
     args.json.write_text(json.dumps(report, indent=2) + "\n")
     print(f"Sparse DWM {nbytes / 2**20:.1f} MiB shard; {args.pairs} pairs; exact tensor and receipt parity")
-    for key in ("ms", "peak_rss_mib", "additional_peak_rss_mib"):
+    for key in ("ms", "peak_rss_mib"):
         s = summary[key]
         ratio = f"{s['paired_ratio']:.2f}x" if s["paired_ratio"] is not None else "n/a"
         print(f"{key}: {s['base_median']:.2f} -> {s['head_median']:.2f} ({ratio} median paired ratio)")

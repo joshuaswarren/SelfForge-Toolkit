@@ -185,6 +185,9 @@ def settle_group(
     Each member's components settle under the veto rule first, then the
     group is judged:
 
+      * ``vetoes`` must be empty (no veto) or one flag per member: a
+        shorter list would silently un-veto the tail members, so it is
+        refused by name.
       * ``skip_when_no_credit`` masks a member whose settled credit sums
         to exactly 0 -- a member carrying no signal feeds no gradient.
         The invariant holds under veto: a vetoed member still pays its
@@ -198,6 +201,11 @@ def settle_group(
         their full settled credit -- the exclusion is a test, not a cut.
     """
     ext = set(external_keys)
+    if len(vetoes) not in (0, len(members)):
+        raise ValueError(
+            f"vetoes has {len(vetoes)} entries for {len(members)} members: "
+            "a shorter list silently un-vetoes the tail members"
+        )
     settled = [
         settle_components(
             m, vetoed=vetoes[i] if i < len(vetoes) else False,

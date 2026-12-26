@@ -447,21 +447,34 @@ def _line_count(raw: bytes, lo: int, hi: int) -> int:
 
 def _spans(path: Path, chunk_bytes: int) -> list[tuple[Path, int, int, int]]:
     """(path, lo, hi, base_line) byte ranges split after ``\\n`` boundaries.
-    ``base_line`` is the number of text-mode lines before ``lo``."""
-    raw = path.read_bytes()
-    size = len(raw)
-    spans, lo, base = [], 0, 0
-    while lo < size or not spans:
-        hi = min(lo + chunk_bytes, size)
-        if hi < size:
-            nl = raw.find(b"\n", hi - 1)
-            hi = size if nl < 0 else nl + 1
-        spans.append((path, lo, hi, base))
-        base += _line_count(raw, lo, hi)
-        lo = hi
-        if lo >= size:
-            break
-    return spans
+    ``base_line`` is the number of text-mode lines before ``lo``.
+    Streams the file: the boundary scan holds at most one chunk plus one
+    line in memory, so a parallel run no longer allocates a whole shard
+    before the workers start."""
+    spans: list[tuple[Path, int, int, int]] = []
+    lo = base = 0
+    window = b""
+    with path.open("rb") as f:
+        while True:
+            block = f.read(chunk_bytes)
+            if not block and not window:
+                if not spans:
+                    spans.append((path, 0, 0, 0))
+                return spans
+            window += block
+            if not block:
+                # EOF: the trailing bytes are the last span.
+                spans.append((path, lo, lo + len(window), base))
+                base += _line_count(window, 0, len(window))
+                return spans
+            nl = window.find(b"\n", chunk_bytes - 1)
+            if nl < 0:
+                continue  # keep growing until the next boundary or EOF
+            hi_rel = nl + 1
+            spans.append((path, lo, lo + hi_rel, base))
+            base += _line_count(window, 0, hi_rel)
+            lo += hi_rel
+            window = window[hi_rel:]
 
 
 def _span_rows(path: Path, lo: int, hi: int, line_no: int):
@@ -539,6 +552,7 @@ def _eval_span(task):
 def _eval_pool(paths, workers, *, benchmark, receipts, deny, kind):
     from concurrent.futures import ProcessPoolExecutor
 
+    paths = list(paths)  # one-shot iterables must survive both passes below
     tasks = []
     total = sum(path.stat().st_size for path in paths)
     chunk_bytes = max(1 << 18, -(-total // (workers * 8)))

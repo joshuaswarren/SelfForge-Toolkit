@@ -8,7 +8,21 @@ and load all shards into RAM at once) against the fused in-place kernels in
 ``scripts/streaming_checkpoint_soup.py``.
 
 Reports matched ABBA median wall-time speedup, peak ``tracemalloc`` memory
-reduction, and verifies bit-exact parity on every arm.
+reduction, and verifies bit-exact parity on every arm against FP64
+intended-semantics references.
+
+Two deliberate deviations from the literal pre-PR code path, both kept
+because the pre-PR behaviour was a numerics artifact, not the intended
+result:
+* ``merge_dare_ties`` / ``merge_breadcrumbs_ties`` keep the FP64 delta
+  through the merge; pre-PR cast the masked tensor back to checkpoint
+  dtype before re-taking the delta (a lossy round-trip). The reference
+  ``ref_merge_dare_ties_fp64`` encodes the intended semantics, so these
+  arms are bit-exact vs the reference -- not vs literal pre-PR output.
+* ``_merge_slerp_tensor`` computes the cosine as ``dot(v0,v1)/(n0*n1)``
+  on the raw vectors and folds the interpolated norm into the
+  coefficients, rather than forming unit vectors first -- same math,
+  last-ULP differences possible vs the pre-PR form.
 """
 from __future__ import annotations
 

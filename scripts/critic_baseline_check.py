@@ -130,15 +130,24 @@ def fit_logistic(X: list[list[float]], y: list[int], *,
     return w, b, mean, std
 
 
-def predict_proba(texts: list[str], w: list[float], b: float,
-                  mean: list[float], std: list[float]) -> list[float]:
+def _feature_vector(feats: dict[str, float]) -> list[float]:
+    """One design-matrix row for an already-computed feature map."""
+    return [feats[n] for n in FEATURE_NAMES]
+
+
+def _predict_from_features(feature_maps, w: list[float], b: float,
+                           mean: list[float], std: list[float]) -> list[float]:
     out = []
-    for t in texts:
-        feats = surface_features(t)
+    for feats in feature_maps:
         x = [(feats[FEATURE_NAMES[j]] - mean[j]) / std[j] for j in range(len(FEATURE_NAMES))]
         z = sum(wj * xj for wj, xj in zip(w, x)) + b
         out.append(_sigmoid(z))
     return out
+
+
+def predict_proba(texts: list[str], w: list[float], b: float,
+                  mean: list[float], std: list[float]) -> list[float]:
+    return _predict_from_features([surface_features(t) for t in texts], w, b, mean, std)
 
 
 # ---------------------------------------------------------------------------
@@ -237,12 +246,16 @@ def evaluate(rows: list[dict[str, Any]], *, text_field: str = "text",
     k = max(2, min(folds, min(sum(labels), len(labels) - sum(labels)) or folds))
     k = max(2, min(k, len(labels)))
     fold_idx = _stratified_folds(labels, k, seed)
+    # One feature pass per row: the folds below reuse it instead of re-scanning
+    # the whole text for every fold a row trains in.
+    feats = [surface_features(t) for t in texts]
     oof = [0.0] * len(texts)  # out-of-fold baseline scores — no row sees itself
     for held in fold_idx:
-        train = [i for i in range(len(texts)) if i not in set(held)]
-        X = [[surface_features(texts[i])[n] for n in FEATURE_NAMES] for i in train]
+        held_set = set(held)
+        train = [i for i in range(len(texts)) if i not in held_set]
+        X = [_feature_vector(feats[i]) for i in train]
         w, b, mean, std = fit_logistic(X, [labels[i] for i in train])
-        for i, p in zip(held, predict_proba([texts[i] for i in held], w, b, mean, std)):
+        for i, p in zip(held, _predict_from_features([feats[i] for i in held], w, b, mean, std)):
             oof[i] = p
 
     report: dict[str, Any] = {

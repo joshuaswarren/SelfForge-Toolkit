@@ -125,6 +125,58 @@ def test_bilateral_changes_codes_and_reduces_both_subspace_objectives_jointly(na
         assert encode(x, original, u=u, v=v) == better
 
 
+@pytest.mark.parametrize("shape,bases", [
+    ((3, 19), "both"), ((19, 3), "both"), ((1, 19), "both"),
+    ((19, 1), "both"), ((7, 19), "left"), ((19, 7), "right"),
+])
+def test_batched_coordinates_match_scalar_order_and_residual_bits(shape, bases):
+    rng = np.random.default_rng(35)
+    err = rng.standard_normal(shape)
+    d = rng.uniform(-2, 2, size=shape)
+    immutable = rng.random(shape) < 0.2
+    # Strided bases exercise the same vector-dot reduction as the scalar path.
+    u = rng.standard_normal((shape[0], 16))[:, ::2] if bases != "right" else None
+    v = rng.standard_normal((shape[1], 16))[:, ::-2] if bases != "left" else None
+    ref_err, batch_err = err.copy(), err.copy()
+    expected = qc._scalar_flips(ref_err, d, immutable, u, v, 2.0)
+    actual = qc._wavefront_flips(batch_err, d, immutable, u, v, 2.0)
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(batch_err.view(np.uint64), ref_err.view(np.uint64))
+
+
+def test_batched_gain_keeps_exact_ties_and_flips_only_negative_gain():
+    err = np.array([[np.nextafter(-0.5, -np.inf), -0.5, np.nextafter(-0.5, np.inf)]])
+    bases = np.zeros((1, 3)), np.zeros((3, 3))
+    d = np.ones_like(err)
+    flip = qc._wavefront_flips(err, d, np.zeros_like(err, dtype=bool), *bases, 40.0)
+    np.testing.assert_array_equal(flip, [[True, False, False]])
+
+
+@pytest.mark.parametrize("fmt", ["q4_k", "mxfp4"])
+def test_wavefront_reencode_is_packed_and_float_bit_identical(monkeypatch, fmt):
+    rng = np.random.default_rng(42)
+    encode = getattr(qc, f"{fmt}_encode")
+    decode = getattr(qc, f"{fmt}_decode")
+    reencode = getattr(qc, f"{fmt}_reencode")
+    original = encode(rng.standard_normal((37, 256)))
+    base = decode(original).reshape(37, 256)
+    target = base + 0.13 * rng.standard_normal(base.shape)
+    target[::5, ::3] = base[::5, ::3]  # immutable coordinates in shared rows and columns
+    u = rng.standard_normal((37, 7)) / np.sqrt(37)
+    v = rng.standard_normal((256, 7)) / np.sqrt(256)
+
+    monkeypatch.setattr(qc, "_coordinate_flips", qc._wavefront_flips)
+    batch = reencode(target, original, u=u, v=v)
+    monkeypatch.setattr(qc, "_coordinate_flips", qc._scalar_flips)
+    scalar = reencode(target, original, u=u, v=v)
+    if fmt == "q4_k":
+        assert batch == scalar
+    else:
+        np.testing.assert_array_equal(batch.codes, scalar.codes)
+        np.testing.assert_array_equal(batch.scales, scalar.scales)
+    np.testing.assert_array_equal(decode(batch).view(np.uint64), decode(scalar).view(np.uint64))
+
+
 def test_q4_k_zero_scale_nonzero_codes_are_byte_exact():
     raw = bytes(16) + b'\xcd' * 128
     assert qc.q4_k_reencode(np.zeros(256), raw, v=np.ones((256, 1))) == raw

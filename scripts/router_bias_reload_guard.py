@@ -400,6 +400,31 @@ def _scan_safetensors(files: list[Path]) -> tuple[list[TensorRef], int]:
     return tensors, total
 
 
+class _BoundedMember:
+    """Raw member bytes read off the shared archive file, clamped to the
+    member's declared data region so a truncated or lying local header
+    cannot slide the npy-header read into the next member (or past EOF)."""
+
+    __slots__ = ("_fp", "_left")
+
+    def __init__(self, fp, offset, size):
+        self._fp = fp
+        fp.seek(offset)
+        self._left = size
+
+    def read(self, n=-1):
+        if self._left <= 0:
+            return b""
+        if n is None or n < 0 or n > self._left:
+            n = self._left
+        data = self._fp.read(n)
+        self._left -= len(data)
+        return data
+
+    def close(self):
+        pass
+
+
 def _npy_header_info(file: Path, zf: zipfile.ZipFile, info: zipfile.ZipInfo
                      ) -> tuple[str, tuple[int, ...], int, int, int]:
     """Return (dtype, shape, data_offset_in_member, nbytes, swap_width) for a .npy member."""
@@ -412,8 +437,8 @@ def _npy_header_info(file: Path, zf: zipfile.ZipFile, info: zipfile.ZipInfo
         local = fp.read(30)
     if len(local) == 30 and local[:4] == b"PK\x03\x04":
         name_len, extra_len = struct.unpack_from("<HH", local, 26)
-        fp.seek(info.header_offset + 30 + name_len + extra_len)
-        fh = fp
+        fh = _BoundedMember(fp, info.header_offset + 30 + name_len + extra_len,
+                            info.compress_size)
     else:
         fh = zf.open(info)  # compressed or exotic layout: the decompressor path still works
     try:
@@ -425,17 +450,21 @@ def _npy_header_info(file: Path, zf: zipfile.ZipFile, info: zipfile.ZipInfo
             raise CheckpointError(f"{file}:{info.filename}: truncated npy header")
         major = version[0]
         if major == 1:
-            hlen, = struct.unpack("<H", fh.read(2))
+            raw_hlen = fh.read(2)
             prefix = 10
         elif major in (2, 3):
-            hlen, = struct.unpack("<I", fh.read(4))
+            raw_hlen = fh.read(4)
             prefix = 12
         else:
             raise CheckpointError(f"{file}:{info.filename}: unsupported npy version {major}")
+        if len(raw_hlen) != (2 if major == 1 else 4):
+            raise CheckpointError(f"{file}:{info.filename}: truncated npy header")
+        hlen, = struct.unpack("<H" if major == 1 else "<I", raw_hlen)
         header_raw = fh.read(hlen)
+        if len(header_raw) != hlen:
+            raise CheckpointError(f"{file}:{info.filename}: truncated npy header")
     finally:
-        if fh is not fp:
-            fh.close()
+        fh.close()
     try:
         header = ast.literal_eval(header_raw.decode("latin1"))
     except (SyntaxError, ValueError) as exc:

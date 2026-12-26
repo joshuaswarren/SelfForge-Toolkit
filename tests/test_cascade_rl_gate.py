@@ -193,6 +193,14 @@ def test_frozen_out_of_tree_verifier_passes(verifier):
     assert gate.verifier_findings(root, train, gate.verifier_digest(root)) == []
 
 
+def test_verifier_digest_parallel_matches_serial(verifier, tmp_path):
+    root, _, chmod = verifier
+    chmod(0o644, 0o755)
+    for i in range(6):  # enough files for the pool to actually fan out
+        (root / "pkg" / f"mod{i}.py").write_bytes(f"K{i} = {i}\n".encode() * 128)
+    assert gate.verifier_digest(root, workers=1) == gate.verifier_digest(root, workers=4)
+
+
 def test_edited_or_extended_verifier_is_caught(verifier):
     root, train, chmod = verifier
     pinned = gate.verifier_digest(root)

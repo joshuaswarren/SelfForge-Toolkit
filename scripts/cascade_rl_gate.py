@@ -35,11 +35,13 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import re
 import stat
 import sys
 from collections import Counter, defaultdict
 from collections.abc import Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from itertools import combinations
 from pathlib import Path
 from typing import Any
@@ -376,10 +378,12 @@ def _tree(path: Path) -> list[Path]:
     return [path] if path.is_file() else [path, *sorted(path.rglob("*"))]
 
 
-def verifier_digest(path: str | Path) -> str:
+def verifier_digest(path: str | Path, *, workers: int | None = None) -> str:
     """SHA-256 over every file's relative path and contents.
 
     Nothing is skipped, not even ``__pycache__``: Python runs a planted .pyc.
+    Per-file hashes run on a thread pool (hashlib releases the GIL per chunk);
+    the digest updates in sorted-file order so the result is identical.
     """
     root = Path(path)
     if not root.exists():
@@ -388,9 +392,15 @@ def verifier_digest(path: str | Path) -> str:
     files = [p for p in _tree(root) if p.is_file()]
     if not files:
         raise GateError(f"verifier has no files: {root}")
-    for file in files:
+    n_workers = min(len(files), (workers or 0) or (os.cpu_count() or 4))
+    if n_workers <= 1:
+        hashes = [file_sha256(file)[0] for file in files]
+    else:
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            hashes = [h for h, _size in pool.map(file_sha256, files)]
+    for file, file_hash in zip(files, hashes):
         name = file.name if root.is_file() else file.relative_to(root).as_posix()
-        digest.update(json.dumps([name, file_sha256(file)[0]]).encode() + b"\n")
+        digest.update(json.dumps([name, file_hash]).encode() + b"\n")
     return digest.hexdigest()
 
 

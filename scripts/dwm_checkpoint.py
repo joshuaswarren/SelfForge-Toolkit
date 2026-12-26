@@ -262,12 +262,21 @@ def _numpy_step(w, q, h, rho):
     u = w.T @ q
     if not np.any(u):
         return np.zeros_like(w)
+
+    # Q can be full rank even when W.T @ Q is not. Solve on the supported
+    # input subspace before forming a Gram matrix; using U directly would
+    # square its condition number. For U = P S V.T the constraint on the
+    # update factors is F @ P = V @ S.
+    p, s, vt = np.linalg.svd(u, full_matrices=False)
+    keep = s > np.finfo(s.dtype).eps * max(u.shape) * s[0]
+    p, svt = p[:, keep], s[keep, None] * vt[keep]
+
     diag = h if h.ndim == 1 else np.diag(h)
     damp = max(rho * float(diag.mean()), 1e-8)
     if not math.isfinite(damp):
         raise ValueError("Hessian damping is non-finite")
     if h.ndim == 1:
-        z = u / (h + damp)[:, None]
+        z = p / (h + damp)[:, None]
     else:
         # Same damping retry schedule as dwm.solve_damped_cholesky.
         for mult in (1.0, 2.0, 4.0, 9.0):
@@ -280,8 +289,8 @@ def _numpy_step(w, q, h, rho):
                 continue
         else:
             raise ValueError("FP64 Cholesky failed for Hessian")
-        z = np.linalg.solve(chol.T, np.linalg.solve(chol, u))
-    correction = np.linalg.solve((u.T @ z).T, (u.T @ u).T).T
+        z = np.linalg.solve(chol.T, np.linalg.solve(chol, p))
+    correction = np.linalg.solve((p.T @ z).T, svt).T
     return q @ (correction @ z.T)
 
 
@@ -290,8 +299,6 @@ def _step(w, q, h, rho, backend):
         return _numpy_step(w, q, h, rho)
     torch = dwm.torch
     wt, qt, ht = (torch.from_numpy(np.ascontiguousarray(a)) for a in (w, q, h))
-    if not torch.any(wt.T @ qt):
-        return np.zeros_like(w)
     _, factors = dwm._torch_curvature_factors(wt, qt, ht, rho)
     return (qt @ factors).numpy()
 

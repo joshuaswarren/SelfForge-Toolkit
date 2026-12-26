@@ -130,3 +130,49 @@ def test_npz_handle_is_reused_not_reopened():
         assert len(g._NPZ_HANDLES) == 1
         assert g._npz_for(p) is g._NPZ_HANDLES[str(p)]
         g._NPZ_HANDLES.clear()
+
+
+def _npy_payload(shape, descr, payload):
+    hdr = repr({"descr": descr, "fortran_order": False,
+                "shape": shape}).encode("latin1")
+    pad = 64 - ((10 + len(hdr)) % 64)
+    hdr += b" " * (pad - 1) + b"\n"
+    return b"\x93NUMPY\x01\x00" + struct.pack("<H", len(hdr)) + hdr + payload
+
+
+def test_atomic_replace_at_same_path_invalidates_cached_handle():
+    """check_checkpoint must not read a stale inode: an atomically replaced
+    checkpoint at the same path is a different archive (review repro)."""
+    import os
+    bias_member = "model/layers/0/mlp/gate/router_bias.npy"
+    live = _npy_payload((8,), "<f4", struct.pack("<8f", *([0.5] * 8)))
+    dead = _npy_payload((8,), "<f4", b"\x00" * 32)
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "ck.npz"
+        with zipfile.ZipFile(p, "w") as zf:
+            zf.writestr(bias_member, live)
+        r1 = g.check_checkpoint(p, require_router_bias=True)
+        assert r1["ok"] is True, r1
+        staging = Path(td) / "ck.tmp"
+        with zipfile.ZipFile(staging, "w") as zf:
+            zf.writestr(bias_member, dead)
+        os.replace(staging, p)
+        r2 = g.check_checkpoint(p, require_router_bias=True)
+        assert r2["ok"] is False, r2
+        assert any(t["zeroed"] for t in r2["tensors"]
+                   if "router_bias" in t["name"])
+
+
+def test_handles_close_when_the_invocation_completes():
+    """Archive handles are scoped to the outermost public call."""
+    import os
+    bias_member = "model/layers/0/mlp/gate/router_bias.npy"
+    live = _npy_payload((8,), "<f4", struct.pack("<8f", *([0.5] * 8)))
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "ck.npz"
+        with zipfile.ZipFile(p, "w") as zf:
+            zf.writestr(bias_member, live)
+        g.check_checkpoint(p, require_router_bias=True)
+        assert not g._NPZ_HANDLES and not g._NPZ_SIGS
+        assert g._NPZ_DEPTH[0] == 0
+        os.unlink(p)  # no open handle pins the file

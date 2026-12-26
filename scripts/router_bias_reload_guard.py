@@ -48,6 +48,7 @@ from __future__ import annotations
 import argparse
 import array
 import ast
+import functools
 import hashlib
 import json
 import math
@@ -223,16 +224,54 @@ def _check_span(file: Path, name: str, dtype: str, shape, nbytes: int) -> None:
 
 
 _NPZ_HANDLES: dict[str, zipfile.ZipFile] = {}
+_NPZ_SIGS: dict[str, tuple[int, int, int]] = {}
+_NPZ_DEPTH = [0]
 
 
 def _npz_for(file: Path) -> zipfile.ZipFile:
-    """One open ZipFile per archive: ZipFile() re-parses the whole central
-    directory, so per-member / per-tensor opens are O(members^2) without it."""
-    zf = _NPZ_HANDLES.get(str(file))
-    if zf is None:
-        zf = zipfile.ZipFile(file)
-        _NPZ_HANDLES[str(file)] = zf
+    """One open ZipFile per archive version: ZipFile() re-parses the whole
+    central directory, so per-member / per-tensor opens are O(members^2)
+    without it. The handle is validated against the file's current
+    inode/mtime/size: an atomically replaced checkpoint at the same path is
+    a different archive and gets a fresh handle."""
+    key = str(file)
+    st = file.stat()
+    sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+    zf = _NPZ_HANDLES.get(key)
+    if zf is not None and _NPZ_SIGS.get(key) == sig:
+        return zf
+    if zf is not None:
+        zf.close()
+    zf = zipfile.ZipFile(file)
+    _NPZ_HANDLES[key] = zf
+    _NPZ_SIGS[key] = sig
     return zf
+
+
+def _npz_enter() -> None:
+    _NPZ_DEPTH[0] += 1
+
+
+def _npz_exit() -> None:
+    _NPZ_DEPTH[0] -= 1
+    if _NPZ_DEPTH[0] == 0:
+        for zf in _NPZ_HANDLES.values():
+            zf.close()
+        _NPZ_HANDLES.clear()
+        _NPZ_SIGS.clear()
+
+
+def _npz_owned(fn):
+    """Archive handles belong to the outermost public invocation: reuse
+    across member reads inside it, close when it completes."""
+    @functools.wraps(fn)
+    def wrapped(*args, **kwargs):
+        _npz_enter()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _npz_exit()
+    return wrapped
 
 
 def _iter_tensor_bytes(tensor: TensorRef, chunk_size: int = 1 << 20):
@@ -586,6 +625,7 @@ def _discover(path: Path) -> tuple[str, list[Path]]:
     raise CheckpointError(f"unsupported checkpoint file (want safetensors/.npz/.gguf): {path}")
 
 
+@_npz_owned
 def scan_checkpoint(path: Path) -> Checkpoint:
     """Scan a checkpoint for router-bias tensors without loading the model."""
     path = Path(path)
@@ -659,6 +699,7 @@ def _validate_tolerances(atol: float, rtol: float) -> None:
             raise ValueError(f"{name} must be a finite non-negative number, got {value!r}")
 
 
+@_npz_owned
 def check_checkpoint(path: Path, *, require_router_bias: bool = False,
                      baseline: Path | None = None, allow_changed: bool = False,
                      atol: float = 1e-6, rtol: float = 1e-5) -> dict:
@@ -807,6 +848,7 @@ def _compare_pair(source: TensorRef, target: TensorRef, *,
     }
 
 
+@_npz_owned
 def diff_checkpoints(source: Path, target: Path, *, allow_changed: bool = False,
                      atol: float = 1e-6, rtol: float = 1e-5) -> dict:
     """Diff router-bias tensors between a source checkpoint and a merged /

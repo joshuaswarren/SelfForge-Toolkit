@@ -225,11 +225,48 @@ SECRET_PATTERNS: tuple[SecretPattern, ...] = (
 
 REDACTED = "[REDACTED:{kind}]"
 
+# A literal substring every match of each pattern must contain. The scans below
+# skip a pattern's regex pass when none of its needles occur, which cannot
+# change the findings or the redacted text.
+_NEEDLES: dict[str, tuple[str, ...]] = {
+    "private_key_block": ("PRIVATE KEY",),
+    "openai_key": ("sk-",),
+    "github_pat": ("github_pat_",),
+    "github_token": ("gh",),
+    "aws_access_key": ("AKIA", "ASIA"),
+    "slack_token": ("xox",),
+    "google_api_key": ("AIza",),
+    "jwt": ("eyJ",),
+    "bearer_token": ("bearer",),
+    "url_password": ("://",),
+    "home_path": ("/Users/", "/home/", ":\\Users\\"),
+    "email": ("@",),
+    "canary_token": ("CANARY-",),
+}
+
+# These patterns compile with (?i) on an alphabetic needle; probe their needles
+# against text.lower() instead.
+_FOLDED_NEEDLES = frozenset({"bearer_token"})
+
+
+def _possible(pattern: SecretPattern, text: str, low: list[str]) -> bool:
+    """Whether the pattern could match: every match must contain a needle."""
+    if pattern.kind in _FOLDED_NEEDLES:
+        if not low:
+            low.append(text.lower())
+        haystack = low[0]
+    else:
+        haystack = text
+    return any(needle in haystack for needle in _NEEDLES[pattern.kind])
+
 
 def scan_text(text: str) -> list[dict[str, Any]]:
     """Every secret-shape finding in ``text`` (spans only, never the secret)."""
     findings: list[dict[str, Any]] = []
+    low: list[str] = []
     for pattern in SECRET_PATTERNS:
+        if not _possible(pattern, text, low):
+            continue
         for match in pattern.regex.finditer(text):
             findings.append({"kind": pattern.kind, "start": match.start(),
                              "end": match.end()})
@@ -241,7 +278,10 @@ def redact_text(text: str) -> tuple[str, dict[str, int]]:
     """Replace each finding with ``[REDACTED:<kind>]``; counts by kind."""
     counts: dict[str, int] = {}
     redacted = text
+    low: list[str] = []
     for pattern in SECRET_PATTERNS:
+        if not _possible(pattern, redacted, low):
+            continue
         redacted, hits = pattern.regex.subn(REDACTED.format(kind=pattern.kind), redacted)
         if hits:
             counts[pattern.kind] = counts.get(pattern.kind, 0) + hits

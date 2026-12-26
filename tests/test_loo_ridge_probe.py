@@ -165,6 +165,38 @@ def test_tiny_lambda_wide_matrix_is_cancellation_free():
         assert res["hat_diag_max"] < 1.0 and single["hat_diag_max"] < 1.0
 
 
+def _brute_loo_pred_svd(x, y, lam):
+    """Drop each row, refit ridge via direct SVD (no normal equations), predict."""
+    x = np.asarray(x, dtype=np.float64)
+    y = np.asarray(y, dtype=np.float64).reshape(-1)
+    n = x.shape[0]
+    preds = np.empty(n)
+    sqrt_lam = np.sqrt(lam)
+    for i in range(n):
+        mask = np.arange(n) != i
+        xi, yi = x[mask], y[mask]
+        x_mean = xi.mean(0)
+        y_mean = yi.mean()
+        xc = xi - x_mean
+        yc = yi - y_mean
+        x_scale = float(np.max(np.abs(xc))) if xc.size else 0.0
+        if x_scale == 0.0:
+            preds[i] = y_mean
+            continue
+        u, s_scaled, vt = np.linalg.svd(xc / x_scale, full_matrices=False)
+        scale = max(x_scale, sqrt_lam)
+        a = s_scaled * (x_scale / scale)
+        b = sqrt_lam / scale
+        m = np.maximum(a, b)
+        an = a / m
+        bn = b / m
+        # w = V diag(s / (s^2 + lam)) U^T y_c = V diag((a / (a^2 + b^2)) / scale) U^T y_c
+        coeff = (an / (an * an + bn * bn)) / (m * scale)
+        w = vt.T @ (coeff * (u.T @ yc))
+        preds[i] = (x[i] - x_mean) @ w + y_mean
+    return preds
+
+
 def test_loo_stats_grid_edge_cases_and_validation():
     import pytest
 
@@ -175,7 +207,149 @@ def test_loo_stats_grid_edge_cases_and_validation():
     np.testing.assert_allclose(one[0]["loo_pred"], loo.loo_stats(x, y, 2.5)["loo_pred"], atol=1e-12)
     with pytest.raises(ValueError):
         loo.loo_stats_grid(x, y, [1.0, 0.0])
+    with pytest.raises(ValueError):
+        loo.loo_stats(x, y, float("nan"))
+    with pytest.raises(ValueError):
+        loo.loo_stats_grid(x, y, [1.0, float("inf")])
     # Constant target yields NaN R^2 without failing.
     y_const = np.full(12, 4.0)
     const_grid = loo.loo_stats_grid(x, y_const, [0.1, 1.0])
     assert all(np.isnan(r["loo_r2"]) and r["loo_mse"] == 0.0 for r in const_grid)
+
+
+def test_scaled_rank_deficient_repro_matches_brute_force():
+    """Exact reviewer repro: 1e8 rank-deficient wide input must not raise
+    LinAlgError or suffer nullspace roundoff in either loo_stats or loo_stats_grid."""
+    x = np.zeros((4, 8))
+    x[:, 0] = [-1e8, -1e8, 1e8, 1e8]
+    y = np.array([1.0, 8.0, 5.0, 9.0])
+    expected = np.array([8.0, 1.0, 9.0, 5.0])
+
+    single = loo.loo_stats(x, y, 1.0)
+    brute1 = _brute_loo_pred(x, y, 1.0)
+    np.testing.assert_allclose(single["loo_pred"], brute1, atol=1e-12, rtol=1e-12)
+    np.testing.assert_allclose(single["loo_pred"], expected, atol=1e-12, rtol=1e-12)
+
+    grid = loo.loo_stats_grid(x, y, [1.0, 2.0])
+    for res, lam in zip(grid, (1.0, 2.0)):
+        brute = _brute_loo_pred(x, y, lam)
+        s = loo.loo_stats(x, y, lam)
+        np.testing.assert_allclose(res["loo_pred"], brute, atol=1e-12, rtol=1e-12)
+        np.testing.assert_allclose(res["loo_pred"], expected, atol=1e-12, rtol=1e-12)
+        np.testing.assert_allclose(res["loo_pred"], s["loo_pred"], atol=1e-12)
+        assert abs(res["hat_diag_max"] - 0.5) < 1e-12
+
+    # Rotated rank-deficient wide and tall designs (where normal equations fail).
+    rng = np.random.default_rng(123)
+    q8, _ = np.linalg.qr(rng.standard_normal((8, 8)))
+    x_rot_wide = x @ q8
+    for res, lam in zip(loo.loo_stats_grid(x_rot_wide, y, [1e-6, 1.0, 1e6]), (1e-6, 1.0, 1e6)):
+        brute = _brute_loo_pred_svd(x_rot_wide, y, lam)
+        s = loo.loo_stats(x_rot_wide, y, lam)
+        np.testing.assert_allclose(res["loo_pred"], brute, atol=1e-9, rtol=1e-9)
+        np.testing.assert_allclose(s["loo_pred"], brute, atol=1e-9, rtol=1e-9)
+
+    q4, _ = np.linalg.qr(rng.standard_normal((4, 4)))
+    x_tall = np.zeros((8, 4))
+    x_tall[:, 0] = [-1e8] * 4 + [1e8] * 4
+    x_tall[:, 1] = [1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0]
+    x_rot_tall = x_tall @ q4
+    y_tall = np.arange(1.0, 9.0)
+    for res, lam in zip(loo.loo_stats_grid(x_rot_tall, y_tall, [1.0, 2.0]), (1.0, 2.0)):
+        # Unrotated x_tall is orthogonal so direct refit is exact to machine precision;
+        # after orthogonal rotation Q4, kappa(X_c) = 1e8 sets the float64 SVD floor at O(eps * 1e8).
+        exact = _brute_loo_pred(x_tall, y_tall, lam)
+        brute = _brute_loo_pred_svd(x_rot_tall, y_tall, lam)
+        s = loo.loo_stats(x_rot_tall, y_tall, lam)
+        np.testing.assert_allclose(res["loo_pred"], exact, atol=1e-7, rtol=1e-7)
+        np.testing.assert_allclose(res["loo_pred"], brute, atol=1e-7, rtol=1e-7)
+        np.testing.assert_allclose(s["loo_pred"], brute, atol=1e-7, rtol=1e-7)
+        np.testing.assert_allclose(res["loo_pred"], s["loo_pred"], atol=1e-12)
+
+
+def test_extreme_dynamic_range_matches_brute_force():
+    """Singular values spanning 1e-8..1e8 across wide, square, n=d+1, and tall."""
+    rng = np.random.default_rng(2026)
+    lams = [1e-6, 1.0, 1e6]
+    for n, d in ((6, 12), (6, 6), (7, 6), (12, 6)):
+        k = min(n - 1, d)
+        u_r, _ = np.linalg.qr(rng.standard_normal((n, k)))
+        v_r, _ = np.linalg.qr(rng.standard_normal((d, k)))
+        sv = np.geomspace(1e8, 1e-8, k)
+        x = u_r @ np.diag(sv) @ v_r.T
+        y = rng.standard_normal(n) * 10.0 + 5.0
+        grid = loo.loo_stats_grid(x, y, lams)
+        for res, lam in zip(grid, lams):
+            brute = _brute_loo_pred_svd(x, y, lam)
+            single = loo.loo_stats(x, y, lam)
+            np.testing.assert_allclose(res["loo_pred"], brute, atol=1e-5, rtol=1e-5)
+            np.testing.assert_allclose(single["loo_pred"], brute, atol=1e-5, rtol=1e-5)
+            np.testing.assert_allclose(res["loo_pred"], single["loo_pred"], atol=1e-12)
+
+
+def test_extreme_scales_and_near_zero_lambda_match_brute_force():
+    """Tiny-scale inputs with tiny lambda, near-zero lambda, and 1e+-200 scales."""
+    rng = np.random.default_rng(99)
+
+    # Small X (1e-8) with matched tiny lam (1e-16): shift/mu must not be
+    # clamped at 1.0 (which would swamp lam=1e-16).
+    x_tiny = rng.standard_normal((10, 20)) * 1e-8
+    y_tiny = rng.standard_normal(10) + 3.0
+    lams_tiny = [1e-16, 1e-14, 1e-12]
+    grid_tiny = loo.loo_stats_grid(x_tiny, y_tiny, lams_tiny)
+    for res, lam in zip(grid_tiny, lams_tiny):
+        brute = _brute_loo_pred_svd(x_tiny, y_tiny, lam)
+        single = loo.loo_stats(x_tiny, y_tiny, lam)
+        np.testing.assert_allclose(res["loo_pred"], brute, atol=1e-9, rtol=1e-9)
+        np.testing.assert_allclose(single["loo_pred"], brute, atol=1e-9, rtol=1e-9)
+
+    # Near-zero lambda on standard-scale wide and tall matrices.
+    for n, d in ((10, 24), (24, 10)):
+        x, y = _data(seed=n + d, n=n, d=d)
+        for res, lam in zip(loo.loo_stats_grid(x, y, [1e-12, 1e-9]), (1e-12, 1e-9)):
+            brute = _brute_loo_pred_svd(x, y, lam)
+            single = loo.loo_stats(x, y, lam)
+            np.testing.assert_allclose(res["loo_pred"], brute, atol=1e-7, rtol=1e-7)
+            np.testing.assert_allclose(single["loo_pred"], brute, atol=1e-7, rtol=1e-7)
+            assert res["hat_diag_max"] <= 1.0 and single["hat_diag_max"] <= 1.0
+
+    # Overflow/underflow-guard extreme scales: must match brute force cleanly
+    # without RuntimeWarnings.
+    y4 = np.array([1.0, 8.0, 5.0, 9.0])
+    for scale in (1e-200, 1e200):
+        x_ext = np.zeros((4, 8))
+        x_ext[:, 0] = [-scale, -scale, scale, scale]
+        with np.errstate(divide="raise", over="raise", invalid="raise"):
+            grid_ext = loo.loo_stats_grid(x_ext, y4, [1.0, 2.0])
+            single_ext = loo.loo_stats(x_ext, y4, 1.0)
+        brute = _brute_loo_pred_svd(x_ext, y4, 1.0)
+        np.testing.assert_allclose(single_ext["loo_pred"], brute, atol=1e-12, rtol=1e-12)
+        np.testing.assert_allclose(grid_ext[0]["loo_pred"], brute, atol=1e-12, rtol=1e-12)
+
+
+def test_well_conditioned_stays_on_fast_path_and_linalg_error_falls_back(monkeypatch):
+    """Normal probe shapes use the fast Gram path, and unexpected LinAlgError
+    in inv/eigh still falls back to exact SVD without failing."""
+    rng = np.random.default_rng(20261226)
+    for n, d in ((256, 1536), (2048, 256)):
+        x = rng.standard_normal((n, d))
+        x_c = x - x.mean(axis=0)
+        use_gram, _ = loo._use_gram_path(x_c, loo._max_abs(x_c), 0.01, 10000.0)
+        assert use_gram
+
+    # Force LinAlgError on fast-path inv and eigh for both wide and tall.
+    def _boom(*_args, **_kwargs):
+        raise np.linalg.LinAlgError("injected failure")
+
+    for n, d in ((10, 24), (24, 10)):
+        x, y = _data(seed=30 + n, n=n, d=d)
+        expected_1 = _brute_loo_pred(x, y, 1.0)
+        expected_2 = _brute_loo_pred(x, y, 10.0)
+        with monkeypatch.context() as mp:
+            mp.setattr(np.linalg, "inv", _boom)
+            mp.setattr(np.linalg, "eigh", _boom)
+            single = loo.loo_stats(x, y, 1.0)
+            grid = loo.loo_stats_grid(x, y, [1.0, 10.0])
+        np.testing.assert_allclose(single["loo_pred"], expected_1, atol=1e-10)
+        np.testing.assert_allclose(grid[0]["loo_pred"], expected_1, atol=1e-10)
+        np.testing.assert_allclose(grid[1]["loo_pred"], expected_2, atol=1e-10)

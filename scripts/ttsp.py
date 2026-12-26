@@ -161,26 +161,35 @@ def audit_isolation(docs: list[Doc], held_out_task_ids) -> list[tuple[str, str]]
     ids = sorted({str(t) for t in held_out_task_ids if str(t)})
     if not ids:
         return []
-    # One lookahead pass per document reports every offset where some id starts;
-    # the 2-byte bucket then confirms every sibling id at that offset (a plain
-    # alternation capture would report only one, hiding ids that overlap a
-    # longer sibling's match). ``startswith`` keeps ``t in text`` semantics exact.
-    pattern = re.compile("(?=(" + "|".join(re.escape(t) for t in ids) + "))")
+    # re only factors a prefix common to ALL alternatives, so one alternation
+    # over heterogeneous ids tries every alternative at every offset (measured
+    # 15x-43x slower than the pre-change scan on mixed suites). Key the ids by
+    # their first k characters instead: a bucket's own alternation shares that
+    # literal prefix, and a bucket whose k-prefix does not occur in the text
+    # cannot contain a match, so it is skipped by a C-speed ``in`` check before
+    # any regex runs. Every id has at least k characters, so an occurrence of
+    # an id implies its bucket prefix occurs at the same offset - the gate can
+    # never lose a match, and two different k-prefixes cannot both match at one
+    # offset, so confirming ``startswith`` over the bucket's own ids keeps the
+    # overlap semantics of the old two-level confirm exact.
+    k = min(8, min(len(t) for t in ids))
     buckets: dict[str, list[str]] = {}
     for t in ids:
-        buckets.setdefault(t[:2], []).append(t)
+        buckets.setdefault(t[:k], []).append(t)
+    compiled = [(p, re.compile("(?=(" + "|".join(re.escape(t) for t in ts) + "))"))
+                for p, ts in buckets.items()]
     leaks: list[tuple[str, str]] = []
     for d in docs:
         text = d.text
         found: set[str] = set()
-        for m in pattern.finditer(text):
-            i = m.start()
-            for t in buckets.get(text[i:i + 2], ()):
-                if text.startswith(t, i):
-                    found.add(t)
-            for t in buckets.get(text[i:i + 1], ()):
-                if text.startswith(t, i):
-                    found.add(t)
+        for prefix, pattern in compiled:
+            if prefix not in text:
+                continue
+            for m in pattern.finditer(text):
+                i = m.start()
+                for t in buckets[prefix]:
+                    if text.startswith(t, i):
+                        found.add(t)
         if found:
             leaks += [(d.doc_id, t) for t in ids if t in found]
     return leaks

@@ -31,8 +31,18 @@ def _ref_audit_isolation(docs, held_out_task_ids):
 
 def _corpus(n_docs: int, n_ids: int, seed: int):
     rng = random.Random(seed)
-    fams = ("gsm8k", "mbpp", "humaneval", "swe-lite", "arc", "math500")
-    held = [f"task-{rng.choice(fams)}-{i:05d}" for i in range(n_ids)]
+    # The ids share no common prefix on purpose: re only factors a prefix
+    # common to ALL alternatives, so a shared stem would measure the best
+    # case and hide the heterogeneous-id shape reviewers timed as a
+    # regression (mixed suites, issue keys, raw hex).
+    shapes = (
+        lambda i: f"gsm8k-{i:05d}",
+        lambda i: f"django__django-{i}",
+        lambda i: f"{i:06x}",
+        lambda i: f"mbpp/sanitize/{i}",
+        lambda i: f" HumanEval/{i:03d}",
+    )
+    held = [shapes[rng.randrange(len(shapes))](i) for i in range(n_ids)]
     filler = ("The trace shows the solver converged after three passes. "
               "Reward stayed flat while entropy fell. ")
     docs = []

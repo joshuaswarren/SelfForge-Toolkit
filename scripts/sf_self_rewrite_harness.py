@@ -245,7 +245,6 @@ def run_arm(quant: bool, *, width: int, iters: int, findings: list) -> dict:
         attempts = sf.collect_cases(target, edit.after, probe_cases, domain="probe",
                                     seed=0, tokens=64, check=lambda: None)
         hits = tuple(attempts[case.id].answer == case.answer for case in probe_cases)
-        cuts = tuple(attempts[case.id].cut for case in probe_cases)
         probe_s = time.perf_counter() - wall
         footprint = adapter_bytes(edit, base)
         if footprint["total_bytes"] >= ADAPTER_BUDGET_BYTES:

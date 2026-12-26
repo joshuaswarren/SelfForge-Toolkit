@@ -17,8 +17,9 @@ always comes from a real forward pass on the shortlist — this tool
 decides *what* to spend those passes on.
 
 Pure numpy + the format readers; no torch, no modelopt (quant_laws
-style). Typical measured speedup on harvest-scale models: ≥3× at 24
-recipes (see scripts/bench_quant_prescreen.py).
+style). scripts/bench_quant_prescreen.py times this one-pass sweep
+against a naive re-read baseline and asserts identical rankings; run it
+on your hardware for a wall-time number.
 
 CLI:
     python3 scripts/quant_prescreen.py prescreen \
@@ -65,12 +66,16 @@ def quantize_group_absmax(w: np.ndarray, bits: int) -> np.ndarray:
 
 
 def group_view(w: np.ndarray, group_size: int) -> np.ndarray:
-    """Split the leading axis into contiguous groups of group_size."""
+    """Split the flattened tensor into contiguous groups of group_size.
+
+    A short tail is zero-padded into a full group -- every element is
+    fingerprinted, matching how GGUF pads blocks at the file level.
+    """
     flat = np.ascontiguousarray(w).reshape(-1)
-    n_groups = flat.size // group_size
-    if n_groups == 0:
-        return flat.reshape(1, -1)
-    return flat[: n_groups * group_size].reshape(n_groups, group_size)
+    n_groups = max(1, (flat.size + group_size - 1) // group_size)
+    if flat.size < n_groups * group_size:
+        flat = np.pad(flat, (0, n_groups * group_size - flat.size))
+    return flat.reshape(n_groups, group_size)
 
 
 def tensor_role(name: str) -> str:
@@ -118,7 +123,7 @@ def fingerprint_tensor(name: str, w: np.ndarray,
     return TensorFingerprint(
         name=name,
         role=tensor_role(name),
-        n_elements=int(fp32.size),
+        n_elements=int(np.asarray(w).size),
         sumsq=float(np.sum(fp32 ** 2)),
         err=err,
         dtype=str(w.dtype),
@@ -131,6 +136,11 @@ def iter_gguf(path: Path) -> Iterator[tuple[str, np.ndarray]]:
 
     reader = gguf.GGUFReader(str(path))
     for tensor in reader.tensors:
+        ttype = getattr(getattr(tensor, "tensor_type", None), "name", "")
+        if ttype not in ("F32", "F16", "BF16"):
+            raise ValueError(
+                f"{tensor.name}: GGUF tensor type {ttype or 'unknown'} is packed "
+                "quantized bytes, not weights; prescreen an unquantized model")
         yield tensor.name, np.asarray(tensor.data)
 
 

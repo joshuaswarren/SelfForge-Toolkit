@@ -42,10 +42,10 @@ deterministic recipe set through both paths:
   same order, same winner) — fingerprints are only valid if they
   reproduce the naive numbers exactly.
 - **Timing**: naive does `R × model` reads; fast does one pass plus R
-  closed-form evaluations. At 24 recipes the measured ratio is ≥3×
-  (typically ≫3× — the fast path's per-recipe cost is microseconds).
-  Timing evidence is printed (`--json-out`); equality is what the script
-  enforces.
+  closed-form evaluations of microseconds each, so the ratio grows with
+  the recipe count. Timing evidence is printed (`--json-out`); equality
+  is what the script enforces. No wall-time ratio is claimed here — run
+  the bench on your hardware.
 
 ## Tests
 

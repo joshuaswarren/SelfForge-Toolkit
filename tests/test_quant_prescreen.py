@@ -42,9 +42,11 @@ def test_quantization_keeps_group_scales_independent_including_zero_group(bits):
 def test_group_view_handles_non_multiple_and_tiny():
     w = np.arange(10, dtype=np.float32)
     g = qp.group_view(w, 4)
-    assert g.shape == (2, 4)  # 2 full groups; remainder dropped like C quant
+    assert g.shape == (3, 4)  # 2 full groups + zero-padded tail, like GGUF blocks
+    np.testing.assert_array_equal(g[2], [8.0, 9.0, 0.0, 0.0])
     tiny = qp.group_view(np.array([1.0, 2.0], dtype=np.float32), 32)
-    assert tiny.shape == (1, 2)
+    assert tiny.shape == (1, 32)
+    assert tiny[0, 0] == 1.0 and tiny[0, 1] == 2.0
 
 
 def test_zero_tensor_relative_error_is_zero():

@@ -3,7 +3,6 @@ call/owner walk, lazy per-function scopes, fingerprint-memoized reads/parses,
 and the fork-pooled interpreter_sites must produce identical sites."""
 
 import ast
-import json
 import sys
 from pathlib import Path
 

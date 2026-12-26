@@ -16,7 +16,7 @@ import sft_stream_check as sft  # noqa: E402
 
 
 def pad8(header):
-    return header + b" " * ((-len(header)) % 8)  # the format pads to 8-byte alignment
+    return header + b" " * ((-len(header)) % 8)
 
 
 def build(tensors, metadata=None, payload_pad=0):
@@ -59,6 +59,27 @@ def test_well_formed_file_receipt():
         assert receipt["header_bytes"] % 8 == 0
     finally:
         os.unlink(name)
+
+
+@pytest.mark.parametrize(
+    ("header", "payload", "tensors"),
+    [
+        (b"{}", b"", {}),
+        (
+            b'{"x":{"dtype":"U8","shape":[3],"data_offsets":[0,3]}}',
+            b"abc",
+            {"x": {"dtype": "U8", "shape": [3], "data_offsets": [0, 3]}},
+        ),
+    ],
+)
+def test_unpadded_json_header(tmp_path, header, payload, tensors):
+    assert len(header) % 8 != 0
+    path = tmp_path / "unpadded.safetensors"
+    path.write_bytes(struct.pack("<Q", len(header)) + header + payload)
+    receipt = sft.stream_check(path)
+    assert receipt["header_bytes"] == len(header)
+    assert receipt["payload_bytes"] == len(payload)
+    assert receipt["tensors"] == tensors
 
 
 def test_digest_covers_prefix_header_and_payload():
@@ -134,6 +155,32 @@ def test_gap_between_tensors_refused():
             sft.stream_check(name)
     finally:
         os.unlink(name)
+
+
+@pytest.mark.parametrize("tensors", [{}, {"a": ("U8", [4])}])
+def test_unclaimed_trailing_payload_refused(tmp_path, tensors):
+    path = tmp_path / "trailing.safetensors"
+    path.write_bytes(build(tensors, payload_pad=3))
+    with pytest.raises(sft.SftError, match="3 trailing bytes not covered"):
+        sft.stream_check(path)
+
+
+@pytest.mark.parametrize(
+    ("shape", "offsets", "error"),
+    [
+        ([True], [0, 1], "shape .*non-negative ints"),
+        ([1], [False, True], "data_offsets .*pair of ints"),
+        ([1], [0.0, 1.0], "data_offsets .*pair of ints"),
+        ([1], [0, "1"], "data_offsets .*pair of ints"),
+    ],
+)
+def test_shape_and_offsets_require_plain_integers(tmp_path, shape, offsets, error):
+    table = {"x": {"dtype": "U8", "shape": shape, "data_offsets": offsets}}
+    header = pad8(json.dumps(table).encode())
+    path = tmp_path / "invalid-metadata.safetensors"
+    path.write_bytes(struct.pack("<Q", len(header)) + header + b"a")
+    with pytest.raises(sft.SftError, match=error):
+        sft.stream_check(path)
 
 
 def test_payload_cut_short_refused():

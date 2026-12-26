@@ -10,9 +10,9 @@ answers that from the bytes alone:
 - the 8-byte little-endian header length and the JSON header are read once;
   their SHA-256 is the receipt's ``header_sha256`` (the header is what a
   truncated or rewritten download corrupts first);
-- the tensor table is validated structurally: known dtype, positive shapes,
-  8-byte-aligned contiguous ``data_offsets`` that tile the payload exactly,
-  and every shape's element count matching its offset span;
+- the tensor table is validated structurally: known dtype, non-negative
+  dimensions, contiguous byte offsets that tile the payload exactly, and
+  every shape's element count matching its offset span;
 - with ``--digest``, the payload streams past a SHA-256 in 4 MiB chunks
   (never materialized), and the receipt carries ``payload_sha256`` plus the
   total byte count.
@@ -44,11 +44,7 @@ class SftError(ValueError):
     """A named defect in a safetensors file."""
 
 
-def _header(raw_header: bytes, header_len: int, file_len: int) -> dict:
-    if header_len < 8:
-        raise SftError(f"header length {header_len} is below the 8-byte JSON minimum")
-    if header_len > file_len:
-        raise SftError(f"header length {header_len} exceeds the file size {file_len}")
+def _header(raw_header: bytes) -> dict:
     try:
         header = json.loads(raw_header)
     except json.JSONDecodeError as error:
@@ -81,12 +77,10 @@ def stream_check(path, *, digest: bool = False, hasher=_plain_sha256):
         raw_header = handle.read(header_len)
         if len(raw_header) != header_len:
             raise SftError(f"header declares {header_len} bytes but only {len(raw_header)} remain")
-        header = _header(raw_header, header_len, file_len)
+        header = _header(raw_header)
 
         payload_start = 8 + header_len
         payload_len = file_len - payload_start
-        if header_len % 8 != 0:
-            raise SftError(f"header length {header_len} breaks the 8-byte alignment contract")
 
         tensors = {}
         seen_offsets = []
@@ -101,11 +95,12 @@ def stream_check(path, *, digest: bool = False, hasher=_plain_sha256):
             if dtype not in DTYPE_SIZES:
                 raise SftError(f"tensor {name}: unknown dtype {dtype!r}")
             shape = spec.get("shape")
-            if not isinstance(shape, list) or any(not isinstance(d, int) or d < 0 for d in shape):
+            if not isinstance(shape, list) or any(type(d) is not int or d < 0 for d in shape):
                 raise SftError(f"tensor {name}: shape {shape!r} is not a list of non-negative ints")
             offsets = spec.get("data_offsets")
-            if not isinstance(offsets, list) or len(offsets) != 2:
-                raise SftError(f"tensor {name}: data_offsets {offsets!r} is not a [begin, end] pair")
+            if (not isinstance(offsets, list) or len(offsets) != 2
+                    or any(type(offset) is not int for offset in offsets)):
+                raise SftError(f"tensor {name}: data_offsets {offsets!r} is not a [begin, end] pair of ints")
             begin, end = offsets
             if not (0 <= begin <= end <= payload_len):
                 raise SftError(
@@ -128,6 +123,8 @@ def stream_check(path, *, digest: bool = False, hasher=_plain_sha256):
                     f"tensor {name}: begins at {begin} but the payload cursor is at {cursor} "
                     "(gap or overlap)")
             cursor = end
+        if cursor != payload_len:
+            raise SftError(f"payload has {payload_len - cursor} trailing bytes not covered by tensor offsets")
 
         receipt = {
             "file": str(path),

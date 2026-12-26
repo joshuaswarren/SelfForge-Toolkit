@@ -247,3 +247,52 @@ def test_word_ngrams_handle_short_and_empty_docs():
     assert nrp.word_ngrams("solo", 2) == frozenset([("solo",)])
     grams = nrp.word_ngrams("The cat, the CAT!", 2)
     assert grams == {("the", "cat"), ("cat", "the"), ("the", "cat")}
+
+
+def _mixed_journal(rng, subjects, words):
+    """Seeded journal: teaches, corrections, uses, take_backs and pass ops."""
+    ops = []
+    vocab = [f"w{i}" for i in range(words)]
+    for i in range(subjects):
+        text = " ".join(rng.choice(vocab) for _ in range(rng.randint(8, 40)))
+        ops.append(teach(f"subject-{i}", text))
+        if i % 7 == 0:
+            ops.append(correct(f"subject-{i}", " ".join(rng.choice(vocab) for _ in range(20))))
+        if i % 5 == 0:
+            ops.append({"op": "use", "subject": f"subject-{i}"})
+        if i % 11 == 0:
+            ops.append({"op": "take_back", "subject": f"subject-{i}"})
+            ops.append(teach(f"subject-{i}", " ".join(rng.choice(vocab) for _ in range(15))))
+        if i % 50 == 0:
+            ops.append({"op": "promote_pass"})
+    return ops, vocab
+
+
+def test_fact_index_lookup_is_identical_to_linear_lookup():
+    import random
+    rng = random.Random(212)
+    ops, vocab = _mixed_journal(rng, subjects=220, words=900)
+    res = nrp.Promoter(**MINI).run(ops)
+    index = nrp.FactIndex(res)
+    live_texts = " ".join(v.text for v in res.live_facts.values())
+    probes = [
+        "",
+        "unrelated waffle about clouds",
+        " ".join(rng.choice(vocab) for _ in range(12)),
+        " ".join(rng.choice(live_texts.split() or vocab) for _ in range(10)),
+        vocab[rng.randrange(len(vocab))],
+    ]
+    for top in (1, 3, 10):
+        for query in probes + [" ".join(rng.choice(vocab) for _ in range(6)) for _ in range(60)]:
+            want = nrp.lookup(res, query, top=top)
+            assert index.lookup(query, top=top) == want
+            # the unified entry point answers the same on either fold form
+            assert nrp.lookup(index, query, top=top) == want
+
+
+def test_fact_index_edges_and_validation():
+    empty = nrp.Promoter(**MINI).run([])
+    idx = nrp.FactIndex(empty)
+    assert idx.lookup("anything") == [] and nrp.lookup(idx, "anything") == []
+    with pytest.raises(nrp.PromoterError, match="ngram"):
+        nrp.FactIndex(empty, ngram=0)

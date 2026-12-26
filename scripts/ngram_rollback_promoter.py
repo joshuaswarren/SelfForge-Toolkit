@@ -365,16 +365,56 @@ def live_view(result: PromoterResult) -> dict[str, Any]:
     }
 
 
-def lookup(result: PromoterResult, query: str, *, ngram: int = DEFAULT_NGRAM,
-           top: int = 3) -> list[tuple[str, float]]:
-    """Rank live facts against a query by subject/text n-gram overlap."""
-    qg = word_ngrams(query, ngram)
-    scored = [
-        (subject, _overlap(qg, v.ngrams))
-        for subject, v in result.live_facts.items()
-    ]
+def _top_scored(scored: list[tuple[str, float]], top: int) -> list[tuple[str, float]]:
     scored.sort(key=lambda t: (-t[1], t[0]))
     return [(s, round(score, 6)) for s, score in scored[:top] if score > 0]
+
+
+class FactIndex:
+    """ngram -> subjects inverted index over one fold.
+
+    A folded journal answers the same ranking question many times; scoring
+    every live fact per query costs |live_facts| set intersections. The
+    index pays one pass over the stored n-gram sets, then each lookup scores
+    only the subjects that share at least one query n-gram — every other
+    subject has overlap 0 and could never appear in the output.
+    """
+
+    __slots__ = ("_facts", "_postings", "_ngram")
+
+    def __init__(self, result: PromoterResult, *, ngram: int = DEFAULT_NGRAM) -> None:
+        if not isinstance(ngram, int) or isinstance(ngram, bool) or ngram < 1:
+            raise PromoterError("ngram must be >= 1")
+        postings: dict[tuple[str, ...], list[str]] = {}
+        for subject, version in result.live_facts.items():
+            for gram in version.ngrams:
+                postings.setdefault(gram, []).append(subject)
+        self._facts = result.live_facts
+        self._postings = postings
+        self._ngram = ngram
+
+    def lookup(self, query: str, *, top: int = 3) -> list[tuple[str, float]]:
+        """Identical output to :func:`lookup`; only overlapping subjects are scored."""
+        qg = word_ngrams(query, self._ngram)
+        candidates: set[str] = set()
+        for gram in qg:
+            candidates.update(self._postings.get(gram, ()))
+        return _top_scored(
+            [(s, _overlap(qg, self._facts[s].ngrams)) for s in candidates], top)
+
+
+def lookup(result: PromoterResult | FactIndex, query: str, *, ngram: int = DEFAULT_NGRAM,
+           top: int = 3) -> list[tuple[str, float]]:
+    """Rank live facts against a query by subject/text n-gram overlap.
+
+    Pass a :class:`FactIndex` for repeated queries over one fold — the
+    ranking is identical while scoring only the overlapping subjects.
+    """
+    if isinstance(result, FactIndex):
+        return result.lookup(query, top=top)
+    qg = word_ngrams(query, ngram)
+    return _top_scored(
+        [(subject, _overlap(qg, v.ngrams)) for subject, v in result.live_facts.items()], top)
 
 
 def state_sha256(result: PromoterResult) -> str:

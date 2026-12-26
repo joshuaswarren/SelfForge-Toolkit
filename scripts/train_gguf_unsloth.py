@@ -28,6 +28,8 @@ import json
 import math
 import re
 import sys
+from collections.abc import Iterable
+from itertools import islice
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -40,6 +42,7 @@ LORA_MODES = ("all", "attention")
 # Workbook #125: rank-32 LoRA on the full-attention projections only.
 ATTENTION_LORA = (32, 64)
 ALL_LORA = (16, 16)
+_CHAT_BATCH_ROWS = 64
 
 
 def lora_target_modules(mode: str) -> list[str]:
@@ -110,17 +113,27 @@ def count_conversations(rows: list) -> int:
     return found
 
 
-def encode_rows(rows: list[dict], tokenizer, max_len: int) -> list[dict]:
+def encode_rows(rows: Iterable[dict], tokenizer, max_len: int) -> list[dict]:
     """Token ids per conversation, through the GGUF's own chat template.
 
-    A conversation longer than max_len is dropped whole, never truncated:
-    a cut assistant turn is a wrong training target.
+    A conversation longer than max_len is dropped whole, never trained
+    on as a truncated assistant turn.
     """
+    conversations = (msgs for row in rows if (msgs := row_to_messages(row)) and len(msgs) >= 2)
     out = []
-    for row in rows:
-        msgs = row_to_messages(row)
-        if not msgs or len(msgs) < 2:
-            continue
+    if getattr(tokenizer, "is_fast", False):
+        for batch in iter(lambda: list(islice(conversations, _CHAT_BATCH_ROWS)), []):
+            # An extra token is enough to detect an oversized conversation.
+            # Keep ragged lists: padding or constructing a batch tensor
+            # would add work and could change the length filter.
+            packed = tokenizer.apply_chat_template(
+                batch, tokenize=True, add_generation_prompt=False,
+                return_dict=True, padding=False, truncation=True, max_length=max_len + 1,
+            )["input_ids"]
+            out.extend({"input_ids": ids} for ids in packed if 0 < len(ids) <= max_len)
+        return out
+
+    for msgs in conversations:
         ids = tokenizer.apply_chat_template(
             msgs, tokenize=True, add_generation_prompt=False,
             return_dict=True, return_tensors="pt")["input_ids"][0].tolist()

@@ -107,6 +107,39 @@ def test_encode_rows_keeps_whole_conversations_that_fit():
     assert t.encode_rows(ROWS, FakeTokenizer(), max_len=4) == FITTING
 
 
+def test_fast_chat_batches_match_scalar_tokens_and_drop_overflow(monkeypatch):
+    native = pytest.importorskip("tokenizers")
+    hf = pytest.importorskip("transformers")
+    vocab = ("[UNK]", "user", "assistant", "a", "b", "c", "d", "e", "f", "g")
+    backend = native.Tokenizer(native.models.WordLevel(dict(zip(vocab, range(len(vocab)))), unk_token="[UNK]"))
+    backend.pre_tokenizer = native.pre_tokenizers.Whitespace()
+    tokenizer = hf.PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="[UNK]")
+    tokenizer.chat_template = "{% for m in messages %}{{ m.role }} {{ m.content }} {% endfor %}"
+    original = tokenizer.apply_chat_template
+
+    def scalar(row):
+        return original(t.row_to_messages(row), tokenize=True, add_generation_prompt=False,
+                        return_dict=True, return_tensors="pt")["input_ids"][0].tolist()
+
+    limit = len(scalar(ROWS[1]))
+    ids = [scalar(row) for row in ROWS if len(t.row_to_messages(row) or []) >= 2]
+    assert len(ids[1]) == limit < len(ids[2])
+    expected = [{"input_ids": seq} for seq in ids if 0 < len(seq) <= limit]
+    batches = []
+
+    def record(batch, **options):
+        batches.append(len(batch))
+        assert options["max_length"] == limit + 1
+        assert options["truncation"] and not options["padding"]
+        assert options.get("return_tensors") is None
+        return original(batch, **options)
+
+    monkeypatch.setattr(t, "_CHAT_BATCH_ROWS", 3)
+    monkeypatch.setattr(tokenizer, "apply_chat_template", record)
+    assert t.encode_rows(iter(ROWS), tokenizer, limit) == expected
+    assert batches == [3, 1]
+
+
 def test_main_trains_on_the_packed_gguf_and_exports_a_lora(calls, tmp_path):
     assert run(tmp_path, ROWS, "--max-steps", "30") == 0
     by = {c[0]: c for c in calls}

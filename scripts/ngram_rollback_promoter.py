@@ -397,9 +397,10 @@ class FactIndex:
         self._postings = postings
         self._ngram = ngram
 
-    def lookup(self, query: str, *, top: int = 3) -> list[tuple[str, float]]:
+    def lookup(self, query: str, *, ngram: int | None = None,
+               top: int = 3) -> list[tuple[str, float]]:
         """Identical output to :func:`lookup`; only overlapping subjects are scored."""
-        qg = word_ngrams(query, self._ngram)
+        qg = word_ngrams(query, self._ngram if ngram is None else ngram)
         candidates: set[str] = set()
         for gram in qg:
             candidates.update(self._postings.get(gram, ()))
@@ -411,16 +412,16 @@ class FactIndex:
             [(s, _overlap(qg, self._facts[s])) for s in candidates], limit)
 
 
-def lookup(result: PromoterResult | FactIndex, query: str, *, ngram: int = DEFAULT_NGRAM,
+def lookup(result: PromoterResult | FactIndex, query: str, *, ngram: int | None = None,
            top: int = 3) -> list[tuple[str, float]]:
     """Rank live facts against a query by subject/text n-gram overlap.
 
-    Pass a :class:`FactIndex` for repeated queries over one fold — the
-    ranking is identical while scoring only the overlapping subjects.
+    A :class:`FactIndex` scores only overlapping subjects and uses its own
+    default n-gram width when the caller does not specify one.
     """
     if isinstance(result, FactIndex):
-        return result.lookup(query, top=top)
-    qg = word_ngrams(query, ngram)
+        return result.lookup(query, ngram=ngram, top=top)
+    qg = word_ngrams(query, DEFAULT_NGRAM if ngram is None else ngram)
     return _top_scored(
         [(subject, _overlap(qg, v.ngrams)) for subject, v in result.live_facts.items()], top)
 

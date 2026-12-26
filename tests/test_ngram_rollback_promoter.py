@@ -8,6 +8,7 @@ Run: python3 -m pytest tests/test_ngram_rollback_promoter.py   (no deps)
 """
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -290,6 +291,15 @@ def test_fact_index_lookup_is_identical_to_linear_lookup():
             assert nrp.lookup(index, query, top=top) == want
 
 
+def test_fact_index_lookup_honors_explicit_ngram():
+    res = nrp.Promoter(**MINI, ngram=1).run(make_eligible("alpha"))
+    index = nrp.FactIndex(res, ngram=1)
+    query = "capital france"
+    assert nrp.lookup(index, query) == nrp.lookup(res, query, ngram=1)
+    assert nrp.lookup(index, query)
+    assert nrp.lookup(index, query, ngram=nrp.DEFAULT_NGRAM) == nrp.lookup(res, query)
+
+
 def test_fact_index_is_a_construction_snapshot():
     """A fold mutation after indexing must not corrupt the index's answer."""
     res = nrp.Promoter(**MINI).run(
@@ -300,9 +310,10 @@ def test_fact_index_is_a_construction_snapshot():
     removed = next(iter(res.live_facts))
     res.live_facts.pop(removed)
     assert index.lookup("capital france", top=5) == before
-    # Replacing a retained version's ngrams is equally invisible.
-    v = next(iter(res.live_facts.values()))
-    v.ngrams = frozenset(nrp.word_ngrams("holographic pancakes"))
+    # Replacing a retained version is equally invisible to the snapshot.
+    subject, version = next(iter(res.live_facts.items()))
+    res.live_facts[subject] = replace(version, ngrams=nrp.word_ngrams("holographic pancakes"))
+    assert nrp.lookup(res, "holographic pancakes", top=5)
     assert index.lookup("holographic pancakes", top=5) == []
 
 

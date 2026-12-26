@@ -23,12 +23,12 @@ def _activation_factor(rows: torch.Tensor, weight: torch.Tensor) -> torch.Tensor
     """Return a factor X for the unit-trace activation Gram X.T @ X."""
     if rows.ndim not in (2, 3) or rows.shape[-1] != weight.shape[1]:
         raise ValueError("activations must be [rows, in_features] or [prompts, tokens, in_features]")
-    blocks = rows.to(weight)
     if rows.ndim == 2:
-        blocks = blocks.unsqueeze(0)
+        rows = rows.unsqueeze(0)
     elif rows.shape[1] > 32:
-        positions = torch.arange(32, device=weight.device) * rows.shape[1] // 32
-        blocks = blocks.index_select(1, positions)
+        positions = torch.arange(32, device=rows.device) * rows.shape[1] // 32
+        rows = rows.index_select(1, positions)
+    blocks = rows.to(weight)
     norms = torch.linalg.vector_norm(blocks, dim=(-2, -1))
     nonempty = norms > 0
     blocks = blocks[nonempty] / norms[nonempty, None, None]

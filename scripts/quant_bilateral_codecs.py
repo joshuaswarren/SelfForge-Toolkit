@@ -46,13 +46,6 @@ def _input(x: np.ndarray, block: int) -> np.ndarray:
     return out
 
 
-def _nearest(values: np.ndarray, grid: np.ndarray) -> np.ndarray:
-    right = np.clip(np.searchsorted(grid, np.abs(values)), 1, len(grid) - 1)
-    left = right - 1
-    dlo, dhi = np.abs(values) - grid[left], grid[right] - np.abs(values)
-    return np.where((dhi < dlo) | ((dhi == dlo) & (right % 2 == 0)), right, left).astype(np.uint8)
-
-
 def _signed_grid(grid: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     sign = len(grid) if len(grid) == 8 else 128
     return np.r_[-grid[:0:-1], grid], np.r_[np.arange(len(grid)-1, 0, -1) | sign, np.arange(len(grid))]
@@ -78,10 +71,28 @@ def _read_mx(blocks: Blocks, *, fp4: bool) -> tuple[np.ndarray, np.ndarray]:
     return codes, np.exp2(scales.astype(np.float64) - 127)[:, None]
 
 
-def _magnitude_encode(x: np.ndarray, scale: np.ndarray, grid: np.ndarray, sign: int) -> np.ndarray:
+def _e4m3_encode(x: np.ndarray, scale: np.ndarray) -> np.ndarray:
+    """Round scaled FP64 magnitudes directly to E4M3FN, ties to even."""
     with np.errstate(over="ignore"):
-        scaled = np.clip(x / scale, -grid[-1], grid[-1])
-    return _nearest(scaled, grid) | (np.signbit(x).astype(np.uint8) * sign)
+        mag = x / scale
+    np.abs(mag, out=mag)
+    np.minimum(mag, E4M3_MAX, out=mag)
+
+    # Subnormals use a fixed step of 2**-9, including the round up to code 8.
+    tiny = mag < 2.0**-6
+    subnormal = np.rint(mag[tiny] * 512).astype(np.uint8)
+
+    # For normals, round away the 49 excess fraction bits, then rebase the
+    # exponent. Half minus one plus the retained low bit breaks ties to even.
+    shift = 52 - 3
+    words = mag.view(np.uint64)
+    words += (words >> shift) & 1
+    words += (1 << (shift - 1)) - 1
+    words >>= shift
+    words -= (1023 - 7) << 3
+    codes = words.astype(np.uint8)
+    codes[tiny] = subnormal
+    return codes | (np.signbit(x).astype(np.uint8) << 7)
 
 
 def mxfp8_encode(x: np.ndarray, *, original: Blocks | None = None) -> Blocks:
@@ -95,7 +106,7 @@ def mxfp8_encode(x: np.ndarray, *, original: Blocks | None = None) -> Blocks:
             raise CodecError("shape changed during MXFP8 re-encode")
     else:
         scale = np.exp2(scales.astype(np.float64) - 127)[:, None]
-    codes = _magnitude_encode(groups, scale, _E4M3, 128)
+    codes = _e4m3_encode(groups, scale)
     if old is not None:
         old_x = _decode_codes(old, _E4M3, 128) * scale
         new_x = _decode_codes(codes, _E4M3, 128) * scale
@@ -145,7 +156,7 @@ def block_fp8_encode(x: np.ndarray, *, original: Blocks | None = None) -> Blocks
         if original.shape != arr.shape:
             raise CodecError("shape changed during FP8 re-encode")
         scales = original.scales
-    codes = _magnitude_encode(tiles, np.where(scale == 0, 1, scale), _E4M3, 128)
+    codes = _e4m3_encode(tiles, np.where(scale == 0, 1, scale))
     if original is not None:
         old = _tiles(original.codes)
         old_err = np.abs(_decode_codes(old, _E4M3, 128) * scale - tiles)
@@ -169,7 +180,13 @@ def mxfp4_encode(x: np.ndarray) -> Blocks:
     groups = arr.reshape(-1, BLOCK)
     scales = _mx_scales(groups, 2)
     scale = np.exp2(scales.astype(np.float64) - 127)[:, None]
-    codes = _magnitude_encode(groups, scale, E2M1_VALUES, 8)
+    with np.errstate(over="ignore"):
+        mag = np.minimum(np.abs(groups / scale), E2M1_VALUES[-1])
+    right = np.clip(np.searchsorted(E2M1_VALUES, mag), 1, len(E2M1_VALUES) - 1)
+    left = right - 1
+    dlo, dhi = mag - E2M1_VALUES[left], E2M1_VALUES[right] - mag
+    codes = np.where((dhi < dlo) | ((dhi == dlo) & (right % 2 == 0)), right, left).astype(np.uint8)
+    codes |= np.signbit(groups).astype(np.uint8) * 8
     return Blocks(arr.shape, _pack_fp4(codes), scales)
 
 

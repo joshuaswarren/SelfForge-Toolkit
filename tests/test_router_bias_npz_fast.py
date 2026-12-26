@@ -202,3 +202,31 @@ def test_atomic_replace_at_same_path_invalidates_cached_handle():
         assert r2["ok"] is False, r2
         assert any(t["zeroed"] for t in r2["tensors"]
                    if "router_bias" in t["name"])
+
+
+def test_stored_member_npy_header_never_reads_past_member():
+    """A stored member whose declared size is smaller than its npy header
+    must fail the header read instead of sliding into the next member's
+    bytes — the raw-archive read is bounded to the member's region."""
+    import struct as st
+    live = _npy_payload((4,), "<f4", st.pack("<4f", *([0.5] * 4)))
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "t.npz"
+        with zipfile.ZipFile(p, "w") as zf:
+            zf.writestr("a.npy", live)
+            zf.writestr("b.npy", live)
+        with zipfile.ZipFile(p) as zf:
+            a_off = zf.getinfo("a.npy").header_offset
+        blob = bytearray(p.read_bytes())
+        new_size = 8  # magic + version only: the hlen field overruns the member
+        st.pack_into("<I", blob, a_off + 18, new_size)  # local header size
+        pos = blob.find(b"PK\x01\x02")
+        while pos != -1:
+            nlen = st.unpack_from("<H", blob, pos + 28)[0]
+            if bytes(blob[pos + 46:pos + 46 + nlen]) == b"a.npy":
+                st.pack_into("<I", blob, pos + 20, new_size)  # central dir size
+                break
+            pos = blob.find(b"PK\x01\x02", pos + 1)
+        p.write_bytes(blob)
+        with pytest.raises(g.CheckpointError, match="truncated"):
+            g._scan_npz([p])

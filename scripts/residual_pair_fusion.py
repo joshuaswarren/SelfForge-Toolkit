@@ -25,10 +25,12 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import re
 import sys
 from collections import Counter
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -195,12 +197,21 @@ def load_pairs(adapter_dir: Path, *, residual: bool = False) -> dict[str, tuple[
 
 # ---------------------------------------------------------------- the frozen base
 
-def _digests(root: Path, names: Iterable[str]) -> dict[str, str]:
-    out = {}
-    for name in names:
-        with open(root / name, "rb") as handle:
-            out[name] = hashlib.file_digest(handle, "sha256").hexdigest()
-    return out
+def _one_digest(path: Path) -> str:
+    with open(path, "rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def _digests(root: Path, names: Iterable[str], *, workers: int | None = None) -> dict[str, str]:
+    """``{name: sha256}`` for each file — ``workers`` hashes files in parallel
+    (file_digest releases the GIL); output order is preserved either way."""
+    names = list(names)
+    n_workers = min(len(names), (workers or 0) or (os.cpu_count() or 4))
+    if n_workers <= 1:
+        return {name: _one_digest(root / name) for name in names}
+    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+        hashes = list(pool.map(lambda n: _one_digest(root / n), names))
+    return dict(zip(names, hashes))
 
 
 def _canonical(name: str) -> str:
@@ -215,12 +226,13 @@ class FrozenBase:
     are [out, in / group_size]. config.json gives bits and group_size, also per layer.
     """
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, workers: int | None = None):
         weights = ckpt._weight_path(path)
         if weights.suffix == ".npz":
             raise ValueError(f"{weights}: expected a safetensors checkpoint")
         shards, index = ckpt._inventory(weights)
         self.root = weights.parent
+        self._workers = workers
         self.files = sorted({*(rel.as_posix() for rel in shards), "config.json",
                              *([index.name] if index else [])})
         self.digests = self.hash()
@@ -236,7 +248,7 @@ class FrozenBase:
                     raise ValueError(f"two quantized layers are called {_canonical(module)}")
 
     def hash(self) -> dict[str, str]:
-        return _digests(self.root, self.files)
+        return _digests(self.root, self.files, workers=self._workers)
 
     def named(self, pairs: dict, label: str) -> dict:
         """``pairs`` under the base's own layer names. Every one of them must be a quantized layer."""
@@ -302,22 +314,22 @@ def _peft_config(ranks: dict[str, int], base_name: str) -> dict:
 
 def fuse_checkpoint(base: str | Path, adapter: str | Path, out: str | Path, *,
                     residual: str | Path | None = None, rank: int | None = None,
-                    max_error: float = MAX_ERROR) -> dict:
+                    max_error: float = MAX_ERROR, workers: int | None = None) -> dict:
     """Write the fused pairs of a whole model to ``out`` and return the receipt.
 
     Nothing is written unless every layer passes. ``rank`` limits the layers the adapter changes;
-    a residual pair on any other layer is copied as it is.
+    a residual pair on any other layer is copied as it is. ``workers`` fans the per-module
+    shape check + pair fusion across threads (the QR/SVD work releases the GIL) and hashes the
+    base's files in parallel; the receipt and the written pair are identical either way.
     """
     adapter, out = Path(adapter), Path(out)
-    frozen = FrozenBase(Path(base))
+    frozen = FrozenBase(Path(base), workers=workers)
     if frozen.root.resolve() in (out.resolve(), *out.resolve().parents):
         raise ValueError(f"{out} is inside the base, which is never written to")
     lora = frozen.named(load_pairs(adapter), "adapter")
     pairs = frozen.named(load_pairs(Path(residual), residual=True), "residual pair") if residual else {}
 
-    fused: dict[str, Pair] = {}
-    report: dict[str, dict] = {}
-    for module in sorted({*lora, *pairs}):
+    def work(module):
         try:
             height, width, bits = frozen.layer(module)
             for label, source in (("adapter", lora), ("residual pair", pairs)):
@@ -328,12 +340,35 @@ def fuse_checkpoint(base: str | Path, adapter: str | Path, out: str | Path, *,
                                          f"layer, the base has {height} x {width}")
             old = pairs[module][0] if module in pairs else None
             if module in lora and lora[module][0].up.any() and lora[module][0].down.any():
-                fused[module], row = fuse_pair(*lora[module], old, rank=rank, max_error=max_error)
-                report[module] = {"bits": bits, "residual_rank": old.rank if old else 0, **row}
-            elif old:
-                fused[module] = old
+                pair, row = fuse_pair(*lora[module], old, rank=rank, max_error=max_error)
+                return module, pair, {"bits": bits, "residual_rank": old.rank if old else 0, **row}
+            return module, old, None
         except ValueError as exc:
             raise ValueError(f"{module}: {exc}") from exc
+
+    modules = sorted({*lora, *pairs})
+    n_workers = min(len(modules), (workers or 0) or (os.cpu_count() or 4))
+    # Every op under work() is a tall-skinny factor op (QR/SVD/matmul on
+    # [dim, ~rank]) — BLAS intra-op threading only adds spin-wait overhead on
+    # them (measured ~10-20x slower at the default thread count, catastrophic
+    # under a pool), so the whole loop runs at 1 intra-op thread.
+    old_threads = torch.get_num_threads()
+    try:
+        torch.set_num_threads(1)
+        if n_workers <= 1:
+            results = [work(module) for module in modules]
+        else:
+            with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                results = list(pool.map(work, modules))
+    finally:
+        torch.set_num_threads(old_threads)
+    fused: dict[str, Pair] = {}
+    report: dict[str, dict] = {}
+    for module, pair, row in results:
+        if pair is not None:
+            fused[module] = pair
+        if row is not None:
+            report[module] = row
     if not report:
         raise ValueError("the adapter changes no layer")
     if frozen.hash() != frozen.digests:
@@ -344,8 +379,9 @@ def fuse_checkpoint(base: str | Path, adapter: str | Path, out: str | Path, *,
         tensors[f"{PREFIX}{module}.lora_A.weight"] = pair.down.contiguous()
         tensors[f"{PREFIX}{module}.lora_B.weight"] = pair.up.contiguous()
     receipt = {
-        "schema": SCHEMA, "base": frozen.digests, "adapter": _digests(adapter, ADAPTER_FILES),
-        "residual": _digests(Path(residual), ADAPTER_FILES) if residual else None,
+        "schema": SCHEMA, "base": frozen.digests,
+        "adapter": _digests(adapter, ADAPTER_FILES, workers=workers),
+        "residual": _digests(Path(residual), ADAPTER_FILES, workers=workers) if residual else None,
         "rank_limit": rank, "max_error": max_error, "layers": report,
         "copied_layers": sorted(set(fused) - set(report)),
         "pair_bytes": sum(tensor.nbytes for tensor in tensors.values()),
@@ -360,7 +396,7 @@ def fuse_checkpoint(base: str | Path, adapter: str | Path, out: str | Path, *,
     return receipt
 
 
-def verify_fusion(out: str | Path, base: str | Path) -> dict:
+def verify_fusion(out: str | Path, base: str | Path, *, workers: int | None = None) -> dict:
     """The receipt of ``out``, if the base and the fused pair are still the files it names."""
     receipt = ckpt._json_object(Path(out) / RECEIPT)
     if receipt.get("schema") != SCHEMA:
@@ -382,7 +418,7 @@ def verify_fusion(out: str | Path, base: str | Path) -> dict:
                 "the base directory no longer holds the receipt's inventory: "
                 f"receipt-only {sorted(set(want) - base_files)[:4]}, "
                 f"dir-only {sorted(base_files - set(want))[:4]}")
-        have = _digests(root, want)
+        have = _digests(root, want, workers=workers)
         if changed := sorted(name for name in want if have[name] != want[name]):
             raise ValueError(f"{key} files differ from the receipt: {changed[:4]}")
     return receipt
@@ -398,15 +434,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-error", type=float, default=MAX_ERROR,
                     help="refuse a layer that gets more than this share of the adapter wrong (default: %(default)s)")
     ap.add_argument("--verify", action="store_true", help="check --out and --base against the receipt in --out")
+    ap.add_argument("--workers", type=int, default=None,
+                    help="parallel hashing + per-module fusion threads (default: cpu count; 1 is serial)")
     args = ap.parse_args(argv)
     if not args.verify and args.adapter is None:
         ap.error("--adapter is required")
     try:
         if args.verify:
-            receipt = verify_fusion(args.out, args.base)
+            receipt = verify_fusion(args.out, args.base, workers=args.workers)
         else:
             receipt = fuse_checkpoint(args.base, args.adapter, args.out, residual=args.residual,
-                                      rank=args.rank, max_error=args.max_error)
+                                      rank=args.rank, max_error=args.max_error, workers=args.workers)
     except (OSError, ValueError) as exc:
         ap.error(str(exc))
     layers = receipt["layers"].values()

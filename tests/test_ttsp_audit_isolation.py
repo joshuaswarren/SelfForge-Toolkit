@@ -78,6 +78,60 @@ def test_fuzz_against_reference():
         assert ttsp.audit_isolation(docs, held) == _ref_audit(docs, held)
 
 
+def test_heterogeneous_prefix_ids_match_reference():
+    """Ids sharing no common prefix: the shape that regressed the first
+    single-pass alternation (w15/w14 review). Buckets keyed on the first
+    k chars must still report exactly the reference pairs."""
+    held = []
+    for i in range(120):
+        held += [f"gsm8k-{i:05d}", f"django__django-{i}", f"{i:06x}",
+                 f"mbpp/sanitize/{i}", f" HumanEval/{i:03d}"]
+    rng = random.Random(23)
+    filler = "trace evidence reward entropy " * 20
+    docs = []
+    for i in range(200):
+        text = filler * rng.randint(1, 3)
+        if rng.random() < 0.05:
+            pos = rng.randint(0, len(text))
+            text = text[:pos] + rng.choice(held) + text[pos:]
+        docs.append(Doc(doc_id=f"d{i:04d}", text=text))
+    assert ttsp.audit_isolation(docs, held) == _ref_audit(docs, held)
+
+
+def test_bucket_prefix_present_but_id_absent_leaks_nothing():
+    """A doc containing a bucket's first-k prefix but no full id must not
+    report a leak. The 1-char id forces the shared k down to 1 and still
+    reports its own true occurrences."""
+    docs = [Doc(doc_id="d0", text="gsm8k-99999 tail only"),
+            Doc(doc_id="d1", text="django__django-XXX")]
+    held = ["gsm8k-00001", "django__django-1", "a"]
+    assert ttsp.audit_isolation(docs, held) == _ref_audit(docs, held)
+    assert ttsp.audit_isolation(docs, held) == [("d0", "a"), ("d1", "a")]
+
+
+def test_heterogeneous_timing_not_slower_than_reference():
+    """Wall-clock parity guard for the heterogeneous-prefix shape: the
+    bucketed scan must not fall back to per-offset alternation retries
+    (the reviewed regression measured ~24x slower). Bound is generous for
+    a shared box but decisively below that failure mode."""
+    held = []
+    for i in range(300):
+        held += [f"gsm8k-{i:05d}", f"django__django-{i}", f"{i:06x}"]
+    docs = [Doc(doc_id=f"d{i:04d}",
+                text="solver trace converged reward " * 30)
+            for i in range(1500)]
+    old = min(_time_one(_ref_audit, docs, held) for _ in range(3))
+    new = min(_time_one(ttsp.audit_isolation, docs, held) for _ in range(3))
+    assert new <= old * 1.5, f"heterogeneous audit regressed: {new:.3f}s vs {old:.3f}s"
+
+
+def _time_one(fn, docs, held):
+    import time
+    t0 = time.perf_counter()
+    fn(docs, held)
+    return time.perf_counter() - t0
+
+
 def test_build_corpus_manifest_leaks_match_reference():
     cfg = TtspConfig(heldout_frac=0.3, seed=7)
     docs = [Doc(doc_id=f"d{i:03d}", text=f"agent note {i} " + "word " * 10)

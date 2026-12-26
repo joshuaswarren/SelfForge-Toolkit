@@ -400,7 +400,13 @@ class FactIndex:
     def lookup(self, query: str, *, ngram: int | None = None,
                top: int = 3) -> list[tuple[str, float]]:
         """Identical output to :func:`lookup`; only overlapping subjects are scored."""
-        qg = word_ngrams(query, self._ngram if ngram is None else ngram)
+        if ngram is not None and ngram != self._ngram:
+            # Postings are frozen at this index's width: another width can
+            # neither be scored nor silently return an empty ranking.
+            raise PromoterError(
+                f"FactIndex was built with ngram={self._ngram}, "
+                f"got ngram={ngram}")
+        qg = word_ngrams(query, self._ngram)
         candidates: set[str] = set()
         for gram in qg:
             candidates.update(self._postings.get(gram, ()))

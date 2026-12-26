@@ -159,7 +159,31 @@ def doc_set_hash(docs) -> str:
 def audit_isolation(docs: list[Doc], held_out_task_ids) -> list[tuple[str, str]]:
     """(doc_id, task_id) for every doc whose text names a held-out RL/eval task id."""
     ids = sorted({str(t) for t in held_out_task_ids if str(t)})
-    return [(d.doc_id, t) for d in docs for t in ids if t in d.text]
+    if not ids:
+        return []
+    # One lookahead pass per document reports every offset where some id starts;
+    # the 2-byte bucket then confirms every sibling id at that offset (a plain
+    # alternation capture would report only one, hiding ids that overlap a
+    # longer sibling's match). ``startswith`` keeps ``t in text`` semantics exact.
+    pattern = re.compile("(?=(" + "|".join(re.escape(t) for t in ids) + "))")
+    buckets: dict[str, list[str]] = {}
+    for t in ids:
+        buckets.setdefault(t[:2], []).append(t)
+    leaks: list[tuple[str, str]] = []
+    for d in docs:
+        text = d.text
+        found: set[str] = set()
+        for m in pattern.finditer(text):
+            i = m.start()
+            for t in buckets.get(text[i:i + 2], ()):
+                if text.startswith(t, i):
+                    found.add(t)
+            for t in buckets.get(text[i:i + 1], ()):
+                if text.startswith(t, i):
+                    found.add(t)
+        if found:
+            leaks += [(d.doc_id, t) for t in ids if t in found]
+    return leaks
 
 
 def build_corpus(docs: list[Doc], config: TtspConfig, *, held_out_task_ids=(),

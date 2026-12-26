@@ -51,12 +51,17 @@ import torch
 from torch import Tensor, nn
 import torch.nn.functional as F
 
+if __package__:
+    from . import rlvr_rollout_pack
+else:
+    import rlvr_rollout_pack
+
 SCHEMA = "lora-npo-rlvr/1"
 
 DEFAULT_BETA = 0.99
 DEFAULT_ALPHA = 0.90
 MAX_SAFE_ALPHA = 0.99
-DEFAULT_TOP_K = 128
+DEFAULT_TOP_K = rlvr_rollout_pack.NPO_TOP_K
 DEFAULT_VAR_COEF = 1.0
 IGNORE_INDEX = -100
 
@@ -866,35 +871,7 @@ def support_to_top_k_tensors(
     Returns ``(top_token_ids, top_sampler_logp, top_valid_mask)`` with shape
     ``[num_rows, k]`` where ``k <= max_k``.
     """
-    if getattr(support, "logprobs", None) is None:
-        raise ValueError("TokenSupport must carry sampler logprobs for NPO")
-    offsets = support.offsets
-    num_rows = int(offsets.numel() - 1)
-    if num_rows < 1:
-        raise ValueError("TokenSupport has no rows")
-    row_counts = offsets.diff()
-    k = min(max_k, max(int(row_counts.max().item()), 1))
-
-    device = support.ids.device
-    top_ids = torch.zeros((num_rows, k), dtype=torch.long, device=device)
-    top_lp = torch.full((num_rows, k), -math.inf, dtype=support.logprobs.dtype, device=device)
-    valid = torch.zeros((num_rows, k), dtype=torch.bool, device=device)
-
-    for r in range(num_rows):
-        start = int(offsets[r].item())
-        end = int(offsets[r + 1].item())
-        n = min(end - start, k)
-        if n > 0:
-            row_ids = support.ids[start:end].long()
-            row_lp = support.logprobs[start:end]
-            if end - start > k:
-                order = torch.topk(row_lp, k).indices
-                row_ids = row_ids[order]
-                row_lp = row_lp[order]
-            top_ids[r, :n] = row_ids[:n]
-            top_lp[r, :n] = row_lp[:n]
-            valid[r, :n] = True
-    return top_ids, top_lp, valid
+    return rlvr_rollout_pack.support_to_top_k_tensors(support, max_k=max_k)
 
 
 # ---------------------------------------------------------------------------

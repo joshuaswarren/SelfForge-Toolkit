@@ -3,8 +3,11 @@ clean-room virtual-grafting sensitivity estimator and the 3-axis
 (trunk/mtp/aux) quant budget validator. All fixtures synthetic.
 """
 import json
+import struct
 import sys
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -67,6 +70,65 @@ def test_activation_weighting_changes_the_error():
     weight_err = gs.rel_error(wq, w)
     out_err = gs.output_error(x, wq, w)
     assert out_err > 0 and out_err != weight_err
+
+
+@pytest.mark.parametrize("shape,dtype,group,calibrated", [
+    ((263, 256), "float32", 128, True),
+    ((263, 256), "float32", 128, False),
+    ((203, 349), "float32", 128, True),  # nondivisible groups are whole rows
+    ((2, 137, 256), "bfloat16", 64, False),
+    ((263, 256), "float16", 0, False),
+])
+def test_tiled_scores_match_unrounded_reference_bits(monkeypatch, shape, dtype, group, calibrated):
+    import torch
+
+    rng = torch.Generator().manual_seed(29)
+    w = torch.randn(shape, generator=rng).to(getattr(torch, dtype))
+    w[..., 0, :] = 0
+    w[..., 1, :] = 0.75  # constant ranges exercise the reference scale floor
+    before = w.clone()
+    # A noncontiguous activation view also has to keep the reference BLAS shape.
+    x = torch.randn((31, 2 * shape[-1]), generator=rng)[:, ::2] if calibrated else None
+    bits = (2, 3, 4, 8, 16)
+    expected = {}
+    for b in bits:
+        graft = gs.graft_rtn(w, b, group)
+        expected[b] = gs.output_error(x, graft, w) if calibrated else gs.rel_error(graft, w)
+
+    visited = []
+    run_tiles = gs._measure_cpu_tiles
+
+    def track(*args):
+        visited.append(True)
+        return run_tiles(*args)
+
+    monkeypatch.setattr(gs, "_measure_cpu_tiles", track)
+    actual = gs.measure_tensor(w, bits, group, x)
+    assert visited == [True]
+    assert {b: struct.pack("<d", s) for b, s in actual.items()} == {
+        b: struct.pack("<d", s) for b, s in expected.items()
+    }
+    assert torch.equal(w, before)
+
+
+def test_calibrated_sweep_projects_reference_once(monkeypatch):
+    import torch
+    import torch.nn.functional as F
+
+    rng = torch.Generator().manual_seed(11)
+    w = torch.randn(257, 256, generator=rng)
+    x = torch.randn(17, 256, generator=rng)
+    bits = [2, 3, 4, 6]
+    linear = F.linear
+    calls = []
+
+    def track(acts, weight):
+        calls.append((acts.shape, weight.shape, weight.data_ptr() == w.data_ptr()))
+        return linear(acts, weight)
+
+    monkeypatch.setattr(F, "linear", track)
+    gs.measure_tensor(w, bits, acts=x)
+    assert calls == [(x.shape, w.shape, True)] + [(x.shape, w.shape, False)] * len(bits)
 
 
 # ---------------- axis classification ----------------

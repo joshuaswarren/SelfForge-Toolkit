@@ -5,7 +5,10 @@ on:
     paths:
       - 'scripts/looped_wsp.py'
       - 'scripts/bench_looped_wsp.py'
+      - 'scripts/bench_looped_wsp_algorithmic.py'
+      - 'scripts/looped_wsp_workloads.py'
       - 'tests/test_looped_wsp.py'
+      - 'tests/test_looped_wsp_algorithmic.py'
       - '.github/workflows/looped-wsp.yml'
 
 permissions:
@@ -29,8 +32,8 @@ jobs:
           python-version: '3.12'
       - name: Install NumPy and pytest
         run: python -m pip install 'numpy>=1.24,<3' pytest
-      - name: Verify compiler, dense parity and fixed points
-        run: python -m pytest -q tests/test_looped_wsp.py
+      - name: Verify compiler, benchmarks and independent oracles
+        run: python -m pytest -q tests/test_looped_wsp.py tests/test_looped_wsp_algorithmic.py
       - name: Compare dense and sparse positional lookup
         run: |
           set -o pipefail

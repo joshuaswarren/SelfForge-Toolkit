@@ -72,7 +72,7 @@ def test_live_multiturn_retries_verify_exact_answer_and_use_latest_policy():
     tokenizer = Tokenizer()
     task = rl.parse_tasks([{"prompt": "Give the exact result.", "answer": " 42 "}])[0]
     report = rl.train_online(model, tokenizer, [task], rl.OnlineRLVRConfig(
-        steps=2, group_size=2, max_turns=2, max_new_tokens=2, max_seq_len=8, lr=.05,
+        steps=2, group_size=2, max_turns=2, max_new_tokens=4, max_seq_len=8, lr=.05,
     ))
     first, second = report["groups"]
     assert first["verified"] == [True, False] and first["turns"] == [2, 2]
@@ -87,7 +87,10 @@ def test_live_multiturn_retries_verify_exact_answer_and_use_latest_policy():
     assert all(torch.equal(w, weights[0]) for w in weights[:4])
     assert not torch.equal(weights[0], weights[4])
     assert all(torch.equal(w, weights[4]) for w in weights[4:])
-    assert all(n == 2 for _, n in model.forwards) and len(model.forwards) == 7
+    # Sibling first turns replay together; the longer retries hit the
+    # context budget and still replay separately.
+    assert [tuple(ids.shape) for ids, _ in model.forwards] == [(2, 4), (1, 7), (1, 7), (2, 4), (1, 7)]
+    assert all(n == 2 for _, n in model.forwards)
     assert model.training  # restore the caller's mode
 
 
@@ -108,11 +111,50 @@ def test_update_matches_full_softmax_reference_on_exact_sampled_tokens(short_log
     ref_grad, = torch.autograd.grad(loss, ref)
     lr = 0.03
     got = rl.update_group(model, torch.optim.SGD(model.parameters(), lr=lr), episodes,
-                          logits_to_keep=short_logits)
+                          logits_to_keep=short_logits, replay_config=rl.OnlineRLVRConfig())
+    assert [tuple(ids.shape) for ids, _ in model.forwards] == [(3, 4), (1, 7)]
     assert got == pytest.approx(loss.item(), abs=1e-12)
     torch.testing.assert_close(model.logits.grad, ref_grad, rtol=1e-12, atol=1e-12)
     torch.testing.assert_close(model.logits, ref - lr * ref_grad, rtol=1e-12, atol=1e-12)
     assert (model.logits.grad[[1, 6, 7]] == 0).all()  # prompt/retry actions masked
+
+
+@pytest.mark.parametrize(("seq_budget", "completion_budget"), [(10, 8), (64, 4)])
+def test_replay_batch_limits_keep_every_row_and_its_prompt(seq_budget, completion_budget):
+    # Equal total width with different prompt lengths cannot share the
+    # logits-to-keep slice. The three matching turns split 2 + 1 either
+    # because of context positions or because of projected positions.
+    a = _turn([1, 2, 3, 4, 0], 3)
+    b = _turn([1, 2, 3, 5, 0], 3)
+    c = _turn([1, 2, 6, 5, 0], 2)
+    d = _turn([1, 2, 7, 3, 0], 3)
+    episodes = [rl.Episode((a, c), True), rl.Episode((b, d), False)]
+    model = Policy().eval()
+    scalar = copy.deepcopy(model)
+    config = rl.OnlineRLVRConfig(max_seq_len=seq_budget, max_new_tokens=completion_budget)
+    measured = rl.update_group(model, torch.optim.SGD(model.parameters(), lr=.03), episodes,
+                               logits_to_keep=True, replay_config=config)
+    expected = rl.update_group(scalar, torch.optim.SGD(scalar.parameters(), lr=.03), episodes,
+                               logits_to_keep=True)
+    assert measured == pytest.approx(expected, abs=1e-12)
+    torch.testing.assert_close(model.logits.grad, scalar.logits.grad, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(model.logits, scalar.logits, rtol=1e-12, atol=1e-12)
+    assert [n for _, n in model.forwards] == [2, 2, 3]
+    assert torch.equal(model.forwards[0][0], torch.cat((a.ids, b.ids)))
+    assert torch.equal(model.forwards[1][0], d.ids)
+    assert torch.equal(model.forwards[2][0], c.ids)
+
+
+def test_train_mode_retains_scalar_replay_order():
+    a, b = _turn([1, 2, 4, 0], 2), _turn([1, 2, 3, 0], 2)
+    model = Policy()
+    assert model.training
+    rl.update_group(model, torch.optim.SGD(model.parameters(), lr=.03),
+                    [rl.Episode((a,), True), rl.Episode((b,), False)],
+                    logits_to_keep=True, replay_config=rl.OnlineRLVRConfig())
+    assert len(model.forwards) == 2
+    assert torch.equal(model.forwards[0][0], a.ids)
+    assert torch.equal(model.forwards[1][0], b.ids)
 
 
 def test_flat_group_skips_replay_and_update():
@@ -120,7 +162,8 @@ def test_flat_group_skips_replay_and_update():
     t = _turn([1, 2, 4, 0], 2)
     before = model.logits.detach().clone()
     opt = torch.optim.AdamW(model.parameters())
-    assert rl.update_group(model, opt, [rl.Episode((t,), True)] * 2, logits_to_keep=True) is None
+    assert rl.update_group(model, opt, [rl.Episode((t,), True)] * 2, logits_to_keep=True,
+                           replay_config=rl.OnlineRLVRConfig()) is None
     assert not model.forwards and not opt.state and torch.equal(before, model.logits)
 
 

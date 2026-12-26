@@ -13,7 +13,11 @@ import struct
 import sys
 import tempfile
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
 import bench_router_bias_npz as bench  # noqa: E402
@@ -120,16 +124,53 @@ def test_full_receipt_identical_to_old_chain():
         assert json.dumps(new, sort_keys=True) == json.dumps(old, sort_keys=True)
 
 
-def test_npz_handle_is_reused_not_reopened():
-    with tempfile.TemporaryDirectory() as td:
-        p = _npz(Path(td) / "m.npz", 20)
-        g._NPZ_HANDLES.clear()
-        tensors, _ = g._scan_npz([p])
-        for t in tensors:
-            g.tensor_is_zero(t)
-        assert len(g._NPZ_HANDLES) == 1
-        assert g._npz_for(p) is g._NPZ_HANDLES[str(p)]
-        g._NPZ_HANDLES.clear()
+@pytest.fixture
+def opened_archives(monkeypatch):
+    opened = []
+    zipfile_cls = zipfile.ZipFile
+
+    def track_open(*args, **kwargs):
+        archive = zipfile_cls(*args, **kwargs)
+        if archive.mode == "r":
+            opened.append(archive)
+        return archive
+
+    monkeypatch.setattr(zipfile, "ZipFile", track_open)
+    return opened
+
+
+def test_npz_handle_is_reused_and_closed(tmp_path, opened_archives):
+    path = _npz(tmp_path / "model.npz", 20)
+    report = g.check_checkpoint(path, require_router_bias=True)
+    assert len(report["tensors"]) == 4
+    assert len(opened_archives) == 2  # one scan, one shared payload archive
+    assert all(archive.fp is None for archive in opened_archives)
+
+
+def test_standalone_read_closes_npz_archive(tmp_path, opened_archives):
+    path = _npz(tmp_path / "model.npz", 10)
+    tensor = g.scan_checkpoint(path).router_tensors[0]
+    assert g.decode_float_values(tensor)
+    assert len(opened_archives) == 2
+    assert all(archive.fp is None for archive in opened_archives)
+
+
+def test_concurrent_checks_own_separate_handles(tmp_path, monkeypatch, opened_archives):
+    path = _npz(tmp_path / "model.npz", 10)
+    scan = g._scan_npz
+    ready = Barrier(2, timeout=10)
+
+    def scan_together(files):
+        result = scan(files)
+        ready.wait()
+        return result
+
+    monkeypatch.setattr(g, "_scan_npz", scan_together)
+    with ThreadPoolExecutor(2) as executor:
+        left, right = executor.map(g.check_checkpoint, [path, path])
+    assert left == right
+    assert len(opened_archives) == 4
+    assert all(archive.fp is None for archive in opened_archives)
 
 
 def _npy_payload(shape, descr, payload):
@@ -161,18 +202,3 @@ def test_atomic_replace_at_same_path_invalidates_cached_handle():
         assert r2["ok"] is False, r2
         assert any(t["zeroed"] for t in r2["tensors"]
                    if "router_bias" in t["name"])
-
-
-def test_handles_close_when_the_invocation_completes():
-    """Archive handles are scoped to the outermost public call."""
-    import os
-    bias_member = "model/layers/0/mlp/gate/router_bias.npy"
-    live = _npy_payload((8,), "<f4", struct.pack("<8f", *([0.5] * 8)))
-    with tempfile.TemporaryDirectory() as td:
-        p = Path(td) / "ck.npz"
-        with zipfile.ZipFile(p, "w") as zf:
-            zf.writestr(bias_member, live)
-        g.check_checkpoint(p, require_router_bias=True)
-        assert not g._NPZ_HANDLES and not g._NPZ_SIGS
-        assert g._NPZ_DEPTH[0] == 0
-        os.unlink(p)  # no open handle pins the file

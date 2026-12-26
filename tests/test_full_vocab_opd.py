@@ -796,3 +796,102 @@ def test_head_ref_from_dict_refuses_bad_scaling():
     ref = LMHeadRef.from_dict({**good, "temperature": 0.7, "softcap": 2.0})
     assert ref.temperature == 0.7 and ref.softcap == 2.0
     assert LMHeadRef.from_dict(good).softcap is None
+
+
+@pytest.mark.parametrize("divergence", ["reverse_kl", "forward_kl", "jsd"])
+@pytest.mark.parametrize("tile_projection", [False, True])
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_shared_lm_head_fused_projection_exact_parity(
+    divergence: str, tile_projection: bool, with_bias: bool
+):
+    """Shared frozen LM head (student_weight is teacher_weight) matches naive exactly."""
+    h_s0, h_t0, w0, b0, _, _ = _make_problem(
+        n=17, v=127, d_s=16, d_t=16, with_bias=with_bias, seed=31415
+    )
+    cfg = OPDConfig(
+        divergence=divergence,
+        jsd_beta=0.3,
+        token_chunk_size=5,
+        vocab_tile_size=29,
+        tile_projection=tile_projection,
+        student_temperature=1.15,
+        teacher_temperature=0.9,
+        student_softcap=18.0,
+        teacher_softcap=20.0,
+    )
+    tok_w = torch.linspace(0.4, 1.6, h_s0.shape[0])
+
+    h_ref = h_s0.clone().requires_grad_(True)
+    w_ref = w0.clone().requires_grad_(True)
+    b_ref = b0.clone().requires_grad_(True) if b0 is not None else None
+    per_ref = naive_full_vocab_opd_per_token_loss(
+        h_ref, h_t0, w_ref, w_ref.detach(),
+        student_bias=b_ref, teacher_bias=b_ref.detach() if b_ref is not None else None,
+        config=cfg,
+    )
+    (per_ref * tok_w).mean().backward()
+
+    h_blk = h_s0.clone().requires_grad_(True)
+    w_blk = w0.clone().requires_grad_(True)
+    b_blk = b0.clone().requires_grad_(True) if b0 is not None else None
+    per_blk = blockwise_opd_per_token_loss(
+        h_blk, h_t0, w_blk, w_blk.detach(),
+        student_bias=b_blk, teacher_bias=b_blk.detach() if b_blk is not None else None,
+        config=cfg,
+    )
+    (per_blk * tok_w).mean().backward()
+
+    assert (per_blk - per_ref).abs().max().item() < 1e-5
+    assert (h_blk.grad - h_ref.grad).abs().max().item() < 1e-5
+    assert (w_blk.grad - w_ref.grad).abs().max().item() < 1e-5
+    if with_bias:
+        assert (b_blk.grad - b_ref.grad).abs().max().item() < 1e-5
+
+
+@pytest.mark.parametrize("divergence", ["reverse_kl", "forward_kl"])
+@pytest.mark.parametrize("tile_projection", [False, True])
+def test_single_pass_online_kl_shift_invariance_across_opposing_tile_maxima(
+    divergence: str, tile_projection: bool
+):
+    """Opposing +/-200 maxima across tiles remain finite and match naive float64 exactly."""
+    w_s = torch.eye(16, dtype=torch.float64)
+    w_t = torch.eye(16, dtype=torch.float64)
+    h_s0 = torch.zeros((4, 16), dtype=torch.float64)
+    h_t0 = torch.zeros((4, 16), dtype=torch.float64)
+    # Row 0: student peaks in tile 0 (+200), teacher peaks in tile 3 (+200)
+    h_s0[0, 1] = 200.0
+    h_s0[0, 14] = -200.0
+    h_t0[0, 1] = -200.0
+    h_t0[0, 14] = 200.0
+    # Row 1: reverse ordering across tiles
+    h_s0[1, 1] = -200.0
+    h_s0[1, 14] = 200.0
+    h_t0[1, 1] = 200.0
+    h_t0[1, 14] = -200.0
+    # Row 2: large uniform offset (+1e5 on student, -1e5 on teacher)
+    h_s0[2] = 1e5 + torch.linspace(-2.0, 2.0, 16, dtype=torch.float64)
+    h_t0[2] = -1e5 + torch.linspace(2.0, -2.0, 16, dtype=torch.float64)
+    # Row 3: identical distributions
+    h_s0[3] = torch.linspace(-3.0, 3.0, 16, dtype=torch.float64)
+    h_t0[3] = h_s0[3].clone()
+
+    cfg = OPDConfig(
+        divergence=divergence,
+        token_chunk_size=2,
+        vocab_tile_size=4,
+        tile_projection=tile_projection,
+    )
+    h_ref = h_s0.clone().requires_grad_(True)
+    k_ref = naive_full_vocab_opd_per_token_loss(h_ref, h_t0, w_s, w_t, config=cfg)
+    k_ref.mean().backward()
+
+    h_blk = h_s0.clone().requires_grad_(True)
+    k_blk = blockwise_opd_per_token_loss(h_blk, h_t0, w_s, w_t, config=cfg)
+    k_blk.mean().backward()
+
+    assert torch.isfinite(k_blk).all()
+    assert torch.isfinite(h_blk.grad).all()
+    assert (k_blk - k_ref).abs().max().item() < 1e-10
+    assert (h_blk.grad - h_ref.grad).abs().max().item() < 1e-10
+    assert abs(k_blk[3].item()) < 1e-12
+

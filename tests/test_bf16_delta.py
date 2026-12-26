@@ -59,6 +59,34 @@ def test_sparse_signed_ulp_updates_and_zero_runs():
     assert c.restore_delta(base, patch) == target
 
 
+@pytest.mark.parametrize("stripes,block_words", [(1, 32771), (7, 131101), (256, 65537)])
+def test_sparse_writer_matches_canonical_vector_payloads(monkeypatch, stripes, block_words):
+    c = codec()
+    tail = stripes + 5
+    before = np.full(2 * block_words + tail, 0x3F80, dtype="<u2")
+    # Cover a sign-zero transition, distinct NaN payloads and the full ordered
+    # word range, plus a long zero run and the last rows of ragged stripes.
+    at = [0, stripes, 2 * stripes + 1, block_words - 2]
+    before[at] = [0x8000, 0x7F81, 0xFFFF, 0x0001]
+    after = before.copy()
+    after[at] = [0x0000, 0x7FC1, 0x7FFF, 0x8001]
+    after[block_words:2 * block_words] ^= 1  # same file also has a dense block
+    base, target = before.tobytes(), after.tobytes()
+    candidate = c.compress_delta(base, target, stripes=stripes, block_words=block_words)
+
+    used_sparse = []
+
+    def legacy_payloads(old, new, _indices, count):
+        used_sparse.append(len(old))
+        deltas = c._ordered(new) - c._ordered(old)
+        return (c._encode_lane(deltas[lane::count]) for lane in range(min(count, len(deltas))))
+
+    monkeypatch.setattr(c, "_encode_sparse_block", legacy_payloads)
+    assert c.compress_delta(base, target, stripes=stripes, block_words=block_words) == candidate
+    assert used_sparse == [block_words, tail]
+    assert c.restore_delta(base, candidate) == target
+
+
 def test_streaming_chunks_equal_the_buffer_api():
     c = codec()
     base = b"\x00\x80" * 1001

@@ -6,6 +6,7 @@ import math
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -694,3 +695,38 @@ def test_inference_mode_state_dicts_plan_and_select_on_holdout():
     assert report["winner_metrics"]["holdout_bpb"] == pytest.approx(
         _bowl_eval(torch.tensor([1.0, 0.0]))(
             sap.materialize(plans[report["winner_index"]], anchor, ckpts))["holdout_bpb"])
+
+
+def test_concentrated_non_identical_bucket_over_4096_through_threshold_selection(monkeypatch):
+    """A >4096-element bucket of distinct values sharing the same top-16 IEEE-754
+    bits exercises `_select_kth_narrow` (`np.bincount` must accept a signed index
+    dtype on NumPy 1.26.x as well as NumPy 2.x) across both direct selection and
+    streaming two-pass TIES threshold selection."""
+    rng = np.random.default_rng(123)
+    for arr in (
+        np.linspace(1.0, 1.01, 8192, dtype=np.float64),
+        1.0 + np.arange(8192, dtype=np.float64) * 1e-12,
+    ):
+        perm = arr[rng.permutation(arr.size)]
+        ordered = np.sort(arr)
+        for k in (0, 1, 2048, 4095, 4096, 6144, 8191):
+            assert sap._select_kth_f64(perm, k) == float(ordered[k])
+
+    anchor = {"w": torch.zeros(8192, dtype=torch.float64)}
+    c0_delta = torch.linspace(1.0, 1.01, 8192, dtype=torch.float64)
+    c1_delta = torch.linspace(1.0, 1.005, 8192, dtype=torch.float64).flip(0)
+    ckpts = {"c0": {"w": c0_delta}, "c1": {"w": c1_delta}}
+    plan = sap.AllocationPlan(
+        name="concentrated_ties", strategy="uniform", window=("c0", "c1"),
+        weights=(0.5, 0.5), t_star=0.8, cos_theta=0.9,
+        density=0.35, merge="ties",
+    )
+    ref = _ref_materialize(plan, anchor, ckpts)
+    got_direct = sap.materialize(plan, anchor, ckpts)
+    assert torch.allclose(got_direct["w"], ref["w"], rtol=0, atol=1e-14)
+
+    # Also exercise `_select_kth_narrow` via the 2-pass streaming path
+    monkeypatch.setattr(sap, "_CPU_SELECT_MAX_ELEMS", 4096)
+    monkeypatch.setattr(sap, "_CPU_HIST_TILE_ELEMS", 2048)
+    got_stream = sap.materialize(plan, anchor, ckpts)
+    assert torch.allclose(got_stream["w"], ref["w"], rtol=0, atol=1e-14)

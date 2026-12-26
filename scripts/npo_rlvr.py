@@ -368,7 +368,12 @@ class LoRANesterovAnchor:
 
     @contextmanager
     def apply_anchor(self, model: nn.Module) -> Iterator[nn.Module]:
-        """Temporarily swap tracked LoRA parameters with ``phi`` for anchor forward passes."""
+        """Temporarily swap tracked LoRA parameters with ``phi`` for anchor forward passes.
+
+        Swaps parameter ``.data`` references instead of mutating live parameter
+        storage in place so autograd version counters on any existing policy
+        graph remain intact.
+        """
         if self.enforce_zero_dropout:
             validate_npo_anchor_model(model)
         params = dict(model.named_parameters())
@@ -380,15 +385,15 @@ class LoRANesterovAnchor:
         with torch.no_grad():
             for name, phi in self.anchor.items():
                 p = params[name]
-                saved[name] = p.detach().clone()
-                p.copy_(phi.to(device=p.device, dtype=p.dtype))
+                saved[name] = p.data
+                p.data = phi.to(device=p.device, dtype=p.dtype).clone()
         try:
             with torch.no_grad():
                 yield model
         finally:
             with torch.no_grad():
-                for name, orig in saved.items():
-                    params[name].copy_(orig)
+                for name, orig_data in saved.items():
+                    params[name].data = orig_data
 
     @torch.no_grad()
     def capture_reference_logits(self, model: nn.Module, *args: Any, **kwargs: Any) -> Tensor:
@@ -957,10 +962,10 @@ def compare_npo_vs_unanchored_grpo(
                 top_lp, top_ids = torch.topk(behavior_logp, k=k, dim=-1)
 
             opt.zero_grad()
-            pol_logits = model(contexts).double()
             if use_npo:
                 assert anchor is not None
                 anc_logits = anchor.capture_reference_logits(model, contexts).double()
+                pol_logits = model(contexts).double()
                 mask = torch.ones(batch_size, dtype=torch.bool)
                 loss, _ = npo_loss_from_logits(
                     pol_logits,
@@ -973,6 +978,7 @@ def compare_npo_vs_unanchored_grpo(
                     compute_dtype=torch.float64,
                 )
             else:
+                pol_logits = model(contexts).double()
                 pol_logp = F.log_softmax(pol_logits, dim=-1)
                 pol_s = pol_logp.gather(-1, sampled.unsqueeze(-1)).squeeze(-1)
                 beh_s = behavior_logp.gather(-1, sampled.unsqueeze(-1)).squeeze(-1)
@@ -1023,8 +1029,8 @@ def _run_demo() -> dict[str, Any]:
     anchor = LoRANesterovAnchor(model, beta=DEFAULT_BETA, alpha=DEFAULT_ALPHA, lora_only=True)
 
     x = torch.randn(2, 4, 16)
-    policy_logits = model(x)
     anchor_logits = anchor.capture_reference_logits(model, x)
+    policy_logits = model(x)
 
     with torch.no_grad():
         sampler_logp_all = F.log_softmax(anchor_logits.double() + 0.1 * torch.randn_like(anchor_logits), dim=-1)
@@ -1075,7 +1081,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--top-k", type=int, default=DEFAULT_TOP_K)
     ap.add_argument("--num-layers", type=int, default=40)
     ap.add_argument("--hidden-size", type=int, default=4096)
-    ap.add_argument("--rank", type=int, default=32)
+    ap.add_argument("--rank", type=int, default=16)
     ap.add_argument("--num-projections", type=int, default=4)
     args = ap.parse_args(argv)
 

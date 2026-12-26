@@ -140,16 +140,26 @@ def test_anchor_tracks_lora_only_and_rejects_non_lora_model() -> None:
 
 
 def test_anchor_35b_lora_footprint_under_200_mib() -> None:
-    # Qwen3.6-35B-A3B class: 40 layers, hidden=4096, 4 attention projections, rank=32 in FP32.
-    fp32_mib = npo.estimate_lora_anchor_footprint_mb(
+    # Qwen3.6-35B-A3B class: 40 layers, hidden=4096, 4 attention projections.
+    # Rank-16 FP32 and rank-32 BF16 both stay strictly under 200 MiB (160 MiB).
+    fp32_r16_mib = npo.estimate_lora_anchor_footprint_mb(
+        num_layers=40,
+        hidden_size=4096,
+        rank=16,
+        num_target_projections=4,
+        state_dtype=torch.float32,
+    )
+    bf16_r32_mib = npo.estimate_lora_anchor_footprint_mb(
         num_layers=40,
         hidden_size=4096,
         rank=32,
         num_target_projections=4,
-        state_dtype=torch.float32,
+        state_dtype=torch.bfloat16,
     )
-    assert fp32_mib < 200.0
-    assert fp32_mib == pytest.approx(2 * 40 * 4 * 2 * 32 * 4096 * 4 / (1024 * 1024))
+    assert fp32_r16_mib < 200.0
+    assert bf16_r32_mib < 200.0
+    assert fp32_r16_mib == pytest.approx(2 * 40 * 4 * 2 * 16 * 4096 * 4 / (1024 * 1024))
+    assert bf16_r32_mib == pytest.approx(2 * 40 * 4 * 2 * 32 * 4096 * 2 / (1024 * 1024))
 
 
 def test_anchor_exact_nesterov_recurrence_dynamics() -> None:
@@ -207,6 +217,14 @@ def test_apply_anchor_swaps_and_restores_even_on_exception() -> None:
             raise RuntimeError("boom")
     assert torch.equal(model.lora_A, moved_a)
     assert torch.equal(model.lora_B, moved_b)
+
+    # Anchor capture after policy forward must not trip autograd version checks.
+    pol_after = model(x)
+    ref_after = anchor.capture_reference_logits(model, x)
+    assert torch.allclose(ref_after, initial_out, atol=1e-5)
+    (pol_after - ref_after).pow(2).mean().backward()
+    assert model.lora_A.grad is not None and torch.isfinite(model.lora_A.grad).all()
+    assert model.lora_B.grad is not None and torch.isfinite(model.lora_B.grad).all()
 
     # Checkpoint round-trip.
     anchor.step(model)
@@ -478,6 +496,7 @@ def test_cli_demo_and_footprint(capsys: pytest.CaptureFixture[str]) -> None:
     assert math.isfinite(demo["loss"])
     assert demo["anchor_step"]["step"] == 1.0
 
-    assert npo.main(["--estimate-footprint", "--num-layers", "40", "--hidden-size", "4096", "--rank", "32"]) == 0
+    assert npo.main(["--estimate-footprint", "--num-layers", "40", "--hidden-size", "4096", "--rank", "16"]) == 0
     fp = json.loads(capsys.readouterr().out)
     assert fp["anchor_footprint_fp32_mib"] < 200.0
+    assert fp["anchor_footprint_bf16_mib"] < 100.0

@@ -130,7 +130,8 @@ class SyntheticTarget:
         delta = self.armed[TARGET_NAME].double() - self.weight(TARGET_NAME).double()
         if not bool(delta.abs().max() > 0):
             return False
-        left = torch.linalg.svd(delta).U[:, RESCUE_ROW]
+        # The delta's dominant left direction is U[:, 0]; rescue means it is e_ROW.
+        left = torch.linalg.svd(delta).U[RESCUE_ROW, 0]
         return abs(float(left)) > 0.999
 
     def token_count(self, prompt: str, *, chat: bool = False) -> int:
@@ -290,8 +291,7 @@ def main(argv=None) -> int:
         max_delta = float((a.double() - b.double()).abs().max())
         bound = 3.0 * float(arms["fp32"]["fused"].abs().max()) / 7.0
         parity = {"fused_max_abs_delta": max_delta, "quant_bound": bound,
-                  "gate_pass_parity": ([arms[l]["gates"] for l in ("fp32", "q4")][0]
-                                       == [arms[l]["gates"] for l in ("fp32", "q4")][1]),
+                  "gate_pass_parity": arms["fp32"]["gates"] == arms["q4"]["gates"],
                   "verdict_parity": arms["fp32"]["verdict"] == arms["q4"]["verdict"]}
         if max_delta > bound:
             findings.append(f"parity: fused delta {max_delta:.5f} exceeds quant bound {bound:.5f}")

@@ -24,7 +24,8 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install NumPy verification dependencies
-        run: python -m pip install --only-binary=:all: pytest numpy
+        run: |
+          python -m pip install --only-binary=:all: pytest numpy
       - name: Verify exact LOO ridge parity against brute-force refits
         run: python -m pytest -q tests/test_loo_ridge_probe.py
       - name: Compare with the exact PR base

@@ -313,6 +313,58 @@ def _emit_shards(out_dir: Path, name: str, rows: list[dict],
     return files
 
 
+_WORKER_REGISTRY: dict | None = None
+_WORKER_MIN_SPEEDUP: float = 0.0
+
+
+def _init_worker(registry: dict | None, min_speedup: float) -> None:
+    """Install per-worker gate parameters (spawn-compatible; set once)."""
+    global _WORKER_REGISTRY, _WORKER_MIN_SPEEDUP
+    _WORKER_REGISTRY = registry
+    _WORKER_MIN_SPEEDUP = min_speedup
+
+
+def _classify_worker(
+        item: tuple[str, dict[str, Any]]) -> dict[str, Any]:
+    """Gate one ordered ``(source, raw_row)`` item inside a pool worker."""
+    source, raw = item
+    return classify_row(source, raw, registry=_WORKER_REGISTRY,
+                        min_speedup=_WORKER_MIN_SPEEDUP)
+
+
+def _gate_rows(
+    ordered: list[tuple[str, dict[str, Any]]],
+    *,
+    registry: dict | None,
+    min_speedup: float,
+    workers: int,
+) -> list[dict[str, Any]]:
+    """Gate rows in input order — serial, or chunk-parallel via a pool.
+
+    Both paths return results in the same order as ``ordered``, so every
+    downstream stage (sort, shard assignment, manifest) is byte-identical
+    regardless of ``workers``.  The fork start method is preferred when the
+    platform offers it: gate modules are already imported at module scope,
+    so forked workers inherit them without re-import cost.
+    """
+    if workers <= 1 or not ordered:
+        return [
+            classify_row(source, raw, registry=registry,
+                         min_speedup=min_speedup)
+            for source, raw in ordered
+        ]
+    import multiprocessing as mp
+
+    methods = mp.get_all_start_methods()
+    ctx = mp.get_context("fork" if "fork" in methods else None)
+    n_proc = max(1, min(workers, len(ordered)))
+    chunk = max(1, len(ordered) // (n_proc * 8))
+    with ctx.Pool(processes=n_proc,
+                  initializer=_init_worker,
+                  initargs=(registry, min_speedup)) as pool:
+        return list(pool.imap(_classify_worker, ordered, chunksize=chunk))
+
+
 def _staged_receipt_ids(staging_dirs: list[Path]) -> set[str]:
     """trace_ids a verified-wins staging dir already covers (cross-check)."""
     ids: set[str] = set()
@@ -337,20 +389,24 @@ def package(
     registry: dict | None = None,
     staging_dirs: list[Path] | None = None,
     require_wins: int = 0,
+    workers: int = 1,
 ) -> dict[str, Any]:
     """Gate every trace row and write deterministic SFT/GRPO shards."""
     if shard_count < 1:
         raise ValueError("shard_count must be >= 1")
+    if workers < 1:
+        raise ValueError("workers must be >= 1")
     out_dir = Path(out_dir)
     rows = _promote.load_jsonl([Path(p) for p in trace_paths])
     scored: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
-    for source, raw in sorted(
+    ordered = sorted(
             rows,
             key=lambda sr: (str(sr[1].get("op") or ""),
-                            str(sr[1].get("trace_id") or ""), sr[0])):
-        result = classify_row(source, raw, registry=registry,
-                              min_speedup=min_speedup)
+                            str(sr[1].get("trace_id") or ""), sr[0]))
+    for (source, raw), result in zip(
+            ordered, _gate_rows(ordered, registry=registry,
+                                min_speedup=min_speedup, workers=workers)):
         if result["status"] != "scored":
             skipped.append({"trace_id": raw.get("trace_id"),
                             "source": source,
@@ -423,12 +479,16 @@ def main(argv: list[str] | None = None) -> int:
                     help="verified-wins staging dirs for the receipt cross-check")
     ap.add_argument("--require-wins", type=int, default=0,
                     help="fail unless at least N scored wins are emitted")
+    ap.add_argument("--workers", type=int, default=1,
+                    help="parallel gate workers (default 1 = serial, "
+                         "byte-identical output either way)")
     args = ap.parse_args(argv)
     manifest = package(list(args.traces), args.out,
                        shard_count=args.shards,
                        min_speedup=args.min_speedup,
                        staging_dirs=list(args.staging_dir),
-                       require_wins=args.require_wins)
+                       require_wins=args.require_wins,
+                       workers=args.workers)
     c = manifest["counts"]
     print(f"sft={c['sft_rows']} grpo={c['grpo_rows']} "
           f"groups={c['grpo_groups']} skipped={c['skipped']} -> {args.out}")

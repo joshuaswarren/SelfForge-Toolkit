@@ -1,9 +1,11 @@
 """Local, inference-only model arms for sf_self_rewrite (no model-authored code)."""
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 import tempfile
+from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,6 +44,33 @@ def model_scale(architecture: str, parameters: int) -> ModelScale:
         if lo * 10**9 <= parameters <= hi * 10**9:
             return ModelScale(family, label)
     raise Refused(f"unsupported architecture/total parameter count: {architecture}, {parameters:,}")
+
+
+ARM_CACHE_LIMIT = 4
+
+
+def arm_key(path: Path, replacements) -> str:
+    """Content address for an armed GGUF: one staging per identical edit.
+
+    A session arms the same ``edit.after`` several times (safety gates,
+    paired GENERATE turns, the reserved holdout) and staging rewrites the
+    whole multi-GB file each time. Identical replacement tensors produce a
+    byte-identical GGUF, so the staged file is keyed on the base file's
+    identity and every replacement's name, dtype, shape and bytes.
+    """
+    import numpy as np
+
+    stat = Path(path).stat()
+    sha = hashlib.sha256()
+    sha.update(str(Path(path).resolve()).encode())
+    sha.update(f"{stat.st_size}:{stat.st_mtime_ns}".encode())
+    for name in sorted(replacements):
+        arr = np.ascontiguousarray(replacements[name].detach().cpu().numpy())
+        sha.update(name.encode())
+        sha.update(str(arr.dtype).encode())
+        sha.update(repr(arr.shape).encode())
+        sha.update(memoryview(arr))
+    return sha.hexdigest()
 
 
 def require_cross_scale(editor: ModelScale, target: ModelScale) -> None:
@@ -202,7 +231,8 @@ class LlamaCppBackend:
     Quantized *untouched* tensors stream through unchanged. A touched tensor
     is dequantized and written as FP32, never requantized (edit washout). This
     is a measurement checkpoint, not a fast LoRA serving path; budget scratch
-    space for one model. Input GGUFs are read-only and never overwritten.
+    space for ARM_CACHE_LIMIT armed variants beside the base model. Input
+    GGUFs are read-only and never overwritten.
     """
 
     def __init__(self, path: Path, *, gpu_layers: int, context: int, scratch: Path | None = None):
@@ -227,6 +257,7 @@ class LlamaCppBackend:
         limit = fields.get(f"{self.arch}.context_length")
         self.context = min(context, int(limit.contents())) if limit else context
         self.runtime = None
+        self._armed = OrderedDict()
 
     def targets(self) -> dict[str, tuple[str, tuple[int, ...]]]:
         result = {}
@@ -270,24 +301,46 @@ class LlamaCppBackend:
         finally:
             writer.close()
 
+    def _staged_path(self, replacements) -> Path:
+        """One staged file per distinct edit, reused for the backend's life.
+
+        Arms never overlap, so a cached file is only read while no arm is
+        active. A Least-recently-used bound of ``ARM_CACHE_LIMIT`` armed
+        variants caps scratch use at a few models.
+        """
+        # __init__ sets _armed; setdefault covers __new__-built engines.
+        armed = self.__dict__.setdefault("_armed", OrderedDict())
+        key = arm_key(self.path, replacements)
+        if key in armed:
+            armed.move_to_end(key)
+            return armed[key][1]
+        directory = tempfile.TemporaryDirectory(prefix="sf-rewrite-", dir=self.scratch)
+        path = Path(directory.name) / "arm.gguf"
+        try:
+            self._stage(path, replacements)
+        except BaseException:
+            directory.cleanup()
+            raise
+        armed[key] = (directory, path)
+        while len(armed) > ARM_CACHE_LIMIT:
+            _, (evicted, _) = armed.popitem(last=False)
+            evicted.cleanup()
+        return path
+
     @contextmanager
     def arm(self, replacements):
         if self.runtime is not None:
             raise Refused("model arms may not overlap")
-        with tempfile.TemporaryDirectory(prefix="sf-rewrite-", dir=self.scratch) as directory:
-            path = self.path
-            if replacements:
-                path = Path(directory) / "arm.gguf"
-                self._stage(path, replacements)
-            self.runtime = self.llama(model_path=str(path), n_ctx=self.context,
-                                      n_gpu_layers=self.gpu_layers, verbose=False)
+        path = self._staged_path(replacements) if replacements else self.path
+        self.runtime = self.llama(model_path=str(path), n_ctx=self.context,
+                                  n_gpu_layers=self.gpu_layers, verbose=False)
+        try:
+            yield self
+        finally:
             try:
-                yield self
+                self.runtime.close()
             finally:
-                try:
-                    self.runtime.close()
-                finally:
-                    self.runtime = None
+                self.runtime = None
 
     def _ids(self, prompt: str) -> list[int]:
         return self.runtime.tokenize(prompt.encode(), add_bos=True, special=False)

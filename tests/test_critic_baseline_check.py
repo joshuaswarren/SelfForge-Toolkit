@@ -143,3 +143,56 @@ def test_finite_scores_still_evaluate():
         r["critic_score"] = 1.0 if len(r["text"]) > 100 else 0.0
     rep = cb.evaluate(rows, folds=2)
     assert rep["learned"]["auc"] == 1.0
+
+
+def _reference_oof(rows, folds, seed):
+    """The per-fold path this change replaced: features recomputed in every fold."""
+    texts = [str(r["text"]) for r in rows]
+    labels = [1 if r["label"] else 0 for r in rows]
+    k = max(2, min(folds, min(sum(labels), len(labels) - sum(labels)) or folds))
+    k = max(2, min(k, len(labels)))
+    oof = [0.0] * len(texts)
+    for held in cb._stratified_folds(labels, k, seed):
+        train = [i for i in range(len(texts)) if i not in set(held)]
+        X = [[cb.surface_features(texts[i])[n] for n in cb.FEATURE_NAMES] for i in train]
+        w, b, mean, std = cb.fit_logistic(X, [labels[i] for i in train])
+        for i, p in zip(held, cb.predict_proba([texts[i] for i in held], w, b, mean, std)):
+            oof[i] = p
+    return oof, labels
+
+
+def test_each_row_is_featurized_once_not_once_per_fold(monkeypatch):
+    rows = _surface_correlated_rows(40, seed=3)
+    calls = []
+    real = cb.surface_features
+
+    def counting(text):
+        calls.append(text)
+        return real(text)
+
+    monkeypatch.setattr(cb, "surface_features", counting)
+    rep = cb.evaluate(rows, folds=5, seed=0)
+    assert rep["folds"] == 5
+    assert len(calls) == len(rows)     # one text scan per row
+    assert len(calls) < 5 * len(rows)  # the old path rescanned once per fold
+
+
+def test_the_reused_features_score_identically_to_the_per_fold_path():
+    rows = _surface_correlated_rows(40, seed=3)
+    rep = cb.evaluate(rows, folds=5, seed=0)
+    oof, labels = _reference_oof(rows, 5, 0)
+    assert rep["baseline"] == cb._metrics(oof, labels)
+
+
+def test_predict_proba_still_scores_texts():
+    rows = _surface_correlated_rows(12, seed=1)
+    texts = [str(r["text"]) for r in rows]
+    labels = [1 if r["label"] else 0 for r in rows]
+    X = [[cb.surface_features(t)[n] for n in cb.FEATURE_NAMES] for t in texts]
+    w, b, mean, std = cb.fit_logistic(X, labels)
+    want = []
+    for t in texts:
+        f = cb.surface_features(t)
+        x = [(f[cb.FEATURE_NAMES[j]] - mean[j]) / std[j] for j in range(len(cb.FEATURE_NAMES))]
+        want.append(cb._sigmoid(sum(wj * xj for wj, xj in zip(w, x)) + b))
+    assert cb.predict_proba(texts, w, b, mean, std) == want

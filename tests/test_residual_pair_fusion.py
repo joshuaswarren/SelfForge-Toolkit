@@ -243,6 +243,37 @@ def test_the_base_is_untouched_and_the_receipt_pins_it(model):
     assert receipt["pair_bytes"] == 2 * (12 * 128 + 4 * 96)
     assert rpf.verify_fusion(model["out"], model["base"]) == receipt
 
+
+def test_parallel_fuse_matches_serial_byte_for_byte(model):
+    serial = rpf.fuse_checkpoint(model["base"], model["adapter"], model["out"],
+                               residual=model["residual"], workers=1)
+    parallel = rpf.fuse_checkpoint(model["base"], model["adapter"], model["out"] / "par",
+                                 residual=model["residual"], workers=4)
+    assert serial == parallel
+    out_serial = load_np(str(model["out"] / "adapter_model.safetensors"))
+    out_parallel = load_np(str(model["out"] / "par" / "adapter_model.safetensors"))
+    assert out_serial.keys() == out_parallel.keys()
+    for key in out_serial:
+        np.testing.assert_array_equal(out_serial[key], out_parallel[key])
+
+
+def test_parallel_fuse_flags_the_same_failure(tmp_path, model):
+    bad = _write_adapter(tmp_path / "bad", {Q_PROJ: model["lora"][Q_PROJ]},
+                         _conf(r=8))
+    for workers in (1, 4):
+        with pytest.raises(ValueError, match="the config says rank 8"):
+            rpf.fuse_checkpoint(model["base"], bad, tmp_path / f"out{workers}",
+                                residual=model["residual"], workers=workers)
+
+
+def test_parallel_base_digests_match_serial(tmp_path):
+    root = tmp_path / "files"
+    root.mkdir()
+    for i in range(6):
+        (root / f"f{i}.bin").write_bytes(bytes([i]) * (i + 1) * 4096)
+    names = sorted(p.name for p in root.iterdir())
+    assert rpf._digests(root, names, workers=1) == rpf._digests(root, names, workers=4)
+
 def test_verify_refuses_a_base_that_gained_an_index_while_the_old_file_remains(model):
     """wR: verify hashed the receipt's old file list under the directory, so a
     base that gained an index and shards while keeping its old single weights

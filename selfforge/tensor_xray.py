@@ -81,6 +81,7 @@ FULL_GET_SIDECARS = frozenset({
     "adapter_config.json",
     "chat_template.jinja",
     "chat_template.json",
+    "model.safetensors.index.json",
     "tokenizer_config.json",
 })
 
@@ -1301,12 +1302,41 @@ def _build_parser():
     p_inspect.add_argument("repo", help="OWNER/NAME[@rev]")
     _common_args(p_inspect)
 
-    p_diff = sub.add_parser("diff", help="diff two repo@rev snapshots")
+    p_diff = sub.add_parser("diff", help="diff two repo@rev snapshots (headers/templates/tree ids)")
     p_diff.add_argument("spec_a", help="OWNER/NAME[@rev]")
     p_diff.add_argument("spec_b", help="OWNER/NAME[@rev]")
     _common_args(p_diff)
     p_diff.add_argument("--context", type=int, default=3,
                         help="unified-diff context lines")
+
+    p_dw = sub.add_parser("diff-weights", help="pure-NumPy byte-range tensor diff and spectral surgery forensics")
+    p_dw.add_argument("spec_a", help="OWNER/NAME[@rev] or local .safetensors/dir")
+    p_dw.add_argument("spec_b", help="OWNER/NAME[@rev] or local .safetensors/dir")
+    _common_args(p_dw)
+    p_dw.add_argument("--tensors", action="append", default=None,
+                      help="repeatable glob pattern selecting tensors to fetch and diff")
+    p_dw.add_argument("--max-anchors", type=int, default=6,
+                      help="maximum number of tensors to sample (default 6)")
+    p_dw.add_argument("--max-tensor-bytes", type=int, default=32 << 20,
+                      help="per-tensor byte cap (default 32 MiB)")
+    p_dw.add_argument("--max-total-bytes", type=int, default=128 << 20,
+                      help="per-side total byte cap (default 128 MiB)")
+    p_dw.add_argument("--max-rows", type=int, default=None,
+                      help="optional leading-dimension row cap for byte-range slicing")
+    p_dw.add_argument("--no-svd", action="store_true",
+                      help="skip spectral SVD and surgery operator decomposition")
+
+    p_ls = sub.add_parser("lora-svd", help="exact thin-QR PEFT LoRA singular spectra over byte ranges")
+    p_ls.add_argument("target", help="OWNER/NAME[@rev] or local adapter dir/.safetensors")
+    _common_args(p_ls)
+    p_ls.add_argument("--tensors", action="append", default=None,
+                      help="repeatable glob pattern selecting LoRA modules")
+    p_ls.add_argument("--max-modules", type=int, default=64,
+                      help="maximum number of LoRA modules to audit (default 64)")
+    p_ls.add_argument("--max-tensor-bytes", type=int, default=32 << 20,
+                      help="per-tensor byte cap (default 32 MiB)")
+    p_ls.add_argument("--max-total-bytes", type=int, default=128 << 20,
+                      help="total byte cap (default 128 MiB)")
     return parser
 
 
@@ -1322,21 +1352,47 @@ def main(argv=None):
             repo, rev = parse_spec(args.repo)
             report = cmd_inspect(client, repo, rev or "main", kind=args.kind,
                                  file=args.file, template=args.template)
-        else:
+        elif args.command == "diff":
             repo_a, rev_a = parse_spec(args.spec_a)
             repo_b, rev_b = parse_spec(args.spec_b)
             report = cmd_diff(client, repo_a, rev_a or "main",
                               repo_b, rev_b or "main", kind=args.kind,
                               file=args.file, template=args.template,
                               context=args.context)
+        elif args.command == "diff-weights":
+            from . import tensor_xray_diff as txd
+            report = txd.cmd_diff_weights(
+                client, args.spec_a, args.spec_b,
+                file=args.file, patterns=args.tensors,
+                max_anchors=args.max_anchors,
+                max_tensor_bytes=args.max_tensor_bytes,
+                max_total_bytes=args.max_total_bytes,
+                max_rows=args.max_rows,
+                compute_svd=not args.no_svd,
+                compute_surgery=not args.no_svd,
+            )
+        else:
+            from . import tensor_xray_diff as txd
+            report = txd.cmd_lora_svd(
+                client, args.target,
+                file=args.file, patterns=args.tensors,
+                max_modules=args.max_modules,
+                max_tensor_bytes=args.max_tensor_bytes,
+                max_total_bytes=args.max_total_bytes,
+            )
     except (TensorXrayError, http.client.HTTPException, OSError, ValueError) as exc:
         print(f"tensor-xray: {exc}", file=sys.stderr)
         return 1
     if args.format == "json":
         print(json.dumps(report, indent=2, default=str))
+    elif report["command"] == "inspect":
+        print(_render_inspect(report))
+    elif report["command"] == "diff":
+        print(_render_diff(report))
     else:
-        print(_render_inspect(report) if report["command"] == "inspect"
-              else _render_diff(report))
+        from . import tensor_xray_diff as txd
+        print(txd.render_diff_weights(report) if report["command"] == "diff-weights"
+              else txd.render_lora_svd(report))
     return 0
 
 

@@ -134,12 +134,18 @@ def exact_key(msgs) -> str:
     return hashlib.sha256(doc_text(msgs).encode()).hexdigest()
 
 
-def word_ngrams(text: str, n: int) -> frozenset:
-    words = text.split()
+def _iter_word_ngrams(text: str, n: int):
+    words = tuple(text.split())
     if len(words) < n:
-        return frozenset([tuple(words)]) if words else frozenset()
-    return frozenset(tuple(words[i:i + n])
-                     for i in range(len(words) - n + 1))
+        if words:
+            yield words
+        return
+    for i in range(len(words) - n + 1):
+        yield words[i:i + n]
+
+
+def word_ngrams(text: str, n: int) -> frozenset:
+    return frozenset(_iter_word_ngrams(text, n))
 
 
 def _shingle_hash(shingle) -> tuple[int, int]:
@@ -331,12 +337,12 @@ def eval_ngrams(path: Path, n: int) -> frozenset:
     grams = set()
     for f in files:
         if f.suffix == ".txt":
-            grams |= word_ngrams(norm_text(f.read_text()), n)
+            grams.update(_iter_word_ngrams(norm_text(f.read_text()), n))
             continue
         for line in f.read_text().splitlines():
             if line.strip():
-                grams |= word_ngrams(
-                    norm_text(eval_row_text(json.loads(line))), n)
+                grams.update(_iter_word_ngrams(
+                    norm_text(eval_row_text(json.loads(line))), n))
     return frozenset(grams)
 
 
@@ -421,7 +427,7 @@ def main() -> int:
         eval_grams = eval_ngrams(Path(args.eval_corpus), args.ngram)
         kept = []
         for rec in records:
-            if word_ngrams(doc_text(rec[0]), args.ngram) & eval_grams:
+            if not eval_grams.isdisjoint(_iter_word_ngrams(doc_text(rec[0]), args.ngram)):
                 contaminated += 1
             else:
                 kept.append(rec)

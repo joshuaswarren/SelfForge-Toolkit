@@ -24,7 +24,9 @@ jobs:
         with:
           python-version: '3.12'
       - name: Verify journal fold and lookup parity
-        run: python -m pytest -q tests/test_ngram_rollback_promoter.py
+        run: |
+          python -m pip install --only-binary=:all: pytest
+          python -m pytest -q tests/test_ngram_rollback_promoter.py
       - name: Compare with the exact PR base
         shell: bash
         env:

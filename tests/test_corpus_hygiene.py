@@ -110,6 +110,20 @@ def test_near_dedup_transitive_cluster_keeps_earliest(tmp_path):
     assert verified >= 2 and drop == {1, 2}
 
 
+def test_near_dedup_length_window_keeps_boundary_pairs_and_earliest():
+    sets = [
+        frozenset(range(10)),
+        frozenset(range(7)),
+        frozenset(),
+        frozenset(range(8)),
+        frozenset(range(10, 18)),
+    ]
+    sigs = [[0] * pc._MH_PERMS] * len(sets)
+    assert pc.near_dup_drop(sets, 0.8, sigs=sigs) == ({1, 3}, 2)
+    assert pc.near_dup_drop(sets, 0.81, sigs=sigs) == ({3}, 1)
+    assert pc.near_dup_drop(sets, 0.0, sigs=sigs) == ({1, 3}, 3)
+
+
 def test_near_dedup_empty_documents_do_not_crash(tmp_path):
     rows = [_row(""), _row("   "), _row("real content here")]
     _, rep = _run(tmp_path, rows, "--dedup", "near")

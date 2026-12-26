@@ -303,7 +303,13 @@ def _lora_pairs(sd: StateDict) -> list[tuple[str, str, str]]:
     orphan_b = sorted(k for k in sd if ".lora_B." in k and k not in paired)
     if orphan_b:
         raise ValueError(f"lora_B without matching lora_A: {orphan_b[:5]}")
-    non_lora = sorted(k for k in sd if k not in paired)
+    # PEFT writes a frozen copy of the wrapped base weight as
+    # ``<module>.base_layer.weight`` when it saves an adapter (e.g. for an
+    # lm_head target). That tensor is not adapter data: the adapter always
+    # loads onto a real base model that already supplies it, so dropping it
+    # is correct rather than silent loss. Trained extras land under
+    # ``modules_to_save.*`` keys, which still trip the strict error below.
+    non_lora = sorted(k for k in sd if k not in paired and ".base_layer." not in k)
     if non_lora:
         raise ValueError(
             f"LoRA state dict has non-LoRA tensors that delta conversion would "

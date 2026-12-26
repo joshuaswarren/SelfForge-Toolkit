@@ -479,6 +479,12 @@ def test_lora_conversion_refuses_non_lora_and_orphan_tensors():
                  for factor in ("A", "B") for name in ("one", "two")}
     with pytest.raises(ValueError, match="multiple LoRA adapter pairs"):
         lab.lora_to_effective_deltas(duplicate, lora_alpha=64.0)
+    # PEFT's own bookkeeping copy of the wrapped base weight is not adapter
+    # data: real saves of e.g. an lm_head adapter carry it, and the adapter
+    # always loads onto a base model that supplies the same tensor.
+    with_base = {**sd, "m.base_layer.weight": torch.ones(4, 4)}
+    assert lab.lora_to_effective_deltas(with_base, lora_alpha=64.0)[0].keys() == \
+        lab.lora_to_effective_deltas(sd, lora_alpha=64.0)[0].keys()
 
 
 def test_concat_lora_mismatched_parent_alphas_merge_exactly():

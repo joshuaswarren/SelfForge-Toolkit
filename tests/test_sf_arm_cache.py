@@ -35,6 +35,7 @@ def _write_gguf(tmp_path: Path, n_tensors: int = 3, width: int = 64):
 
 def _backend(path: Path, scratch: Path):
     """Backend without __init__: no llama_cpp import, fake runtime factory."""
+    scratch.mkdir()
     seen = []
 
     class FakeRuntime:
@@ -146,9 +147,11 @@ def test_failed_stage_leaves_no_cache_entry(tmp_path):
     edit = _edit(tensors, name, 0.5)
 
     def boom(p, r):
+        p.write_bytes(b"partial GGUF")
         raise OSError("disk full")
 
     b._stage = boom
-    with pytest.raises(OSError):
+    with pytest.raises(OSError, match="disk full"):
         b._staged_path(edit)
-    assert not b._armed  # nothing half-staged is kept
+    assert not b._armed
+    assert not list(b.scratch.iterdir())  # no half-staged file or directory survives

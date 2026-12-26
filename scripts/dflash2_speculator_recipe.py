@@ -242,7 +242,12 @@ def mtp_position_weights(
     invalidates the suffix, so earlier positions weigh more."""
     if isinstance(block_size, bool) or not isinstance(block_size, int) or block_size < 1:
         raise ValueError(f"mtp block_size must be an integer >= 1, got {block_size!r}")
-    if not math.isfinite(decay) or decay <= 0:
+    if (
+        isinstance(decay, bool)
+        or not isinstance(decay, (int, float))
+        or not math.isfinite(decay)
+        or decay <= 0
+    ):
         raise ValueError(f"mtp weight decay must be finite and positive, got {decay!r}")
     return [math.exp(-j / decay) for j in range(block_size)]
 
@@ -270,16 +275,38 @@ def omegaloop_mtp_loss(
     b, m, vocab = draft_logits.shape
     if target_ids.shape != (b, m):
         raise ValueError(f"target_ids must be [batch, mtp_block] = {(b, m)}")
+    if b < 1 or m < 1 or vocab < 1:
+        raise ValueError(
+            f"draft_logits dimensions [batch, mtp_block, vocab] must all be >= 1, got {(b, m, vocab)}"
+        )
     if teacher_probs.requires_grad:
         raise ValueError(
             "teacher_probs carries grad: detach it first — stop-gradient forbids "
             "MTP gradients from reaching the backbone"
         )
-    if not math.isfinite(lam) or not 0 <= lam <= 1:
+    if (
+        isinstance(lam, bool)
+        or not isinstance(lam, (int, float))
+        or not math.isfinite(lam)
+        or not 0 <= lam <= 1
+    ):
         raise ValueError(f"mtp lambda must lie in [0, 1], got {lam!r}")
+    if not draft_logits.is_floating_point():
+        raise ValueError("draft_logits must be a floating-point tensor")
+    if not teacher_probs.is_floating_point():
+        raise ValueError("teacher_probs must be a floating-point tensor")
+    if target_ids.dtype not in (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64):
+        raise ValueError(f"target_ids must be an integer tensor, got dtype {target_ids.dtype}")
+    target_idx = target_ids.to(torch.int64)
+    lo = int(target_idx.min().item())
+    hi = int(target_idx.max().item())
+    if lo < 0 or hi >= vocab:
+        raise ValueError(
+            f"target_ids must lie in [0, {vocab}), got range [{lo}, {hi}]"
+        )
     log_q = F.log_softmax(draft_logits, dim=-1)
     q = log_q.exp()
-    ce = -log_q.gather(-1, target_ids.clamp_min(0).unsqueeze(-1)).squeeze(-1)
+    ce = -log_q.gather(-1, target_idx.unsqueeze(-1)).squeeze(-1)
     l1 = (teacher_probs.to(q.dtype) - q).abs().sum(dim=-1)
     weights = draft_logits.new_tensor(mtp_position_weights(m, decay=decay))
     per_pos = lam * ce + (1.0 - lam) * l1

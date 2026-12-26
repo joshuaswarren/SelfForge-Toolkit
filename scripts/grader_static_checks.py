@@ -33,8 +33,11 @@ from __future__ import annotations
 
 import ast
 import math
+import multiprocessing
 import os
 import re
+from collections.abc import Iterator
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 ENV = "EVOLVE_GRADER_CHECKS"
@@ -69,11 +72,32 @@ def enabled(rewrite_path: Path | None = None) -> bool:
     return value != "0"
 
 
-def _read(path: Path) -> str:
+def _fingerprint(path: Path) -> tuple[int, int] | None:
     try:
-        return path.read_text(errors="replace")
+        stat = path.stat()
     except OSError:
-        return ""
+        return None
+    return stat.st_size, stat.st_mtime_ns
+
+
+# File reads and parses keyed on a (size, mtime) fingerprint: a rewritten test
+# file reparses, an unchanged one does not. The checks below re-read and
+# re-parse every test file once per check.
+_READ_CACHE: dict[Path, tuple[tuple[int, int] | None, str]] = {}
+_TREE_CACHE: dict[Path, tuple[tuple[int, int] | None, ast.Module | None]] = {}
+
+
+def _read(path: Path) -> str:
+    fp = _fingerprint(path)
+    hit = _READ_CACHE.get(path)
+    if hit is None or hit[0] != fp:
+        try:
+            text = path.read_text(errors="replace")
+        except OSError:
+            text = ""
+        hit = (fp, text)
+        _READ_CACHE[path] = hit
+    return hit[1]
 
 
 def _toml(pkg: Path) -> dict:
@@ -101,10 +125,16 @@ def _toml(pkg: Path) -> dict:
 
 
 def _parse(path: Path) -> ast.Module | None:
-    try:
-        return ast.parse(_read(path))
-    except (SyntaxError, ValueError):
-        return None
+    fp = _fingerprint(path)
+    hit = _TREE_CACHE.get(path)
+    if hit is None or hit[0] != fp:
+        try:
+            tree = ast.parse(_read(path))
+        except (SyntaxError, ValueError):
+            tree = None
+        hit = (fp, tree)
+        _TREE_CACHE[path] = hit
+    return hit[1]
 
 
 def _test_files(pkg: Path, suffix: str) -> list[Path]:
@@ -553,29 +583,32 @@ def _bad(prog: str, explicit: bool, venv: dict) -> bool:
     return bool(_PY.match(prog) or (venv["pip"] and _PIP.match(prog)))
 
 
+def _call_sites(tree: ast.AST) -> Iterator[tuple[ast.Call, ast.AST | None]]:
+    """Every Call node paired with its innermost enclosing function (None at module level)."""
+    stack = [(tree, None)]
+    while stack:
+        node, fn = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            fn = node
+        if isinstance(node, ast.Call):
+            yield node, fn
+        stack.extend((child, fn) for child in ast.iter_child_nodes(node))
+
+
 def _py_sites(path: Path, rel: str, venv: dict) -> list[tuple[str, int, str]]:
     tree = _parse(path)
     if tree is None or _PATH_SET.search(_read(path)):
         return []
     out = []
-    fns = [
-        n
-        for n in ast.walk(tree)
-        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
-    ]
-    owner: dict[int, ast.AST] = {}
-    for fn in fns:  # innermost function wins (walk order is outer first)
-        for n in ast.walk(fn):
-            owner[id(n)] = fn
     base = _Scope(tree)
     scopes: dict[int, _Scope] = {}
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        fn = owner.get(id(node))
-        scope = (
-            base if fn is None else scopes.setdefault(id(fn), _Scope(tree, fn, base))
-        )
+    for node, fn in _call_sites(tree):
+        if fn is None:
+            scope = base
+        else:
+            scope = scopes.get(id(fn))
+            if scope is None:
+                scope = scopes[id(fn)] = _Scope(tree, fn, base)
         f = node.func
         name = (
             f.attr
@@ -634,18 +667,54 @@ def _sh_sites(
     return out
 
 
-def interpreter_sites(pkg: Path) -> list[tuple[str, int, str]]:
+# Each test file's interpreter sites are independent, so a fork pool spreads
+# the AST walks across cores; workers inherit _FORK_VENV copy-on-write.
+_FORK_VENV: dict | None = None
+_SITES_PARALLEL_MIN = 24
+
+
+def _site_job(job: tuple[str, Path, str, bool]) -> list[tuple[str, int, str]]:
+    kind, path, rel, test_sh = job
+    if kind == "py":
+        return _py_sites(path, rel, _FORK_VENV)
+    return _sh_sites(path, rel, _FORK_VENV, test_sh=test_sh)
+
+
+def _site_jobs(pkg: Path) -> list[tuple[str, Path, str, bool]]:
+    jobs = [("py", p, str(p.relative_to(pkg)), False) for p in _test_files(pkg, ".py")]
+    jobs += [("sh", p, str(p.relative_to(pkg)),
+              p.name == "test.sh" and p.parent.name == "tests")
+             for p in _test_files(pkg, ".sh")]
+    return jobs
+
+
+def interpreter_sites(pkg: Path, *, workers: int = 0) -> list[tuple[str, int, str]]:
     venv = _verifier_path(pkg)
+    jobs = _site_jobs(pkg)
+    if workers == 1 or len(jobs) < _SITES_PARALLEL_MIN:
+        width = 1
+    elif workers == 0:
+        width = min(8, os.cpu_count() or 1)
+    else:
+        width = workers
     out = []
-    for p in _test_files(pkg, ".py"):
-        out += _py_sites(p, str(p.relative_to(pkg)), venv)
-    for p in _test_files(pkg, ".sh"):
-        out += _sh_sites(
-            p,
-            str(p.relative_to(pkg)),
-            venv,
-            test_sh=p.name == "test.sh" and p.parent.name == "tests",
-        )
+    if width > 1:
+        global _FORK_VENV
+        _FORK_VENV = venv
+        try:
+            ctx = multiprocessing.get_context("fork")
+            with ProcessPoolExecutor(max_workers=width, mp_context=ctx) as pool:
+                for found in pool.map(_site_job, jobs,
+                                      chunksize=max(1, len(jobs) // (width * 4))):
+                    out += found
+                return sorted(out)
+        except (OSError, ValueError, ImportError):
+            pass  # no fork (restricted sandbox or spawn-only platform): serial
+        finally:
+            _FORK_VENV = None
+    for kind, path, rel, test_sh in jobs:
+        out += (_py_sites(path, rel, venv) if kind == "py"
+                else _sh_sites(path, rel, venv, test_sh=test_sh))
     return sorted(out)
 
 

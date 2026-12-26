@@ -80,8 +80,28 @@ def load_vocab(path: Path) -> dict[str, int]:
             json.loads(path.read_text(encoding="utf-8")).items()}
 
 
+def merge_index(merges: list[tuple[str, str]]) -> tuple[dict[tuple[str, str], int],
+                                                        dict[tuple[str, str], str]]:
+    """Rank and merged-string lookups for a merges table, built once.
+
+    The maps are constant across the words of one corpus pass; rebuilding
+    them inside ``encode_symbols`` cost O(merges) per word, which on a
+    production table dwarfs the merge loop itself. Build once here and pass
+    ``index=`` down; ``encode_symbols`` still builds its own when no index
+    is given, so the per-call contract is unchanged.
+    """
+    rank_of: dict[tuple[str, str], int] = {}
+    new_id_of: dict[tuple[str, str], str] = {}
+    for i, (a, b) in enumerate(merges):
+        rank_of[(a, b)] = i
+        new_id_of[(a, b)] = a + b
+    return rank_of, new_id_of
+
+
 def encode_symbols(symbols: list[str], merges: list[tuple[str, str]],
-                   dropout: float, rng: random.Random) -> list[str]:
+                   dropout: float, rng: random.Random,
+                   index: tuple[dict[tuple[str, str], int],
+                                dict[tuple[str, str], str]] | None = None) -> list[str]:
     """Per-occurrence merge loop matching HF ``Word::merge_all``.
 
     A candidate is a (rank, pos, new_id) heap entry for one adjacent
@@ -94,11 +114,7 @@ def encode_symbols(symbols: list[str], merges: list[tuple[str, str]],
     the Rust implementation."""
     if not 0.0 <= dropout <= 1.0:
         raise ValueError(f"dropout {dropout} outside [0, 1]")
-    rank_of: dict[tuple[str, str], int] = {}
-    new_id_of: dict[tuple[str, str], str] = {}
-    for i, (a, b) in enumerate(merges):
-        rank_of[(a, b)] = i
-        new_id_of[(a, b)] = a + b
+    rank_of, new_id_of = index if index is not None else merge_index(merges)
 
     # Linked-list symbols: c = current string, prev/next = live-neighbor
     # indices (-1 at the ends), dead = tombstoned as a merge's right side.
@@ -156,8 +172,10 @@ def encode_symbols(symbols: list[str], merges: list[tuple[str, str]],
 
 
 def encode_word(word: str, merges: list[tuple[str, str]],
-                dropout: float, rng: random.Random) -> list[str]:
-    return encode_symbols(list(word), merges, dropout, rng)
+                dropout: float, rng: random.Random,
+                index: tuple[dict[tuple[str, str], int],
+                             dict[tuple[str, str], str]] | None = None) -> list[str]:
+    return encode_symbols(list(word), merges, dropout, rng, index)
 
 
 def main() -> int:
@@ -176,6 +194,7 @@ def main() -> int:
 
     merges = (load_merges_from_tokenizer_json(args.tokenizer)
               if args.tokenizer else load_merges(args.merges))
+    index = merge_index(merges)
     vocab = load_vocab(args.vocab) if args.vocab else None
     if args.ids and vocab is None:
         raise SystemExit("--ids requires --vocab")
@@ -185,7 +204,7 @@ def main() -> int:
         # Split on any whitespace run (space, tab, CRLF), matching the
         # docstring's "split on whitespace" contract (wB1 review).
         for w in line.split():
-            subwords = encode_word(w, merges, args.dropout, rng)
+            subwords = encode_word(w, merges, args.dropout, rng, index)
             if args.ids:
                 missing = [s for s in subwords if s not in vocab]
                 if missing:

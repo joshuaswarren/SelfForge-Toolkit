@@ -2,7 +2,8 @@
 
 Covers:
   1. LoRA-only Nesterov moving anchor update dynamics, parameter filtering,
-     <200 MiB 35B footprint, swap/restore safety, and checkpointing.
+     160 MiB rank-16 FP32 / rank-32 BF16 footprint, swap/restore safety,
+     and checkpointing.
   2. Exact FP64/FP32 variance and covariance math, PMD identity
      ``-Cov_mu(A, r) + 0.5*Var_mu(r) == 0.5*Var_mu(r - A) - 0.5*Var_mu(A)``,
      exact stationary optimality, and shift invariance.
@@ -122,7 +123,7 @@ def test_zero_dropout_rejects_mutated_dropout_during_apply_anchor() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. LoRA-only Nesterov moving anchor dynamics & <200 MiB 35B footprint
+# 3. LoRA-only Nesterov moving anchor dynamics & rank/dtype-scoped footprint
 # ---------------------------------------------------------------------------
 
 

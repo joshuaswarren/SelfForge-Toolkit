@@ -253,8 +253,11 @@ class LoRANesterovAnchor:
         phi_{k+1} = alpha * theta_{k+1} + (1 - alpha) * m_{k+1}
 
     With ``lora_only=True`` (default), frozen base weights are never copied;
-    only LoRA adapter parameters are held in ``m`` and ``phi``, keeping anchor
-    state under 200 MiB even on 35B models.
+    only LoRA adapter parameters are held in ``m`` and ``phi``. The anchor
+    state is 2 * num_layers * num_projections * 2 * rank * hidden elements in
+    ``state_dtype``; a 35B shape (40 layers, hidden 4096, 4 projections) is
+    160 MiB at rank 16 in FP32 or rank 32 in BF16, and 320 MiB at rank 32 in
+    FP32, so the 200 MiB bound holds for rank <= 19 in FP32.
     """
 
     def __init__(

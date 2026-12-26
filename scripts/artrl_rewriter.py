@@ -160,6 +160,10 @@ class TaskMemory:
         known = {p["source"] for p in pool}
         for r in rollouts:
             if r.grade.correct and r.grade.speedup is not None \
+                    and not isinstance(r.grade.speedup, bool) \
+                    and isinstance(r.grade.speedup, (int, float)) \
+                    and math.isfinite(r.grade.speedup) \
+                    and r.grade.speedup > 0 \
                     and r.source not in known:
                 pool.append({"source": r.source, "speedup": r.grade.speedup})
                 known.add(r.source)
@@ -209,6 +213,8 @@ class Revision:
 def floor4(x: float) -> float:
     """True floor to 4 decimals: guarantees floor4(x) <= x so the reference
     trace never lands strictly below the revised target due to float rounding."""
+    if not math.isfinite(x) or not math.isfinite(x * 1e4):
+        raise ValueError(f"floor4 cannot represent {x!r}")
     return math.floor(x * 1e4) / 1e4
 
 
@@ -223,7 +229,11 @@ def propose(task: OptTask, rollouts: list[Rollout],
     direction = "harder" if sig == "all_pass" else "easier"
     scale = memory.step(task.task_id)
     correct = sorted(
-        (r for r in rollouts if r.grade.correct and r.grade.speedup is not None),
+        (r for r in rollouts
+         if r.grade.correct and r.grade.speedup is not None
+         and not isinstance(r.grade.speedup, bool)
+         and isinstance(r.grade.speedup, (int, float))
+         and math.isfinite(r.grade.speedup) and r.grade.speedup > 0),
         key=lambda r: r.grade.speedup, reverse=True,
     )
 
@@ -243,15 +253,18 @@ def propose(task: OptTask, rollouts: list[Rollout],
         if best.grade.speedup < worst * SATURATION:
             return None     # every trace runs alike: no non-trivial split
         # Anchor on the group's own spread so the bar splits it: slowest
-        # fails, fastest (the reference) passes.
-        new_target = floor4(worst * (best.grade.speedup / worst) ** scale)
-        if new_target <= task.target:
-            return None     # no-op move
+        # fails, fastest (the reference) passes. A geometric step can still
+        # overshoot past what floor4 can represent — decline instead.
+        new_target = worst * (best.grade.speedup / worst) ** scale
+        if not math.isfinite(new_target * 1e4) or new_target <= task.target:
+            return None     # unrepresentable or no-op move
+        new_target = floor4(new_target)
         return Revision(revised(target=new_target), direction,
                         "raise_target", best.source)
 
     # direction == "easier"
-    if correct and correct[0].grade.speedup >= MIN_TARGET:
+    if correct and correct[0].grade.speedup >= MIN_TARGET \
+            and math.isfinite(correct[0].grade.speedup * 1e4):
         best = correct[0]   # correct but slow: lower bar to best trace
         new_target = floor4(best.grade.speedup)
         if new_target >= task.target:
@@ -259,8 +272,13 @@ def propose(task: OptTask, rollouts: list[Rollout],
         return Revision(revised(target=new_target), direction,
                         "lower_target", best.source)
 
-    known = sorted(memory.alternatives(task.task_id),
-                   key=lambda p: p["speedup"], reverse=True)
+    known = sorted(
+        (p for p in memory.alternatives(task.task_id)
+         if isinstance(p, dict)
+         and isinstance(p.get("speedup"), (int, float))
+         and not isinstance(p["speedup"], bool)
+         and math.isfinite(p["speedup"])),
+        key=lambda p: p["speedup"], reverse=True)
     passing = [p for p in known if p["speedup"] >= task.target]
     if not passing:
         return None         # no valid solution on record: cannot audit

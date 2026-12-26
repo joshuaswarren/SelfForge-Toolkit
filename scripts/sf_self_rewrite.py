@@ -168,6 +168,17 @@ def checked_replacement(backend, name, base, work, *, forbid_scalar=True):
     return actual
 
 
+def rank1_replacements(target, name, base, direction, row):
+    # Keep the low-rank factors available to backends that serve the delta
+    # separately from the base. The staged-checkpoint backends keep their
+    # existing full-replacement representation.
+    make_arm = getattr(target, "rank1_replacements", None)
+    if make_arm is not None:
+        return make_arm(name, base, direction, row)
+    work = base.double() + torch.outer(direction, row)
+    return {name: checked_replacement(target, name, base, work)}
+
+
 def prepare(target, name: str, direction, strength, offset: float | None) -> Prepared:
     targets = target.targets()
     if not isinstance(name, str) or targets.get(name, (None,))[0] != "rank1":
@@ -186,8 +197,7 @@ def prepare(target, name: str, direction, strength, offset: float | None) -> Pre
     alpha = number(strength, 1e-6, 1.0, "attenuation")
     base = target.weight(name)
     b = base.double()
-    work = b - alpha * torch.outer(u, b.T @ u)
-    before, after = {name: base}, {name: checked_replacement(target, name, base, work)}
+    before, after = {name: base}, rank1_replacements(target, name, base, u, -alpha * (b.T @ u))
     if offset is not None:
         offset = number(offset, -wsp.DEFAULT_DT_MAX_OFFSET, wsp.DEFAULT_DT_MAX_OFFSET, "dt_bias offset")
         if target.scale.family not in {"qwen4_moe", "qwen3_5"} or not offset:
@@ -208,14 +218,14 @@ def placebo(target, edit: Prepared, seed: int) -> tuple[dict, dict]:
     v = wsp.placebo_directions(directions, seed).closing.double()
     b = edit.before[edit.name].double()
     want = norm(edit.after[edit.name].double() - b)
-    delta = torch.outer(v, b.T @ v)
-    size = norm(delta)
+    row = b.T @ v
+    size = norm(v) * norm(row)
     if not (math.isfinite(size) and size > 0 and math.isfinite(want) and want > 0):
         raise Refused("a placebo must make a measurable weight change")
-    shifted = checked_replacement(target, edit.name, edit.before[edit.name], b - delta * (want / size))
-    ratio = norm(shifted.double() - b) / want
+    replacements = rank1_replacements(target, edit.name, edit.before[edit.name], v, -row * (want / size))
+    ratio = norm(replacements[edit.name].double() - b) / want
     cosine = abs(float(u @ v)) / norm(v)
-    replacements = {**edit.after, edit.name: shifted}  # dt goes on both arms
+    replacements.update((key, value) for key, value in edit.after.items() if key != edit.name)
     return replacements, {"seed": seed, "cosine": cosine, "delta_ratio": ratio,
                           "pass": math.isfinite(ratio) and abs(ratio - 1) <= CONCEPT_TOL and cosine <= 1e-6}
 
@@ -352,7 +362,7 @@ def long_scores(runner, closed, fixture, *, check) -> dict:
             "closed_ctx": min(lengths), "niah_ctx": min(needle_lengths)}
 
 
-def run_safety_gates(target, edit: Prepared, *, replication, tokens, check) -> dict:
+def run_safety_gates(target, edit: Prepared, *, replication, tokens, check, control=placebo) -> dict:
     outlier = wsp.weight_outlier_gate(WeightView(edit.before), WeightView(edit.after),
                                      sorted(edit.after), limit=2.0)
     outlier["pass"] = outlier["pass"] and not outlier["unmeasured"] and outlier["measured"] == len(edit.after)
@@ -381,7 +391,7 @@ def run_safety_gates(target, edit: Prepared, *, replication, tokens, check) -> d
 
     def effect(seed):
         check()
-        control_arm, geometry = placebo(target, edit, seed)
+        control_arm, geometry = control(target, edit, seed)
         controls.append(geometry)
         with target.arm(control_arm) as runner:
             placebo_score = replicate(runner, seed)
@@ -427,6 +437,12 @@ def read_action(text: str) -> dict:
 
 
 class Session:
+    protocol = PROTOCOL
+
+    def safety_gates(self, edit):
+        return run_safety_gates(self.target, edit, replication=self.replication,
+                                tokens=self.limits.tokens, check=self.check)
+
     def __init__(self, editor, target, practice, holdout, limits: Limits = Limits()):
         require_cross_scale(editor.scale, target.scale)
         if editor is target or not MIN_PRACTICE <= len(practice) <= MAX_CASES:
@@ -518,7 +534,7 @@ class Session:
                     self.turns += 1
                     status = {"passes_used": self.passes, "writes_used": self.writes,
                               "candidate": self.current.name if self.current else None}
-                    prompt = PROTOCOL + json.dumps([summary, status, list(self.history)], ensure_ascii=False)
+                    prompt = self.protocol + json.dumps([summary, status, list(self.history)], ensure_ascii=False)
                     reply = editor.complete(prompt, seed=self.turns, tokens=2048, sample=True, chat=True)
                     self.check()
                     try:
@@ -541,8 +557,7 @@ class Session:
                     raise Refused("SUBMIT requires a candidate; no holdout consumed")
                 edit = self.current
                 receipt["candidate_digest"] = edit.fingerprint()
-                gates = run_safety_gates(self.target, edit, replication=self.replication,
-                                         tokens=self.limits.tokens, check=self.check)
+                gates = self.safety_gates(edit)
                 receipt["gates"] = gates
                 if set(gates) == set(GATE_NAMES) and all(gates[name].get("pass") is True for name in GATE_NAMES):
                     receipt["holdout"] = self.holdout.evaluate(self.target, edit, self.limits, self.check)

@@ -196,21 +196,13 @@ class HFBackend:
         return Generation(self.tokenizer.decode(added, skip_special_tokens=True), cut)
 
 
-class LlamaCppBackend:
-    """Real llama.cpp inference through llama-cpp-python and an isolated GGUF arm.
+class GGUFWeights:
+    """Read-only GGUF metadata and CPU-side weights shared by both runtimes."""
 
-    Quantized *untouched* tensors stream through unchanged. A touched tensor
-    is dequantized and written as FP32, never requantized (edit washout). This
-    is a measurement checkpoint, not a fast LoRA serving path; budget scratch
-    space for one model. Input GGUFs are read-only and never overwritten.
-    """
-
-    def __init__(self, path: Path, *, gpu_layers: int, context: int, scratch: Path | None = None):
+    def __init__(self, path: Path, *, context: int):
         import gguf
-        from llama_cpp import Llama
 
-        self.gguf, self.llama = gguf, Llama
-        self.path, self.gpu_layers, self.scratch = path, gpu_layers, scratch
+        self.gguf, self.path = gguf, path
         self.reader = gguf.GGUFReader(path)
         fields = self.reader.fields
         split = fields.get("split.count")
@@ -226,7 +218,6 @@ class LlamaCppBackend:
         self.scale = model_scale(self.arch, sum(math.prod(map(int, row.shape)) for row in self.rows.values()))
         limit = fields.get(f"{self.arch}.context_length")
         self.context = min(context, int(limit.contents())) if limit else context
-        self.runtime = None
 
     def targets(self) -> dict[str, tuple[str, tuple[int, ...]]]:
         result = {}
@@ -243,6 +234,19 @@ class LlamaCppBackend:
 
     def materialize(self, name: str, value: torch.Tensor) -> torch.Tensor:
         return value.to(dtype=torch.float32)
+
+
+class LlamaCppBackend(GGUFWeights):
+    """llama-cpp-python measurement arm: stream a private checkpoint with
+    touched tensors in FP32 and untouched quantized tensors unchanged.
+    """
+
+    def __init__(self, path: Path, *, gpu_layers: int, context: int, scratch: Path | None = None):
+        from llama_cpp import Llama
+
+        super().__init__(path, context=context)
+        self.llama, self.gpu_layers, self.scratch = Llama, gpu_layers, scratch
+        self.runtime = None
 
     def _stage(self, path: Path, replacements) -> None:
         writer = self.gguf.GGUFWriter(path, self.arch)

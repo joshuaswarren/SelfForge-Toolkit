@@ -402,10 +402,11 @@ def _code_has_marker(src: str) -> bool:
             if tok.type in (tokenize.COMMENT, tokenize.STRING):
                 continue
             tail += tok.string.lower()
-            if len(tail) > 64:
-                tail = tail[-32:]
             if any(m in tail for m in _COMPILED_MARKERS):
                 return True
+            # Only discard old text after checking the entire new token.
+            if len(tail) > 64:
+                tail = tail[-32:]
     except (tokenize.TokenError, IndentationError, SyntaxError):
         # partial code tokens plus the raw source, as _code_only produced them
         return _has_compile_marker(tail + src)

@@ -409,6 +409,15 @@ def _pool_corpus(n=96):
     return rows
 
 
+def test_long_compile_marker_identifiers_match_before_tail_trimming():
+    suffix = "_generated_specialization" * 4
+    for expr in (f"load_inline{suffix}()", f"torch.compile{suffix}()"):
+        src = f"def kernel():\n    return {expr}\n"
+        assert gate._has_compile_marker(gate._code_only(src))
+        assert gate._code_has_marker(src)
+        assert "eager_wrapper" not in kinds(src)
+
+
 def test_needles_cover_every_marker():
     # Soundness: a real marker hit requires its needle set in the raw source,
     # so gating tokenize on _maybe_marker can never drop a true hit.

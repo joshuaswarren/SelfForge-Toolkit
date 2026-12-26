@@ -63,20 +63,49 @@ def empty_dag(k: int, device=None) -> torch.Tensor:
     return torch.zeros(k, k, dtype=torch.bool, device=device)
 
 
+def _peel_batch(dep: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Batched Kahn peel on ``[B, K, K]`` bool adjacency in O(B * K^2).
+
+    Returns ``(removed [B, K] bool, in_deg [B, K] int32)`` where ``~removed``
+    is the cyclic core and ``in_deg[b, v]`` is the remaining in-degree from
+    the cyclic core for every ``v`` with ``~removed[b, v]``.
+    """
+    B, K, _ = dep.shape
+    device = dep.device
+    dep_i32 = dep.to(torch.int32)
+    in_deg = dep_i32.sum(dim=-2, dtype=torch.int32)
+    removed = torch.zeros((B, K), dtype=torch.bool, device=device)
+    if B == 0 or K == 0:
+        return removed, in_deg
+    dep_flat = dep_i32.reshape(B * K, K)
+    while True:
+        zero_in = (~removed) & (in_deg == 0)
+        if not bool(zero_in.any()):
+            break
+        removed |= zero_in
+        bu = zero_in.nonzero(as_tuple=False)
+        rows = bu[:, 0] * K + bu[:, 1]
+        in_deg.index_add_(0, bu[:, 0], dep_flat.index_select(0, rows), alpha=-1)
+    return removed, in_deg
+
+
 def _peel(d: torch.Tensor) -> torch.Tensor:
     """Kahn-peel a copy of one adjacency; returns the still-cyclic nodes."""
-    work = d.clone()
-    k = d.shape[0]
-    removed = torch.zeros(k, dtype=torch.bool, device=d.device)
-    progress = True
-    while progress:
-        zero_in = (~removed) & (work.sum(0) == 0)
-        progress = bool(zero_in.any())
-        if progress:
-            removed[zero_in] = True
-            work[zero_in, :] = False
-            work[:, zero_in] = False
-    return ~removed
+    removed, _ = _peel_batch(d.unsqueeze(0))
+    return ~removed[0]
+
+
+def _break_cycles_fallback(d: torch.Tensor, score_b: torch.Tensor) -> None:
+    """Exact baseline loop for graphs containing NaN or +inf cyclic scores."""
+    while True:
+        cyclic = _peel(d)
+        if not bool(cyclic.any()):
+            break
+        core = cyclic[:, None] & cyclic[None, :]
+        edge_scores = torch.where(d & core, score_b,
+                                  torch.full_like(score_b, math.inf))
+        flat = int(edge_scores.argmin())
+        d[flat // d.shape[1], flat % d.shape[1]] = False
 
 
 def break_cycles(dep: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
@@ -87,18 +116,74 @@ def break_cycles(dep: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
     strongest teacher beliefs and stays deterministic. [B, K, K] -> [B, K, K].
     """
     dep = dep.clone()
-    for b in range(dep.shape[0]):
+    B, K, _ = dep.shape
+    if B == 0 or K == 0:
+        return dep
+    removed, in_deg = _peel_batch(dep)
+    cyclic_all = ~removed
+    cyclic_batches = cyclic_all.any(dim=1).nonzero(as_tuple=False).flatten().tolist()
+    if not cyclic_batches:
+        return dep
+
+    rem_b: list[int] = []
+    rem_u: list[int] = []
+    rem_v: list[int] = []
+    for b in cyclic_batches:
         d = dep[b]
-        while True:
-            cyclic = _peel(d)
-            if not cyclic.any():
+        cyclic = cyclic_all[b]
+        core_edges = d & (cyclic[:, None] & cyclic[None, :])
+        uv = core_edges.nonzero(as_tuple=False)
+        edge_s = scores[b, uv[:, 0], uv[:, 1]]
+        if bool((torch.isnan(edge_s) | (edge_s == math.inf)).any()):
+            _break_cycles_fallback(d, scores[b])
+            continue
+
+        # nonzero returns row-major (u, v); stable argsort preserves exact
+        # flat-index tie-breaking identical to edge_scores.argmin().
+        order = torch.argsort(edge_s, stable=True)
+        uv_cpu = uv.cpu()
+        u_all = uv_cpu[:, 0].tolist()
+        v_all = uv_cpu[:, 1].tolist()
+        out_adj: list[list[int]] = [[] for _ in range(K)]
+        for u, v in zip(u_all, v_all):
+            out_adj[u].append(v)
+        ord_list = order.cpu().tolist()
+        alive = cyclic.cpu().tolist()
+        deg = in_deg[b].cpu().tolist()
+        alive_cnt = sum(alive)
+        dropped = bytearray(K * K)
+
+        for ei in ord_list:
+            if alive_cnt == 0:
                 break
-            # Only edges inside the cyclic core can be on a cycle.
-            core = cyclic[:, None] & cyclic[None, :]
-            edge_scores = torch.where(d & core, scores[b],
-                                      torch.full_like(scores[b], math.inf))
-            flat = int(edge_scores.argmin())
-            d[flat // d.shape[1], flat % d.shape[1]] = False
+            u = u_all[ei]
+            v = v_all[ei]
+            if not (alive[u] and alive[v]):
+                continue
+            dropped[u * K + v] = 1
+            rem_b.append(b)
+            rem_u.append(u)
+            rem_v.append(v)
+            deg[v] -= 1
+            if deg[v] == 0:
+                alive[v] = False
+                alive_cnt -= 1
+                stack = [v]
+                while stack:
+                    cur = stack.pop()
+                    row_off = cur * K
+                    for nxt in out_adj[cur]:
+                        if alive[nxt] and not dropped[row_off + nxt]:
+                            deg[nxt] -= 1
+                            if deg[nxt] == 0:
+                                alive[nxt] = False
+                                alive_cnt -= 1
+                                stack.append(nxt)
+    if rem_b:
+        rb = torch.tensor(rem_b, dtype=torch.long, device=dep.device)
+        ru = torch.tensor(rem_u, dtype=torch.long, device=dep.device)
+        rv = torch.tensor(rem_v, dtype=torch.long, device=dep.device)
+        dep[rb, ru, rv] = False
     return dep
 
 
@@ -124,6 +209,25 @@ def ready_mask(dag: torch.Tensor, revealed: torch.Tensor) -> torch.Tensor:
     return ~revealed & ~unmet
 
 
+def _ready_schedule(dag: torch.Tensor, order: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute exact per-position reveal step and prerequisite completion step.
+
+    Returns ``(reveal_step, prereq_done)`` of shape ``[B, K]`` (int32).
+    Position ``i`` is ready at step ``t`` iff ``prereq_done[b, i] < t <= reveal_step[b, i]``.
+    """
+    B, T = order.shape
+    K = dag.shape[-1]
+    device = order.device
+    reveal_step = torch.full((B, K), T, dtype=torch.int32, device=device)
+    if T > 0 and K > 0:
+        steps = torch.arange(T, dtype=torch.int32, device=device).expand(B, T)
+        reveal_step.scatter_reduce_(1, order.long(), steps, reduce="amin", include_self=True)
+    if K == 0:
+        return reveal_step, torch.empty((B, 0), dtype=torch.int32, device=device)
+    prereq_done = torch.where(dag, reveal_step.unsqueeze(-1), -1).amax(dim=-2)
+    return reveal_step, prereq_done
+
+
 def sample_reveal_order(dag: torch.Tensor, generator: torch.Generator | None = None,
                         weights: torch.Tensor | None = None) -> torch.Tensor:
     """Sample an order from the DAG-induced distribution: at each step a
@@ -132,21 +236,46 @@ def sample_reveal_order(dag: torch.Tensor, generator: torch.Generator | None = N
     a uniform permutation (MDLM). Returns order [B, K] of position ids.
     """
     B, K = dag.shape[:2]
-    revealed = torch.zeros(B, K, dtype=torch.bool, device=dag.device)
-    order = torch.empty(B, K, dtype=torch.long, device=dag.device)
+    device = dag.device
+    revealed = torch.zeros(B, K, dtype=torch.bool, device=device)
+    order = torch.empty(B, K, dtype=torch.long, device=device)
+    if B == 0 or K == 0:
+        return order
+    shared_dag = B > 1 and dag.stride(0) == 0
+    if shared_dag:
+        dag0_i32 = dag[0].to(torch.int32)
+        unmet = dag0_i32.sum(dim=0, dtype=torch.int32).unsqueeze(0).expand(B, K).clone()
+    else:
+        dag_i32 = dag.to(torch.int32)
+        unmet = dag_i32.sum(dim=-2, dtype=torch.int32)
+        dag_flat = dag_i32.reshape(B * K, K)
+        row_offset = torch.arange(B, device=device) * K
     for t in range(K):
-        ready = ready_mask(dag, revealed)
-        w = ready.float() if weights is None else ready.float() * weights
-        # No epsilon smoothing: only ready positions may carry mass, else a
-        # re-picked (already revealed) position corrupts the order. Zero-mass
-        # rows (empty ready set or zeroed caller weights) fall back to
-        # ready-uniform, then to unrevealed-uniform.
-        fallback = torch.where(ready.any(-1, keepdim=True), ready.float(),
-                               (~revealed).float())
-        w = torch.where(w.sum(-1, keepdim=True) > 0, w, fallback)
+        ready = (~revealed) & (unmet == 0)
+        ready_f = ready.float()
+        if weights is None:
+            w = ready_f
+            has_w = ready.any(-1, keepdim=True)
+            if not bool(has_w.all()):
+                w = torch.where(has_w, ready_f, (~revealed).float())
+        else:
+            w = ready_f * weights
+            # No epsilon smoothing: only ready positions may carry mass, else a
+            # re-picked (already revealed) position corrupts the order. Zero-mass
+            # rows (empty ready set or zeroed caller weights) fall back to
+            # ready-uniform, then to unrevealed-uniform.
+            has_w = w.sum(-1, keepdim=True) > 0
+            if not bool(has_w.all()):
+                fallback = torch.where(ready.any(-1, keepdim=True), ready_f,
+                                       (~revealed).float())
+                w = torch.where(has_w, w, fallback)
         pick = torch.multinomial(w, 1, generator=generator).squeeze(-1)
         order[:, t] = pick
         revealed.scatter_(1, pick.unsqueeze(1), True)
+        if shared_dag:
+            unmet.sub_(dag0_i32.index_select(0, pick))
+        else:
+            unmet.sub_(dag_flat.index_select(0, row_offset + pick))
     return order
 
 
@@ -158,16 +287,56 @@ def reveal_logprob(dag: torch.Tensor, order: torch.Tensor,
     exactly 0 and under an empty DAG it is -log(K!).
     """
     B, K = order.shape
-    revealed = torch.zeros(B, K, dtype=torch.bool, device=dag.device)
-    logp = torch.zeros(B, device=dag.device)
-    for t in range(K):
-        ready = ready_mask(dag, revealed)
-        w = ready.float() if weights is None else ready.float() * weights
-        total = w.sum(-1).clamp(min=1e-9)
-        pw = torch.gather(w, 1, order[:, t:t + 1]).squeeze(-1)
-        logp = logp + torch.log(pw / total)
-        revealed.scatter_(1, order[:, t:t + 1], True)
-    return logp
+    device = dag.device
+    if K == 0:
+        return torch.zeros(B, device=device)
+    reveal_step, prereq_done = _ready_schedule(dag, order)
+    t_idx = torch.arange(K, dtype=reveal_step.dtype, device=device).unsqueeze(0)
+    picked_ready = (reveal_step.gather(1, order) >= t_idx) & (prereq_done.gather(1, order) < t_idx)
+
+    if weights is None:
+        # Each position i is ready on the exact half-open interval
+        # [prereq_done[b, i] + 1, reveal_step[b, i] + 1); exact int64 sweep
+        # computes per-step ready cardinalities in O(B * K) with zero cancellation.
+        active = prereq_done < reveal_step
+        enter = torch.where(active, prereq_done + 1, K + 1).long()
+        leave = torch.where(active, reveal_step + 1, K + 1).long()
+        ones = active.to(torch.int64)
+        diff = torch.zeros((B, K + 2), dtype=torch.int64, device=device)
+        diff.scatter_add_(1, enter, ones)
+        diff.scatter_add_(1, leave, -ones)
+        total = diff[:, :K].cumsum(dim=1).to(torch.float32).clamp(min=1e-9)
+        pw = picked_ready.to(torch.float32)
+        return torch.log(pw / total).sum(dim=-1)
+
+    steps = t_idx.unsqueeze(-1)  # [1, K, 1]
+    ready = (reveal_step.unsqueeze(1) >= steps) & (prereq_done.unsqueeze(1) < steps)
+    w_dtype = torch.promote_types(torch.float32, weights.dtype)
+    if bool(torch.isfinite(weights).all()):
+        w_ready = ready.to(w_dtype)
+        w_t = weights.to(w_dtype)
+        if w_t.ndim == 1:
+            total = torch.matmul(w_ready, w_t).clamp(min=1e-9)
+            w_picked = w_t[order]
+        elif w_t.ndim == 2 and w_t.shape[0] == 1:
+            w_1d = w_t.squeeze(0)
+            total = torch.matmul(w_ready, w_1d).clamp(min=1e-9)
+            w_picked = w_1d[order]
+        elif w_t.ndim == 2 and w_t.shape[0] == B:
+            total = torch.bmm(w_ready, w_t.unsqueeze(-1)).squeeze(-1).clamp(min=1e-9)
+            w_picked = w_t.gather(1, order)
+        else:
+            w_full = ready.float() * weights.unsqueeze(1)
+            total = w_full.sum(dim=-1).clamp(min=1e-9)
+            w_picked = w_full.gather(-1, order.unsqueeze(-1)).squeeze(-1)
+            return torch.log(w_picked / total).sum(dim=-1)
+        pw = torch.where(picked_ready, w_picked, torch.zeros_like(w_picked))
+        return torch.log(pw / total).sum(dim=-1)
+
+    w_full = ready.float() * weights.unsqueeze(1)
+    total = w_full.sum(dim=-1).clamp(min=1e-9)
+    pw = w_full.gather(-1, order.unsqueeze(-1)).squeeze(-1)
+    return torch.log(pw / total).sum(dim=-1)
 
 
 def order_positions(order: torch.Tensor) -> torch.Tensor:
@@ -186,8 +355,8 @@ def dag_violations(dag: torch.Tensor, order: torch.Tensor) -> torch.Tensor:
     pos = order_positions(order)
     # (j, i) entry: pos[j] > pos[i] means i came first -- a violation.
     viol = dag & (pos.unsqueeze(-1) > pos.unsqueeze(-2))
-    edges = dag.float().sum((-1, -2)).clamp(min=1.0)
-    return viol.float().sum((-1, -2)) / edges
+    edges = dag.sum((-1, -2)).to(torch.float32).clamp(min=1.0)
+    return viol.sum((-1, -2)).to(torch.float32) / edges
 
 
 def maple_elbo(pos_logits: torch.Tensor, value_logprob: torch.Tensor,
@@ -204,17 +373,17 @@ def maple_elbo(pos_logits: torch.Tensor, value_logprob: torch.Tensor,
     value_logprob [B, T, K]: per-step log p(x_i | ctx) evaluated at targets.
     order [B, T]: the sampled teacher order (a valid linear extension).
     """
-    B, T, K = pos_logits.shape
-    revealed = torch.zeros(B, K, dtype=torch.bool, device=pos_logits.device)
-    terms = []
-    for t in range(T):
-        ready = ready_mask(dag, revealed)
-        logits = pos_logits[:, t].masked_fill(~ready, -math.inf)
-        lp_pos = F.log_softmax(logits, -1).gather(-1, order[:, t:t + 1]).squeeze(-1)
-        lp_val = value_logprob[:, t].gather(-1, order[:, t:t + 1]).squeeze(-1)
-        terms.append(-(lp_pos + lp_val))
-        revealed.scatter_(1, order[:, t:t + 1], True)
-    return torch.stack(terms, -1).mean(-1)
+    _, T, _ = pos_logits.shape
+    if T == 0:
+        raise RuntimeError("stack expects a non-empty TensorList")
+    reveal_step, prereq_done = _ready_schedule(dag, order)
+    steps = torch.arange(T, dtype=reveal_step.dtype, device=pos_logits.device).view(1, T, 1)
+    ready = (reveal_step.unsqueeze(1) >= steps) & (prereq_done.unsqueeze(1) < steps)
+    logits = pos_logits.masked_fill(~ready, -math.inf)
+    idx = order.unsqueeze(-1)
+    lp_pos = F.log_softmax(logits, dim=-1).gather(-1, idx).squeeze(-1)
+    lp_val = value_logprob.gather(-1, idx).squeeze(-1)
+    return -(lp_pos + lp_val).mean(dim=-1)
 
 
 def gaussian_logprob(mu: torch.Tensor, target: torch.Tensor,
@@ -438,12 +607,52 @@ def maple_ladir_elbo(model: MapleLaDiR, dag: torch.Tensor,
     """The fused objective: exact negative ELBO over (reveal position,
     latent value) for Uni-LaDiR thoughts under a MAPLE teacher order.
 
-    Runs K teacher-forced reveal steps -- one backbone pass per step --
-    collecting per-step position logits and per-position Gaussian log-probs,
-    then defers to maple_elbo for the support-restricted accumulation.
+    Evaluates all K teacher-forced reveal steps in a single batched backbone
+    pass (with hoisted context/time projections and target-only value-head
+    evaluation), then applies support-restricted ELBO accumulation.
     x0 [B, K, D] clean teacher latents, ctx [B, C] -> loss [B].
     """
-    B, K, _ = x0.shape
+    B, K, D = x0.shape
+    if K == 0:
+        raise RuntimeError("stack expects a non-empty TensorList")
+
+    if (type(model).forward_step is MapleLaDiR.forward_step
+            and type(model.backbone).hidden is LatentDenoiser.hidden):
+        device = x0.device
+        order_k = order[:, :K] if order.shape[1] != K else order
+        reveal_step, prereq_done = _ready_schedule(dag, order_k)
+        steps = torch.arange(K, dtype=reveal_step.dtype, device=device).view(1, K, 1)
+        revealed_all = reveal_step.unsqueeze(1) < steps
+        ready_all = (reveal_step.unsqueeze(1) >= steps) & (prereq_done.unsqueeze(1) < steps)
+
+        backbone = model.backbone
+        inp = torch.where(
+            revealed_all.unsqueeze(-1),
+            x0.unsqueeze(1),
+            backbone.mask_tok.view(1, 1, 1, D),
+        ).reshape(B * K, K, D)
+        c_ctx = backbone.ctx_proj(ctx)
+        t_seq = torch.arange(K, device=device)
+        c_t = backbone.t_proj(_sinusoid(t_seq, backbone.dim))
+        c = (c_ctx.unsqueeze(1) + c_t.unsqueeze(0)).reshape(B * K, backbone.dim)
+
+        h = inp + backbone.pos_emb.weight[:K]
+        for blk in backbone.blocks:
+            h = blk(h, c)
+        h = h.view(B, K, K, D)
+
+        pos_logits = model.pos_head(h).squeeze(-1)
+        idx = order_k.unsqueeze(-1)
+        logits = pos_logits.masked_fill(~ready_all, -math.inf)
+        lp_pos = F.log_softmax(logits, dim=-1).gather(-1, idx).squeeze(-1)
+
+        gather_idx = idx.unsqueeze(-1).expand(B, K, 1, D)
+        h_target = h.gather(2, gather_idx).squeeze(2)
+        mu_target = model.val_head(h_target)
+        x0_target = x0.gather(1, idx.expand(B, K, D))
+        lp_val = gaussian_logprob(mu_target, x0_target, model.value_sigma) / D
+        return -(lp_pos + lp_val).mean(dim=-1)
+
     revealed = torch.zeros(B, K, dtype=torch.bool, device=x0.device)
     ones = torch.ones(B, 1, dtype=torch.bool, device=x0.device)
     pos_steps, val_steps = [], []
@@ -453,7 +662,7 @@ def maple_ladir_elbo(model: MapleLaDiR, dag: torch.Tensor,
         pos_steps.append(pos_logits)
         # Per-dim mean keeps the value term on a categorical-CE scale like
         # MAPLE's token term; summed NLL would dwarf the position term.
-        val_steps.append(gaussian_logprob(mu, x0, model.value_sigma) / x0.shape[-1])
+        val_steps.append(gaussian_logprob(mu, x0, model.value_sigma) / D)
         # Out-of-place: forward_step saved `revealed` for backward.
         revealed = revealed.scatter(1, order[:, t:t + 1], ones)
     return maple_elbo(torch.stack(pos_steps, 1), torch.stack(val_steps, 1),
@@ -469,12 +678,42 @@ def model_reveal_order(model: MapleLaDiR, x0: torch.Tensor, ctx: torch.Tensor,
     (unrestricted -- violations vs the teacher DAG are the eval metric
     MAPLE reports). [B, K].
     """
-    B, K, _ = x0.shape
-    revealed = torch.zeros(B, K, dtype=torch.bool, device=x0.device)
-    order = torch.empty(B, K, dtype=torch.long, device=x0.device)
+    B, K, D = x0.shape
+    device = x0.device
+    revealed = torch.zeros(B, K, dtype=torch.bool, device=device)
+    order = torch.empty(B, K, dtype=torch.long, device=device)
+    if B == 0 or K == 0:
+        return order
+
+    fast = (type(model).forward_step is MapleLaDiR.forward_step
+            and type(model.backbone).hidden is LatentDenoiser.hidden)
+    if fast:
+        backbone = model.backbone
+        c_ctx = backbone.ctx_proj(ctx)
+        c_t = backbone.t_proj(_sinusoid(torch.arange(K, device=device), backbone.dim))
+        pos_emb = backbone.pos_emb.weight[:K]
+        inp = backbone.mask_tok.view(1, 1, D).expand(B, K, D).clone()
+        batch_idx = torch.arange(B, device=device)
+        for t in range(K):
+            h = inp + pos_emb
+            c = c_ctx + c_t[t]
+            for blk in backbone.blocks:
+                h = blk(h, c)
+            pos_logits = model.pos_head(h).squeeze(-1)
+            logits = pos_logits.masked_fill(revealed, -math.inf)
+            if greedy:
+                pick = logits.argmax(-1)
+            else:
+                pick = torch.multinomial(logits.softmax(-1), 1,
+                                         generator=generator).squeeze(-1)
+            order[:, t] = pick
+            revealed[batch_idx, pick] = True
+            inp[batch_idx, pick] = x0[batch_idx, pick]
+        return order
+
     for t in range(K):
-        pos_logits, mu = model.forward_step(
-            x0, revealed, torch.full((B,), t, device=x0.device), ctx)
+        pos_logits, _mu = model.forward_step(
+            x0, revealed, torch.full((B,), t, device=device), ctx)
         logits = pos_logits.masked_fill(revealed, -math.inf)
         if greedy:
             pick = logits.argmax(-1)

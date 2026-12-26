@@ -225,6 +225,109 @@ def q4_k_decode(data: bytes) -> np.ndarray:
     return (scale * codes + offset).reshape(-1)
 
 
+def _coordinate_batches(n_rows, n_cols, use_u, use_v):
+    if not use_v:  # Only columns share state: all columns of a row can go together.
+        for i in range(n_rows):
+            yield slice(i, i + 1), slice(None)
+    elif not use_u:  # Only rows share state.
+        for j in range(n_cols):
+            yield slice(None), slice(j, j + 1)
+    else:
+        for level in range(n_rows + n_cols - 1):
+            first = max(0, level - n_cols + 1)
+            stop = min(n_rows, level + 1)
+            last_col = level - stop + 1
+            yield slice(first, stop), slice(level - first, last_col - 1 if last_col else None, -1)
+
+
+def _row_dot(a, b):
+    # Batch independent vector dots, keeping each vector's original stride
+    # and matmul's dot reduction instead of replacing it with an einsum/sum.
+    return (a[:, None, :] @ b[:, :, None])[:, 0, 0]
+
+
+def _scalar_flips(err, delta, immutable, u, v, penalty):
+    """Keep the original sparse traversal for tiny or mostly fixed edits."""
+    ru = u.T @ err if u is not None else None
+    rv = err @ v if v is not None else None
+    switched = np.zeros(err.shape, dtype=bool)
+    coordinates = np.where(~immutable)
+    for _ in range(3):
+        improved = False
+        for i, j in zip(*coordinates):
+            d = delta[i, j] * (-1 if switched[i, j] else 1)
+            gain = d * (2 * err[i, j] + d)
+            if ru is not None:
+                col = u[i]
+                gain += penalty * d * (2 * (ru[:, j] @ col) + d * (col @ col))
+            if rv is not None:
+                row = v[j]
+                gain += penalty * d * (2 * (rv[i] @ row) + d * (row @ row))
+            if gain < 0:
+                improved = True
+                switched[i, j] = not switched[i, j]
+                err[i, j] += d
+                if ru is not None:
+                    ru[:, j] += d * u[i]
+                if rv is not None:
+                    rv[i] += d * v[j]
+        if not improved:
+            break
+    return switched
+
+
+def _wavefront_flips(err, delta, immutable, u, v, penalty):
+    """Coordinate descent with the same per-row and per-column update order."""
+    ru = u.T @ err if u is not None else None
+    rv = err @ v if v is not None else None
+    u2 = _row_dot(u, u) if u is not None else None
+    v2 = _row_dot(v, v) if v is not None else None
+    switched = np.zeros(err.shape, dtype=bool)
+    rows, cols = (np.arange(size) for size in err.shape)
+    batches = list(_coordinate_batches(*err.shape, u is not None, v is not None))
+
+    # A coordinate only reads/writes its row residual RV and column
+    # residual UᵀR. Anti-diagonals have no repeated rows or columns, and
+    # still visit every row left-to-right and every column top-to-bottom.
+    for _ in range(3):
+        improved = False
+        for rs, cs in batches:
+            i, j = np.broadcast_arrays(rows[rs], cols[cs])
+            active = ~immutable[i, j]
+            if not active.any():
+                continue
+            d = delta[i, j] * np.where(switched[i, j], -1, 1)
+            gain = d * (2 * err[i, j] + d)
+            if ru is not None:
+                gain += penalty * d * (2 * _row_dot(ru[:, cs].T, u[rs]) + d * u2[rs])
+            if rv is not None:
+                gain += penalty * d * (2 * _row_dot(rv[rs], v[cs]) + d * v2[cs])
+            flip = active & (gain < 0)
+            if not flip.any():
+                continue
+            improved = True
+            i, j, d = i[flip], j[flip], d[flip]
+            switched[i, j] = ~switched[i, j]
+            err[i, j] += d
+            if ru is not None:
+                ru[:, j] += d * u[i].T
+            if rv is not None:
+                rv[i] += d[:, None] * v[j]
+        if not improved:
+            break
+    return switched
+
+
+def _coordinate_flips(err, delta, immutable, u, v, penalty):
+    n_rows, n_cols = err.shape
+    n_batches = n_rows if v is None else n_cols if u is None else n_rows + n_cols - 1
+    movable = err.size - np.count_nonzero(immutable)
+    # Below an average of eight movable cells per batch, gathering sparse
+    # coordinates costs less than staging a full set of batched dot products.
+    solve = _scalar_flips if movable <= 8 * n_batches else _wavefront_flips
+    return solve(err, delta, immutable, u, v, penalty)
+
+
 def _bilateral(target, old, scale, offset, lattice, codebook, u, v, penalty):
     """Adjacent bracketing codes; accept a flip only if the joint objective strictly drops."""
     x = np.atleast_2d(target)
@@ -255,34 +358,11 @@ def _bilateral(target, old, scale, offset, lattice, codebook, u, v, penalty):
     preserve = (scale == 0) | (x == scale * old_values[old] + offset)
     immutable = preserve | (z == lattice[near])
     first = np.where(preserve, old, first)
-    if (u is None and v is None) or penalty == 0:
+    if (u is None and v is None) or penalty == 0 or immutable.all():
         return first.reshape(target.shape)
     err = scale * old_values[first] + offset - x
-    ru = u.T @ err if u is not None else None
-    rv = err @ v if v is not None else None
     delta = scale * (lattice[other] - lattice[near])
-    switched = np.zeros(x.shape, dtype=bool)
-    for _ in range(3):
-        improved = False
-        for i, j in zip(*np.where(~immutable)):
-            d = delta[i, j] * (-1 if switched[i, j] else 1)
-            gain = d * (2 * err[i, j] + d)
-            if ru is not None:
-                col = u[i]
-                gain += penalty * d * (2 * (ru[:, j] @ col) + d * (col @ col))
-            if rv is not None:
-                row = v[j]
-                gain += penalty * d * (2 * (rv[i] @ row) + d * (row @ row))
-            if gain < 0:
-                improved = True
-                switched[i, j] = not switched[i, j]
-                err[i, j] += d
-                if ru is not None:
-                    ru[:, j] += d * u[i]
-                if rv is not None:
-                    rv[i] += d * v[j]
-        if not improved:
-            break
+    switched = _coordinate_flips(err, delta, immutable, u, v, penalty)
     return np.where(switched, second, first).reshape(target.shape)
 
 

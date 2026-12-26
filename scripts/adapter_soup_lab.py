@@ -375,6 +375,19 @@ def concat_lora_soup(
 # Core souping & merging algorithms (operate on delta or full-weight dicts)
 # ---------------------------------------------------------------------------
 
+def _merge_linear_tensor(
+    tensors: Sequence[torch.Tensor],
+    ws: Sequence[float],
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """In-place FP64 weighted sum for one tensor."""
+    acc = torch.zeros_like(tensors[0], dtype=torch.float64)
+    for t, w in zip(tensors, ws):
+        if w != 0.0:
+            acc.add_(t.to(torch.float64), alpha=w)
+    return acc.to(dtype=out_dtype)
+
+
 def merge_linear(
     state_dicts: Sequence[StateDict],
     weights: Sequence[float],
@@ -394,28 +407,164 @@ def merge_linear(
         if not t0.is_floating_point() or not _in_layer_scope(k, layer_indices):
             out[k] = t0.clone()
             continue
-        acc = torch.zeros_like(t0, dtype=torch.float64)
-        for sd, w in zip(state_dicts, ws):
-            acc = acc + sd[k].to(torch.float64) * w
-        out[k] = acc.to(dtype=t0.dtype)
+        out[k] = _merge_linear_tensor([sd[k] for sd in state_dicts], ws, t0.dtype)
         merged_keys += 1
     return out, {"method": "linear", "weights": ws, "merged_keys": merged_keys, "total_keys": len(keys)}
 
 
-def _trim_tensor(delta: torch.Tensor, density: float) -> torch.Tensor:
-    """Keep top-``density`` fraction of entries by absolute magnitude; zero rest."""
+def _validate_density(density: float) -> float:
     # True == 1.0 numerically, so a bool density would silently mean "keep all"
     if isinstance(density, bool) or not (0.0 < density <= 1.0):
         raise ValueError(f"density must be in (0, 1], got {density!r}")
-    if density >= 1.0 or delta.numel() == 0:
-        return delta.clone()
-    flat_abs = delta.abs().reshape(-1)
-    k = max(1, int(math.ceil(flat_abs.numel() * density)))
-    if k >= flat_abs.numel():
-        return delta.clone()
+    return float(density)
+
+
+def _trim_tensor_inplace(delta: torch.Tensor, density: float) -> torch.Tensor:
+    """In-place top-``density`` magnitude trim; computes ``abs`` once and avoids copies."""
+    density = _validate_density(density)
+    n = delta.numel()
+    if density >= 1.0 or n == 0:
+        return delta
+    k = max(1, int(math.ceil(n * density)))
+    if k >= n:
+        return delta
+    abs_d = delta.abs()
     # kthvalue finds the (N - k + 1)-th smallest element = k-th largest threshold.
-    thresh = torch.kthvalue(flat_abs, flat_abs.numel() - k + 1).values
-    return torch.where(delta.abs() >= thresh, delta, torch.zeros_like(delta))
+    thresh = torch.kthvalue(abs_d.reshape(-1), n - k + 1).values
+    delta.masked_fill_(~(abs_d >= thresh), 0.0)
+    return delta
+
+
+def _trim_tensor(delta: torch.Tensor, density: float) -> torch.Tensor:
+    """Keep top-``density`` fraction of entries by absolute magnitude; zero rest."""
+    _validate_density(density)
+    return _trim_tensor_inplace(delta.clone(), density)
+
+
+def _exact_quantile_1d(abs_d: torch.Tensor, q: float) -> float:
+    """O(N) exact linear-interpolation quantile via ``torch.kthvalue``.
+
+    Matches ``torch.quantile(abs_d, q, interpolation="linear")`` while avoiding
+    an O(N log N) full sort and supporting tensors with ``numel() > 2**24``
+    (where ``torch.quantile`` raises ``RuntimeError`` on 30B-35B embeddings).
+    """
+    n = abs_d.numel()
+    if n == 0:
+        return 0.0
+    if q <= 0.0:
+        return float(abs_d.min().item())
+    if q >= 1.0:
+        return float(abs_d.max().item())
+    pos = float(q) * (n - 1)
+    lo_idx = int(math.floor(pos))
+    hi_idx = int(math.ceil(pos))
+    v_lo = float(torch.kthvalue(abs_d, lo_idx + 1).values.item())
+    if lo_idx == hi_idx:
+        return v_lo
+    v_hi = float(torch.kthvalue(abs_d, hi_idx + 1).values.item())
+    return v_lo + (pos - lo_idx) * (v_hi - v_lo)
+
+
+def _breadcrumbs_mask_inplace(delta: torch.Tensor, beta: float, gamma: float) -> float:
+    """In-place double-sided magnitude mask (Breadcrumbs); returns kept fraction."""
+    n = delta.numel()
+    if n <= 2 or (beta == 0.0 and gamma == 0.0):
+        return 1.0
+    abs_d = delta.abs()
+    flat = abs_d.reshape(-1)
+    lo = _exact_quantile_1d(flat, beta) if beta > 0.0 else -1.0
+    hi = _exact_quantile_1d(flat, 1.0 - gamma) if gamma > 0.0 else float("inf")
+    drop = (abs_d < lo) | (abs_d > hi) | abs_d.isnan()
+    kept_frac = 1.0 - float(torch.count_nonzero(drop).item()) / float(n)
+    delta.masked_fill_(drop, 0.0)
+    return kept_frac
+
+
+def _merge_ties_tensor(
+    tensors: Sequence[torch.Tensor],
+    ws: Sequence[float],
+    *,
+    density: float,
+    base_tensor: torch.Tensor | None,
+    anchor_idx: int,
+    scale: float,
+    out_dtype: torch.dtype,
+    dare_keep_prob: float | None = None,
+    dare_preserve_anchor: bool = True,
+    dare_gen: torch.Generator | None = None,
+    breadcrumbs_beta: float = 0.0,
+    breadcrumbs_gamma: float = 0.0,
+) -> tuple[torch.Tensor, float, float, float]:
+    """Fused in-place per-tensor TIES / DARE-TIES / Breadcrumbs-TIES kernel.
+
+    Operates on one tensor across checkpoints without materializing full-model
+    intermediate dicts or redundant FP64 copies, using 1-byte bool sign masks
+    and reusing trimmed buffers in place for disjoint denominator accumulation.
+    """
+    base = base_tensor.to(torch.float64) if base_tensor is not None else None
+    inv_keep = (1.0 / dare_keep_prob) if (dare_keep_prob is not None and dare_keep_prob < 1.0) else 1.0
+
+    trimmed: list[torch.Tensor] = []
+    for i, t in enumerate(tensors):
+        delta = t.to(torch.float64)
+        if delta is t:
+            delta = delta.clone()  # .to() aliases same-dtype input; we mutate in place below
+        if base is not None:
+            delta.sub_(base)
+        if dare_keep_prob is not None and dare_keep_prob < 1.0 and not (dare_preserve_anchor and i == anchor_idx):
+            drop_mask = torch.rand(delta.shape, generator=dare_gen) >= dare_keep_prob
+            delta.masked_fill_(drop_mask, 0.0)
+            delta.mul_(inv_keep)
+        if breadcrumbs_beta > 0.0 or breadcrumbs_gamma > 0.0:
+            _breadcrumbs_mask_inplace(delta, breadcrumbs_beta, breadcrumbs_gamma)
+        _trim_tensor_inplace(delta, density)
+        trimmed.append(delta)
+
+    # Elect sign by weighted total mass (tie-break toward anchor sign).
+    # With ``base_tensor`` set, the anchor's own task vector is identically
+    # zero, so an exact weighted-mass tie elects sign 0 -> the coordinate
+    # is dropped (no consensus), never silently inherited from one side.
+    mass = torch.zeros_like(trimmed[0])
+    for tr, w in zip(trimmed, ws):
+        # Two-rounding form (mul then add), NOT add_(alpha=) — FMA single-rounds
+        # and breaks exact tie detection that TIES sign election depends on
+        # (bit-exactness against the un-fused reference, issue: soup bench).
+        mass = mass + tr * w
+    elected_pos = mass > 0
+    elected_neg = mass < 0
+    tie = mass == 0
+    if tie.any():
+        anchor_tr = trimmed[anchor_idx]
+        elected_pos |= tie & (anchor_tr > 0)
+        elected_neg |= tie & (anchor_tr < 0)
+    del mass, tie
+
+    # Disjoint merge: weighted mean over strictly sign-agreeing non-zero trimmed entries.
+    # Reuse each ``tr`` buffer in place for ``den`` after updating ``num``.
+    num = torch.zeros_like(trimmed[0])
+    den = torch.zeros_like(trimmed[0])
+    agreed = 0.0
+    total_nz = 0.0
+    for tr, w in zip(trimmed, ws):
+        total_nz += float(torch.count_nonzero(tr).item())
+        same_sign = ((tr > 0) & elected_pos) | ((tr < 0) & elected_neg)
+        agreed += float(torch.count_nonzero(same_sign).item())
+        tr.masked_fill_(~same_sign, 0.0)
+        tr.mul_(w)
+        num.add_(tr)
+        tr.zero_()
+        tr.masked_fill_(same_sign, w)
+        den.add_(tr)
+
+    active = den > 0
+    den.masked_fill_(~active, 1.0)
+    num.div_(den)
+    if scale != 1.0:
+        num.mul_(scale)
+    if base is not None:
+        num.add_(base)
+    active_frac = float(torch.count_nonzero(active).item()) / float(active.numel()) if active.numel() > 0 else 0.0
+    return num.to(dtype=out_dtype), agreed, total_nz, active_frac
 
 
 def merge_ties(
@@ -443,6 +592,7 @@ def merge_ties(
         raise ValueError(f"anchor_idx must name a checkpoint at index 0 to {len(state_dicts) - 1}, got {anchor_idx!r}")
     if base_sd is not None:
         _validate_same_schema([base_sd, state_dicts[0]])
+    density = _validate_density(density)
     ws = _normalize_weights(weights, len(state_dicts))
     scale = float(scale)
     if not math.isfinite(scale):
@@ -459,39 +609,20 @@ def merge_ties(
             out[k] = t_anchor.clone()
             continue
 
-        base = base_sd[k].to(torch.float64) if base_sd is not None else torch.zeros_like(t_anchor, dtype=torch.float64)
-        trimmed = [_trim_tensor(sd[k].to(torch.float64) - base, density) for sd in state_dicts]
-
-        # Elect sign by weighted total mass (tie-break toward anchor sign).
-        # With ``base_sd`` set, the anchor's own task vector is identically
-        # zero, so an exact weighted-mass tie elects sign 0 -> the coordinate
-        # is dropped (no consensus), never silently inherited from one side.
-        mass = torch.zeros_like(base)
-        for tr, w in zip(trimmed, ws):
-            mass = mass + tr * w
-        anchor_sign = torch.sign(trimmed[anchor_idx])
-        elected_sign = torch.where(mass != 0, torch.sign(mass), anchor_sign)
-
-        # Disjoint merge: weighted mean over strictly sign-agreeing non-zero trimmed entries
-        num = torch.zeros_like(base)
-        den = torch.zeros_like(base)
-        agreed = 0.0
-        total_nz = 0.0
-        for tr, w in zip(trimmed, ws):
-            nz = tr != 0
-            same_sign = nz & (torch.sign(tr) == elected_sign) & (elected_sign != 0)
-            num = num + torch.where(same_sign, tr * w, torch.zeros_like(base))
-            den = den + torch.where(same_sign, torch.full_like(base, w), torch.zeros_like(base))
-            agreed += float(same_sign.sum().item())
-            total_nz += float(nz.sum().item())
-
-        active = den > 0
-        merged_delta = num / den.masked_fill(~active, 1.0)
-        out[k] = (base + scale * merged_delta).to(dtype=t_anchor.dtype)
+        merged_t, agreed, total_nz, active_frac = _merge_ties_tensor(
+            [sd[k] for sd in state_dicts],
+            ws,
+            density=density,
+            base_tensor=base_sd[k] if base_sd is not None else None,
+            anchor_idx=anchor_idx,
+            scale=scale,
+            out_dtype=t_anchor.dtype,
+        )
+        out[k] = merged_t
         merged_keys += 1
         if total_nz > 0:
             agree_rates.append(agreed / total_nz)
-        nonzero_rates.append(float(active.float().mean().item()))
+        nonzero_rates.append(active_frac)
 
     return out, {
         "method": "ties",
@@ -520,55 +651,89 @@ def merge_dare_ties(
     """DARE-TIES (Drop And REscale + TIES; Yu et al. 2024).
 
     Applies deterministic seeded Bernoulli dropout ``p = drop_rate`` with
-    ``1 / (1 - p)`` rescaling to task vectors before running TIES. By default
+    ``1 / (1 - p)`` rescaling to task vectors fused per tensor with TIES so
+    no second full-model copy is materialized in RAM. By default
     ``preserve_anchor=True`` keeps the SFT anchor intact and applies DARE only
     to RL/secondary task vectors so clean SFT capabilities are never randomly
     dropped.
     """
-    if not (0.0 <= drop_rate < 1.0):
+    if isinstance(drop_rate, bool) or not (0.0 <= drop_rate < 1.0):
         raise ValueError(f"drop_rate must be in [0, 1), got {drop_rate!r}")
     keys = _validate_same_schema(state_dicts)
+    if type(anchor_idx) is not int or anchor_idx not in range(len(state_dicts)):
+        raise ValueError(f"anchor_idx must name a checkpoint at index 0 to {len(state_dicts) - 1}, got {anchor_idx!r}")
     if base_sd is not None:
         _validate_same_schema([base_sd, state_dicts[0]])
+    density = _validate_density(density)
+    ws = _normalize_weights(weights, len(state_dicts))
+    scale = float(scale)
+    if not math.isfinite(scale):
+        raise ValueError("scale must be finite")
 
     keep_prob = 1.0 - float(drop_rate)
-    inv_keep = 1.0 / keep_prob
     gen = torch.Generator(device="cpu").manual_seed(int(seed))
 
-    dared_sds: list[dict[str, torch.Tensor]] = [{} for _ in state_dicts]
-    for k in keys:
-        for i, sd in enumerate(state_dicts):
-            t = sd[k]
-            if (
-                not t.is_floating_point()
-                or not _in_layer_scope(k, layer_indices)
-                or (preserve_anchor and i == anchor_idx)
-                or drop_rate == 0.0
-            ):
-                dared_sds[i][k] = t.clone()
-                continue
-            base = base_sd[k].to(torch.float64) if base_sd is not None else torch.zeros_like(t, dtype=torch.float64)
-            delta = t.to(torch.float64) - base
-            mask = (torch.rand(delta.shape, generator=gen) < keep_prob).to(torch.float64)
-            dared = base + delta * mask * inv_keep
-            dared_sds[i][k] = dared.to(dtype=t.dtype)
+    out: dict[str, torch.Tensor] = {}
+    agree_rates: list[float] = []
+    nonzero_rates: list[float] = []
+    merged_keys = 0
 
-    merged, info = merge_ties(
-        dared_sds,
-        weights,
-        density=density,
-        base_sd=base_sd,
-        layer_indices=layer_indices,
-        anchor_idx=anchor_idx,
-        scale=scale,
-    )
-    info.update({
+    for k in keys:
+        t_anchor = state_dicts[anchor_idx][k]
+        if not t_anchor.is_floating_point() or not _in_layer_scope(k, layer_indices):
+            out[k] = t_anchor.clone()
+            continue
+
+        merged_t, agreed, total_nz, active_frac = _merge_ties_tensor(
+            [sd[k] for sd in state_dicts],
+            ws,
+            density=density,
+            base_tensor=base_sd[k] if base_sd is not None else None,
+            anchor_idx=anchor_idx,
+            scale=scale,
+            out_dtype=t_anchor.dtype,
+            dare_keep_prob=keep_prob,
+            dare_preserve_anchor=preserve_anchor,
+            dare_gen=gen,
+        )
+        out[k] = merged_t
+        merged_keys += 1
+        if total_nz > 0:
+            agree_rates.append(agreed / total_nz)
+        nonzero_rates.append(active_frac)
+
+    return out, {
         "method": "dare_ties",
+        "density": float(density),
+        "weights": ws,
+        "scale": scale,
+        "merged_keys": merged_keys,
+        "mean_sign_agreement": round(sum(agree_rates) / len(agree_rates), 4) if agree_rates else 1.0,
+        "mean_active_fraction": round(sum(nonzero_rates) / len(nonzero_rates), 4) if nonzero_rates else 0.0,
         "drop_rate": float(drop_rate),
         "seed": int(seed),
         "preserve_anchor": bool(preserve_anchor),
-    })
-    return merged, info
+    }
+
+
+def _merge_breadcrumbs_tensor(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    *,
+    alpha: float,
+    beta: float,
+    gamma: float,
+) -> tuple[torch.Tensor, float]:
+    """In-place per-tensor Model Breadcrumbs kernel."""
+    a64 = a.to(torch.float64)
+    delta = b.to(torch.float64)
+    if delta is b:
+        delta = delta.clone()  # .to() aliases same-dtype input; we mutate in place below
+    delta.sub_(a64)
+    kept_frac = _breadcrumbs_mask_inplace(delta, beta, gamma)
+    delta.mul_(float(alpha))
+    delta.add_(a64)
+    return delta.to(dtype=a.dtype), kept_frac
 
 
 def merge_breadcrumbs(
@@ -599,17 +764,9 @@ def merge_breadcrumbs(
         if not a.is_floating_point() or not _in_layer_scope(k, layer_indices):
             out[k] = a.clone()
             continue
-        delta = b.to(torch.float64) - a.to(torch.float64)
-        abs_d = delta.abs().reshape(-1)
-        if abs_d.numel() > 2:
-            lo = float(torch.quantile(abs_d, beta).item()) if beta > 0.0 else -1.0
-            hi = float(torch.quantile(abs_d, 1.0 - gamma).item()) if gamma > 0.0 else float("inf")
-            mask = (delta.abs() >= lo) & (delta.abs() <= hi)
-        else:
-            mask = torch.ones_like(delta, dtype=torch.bool)
-        kept = torch.where(mask, delta, torch.zeros_like(delta))
-        out[k] = (a.to(torch.float64) + float(alpha) * kept).to(dtype=a.dtype)
-        kept_fracs.append(float(mask.float().mean().item()))
+        merged_t, kept_frac = _merge_breadcrumbs_tensor(a, b, alpha=alpha, beta=beta, gamma=gamma)
+        out[k] = merged_t
+        kept_fracs.append(kept_frac)
         merged_keys += 1
 
     return out, {
@@ -634,49 +791,100 @@ def merge_breadcrumbs_ties(
     anchor_idx: int = 0,
     scale: float = 1.0,
 ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
-    """Breadcrumbs-TIES: Breadcrumbs outlier/noise masking before a TIES merge.
+    """Breadcrumbs-TIES: Breadcrumbs outlier/noise masking fused per tensor with TIES.
 
     Each task delta ``d = sd[i] - base`` keeps only magnitudes in
     ``[quantile(beta), quantile(1 - gamma)]`` — the bottom ``beta`` small-noise
     drift and top ``gamma`` extreme outliers are zeroed exactly as in
-    :func:`merge_breadcrumbs` — then :func:`merge_ties` elects the sign and
-    disjoint-merges the surviving coordinates.
+    :func:`merge_breadcrumbs` — then TIES elects the sign and disjoint-merges
+    the surviving coordinates without materializing a second full-model copy.
     """
     if not (0.0 <= beta < 1.0 and 0.0 <= gamma < 1.0 and beta + gamma < 1.0):
         raise ValueError(
             f"Need beta >= 0, gamma >= 0, beta + gamma < 1; got beta={beta}, gamma={gamma}")
     keys = _validate_same_schema(state_dicts)
+    if type(anchor_idx) is not int or anchor_idx not in range(len(state_dicts)):
+        raise ValueError(f"anchor_idx must name a checkpoint at index 0 to {len(state_dicts) - 1}, got {anchor_idx!r}")
     if base_sd is not None:
         _validate_same_schema([base_sd, state_dicts[0]])
+    density = _validate_density(density)
+    ws = _normalize_weights(weights, len(state_dicts))
+    scale = float(scale)
+    if not math.isfinite(scale):
+        raise ValueError("scale must be finite")
 
-    masked_sds: list[dict[str, torch.Tensor]] = [{} for _ in state_dicts]
+    out: dict[str, torch.Tensor] = {}
+    agree_rates: list[float] = []
+    nonzero_rates: list[float] = []
+    merged_keys = 0
+
     for k in keys:
-        for i, sd in enumerate(state_dicts):
-            t = sd[k]
-            if not t.is_floating_point() or not _in_layer_scope(k, layer_indices):
-                masked_sds[i][k] = t.clone()
-                continue
-            base = base_sd[k].to(torch.float64) if base_sd is not None else torch.zeros_like(t, dtype=torch.float64)
-            delta = t.to(torch.float64) - base
-            abs_d = delta.abs().reshape(-1)
-            if abs_d.numel() > 2 and (beta > 0.0 or gamma > 0.0):
-                lo = float(torch.quantile(abs_d, beta).item()) if beta > 0.0 else -1.0
-                hi = float(torch.quantile(abs_d, 1.0 - gamma).item()) if gamma > 0.0 else float("inf")
-                mask = (delta.abs() >= lo) & (delta.abs() <= hi)
-                delta = torch.where(mask, delta, torch.zeros_like(delta))
-            masked_sds[i][k] = (base + delta).to(dtype=t.dtype)
+        t_anchor = state_dicts[anchor_idx][k]
+        if not t_anchor.is_floating_point() or not _in_layer_scope(k, layer_indices):
+            out[k] = t_anchor.clone()
+            continue
 
-    merged, info = merge_ties(
-        masked_sds,
-        weights,
-        density=density,
-        base_sd=base_sd,
-        layer_indices=layer_indices,
-        anchor_idx=anchor_idx,
-        scale=scale,
-    )
-    info.update({"method": "breadcrumbs_ties", "beta": float(beta), "gamma": float(gamma)})
-    return merged, info
+        merged_t, agreed, total_nz, active_frac = _merge_ties_tensor(
+            [sd[k] for sd in state_dicts],
+            ws,
+            density=density,
+            base_tensor=base_sd[k] if base_sd is not None else None,
+            anchor_idx=anchor_idx,
+            scale=scale,
+            out_dtype=t_anchor.dtype,
+            breadcrumbs_beta=beta,
+            breadcrumbs_gamma=gamma,
+        )
+        out[k] = merged_t
+        merged_keys += 1
+        if total_nz > 0:
+            agree_rates.append(agreed / total_nz)
+        nonzero_rates.append(active_frac)
+
+    return out, {
+        "method": "breadcrumbs_ties",
+        "density": float(density),
+        "weights": ws,
+        "scale": scale,
+        "merged_keys": merged_keys,
+        "mean_sign_agreement": round(sum(agree_rates) / len(agree_rates), 4) if agree_rates else 1.0,
+        "mean_active_fraction": round(sum(nonzero_rates) / len(nonzero_rates), 4) if nonzero_rates else 0.0,
+        "beta": float(beta),
+        "gamma": float(gamma),
+    }
+
+
+def _merge_slerp_tensor(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    *,
+    t: float,
+    dot_threshold: float,
+) -> tuple[torch.Tensor, bool]:
+    """In-place FP64 SLERP for one tensor; returns ``(result, fell_back_to_lerp)``."""
+    v0 = a.to(torch.float64)
+    if v0 is a:
+        v0 = v0.clone()  # .to() aliases same-dtype input; we mutate in place below
+    v1 = b.to(torch.float64)
+    n0 = float(torch.linalg.norm(v0).item())
+    n1 = float(torch.linalg.norm(v1).item())
+    if n0 < 1e-12 or n1 < 1e-12:
+        v0.mul_(1.0 - t)
+        v0.add_(v1, alpha=t)
+        return v0.to(dtype=a.dtype), True
+    dot = max(-1.0, min(1.0, float(torch.dot(v0.reshape(-1), v1.reshape(-1)).item()) / (n0 * n1)))
+    if abs(dot) > dot_threshold:
+        v0.mul_(1.0 - t)
+        v0.add_(v1, alpha=t)
+        return v0.to(dtype=a.dtype), True
+    omega = math.acos(dot)
+    sin_omega = math.sin(omega)
+    c0 = math.sin((1.0 - t) * omega) / sin_omega
+    c1 = math.sin(t * omega) / sin_omega
+    interp_norm = (1.0 - t) * n0 + t * n1
+    v0.mul_(c0 * (interp_norm / n0))
+    v0.add_(v1, alpha=c1 * (interp_norm / n1))
+    return v0.to(dtype=a.dtype), False
 
 
 def merge_slerp(
@@ -700,28 +908,10 @@ def merge_slerp(
         if not a.is_floating_point() or not _in_layer_scope(k, layer_indices):
             out[k] = a.clone()
             continue
-        v0 = a.to(torch.float64)
-        v1 = b.to(torch.float64)
-        n0 = float(torch.linalg.norm(v0).item())
-        n1 = float(torch.linalg.norm(v1).item())
-        if n0 < 1e-12 or n1 < 1e-12:
-            res = (1.0 - t) * v0 + t * v1
+        merged_t, fell_back = _merge_slerp_tensor(a, b, t=t, dot_threshold=dot_threshold)
+        out[k] = merged_t
+        if fell_back:
             lerp_fallbacks += 1
-        else:
-            u0 = v0 / n0
-            u1 = v1 / n1
-            dot = max(-1.0, min(1.0, float((u0 * u1).sum().item())))
-            if abs(dot) > dot_threshold:
-                res = (1.0 - t) * v0 + t * v1
-                lerp_fallbacks += 1
-            else:
-                omega = math.acos(dot)
-                sin_omega = math.sin(omega)
-                c0 = math.sin((1.0 - t) * omega) / sin_omega
-                c1 = math.sin(t * omega) / sin_omega
-                interp_norm = (1.0 - t) * n0 + t * n1
-                res = (c0 * u0 + c1 * u1) * interp_norm
-        out[k] = res.to(dtype=a.dtype)
         merged_keys += 1
 
     return out, {
@@ -730,6 +920,29 @@ def merge_slerp(
         "merged_keys": merged_keys,
         "lerp_fallbacks": lerp_fallbacks,
     }
+
+
+def _merge_layer_typed_tensor(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    *,
+    alpha: float,
+    use_ties_trim: bool,
+    ties_density: float,
+) -> torch.Tensor:
+    """In-place per-tensor differential layer-typed blend."""
+    if alpha == 0.0:
+        return a.clone()
+    a64 = a.to(torch.float64)
+    delta = b.to(torch.float64)
+    if delta is b:
+        delta = delta.clone()  # .to() aliases same-dtype input; we mutate in place below
+    delta.sub_(a64)
+    if use_ties_trim:
+        _trim_tensor_inplace(delta, ties_density)
+    delta.mul_(alpha)
+    delta.add_(a64)
+    return delta.to(dtype=a.dtype)
 
 
 def merge_layer_typed(
@@ -781,13 +994,9 @@ def merge_layer_typed(
             alpha = float(type_map.get(ltype, 0.0))
 
         alphas_used[k] = alpha
-        if alpha == 0.0:
-            out[k] = a.clone()
-            continue
-        delta = b.to(torch.float64) - a.to(torch.float64)
-        if use_ties_trim:
-            delta = _trim_tensor(delta, ties_density)
-        out[k] = (a.to(torch.float64) + alpha * delta).to(dtype=a.dtype)
+        out[k] = _merge_layer_typed_tensor(
+            a, b, alpha=alpha, use_ties_trim=use_ties_trim, ties_density=ties_density,
+        )
 
     return out, {
         "method": "layer_typed",

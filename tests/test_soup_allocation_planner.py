@@ -677,3 +677,20 @@ def test_select_on_holdout_invalidates_threshold_cache_on_inplace_mutation():
     expected_p1 = float(sap.materialize(plans[1], anchor, ckpts)["w"].sum())
     assert seen_sums[-1] == pytest.approx(expected_p1)
     assert seen_sums[-1] > seen_sums[-2] * 5.0
+
+
+def test_inference_mode_state_dicts_plan_and_select_on_holdout():
+    """Inference tensors carry no ``_version`` counter; the finite-check
+    verified set and the TIES threshold cache must skip caching them
+    instead of raising RuntimeError."""
+    with torch.inference_mode():
+        anchor, ckpts = _anchor_and_ckpts([0.0, 0.0], [1.0, 0.2], [1.0, -0.2])
+    plans = sap.plan_allocations(ckpts, anchor, window_sizes=(2,),
+                                 ema_decays=(0.5,), density=0.10, merge="ties")
+    report = sap.select_on_holdout(
+        plans, anchor, ckpts, _bowl_eval(torch.tensor([1.0, 0.0])),
+        primary=("holdout_bpb", "lower"))
+    assert report["decision"] == "PROMOTE"
+    assert report["winner_metrics"]["holdout_bpb"] == pytest.approx(
+        _bowl_eval(torch.tensor([1.0, 0.0]))(
+            sap.materialize(plans[report["winner_index"]], anchor, ckpts))["holdout_bpb"])

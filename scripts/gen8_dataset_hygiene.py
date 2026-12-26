@@ -45,10 +45,13 @@ import argparse
 import glob
 import hashlib
 import json
+import multiprocessing
+import os
 import sys
 from collections.abc import Iterator, Mapping, Sequence
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import prepare_corpus as pc  # noqa: E402 — stdlib only, shared hygiene helpers
@@ -238,6 +241,73 @@ def bench_apple_heldout(n: int = DEFAULT_NGRAM) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Parallel row prep
+#
+# Every per-row artifact the gate needs — normalized text, the exact-dedup
+# key, the 5-gram shingle set, the 128-perm MinHash signature, the n_gram
+# contamination set, and the row ids — is a pure function of the row, so they
+# all compute across a fork pool in input order. The serial remainder keeps
+# only the order-dependent stages: first-copy-wins dedup selection, LSH
+# banding, the verified-pair union-find, and the per-survivor hit assembly.
+# ---------------------------------------------------------------------------
+
+class _RowPrep(NamedTuple):
+    key: str
+    text: str
+    shingles: frozenset
+    sig: list
+    grams: frozenset
+    ids: frozenset
+
+
+def _prep_row(args: tuple[Mapping[str, Any], int, bool]) -> _RowPrep:
+    row, n_gram, want_near = args
+    text = row_text(row)
+    shingles = pc.word_ngrams(text, NEAR_SHINGLE_N) if want_near else frozenset()
+    return _RowPrep(
+        key=hashlib.sha256(text.encode()).hexdigest(),
+        text=text,
+        shingles=shingles,
+        sig=pc.minhash_sig(shingles) if want_near else [],
+        grams=pc.word_ngrams(text, n_gram),
+        ids=row_ids(row),
+    )
+
+
+# Fork-inherited input: the row list crosses into workers copy-on-write, so
+# only the row index is pickled per task (the _RowPrep results still return
+# through the normal result pipe — that direction cannot be inherited).
+_FORK_PREP_ROWS: Sequence[Mapping[str, Any]] | None = None
+_FORK_PREP_NGRAM = 0
+_FORK_PREP_NEAR = True
+
+
+def _prep_index(i: int) -> _RowPrep:
+    return _prep_row((_FORK_PREP_ROWS[i], _FORK_PREP_NGRAM, _FORK_PREP_NEAR))
+
+
+def _prep_rows(rows: Sequence[Mapping[str, Any]], n_gram: int, workers: int,
+               want_near: bool) -> list[_RowPrep]:
+    global _FORK_PREP_ROWS, _FORK_PREP_NGRAM, _FORK_PREP_NEAR
+    _FORK_PREP_ROWS = rows
+    _FORK_PREP_NGRAM = n_gram
+    _FORK_PREP_NEAR = want_near
+    ctx = multiprocessing.get_context("fork")
+    try:
+        with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
+            chunksize = max(1, len(rows) // (workers * 8))
+            return list(pool.map(_prep_index, range(len(rows)), chunksize=chunksize))
+    except Exception:
+        # No usable fork pool (restricted sandbox, spawn-only platform): the
+        # serial map is the same computation — degrade, never diverge.
+        return [_prep_row((r, n_gram, want_near)) for r in rows]
+    finally:
+        _FORK_PREP_ROWS = None
+        _FORK_PREP_NGRAM = 0
+        _FORK_PREP_NEAR = True
+
+
+# ---------------------------------------------------------------------------
 # The gate
 # ---------------------------------------------------------------------------
 
@@ -248,20 +318,31 @@ def run_hygiene(
     n_gram: int = DEFAULT_NGRAM,
     jaccard: float = DEFAULT_JACCARD,
     near_dedup: bool = True,
+    near_dedup_workers: int = 0,
 ) -> dict[str, Any]:
-    """Dedup + contamination gate over the trace rows. Returns the receipt."""
+    """Dedup + contamination gate over the trace rows. Returns the receipt.
+
+    near_dedup_workers: 0 (default) lets the MinHash signature stage use a
+    small fork pool; 1 forces the original serial path. The result is a pure
+    function of the input either way — signatures are per-document and order
+    is preserved."""
     rows: list[dict[str, Any]] = []
     for p in trace_paths:
         for line in Path(p).read_text().splitlines():
             if line.strip():
                 rows.append(json.loads(line))
 
+    workers = near_dedup_workers if near_dedup_workers > 0 else min(8, (os.cpu_count() or 1))
+    # A fork pool pays off only past a few dozen rows; below that the serial
+    # per-row computations are identical and cheaper than the spawn + pickle.
+    prepped = _prep_rows(rows, n_gram, workers, near_dedup) if workers > 1 and len(rows) >= 64 else None
+
     # exact dedup — first copy wins
     seen: set[str] = set()
     survivors: list[dict[str, Any]] = []
     exact_dups: list[dict[str, Any]] = []
     for i, row in enumerate(rows):
-        key = hashlib.sha256(row_text(row).encode()).hexdigest()
+        key = prepped[i].key if prepped else hashlib.sha256(row_text(row).encode()).hexdigest()
         if key in seen:
             exact_dups.append({"index": i, "row": row})
         else:
@@ -272,9 +353,14 @@ def run_hygiene(
     near_dups: list[dict[str, Any]] = []
     verified_pairs = 0
     if near_dedup and len(survivors) > 1:
-        shingles = [pc.word_ngrams(row_text(s["row"]), NEAR_SHINGLE_N)
-                    for s in survivors]
-        drop_idx, verified_pairs = pc.near_dup_drop(shingles, jaccard)
+        if prepped:
+            shingles = [prepped[s["index"]].shingles for s in survivors]
+            sigs = [prepped[s["index"]].sig for s in survivors]
+            drop_idx, verified_pairs = pc.near_dup_drop(shingles, jaccard, sigs=sigs)
+        else:
+            shingles = [pc.word_ngrams(row_text(s["row"]), NEAR_SHINGLE_N)
+                        for s in survivors]
+            drop_idx, verified_pairs = pc.near_dup_drop(shingles, jaccard, workers=workers)
         kept = []
         for j, s in enumerate(survivors):
             (near_dups if j in drop_idx else kept).append(s)
@@ -286,9 +372,13 @@ def run_hygiene(
     bench_hits: dict[str, int] = {name: 0 for name in benches}
     for s in survivors:
         row = s["row"]
-        text = row_text(row)
-        grams = pc.word_ngrams(text, n_gram)
-        ids = row_ids(row)
+        if prepped:
+            prep = prepped[s["index"]]
+            text, grams, ids = prep.text, prep.grams, prep.ids
+        else:
+            text = row_text(row)
+            grams = pc.word_ngrams(text, n_gram)
+            ids = row_ids(row)
         hits = []
         for name, b in benches.items():
             overlap = grams & b["grams"]
@@ -385,6 +475,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--jaccard", type=float, default=DEFAULT_JACCARD)
     ap.add_argument("--no-near-dedup", action="store_true",
                     help="exact dedup only — skip the MinHash-LSH pass")
+    ap.add_argument("--near-dedup-workers", type=int, default=0,
+                    help="MinHash signature pool size (0 = min(8, cpu_count); 1 = serial)")
     ap.add_argument("--out-dir", type=Path, required=True)
     args = ap.parse_args(argv)
 
@@ -407,7 +499,8 @@ def main(argv: list[str] | None = None) -> int:
 
     report = run_hygiene(_expand(args.traces), benches,
                          n_gram=args.n_gram, jaccard=args.jaccard,
-                         near_dedup=not args.no_near_dedup)
+                         near_dedup=not args.no_near_dedup,
+                         near_dedup_workers=args.near_dedup_workers)
     c = report["counts"]
     if not c["input"]:
         ap.error("no trace rows to check")

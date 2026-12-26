@@ -31,8 +31,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import multiprocessing
 import random
 import re
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 _WS = re.compile(r"\s+")
@@ -145,24 +147,111 @@ def minhash_sig(shingles: frozenset) -> list:
     sig = [_MH_PRIME] * _MH_PERMS
     for s in shingles:
         h1, h2 = _shingle_hash(s)
+        # (h1 + i*h2) mod p stepped incrementally: v_{i+1} = (v_i + h2) mod p,
+        # so each permutation costs one add + one conditional subtract instead
+        # of a 64x61-bit multiply and full division — identical values.
+        step = h2 % _MH_PRIME
+        v = h1 % _MH_PRIME
         for i in range(_MH_PERMS):
-            v = (h1 + i * h2) % _MH_PRIME
             if v < sig[i]:
                 sig[i] = v
+            v += step
+            if v >= _MH_PRIME:
+                v -= _MH_PRIME
     return sig
 
 
-def near_dup_drop(shingle_sets: list, threshold: float):
+# Below this many documents the fork + pickle round-trip costs more than the
+# signature math it would parallelize; the serial path is identical output.
+_MH_PARALLEL_MIN_DOCS = 64
+
+
+def minhash_sigs(shingle_sets: list, workers: int = 1) -> list:
+    """One 128-perm signature per shingle set, in input order. With workers>1
+    the per-document signatures compute across a fork pool — each is pure —
+    so the result is identical to the serial map either way. The sets are
+    inherited copy-on-write by the forked workers; only row indices cross as
+    task arguments."""
+    if workers <= 1 or len(shingle_sets) < _MH_PARALLEL_MIN_DOCS:
+        return [minhash_sig(s) for s in shingle_sets]
+    global _FORK_SHINGLE_SETS
+    _FORK_SHINGLE_SETS = shingle_sets
+    ctx = multiprocessing.get_context("fork")
+    try:
+        with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
+            chunksize = max(1, len(shingle_sets) // (workers * 8))
+            return list(pool.map(_fork_minhash_index, range(len(shingle_sets)), chunksize=chunksize))
+    except Exception:
+        # No usable fork pool (restricted sandbox, spawn-only platform): the
+        # serial map is the same computation — degrade, never diverge.
+        return [minhash_sig(s) for s in shingle_sets]
+    finally:
+        _FORK_SHINGLE_SETS = None
+
+
+# Fork-inherited worker state: with the fork start method, children inherit
+# the parent's memory copy-on-write, so the shingle sets cost ZERO pickling —
+# only the pair chunk (small int tuples) crosses per task.
+_FORK_SHINGLE_SETS: list | None = None
+_FORK_THRESHOLD = 0.0
+
+
+def _verify_pairs_chunk(pairs: list) -> list:
+    """Exact-Jaccard verify for candidate pairs against the inherited shingle
+    sets. Returns the (a, b) pairs that pass; a pure function of its inputs."""
+    shingle_sets = _FORK_SHINGLE_SETS or []
+    threshold = _FORK_THRESHOLD
+    out = []
+    for a, b in pairs:
+        sa, sb = shingle_sets[a], shingle_sets[b]
+        inter = len(sa & sb)
+        if inter and inter / (len(sa) + len(sb) - inter) >= threshold:
+            out.append((a, b))
+    return out
+
+
+def _fork_minhash_index(i: int) -> list:
+    return minhash_sig(_FORK_SHINGLE_SETS[i])
+
+
+def _near_dup_pairs(buckets: dict, n_docs: int) -> list:
+    """Bucket members flattened to deduplicated candidate pairs. Each pair is
+    keyed as a single int (a < b always, members append in index order) so
+    dedup pays one int set-lookup, not a tuple alloc."""
+    seen: set[int] = set()
+    pairs: list = []
+    for members in buckets.values():
+        m = len(members)
+        for i in range(m):
+            a = members[i]
+            for j in range(i + 1, m):
+                key = a * n_docs + members[j]
+                if key in seen:
+                    continue
+                seen.add(key)
+                pairs.append((a, members[j]))
+    return pairs
+
+
+def _pair_passes(sa: frozenset, sb: frozenset, threshold: float) -> bool:
+    inter = len(sa & sb)
+    # len(a|b) == len(a)+len(b)-|a&b|: one set op instead of two.
+    return bool(inter) and inter / (len(sa) + len(sb) - inter) >= threshold
+
+
+def near_dup_drop(shingle_sets: list, threshold: float, *, workers: int = 1,
+                  sigs: list | None = None):
     """Return (indices_to_drop, verified_pair_count). LSH bands propose
     candidate pairs; exact Jaccard on the shingle sets verifies them;
     union-find clusters merge so a transitive near-duplicate chain drops
     every member but the earliest one in input order."""
     rows_per_band = _MH_PERMS // _MH_BANDS
     buckets = {}
-    sigs = []
-    for idx, shingles in enumerate(shingle_sets):
-        sig = minhash_sig(shingles)
-        sigs.append(sig)
+    if sigs is None:
+        sigs = minhash_sigs(shingle_sets, workers)
+    else:
+        sigs = list(sigs)
+    for idx, sig in enumerate(sigs):
         for b in range(_MH_BANDS):
             band = tuple(sig[b * rows_per_band:(b + 1) * rows_per_band])
             buckets.setdefault((b, band), []).append(idx)
@@ -184,22 +273,43 @@ def near_dup_drop(shingle_sets: list, threshold: float):
                 parent[ra] = rb
 
     verified = 0
-    seen = set()
-    for members in buckets.values():
-        for i in range(len(members)):
-            for j in range(i + 1, len(members)):
-                pair = (members[i], members[j])
-                if pair in seen:
-                    continue
-                seen.add(pair)
-                sa, sb = shingle_sets[pair[0]], shingle_sets[pair[1]]
-                inter = len(sa & sb)
-                if inter and inter / len(sa | sb) >= threshold:
-                    verified += 1
-                    union(pair[0], pair[1])
+    pairs = _near_dup_pairs(buckets, len(shingle_sets))
+    if workers > 1 and len(pairs) >= _MH_PARALLEL_MIN_DOCS:
+        # Which pairs pass is a pure function of the two shingle sets; union
+        # order over the passing set does not change the equivalence classes,
+        # so chunked parallel verification merges identically in any order.
+        global _FORK_SHINGLE_SETS, _FORK_THRESHOLD
+        _FORK_SHINGLE_SETS = shingle_sets
+        _FORK_THRESHOLD = threshold
+        ctx = multiprocessing.get_context("fork")
+        try:
+            with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
+                chunksize = max(1, len(pairs) // (workers * 8))
+                chunks = [pairs[i:i + chunksize]
+                          for i in range(0, len(pairs), chunksize)]
+                for passed in pool.map(_verify_pairs_chunk, chunks):
+                    verified += len(passed)
+                    for a, b in passed:
+                        union(a, b)
+        except Exception:
+            verified = _verify_serial(shingle_sets, pairs, threshold, union)
+        finally:
+            _FORK_SHINGLE_SETS = None
+            _FORK_THRESHOLD = 0.0
+    else:
+        verified = _verify_serial(shingle_sets, pairs, threshold, union)
 
     drop = {i for i in range(len(sigs)) if find(i) != i}
     return drop, verified
+
+
+def _verify_serial(shingle_sets: list, pairs: list, threshold: float, union) -> int:
+    verified = 0
+    for a, b in pairs:
+        if _pair_passes(shingle_sets[a], shingle_sets[b], threshold):
+            verified += 1
+            union(a, b)
+    return verified
 
 
 def eval_row_text(row: dict) -> str:

@@ -31,7 +31,15 @@ MAX_PROMPT_CHARS = MAX_TOKENS * 8
 MAX_COMPLETION_CHARS = MAX_TOKENS * 2
 WIDTH = 8
 MODES = ("mixed", "reachable", "unreachable")
-NODE = re.compile(r"v[0-9]{5}\Z")
+_NODE_ID = r"v[0-9]{5}"
+NODE = re.compile(rf"{_NODE_ID}\Z")
+_ROW_SPACE = r"[ \t\x1f]"
+# Unmatched rows produce empty groups so invalid rows keep their line number.
+_EDGE_ROWS = re.compile(
+    rf"^(?:{_ROW_SPACE}*({_NODE_ID}){_ROW_SPACE}+({_NODE_ID})"
+    rf"{_ROW_SPACE}+(?:is{_ROW_SPACE}+)?(on|off){_ROW_SPACE}*|[^\n]*)$",
+    re.MULTILINE,
+)
 HEADER = (
     "Find a shortest path from Start to Goal in this directed acyclic graph.",
     "Rows are FROM TO STATE or FROM TO is STATE. State on means traversable; off means blocked.",
@@ -39,6 +47,7 @@ HEADER = (
     'Return only a JSON object {"path":["node",...]} including both endpoints, or {"path":null} if unreachable.',
     "Any minimum-hop path is accepted.",
 )
+_PREFIX_TOKENS = sum(len(line.split()) for line in (*HEADER, "Start: v00000", "Goal: v00001", "Edges:"))
 
 
 @dataclass(frozen=True)
@@ -48,6 +57,15 @@ class Graph:
     active: dict[str, tuple[str, ...]]
     edge_count: int
     active_edge_count: int
+
+
+class _Vertex:
+    __slots__ = ("incoming", "targets", "active")
+
+    def __init__(self):
+        self.incoming = 0
+        self.targets = set()
+        self.active = []
 
 
 def count_tokens(prompt: str) -> int:
@@ -115,7 +133,7 @@ def generate_task(target_tokens: int = MIN_TOKENS, *, seed: int = 0, mode: str =
     reachable = bool(rng.getrandbits(1)) if mode == "mixed" else mode == "reachable"
     # Edge rows cost 3 reference tokens; use the alternate 4-token grammar
     # for the remainder. Even a non-aligned budget gets no inert filler.
-    n_edges, long_rows = divmod(target_tokens - count_tokens(_prefix("v00000", "v00001")), 3)
+    n_edges, long_rows = divmod(target_tokens - _PREFIX_TOKENS, 3)
     goal, edges = _layered_edges(rng, n_edges, reachable)
     names = [f"v{i:05d}" for i in range(goal + 1)]
     rng.shuffle(names)
@@ -135,6 +153,11 @@ def generate_task(target_tokens: int = MIN_TOKENS, *, seed: int = 0, mode: str =
 
 def parse_prompt(prompt: str) -> Graph:
     """Parse the published grammar. Refuse ambiguity, duplicate edges and cycles, even off edges."""
+    graph, _ = _parse_prompt(prompt)
+    return graph
+
+
+def _parse_prompt(prompt: str) -> tuple[Graph, int]:
     if not isinstance(prompt, str) or not prompt.isascii() or len(prompt) > MAX_PROMPT_CHARS:
         raise ValueError("invalid or oversized graph prompt")
     lines = prompt.splitlines()
@@ -146,39 +169,42 @@ def parse_prompt(prompt: str) -> Graph:
     if (lines[n] == start or lines[n + 1] == goal or not NODE.fullmatch(start)
             or not NODE.fullmatch(goal) or start == goal):
         raise ValueError("invalid graph endpoints")
-    outgoing: dict[str, dict[str, bool]] = {}
-    indegree: dict[str, int] = {}
+    vertices: dict[str, _Vertex] = {}
     active_count = 0
-    for number, line in enumerate(lines[n + 3:], n + 4):
-        fields = line.split()
-        if len(fields) == 4 and fields[2] == "is":
-            fields.pop(2)
-        if len(fields) != 3 or fields[2] not in {"on", "off"} or not all(NODE.fullmatch(v) for v in fields[:2]):
+    edge_lines = "\n".join(lines[n + 3:])
+    rows = _EDGE_ROWS.findall(edge_lines)
+    for number, (src, dst, status) in enumerate(rows, n + 4):
+        if not src:
             raise ValueError(f"invalid edge at line {number}")
-        src, dst, status = fields
-        targets = outgoing.setdefault(src, {})
-        if dst in targets:
+        origin = vertices.get(src)
+        if origin is None:
+            origin = vertices[src] = _Vertex()
+        target = vertices.get(dst)
+        if target is None:
+            target = vertices[dst] = _Vertex()
+        if target in origin.targets:
             raise ValueError(f"duplicate edge at line {number}")
-        targets[dst] = status == "on"
-        active_count += status == "on"
-        indegree.setdefault(src, 0)
-        indegree[dst] = indegree.get(dst, 0) + 1
-    if start not in indegree or goal not in indegree:
+        origin.targets.add(target)
+        target.incoming += 1
+        if status == "on":
+            origin.active.append(dst)
+            active_count += 1
+    if start not in vertices or goal not in vertices:
         raise ValueError("edge list does not declare both endpoints")
     # Kahn's check includes inactive edges: the input is a DAG, not a general
     # graph whose cyclic edges happened to be disabled for this task.
-    frontier = deque(node for node, degree in indegree.items() if degree == 0)
-    for _ in indegree:
+    frontier = deque(v for v in vertices.values() if v.incoming == 0)
+    for _ in vertices:
         if not frontier:
             raise ValueError("edge list is not acyclic")
-        current = frontier.popleft()
-        for dst in outgoing.get(current, ()):
-            indegree[dst] -= 1
-            if indegree[dst] == 0:
-                frontier.append(dst)
-    active = {node: tuple(sorted(dst for dst, enabled in outgoing.get(node, {}).items() if enabled))
-              for node in indegree}
-    return Graph(start, goal, active, len(lines) - n - 3, active_count)
+        for target in frontier.popleft().targets:
+            target.incoming -= 1
+            if target.incoming == 0:
+                frontier.append(target)
+    active = {name: tuple(sorted(v.active)) for name, v in vertices.items()}
+    # The validated row grammar has three tokens plus any optional "is".
+    tokens = _PREFIX_TOKENS + 3 * len(rows) + edge_lines.count("is")
+    return Graph(start, goal, active, len(rows), active_count), tokens
 
 
 def shortest_path(graph: Graph) -> list[str] | None:
@@ -227,8 +253,8 @@ def validate_task(task: dict) -> Graph:
     target = task.get("target_tokens")
     _input_int(target, "target_tokens", MIN_TOKENS, MAX_TOKENS)
     prompt = task.get("prompt")
-    graph = parse_prompt(prompt)
-    if count_tokens(prompt) != target or type(task.get("prompt_tokens")) is not int or task["prompt_tokens"] != target:
+    graph, tokens = _parse_prompt(prompt)
+    if tokens != target or type(task.get("prompt_tokens")) is not int or task["prompt_tokens"] != target:
         raise ValueError("task prompt token count does not match its receipt")
     if task.get("id") != _task_id(prompt):
         raise ValueError("task id does not match the prompt")

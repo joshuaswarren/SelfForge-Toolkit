@@ -544,3 +544,16 @@ def test_inverse_routing_matches_triple_sort_reference_on_permuted_and_empty_tab
         want = ref_inverse_routing(tbl, nb, max_window=mw)
         for a, b in zip(got, want):
             assert torch.equal(a, b)
+
+
+def test_backward_stays_differentiable_when_inputs_require_grad():
+    """The batched key-tile walk uses out= gathers that autograd rejects; with
+    grad tracking on, fixed_order_dk_dv must keep the differentiable path."""
+    q = torch.randn(4, 1, 2, dtype=torch.float32, requires_grad=True)
+    k = torch.randn(4, 1, 2, dtype=torch.float32, requires_grad=True)
+    v = torch.randn(4, 1, 2, dtype=torch.float32, requires_grad=True)
+    blocks = torch.zeros((4, 1), dtype=torch.int64)
+    dout = torch.ones_like(q)
+    dq, dk, dv = qb.qsa_attention_backward(q, k, v, blocks, 1, dout)
+    assert dq.requires_grad and dk.requires_grad and dv.requires_grad
+    torch.autograd.grad(dk.sum() + dv.sum(), (q, k, v))

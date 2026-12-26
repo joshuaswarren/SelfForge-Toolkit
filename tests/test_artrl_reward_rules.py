@@ -148,3 +148,21 @@ def test_degenerate_groups_explicit_external_keys():
         external_keys={"judge"},
         degenerate_groups_exclude_external_terms=True)
     assert got == [None, None]
+
+
+def test_settle_group_refuses_a_short_veto_list():
+    # vetoes=[True] on a 4-member group used to veto only member 0 and
+    # silently un-veto the tail: [None, 1.0, 1.0, 1.0]. The veto rule is
+    # multiplicative, so a partial list weakens it without a trace.
+    import pytest
+    with pytest.raises(ValueError, match="4 members"):
+        artrl.settle_group(
+            [{"env": 1.0}] * 4, vetoes=[True], skip_when_no_credit=True)
+    # empty means no veto and stays legal
+    got = artrl.settle_group([{"env": 1.0}, {"env": 1.0}], vetoes=[])
+    assert got == [1.0, 1.0]
+    # full-length list is unchanged
+    got = artrl.settle_group(
+        [{"env": 1.0}, {"env": 1.0}], vetoes=[True, False],
+        skip_when_no_credit=True)
+    assert got == [None, 1.0]

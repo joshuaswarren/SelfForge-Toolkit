@@ -7,6 +7,7 @@ import math
 import os
 import re
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
@@ -200,6 +201,49 @@ def _write_shard(path, tensors, metadata, codec, mlx):
     else:
         impl = importlib.import_module(f"safetensors.{codec}")
         impl.save_file(tensors, str(path), metadata=metadata)
+
+
+def _can_patch_safetensors(path, codec):
+    return path.suffix == ".safetensors" and codec in {"numpy", "torch"} and sys.byteorder == "little"
+
+
+def _storage_bytes(value, codec):
+    if codec == "torch":
+        # NumPy does not need to understand torch.bfloat16; expose its bytes
+        # without widening to float32 or serializing the whole tensor.
+        value = value.contiguous().view(dwm.torch.uint8).numpy()
+    return memoryview(np.ascontiguousarray(value)).cast("B")
+
+
+def _patch_safetensors(source, dest, targets, codec, edit):
+    """Stage a byte copy, then materialize and replace only selected tensors.
+
+    The safetensors reader validates the staged layout before we use the
+    header's ranges. It maps storage on demand; the untouched payload never
+    enters a tensor dict or a serializer. Both the original header and every
+    unedited byte survive the bake. The caller publishes the stage atomically.
+    """
+    shutil.copyfile(source, dest)
+    framework = "pt" if codec == "torch" else "np"
+    with _safetensors().safe_open(str(dest), framework=framework, device="cpu") as shard, dest.open("r+b") as out:
+        header_len = int.from_bytes(out.read(8), "little")
+        header = json.loads(out.read(header_len), object_pairs_hook=_unique_object)
+        data_start = 8 + header_len
+        for name in targets:
+            original = shard.get_tensor(name)
+            replacement = edit(name, original)
+            if replacement is not original:
+                start, end = header[name]["data_offsets"]
+                payload = _storage_bytes(replacement, codec)
+                if (replacement.shape != original.shape or replacement.dtype != original.dtype
+                        or payload.nbytes != end - start):
+                    raise ValueError(f"{name}: replacement must fit the original tensor layout")
+                out.seek(data_start + start)
+                if out.write(payload) != payload.nbytes:
+                    raise OSError(f"{name}: short write in staged checkpoint")
+                del payload
+            # Keep at most one edited tensor and its projection live.
+            del original, replacement
 
 
 def _fp64_codec(value, mlx):
@@ -405,6 +449,16 @@ def bake_checkpoint(base_model, output, *, alpha, rho, cap_pct, norm_restore, la
         "weights": sorted(p.as_posix() for p in shards), "index": index.name if index else None,
         "metadata_files": [], "tensors": {},
     }
+
+    def edit(name, weight):
+        layer, q, h = selected[name]
+        try:
+            replacement, receipt = _weight_update(weight, q, h, **options)
+        except (ValueError, ArithmeticError, RuntimeError, np.linalg.LinAlgError) as exc:
+            raise ValueError(f"{name}: {exc}") from exc
+        report["tensors"][name] = {"layer": layer, **receipt}
+        return replacement
+
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".curvature-dwm-", dir=output.parent) as temp:
         stage = Path(temp) / "checkpoint"
@@ -416,16 +470,14 @@ def bake_checkpoint(base_model, output, *, alpha, rho, cap_pct, norm_restore, la
             if not targets:
                 shutil.copyfile(source, dest)
                 continue
-            tensors, metadata = _read_shard(source, codec, mlx)
-            for name in targets:
-                layer, q, h = selected[name]
-                try:
-                    tensors[name], receipt = _weight_update(tensors[name], q, h, **options)
-                except (ValueError, ArithmeticError, RuntimeError, np.linalg.LinAlgError) as exc:
-                    raise ValueError(f"{name}: {exc}") from exc
-                report["tensors"][name] = {"layer": layer, **receipt}
-            _write_shard(dest, tensors, metadata, codec, mlx)
-            del tensors
+            if _can_patch_safetensors(source, codec):
+                _patch_safetensors(source, dest, targets, codec, edit)
+            else:
+                tensors, metadata = _read_shard(source, codec, mlx)
+                for name in targets:
+                    tensors[name] = edit(name, tensors[name])
+                _write_shard(dest, tensors, metadata, codec, mlx)
+                del tensors
         if index is not None:
             shutil.copyfile(index, stage / index.name)
         # Inventory is authoritative: a tokenizer-like basename must not

@@ -297,7 +297,10 @@ def test_fact_index_lookup_honors_explicit_ngram():
     query = "capital france"
     assert nrp.lookup(index, query) == nrp.lookup(res, query, ngram=1)
     assert nrp.lookup(index, query)
-    assert nrp.lookup(index, query, ngram=nrp.DEFAULT_NGRAM) == nrp.lookup(res, query)
+    # an explicit width other than the index's is rejected, not silently
+    # answered from postings built at a different width
+    with pytest.raises(nrp.PromoterError, match="ngram"):
+        nrp.lookup(index, query, ngram=nrp.DEFAULT_NGRAM)
 
 
 def test_fact_index_is_a_construction_snapshot():

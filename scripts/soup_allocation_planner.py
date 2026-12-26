@@ -169,7 +169,7 @@ def _check_finite(
 ) -> None:
     for k in float_keys:
         t = sd[k]
-        if verified is not None:
+        if verified is not None and not t.is_inference():
             sig = (id(t), t._version)
             if sig in verified:
                 continue
@@ -636,7 +636,9 @@ def _ties_thresholds_for_tensor(
     out: list[float | None] = [None] * w
     cache_keys: list[tuple[int, int, int, int, float] | None] = [None] * w
     need: list[int] = []
-    if thresh_cache is not None and orig_anchor is not None and orig_ckpts is not None:
+    if (thresh_cache is not None and orig_anchor is not None and orig_ckpts is not None
+            and not orig_anchor.is_inference()
+            and not any(c.is_inference() for c in orig_ckpts)):
         a_id, a_ver = id(orig_anchor), orig_anchor._version
         for i, c_orig in enumerate(orig_ckpts):
             ck = (a_id, a_ver, id(c_orig), c_orig._version, density)

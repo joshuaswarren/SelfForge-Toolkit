@@ -647,12 +647,33 @@ def _softcap_temp_grad_scale(
     return scale
 
 
+def _same_tensor(a: torch.Tensor, b: torch.Tensor) -> bool:
+    return (
+        a.device == b.device
+        and a.dtype == b.dtype
+        and a.shape == b.shape
+        and a.stride() == b.stride()
+        and a.storage_offset() == b.storage_offset()
+        and a.untyped_storage().data_ptr() == b.untyped_storage().data_ptr()
+    )
+
+
+def _same_optional_tensor(a: torch.Tensor | None, b: torch.Tensor | None) -> bool:
+    if a is None or b is None:
+        return a is None and b is None
+    return _same_tensor(a, b)
+
+
 def _project_chunk(
     h_chunk: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
 ) -> torch.Tensor:
     h_w = h_chunk if h_chunk.dtype == weight.dtype else h_chunk.to(weight.dtype)
     b_w = None if bias is None else (bias if bias.dtype == weight.dtype else bias.to(weight.dtype))
     return F.linear(h_w, weight, b_w)
+
+
+def _to_work_dtype(x: torch.Tensor, work_dtype: torch.dtype) -> torch.Tensor:
+    return x if x.dtype == work_dtype else x.to(work_dtype)
 
 
 def _online_softmax_stats_from_logits(
@@ -671,7 +692,7 @@ def _online_softmax_stats_from_logits(
     for v0 in range(0, vocab, vocab_tile_size):
         v1 = min(v0 + vocab_tile_size, vocab)
         u = _apply_softcap_and_temp(
-            z_raw[:, v0:v1].to(work_dtype).contiguous(), softcap, temperature
+            _to_work_dtype(z_raw[:, v0:v1], work_dtype), softcap, temperature
         )
         tile_max = u.max(dim=-1).values
         if v0 == 0:
@@ -700,14 +721,15 @@ def _online_softmax_stats_tiled_proj(
     vocab = weight.shape[0]
     device = h_chunk.device
     h_w = h_chunk if h_chunk.dtype == weight.dtype else h_chunk.to(weight.dtype)
+    b_w = None if bias is None else (bias if bias.dtype == weight.dtype else bias.to(weight.dtype))
     m = torch.empty((c,), dtype=work_dtype, device=device)
     s = torch.empty((c,), dtype=work_dtype, device=device)
     target_u = torch.zeros_like(m) if targets is not None else None
     for v0 in range(0, vocab, vocab_tile_size):
         v1 = min(v0 + vocab_tile_size, vocab)
-        b_tile = None if bias is None else bias[v0:v1]
+        b_tile = None if b_w is None else b_w[v0:v1]
         a_tile = _project_chunk(h_w, weight[v0:v1], b_tile)
-        u = _apply_softcap_and_temp(a_tile.to(work_dtype), softcap, temperature)
+        u = _apply_softcap_and_temp(_to_work_dtype(a_tile, work_dtype), softcap, temperature)
         if targets is not None:
             # Use the projected score, not a separate dot product: low-precision
             # products and a separately added bias can round differently.
@@ -724,6 +746,198 @@ def _online_softmax_stats_tiled_proj(
             s = s * torch.exp(m - m_new) + torch.exp(u - m_new.unsqueeze(-1)).sum(dim=-1)
             m = m_new
     return m, torch.log(s), target_u
+
+
+def _online_softmax_stats_shared_pair(
+    h_cat_w: torch.Tensor,
+    c_len: int,
+    weight: torch.Tensor,
+    bias_w: torch.Tensor | None,
+    *,
+    vocab_tile_size: int,
+    student_softcap: float | None,
+    student_temperature: float,
+    teacher_softcap: float | None,
+    teacher_temperature: float,
+    work_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute student and teacher softmax stats in one pass over a shared LM head."""
+    vocab = weight.shape[0]
+    device = h_cat_w.device
+    m_s = torch.empty((c_len,), dtype=work_dtype, device=device)
+    z_s = torch.empty((c_len,), dtype=work_dtype, device=device)
+    m_t = torch.empty((c_len,), dtype=work_dtype, device=device)
+    z_t = torch.empty((c_len,), dtype=work_dtype, device=device)
+    for v0 in range(0, vocab, vocab_tile_size):
+        v1 = min(v0 + vocab_tile_size, vocab)
+        b_tile = None if bias_w is None else bias_w[v0:v1]
+        a_cat = F.linear(h_cat_w, weight[v0:v1], b_tile)
+        u_s = _apply_softcap_and_temp(
+            _to_work_dtype(a_cat[:c_len], work_dtype), student_softcap, student_temperature
+        )
+        u_t = _apply_softcap_and_temp(
+            _to_work_dtype(a_cat[c_len:], work_dtype), teacher_softcap, teacher_temperature
+        )
+        del a_cat
+        tile_max_s = u_s.max(dim=-1).values
+        tile_max_t = u_t.max(dim=-1).values
+        if v0 == 0:
+            m_s = tile_max_s
+            m_t = tile_max_t
+            z_s = torch.exp(u_s - m_s.unsqueeze(-1)).sum(dim=-1)
+            z_t = torch.exp(u_t - m_t.unsqueeze(-1)).sum(dim=-1)
+        else:
+            m_s_new = torch.maximum(m_s, tile_max_s)
+            m_t_new = torch.maximum(m_t, tile_max_t)
+            z_s = z_s * torch.exp(m_s - m_s_new) + torch.exp(u_s - m_s_new.unsqueeze(-1)).sum(dim=-1)
+            z_t = z_t * torch.exp(m_t - m_t_new) + torch.exp(u_t - m_t_new.unsqueeze(-1)).sum(dim=-1)
+            m_s = m_s_new
+            m_t = m_t_new
+        del u_s, u_t
+    return m_s, torch.log(z_s), m_t, torch.log(z_t)
+
+
+def _online_kl_single_pass(
+    *,
+    c_len: int,
+    vocab: int,
+    vocab_tile_size: int,
+    divergence: str,
+    tile_projection: bool,
+    shared_head: bool,
+    h_s_w: torch.Tensor,
+    h_t_w: torch.Tensor,
+    h_cat_w: torch.Tensor | None,
+    student_weight: torch.Tensor,
+    student_bias_w: torch.Tensor | None,
+    teacher_weight: torch.Tensor,
+    teacher_bias_w: torch.Tensor | None,
+    z_s_c: torch.Tensor | None,
+    z_t_c: torch.Tensor | None,
+    student_softcap: float | None,
+    student_temperature: float,
+    teacher_softcap: float | None,
+    teacher_temperature: float,
+    work_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact shift-invariant single-pass online KL over vocab tiles.
+
+    Maintains shifted normalizers ``(m_s, Z_s)``, ``(m_t, Z_t)`` and the
+    shifted unnormalized KL sum:
+      reverse_kl: ``A_s = sum_v exp(u_{s,v} - m_s) * ((u_{s,v} - m_s) - (u_{t,v} - m_t))``
+      forward_kl: ``A_t = sum_v exp(u_{t,v} - m_t) * ((u_{t,v} - m_t) - (u_{s,v} - m_s))``
+    When maxima update to ``(m_s', m_t')`` with ``d_s = m_s - m_s' <= 0`` and
+    ``d_t = m_t - m_t' <= 0``, the previous accumulator rescales exactly as
+    ``exp(d_s) * (A_s + Z_s * (d_s - d_t))`` (and symmetrically for forward_kl).
+    Final KL is ``A_s / Z_s + log(Z_t) - log(Z_s)`` (reverse) or
+    ``A_t / Z_t + log(Z_s) - log(Z_t)`` (forward), using a single LM-head pass.
+    """
+    device = h_s_w.device
+    m_s = torch.empty((c_len,), dtype=work_dtype, device=device)
+    z_s = torch.empty((c_len,), dtype=work_dtype, device=device)
+    m_t = torch.empty((c_len,), dtype=work_dtype, device=device)
+    z_t = torch.empty((c_len,), dtype=work_dtype, device=device)
+    acc = torch.empty((c_len,), dtype=work_dtype, device=device)
+    is_reverse = divergence == "reverse_kl"
+
+    for v0 in range(0, vocab, vocab_tile_size):
+        v1 = min(v0 + vocab_tile_size, vocab)
+        if tile_projection:
+            if shared_head:
+                b_tile = None if student_bias_w is None else student_bias_w[v0:v1]
+                a_cat = F.linear(h_cat_w, student_weight[v0:v1], b_tile)
+                a_s = _to_work_dtype(a_cat[:c_len], work_dtype)
+                a_t = _to_work_dtype(a_cat[c_len:], work_dtype)
+                del a_cat
+            else:
+                a_s = _to_work_dtype(
+                    F.linear(
+                        h_s_w,
+                        student_weight[v0:v1],
+                        None if student_bias_w is None else student_bias_w[v0:v1],
+                    ),
+                    work_dtype,
+                )
+                a_t = _to_work_dtype(
+                    F.linear(
+                        h_t_w,
+                        teacher_weight[v0:v1],
+                        None if teacher_bias_w is None else teacher_bias_w[v0:v1],
+                    ),
+                    work_dtype,
+                )
+        else:
+            a_s = _to_work_dtype(z_s_c[:, v0:v1], work_dtype)
+            a_t = _to_work_dtype(z_t_c[:, v0:v1], work_dtype)
+
+        u_s = _apply_softcap_and_temp(a_s, student_softcap, student_temperature)
+        u_t = _apply_softcap_and_temp(a_t, teacher_softcap, teacher_temperature)
+        del a_s, a_t
+
+        tile_max_s = u_s.max(dim=-1).values
+        tile_max_t = u_t.max(dim=-1).values
+        if v0 == 0:
+            m_s = tile_max_s
+            m_t = tile_max_t
+            ds_tile = u_s - m_s.unsqueeze(-1)
+            dt_tile = u_t - m_t.unsqueeze(-1)
+            del u_s, u_t
+            if is_reverse:
+                z_t = torch.exp(dt_tile).sum(dim=-1)
+                exp_s = torch.exp(ds_tile)
+                z_s = exp_s.sum(dim=-1)
+                ds_tile.sub_(dt_tile)
+                del dt_tile
+                acc = exp_s.mul_(ds_tile).sum(dim=-1)
+                del exp_s, ds_tile
+            else:
+                z_s = torch.exp(ds_tile).sum(dim=-1)
+                exp_t = torch.exp(dt_tile)
+                z_t = exp_t.sum(dim=-1)
+                dt_tile.sub_(ds_tile)
+                del ds_tile
+                acc = exp_t.mul_(dt_tile).sum(dim=-1)
+                del exp_t, dt_tile
+        else:
+            m_s_new = torch.maximum(m_s, tile_max_s)
+            m_t_new = torch.maximum(m_t, tile_max_t)
+            d_s = m_s - m_s_new
+            d_t = m_t - m_t_new
+            scale_s = torch.exp(d_s)
+            scale_t = torch.exp(d_t)
+            ds_tile = u_s - m_s_new.unsqueeze(-1)
+            dt_tile = u_t - m_t_new.unsqueeze(-1)
+            del u_s, u_t
+            if is_reverse:
+                z_t_tile = torch.exp(dt_tile).sum(dim=-1)
+                exp_s = torch.exp(ds_tile)
+                z_s_tile = exp_s.sum(dim=-1)
+                ds_tile.sub_(dt_tile)
+                del dt_tile
+                acc_tile = exp_s.mul_(ds_tile).sum(dim=-1)
+                del exp_s, ds_tile
+                acc = scale_s * (acc + z_s * (d_s - d_t)) + acc_tile
+            else:
+                z_s_tile = torch.exp(ds_tile).sum(dim=-1)
+                exp_t = torch.exp(dt_tile)
+                z_t_tile = exp_t.sum(dim=-1)
+                dt_tile.sub_(ds_tile)
+                del ds_tile
+                acc_tile = exp_t.mul_(dt_tile).sum(dim=-1)
+                del exp_t, dt_tile
+                acc = scale_t * (acc + z_t * (d_t - d_s)) + acc_tile
+            z_s = z_s * scale_s + z_s_tile
+            z_t = z_t * scale_t + z_t_tile
+            m_s = m_s_new
+            m_t = m_t_new
+
+    lam_s = torch.log(z_s)
+    lam_t = torch.log(z_t)
+    if is_reverse:
+        k_chunk = (acc / z_s) + (lam_t - lam_s)
+    else:
+        k_chunk = (acc / z_t) + (lam_s - lam_t)
+    return k_chunk, m_s, lam_s, m_t, lam_t
 
 
 class _BlockwiseOPDFunction(torch.autograd.Function):
@@ -773,34 +987,116 @@ class _BlockwiseOPDFunction(torch.autograd.Function):
 
         log_beta = math.log(jsd_beta) if divergence == "jsd" else 0.0
         log_1m_beta = math.log(1.0 - jsd_beta) if divergence == "jsd" else 0.0
+        shared_head = _same_tensor(student_weight, teacher_weight) and _same_optional_tensor(
+            student_bias, teacher_bias
+        )
+        ws_dtype = student_weight.dtype
+        wt_dtype = teacher_weight.dtype
+        student_bias_w = (
+            None
+            if student_bias is None
+            else (student_bias if student_bias.dtype == ws_dtype else student_bias.to(ws_dtype))
+        )
+        teacher_bias_w = (
+            student_bias_w
+            if shared_head
+            else (
+                None
+                if teacher_bias is None
+                else (
+                    teacher_bias
+                    if teacher_bias.dtype == wt_dtype
+                    else teacher_bias.to(wt_dtype)
+                )
+            )
+        )
 
         with torch.no_grad():
             for i0 in range(0, n_tokens, token_chunk_size):
                 i1 = min(i0 + token_chunk_size, n_tokens)
+                c_len = i1 - i0
                 h_s_c = student_hidden[i0:i1]
                 h_t_c = teacher_hidden[i0:i1]
+                h_s_w = h_s_c if h_s_c.dtype == ws_dtype else h_s_c.to(ws_dtype)
+                h_t_w = h_t_c if h_t_c.dtype == wt_dtype else h_t_c.to(wt_dtype)
+                h_cat_w = torch.cat((h_s_w, h_t_w), dim=0) if shared_head else None
 
                 if tile_projection:
-                    m_s, lam_s, _ = _online_softmax_stats_tiled_proj(
-                        h_s_c, student_weight, student_bias,
-                        vocab_tile_size=vocab_tile_size,
-                        softcap=student_softcap,
-                        temperature=student_temperature,
-                        work_dtype=work_dtype,
-                    )
-                    m_t, lam_t, _ = _online_softmax_stats_tiled_proj(
-                        h_t_c, teacher_weight, teacher_bias,
-                        vocab_tile_size=vocab_tile_size,
-                        softcap=teacher_softcap,
-                        temperature=teacher_temperature,
-                        work_dtype=work_dtype,
-                    )
                     z_s_c = None
                     z_t_c = None
+                elif shared_head:
+                    z_cat = F.linear(h_cat_w, student_weight, student_bias_w)
+                    z_s_c = z_cat[:c_len]
+                    z_t_c = z_cat[c_len:]
+                    del z_cat
                 else:
-                    # Algorithm 1: project O(C * V) chunk logits once, then tile V by B.
-                    z_s_c = _project_chunk(h_s_c, student_weight, student_bias)
-                    z_t_c = _project_chunk(h_t_c, teacher_weight, teacher_bias)
+                    z_s_c = F.linear(h_s_w, student_weight, student_bias_w)
+                    z_t_c = F.linear(h_t_w, teacher_weight, teacher_bias_w)
+
+                if divergence in ("reverse_kl", "forward_kl"):
+                    k_chunk, m_s, lam_s, m_t, lam_t = _online_kl_single_pass(
+                        c_len=c_len,
+                        vocab=vocab,
+                        vocab_tile_size=vocab_tile_size,
+                        divergence=divergence,
+                        tile_projection=tile_projection,
+                        shared_head=shared_head,
+                        h_s_w=h_s_w,
+                        h_t_w=h_t_w,
+                        h_cat_w=h_cat_w,
+                        student_weight=student_weight,
+                        student_bias_w=student_bias_w,
+                        teacher_weight=teacher_weight,
+                        teacher_bias_w=teacher_bias_w,
+                        z_s_c=z_s_c,
+                        z_t_c=z_t_c,
+                        student_softcap=student_softcap,
+                        student_temperature=student_temperature,
+                        teacher_softcap=teacher_softcap,
+                        teacher_temperature=teacher_temperature,
+                        work_dtype=work_dtype,
+                    )
+                    m_s_all[i0:i1] = m_s
+                    lam_s_all[i0:i1] = lam_s
+                    m_t_all[i0:i1] = m_t
+                    lam_t_all[i0:i1] = lam_t
+                    k_out[i0:i1] = k_chunk
+                    if divergence == "reverse_kl":
+                        aux_all[i0:i1] = k_chunk
+                    del z_s_c, z_t_c
+                    continue
+
+                # Generalized JSD requires exact normalized log_p and log_q for log_m.
+                if tile_projection:
+                    if shared_head:
+                        m_s, lam_s, m_t, lam_t = _online_softmax_stats_shared_pair(
+                            h_cat_w,
+                            c_len,
+                            student_weight,
+                            student_bias_w,
+                            vocab_tile_size=vocab_tile_size,
+                            student_softcap=student_softcap,
+                            student_temperature=student_temperature,
+                            teacher_softcap=teacher_softcap,
+                            teacher_temperature=teacher_temperature,
+                            work_dtype=work_dtype,
+                        )
+                    else:
+                        m_s, lam_s, _ = _online_softmax_stats_tiled_proj(
+                            h_s_w, student_weight, student_bias_w,
+                            vocab_tile_size=vocab_tile_size,
+                            softcap=student_softcap,
+                            temperature=student_temperature,
+                            work_dtype=work_dtype,
+                        )
+                        m_t, lam_t, _ = _online_softmax_stats_tiled_proj(
+                            h_t_w, teacher_weight, teacher_bias_w,
+                            vocab_tile_size=vocab_tile_size,
+                            softcap=teacher_softcap,
+                            temperature=teacher_temperature,
+                            work_dtype=work_dtype,
+                        )
+                else:
                     m_s, lam_s = _online_softmax_stats_from_logits(
                         z_s_c,
                         vocab_tile_size=vocab_tile_size,
@@ -826,53 +1122,57 @@ class _BlockwiseOPDFunction(torch.autograd.Function):
                 m_t_col = m_t.unsqueeze(-1)
                 lam_t_col = lam_t.unsqueeze(-1)
 
-                c_len = i1 - i0
                 k_chunk = torch.zeros((c_len,), dtype=work_dtype, device=device)
                 aux_chunk = torch.zeros((c_len,), dtype=work_dtype, device=device)
 
                 for v0 in range(0, vocab, vocab_tile_size):
                     v1 = min(v0 + vocab_tile_size, vocab)
                     if tile_projection:
-                        a_s = _project_chunk(
-                            h_s_c,
-                            student_weight[v0:v1],
-                            None if student_bias is None else student_bias[v0:v1],
-                        ).to(work_dtype)
-                        a_t = _project_chunk(
-                            h_t_c,
-                            teacher_weight[v0:v1],
-                            None if teacher_bias is None else teacher_bias[v0:v1],
-                        ).to(work_dtype)
+                        if shared_head:
+                            b_tile = None if student_bias_w is None else student_bias_w[v0:v1]
+                            a_cat = F.linear(h_cat_w, student_weight[v0:v1], b_tile)
+                            a_s = _to_work_dtype(a_cat[:c_len], work_dtype)
+                            a_t = _to_work_dtype(a_cat[c_len:], work_dtype)
+                            del a_cat
+                        else:
+                            a_s = _to_work_dtype(
+                                F.linear(
+                                    h_s_w,
+                                    student_weight[v0:v1],
+                                    None if student_bias_w is None else student_bias_w[v0:v1],
+                                ),
+                                work_dtype,
+                            )
+                            a_t = _to_work_dtype(
+                                F.linear(
+                                    h_t_w,
+                                    teacher_weight[v0:v1],
+                                    None if teacher_bias_w is None else teacher_bias_w[v0:v1],
+                                ),
+                                work_dtype,
+                            )
                     else:
-                        a_s = z_s_c[:, v0:v1].to(work_dtype).contiguous()
-                        a_t = z_t_c[:, v0:v1].to(work_dtype).contiguous()
+                        a_s = _to_work_dtype(z_s_c[:, v0:v1], work_dtype)
+                        a_t = _to_work_dtype(z_t_c[:, v0:v1], work_dtype)
 
                     u_s = _apply_softcap_and_temp(a_s, student_softcap, student_temperature)
                     u_t = _apply_softcap_and_temp(a_t, teacher_softcap, teacher_temperature)
+                    del a_s, a_t
 
                     log_p = (u_s - m_s_col) - lam_s_col
                     log_q = (u_t - m_t_col) - lam_t_col
+                    del u_s, u_t
 
-                    if divergence == "reverse_kl":
-                        p = torch.exp(log_p)
-                        k_chunk = k_chunk + (p * (log_p - log_q)).sum(dim=-1)
-                    elif divergence == "forward_kl":
-                        q = torch.exp(log_q)
-                        k_chunk = k_chunk + (q * (log_q - log_p)).sum(dim=-1)
-                    else:  # jsd
-                        p = torch.exp(log_p)
-                        q = torch.exp(log_q)
-                        log_m = torch.logaddexp(log_beta + log_q, log_1m_beta + log_p)
-                        k_pm = (p * (log_p - log_m)).sum(dim=-1)
-                        k_qm = (q * (log_q - log_m)).sum(dim=-1)
-                        aux_chunk = aux_chunk + k_pm
-                        k_chunk = k_chunk + jsd_beta * k_qm + (1.0 - jsd_beta) * k_pm
+                    p = torch.exp(log_p)
+                    q = torch.exp(log_q)
+                    log_m = torch.logaddexp(log_beta + log_q, log_1m_beta + log_p)
+                    k_pm = (p * (log_p - log_m)).sum(dim=-1)
+                    k_qm = (q * (log_q - log_m)).sum(dim=-1)
+                    aux_chunk = aux_chunk + k_pm
+                    k_chunk = k_chunk + jsd_beta * k_qm + (1.0 - jsd_beta) * k_pm
 
                 k_out[i0:i1] = k_chunk
-                if divergence == "reverse_kl":
-                    aux_all[i0:i1] = k_chunk
-                elif divergence == "jsd":
-                    aux_all[i0:i1] = aux_chunk
+                aux_all[i0:i1] = aux_chunk
 
                 # Immediately release chunk logit buffers.
                 del z_s_c, z_t_c
@@ -957,6 +1257,29 @@ class _BlockwiseOPDFunction(torch.autograd.Function):
 
         grad_k_work = grad_k.to(work_dtype)
         w_dtype = student_weight.dtype
+        wt_dtype = teacher_weight.dtype
+        shared_head = _same_tensor(student_weight, teacher_weight) and _same_optional_tensor(
+            student_bias, teacher_bias
+        )
+        student_bias_w = (
+            None
+            if student_bias is None
+            else (student_bias if student_bias.dtype == w_dtype else student_bias.to(w_dtype))
+        )
+        teacher_bias_w = (
+            student_bias_w
+            if shared_head
+            else (
+                None
+                if teacher_bias is None
+                else (
+                    teacher_bias
+                    if teacher_bias.dtype == wt_dtype
+                    else teacher_bias.to(wt_dtype)
+                )
+            )
+        )
+        same_work_w = w_dtype == work_dtype
 
         with torch.no_grad():
             for i0 in range(0, n_tokens, ctx.token_chunk_size):
@@ -965,16 +1288,24 @@ class _BlockwiseOPDFunction(torch.autograd.Function):
                 if not torch.any(gk_c != 0):
                     continue
 
+                c_len = i1 - i0
                 h_s_c = student_hidden[i0:i1]
                 h_t_c = teacher_hidden[i0:i1]
                 h_s_w = h_s_c if h_s_c.dtype == w_dtype else h_s_c.to(w_dtype)
+                h_t_w = h_t_c if h_t_c.dtype == wt_dtype else h_t_c.to(wt_dtype)
+                h_cat_w = torch.cat((h_s_w, h_t_w), dim=0) if shared_head else None
 
                 if ctx.tile_projection:
                     z_s_c = None
                     z_t_c = None
+                elif shared_head:
+                    z_cat = F.linear(h_cat_w, student_weight, student_bias_w)
+                    z_s_c = z_cat[:c_len]
+                    z_t_c = z_cat[c_len:]
+                    del z_cat
                 else:
-                    z_s_c = _project_chunk(h_s_c, student_weight, student_bias)
-                    z_t_c = _project_chunk(h_t_c, teacher_weight, teacher_bias)
+                    z_s_c = F.linear(h_s_w, student_weight, student_bias_w)
+                    z_t_c = F.linear(h_t_w, teacher_weight, teacher_bias_w)
 
                 m_s_col = m_s_all[i0:i1].unsqueeze(-1)
                 lam_s_col = lam_s_all[i0:i1].unsqueeze(-1)
@@ -994,19 +1325,32 @@ class _BlockwiseOPDFunction(torch.autograd.Function):
                     w_s_tile = student_weight[v0:v1]
 
                     if ctx.tile_projection:
-                        a_s = _project_chunk(
-                            h_s_c,
-                            w_s_tile,
-                            None if student_bias is None else student_bias[v0:v1],
-                        ).to(work_dtype)
-                        a_t = _project_chunk(
-                            h_t_c,
-                            teacher_weight[v0:v1],
-                            None if teacher_bias is None else teacher_bias[v0:v1],
-                        ).to(work_dtype)
+                        if shared_head:
+                            b_tile = None if student_bias_w is None else student_bias_w[v0:v1]
+                            a_cat = F.linear(h_cat_w, w_s_tile, b_tile)
+                            a_s = _to_work_dtype(a_cat[:c_len], work_dtype)
+                            a_t = _to_work_dtype(a_cat[c_len:], work_dtype)
+                            del a_cat
+                        else:
+                            a_s = _to_work_dtype(
+                                F.linear(
+                                    h_s_w,
+                                    w_s_tile,
+                                    None if student_bias_w is None else student_bias_w[v0:v1],
+                                ),
+                                work_dtype,
+                            )
+                            a_t = _to_work_dtype(
+                                F.linear(
+                                    h_t_w,
+                                    teacher_weight[v0:v1],
+                                    None if teacher_bias_w is None else teacher_bias_w[v0:v1],
+                                ),
+                                work_dtype,
+                            )
                     else:
-                        a_s = z_s_c[:, v0:v1].to(work_dtype).contiguous()
-                        a_t = z_t_c[:, v0:v1].to(work_dtype).contiguous()
+                        a_s = _to_work_dtype(z_s_c[:, v0:v1], work_dtype)
+                        a_t = _to_work_dtype(z_t_c[:, v0:v1], work_dtype)
 
                     u_s = _apply_softcap_and_temp(
                         a_s, ctx.student_softcap, ctx.student_temperature
@@ -1021,15 +1365,16 @@ class _BlockwiseOPDFunction(torch.autograd.Function):
 
                     if divergence == "reverse_kl":
                         # dK_i / du_{S,v} = p_v * (log p_v - log q_v - K_i)
-                        g_u = gk_col * p * (log_p - log_q - aux_col)
+                        log_p.sub_(log_q).sub_(aux_col)
+                        g_u = p.mul_(log_p).mul_(gk_col)
                     elif divergence == "forward_kl":
                         # dK_i / du_{S,v} = p_v - q_v
-                        q = torch.exp(log_q)
-                        g_u = gk_col * (p - q)
+                        g_u = p.sub_(torch.exp(log_q)).mul_(gk_col)
                     else:  # jsd
                         # dJSD_i / du_{S,v} = (1 - beta) * p_v * (log p_v - log m_v - K_{p||m, i})
                         log_m = torch.logaddexp(log_beta + log_q, log_1m_beta + log_p)
-                        g_u = gk_col * (1.0 - jsd_beta) * p * (log_p - log_m - aux_col)
+                        log_p.sub_(log_m).sub_(aux_col)
+                        g_u = p.mul_(log_p).mul_(gk_col * (1.0 - jsd_beta))
 
                     g_a = g_u * _softcap_temp_grad_scale(
                         a_s, ctx.student_softcap, ctx.student_temperature
@@ -1039,11 +1384,17 @@ class _BlockwiseOPDFunction(torch.autograd.Function):
                         grad_b[v0:v1] += g_a.sum(dim=0)
 
                     # Avoid casting full W_S tiles to fp32 when W_S is bf16/fp16.
-                    g_a_mat = g_a if g_a.dtype == w_dtype else g_a.to(w_dtype)
+                    g_a_mat = g_a if same_work_w else g_a.to(w_dtype)
                     if need_h:
-                        dh_c += (g_a_mat @ w_s_tile).to(work_dtype)
+                        if same_work_w:
+                            dh_c.addmm_(g_a_mat, w_s_tile)
+                        else:
+                            dh_c += (g_a_mat @ w_s_tile).to(work_dtype)
                     if need_w:
-                        grad_w[v0:v1] += (g_a_mat.transpose(0, 1) @ h_s_w).to(work_dtype)
+                        if same_work_w:
+                            grad_w[v0:v1].addmm_(g_a_mat.transpose(0, 1), h_s_w)
+                        else:
+                            grad_w[v0:v1] += (g_a_mat.transpose(0, 1) @ h_s_w).to(work_dtype)
 
                 if need_h:
                     grad_h[i0:i1] = dh_c

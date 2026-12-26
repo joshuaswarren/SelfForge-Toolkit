@@ -1594,7 +1594,11 @@ def swudi_solve_2d(
                 C.add_(vtv, alpha=inv)
                 D.addmm_(t, vtv, alpha=inv)
         eigvals, eigvecs = torch.linalg.eigh(0.5 * (C + C.T))
-        lam = eigvals.flip(0).clamp(min=0.0)
+        # argsort(descending=True) reproduces the dense baseline's selection
+        # inside a tied eigenspace: flip(0) would take the LAST eigenvector
+        # of a repeated-eigenvalue cluster where the baseline takes the first.
+        order = torch.argsort(eigvals, descending=True)
+        lam = eigvals[order].clamp(min=0.0)
         kept_rank, h, filter_sum = _swudi_filter_truncated(
             lam, full_dim=d_in, exp_time=exp_time, rank_ratio=rank_ratio)
         n_act = int(torch.count_nonzero((lam > _SWUDI_EIG_EPS) & (h > 0.0)).item())
@@ -1604,7 +1608,7 @@ def swudi_solve_2d(
             lam_a = lam[:n_act].flip(0)
             h_a = h[:n_act].flip(0)
             gain_a = h_a / lam_a
-            Q_a = eigvecs[:, d_in - n_act:]
+            Q_a = eigvecs[:, order[:n_act].flip(0)]
             if D is not None:
                 DQ_a = D @ Q_a
             elif d_out < 2 * n_act and d_out < d_in:

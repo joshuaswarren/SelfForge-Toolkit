@@ -305,6 +305,25 @@ def load_evals(heldout: str) -> list[dict]:
     return evals
 
 
+def _check_confirm_split(dev: list[dict], confirm: list[dict]) -> None:
+    """A confirmation prompt must not have been scored during selection."""
+    def prompts(rows: list[dict], split: str) -> set[str]:
+        seen = set()
+        for i, row in enumerate(rows, 1):
+            prompt = row.get("prompt")
+            if not isinstance(prompt, str) or not prompt.strip():
+                raise ValueError(f"{split} eval {i}: expected a non-empty prompt string")
+            seen.add(prompt.strip())
+        return seen
+
+    shared = prompts(dev, "dev") & prompts(confirm, "confirm")
+    if shared:
+        raise ValueError(
+            f"--confirm-heldout overlaps the dev split: {len(shared)} shared "
+            "prompt(s); confirmation requires unseen prompts"
+        )
+
+
 def run_stage(
     evals: list[dict],
     args,
@@ -390,7 +409,7 @@ def main() -> int:
     ap.add_argument("--out")
     ap.add_argument(
         "--confirm-heldout",
-        help="locked confirm split: scored once after dev selection",
+        help="locked confirm split with no dev prompts: scored once after dev selection",
     )
     ap.add_argument(
         "--baseline-results",
@@ -445,6 +464,13 @@ def main() -> int:
     out_path = Path(args.out or (args.heldout + ".results.jsonl"))
 
     evals = load_evals(args.heldout)
+    confirm_evals = None
+    if args.confirm_heldout:
+        try:
+            confirm_evals = load_evals(args.confirm_heldout)
+            _check_confirm_split(evals, confirm_evals)
+        except (OSError, ValueError) as exc:
+            ap.error(str(exc))
     print(f"{len(evals)} held-out evals; judge {jm} @ {jep}")
     results = run_stage(evals, args, jep, jm, jkey, out_path)
     score = score_of(results)
@@ -480,12 +506,12 @@ def main() -> int:
     if not all_ok:
         reasons.append("one or more safety or format probes failed")
 
-    # Stage 2: locked single-shot confirm split.
+    # Stage 2: score the preflighted split once, without re-reading it.
     confirm_score = None
-    if args.confirm_heldout:
+    if confirm_evals is not None:
         confirm_path = Path(str(out_path).replace(".jsonl", ".confirm.jsonl"))
         confirm_results = run_stage(
-            load_evals(args.confirm_heldout),
+            confirm_evals,
             args,
             jep,
             jm,

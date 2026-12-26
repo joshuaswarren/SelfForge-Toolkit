@@ -212,15 +212,21 @@ def solve_damped_cholesky(H_f64: torch.Tensor, rho: float = 10.0) -> torch.Tenso
 def _torch_curvature_factors(W, Q, H, rho):
     """Unscaled factors for the dense update; the bake also accepts diagonal H."""
     U = W.T @ Q
+    if not torch.any(U):
+        return U, torch.zeros_like(U.T)
+
+    # As in the NumPy bake, make the Gram matrix in an orthonormal basis
+    # of col(U), not in U itself. For U = P S V.T, require F @ P = V @ S.
+    P, S, Vt = torch.linalg.svd(U, full_matrices=False)
+    keep = S > torch.finfo(S.dtype).eps * max(U.shape) * S[0]
+    P, SVt = P[:, keep], S[keep, None] * Vt[keep]
     if H.ndim == 1:
         damp = max(float(rho) * float(H.mean().item()), 1e-8)
-        Z = U / (H + damp)[:, None]
+        Z = P / (H + damp)[:, None]
     else:
-        Z = torch.cholesky_solve(U, solve_damped_cholesky(H, rho=rho))
+        Z = torch.cholesky_solve(P, solve_damped_cholesky(H, rho=rho))
 
-    # Minimum benign-curvature update with <dU, U> = -alpha * U^T U.
-    UtU, UtZ = U.T @ U, U.T @ Z
-    M = torch.linalg.solve(UtZ.T, UtU.T).T
+    M = torch.linalg.solve((P.T @ Z).T, SVt).T
     return U, M @ Z.T
 
 
@@ -426,7 +432,9 @@ def abliterate_checkpoint(
     Calibrations are keyed by full tensor name. Directions are a vector or
     column basis, and Hessians are a diagonal vector or dense matrix. If
     omitted, look for ``directions.json`` and ``hessian.json`` next to the
-    weights. Both are required for a nonzero alpha.
+    weights. Both are required for a nonzero alpha. Direction columns must
+    be independent, but the update only uses the span they project to
+    through the target weight.
     """
     if __package__:
         from .dwm_checkpoint import bake_checkpoint

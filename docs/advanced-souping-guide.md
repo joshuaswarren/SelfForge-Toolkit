@@ -8,7 +8,7 @@ In SelfForge Gen-7 MoE (`Qwen4-35B-A3B`), a uniform `0.80 * SFT + 0.20 * RL` sou
 
 ## Souping Levers in `scripts/adapter_soup_lab.py`
 
-1. **Exact LoRA Delta-Space Merging:** Forms `Delta W = (alpha / r) * (B @ A)` in FP64 per module before applying non-linear merges (eliminating `B_1 A_2 + B_2 A_1` cross-terms), then re-factorizes via truncated SVD back to a drop-in PEFT `(lora_A, lora_B)` adapter with `svd_max_fro_error_pct` telemetry. Also provides `concat_lora_soup` for zero-SVD-error 2-way linear LoRA soups (`r -> 2r, alpha -> 2*alpha`).
+1. **Exact Rank-Concatenation (CLI default):** Combines scaled parent LoRA factors into a rank-sum PEFT adapter. The effective weight delta is the weighted sum of the parent deltas, up to floating-point rounding. There are no cross terms, dense delta matrices, or SVD truncation. The tradeoff is a larger adapter. The opt-in nonlinear grids below still form dense deltas and use SVD to fit back to the target rank.
 2. **TIES-Merging (`merge_ties`):** Trims bottom `(1 - density)` coordinates by magnitude, elects weighted consensus sign, and merges strictly sign-agreeing non-zero coordinates. Supports `layer_indices` scoping (e.g. `QWEN4_FULL_ATTN_LAYERS = {3, 7, 11, 15, 19, 23, 27, 31, 35, 39}`).
 3. **DARE-TIES (`merge_dare_ties`):** Applies deterministic seeded Bernoulli drop (`drop_rate`) + `1 / (1 - drop_rate)` rescaling to RL task vectors before TIES, with `preserve_anchor=True` by default so clean SFT weights are never randomly dropped.
 4. **Model Breadcrumbs (`merge_breadcrumbs`):** Double-sided outlier + noise mask that strips both bottom `beta` RL noise and top `gamma` extreme RL spikes before blending.
@@ -20,15 +20,21 @@ In SelfForge Gen-7 MoE (`Qwen4-35B-A3B`), a uniform `0.80 * SFT + 0.20 * RL` sou
 ## Zero-Cost Evaluator CLI & Strict Promotion Gate
 
 ```bash
-# 1. Materialize the full zero-training-cost candidate grid on CPU (seconds)
+# 1. Build the default exact rank-concatenated candidate(s) on CPU.
+python3 scripts/adapter_soup_lab.py \
+    --sft /path/to/gen7_sft/adapter \
+    --rl /path/to/wh4_grpo/rl \
+    --out-dir /tmp/gen7-soup-exact --build-grid-only
+
+# 2. Opt into the legacy nonlinear candidate grid, including multi-checkpoint TIES/DARE.
 python3 scripts/adapter_soup_lab.py \
     --sft /path/to/gen7_sft/adapter \
     --rl /path/to/wh4_grpo/rl \
     --extra-rl /path/to/rl-70 --extra-rl /path/to/rl-105 \
-    --full-attn-only \
+    --grid default --full-attn-only \
     --out-dir /tmp/gen7-soup-grid --build-grid-only
 
-# 2. Sweep live on GPU and promote ONLY if strictly beating incumbent with 0 regressions
+# 3. Evaluate the default exact path and promote only if it beats the incumbent.
 python3 scripts/adapter_soup_lab.py \
     --sft /path/to/gen7_sft/adapter \
     --rl /path/to/wh4_grpo/rl \

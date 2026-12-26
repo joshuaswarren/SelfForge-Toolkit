@@ -1,0 +1,49 @@
+name: Gen-8.1 completion loss benchmark
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/gen81-completion-benchmark.yml'
+      - 'scripts/gen81_train.py'
+      - 'scripts/bench_gen81_completion_loss.py'
+      - 'tests/test_gen81_completion_loss.py'
+
+permissions:
+  contents: read
+
+jobs:
+  completion-loss-abba:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install CPU verification dependencies
+        run: |
+          python -m pip install --only-binary=:all: pytest safetensors numpy
+          python -m pip install --only-binary=:all: --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple 'torch==2.7.1+cpu'
+      - name: Check bit-exact completion loss and gradient
+        run: python -m pytest -q tests/test_gen81_completion_loss.py
+      - name: Measure the same logits against the exact PR base
+        shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git show "$PR_BASE_SHA:scripts/gen81_train.py" > "$RUNNER_TEMP/gen81_train_before.py"
+          python scripts/bench_gen81_completion_loss.py --baseline "$RUNNER_TEMP/gen81_train_before.py" | tee gen81-completion-abba.json
+          {
+            printf '### Gen-8.1 completion criterion, CPU ABBA\n\n'
+            printf 'Base: `%s` · Tested tree: `%s`\n' "$PR_BASE_SHA" "$(git rev-parse HEAD)"
+            printf '\n```json\n'
+            cat gen81-completion-abba.json
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gen81-completion-abba
+          path: gen81-completion-abba.json

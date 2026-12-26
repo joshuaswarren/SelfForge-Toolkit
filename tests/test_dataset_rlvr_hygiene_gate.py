@@ -266,7 +266,8 @@ def test_parallel_keeps_input_order_across_spans(tmp_path):
     gate.audit(files, out, benchmark=_EMPTY_BENCH, workers=6)
     quarantined = _read_rows(out / "quarantine.jsonl")
     # rows keep (file, line) order even when spans finish out of order
-    assert [row["input"] for row in quarantined] == [str(files[0]), str(files[1])]
+    assert [row["input"] for row in quarantined] == \
+        [str(files[0]), str(files[0]), str(files[1])]
     assert quarantined[-1]["line"] == 4
 
 

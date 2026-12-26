@@ -189,13 +189,85 @@ def synthetic_pool(n: int = 2000, vocab: int = 32, families: int = 8, seed: int 
     return pool
 
 
+_TOKEN_DIGEST_LIMIT = 1 << 16
+_TOKEN_DIGESTS: dict[str, int] = {}
+
+
 def tokenize(text: str, vocab: int) -> list[int]:
-    """Deterministic token ids for a text (hash of each whitespace token mod vocab)."""
+    """Deterministic token ids for a text (hash of each whitespace token mod vocab).
+
+    A token's digest does not depend on the text around it, so the sha256 is
+    paid once per distinct token per process and only the ``% vocab`` is
+    per-call; a corpus's recurring vocabulary is hashed once, not once per
+    occurrence. The cache is bounded and cleared whole on overflow - ids are
+    identical either way."""
+    cache = _TOKEN_DIGESTS
     out = []
     for tok in text.split():
-        h = int(hashlib.sha256(tok.encode()).hexdigest(), 16) % vocab
-        out.append(h)
+        h = cache.get(tok)
+        if h is None:
+            if len(cache) >= _TOKEN_DIGEST_LIMIT:
+                cache.clear()
+            h = int(hashlib.sha256(tok.encode()).hexdigest(), 16)
+            cache[tok] = h
+        out.append(h % vocab)
     return out
+
+
+def token_row(t: VerifiedTrace, vocab: int, seq_len: int) -> list[int]:
+    """The padded/truncated id row one trace contributes to a token tensor."""
+    ids = list(t.token_ids) if t.token_ids else tokenize(t.completion or t.prompt, vocab)
+    if len(ids) < 2:
+        h = int(hashlib.sha256(t.id.encode()).hexdigest(), 16)
+        ids = [h % vocab, (h + 1) % vocab]
+    while len(ids) < seq_len:
+        ids = ids + ids[: seq_len - len(ids)]
+    return ids[:seq_len]
+
+
+def token_rows(traces: Sequence[VerifiedTrace], vocab: int, seq_len: int,
+               cache: dict | None = None) -> list[list[int]]:
+    """One row per trace, in order. ``cache`` memoizes by content so a caller
+    that revisits the same traces - the runner re-derives rows per batch,
+    per probe and per eval pass - pays one derivation per trace."""
+    if cache is None:
+        cache = {}
+    rows = []
+    for t in traces:
+        key = ("row", vocab, seq_len, t.id, t.completion or t.prompt, t.token_ids)
+        row = cache.get(key)
+        if row is None:
+            row = token_row(t, vocab, seq_len)
+            cache[key] = row
+        rows.append(row)
+    return rows
+
+
+def trace_vector(t: VerifiedTrace, dim: int = 32) -> list[float]:
+    """One vector per trace: the provided embedding, else a hashed bag of tokens."""
+    if t.embedding is not None:
+        return list(t.embedding)
+    v = [0.0] * dim
+    for tok in tokenize(t.completion or t.op or t.id, dim):
+        v[tok] += 1.0
+    return v
+
+
+def trace_vectors(traces: Sequence[VerifiedTrace], dim: int = 32,
+                  cache: dict | None = None) -> list[list[float]]:
+    """Clustering vectors for a trace sequence, memoized by content under
+    ``cache`` like ``token_rows``."""
+    if cache is None:
+        cache = {}
+    rows = []
+    for t in traces:
+        key = ("vec", dim, t.id, t.completion or t.op or t.id, t.embedding)
+        row = cache.get(key)
+        if row is None:
+            row = trace_vector(t, dim)
+            cache[key] = row
+        rows.append(row)
+    return rows
 
 
 def iter_batches(traces: Sequence[VerifiedTrace], batch_size: int, seed: int,

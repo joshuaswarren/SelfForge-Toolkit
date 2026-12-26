@@ -507,6 +507,8 @@ def _merge_ties_tensor(
     trimmed: list[torch.Tensor] = []
     for i, t in enumerate(tensors):
         delta = t.to(torch.float64)
+        if delta is t:
+            delta = delta.clone()  # .to() aliases same-dtype input; we mutate in place below
         if base is not None:
             delta.sub_(base)
         if dare_keep_prob is not None and dare_keep_prob < 1.0 and not (dare_preserve_anchor and i == anchor_idx):
@@ -722,6 +724,8 @@ def _merge_breadcrumbs_tensor(
     """In-place per-tensor Model Breadcrumbs kernel."""
     a64 = a.to(torch.float64)
     delta = b.to(torch.float64)
+    if delta is b:
+        delta = delta.clone()  # .to() aliases same-dtype input; we mutate in place below
     delta.sub_(a64)
     kept_frac = _breadcrumbs_mask_inplace(delta, beta, gamma)
     delta.mul_(float(alpha))
@@ -856,6 +860,8 @@ def _merge_slerp_tensor(
 ) -> tuple[torch.Tensor, bool]:
     """In-place FP64 SLERP for one tensor; returns ``(result, fell_back_to_lerp)``."""
     v0 = a.to(torch.float64)
+    if v0 is a:
+        v0 = v0.clone()  # .to() aliases same-dtype input; we mutate in place below
     v1 = b.to(torch.float64)
     n0 = float(torch.linalg.norm(v0).item())
     n1 = float(torch.linalg.norm(v1).item())
@@ -926,6 +932,8 @@ def _merge_layer_typed_tensor(
         return a.clone()
     a64 = a.to(torch.float64)
     delta = b.to(torch.float64)
+    if delta is b:
+        delta = delta.clone()  # .to() aliases same-dtype input; we mutate in place below
     delta.sub_(a64)
     if use_ties_trim:
         _trim_tensor_inplace(delta, ties_density)

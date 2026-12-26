@@ -560,3 +560,14 @@ def test_lora_subspace_swudi_aswudi_parity_and_never_runs_full_eigh_or_svd(monke
         assert got_info["mean_kept_rank"] == ref_info["mean_kept_rank"]
         assert got_info["svd_max_fro_error_pct"] == max(ref_err.values())
         assert got_info["svd_mean_fro_error_pct"] == round(sum(ref_err.values()) / len(ref_err), 5)
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+def test_swudi_solve_2d_repeated_eigenvalue_cut_keeps_primal_selection(order):
+    """A rank cut inside a repeated eigenvalue must not let the dual Gram
+    eigensolver pick a different direction than the primal decomposition."""
+    vecs = [torch.tensor([[1.0, 0.0, 0.0, 0.0]], dtype=torch.float64),
+            torch.tensor([[0.0, 1.0, 0.0, 0.0]], dtype=torch.float64)]
+    merged, _ = lab.swudi_solve_2d(
+        [vecs[i] for i in order], exp_time=None, rank_ratio=0.25)
+    assert merged == pytest.approx(torch.tensor([[1.0, 0.5, 0.0, 0.0]], dtype=torch.float64))

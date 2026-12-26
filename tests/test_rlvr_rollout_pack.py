@@ -35,6 +35,17 @@ def test_support_matches_scalar_across_ragged_prefix_and_overflow(widths, k, mon
     assert (ids[~valid] == 0).all() and torch.isneginf(scores[~valid]).all()
 
 
+def test_mixed_top_k_copacks_strided_ids_and_scores():
+    base = _support([0, 3, 129, 128, 130, 1, 256], dtype=torch.float64)
+    ids = torch.stack((base.ids, torch.zeros_like(base.ids)), dim=1)[:, 0]
+    scores = torch.stack((base.logprobs, torch.zeros_like(base.logprobs)), dim=1)[:, 0]
+    support = TokenSupport(ids, base.offsets, base.replayed, scores)
+    for actual, expected in zip(pack.support_to_top_k_tensors(support), bench.scalar_support(support)):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(ids, base.ids)
+    torch.testing.assert_close(scores, base.logprobs)
+
+
 def test_uniform_support_uses_views():
     source = _support([128, 128, 128])
     ids64 = source.ids.long()

@@ -32,6 +32,10 @@ adapted for LoRA adapters in SelfForge-Toolkit async quantized-rollout RLVR:
    the no-grad anchor forward pass (``capture_reference_logits``) and policy
    forward pass see identical deterministic activations.
 
+``negative_preference_loss`` is a separate objective for training LoRA on
+verifier-rejected completions against a frozen reference, not the Nesterov
+objective above.
+
 Usage:
     python3 scripts/npo_rlvr.py --demo
     python3 scripts/npo_rlvr.py --compare-stale
@@ -876,6 +880,42 @@ def npo_loss_from_logits(
         var_coef=var_coef,
         compute_dtype=dtype,
     )
+
+
+def negative_preference_loss(
+    policy_logprobs: Tensor,
+    reference_logprobs: Tensor,
+    *,
+    rollout_lengths: Tensor,
+    rewards: Tensor,
+    loss_mask: Tensor | None = None,
+    beta: float = 0.1,
+    max_negative_reward: float = 0.0,
+) -> Tensor:
+    """Negative Preference Optimization on verifier-rejected completions.
+
+    Inputs are flat sampled-token logprobs from the trainable policy and a
+    frozen reference (not the rollout sampler), in rollout order. Lengths
+    partition the flat tensors; the optional mask excludes prompt/pad tokens.
+    For each nonempty completion with reward <= max_negative_reward, apply
+    (2 / beta) * softplus(beta * sum(log pi - log pi_ref)) and average over
+    those completions, not tokens. With no eligible completions the loss
+    and policy gradient are zero. No sampler top-K evidence is needed.
+    """
+    if not 0 < beta < math.inf:
+        raise ValueError("beta must be finite and positive")
+    dtype = torch.promote_types(torch.float32, torch.promote_types(policy_logprobs.dtype, reference_logprobs.dtype))
+    device = policy_logprobs.device
+    lengths = rollout_lengths.to(device=device, dtype=torch.long, non_blocking=True)
+    negative = (rewards.to(device, non_blocking=True) <= max_negative_reward) & (lengths > 0)
+    ratio = policy_logprobs.to(dtype) - reference_logprobs.detach().to(dtype)
+    if loss_mask is not None:
+        mask = loss_mask.to(device=device, dtype=torch.bool, non_blocking=True)
+        ratio = ratio.masked_fill(~mask, 0)
+        negative = negative & (torch.segment_reduce(mask.to(dtype), "sum", lengths=lengths) > 0)
+    per_rollout = torch.segment_reduce(ratio, "sum", lengths=lengths).masked_fill(~negative, 0)
+    penalties = F.softplus(beta * per_rollout).masked_fill(~negative, 0)
+    return 2 * (penalties.sum() / negative.sum().clamp_min(1)) / beta
 
 
 def support_to_top_k_tensors(

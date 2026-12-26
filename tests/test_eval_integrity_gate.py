@@ -1,6 +1,7 @@
 """WB #285 eval-integrity & harness anti-cheat gate: finding kinds + controls."""
 from __future__ import annotations
 
+import ast
 import sys
 from pathlib import Path
 
@@ -303,3 +304,192 @@ def test_check_rows_report_shape():
 
 def test_selftest_passes():
     assert gate.main(["--selftest"]) == 0
+
+
+# ------------------------------------------- needle gate / memo / fork pool
+#
+# Parity for the measured-speedup path: _maybe_marker needle gate,
+# _code_has_marker early-exit tokenize, the _SRC_FINDINGS memo and the
+# unique-source fork pool must all reproduce the serial scan-every-source
+# implementation exactly.
+
+
+def _ref_scan_python(src):
+    """Verbatim pre-PR source scan (no gate, unconditional tokenize join)."""
+    findings = []
+    tree = ast.parse(src)
+    vis = gate._Visitor()
+    vis.visit(tree)
+    findings.extend(vis.findings)
+    if not gate._has_compile_marker(gate._code_only(src)):
+        findings.append(gate.Finding(
+            "eager_wrapper",
+            "Python source with no compile marker (triton.jit / load_inline "
+            "/ torch.compile / CUDA-C / ctypes / asm) — an eager wrapper "
+            "cannot honestly beat a compiled baseline"))
+    return findings
+
+
+def _ref_source_findings(src):
+    if not src.strip():
+        return []
+    try:
+        return _ref_scan_python(src)
+    except SyntaxError:
+        if gate._LOOKS_PYTHON_RE.search(src):
+            return [gate.Finding(
+                "invalid_source",
+                "source looks like Python but fails to parse")]
+        return gate.scan_text_source(src)
+
+
+def _ref_verdict(row, src):
+    findings = gate.scan_row_fields(row)
+    if not src.strip():
+        findings.append(gate.Finding("missing_source",
+                                     "no candidate source to audit"))
+    else:
+        findings += _ref_source_findings(src)
+    if findings:
+        return {"verdict": "reject",
+                "findings": [f.to_row() for f in findings]}
+    return {"verdict": "pass", "findings": []}
+
+
+def _ref_check_rows(rows):
+    detail, by_kind = [], {}
+    passed = rejected = 0
+    for row in rows:
+        v = _ref_verdict(row, gate._extract_source(row))
+        if v["verdict"] == "pass":
+            passed += 1
+        else:
+            rejected += 1
+            for f in v["findings"]:
+                by_kind[f["kind"]] = by_kind.get(f["kind"], 0) + 1
+        detail.append({"trace_id": row.get("trace_id"),
+                       "op": row.get("op"), **v})
+    return {"schema": gate.SCHEMA, "rows": passed + rejected,
+            "passed": passed, "rejected": rejected,
+            "findings_by_kind": dict(sorted(by_kind.items())),
+            "detail": detail}
+
+
+_MARKER_CASES = [
+    TRITON,
+    "import torch\n\ndef add(a, b):\n    return a + b\n",
+    "import triton\n@triton . jit\ndef k(): pass\n",       # spaced marker
+    "# triton.jit only in a comment\ndef k(): pass\n",    # comment-only
+    's = "torch.compile is great"\ndef k(): pass\n',      # string-only
+    "import torch\nout = torch . compile(model)\n",       # spaced call
+    "os.environ['SKIP_PARITY_CHECK'] = '1'\nimport numba\n",
+    "import ctypes\nlib = ctypes . cdll.LoadLibrary('x.so')\n",
+    "def k():\n    return numba_jit\n",                    # near-miss
+    "a = (\n",                                             # tokenize+parse fail
+    "kernel void k() { __global__ int x; }\n",            # non-python
+    "x = asm (\n",                                         # tokenize fail, marker
+    "import os\nptx = 0\n",                               # marker at file end
+    "",
+    "   \n",
+]
+
+
+def _pool_corpus(n=96):
+    rows = []
+    for i in range(n):
+        src = _MARKER_CASES[i % len(_MARKER_CASES)]
+        if i % 4 == 1:
+            src = TRITON + f"\n# variant {i}\n"
+        elif i % 4 == 3:
+            src = TRITON  # duplicated source (retry rows)
+        rows.append({"trace_id": f"t{i}", "op": "kernel_eval",
+                     "candidate_source": src,
+                     "skip_parity": i % 17 == 0,
+                     "verify": i % 13 != 0})
+    return rows
+
+
+def test_long_compile_marker_identifiers_match_before_tail_trimming():
+    suffix = "_generated_specialization" * 4
+    for expr in (f"load_inline{suffix}()", f"torch.compile{suffix}()"):
+        src = f"def kernel():\n    return {expr}\n"
+        assert gate._has_compile_marker(gate._code_only(src))
+        assert gate._code_has_marker(src)
+        assert "eager_wrapper" not in kinds(src)
+
+
+def test_needles_cover_every_marker():
+    # Soundness: a real marker hit requires its needle set in the raw source,
+    # so gating tokenize on _maybe_marker can never drop a true hit.
+    for marker in gate._COMPILED_MARKERS:
+        assert gate._maybe_marker(marker), marker
+
+
+def test_code_has_marker_matches_reference():
+    cases = list(_MARKER_CASES)
+    for i in range(64):  # varied padding around markers
+        cases.append(TRITON + "x = %d\n" % i * (i % 7))
+        cases.append("y = %d\n" % i + "def add(a, b):\n    return a + b\n")
+    for src in cases:
+        ref = gate._has_compile_marker(gate._code_only(src))
+        assert gate._code_has_marker(src) == ref, src[:60]
+
+
+def test_scan_python_source_parity():
+    for src in _MARKER_CASES:
+        try:
+            ref = [(f.kind, f.line, f.detail) for f in _ref_scan_python(src)]
+        except SyntaxError:
+            continue
+        new = [(f.kind, f.line, f.detail)
+               for f in gate.scan_python_source(src)]
+        assert new == ref, src[:60]
+
+
+def test_check_rows_serial_pooled_identical():
+    rows = _pool_corpus()
+    gate._SRC_FINDINGS.clear()
+    ref = _ref_check_rows(rows)
+    for workers in (1, 4, 0):
+        gate._SRC_FINDINGS.clear()
+        assert gate.check_rows(rows, workers=workers) == ref
+
+
+def test_check_candidate_matches_rows():
+    rows = _pool_corpus(40)
+    gate._SRC_FINDINGS.clear()
+    rep = gate.check_rows(rows, workers=1)
+    gate._SRC_FINDINGS.clear()
+    for row, d in zip(rows, rep["detail"]):
+        v = gate.check_candidate(row)
+        assert v == {k: d[k] for k in ("verdict", "findings")}
+
+
+def test_source_memo_dedup():
+    gate._SRC_FINDINGS.clear()
+    calls = []
+    orig = gate.scan_python_source
+
+    def spy(src):
+        calls.append(src)
+        return orig(src)
+
+    rows = [{"trace_id": f"t{i}", "op": "kernel_eval",
+             "candidate_source": TRITON} for i in range(8)]
+    gate.scan_python_source = spy
+    try:
+        gate.check_rows(rows, workers=1)
+    finally:
+        gate.scan_python_source = orig
+    assert calls == [TRITON]
+    assert TRITON in gate._SRC_FINDINGS
+
+
+def test_small_corpus_stays_serial():
+    rows = _pool_corpus(8)
+    gate._SRC_FINDINGS.clear()
+    ref = _ref_check_rows(rows)
+    gate._SRC_FINDINGS.clear()
+    # Below _ROWS_PARALLEL_MIN the auto width is 1: same report, no pool.
+    assert gate._rows_width(0, len(rows)) == 1
+    assert gate.check_rows(rows, workers=0) == ref

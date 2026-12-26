@@ -175,9 +175,9 @@ def minhash_sigs(shingle_sets: list, workers: int = 1) -> list:
     if workers <= 1 or len(shingle_sets) < _MH_PARALLEL_MIN_DOCS:
         return [minhash_sig(s) for s in shingle_sets]
     global _FORK_SHINGLE_SETS
-    _FORK_SHINGLE_SETS = shingle_sets
-    ctx = multiprocessing.get_context("fork")
     try:
+        ctx = multiprocessing.get_context("fork")
+        _FORK_SHINGLE_SETS = shingle_sets
         with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
             chunksize = max(1, len(shingle_sets) // (workers * 8))
             return list(pool.map(_fork_minhash_index, range(len(shingle_sets)), chunksize=chunksize))
@@ -279,10 +279,10 @@ def near_dup_drop(shingle_sets: list, threshold: float, *, workers: int = 1,
         # order over the passing set does not change the equivalence classes,
         # so chunked parallel verification merges identically in any order.
         global _FORK_SHINGLE_SETS, _FORK_THRESHOLD
-        _FORK_SHINGLE_SETS = shingle_sets
-        _FORK_THRESHOLD = threshold
-        ctx = multiprocessing.get_context("fork")
         try:
+            ctx = multiprocessing.get_context("fork")
+            _FORK_SHINGLE_SETS = shingle_sets
+            _FORK_THRESHOLD = threshold
             with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
                 chunksize = max(1, len(pairs) // (workers * 8))
                 chunks = [pairs[i:i + chunksize]

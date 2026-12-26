@@ -99,6 +99,48 @@ def test_near_dup_drop_preserves_union_find_semantics():
         assert verified >= 2
 
 
+def _fork_unavailable(method):
+    assert method == "fork"
+    raise ValueError("fork is not available")
+
+
+def test_spawn_only_falls_back_and_clears_fork_state(monkeypatch):
+    monkeypatch.setattr(pc.multiprocessing, "get_context", _fork_unavailable)
+
+    rows = [{"task_id": "r-0", "prompt": "a short corpus row"}]
+    expected = [hy._prep_row((row, 3, False)) for row in rows]
+    assert hy._prep_rows(rows, 3, 4, False) == expected
+    assert (hy._FORK_PREP_ROWS, hy._FORK_PREP_NGRAM, hy._FORK_PREP_NEAR) == (None, 0, True)
+
+    shingles = pc.word_ngrams("a short corpus row", 3)
+    sets = [shingles] * 64  # reach the signature pool threshold
+    sigs = pc.minhash_sigs(sets, workers=1)
+    assert pc.minhash_sigs(sets, workers=4) == sigs
+    assert pc._FORK_SHINGLE_SETS is None
+
+    # Identical signatures for 12 rows yield 66 candidates, so verification
+    # reaches its own pool even though signatures are supplied.
+    assert pc.near_dup_drop(sets[:12], 0.85, workers=4, sigs=sigs[:12]) == (set(range(1, 12)), 66)
+    assert (pc._FORK_SHINGLE_SETS, pc._FORK_THRESHOLD) == (None, 0.0)
+
+
+def test_run_hygiene_forwards_workers_with_precomputed_signatures(tmp_path, monkeypatch):
+    rows = [{"task_id": f"r-{i}", "prompt": f"corpus document {i}"} for i in range(64)]
+    traces = _write_jsonl(tmp_path / "traces.jsonl", rows)
+    serial = hy.run_hygiene([traces], {}, near_dedup_workers=1)
+    real_near_dup_drop = pc.near_dup_drop
+    forwarded = []
+
+    def capture(shingle_sets, threshold, *, workers=1, sigs=None):
+        forwarded.append((workers, len(sigs) if sigs is not None else None))
+        return real_near_dup_drop(shingle_sets, threshold, workers=1, sigs=sigs)
+
+    monkeypatch.setattr(pc.multiprocessing, "get_context", _fork_unavailable)
+    monkeypatch.setattr(pc, "near_dup_drop", capture)
+    assert hy.run_hygiene([traces], {}, near_dedup_workers=4) == serial
+    assert forwarded == [(4, len(rows))]
+
+
 def test_run_hygiene_parallel_report_identical(tmp_path):
     rows = _corpus(120)  # >= 64 exercises the pool path
     traces = _write_jsonl(tmp_path / "traces.jsonl", rows)

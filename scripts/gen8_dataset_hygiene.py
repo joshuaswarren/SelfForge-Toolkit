@@ -289,11 +289,11 @@ def _prep_index(i: int) -> _RowPrep:
 def _prep_rows(rows: Sequence[Mapping[str, Any]], n_gram: int, workers: int,
                want_near: bool) -> list[_RowPrep]:
     global _FORK_PREP_ROWS, _FORK_PREP_NGRAM, _FORK_PREP_NEAR
-    _FORK_PREP_ROWS = rows
-    _FORK_PREP_NGRAM = n_gram
-    _FORK_PREP_NEAR = want_near
-    ctx = multiprocessing.get_context("fork")
     try:
+        ctx = multiprocessing.get_context("fork")
+        _FORK_PREP_ROWS = rows
+        _FORK_PREP_NGRAM = n_gram
+        _FORK_PREP_NEAR = want_near
         with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
             chunksize = max(1, len(rows) // (workers * 8))
             return list(pool.map(_prep_index, range(len(rows)), chunksize=chunksize))
@@ -322,10 +322,9 @@ def run_hygiene(
 ) -> dict[str, Any]:
     """Dedup + contamination gate over the trace rows. Returns the receipt.
 
-    near_dedup_workers: 0 (default) lets the MinHash signature stage use a
-    small fork pool; 1 forces the original serial path. The result is a pure
-    function of the input either way — signatures are per-document and order
-    is preserved."""
+    near_dedup_workers: 0 (default) auto-selects a small fork pool for row
+    preparation and candidate verification; 1 forces serial execution.
+    Both paths preserve input order and produce the same report."""
     rows: list[dict[str, Any]] = []
     for p in trace_paths:
         for line in Path(p).read_text().splitlines():
@@ -356,7 +355,7 @@ def run_hygiene(
         if prepped:
             shingles = [prepped[s["index"]].shingles for s in survivors]
             sigs = [prepped[s["index"]].sig for s in survivors]
-            drop_idx, verified_pairs = pc.near_dup_drop(shingles, jaccard, sigs=sigs)
+            drop_idx, verified_pairs = pc.near_dup_drop(shingles, jaccard, sigs=sigs, workers=workers)
         else:
             shingles = [pc.word_ngrams(row_text(s["row"]), NEAR_SHINGLE_N)
                         for s in survivors]

@@ -225,6 +225,25 @@ def fixed_order_dk_dv(q, dout, p, ds, blocks, n_blocks, kv_heads=None):
     n_slots = blocks.shape[1]
     window_rows, window_slots, counts = inverse_routing(blocks, n_blocks)
     scaled_q = q * (1.0 / math.sqrt(head_dim))
+    if torch.is_grad_enabled() and any(
+            t.requires_grad for t in (q, dout, p, ds)):
+        # The batched walk below uses out= gathers and in-place adds, which
+        # autograd rejects. With grad tracking on, keep the serial walk so
+        # callers can still differentiate through the reference path.
+        dk = q.new_zeros(n_tokens, kv_heads, head_dim)
+        dv = q.new_zeros(n_tokens, kv_heads, head_dim)
+        for block in range(n_blocks):
+            lo, hi = block * block_size, min((block + 1) * block_size, n_tokens)
+            if lo >= hi:  # a selected block past the last token holds nothing to write
+                continue
+            for kv in range(kv_heads):
+                for j in range(int(counts[block])):
+                    row, slot = int(window_rows[block, j]), int(window_slots[block, j])
+                    for g in range(group):
+                        h = kv * group + g
+                        dk[lo:hi, kv] += ds[row, slot, : hi - lo, h, None] * scaled_q[row, h][None, :]
+                        dv[lo:hi, kv] += p[row, slot, : hi - lo, h, None] * dout[row, h][None, :]
+        return dk, dv
     n_valid_blocks = (n_tokens + block_size - 1) // block_size
     valid_counts = counts[:n_valid_blocks]
     active_blocks = torch.nonzero(valid_counts > 0, as_tuple=False).squeeze(1)

@@ -1,0 +1,49 @@
+name: GGUF SFT tokenizer benchmark
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/gguf-chat-batch-benchmark.yml'
+      - 'scripts/train_gguf_unsloth.py'
+      - 'scripts/bench_gguf_chat_batches.py'
+      - 'tests/test_train_gguf_unsloth.py'
+
+permissions:
+  contents: read
+
+jobs:
+  gguf-chat-batch-abba:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install CPU verification dependencies
+        run: |
+          python -m pip install --only-binary=:all: pytest 'transformers==5.27.1'
+          python -m pip install --only-binary=:all: --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple 'torch==2.7.1+cpu'
+      - name: Check chat token IDs and training input wiring
+        run: python -m pytest -q tests/test_train_gguf_unsloth.py
+      - name: Compare with the exact PR base
+        shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git show "$PR_BASE_SHA:scripts/train_gguf_unsloth.py" > "$RUNNER_TEMP/train_gguf_before.py"
+          python scripts/bench_gguf_chat_batches.py --baseline "$RUNNER_TEMP/train_gguf_before.py" | tee gguf-chat-batch-abba.json
+          {
+            printf '### GGUF SFT input pipeline, matched CPU ABBA\n\n'
+            printf 'Base: `%s` · Tested tree: `%s`\n' "$PR_BASE_SHA" "$(git rev-parse HEAD)"
+            printf '\n```json\n'
+            cat gguf-chat-batch-abba.json
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gguf-chat-batch-abba
+          path: gguf-chat-batch-abba.json

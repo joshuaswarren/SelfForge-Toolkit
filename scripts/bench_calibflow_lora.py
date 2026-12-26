@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Matched CPU ABBA benchmark: factor-space LoRA CalibFlow vs dense CalibFlow."""
+"""Matched CPU ABBA: LoRA CalibFlow vs dense CalibFlow or an earlier LoRA implementation."""
 
 from __future__ import annotations
 
 import argparse
 import platform
+import runpy
 import statistics
 import sys
 import time
@@ -38,10 +39,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--blocks", type=int, default=5, help="ABBA blocks per workload")
     parser.add_argument("--threads", type=int, default=1, help="PyTorch CPU threads")
     parser.add_argument("--seed", type=int, default=18208)
+    parser.add_argument("--baseline-lora", type=Path, help="pre-change calibflow_lora.py instead of timing dense CalibFlow")
     args = parser.parse_args(argv)
+    if args.blocks < 1:
+        parser.error("--blocks must be positive")
+
+    previous = None
+    if args.baseline_lora:
+        name = f"{__package__}._baseline" if __package__ else "_baseline"
+        previous = runpy.run_path(str(args.baseline_lora), run_name=name)["calibflow_merge_lora"]
 
     torch.set_num_threads(args.threads)
     workloads = [
+        ("512x1024 K=16 r=4 n=0 (weight proxies only)", 512, 1024, 16, 4, 0),
         ("48x768 K=4 r=8 n=24 (wide)", 48, 768, 4, 8, 24),
         ("64x1024 K=4 r=8 n=24 (wide)", 64, 1024, 4, 8, 24),
         ("512x512 K=4 r=16 n=24 (LLM)", 512, 512, 4, 16, 24),
@@ -49,7 +59,8 @@ def main(argv: list[str] | None = None) -> int:
         ("1024x2048 K=8 r=16 n=24 (LLM)", 1024, 2048, 8, 16, 24),
     ]
     print(f"Python {platform.python_version()}, PyTorch {torch.__version__}, {args.threads} CPU thread, {args.blocks} ABBA blocks")
-    print("| Workload | Dense CPU ms | LoRA CPU ms | Speedup | Wall speedup | Max FP32 diff | FP64 err |")
+    baseline_label = "Prior LoRA" if previous else "Dense"
+    print(f"| Workload | {baseline_label} CPU ms | LoRA CPU ms | Speedup | Wall speedup | Dense max FP32 diff | Dense FP64 err |")
     print("| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
 
     for name, out_d, width, k, rank, act_rows in workloads:
@@ -78,18 +89,26 @@ def main(argv: list[str] | None = None) -> int:
         else:
             err_64_str = "n/a"
 
-        # Warmup both arms.
-        calibflow_merge(base, specialists, acts, general=general)
-        calibflow_merge_lora(lora_a, lora_b, acts, scales=scales, general=general)
+        def after():
+            return calibflow_merge_lora(lora_a, lora_b, acts, scales=scales, general=general)
+
+        def before():
+            if previous is not None:
+                return previous(lora_a, lora_b, acts, scales=scales, general=general)
+            return calibflow_merge(base, specialists, acts, general=general)
+
+        prior = before()
+        after()
+        if previous is not None:
+            prior_a, prior_b = prior
+            torch.testing.assert_close(prior_b @ prior_a, mb_32 @ ma_32, rtol=5e-5, atol=2e-8)
+        arms = before, after
 
         cpu_a, cpu_b, wall_a, wall_b = [], [], [], []
         for _ in range(args.blocks):
             for arm in (0, 1, 1, 0):
                 c0, w0 = time.process_time(), time.perf_counter()
-                if arm == 0:
-                    calibflow_merge(base, specialists, acts, general=general)
-                else:
-                    calibflow_merge_lora(lora_a, lora_b, acts, scales=scales, general=general)
+                arms[arm]()
                 dc = (time.process_time() - c0) * 1e3
                 dw = (time.perf_counter() - w0) * 1e3
                 if arm == 0:

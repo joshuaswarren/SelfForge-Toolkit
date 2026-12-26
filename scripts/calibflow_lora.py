@@ -197,7 +197,7 @@ def calibflow_merge_lora(
     w_list: list[torch.Tensor] = []
     norms: list[float] = []
     for r_blk, a_i in zip(r_blocks, a_list):
-        _, r_bi = torch.linalg.qr(r_blk, mode="reduced")
+        _, r_bi = torch.linalg.qr(r_blk, mode="r")
         w_i = r_bi @ a_i
         w_list.append(w_i)
         norms.append(w_i.square().sum().item())
@@ -298,13 +298,16 @@ def calibflow_merge_lora(
             projected_parts.append(-c0_f[:, col_off:])
         projected_base = torch.cat(projected_parts, dim=1)
 
-        # Pass 1 (unit specialist weights): never materialize C_pilot [q_dim, width].
-        s1 = _scaled_vector(
-            block_sizes, [1.0] * len(contributing), anchor_size, lam, device=device, dtype=work_dtype
-        )
-        g1 = g_base * (s1[:, None] * s1[None, :])
-        step1 = _spectral_step(g1, projected_base * s1[None, :], time)
-        pilot_f = c0_f + (step1 * s1[None, :]) @ g_base
+        # Pass 1 has unit specialist weights; only a nonunit anchor needs scaling.
+        if lam in (0.0, 1.0):
+            step1 = _spectral_step(g_base, projected_base, time)
+        else:
+            s1 = _scaled_vector(
+                block_sizes, [1.0] * len(contributing), anchor_size, lam, device=device, dtype=work_dtype
+            )
+            g1 = g_base * (s1[:, None] * s1[None, :])
+            step1 = _spectral_step(g1, projected_base * s1, time) * s1
+        pilot_f = c0_f + step1 @ g_base
 
         # MAD-tanh residual reweighting directly in projected factor space.
         log_residuals = []

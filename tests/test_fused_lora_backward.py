@@ -5,6 +5,7 @@ import importlib.util
 import os
 import subprocess
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -50,23 +51,25 @@ def test_bf16_autograd_noncontiguous_input_and_base_chain(recompute):
         torch.testing.assert_close(p.grad, ref.grad, atol=0.016, rtol=0.02)
 
 
-def _window_micro(xs, pair, window, *, checkpoint):
+def _window_micro(xs, pair, window, *, mode):
     a, b = pair
 
     def block(x):
         return fl.fused_lora_add(x, torch.zeros((*x.shape[:-1], b.shape[0]), dtype=x.dtype, device=x.device),
                                  a, b, 1.0, recompute_rank=True)
 
-    with window:
+    saved_tensors = (torch.autograd.graph.saved_tensors_hooks(lambda t: t.detach(), lambda t: t)
+                     if mode == "hooks" else nullcontext())
+    with window, saved_tensors:
         for x, coeff in xs:
-            y = fl.checkpoint_block(block, x, enabled=checkpoint)
+            y = fl.checkpoint_block(block, x, enabled=mode == "checkpoint")
             y.float().sum().mul(coeff).backward()
             assert a.grad is None and b.grad is None
     return a.grad.clone(), b.grad.clone()
 
 
-@pytest.mark.parametrize("checkpoint", [False, True])
-def test_window_matches_autograd_and_does_not_double_count_checkpoint_replay(checkpoint):
+@pytest.mark.parametrize("mode", ["eager", "checkpoint", "hooks"])
+def test_window_matches_autograd_and_does_not_double_count_checkpoint_replay(mode):
     torch.manual_seed(21)
     a, b = _pair(21, 14, 5)
     ar, br = [p.detach().clone().requires_grad_() for p in (a, b)]
@@ -75,12 +78,12 @@ def test_window_matches_autograd_and_does_not_double_count_checkpoint_replay(che
         fl.fused_lora_add(x, x.new_zeros((x.shape[0], 14)), ar, br, 1.0, recompute_rank=True).float().sum().mul(
             coeff).backward()
     window = fl.GradientWindow([(a, b)])
-    result = _window_micro(xs, (a, b), window, checkpoint=checkpoint)
+    result = _window_micro(xs, (a, b), window, mode=mode)
     for got, expected in zip(result, (ar.grad, br.grad), strict=True):
         torch.testing.assert_close(got, expected, atol=3e-5, rtol=3e-5)
     for p in (a, b):
         p.grad = None
-    second = _window_micro(xs, (a, b), window, checkpoint=checkpoint)
+    second = _window_micro(xs, (a, b), window, mode=mode)
     for got, expected in zip(second, result, strict=True):
         torch.testing.assert_close(got, expected, atol=0, rtol=0)
 

@@ -35,25 +35,26 @@ _WINDOW = ContextVar("fused_lora_gradient_window", default=None)
 
 if tr is not None:
     @tr.jit
-    def _factor_epilogue(DA, DB, val, r, w, tile_a, R: tl.constexpr, I: tl.constexpr, O: tl.constexpr,
-                         ADD: tl.constexpr, scale):
+    def _factor_epilogue(DA, DB, val, r, w, tile_a, R: tl.constexpr,
+                         IN_FEATURES: tl.constexpr, OUT_FEATURES: tl.constexpr, ADD: tl.constexpr, scale):
         value = val * scale
         if tile_a:
-            offset = r[:, None] * I + w[None, :]
-            mask = (r[:, None] < R) & (w[None, :] < I)
+            offset = r[:, None] * IN_FEATURES + w[None, :]
+            mask = (r[:, None] < R) & (w[None, :] < IN_FEATURES)
             if ADD:
                 value += tl.load(DA + offset, mask, 0.0)
             tl.store(DA + offset, value, mask)
         else:
             offset = w[None, :] * R + r[:, None]  # dB.T tile -> row-major dB
-            mask = (r[:, None] < R) & (w[None, :] < O)
+            mask = (r[:, None] < R) & (w[None, :] < OUT_FEATURES)
             if ADD:
                 value += tl.load(DB + offset, mask, 0.0)
             tl.store(DB + offset, value, mask)
 
     @tr.jit(do_not_specialize=["M", "CHUNK"])
-    def _factor_kernel(X, DY, Z, DZ, DA, DB, P, M, R: tl.constexpr, I: tl.constexpr, O: tl.constexpr,
-                       NT_A: tl.constexpr, N_W: tl.constexpr, N_TILES: tl.constexpr, PARTS: tl.constexpr,
+    def _factor_kernel(X, DY, Z, DZ, DA, DB, P, M, R: tl.constexpr, IN_FEATURES: tl.constexpr,
+                       OUT_FEATURES: tl.constexpr, NT_A: tl.constexpr, N_W: tl.constexpr,
+                       N_TILES: tl.constexpr, PARTS: tl.constexpr,
                        CHUNK, TR: tl.constexpr, TW: tl.constexpr, TM: tl.constexpr,
                        ADD: tl.constexpr, scale):
         tile = tl.program_id(0)
@@ -70,20 +71,22 @@ if tr is not None:
             m = start + rn
             if tile_a:
                 left = tl.load(DZ + m[None, :] * R + r[:, None], (r[:, None] < R) & (m[None, :] < M), 0)
-                right = tl.load(X + m[:, None] * I + w[None, :], (m[:, None] < M) & (w[None, :] < I), 0)
+                right = tl.load(X + m[:, None] * IN_FEATURES + w[None, :],
+                                (m[:, None] < M) & (w[None, :] < IN_FEATURES), 0)
             else:
                 left = tl.load(Z + m[None, :] * R + r[:, None], (r[:, None] < R) & (m[None, :] < M), 0)
-                right = tl.load(DY + m[:, None] * O + w[None, :], (m[:, None] < M) & (w[None, :] < O), 0)
+                right = tl.load(DY + m[:, None] * OUT_FEATURES + w[None, :],
+                                (m[:, None] < M) & (w[None, :] < OUT_FEATURES), 0)
             acc = tl.dot(left, right, acc)
         if PARTS == 1:
-            _factor_epilogue(DA, DB, acc, r, w, tile_a, R, I, O, ADD, scale)
+            _factor_epilogue(DA, DB, acc, r, w, tile_a, R, IN_FEATURES, OUT_FEATURES, ADD, scale)
         else:
             idx = (part * N_TILES + tile) * TR * TW + tl.arange(0, TR)[:, None] * TW + tl.arange(0, TW)[None, :]
             tl.store(P + idx, acc)
 
     @tr.jit
-    def _reduce_factor_kernel(P, DA, DB, R: tl.constexpr, I: tl.constexpr, O: tl.constexpr, NT_A: tl.constexpr,
-                              N_W: tl.constexpr, N_TILES: tl.constexpr, PARTS: tl.constexpr,
+    def _reduce_factor_kernel(P, DA, DB, R: tl.constexpr, IN_FEATURES: tl.constexpr, OUT_FEATURES: tl.constexpr,
+                              NT_A: tl.constexpr, N_W: tl.constexpr, N_TILES: tl.constexpr, PARTS: tl.constexpr,
                               TR: tl.constexpr, TW: tl.constexpr, ADD: tl.constexpr, scale):
         tile = tl.program_id(0)
         r = tile // N_W * TR + tl.arange(0, TR)
@@ -94,7 +97,7 @@ if tr is not None:
         acc = tl.full((TR, TW), 0.0, tl.float32)
         for part in tl.static_range(PARTS):
             acc += tl.load(P + idx + part * N_TILES * TR * TW)
-        _factor_epilogue(DA, DB, acc, r, w, tile_a, R, I, O, ADD, scale)
+        _factor_epilogue(DA, DB, acc, r, w, tile_a, R, IN_FEATURES, OUT_FEATURES, ADD, scale)
 
     @tr.jit
     def _e4m3fn(raw):
@@ -267,13 +270,15 @@ class GradientWindow:
                 slot.a.grad, slot.b.grad = slot.da, slot.db
         self.slots.clear()
 
-    def buffers(self, a, b):
-        if not self.active or (a.is_cuda and torch.cuda.current_stream(a.device) != self.stream):
+    def buffers(self, key):
+        if not self.active:
             raise RuntimeError("fused backward must run in its active gradient window and CUDA stream")
-        slot = self.slots[id(a), id(b)]
+        slot = self.slots[key]
+        if slot.a.is_cuda and torch.cuda.current_stream(slot.a.device) != self.stream:
+            raise RuntimeError("fused backward must run in its active gradient window and CUDA stream")
         add = slot.da is not None
         if not add:
-            slot.da, slot.db = torch.empty_like(a), torch.empty_like(b)
+            slot.da, slot.db = torch.empty_like(slot.a), torch.empty_like(slot.b)
         return slot.da, slot.db, add
 
 
@@ -284,6 +289,9 @@ class _LoRA(torch.autograd.Function):
         ab, bb = a.to(torch.bfloat16), b.to(torch.bfloat16)
         z = F.linear(x2, ab)
         ctx.save_for_backward(x2, a, b, z if not recompute else None)
+        # Checkpoint replay/saved-tensor hooks may unpack new Python wrappers.
+        # Route gradients by the optimizer leaves registered at forward time.
+        ctx.window_key = (id(a), id(b)) if window is not None else None
         ctx.scale, ctx.window, ctx.backend, ctx.xshape = scale, window, backend, x.shape
         return torch.addmm(base.reshape(-1, b.shape[0]), z, bb.T, alpha=scale).reshape_as(base)
 
@@ -301,7 +309,7 @@ class _LoRA(torch.autograd.Function):
             if z is None:
                 z = F.linear(x, a.to(torch.bfloat16))
             if ctx.window is not None:
-                ga, gb, add = ctx.window.buffers(a, b)
+                ga, gb, add = ctx.window.buffers(ctx.window_key)
             else:
                 ga, gb, add = torch.empty_like(a), torch.empty_like(b), False
             factor_gradients(x, dy, z, dz, ga, gb, ctx.scale, add=add, backend=ctx.backend)

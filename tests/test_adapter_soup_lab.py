@@ -180,6 +180,21 @@ def test_breadcrumbs_ties_rejects_bad_trims():
         lab.merge_breadcrumbs_ties([sft, sft], [0.5, 0.5], beta=0.9, gamma=0.2)
 
 
+def test_breadcrumbs_mask_drops_nan_deltas_like_the_unfused_mask():
+    # Public merges reject non-finite checkpoints before reaching the mask.
+    delta = torch.linspace(0.01, 1.0, 100, dtype=torch.float64)
+    delta[40] = float("nan")
+    magnitudes = delta.abs()
+    lo = lab._exact_quantile_1d(magnitudes, 0.20)
+    hi = lab._exact_quantile_1d(magnitudes, 0.95)
+    keep = (magnitudes >= lo) & (magnitudes <= hi)
+    expected = torch.where(keep, delta, 0.0)
+
+    kept = lab._breadcrumbs_mask_inplace(delta, beta=0.20, gamma=0.05)
+    assert torch.equal(delta, expected)
+    assert kept == pytest.approx(keep.count_nonzero().item() / keep.numel())
+
+
 def test_ties_micro_sweep_grid_covers_winner_neighbourhood():
     grid = lab.ties_micro_sweep_grid()
     assert len(grid) == 24  # 12 ties + 12 breadcrumbs_ties

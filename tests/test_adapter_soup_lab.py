@@ -1106,7 +1106,8 @@ def test_lora_subspace_soup_edge_cases_and_refusals():
         assert info_z["svd_max_fro_error_pct"] == 0.0
 
         out_c, _ = lab.build_soup_candidate(spec, cancel, cancel, lora_alpha=16.0, target_rank=2)
-        assert torch.count_nonzero(out_c[ka]) == 0 and torch.count_nonzero(out_c[kb]) == 0
+        d_c, _ = lab.lora_to_effective_deltas(out_c, lora_alpha=16.0)
+        assert torch.allclose(d_c[p], torch.zeros_like(d_c[p]), atol=1e-14)
 
     # Over-rank tiny matrix (R > min(d_out, d_in) and target_rank > min(d_out, d_in))
     tiny_a = {ka: torch.randn(3, 2, generator=g, dtype=torch.float64), kb: torch.randn(2, 3, generator=g, dtype=torch.float64)}

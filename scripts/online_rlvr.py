@@ -115,36 +115,70 @@ def _takes_logits_to_keep(model) -> bool:
     return "logits_to_keep" in inspect.signature(base.forward).parameters
 
 
-def turn_logprobs(model, turn: Turn, *, logits_to_keep: bool) -> torch.Tensor:
+def _completion_logprobs(model, ids: torch.Tensor, prompt_len: int, *, logits_to_keep: bool) -> torch.Tensor:
     # The prompt's last position predicts the first sampled token. The final
     # position is unused. Modern HF heads can project just those positions.
     kwargs = {}
     if logits_to_keep:
-        kwargs["logits_to_keep"] = torch.arange(turn.prompt_len - 1, turn.ids.size(-1) - 1,
-                                               device=turn.ids.device)
-    logits = model(input_ids=turn.ids, attention_mask=torch.ones_like(turn.ids),
+        kwargs["logits_to_keep"] = torch.arange(prompt_len - 1, ids.size(-1) - 1,
+                                               device=ids.device)
+    logits = model(input_ids=ids, attention_mask=torch.ones_like(ids),
                    use_cache=False, **kwargs).logits
     if not logits_to_keep:
-        logits = logits[:, turn.prompt_len - 1:-1]
-    labels = turn.ids[:, turn.prompt_len:]
+        logits = logits[:, prompt_len - 1:-1]
+    labels = ids[:, prompt_len:]
     if logits.dtype in (torch.float16, torch.bfloat16):
         logits = logits.float()
-    return -F.cross_entropy(logits.flatten(0, 1), labels.flatten(), reduction="none")
+    return -F.cross_entropy(logits.flatten(0, 1), labels.flatten(), reduction="none").reshape_as(labels)
 
 
-def update_group(model, optimizer, episodes: list[Episode], *, logits_to_keep: bool) -> float | None:
+def turn_logprobs(model, turn: Turn, *, logits_to_keep: bool) -> torch.Tensor:
+    return _completion_logprobs(model, turn.ids, turn.prompt_len, logits_to_keep=logits_to_keep).flatten()
+
+
+def _replay_batches(weighted_turns: list[tuple[Turn, float]], config: OnlineRLVRConfig):
+    # Group exact shapes: no padding, prompt relabeling, or changes to the
+    # context each sampled token sees. Keep devices and index dtypes separate.
+    buckets = {}
+    for turn, weight in weighted_turns:
+        key = (turn.ids.device, turn.ids.dtype, turn.ids.size(-1), turn.prompt_len)
+        buckets.setdefault(key, []).append((turn, weight))
+    for (_, _, width, prompt_len), bucket in buckets.items():
+        # Stay within the token budget of one maximum-size turn, both for
+        # model inputs and for the LM head when it projects only completions.
+        size = max(1, min(config.max_seq_len // max(width, 1),
+                          config.max_new_tokens // max(width - prompt_len, 1)))
+        for start in range(0, len(bucket), size):
+            yield bucket[start:start + size]
+
+
+def update_group(model, optimizer, episodes: list[Episode], *, logits_to_keep: bool,
+                 replay_config: OnlineRLVRConfig | None = None) -> float | None:
     advantages = group_advantages(episodes)
     if not any(advantages):
         return None
     optimizer.zero_grad(set_to_none=True)
+    weighted_turns = [(turn, -advantage / len(episodes))
+                      for episode, advantage in zip(episodes, advantages, strict=True)
+                      for turn in episode.turns]
+    # Online replay is in eval mode. Keep scalar replay for callers that
+    # have no budgets or rely on train-mode randomness.
+    batches = (_replay_batches(weighted_turns, replay_config)
+               if replay_config is not None and not model.training
+               else ([item] for item in weighted_turns))
     total_loss = 0.0
-    for episode, advantage in zip(episodes, advantages, strict=True):
-        # A trajectory's score is the sum of sampled action logprobs over
-        # all turns. Backward separately to bound peak replay memory.
-        for turn in episode.turns:
-            loss = (-advantage / len(episodes)) * turn_logprobs(model, turn, logits_to_keep=logits_to_keep).sum()
+    for batch in batches:
+        turn, weight = batch[0]
+        if len(batch) == 1:
+            loss = weight * turn_logprobs(model, turn, logits_to_keep=logits_to_keep).sum()
             loss.backward()
             total_loss += loss.detach().item()
+            continue
+        ids = torch.cat([t.ids for t, _ in batch])
+        scores = _completion_logprobs(model, ids, turn.prompt_len, logits_to_keep=logits_to_keep).sum(dim=-1)
+        losses = scores * scores.new_tensor([w for _, w in batch])
+        losses.sum().backward()
+        total_loss += sum(losses.detach().tolist())
     optimizer.step()
     return total_loss
 
@@ -188,7 +222,7 @@ def train_online(model, tokenizer, tasks: list[Task], config: OnlineRLVRConfig) 
             task_index = sampler.randrange(len(tasks))
             episodes = [rollout(model, tokenizer, tasks[task_index], config, policy, device)
                         for _ in range(config.group_size)]
-            loss = update_group(model, optimizer, episodes, logits_to_keep=short_logits)
+            loss = update_group(model, optimizer, episodes, logits_to_keep=short_logits, replay_config=config)
             history.append({"step": step + 1, "task_index": task_index, "loss": loss,
                             "verified": [e.verified for e in episodes],
                             "turns": [len(e.turns) for e in episodes],

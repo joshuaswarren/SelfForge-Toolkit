@@ -376,3 +376,187 @@ def test_swudi_lora_merge_stable_under_14x_adapter_delta_spread():
             bound = 2.0 * (float(d_sft[k].norm()) + float(d_rl14[k].norm())) + 1e-3
             assert float(d_out[k].norm()) <= bound
         assert info["svd_max_fro_error_pct"] < 100.0
+
+
+def _reference_swudi_solve_2d(
+    task_vectors,
+    *,
+    exp_time=1300.0,
+    rank_ratio=0.65,
+    init_weights=None,
+):
+    """Unoptimized textbook reference directly implementing the normal equation."""
+    mats = [t.to(torch.float64) for t in task_vectors]
+    ws = lab._normalize_weights(
+        init_weights if init_weights is not None else [1.0] * len(mats),
+        len(mats),
+    )
+    d_out, d_in = mats[0].shape
+    C = torch.zeros(d_in, d_in, dtype=torch.float64)
+    D = torch.zeros(d_out, d_in, dtype=torch.float64)
+    tau_init = torch.zeros(d_out, d_in, dtype=torch.float64)
+    for t, w in zip(mats, ws):
+        f2 = float((t * t).sum().item())
+        if f2 <= lab._SWUDI_EIG_EPS:
+            continue
+        tau_init = tau_init + w * t
+        vtv = t.T @ t
+        C = C + vtv / f2
+        D = D + (t @ vtv) / f2
+    if float(C.abs().max().item()) == 0.0:
+        return torch.zeros(d_out, d_in, dtype=torch.float64), {
+            "kept_rank": 0, "eig_max": 0.0, "filter_sum": 0.0,
+        }
+    eigvals, eigvecs = torch.linalg.eigh(0.5 * (C + C.T))
+    order = torch.argsort(eigvals, descending=True)
+    lam = eigvals[order].clamp(min=0.0)
+    Q = eigvecs[:, order]
+    h = lab.swudi_spectral_filter(lam, exp_time=exp_time, rank_ratio=rank_ratio)
+    gain = torch.where(lam > lab._SWUDI_EIG_EPS, h / lam.clamp(min=lab._SWUDI_EIG_EPS), torch.zeros_like(lam))
+    merged = tau_init + (((D - tau_init @ C) @ Q) * gain) @ Q.T
+    return merged, {
+        "kept_rank": lab.swudi_kept_rank(lam, rank_ratio),
+        "eig_max": float(lam[0].item()),
+        "filter_sum": float(h.sum().item()),
+    }
+
+
+@pytest.mark.parametrize(
+    "d_out,d_in,n_tasks,exp_time,rank_ratio",
+    [
+        (16, 96, 1, 1300.0, 0.65),   # wide dual, single task vector
+        (16, 96, 2, 1300.0, 0.65),   # wide dual, SWUDI
+        (16, 96, 2, None, None),     # wide dual, ASWUDI
+        (16, 96, 2, None, 0.5),      # wide dual, hard mask with trailing zero eigs
+        (16, 96, 2, 0.0, 0.65),      # wide dual, zero flow time
+        (16, 96, 3, 400.0, 0.25),    # wide dual, 3 task vectors
+        (24, 48, 2, 1300.0, 0.65),   # exact dual/primal boundary (m * d_out == d_in)
+        (48, 48, 2, 1300.0, 0.65),   # primal square, explicit D
+        (48, 48, 2, None, None),     # primal square, ASWUDI chained DQ_a
+        (48, 48, 2, 1300.0, 0.20),   # primal square, rank_ratio < 1/3 chained DQ_a
+        (64, 32, 3, None, None),     # primal tall, 3 task vectors
+        (20, 48, 3, 1300.0, 0.20),   # primal wide (m*d_out > d_in, d_out < d_in)
+    ],
+)
+def test_swudi_solve_2d_exact_parity_across_dual_and_primal_regimes(
+    d_out, d_in, n_tasks, exp_time, rank_ratio
+):
+    g = torch.Generator().manual_seed(1000 + d_out * 7 + d_in + n_tasks)
+    tasks = [
+        torch.randn(d_out, d_in, generator=g, dtype=torch.float64) * (10.0 ** i)
+        for i in range(n_tasks)
+    ]
+    init_w = [float(i + 1) for i in range(n_tasks)]
+    got, info = lab.swudi_solve_2d(
+        tasks, exp_time=exp_time, rank_ratio=rank_ratio, init_weights=init_w
+    )
+    ref, ref_info = _reference_swudi_solve_2d(
+        tasks, exp_time=exp_time, rank_ratio=rank_ratio, init_weights=init_w
+    )
+    ref_norm = max(float(ref.norm().item()), 1.0)
+    assert float((got - ref).abs().max().item()) / ref_norm < 1e-11
+    assert info["kept_rank"] == ref_info["kept_rank"]
+    assert info["eig_max"] == pytest.approx(ref_info["eig_max"], rel=1e-11, abs=1e-12)
+    assert info["filter_sum"] == pytest.approx(ref_info["filter_sum"], rel=1e-11, abs=1e-12)
+
+
+def test_swudi_solve_2d_mixed_zero_and_wide_normal_equations():
+    g = torch.Generator().manual_seed(77)
+    t1 = torch.randn(12, 80, generator=g, dtype=torch.float64)
+    z = torch.zeros(12, 80, dtype=torch.float64)
+    t2 = torch.randn(12, 80, generator=g, dtype=torch.float64) * 3.0
+    got, info = lab.swudi_solve_2d([t1, z, t2], exp_time=1300.0, rank_ratio=0.65, init_weights=[0.5, 0.2, 0.3])
+    ref, ref_info = _reference_swudi_solve_2d([t1, z, t2], exp_time=1300.0, rank_ratio=0.65, init_weights=[0.5, 0.2, 0.3])
+    assert torch.allclose(got, ref, atol=1e-11, rtol=1e-11)
+    assert info["kept_rank"] == ref_info["kept_rank"]
+    # Also check swudi_normal_equations left-associative wide path matches explicit formula
+    C, D, tau_init = lab.swudi_normal_equations([t1, t2], init_weights=[0.7, 0.3])
+    expected_C = (t1.T @ t1) / (t1 * t1).sum() + (t2.T @ t2) / (t2 * t2).sum()
+    expected_D = (t1 @ (t1.T @ t1)) / (t1 * t1).sum() + (t2 @ (t2.T @ t2)) / (t2 * t2).sum()
+    assert torch.allclose(C, expected_C, atol=1e-12, rtol=1e-12)
+    assert torch.allclose(D, expected_D, atol=1e-12, rtol=1e-12)
+    assert torch.allclose(tau_init, 0.7 * t1 + 0.3 * t2, atol=1e-12)
+
+
+def test_lora_subspace_swudi_aswudi_parity_and_never_runs_full_eigh_or_svd(monkeypatch):
+    g = torch.Generator().manual_seed(404)
+
+    def _make(rank: int, scale: float = 0.1) -> dict[str, torch.Tensor]:
+        sd = {}
+        for prefix in (
+            "base_model.model.model.layers.3.self_attn.q_proj",
+            "base_model.model.model.layers.7.self_attn.v_proj",
+            "base_model.model.model.embed_tokens",
+        ):
+            sd[f"{prefix}.lora_A.weight"] = torch.randn(rank, 80, generator=g, dtype=torch.float64) * scale
+            sd[f"{prefix}.lora_B.weight"] = torch.randn(64, rank, generator=g, dtype=torch.float64) * scale
+        return sd
+
+    sft = _make(rank=6, scale=0.1)
+    rl = _make(rank=8, scale=10.0)   # heterogeneous rank + 100x scale spread
+    extra = _make(rank=4, scale=0.01)
+
+    d_sft, meta = lab.lora_to_effective_deltas(sft, lora_alpha=64.0)
+    d_rl, _ = lab.lora_to_effective_deltas(rl, lora_alpha=32.0)
+    d_extra, _ = lab.lora_to_effective_deltas(extra, lora_alpha=16.0)
+
+    max_eigh_dim = 0
+    max_svd_dim = 0
+    orig_eigh = torch.linalg.eigh
+    orig_svd = torch.linalg.svd
+
+    def _tracked_eigh(mat, *args, **kwargs):
+        nonlocal max_eigh_dim
+        max_eigh_dim = max(max_eigh_dim, max(mat.shape))
+        return orig_eigh(mat, *args, **kwargs)
+
+    def _tracked_svd(mat, *args, **kwargs):
+        nonlocal max_svd_dim
+        max_svd_dim = max(max_svd_dim, max(mat.shape))
+        return orig_svd(mat, *args, **kwargs)
+
+    for method, params, exp_t, rr in (
+        ("swudi", {"exp_time": 1300.0, "rank_ratio": 0.65, "scaling_factor": 0.9, "layer_indices": [3]}, 1300.0, 0.65),
+        ("swudi", {"exp_time": None, "rank_ratio": 0.50}, None, 0.50),
+        ("aswudi", {}, None, None),
+    ):
+        spec = lab.SoupSpec(f"{method}_check", method, params)
+        weights = [0.80, 0.10, 0.10]
+        layer_scope = frozenset(params["layer_indices"]) if "layer_indices" in params else None
+        # Reference: dense expand -> dense merge_swudi -> dense effective_deltas_to_lora
+        ref_merged, ref_info = lab.merge_swudi(
+            [d_sft, d_rl, d_extra],
+            exp_time=exp_t,
+            rank_ratio=rr,
+            scaling_factor=float(params.get("scaling_factor", 1.0)),
+            layer_indices=layer_scope,
+            init_weights=weights,
+        )
+        ref_lora, ref_err = lab.effective_deltas_to_lora(ref_merged, meta, target_rank=6, lora_alpha=64.0)
+        ref_deltas, _ = lab.lora_to_effective_deltas(ref_lora, lora_alpha=64.0)
+
+        max_eigh_dim = 0
+        max_svd_dim = 0
+        monkeypatch.setattr(torch.linalg, "eigh", _tracked_eigh)
+        monkeypatch.setattr(torch.linalg, "svd", _tracked_svd)
+        got_lora, got_info = lab.build_soup_candidate(
+            spec, sft, rl,
+            lora_alpha=64.0, target_rank=6,
+            extra_rl_sds=[extra], rl_lora_alpha=32.0, extra_lora_alphas=[16.0],
+        )
+        monkeypatch.setattr(torch.linalg, "eigh", orig_eigh)
+        monkeypatch.setattr(torch.linalg, "svd", orig_svd)
+
+        # Total stacked rank R = 6 + 8 + 4 = 18 << 64, 80: never factorizes full dims!
+        assert max_eigh_dim <= 18
+        assert max_svd_dim <= 18
+
+        got_deltas, _ = lab.lora_to_effective_deltas(got_lora, lora_alpha=64.0)
+        for k in ref_deltas:
+            scale = max(float(ref_deltas[k].norm().item()), 1.0)
+            assert float((got_deltas[k] - ref_deltas[k]).abs().max().item()) / scale < 1e-11
+        assert got_info["spectral_keys"] == ref_info["spectral_keys"]
+        assert got_info["averaged_keys"] == ref_info["averaged_keys"]
+        assert got_info["mean_kept_rank"] == ref_info["mean_kept_rank"]
+        assert got_info["svd_max_fro_error_pct"] == max(ref_err.values())
+        assert got_info["svd_mean_fro_error_pct"] == round(sum(ref_err.values()) / len(ref_err), 5)

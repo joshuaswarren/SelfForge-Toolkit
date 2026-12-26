@@ -3,8 +3,8 @@
 
 Shard-wise: loads one hq safetensors shard at a time and pulls matching
 broad tensors via safe_open mmap, so peak RAM is ~one shard, not the model.
-Implements the Toolkit moe_soup.py recipe (strict same-keys/shapes/dtypes,
-float32 accumulation cast back once, non-float buffers must be identical).
+Uses exact shape/dtype matching, a single cast back after accumulation, and
+identical non-float buffers. Large BF16 weights are mixed in FP32 tiles.
 
   moe_soup_merge.py --hq DIR --broad DIR --w 0.80 --out DIR
 """
@@ -16,9 +16,48 @@ import os
 import shutil
 import tempfile
 
+import numpy as np
 import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
+
+
+_BF16_TILE = 32 * 1024
+
+
+def _merge_float(x: torch.Tensor, y: torch.Tensor, w: float, key: str) -> torch.Tensor:
+    if x.dtype != torch.bfloat16 or x.numel() < 2 * _BF16_TILE:
+        if not (torch.isfinite(x).all() and torch.isfinite(y).all()):
+            raise SystemExit(f"{key}: non-finite values in a branch")
+        wide = torch.promote_types(x.dtype, torch.float32)
+        return (x.to(wide) * w + y.to(wide) * (1.0 - w)).to(x.dtype)
+
+    # safe_open supplies contiguous CPU tensors. Reuse two FP32 tiles; Torch
+    # handles BF16 conversion and NumPy runs the three in-place FP32 operations
+    # without dispatching work to a thread pool for each tile.
+    out = torch.empty_like(x)
+    flat_x, flat_y, flat_out = x.view(-1), y.view(-1), out.view(-1)
+    wx = torch.empty(_BF16_TILE, dtype=torch.float32)
+    wy = torch.empty_like(wx)
+    ax, ay = wx.numpy(), wy.numpy()
+    a, b = np.float32(w), np.float32(1.0 - w)
+    with np.errstate(all="ignore"):
+        for start in range(0, flat_x.numel(), _BF16_TILE):
+            end = min(start + _BF16_TILE, flat_x.numel())
+            n = end - start
+            wx[:n].copy_(flat_x[start:end])
+            wy[:n].copy_(flat_y[start:end])
+            lhs, rhs = ax[:n], ay[:n]
+            # Separate the multiplies and add: FMA would change BF16 tie cases.
+            lhs *= a
+            rhs *= b
+            lhs += rhs
+            # Finite BF16 inputs have enough FP32 headroom for this convex sum.
+            # Inf/NaN inputs cannot yield a finite result, even at w=0 or w=1.
+            if not np.isfinite(lhs).all():
+                raise SystemExit(f"{key}: non-finite values in a branch")
+            flat_out[start:end].copy_(wx[:n])
+    return out
 
 
 def key_map(model_dir: str) -> dict[str, str]:
@@ -108,10 +147,7 @@ def main() -> int:
                             raise SystemExit(f"{k}: non-float tensor differs between branches")
                         out_sd[k] = x
                         continue
-                    if not (torch.isfinite(x).all() and torch.isfinite(y).all()):
-                        raise SystemExit(f"{k}: non-finite values in a branch")
-                    wide = torch.promote_types(x.dtype, torch.float32)
-                    out_sd[k] = (x.to(wide) * a.w + y.to(wide) * (1.0 - a.w)).to(x.dtype)
+                    out_sd[k] = _merge_float(x, y, a.w, k)
                     n_tensors += 1
             save_file(out_sd, os.path.join(staging, f), metadata={"format": "pt"})
             n_files += 1

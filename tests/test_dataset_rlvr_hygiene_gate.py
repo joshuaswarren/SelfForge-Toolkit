@@ -216,3 +216,102 @@ def test_invalid_json_cannot_leave_a_partial_dataset(tmp_path, broken):
     with pytest.raises(ValueError, match="train.jsonl:2"):
         gate.audit([path], output, benchmark=benchmark)
     assert not output.exists() and not list(tmp_path.glob(".dataset-gate-*"))
+
+
+# ---------------- parallel row evaluation ----------------
+
+_EMPTY_BENCH = {"grams": set(), "short_docs": set(), "ids": set()}
+
+
+def _mixed_corpus(tmp_path):
+    """Three input files exercising every disposition lane and ending style."""
+    receipts = _jsonl(tmp_path / "receipts.jsonl", _receipt())
+    first = _jsonl(tmp_path / "a.jsonl",
+                   BASE | {"row_id": "a1", "teacher": "t1", "domain": "code"},
+                   _code_row(row_id="a2", teacher="t2", domain="code"),
+                   BASE | {"row_id": "a3", "dataset": "DeepMath-103K"},
+                   BASE | {"row_id": "a4", "status": "env_fail"})
+    second = tmp_path / "b.jsonl"
+    second.write_bytes(
+        b'{"row_id": "b1", "prompt": "p", "response": "r", "teacher": "t1", "domain": "math"}\r\n'
+        b"\r\n"
+        b'{"row_id": "b2", "prompt": "p", "response": "r"}\n'
+        b'{"row_id": "b3", "prompt": "p"}\r'
+        b'{"row_id": "b4", "prompt": "p", "response": "r", "teacher": "t3", "domain": "math"}')
+    third = _jsonl(tmp_path / "c.jsonl",
+                   BASE | {"row_id": "c1", "teacher": "t4", "domain": "math",
+                           "thinking_style": "summarized_thinking",
+                           "billed_reasoning_tokens": 200, "visible_reasoning_tokens": 3})
+    return [first, second, third], receipts
+
+
+def test_parallel_audit_is_byte_identical_to_serial(tmp_path):
+    files, receipts_path = _mixed_corpus(tmp_path)
+    receipts = gate._load_receipts([receipts_path])
+    benchmark = {"grams": {("one", "two")}, "short_docs": {"needle"}, "ids": {"z1"}}
+    serial_out, parallel_out = tmp_path / "serial", tmp_path / "parallel"
+    serial = gate.audit(files, serial_out, benchmark=benchmark, receipts=receipts)
+    parallel = gate.audit(files, parallel_out, benchmark=benchmark, receipts=receipts,
+                          workers=4)
+    assert serial == parallel
+    assert {p.name for p in serial_out.iterdir()} == {p.name for p in parallel_out.iterdir()}
+    for name in ("clean.jsonl", "quarantine.jsonl", "env_fail.jsonl",
+                 "flags.jsonl", "report.json"):
+        assert (serial_out / name).read_bytes() == (parallel_out / name).read_bytes(), name
+
+
+def test_parallel_keeps_input_order_across_spans(tmp_path):
+    files, _ = _mixed_corpus(tmp_path)
+    out = tmp_path / "o"
+    gate.audit(files, out, benchmark=_EMPTY_BENCH, workers=6)
+    quarantined = _read_rows(out / "quarantine.jsonl")
+    # rows keep (file, line) order even when spans finish out of order
+    assert [row["input"] for row in quarantined] == [str(files[0]), str(files[1])]
+    assert quarantined[-1]["line"] == 4
+
+
+def test_parallel_parse_failure_matches_serial(tmp_path):
+    path = _jsonl(tmp_path / "train.jsonl", BASE, BASE)
+    with path.open("a", encoding="utf-8") as file:
+        file.write('{"advantage":1e999}\n' + json.dumps(BASE) + "\n")
+    with pytest.raises(ValueError) as serial_exc:
+        gate.audit([path], tmp_path / "s", benchmark=_EMPTY_BENCH)
+    with pytest.raises(ValueError) as parallel_exc:
+        gate.audit([path], tmp_path / "p", benchmark=_EMPTY_BENCH, workers=4)
+    assert str(parallel_exc.value) == str(serial_exc.value)
+    assert not (tmp_path / "p").exists() and not list(tmp_path.glob(".dataset-gate-*"))
+
+
+@pytest.mark.parametrize("chunk", (4, 8, 64, 1 << 20))
+def test_span_rows_match_text_mode(tmp_path, chunk):
+    path = tmp_path / "spans.jsonl"
+    path.write_bytes(
+        b'\n{"a": 1}\r\n\r\n{"b": "h\xc3\xa9llo"}\r{"c": 3}\n\n{"d": 4}')
+    expected = list(gate._rows(path))
+    got = [item for span in gate._spans(path, chunk)
+           for item in gate._span_rows(*span)]
+    assert got == expected
+
+
+def test_cli_workers_flag_matches_serial(tmp_path):
+    bench = tmp_path / "bench.txt"
+    bench.write_text(" ".join(f"w{i}" for i in range(30)), encoding="utf-8")
+    rows = [BASE | {"row_id": f"r{i}", "teacher": f"t{i % 4}", "domain": "code"}
+            for i in range(200)]
+    source = _jsonl(tmp_path / "training.jsonl", *rows)
+    outs = []
+    for name, workers in (("one", "1"), ("many", "8")):
+        out = tmp_path / name
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "--input", str(source), "--bench", str(bench),
+             "--out-dir", str(out), "--workers", workers],
+            capture_output=True, text=True, timeout=120)
+        assert result.returncode in (0, 44), result.stderr
+        outs.append((result, out))
+    assert outs[0][0].stdout == outs[1][0].stdout
+    for name in ("clean.jsonl", "quarantine.jsonl", "env_fail.jsonl",
+                 "flags.jsonl", "report.json"):
+        if (outs[0][1] / name).exists():
+            assert (outs[0][1] / name).read_bytes() == (outs[1][1] / name).read_bytes()
+        else:
+            assert not (outs[1][1] / name).exists()

@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import statistics
 import sys
 from pathlib import Path
 
@@ -64,23 +65,30 @@ def _rows(results: dict[str, object]) -> list[dict[str, object]]:
 
 def floor_for(name: str, floors: dict[str, float]) -> float:
     """Per-benchmark floor; the exact name wins, then the `*` default."""
-    exact = floors.get(name)
-    if exact is not None:
-        return exact
-    default = floors.get("*")
-    if default is None:
+    if not isinstance(floors, dict):
+        raise ValueError("floors must be a mapping")
+    if name in floors:
+        value = floors[name]
+    elif "*" in floors:
+        value = floors["*"]
+    else:
         raise ValueError(f"no floor for {name!r} and no \"*\" default")
-    return default
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not _finite(value) or value <= 0:
+        raise ValueError(f"floor for {name!r} must be a finite number > 0, got {value!r}")
+    return float(value)
 
 
 def retained(row: dict[str, object]) -> float:
     base, candidate = row["base"], row["candidate"]
     for label, value in (("base", base), ("candidate", candidate)):
-        if not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0:
-            raise ValueError(f"{row['name']}: {label} score must be a number >= 0")
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or not _finite(value) or value < 0:
+            raise ValueError(f"{row['name']}: {label} score must be a finite number >= 0")
     if base == 0:
         raise ValueError(f"{row['name']}: a zero base score has no retention to defend")
-    return candidate / base  # type: ignore[operator]
+    ratio = candidate / base  # type: ignore[operator]
+    if not _finite(ratio):
+        raise ValueError(f"{row['name']}: retention ratio is not finite")
+    return ratio
 
 
 def gate(results: dict[str, object], floors: dict[str, float] | None = None) -> dict[str, object]:
@@ -128,7 +136,7 @@ def gate(results: dict[str, object], floors: dict[str, float] | None = None) -> 
         "pass": not problems,
         "problems": problems,
         "benchmarks": sorted(evaluated, key=lambda e: str(e["name"])),
-        "mean_retained": round(sum(means) / len(means), 4) if means else None,
+        "mean_retained": round(statistics.mean(means), 4) if means else None,
         "mean_is_not_the_verdict": True,
     }
 
@@ -140,10 +148,12 @@ def tau_by_regime(acceptance: list[dict[str, object]]) -> dict[str, object]:
     output run (constrained grammar) accepts far more per step than live
     chat. One pooled mean is the headline trick this report exists to catch.
     """
-    if not acceptance:
+    if not isinstance(acceptance, list) or not acceptance:
         raise ValueError("acceptance rows are empty")
     buckets: dict[str, list[float]] = {regime: [] for regime in REGIMES}
     for row in acceptance:
+        if not isinstance(row, dict):
+            raise ValueError(f"acceptance row must be an object, got {type(row).__name__}")
         regime = row.get("regime")
         if regime not in buckets:
             raise ValueError(
@@ -158,12 +168,12 @@ def tau_by_regime(acceptance: list[dict[str, object]]) -> dict[str, object]:
         if not isinstance(value, (int, float)) or isinstance(value, bool) \
                 or not _finite(value) or value < 0:
             raise ValueError("acceptance rows need a finite numeric accepted >= 0")
-        buckets[str(regime)].append(value)
+        buckets[str(regime)].append(float(value))
     report: dict[str, object] = {"schema": SCHEMA, "regimes": {}}
     means: dict[str, float] = {}
     for regime in REGIMES:
         values = buckets[regime]
-        mean = sum(values) / len(values) if values else None
+        mean = statistics.mean(values) if values else None
         if mean is not None:
             means[regime] = mean
         report["regimes"][regime] = {
@@ -173,7 +183,10 @@ def tau_by_regime(acceptance: list[dict[str, object]]) -> dict[str, object]:
             "max": max(values) if values else None,
         }
     if "structured" in means and "live" in means and means["live"] > 0:
-        report["structured_over_live"] = round(means["structured"] / means["live"], 4)
+        ratio = means["structured"] / means["live"]
+        if not _finite(ratio):
+            raise ValueError("structured_over_live ratio is not finite")
+        report["structured_over_live"] = round(ratio, 4)
     return report
 
 
@@ -186,9 +199,21 @@ def estimated_speedup(tau: float, depth: int, draft_cost: float) -> float:
     `speedup = (1 + tau) / (1 + depth * draft_cost)`. This is an estimate
     for planning, not a substitute for measuring.
     """
-    if tau < 0 or depth < 1 or draft_cost < 0:
-        raise ValueError("tau >= 0, depth >= 1, draft_cost >= 0")
-    return (tau + BONUS_TOKEN) / (BONUS_TOKEN + depth * draft_cost)
+    if (isinstance(tau, bool) or not isinstance(tau, (int, float))
+            or not _finite(tau) or tau < 0):
+        raise ValueError("tau must be a finite number >= 0")
+    if isinstance(depth, bool) or not isinstance(depth, int) or not _finite(depth) or depth < 1:
+        raise ValueError("depth must be a finite integer >= 1")
+    if (isinstance(draft_cost, bool) or not isinstance(draft_cost, (int, float))
+            or not _finite(draft_cost) or draft_cost < 0):
+        raise ValueError("draft_cost must be a finite number >= 0")
+    denom = BONUS_TOKEN + depth * draft_cost
+    if not _finite(denom) or denom <= 0:
+        raise ValueError("estimated_speedup denominator is not finite")
+    speedup = (tau + BONUS_TOKEN) / denom
+    if not _finite(speedup):
+        raise ValueError("estimated_speedup is not finite")
+    return speedup
 
 
 def tau_report(acceptance: list[dict[str, object]], depth: int, draft_cost: float) -> dict[str, object]:
@@ -254,10 +279,11 @@ def main(argv: list[str] | None = None) -> int:
             if not isinstance(acceptance, list):
                 raise ValueError("acceptance file needs an \"acceptance\" list")
             report = tau_report(acceptance, args.depth, args.draft_cost)
+        output = json.dumps(report, indent=2, allow_nan=False)
     except ValueError as error:
         print(f"REFUSED: {error}", file=sys.stderr)
         return REFUSE
-    print(json.dumps(report, indent=2))
+    print(output)
     if args.cmd == "gate":
         return 0 if report["pass"] else 1
     return 0

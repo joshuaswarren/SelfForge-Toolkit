@@ -152,6 +152,35 @@ def test_gguf_reader_streams_matching_fingerprints(tmp_path):
         assert fp.err == direct.err and fp.sumsq == direct.sumsq
 
 
+@pytest.mark.parametrize("byte_order", ["little", "big"])
+def test_gguf_bf16_matches_exact_float32_fingerprint(tmp_path, byte_order):
+    gguf = pytest.importorskip("gguf")
+    endian = gguf.GGUFEndian.LITTLE if byte_order == "little" else gguf.GGUFEndian.BIG
+    dtype = "<u2" if byte_order == "little" else ">u2"
+    words = np.array([[0x3F80, 0xC020, 0x3E00, 0x8000],
+                      [0x4000, 0xBE80, 0x3FC0, 0x3F82]], dtype=dtype)
+    expected = np.array([[1.0, -2.5, 0.125, -0.0],
+                         [2.0, -0.25, 1.5, 1.015625]], dtype=np.float32)
+
+    path = tmp_path / "toy-bf16.gguf"
+    name = "blk.0.q_proj.weight"
+    writer = gguf.GGUFWriter(str(path), "toy", endianess=endian)
+    writer.add_tensor(name, words, raw_dtype=gguf.GGMLQuantizationType.BF16,
+                      tensor_endianess=endian)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    (actual_name, actual), = qp.iter_gguf(path)
+    assert actual_name == name
+    assert actual.dtype == np.float32
+    np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
+    assert qp.fingerprint_model(path, group_size=4) == [
+        qp.fingerprint_tensor(name, expected, group_size=4)
+    ]
+
+
 def test_safetensors_reader_matches_gguf_math(tmp_path):
     st = pytest.importorskip("safetensors")
     import numpy as np

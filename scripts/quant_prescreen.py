@@ -141,7 +141,12 @@ def iter_gguf(path: Path) -> Iterator[tuple[str, np.ndarray]]:
             raise ValueError(
                 f"{tensor.name}: GGUF tensor type {ttype or 'unknown'} is packed "
                 "quantized bytes, not weights; prescreen an unquantized model")
-        yield tensor.name, np.asarray(tensor.data)
+        data = np.asarray(tensor.data)
+        if ttype == "BF16":
+            # GGUF exposes BF16 storage bits, not numeric values.
+            words = data.view(np.dtype(np.uint16).newbyteorder(reader.byte_order))
+            data = (words.astype(np.uint32) << 16).view(np.float32)
+        yield tensor.name, data
 
 
 def iter_safetensors(path: Path) -> Iterator[tuple[str, np.ndarray]]:

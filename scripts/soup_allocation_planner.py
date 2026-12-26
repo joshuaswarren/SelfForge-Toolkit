@@ -500,8 +500,8 @@ def _select_kth_narrow(arr: np.ndarray, k: int) -> float:
         if umin == umax:
             return float(arr[0])
         shift = max(0, (umin ^ umax).bit_length() - 16)
-        keys = ((u >> np.uint64(shift)) & np.uint64(0xFFFF)).astype(np.intp)
-        hist = np.bincount(keys, minlength=65536)
+        keys = (u >> np.uint64(shift)) & np.uint64(0xFFFF)
+        hist = np.bincount(keys.astype(np.int64), minlength=65536)
         cs = np.cumsum(hist)
         b = int(np.searchsorted(cs, k, side="right"))
         k -= int(cs[b - 1]) if b > 0 else 0

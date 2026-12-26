@@ -1,0 +1,60 @@
+name: Sparse DWM checkpoint A/B
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/dwm_checkpoint.py'
+      - 'scripts/dwm_curvature_lib.py'
+      - 'scripts/bench_dwm_sparse_streaming.py'
+      - 'tests/test_dwm_sparse_streaming.py'
+      - '.github/workflows/dwm-sparse-streaming.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  matched-shard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install CPU benchmark dependencies
+        run: python3 -m pip install numpy safetensors pytest
+      - name: Verify sparse tensor bytes and checkpoint receipts
+        run: |
+          python3 -m pytest -q tests/test_dwm_sparse_streaming.py tests/test_bake_curvature_dwm.py tests/test_dwm_checkpoint_artifact_collisions.py
+      - name: Measure matched shard bake across fresh processes
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          test "$BASE_SHA" != "$HEAD_SHA"
+          git cat-file -e "$BASE_SHA^{commit}" || git fetch --no-tags origin "$BASE_SHA"
+          git show "$BASE_SHA:scripts/dwm_checkpoint.py" > "$RUNNER_TEMP/dwm_checkpoint_before.py"
+          if cmp -s scripts/dwm_checkpoint.py "$RUNNER_TEMP/dwm_checkpoint_before.py"; then
+            echo 'No projector source change to benchmark.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          python3 scripts/bench_dwm_sparse_streaming.py --baseline "$RUNNER_TEMP/dwm_checkpoint_before.py" \
+            --base-sha "$BASE_SHA" --head-sha "$HEAD_SHA" --shard-mib 384 --pairs 6 \
+            --json "$RUNNER_TEMP/dwm-sparse-streaming.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dwm-sparse-streaming-measurement
+          path: ${{ runner.temp }}/dwm-sparse-streaming.json
+          if-no-files-found: ignore

@@ -55,41 +55,135 @@ def load_xy(args) -> tuple[np.ndarray, np.ndarray, str]:
     return x, y, src
 
 
-def loo_stats(x: np.ndarray, y: np.ndarray, lam: float) -> dict:
-    """Exact LOO for ridge at `lam`. Returns predictions, residuals, and
-    aggregate metrics.
-
-    The model has an unpenalized intercept, so the hat matrix is built on
-    the full design Z = [1, X] with penalty diag(0, lam, ..., lam): a
-    dropped row also drops its share of the mean, and only the augmented
-    hat diagonal accounts for that."""
-    if lam <= 0:
-        raise ValueError("ridge lambda must be > 0 (h_ii < 1 not "
-                         "guaranteed otherwise)")
-    n = x.shape[0]
-    z = np.column_stack([np.ones(n), x])
-    gram = z.T @ z
-    pen = np.full(z.shape[1], lam)
-    pen[0] = 0.0  # never penalize the intercept
-    gram[np.diag_indices_from(gram)] += pen
-    # h_ii = z_i^T A^-1 z_i via solving A W = Z^T once: O(d^3 + nd^2)
-    w_inv = np.linalg.solve(gram, z.T)
-    h = np.einsum("ij,ji->i", z, w_inv)
-    w = w_inv @ y
-    resid = y - z @ w
-    loo_resid = resid / (1.0 - h)
+def _pack_loo_result(
+    y: np.ndarray,
+    loo_resid: np.ndarray,
+    h: np.ndarray,
+    lam: float,
+    tss: float,
+) -> dict:
     loo_pred = y - loo_resid
-    loo_mse = float(np.mean(loo_resid ** 2))
-    tss = float(np.sum((y - y.mean()) ** 2))
+    sse = float(np.sum(loo_resid * loo_resid))
+    n = y.shape[0]
     return {
         "lam": lam,
-        "loo_mse": loo_mse,
-        "loo_r2": 1.0 - np.sum(loo_resid ** 2) / tss if tss else float("nan"),
+        "loo_mse": sse / n,
+        "loo_r2": 1.0 - sse / tss if tss else float("nan"),
         "loo_pred": loo_pred,
         "loo_resid": loo_resid,
         "hat_diag_max": float(h.max()),
         "n": n,
     }
+
+
+def _validate_lam(lam: float) -> float:
+    if lam <= 0:
+        raise ValueError("ridge lambda must be > 0 (h_ii < 1 not "
+                         "guaranteed otherwise)")
+    return float(lam)
+
+
+def loo_stats(x: np.ndarray, y: np.ndarray, lam: float) -> dict:
+    """Exact LOO for ridge at `lam`. Returns predictions, residuals, and
+    aggregate metrics.
+
+    The model has an unpenalized intercept, so the hat matrix on the augmented
+    design Z = [1, X] with penalty diag(0, lam, ..., lam) block-diagonalizes
+    identically under centering:
+        H = (1/n) 1 1^T + X_c (X_c^T X_c + lam I)^-1 X_c^T.
+    When n <= d, the Woodbury dual reduces the solve from O(d^3 + n d^2) to
+    O(n^2 d + n^3) on the n x n kernel matrix X_c X_c^T + lam I."""
+    lam = _validate_lam(lam)
+    x = np.asarray(x, dtype=np.float64)
+    y = np.asarray(y, dtype=np.float64).reshape(-1)
+    n, d = x.shape
+    x_c = x - x.mean(axis=0)
+    y_c = y - y.mean()
+    tss = float(np.sum(y_c * y_c))
+    inv_n = 1.0 / n
+
+    if n <= d:
+        # Dual form: M_mu = X_c X_c^T + lam I_n + (mu/n) 1 1^T lifts the
+        # constant eigenvector 1/sqrt(n) from eigenvalue lam to lam + mu while
+        # leaving 1^perp exact, avoiding cancellation in 1 - h as lam -> 0.
+        m = x_c @ x_c.T
+        mu = max(1.0, float(np.trace(m)))
+        m += mu * inv_n
+        m.flat[::n + 1] += lam
+        m_inv = np.linalg.inv(m)
+        one_minus_h = lam * np.diag(m_inv) - (lam / (lam + mu)) * inv_n
+        h = 1.0 - one_minus_h
+        resid = lam * (m_inv @ y_c)
+        loo_resid = resid / one_minus_h
+    else:
+        a = x_c.T @ x_c
+        a.flat[::d + 1] += lam
+        a_inv = np.linalg.inv(a)
+        xa = x_c @ a_inv
+        h = inv_n + np.einsum("ij,ij->i", xa, x_c)
+        w = a_inv @ (x_c.T @ y_c)
+        resid = y_c - x_c @ w
+        loo_resid = resid / (1.0 - h)
+
+    return _pack_loo_result(y, loo_resid, h, lam, tss)
+
+
+def loo_stats_grid(x: np.ndarray, y: np.ndarray, lams) -> list[dict]:
+    """Exact LOO across a grid of lambdas via one centered eigendecomposition.
+
+    Factors the smaller min(n, d) x min(n, d) centered Gram matrix once in
+    O(min(n, d)^3 + n d min(n, d)), then evaluates all lambdas simultaneously
+    via BLAS-3 products in O(n min(n, d) |lams|)."""
+    lam_list = [_validate_lam(lam) for lam in lams]
+    if not lam_list:
+        return []
+    if len(lam_list) == 1:
+        return [loo_stats(x, y, lam_list[0])]
+
+    x = np.asarray(x, dtype=np.float64)
+    y = np.asarray(y, dtype=np.float64).reshape(-1)
+    n, d = x.shape
+    x_c = x - x.mean(axis=0)
+    y_c = y - y.mean()
+    tss = float(np.sum(y_c * y_c))
+    inv_n = 1.0 / n
+    lam_arr = np.asarray(lam_list, dtype=np.float64)  # [L]
+
+    if n <= d:
+        k = x_c @ x_c.T
+        # K 1 = 0, so subtracting (shift/n) 1 1^T places the constant vector
+        # 1/sqrt(n) uniquely at eigenvalue -shift < 0 while leaving every
+        # orthogonal eigenspace exact. Then 1 - h = sum_{k>=1} U_ik^2 lam/(s_k^2+lam)
+        # is a sum of non-negative terms with zero cancellation as lam -> 0.
+        shift = max(1.0, float(np.trace(k)) / n)
+        evals, evecs = np.linalg.eigh(k - (shift * inv_n))
+        s2 = np.maximum(evals[1:], 0.0)          # [n - 1]
+        u = evecs[:, 1:]                         # [n, n - 1]
+        u2 = u * u
+        alpha = u.T @ y_c                        # [n - 1]
+        denom = s2[:, None] + lam_arr[None, :]   # [n - 1, L]
+        f_mat = s2[:, None] / denom
+        g_mat = lam_arr[None, :] / denom
+        h_mat = inv_n + u2 @ f_mat               # [n, L]
+        one_minus_h_mat = u2 @ g_mat             # [n, L]
+        resid_mat = u @ (g_mat * alpha[:, None])
+        loo_resid_mat = resid_mat / one_minus_h_mat
+    else:
+        gram = x_c.T @ x_c
+        evals, evecs = np.linalg.eigh(gram)
+        s2 = np.maximum(evals, 0.0)              # [d]
+        w = x_c @ evecs                          # [n, d]
+        w2 = w * w
+        beta = w.T @ y_c                         # [d]
+        inv_s = 1.0 / (s2[:, None] + lam_arr[None, :])  # [d, L]
+        h_mat = inv_n + w2 @ inv_s               # [n, L]
+        resid_mat = y_c[:, None] - w @ (inv_s * beta[:, None])
+        loo_resid_mat = resid_mat / (1.0 - h_mat)
+
+    return [
+        _pack_loo_result(y, loo_resid_mat[:, idx].copy(), h_mat[:, idx], lam, tss)
+        for idx, lam in enumerate(lam_list)
+    ]
 
 
 def main() -> int:
@@ -113,7 +207,7 @@ def main() -> int:
     if not lams:
         raise SystemExit("empty --lams")
 
-    results = [loo_stats(x, y, lam) for lam in lams]
+    results = loo_stats_grid(x, y, lams)
     best = min(results, key=lambda r: r["loo_mse"])
 
     report = {

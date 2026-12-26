@@ -1,0 +1,49 @@
+name: LOO ridge probe dual/spectral benchmark
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/loo-ridge-probe-benchmark.yml'
+      - 'scripts/loo_ridge_probe.py'
+      - 'scripts/bench_loo_ridge_probe.py'
+      - 'tests/test_loo_ridge_probe.py'
+
+permissions:
+  contents: read
+
+jobs:
+  loo-ridge-probe-abba:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install NumPy verification dependencies
+        run: python -m pip install --only-binary=:all: pytest numpy
+      - name: Verify exact LOO ridge parity against brute-force refits
+        run: python -m pytest -q tests/test_loo_ridge_probe.py
+      - name: Compare with the exact PR base
+        shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          OMP_NUM_THREADS: '2'
+          OPENBLAS_NUM_THREADS: '2'
+        run: |
+          git show "$PR_BASE_SHA:scripts/loo_ridge_probe.py" > "$RUNNER_TEMP/loo_ridge_probe_before.py"
+          python scripts/bench_loo_ridge_probe.py --baseline "$RUNNER_TEMP/loo_ridge_probe_before.py" | tee loo-ridge-probe-abba.json
+          {
+            printf '### Exact LOO ridge probe, matched CPU ABBA\n\n'
+            printf 'Base: `%s` · Tested tree: `%s`\n' "$PR_BASE_SHA" "$(git rev-parse HEAD)"
+            printf '\n```json\n'
+            cat loo-ridge-probe-abba.json
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: loo-ridge-probe-abba
+          path: loo-ridge-probe-abba.json

@@ -111,3 +111,71 @@ def test_cli_npz(tmp_path):
         check=True, capture_output=True, text=True)
     rep = json.loads(r.stdout)
     assert rep["n"] == 20 and rep["grid"][0]["lam"] == 1.0
+
+
+def test_loo_stats_grid_matches_brute_force_across_wide_square_and_tall():
+    lams = [1e-4, 0.01, 1.0, 100.0, 1e4]
+    for seed, n, d in ((10, 16, 48), (11, 20, 20), (12, 36, 10)):
+        x, y = _data(seed=seed, n=n, d=d)
+        grid = loo.loo_stats_grid(x, y, lams)
+        assert len(grid) == len(lams)
+        for res, lam in zip(grid, lams):
+            single = loo.loo_stats(x, y, lam)
+            brute = _brute_loo_pred(x, y, lam)
+            np.testing.assert_allclose(res["loo_pred"], brute, atol=1e-7, rtol=1e-7)
+            np.testing.assert_allclose(single["loo_pred"], brute, atol=1e-7, rtol=1e-7)
+            np.testing.assert_allclose(res["loo_resid"], single["loo_resid"], atol=1e-8)
+            assert res["loo_mse"] == single["loo_mse"] or abs(res["loo_mse"] - single["loo_mse"]) < 1e-10
+            assert abs(res["loo_r2"] - single["loo_r2"]) < 1e-10
+            assert abs(res["hat_diag_max"] - single["hat_diag_max"]) < 1e-10
+
+
+def test_rank_deficient_and_zero_feature_matrices_match_brute_force():
+    rng = np.random.default_rng(42)
+    y = rng.standard_normal(18) + 2.0
+    # Zero features, constant columns, and rank-1 wide features all test
+    # constant-eigenvector isolation in the shifted dual eigendecomposition.
+    v = rng.standard_normal((18, 1))
+    u = rng.standard_normal((1, 40))
+    matrices = [
+        np.zeros((18, 32)),
+        np.full((18, 24), 7.5),
+        v @ u,
+        np.column_stack([rng.standard_normal((18, 3)), np.ones((18, 5)), rng.standard_normal((18, 3)) * 0]),
+    ]
+    lams = [0.01, 1.0, 50.0]
+    for x in matrices:
+        grid = loo.loo_stats_grid(x, y, lams)
+        for res, lam in zip(grid, lams):
+            brute = _brute_loo_pred(x, y, lam)
+            single = loo.loo_stats(x, y, lam)
+            np.testing.assert_allclose(res["loo_pred"], brute, atol=1e-8)
+            np.testing.assert_allclose(single["loo_pred"], brute, atol=1e-8)
+
+
+def test_tiny_lambda_wide_matrix_is_cancellation_free():
+    x, y = _data(seed=77, n=20, d=60)
+    lams = [1e-6, 1e-4]
+    grid = loo.loo_stats_grid(x, y, lams)
+    for res, lam in zip(grid, lams):
+        brute = _brute_loo_pred(x, y, lam)
+        single = loo.loo_stats(x, y, lam)
+        np.testing.assert_allclose(res["loo_pred"], brute, atol=1e-7, rtol=1e-7)
+        np.testing.assert_allclose(single["loo_pred"], brute, atol=1e-7, rtol=1e-7)
+        assert res["hat_diag_max"] < 1.0 and single["hat_diag_max"] < 1.0
+
+
+def test_loo_stats_grid_edge_cases_and_validation():
+    import pytest
+
+    x, y = _data(seed=5, n=12, d=4)
+    assert loo.loo_stats_grid(x, y, []) == []
+    one = loo.loo_stats_grid(x, y, [2.5])
+    assert len(one) == 1
+    np.testing.assert_allclose(one[0]["loo_pred"], loo.loo_stats(x, y, 2.5)["loo_pred"], atol=1e-12)
+    with pytest.raises(ValueError):
+        loo.loo_stats_grid(x, y, [1.0, 0.0])
+    # Constant target yields NaN R^2 without failing.
+    y_const = np.full(12, 4.0)
+    const_grid = loo.loo_stats_grid(x, y_const, [0.1, 1.0])
+    assert all(np.isnan(r["loo_r2"]) and r["loo_mse"] == 0.0 for r in const_grid)

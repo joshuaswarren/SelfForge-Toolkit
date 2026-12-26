@@ -824,17 +824,23 @@ def npo_loss_from_logits(
         )
 
     eff_mask = loss_mask.bool() & (labels != ignore_index)
-    if not eff_mask.any():
+    active = eff_mask.nonzero(as_tuple=True)
+    if active[0].numel() == 0:
         raise ValueError("loss_mask (after ignore_index) selects no tokens")
 
-    pol_logp_all = F.log_softmax(policy_logits.to(dtype), dim=-1)
-    anc_logp_all = F.log_softmax(anchor_logits.detach().to(dtype), dim=-1)
+    # Full-vocab normalization is row-local. Compact before the FP32/FP64
+    # cast, but keep the original fast path for all-active batches.
+    compact = active[0].numel() != eff_mask.numel()
+    anchor = anchor_logits.detach()
+    pol_logp = F.log_softmax((policy_logits[active] if compact else policy_logits).to(dtype), dim=-1)
+    anc_logp = F.log_softmax((anchor[active] if compact else anchor).to(dtype), dim=-1)
 
     safe_labels = torch.where(eff_mask, labels.long(), torch.zeros_like(labels, dtype=torch.long))
     if ((safe_labels < 0) | (safe_labels >= vocab)).any():
         raise ValueError("labels contain out-of-range token ids on active positions")
-    sampled_pol = pol_logp_all.gather(-1, safe_labels.unsqueeze(-1)).squeeze(-1)
-    sampled_anc = anc_logp_all.gather(-1, safe_labels.unsqueeze(-1)).squeeze(-1)
+    sampled_ids = safe_labels[active] if compact else safe_labels
+    sampled_pol = pol_logp.gather(-1, sampled_ids.unsqueeze(-1)).squeeze(-1)
+    sampled_anc = anc_logp.gather(-1, sampled_ids.unsqueeze(-1)).squeeze(-1)
 
     if top_valid_mask is None:
         in_range = (top_token_ids >= 0) & (top_token_ids < vocab) & torch.isfinite(top_sampler_logp)
@@ -844,8 +850,19 @@ def npo_loss_from_logits(
             raise ValueError("top_token_ids contain out-of-range token ids on valid entries")
 
     safe_top_ids = torch.where(in_range, top_token_ids.long(), torch.zeros_like(top_token_ids, dtype=torch.long))
-    top_pol = pol_logp_all.gather(-1, safe_top_ids)
-    top_anc = anc_logp_all.gather(-1, safe_top_ids)
+
+    head_ids = safe_top_ids[active] if compact else safe_top_ids
+    # Keep the head and sampled-action gathers separate: they can target
+    # the same ID, and their gradient addition order must stay unchanged.
+    top_pol = pol_logp.gather(-1, head_ids)
+    top_anc = anc_logp.gather(-1, head_ids)
+    if compact:
+        # Restore only the K+1 selected log-probs, not full-vocab rows.
+        # This preserves the original dense order of loss/metric reductions.
+        sampled_pol = sampled_pol.new_zeros(lead).index_put_(active, sampled_pol)
+        sampled_anc = sampled_anc.new_zeros(lead).index_put_(active, sampled_anc)
+        top_pol = top_pol.new_zeros(top_token_ids.shape).index_put_(active, top_pol)
+        top_anc = top_anc.new_zeros(top_token_ids.shape).index_put_(active, top_anc)
 
     return npo_token_loss(
         sampled_pol,

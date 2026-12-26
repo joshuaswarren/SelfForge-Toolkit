@@ -474,7 +474,7 @@ def _breadcrumbs_mask_inplace(delta: torch.Tensor, beta: float, gamma: float) ->
     flat = abs_d.reshape(-1)
     lo = _exact_quantile_1d(flat, beta) if beta > 0.0 else -1.0
     hi = _exact_quantile_1d(flat, 1.0 - gamma) if gamma > 0.0 else float("inf")
-    drop = (abs_d < lo) | (abs_d > hi)
+    drop = (abs_d < lo) | (abs_d > hi) | abs_d.isnan()
     kept_frac = 1.0 - float(torch.count_nonzero(drop).item()) / float(n)
     delta.masked_fill_(drop, 0.0)
     return kept_frac

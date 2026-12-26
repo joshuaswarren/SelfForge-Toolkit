@@ -320,11 +320,16 @@ def make_loss_fns(device):
 
     def score(model, example):
         batch = example["tensors"]
-        logits = model(input_ids=batch["ids"]).logits[:, :-1].float()
-        targets = batch["ids"][:, 1:]
-        positions = torch.arange(targets.shape[1], device=device) >= batch["start"] - 1
+        ids = batch["ids"]
+        # The final prompt row predicts the first completion token. For
+        # unprompted text start at row zero (no target precedes token zero).
+        # Softmax is independent across rows, so trim before the FP32 cast
+        # and log-softmax rather than masking the gathered scores afterward.
+        first = max(batch["start"] - 1, 0)
+        logits = model(input_ids=ids).logits[:, first:-1].float()
+        targets = ids[:, first + 1:]
         token_lp = torch.log_softmax(logits, dim=-1).gather(-1, targets.unsqueeze(-1)).squeeze(-1)
-        return token_lp[:, positions], batch["count"]
+        return token_lp, batch["count"]
 
     def train_loss(model, example):
         supervised, count = score(model, example)

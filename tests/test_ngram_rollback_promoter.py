@@ -290,6 +290,38 @@ def test_fact_index_lookup_is_identical_to_linear_lookup():
             assert nrp.lookup(index, query, top=top) == want
 
 
+def test_fact_index_is_a_construction_snapshot():
+    """A fold mutation after indexing must not corrupt the index's answer."""
+    res = nrp.Promoter(**MINI).run(
+        make_eligible("alpha") + make_eligible("beta"))
+    index = nrp.FactIndex(res)
+    before = index.lookup("capital france", top=5)
+    # Removing a live fact leaves the index's snapshot intact (no KeyError).
+    removed = next(iter(res.live_facts))
+    res.live_facts.pop(removed)
+    assert index.lookup("capital france", top=5) == before
+    # Replacing a retained version's ngrams is equally invisible.
+    v = next(iter(res.live_facts.values()))
+    v.ngrams = frozenset(nrp.word_ngrams("holographic pancakes"))
+    assert index.lookup("holographic pancakes", top=5) == []
+
+
+def test_fact_index_negative_top_matches_linear_slice():
+    """`top<0` slices the tail of the ranked list; zero-overlap subjects
+    count toward that slice even though the index never scores them."""
+    import random
+    rng = random.Random(97)
+    ops, vocab = _mixed_journal(rng, subjects=60, words=400)
+    res = nrp.Promoter(**MINI).run(ops)
+    index = nrp.FactIndex(res)
+    probes = [" ".join(rng.choice(vocab) for _ in range(8)) for _ in range(40)]
+    probes += [" ".join(v.text for v in res.live_facts.values())[:200]]
+    n = len(res.live_facts)
+    for top in (-1, -2, -n + 1, -n, -n - 4, 0):
+        for query in probes:
+            assert index.lookup(query, top=top) == nrp.lookup(res, query, top=top)
+
+
 def test_fact_index_edges_and_validation():
     empty = nrp.Promoter(**MINI).run([])
     idx = nrp.FactIndex(empty)

@@ -58,9 +58,12 @@ def test_identical_nonzero_specialists_follow_analytic_flow_and_preserve_nullspa
     torch.testing.assert_close(zero_time, base + 4 * update)
 
 
-def test_zero_deltas_and_empty_calibration():
-    base = torch.tensor([[3.0, -1.0]], dtype=torch.float64)
-    rows = torch.tensor([[2.0, 0.0]], dtype=base.dtype)
+@pytest.mark.parametrize("width", [2, 40])
+def test_zero_deltas_and_empty_calibration(width):
+    base = torch.zeros((1, width), dtype=torch.float64)
+    base[0, :2] = torch.tensor([3.0, -1.0])
+    rows = torch.zeros_like(base)
+    rows[0, 0] = 2.0
     empty = rows[:0]
     assert torch.equal(calibflow_merge(base, [base] * 16, [rows] * 16, general=rows), base)
     experts = [base + rows] * 3 + [base]
@@ -85,11 +88,12 @@ def test_prompt_grams_give_each_prompt_equal_weight_after_even_sampling():
     torch.testing.assert_close(got, expected, rtol=1e-12, atol=1e-12)
 
 
-def test_two_pass_flow_matches_augmented_matrix_exponential():
+@pytest.mark.parametrize("width", [4, 40])
+def test_two_pass_flow_matches_augmented_matrix_exponential(width):
     # Independent affine ODE solution using matrix_exp, not eigendecomposition.
     rng = torch.Generator().manual_seed(72)
-    deltas = torch.randn((5, 2, 4), generator=rng, dtype=torch.float64) * torch.arange(1, 6)[:, None, None]
-    rows = torch.randn((5, 3, 4), generator=rng, dtype=torch.float64)
+    deltas = torch.randn((5, 2, width), generator=rng, dtype=torch.float64) * torch.arange(1, 6)[:, None, None]
+    rows = torch.randn((5, 3, width), generator=rng, dtype=torch.float64)
     general = rows[0] + rows[-1]
     proxy = deltas.mT @ deltas / deltas.square().sum((1, 2))[:, None, None]
     cov = rows.mT @ rows / rows.square().sum((1, 2))[:, None, None]
@@ -103,11 +107,11 @@ def test_two_pass_flow_matches_augmented_matrix_exponential():
         weighted = grams * weights[:, None, None]
         hessian = weighted.sum(0) + lam * (general.mT @ general) / general.square().sum()
         forcing = (deltas @ weighted).sum(0)
-        block = torch.zeros((6, 6), dtype=deltas.dtype)
-        block[:4, :4] = -hessian
-        block[4:, :4] = forcing
+        block = torch.zeros((width + 2, width + 2), dtype=deltas.dtype)
+        block[:width, :width] = -hessian
+        block[width:, :width] = forcing
         start = torch.cat([initial, torch.eye(2, dtype=deltas.dtype)], dim=1)
-        return (start @ torch.matrix_exp(block * horizon * 4 / (5 + lam)))[:, :4]
+        return (start @ torch.matrix_exp(block * horizon * width / (5 + lam)))[:, :width]
 
     pilot = integrate(torch.ones(5, dtype=deltas.dtype))
     error = pilot - deltas

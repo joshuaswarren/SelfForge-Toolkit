@@ -51,6 +51,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -140,6 +141,40 @@ def _top(values: torch.Tensor, count: int) -> torch.Tensor:
     return mask
 
 
+def _cpu_fisher_mask(values: torch.Tensor, rho: float, retained: bool) -> torch.Tensor:
+    """Partition a private FP32 scratch row; resolve cutoff ties in file order."""
+    array = values.detach().numpy()
+    if not np.isfinite(array).all() or np.any(array < 0):
+        raise Refused("Fisher must be finite and not negative")
+    groups = array.reshape(array.shape[0], math.prod(array.shape[1:])) if array.ndim == 3 else array.reshape(1, -1)
+    masks = np.empty(groups.shape, dtype=np.bool_)
+    requested = math.floor(rho * groups.shape[1] + 0.5)
+    for group, mask in zip(groups, masks):
+        np.greater(group, 0, out=mask)
+        measured = np.count_nonzero(mask)
+        count = min(requested, measured)
+        if count == measured:
+            continue
+        if count == 0:
+            mask.fill(False)
+            continue
+        scratch = group.copy()
+        if retained:
+            scratch[~mask] = np.inf  # exclude unmeasured zeros from the smallest values
+            k = count - 1
+        else:
+            k = group.size - count
+        scratch.partition(k)
+        threshold = scratch[k]
+        if retained:
+            mask &= group < threshold
+        else:
+            np.greater(group, threshold, out=mask)
+        missing = count - np.count_nonzero(mask)
+        mask[np.flatnonzero(group == threshold)[:missing]] = True
+    return torch.from_numpy(masks.reshape(array.shape))
+
+
 def fisher_mask(fisher: torch.Tensor, rho: float, fisher_on: str = "retained") -> torch.Tensor:
     """m_rho: which entries are written. Each tensor is ranked by itself, and so is each expert
     of a fused ``[experts, out, in]`` tensor, because Fisher grows with how often an expert is
@@ -149,6 +184,8 @@ def fisher_mask(fisher: torch.Tensor, rho: float, fisher_on: str = "retained") -
     if not 0.0 < rho <= 1.0:
         raise Refused(f"rho must be above 0 and at most 1, got {rho}")
     values = fisher.to(torch.float32)
+    if values.device.type == "cpu":
+        return _cpu_fisher_mask(values, rho, fisher_on == "retained")
     if not torch.isfinite(values).all() or (values < 0).any():
         raise Refused("Fisher must be finite and not negative")
     groups = values.flatten(1) if values.dim() == 3 else values.reshape(1, -1)
@@ -177,6 +214,32 @@ def merge_tensor(post: torch.Tensor, sim: torch.Tensor, sim_ft: torch.Tensor, ma
     delta = sim_ft.to(torch.float32) - sim.to(torch.float32)
     # torch.where, because adding a masked zero would turn -0.0 into +0.0
     return torch.where(mask, start + lam * delta, start)
+
+
+def _merge_variants(post, sim, sim_ft, mask, written, lambdas, dtype):
+    # Even the dense path computes the FP32 delta once per tensor, not
+    # once per requested lambda.
+    if written > mask.numel() // 2:
+        start = post.to(torch.float32)
+        delta = sim_ft.to(torch.float32) - sim.to(torch.float32)
+        return {lam: torch.where(mask, start + lam * delta, start).to(dtype) for lam in lambdas}
+
+    # Reuse the same selected coordinates, start values and deltas for
+    # all variants. Do not add a masked zero to untouched values: that
+    # can change signed zero. Keep the original FP32 round trip for FP64.
+    indices = mask.reshape(-1).nonzero(as_tuple=True)[0]
+    flat = post.reshape(-1)
+    start = flat.index_select(0, indices).to(torch.float32)
+    delta = (sim_ft.reshape(-1).index_select(0, indices).to(torch.float32)
+             - sim.reshape(-1).index_select(0, indices).to(torch.float32))
+    held = flat if flat.dtype in (torch.float16, torch.bfloat16, torch.float32) else flat.to(torch.float32)
+    held = held.to(dtype)
+    merged = {}
+    for lam in lambdas:
+        result = held.clone()
+        result.index_copy_(0, indices, (start + lam * delta).to(dtype))
+        merged[lam] = result.reshape(post.shape)
+    return merged
 
 
 def _check_lambdas(lambdas: Sequence[float]) -> list[float]:
@@ -224,17 +287,18 @@ def merge(post: Mapping[str, torch.Tensor], sim: Mapping[str, torch.Tensor], sim
             continue
         if name not in fisher:
             raise Refused(f"{name}: training changed it, and it has no Fisher values")
-        if fisher[name].shape != start.shape:
-            raise Refused(f"{name}: Fisher has shape {tuple(fisher[name].shape)}, the weight {tuple(start.shape)}")
-        mask = fisher_mask(fisher[name], rho, fisher_on)
-        merged = {lam: merge_tensor(start, before, after, mask, lam).to(dtype) for lam in lambdas}
+        values = fisher[name]
+        if values.shape != start.shape:
+            raise Refused(f"{name}: Fisher has shape {tuple(values.shape)}, the weight {tuple(start.shape)}")
+        mask = fisher_mask(values, rho, fisher_on)
+        written = int(torch.count_nonzero(mask))
+        merged = _merge_variants(start, before, after, mask, written, lambdas, dtype)
         for lam, tensor in merged.items():
             if not torch.isfinite(tensor).all():
                 raise Refused(f"{name}: lambda {lam} overflows {dtype}")
-            counts["changed"][lam] += int((tensor != plain).sum())
-        written = int(mask.sum())
+            counts["changed"][lam] += int(torch.count_nonzero(tensor != plain))
         counts["written"] += written
-        counts["unmeasured"] += int((fisher[name] == 0).sum())
+        counts["unmeasured"] += int(torch.count_nonzero(values == 0))
         kind = soup.classify_tensor_key(name)
         counts["by_class"][kind] = counts["by_class"].get(kind, 0) + written
         yield name, merged

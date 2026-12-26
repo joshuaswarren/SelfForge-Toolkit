@@ -399,15 +399,22 @@ def test_gguf_arm_stages_only_candidate_and_closes_on_error(tmp_path, monkeypatc
         return SimpleNamespace(close=lambda: seen.append("closed"))
 
     engine.llama = construct
-    monkeypatch.setattr(engine, "_stage", lambda path, replacements: path.write_bytes(b"candidate"))
+    stages = []
+    monkeypatch.setattr(engine, "_stage",
+                        lambda path, replacements: (stages.append(path), path.write_bytes(b"candidate")))
     with engine.arm({}):
         assert seen[-1] == (engine.path, b"base")
     with pytest.raises(RuntimeError, match="failed scoring"):
         with engine.arm({NAME: torch.zeros(2, 2)}):
             assert seen[-1][1] == b"candidate"
             raise RuntimeError("failed scoring")
-    assert seen[-1] == "closed" and not seen[-2][0].exists()
+    # The armed file is content-addressed and kept for the backend's life:
+    # the runtime closed, the staged copy persists for identical re-arms.
+    assert seen[-1] == "closed" and seen[-2][0].exists()
     assert engine.path.read_bytes() == b"base" and engine.runtime is None
+    with engine.arm({NAME: torch.zeros(2, 2)}):
+        assert seen[-1][0] == seen[-3][0]  # same staged path, no rewrite
+    assert len(stages) == 1
 
 
 def test_gguf_staging_roundtrips_unchanged_and_modified_tensors(tmp_path):

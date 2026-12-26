@@ -110,7 +110,7 @@ def test_near_dedup_transitive_cluster_keeps_earliest(tmp_path):
     assert verified >= 2 and drop == {1, 2}
 
 
-def test_near_dedup_length_window_keeps_boundary_pairs_and_earliest():
+def test_near_dedup_repeated_bands_count_each_passing_pair_once():
     sets = [
         frozenset(range(10)),
         frozenset(range(7)),

@@ -35,6 +35,7 @@ import multiprocessing
 import random
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
+from itertools import combinations
 from pathlib import Path
 
 
@@ -202,7 +203,9 @@ def _verify_pairs_chunk(pairs: list) -> list:
     threshold = _FORK_THRESHOLD
     out = []
     for a, b in pairs:
-        if _pair_passes(shingle_sets[a], shingle_sets[b], threshold):
+        sa, sb = shingle_sets[a], shingle_sets[b]
+        inter = len(sa & sb)
+        if inter and inter / (len(sa) + len(sb) - inter) >= threshold:
             out.append((a, b))
     return out
 
@@ -211,28 +214,14 @@ def _fork_minhash_index(i: int) -> list:
     return minhash_sig(_FORK_SHINGLE_SETS[i])
 
 
-def _near_dup_pairs(buckets: dict[tuple[int, ...], None], sizes: list[int], threshold: float) -> list:
-    """Enumerate pairs only within the Jaccard length window of each LSH bucket.
-
-    Jaccard is at most min(size) / max(size). In size order the window's left
-    edge only moves forward, and each pair has the same orientation across bands.
-    """
-    n_docs = len(sizes)
-    seen: set[int] = set()
-    pairs: list = []
-    for members in buckets:
-        first = 0
-        for j, b in enumerate(members):
-            size = sizes[b]
-            while first < j and sizes[members[first]] / size < threshold:
-                first += 1
-            for i in range(first, j):
-                a = members[i]
-                key = a * n_docs + b
-                if key not in seen:
-                    seen.add(key)
-                    pairs.append((a, b))
-    return pairs
+def _near_dup_pairs(buckets: dict) -> list:
+    """Expand each distinct colliding membership once, in band encounter order."""
+    memberships = dict.fromkeys(tuple(rows) for rows in buckets.values() if len(rows) > 1)
+    pairs = {}
+    for members in memberships:
+        for pair in combinations(members, 2):
+            pairs[pair] = None
+    return list(pairs)
 
 
 def _pair_passes(sa: frozenset, sb: frozenset, threshold: float) -> bool:
@@ -248,21 +237,17 @@ def near_dup_drop(shingle_sets: list, threshold: float, *, workers: int = 1,
     union-find clusters merge so a transitive near-duplicate chain drops
     every member but the earliest one in input order."""
     rows_per_band = _MH_PERMS // _MH_BANDS
-    sizes = [len(shingles) for shingles in shingle_sets]
+    buckets = defaultdict(list)
     if sigs is None:
         sigs = minhash_sigs(shingle_sets, workers)
     else:
         sigs = list(sigs)
-    nonempty = sorted((idx for idx in range(len(sigs)) if sizes[idx]), key=sizes.__getitem__)
-    buckets = {}
-    for start in range(0, _MH_PERMS, rows_per_band):
-        end = start + rows_per_band
-        band = defaultdict(list)
-        for idx in nonempty:
-            band[tuple(sigs[idx][start:end])].append(idx)
-        for rows in band.values():
-            if len(rows) > 1:
-                buckets[tuple(rows)] = None
+    for idx, sig in enumerate(sigs):
+        if not shingle_sets[idx]:
+            continue
+        for start in range(0, _MH_PERMS, rows_per_band):
+            key = (start, tuple(sig[start:start + rows_per_band]))
+            buckets[key].append(idx)
 
     parent = list(range(len(shingle_sets)))
 
@@ -281,7 +266,7 @@ def near_dup_drop(shingle_sets: list, threshold: float, *, workers: int = 1,
                 parent[ra] = rb
 
     verified = 0
-    pairs = _near_dup_pairs(buckets, sizes, threshold)
+    pairs = _near_dup_pairs(buckets)
     if workers > 1 and len(pairs) >= _MH_PARALLEL_MIN_DOCS:
         # Which pairs pass is a pure function of the two shingle sets; union
         # order over the passing set does not change the equivalence classes,

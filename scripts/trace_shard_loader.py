@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import datetime as dt
 import decimal
@@ -49,6 +50,15 @@ REFUSE = 44
 JSONL_SUFFIXES = (".jsonl", ".ndjson")
 PARQUET_SUFFIXES = (".parquet", ".pq")
 HASH_CHUNK = 1 << 20
+_JSONL_WS = b" \t\r"
+
+
+def _optional_numpy():
+    try:
+        import numpy as np
+    except ImportError:
+        return None
+    return np
 
 
 class TraceShardError(RuntimeError):
@@ -117,6 +127,59 @@ def file_sha256(path: Path, chunk_size: int = HASH_CHUNK) -> tuple[str, int]:
     return digest.hexdigest(), size
 
 
+def file_sha256_and_jsonl_rows(path: Path,
+                               chunk_size: int = HASH_CHUNK) -> tuple[str, int, int]:
+    """(hex sha256, byte size, non-blank row count) of a JSONL shard in one
+    streaming pass.
+
+    Row counting rides the hash read: per chunk, numpy vector ops count
+    non-blank lines — ``reduceat`` ORs a content-byte mask per line segment,
+    so every scan is one released-GIL C pass with no per-line Python. Lines
+    split across chunk boundaries join through ``pending_x`` — the count
+    matches ``iter_jsonl_locators`` exactly (``{space, tab, CR}`` bytes are
+    blank; a trailing line with no newline still counts). Falls back to the
+    plain two-pass pipeline when numpy is absent."""
+    np = _optional_numpy()
+    if np is None:
+        digest, size = file_sha256(path)
+        return digest, size, count_shard_rows(path)
+    digest = hashlib.sha256()
+    size = 0
+    rows = 0
+    pending_x = False
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(chunk_size)
+            if not chunk:
+                break
+            digest.update(chunk)
+            size += len(chunk)
+            arr = np.frombuffer(chunk, dtype=np.uint8)
+            nl_pos = np.flatnonzero(arr == 10)
+            content = (arr != 32) & (arr != 9) & (arr != 13) & (arr != 10)
+            n_lines = len(nl_pos)
+            if n_lines:
+                # segments = one per complete line plus the trailing fragment;
+                # reduceat ends each segment at the next start index
+                tail_start = int(nl_pos[-1]) + 1
+                has_tail = tail_start < arr.size
+                starts = np.empty(n_lines + has_tail, dtype=np.int64)
+                starts[0] = 0
+                starts[1:n_lines] = nl_pos[:-1] + 1
+                if has_tail:
+                    starts[n_lines] = tail_start
+                seg = np.logical_or.reduceat(content, starts)
+                rows += int(np.count_nonzero(seg[:n_lines]))
+                if pending_x and not seg[0]:
+                    rows += 1
+                pending_x = bool(seg[-1]) if has_tail else False
+            else:
+                pending_x = pending_x or bool(np.any(content))
+    if pending_x:
+        rows += 1
+    return digest.hexdigest(), size, rows
+
+
 def shard_format(path: Path) -> str | None:
     suffix = path.suffix.lower()
     if suffix in JSONL_SUFFIXES:
@@ -153,10 +216,9 @@ def discover_shards(paths, *, recursive: bool = True) -> list[Path]:
 # ---------------------------------------------------------------------------
 
 def _is_blank(mm, start: int, end: int) -> bool:
-    for i in range(start, end):
-        if mm[i] not in (0x20, 0x09, 0x0D):
-            return False
-    return True
+    # slice+strip runs at C speed; the old per-byte Python loop was O(line)
+    # in interpreter steps and dominated whole-shard row scans
+    return not mm[start:end].strip(_JSONL_WS)
 
 
 def _iter_jsonl_spans(mm, size: int):
@@ -459,9 +521,68 @@ def build_index(paths, *, key_fields=None, dedup: bool = True,
 # Manifest verification
 # ---------------------------------------------------------------------------
 
-def verify_manifest(manifest_path: Path, *, check_rows: bool = True) -> dict:
+def _verify_shard(shard, bases: tuple[Path, Path], check_rows: bool):
+    """(report, failures) for one manifest shard entry — the unit of work
+    the parallel verify fans out across threads."""
+    report = {"path": shard.get("path"), "ok": True, "failures": [],
+              "sha256": None, "size": None, "rows": None}
+    path = Path(str(shard.get("path", "")))
+    if not path.is_absolute() and not path.is_file():
+        for base in bases:
+            candidate = base / path
+            if candidate.is_file():
+                path = candidate
+                break
+    if not path.is_file():
+        report["ok"] = False
+        report["failures"].append("shard file missing")
+    else:
+        rows = None
+        try:
+            if check_rows and shard_format(path) == "jsonl":
+                digest, size, rows = file_sha256_and_jsonl_rows(path)
+            else:
+                digest, size = file_sha256(path)
+        except OSError as exc:
+            report["ok"] = False
+            report["failures"].append(f"cannot hash shard: {exc}")
+        else:
+            report["sha256"] = digest
+            report["size"] = size
+            if digest != shard.get("sha256"):
+                report["ok"] = False
+                report["failures"].append(
+                    f"sha256 mismatch: manifest {shard.get('sha256')} != actual {digest}")
+            if size != shard.get("size"):
+                report["ok"] = False
+                report["failures"].append(
+                    f"size mismatch: manifest {shard.get('size')} != actual {size}")
+            if check_rows and report["ok"]:
+                if rows is None:
+                    try:
+                        rows = count_shard_rows(path)
+                    except (TraceShardError, OSError) as exc:
+                        report["ok"] = False
+                        report["failures"].append(str(exc))
+                if rows is not None:
+                    report["rows"] = rows
+                    if rows != shard.get("rows"):
+                        report["ok"] = False
+                        report["failures"].append(
+                            f"row count mismatch: manifest {shard.get('rows')} != actual {rows}")
+    prefixed = [f"{shard.get('path')}: {f}" for f in report["failures"]]
+    return report, prefixed
+
+
+def verify_manifest(manifest_path: Path, *, check_rows: bool = True,
+                    workers: int | None = None) -> dict:
     """Re-verify a manifest: self-digest, per-shard SHA-256/size and (optionally)
-    a cheap row recount."""
+    a cheap row recount.
+
+    ``workers`` fans per-shard verification across threads (hashlib and the
+    numpy row scans release the GIL, so shards verify in parallel); reports
+    and failures stay in manifest order. ``None`` -> one worker per shard
+    up to cpu_count; ``1`` -> the original serial loop."""
     manifest_path = Path(manifest_path)
     try:
         manifest = json.loads(manifest_path.read_text())
@@ -485,53 +606,20 @@ def verify_manifest(manifest_path: Path, *, check_rows: bool = True) -> dict:
     if not isinstance(shards, list) or not shards:
         failures.append("manifest has no shards")
         shards = []
+    bases = (manifest_path.parent, Path.cwd())
+    checked = [s for s in shards if isinstance(s, dict)]
     for i, shard in enumerate(shards):
         if not isinstance(shard, dict):
             failures.append(f"shards[{i}]: not an object")
-            continue
-        path = Path(str(shard.get("path", "")))
-        if not path.is_absolute() and not path.is_file():
-            for base in (manifest_path.parent, Path.cwd()):
-                candidate = base / path
-                if candidate.is_file():
-                    path = candidate
-                    break
-        report = {"path": shard.get("path"), "ok": True, "failures": [],
-                  "sha256": None, "size": None, "rows": None}
-        if not path.is_file():
-            report["ok"] = False
-            report["failures"].append("shard file missing")
-        else:
-            try:
-                digest, size = file_sha256(path)
-            except OSError as exc:
-                report["ok"] = False
-                report["failures"].append(f"cannot hash shard: {exc}")
-            else:
-                report["sha256"] = digest
-                report["size"] = size
-                if digest != shard.get("sha256"):
-                    report["ok"] = False
-                    report["failures"].append(
-                        f"sha256 mismatch: manifest {shard.get('sha256')} != actual {digest}")
-                if size != shard.get("size"):
-                    report["ok"] = False
-                    report["failures"].append(
-                        f"size mismatch: manifest {shard.get('size')} != actual {size}")
-                if check_rows and report["ok"]:
-                    try:
-                        rows = count_shard_rows(path)
-                    except (TraceShardError, OSError) as exc:
-                        report["ok"] = False
-                        report["failures"].append(str(exc))
-                    else:
-                        report["rows"] = rows
-                        if rows != shard.get("rows"):
-                            report["ok"] = False
-                            report["failures"].append(
-                                f"row count mismatch: manifest {shard.get('rows')} != actual {rows}")
-        if not report["ok"]:
-            failures.extend(f"{shard.get('path')}: {f}" for f in report["failures"])
+    n_workers = min(len(checked), (workers or 0) or (os.cpu_count() or 4))
+    if n_workers <= 1:
+        results = [_verify_shard(shard, bases, check_rows) for shard in checked]
+    else:
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            results = list(pool.map(
+                lambda s: _verify_shard(s, bases, check_rows), checked))
+    for report, prefixed in results:
+        failures.extend(prefixed)
         shard_reports.append(report)
     return {
         "schema": SCHEMA,
@@ -641,6 +729,8 @@ def main(argv=None) -> int:
     vf = sub.add_parser("verify", help="verify a manifest's SHA-256s and row counts")
     vf.add_argument("manifest", type=Path)
     vf.add_argument("--no-row-count", action="store_true")
+    vf.add_argument("--workers", type=int, default=None,
+                    help="per-shard verify threads (default: one per shard up to cpu_count; 1 = serial)")
     vf.add_argument("--json", action="store_true")
 
     dd = sub.add_parser("dedup", help="stream unique rows out as canonical JSONL")
@@ -653,7 +743,8 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     if args.cmd == "verify":
-        receipt = verify_manifest(args.manifest, check_rows=not args.no_row_count)
+        receipt = verify_manifest(args.manifest, check_rows=not args.no_row_count,
+                                  workers=args.workers)
         if args.json:
             print(_dump_json(receipt))
         else:

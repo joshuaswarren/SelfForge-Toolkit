@@ -389,7 +389,11 @@ class FactIndex:
         for subject, version in result.live_facts.items():
             for gram in version.ngrams:
                 postings.setdefault(gram, []).append(subject)
-        self._facts = result.live_facts
+        # Snapshot semantics: the index answers as of construction, so a
+        # later fold mutation can neither KeyError a removed subject nor
+        # serve a mutated ngram set against stale postings.
+        self._facts = {s: frozenset(v.ngrams)
+                       for s, v in result.live_facts.items()}
         self._postings = postings
         self._ngram = ngram
 
@@ -399,8 +403,12 @@ class FactIndex:
         candidates: set[str] = set()
         for gram in qg:
             candidates.update(self._postings.get(gram, ()))
+        # A negative `top` slices off the END of the full ranked list, where
+        # zero-overlap subjects sit. Only their count matters: keep the first
+        # len+top sorted candidates, matching the linear scan's slice.
+        limit = top if top >= 0 else max(0, len(self._facts) + top)
         return _top_scored(
-            [(s, _overlap(qg, self._facts[s].ngrams)) for s in candidates], top)
+            [(s, _overlap(qg, self._facts[s])) for s in candidates], limit)
 
 
 def lookup(result: PromoterResult | FactIndex, query: str, *, ngram: int = DEFAULT_NGRAM,

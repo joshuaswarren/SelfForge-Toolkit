@@ -109,8 +109,55 @@ def output_error(x, wq, w) -> float:
     return num / den
 
 
+_TILE_ELEMENTS = 64 << 10  # 256 KiB of FP32 residual scratch touched per tile
+
+
+def _measure_cpu_tiles(w, bits_list, group, acts):
+    """Reuse the affine ranges, projection norm and one FP32 residual buffer."""
+    import torch
+    import torch.nn.functional as F
+
+    w = w.detach()
+    width = w.shape[-1]
+    g = group if group > 0 and width % group == 0 else width
+    flat = w.float().reshape(-1, g)
+    lo = flat.amin(-1, keepdim=True)
+    span = flat.amax(-1, keepdim=True).sub_(lo)
+    workspace = torch.empty_like(flat)
+    rows = max(1, _TILE_ELEMENTS // g)
+    x = acts.detach().float() if acts is not None else None
+    den = max((F.linear(x, w) if x is not None else w).norm().item(), 1e-12)
+    out = {}
+    for bits in bits_list:
+        qmax = float(2 ** bits - 1)
+        scale = (span / qmax).clamp_min_(1e-12)
+        for start in range(0, flat.shape[0], rows):
+            block = slice(start, start + rows)
+            tile, source = workspace[block], flat[block]
+            # Keep every FP32 operation and its rounding boundary. The
+            # small tile lets the intermediate values stay in cache.
+            torch.sub(source, lo[block], out=tile)
+            tile.div_(scale[block]).round_().clamp_(0, qmax)
+            tile.mul_(scale[block]).add_(lo[block]).sub_(source)
+        delta = workspace.reshape(w.shape)
+        # Keep the original BLAS shape and norm reduction order; summing
+        # partial norms would change the raw sensitivities.
+        out[bits] = (F.linear(x, delta) if x is not None else delta).norm().item() / den
+    return out
+
+
 def measure_tensor(w, bits_list, group: int = 128, acts=None) -> dict:
     """{bits: rel_err} for one weight tensor under each candidate graft."""
+    import torch
+
+    bits_list = tuple(bits_list)
+    if not bits_list:
+        return {}
+    if (w.device.type == "cpu" and w.ndim >= 2 and w.numel() >= _TILE_ELEMENTS
+            and w.is_contiguous() and w.dtype in (torch.float32, torch.float16, torch.bfloat16)
+            and (acts is None or (w.ndim == 2 and w.dtype == torch.float32 and acts.device == w.device))):
+        return _measure_cpu_tiles(w, bits_list, group, acts)
+
     out = {}
     for b in bits_list:
         wq = graft_rtn(w, b, group)

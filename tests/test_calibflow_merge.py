@@ -126,6 +126,28 @@ def test_two_pass_flow_matches_augmented_matrix_exponential(width):
     torch.testing.assert_close(got, expected, rtol=1e-11, atol=1e-11)
 
 
+@pytest.mark.parametrize("lam", [0.0, 1.7])
+def test_wide_flow_matches_dense_flow_on_the_embedded_row_space(lam):
+    rng = torch.Generator().manual_seed(484)
+
+    def rand(rows):
+        return torch.randn(rows, 5, generator=rng, dtype=torch.float64)
+
+    base = rand(2)
+    experts = [base + rand(2), base, base + 3 * rand(2), base, base + 0.2 * rand(2)]
+    rows = [rand(2), rand(1), rand(0), rand(0), rand(3)]
+    general = rand(4)
+    wide = 48
+
+    def pad(x):
+        return torch.nn.functional.pad(x, (0, wide - base.shape[1]))
+
+    expected = calibflow_merge(base, experts, rows, general=general, lambda_gen=lam)
+    actual = calibflow_merge(pad(base), [pad(x) for x in experts], [pad(x) for x in rows],
+                             general=pad(general), lambda_gen=lam, time_horizon=2.5 * 5 / wide)
+    torch.testing.assert_close(actual, pad(expected), rtol=1e-11, atol=1e-11)
+
+
 @pytest.mark.parametrize("count", [3, 17])
 def test_rejects_specialist_counts_outside_supported_range(count):
     base = torch.zeros(2, 3)

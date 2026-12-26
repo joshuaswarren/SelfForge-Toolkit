@@ -43,11 +43,11 @@ def _spectral_step(hessian: torch.Tensor, gradient: torch.Tensor, time: float) -
     return ((gradient @ modes) * (time * phi)) @ modes.mT
 
 
-def _dual_step(factors: list[torch.Tensor], residuals: list[torch.Tensor], time: float) -> torch.Tensor:
-    """For H = F.T @ F and gradient = P @ F, use F f(H) = f(F @ F.T) F."""
-    joined = torch.cat(factors)
-    projected = torch.cat([r @ f.mT for r, f in zip(residuals, factors)], dim=1)
-    return _spectral_step(joined @ joined.mT, projected, time) @ joined
+def _weighted_row_step(gram: torch.Tensor, projected: torch.Tensor, sizes: list[int],
+                       weights: Sequence[float], time: float) -> torch.Tensor:
+    """Rescale cached row-space matrices; return coefficients on unweighted rows."""
+    scale = gram.new_tensor([math.sqrt(w) for w, size in zip(weights, sizes, strict=True) for _ in range(size)])
+    return _spectral_step(gram * scale[:, None] * scale, projected * scale, time) * scale
 
 
 @torch.no_grad()
@@ -138,17 +138,7 @@ def calibflow_merge(
         a = alphas[i]
         return torch.cat([x * math.sqrt(a), d * math.sqrt((1 - a) / norm)])
 
-    factors = {i: metric_factor(i) for i in contributing} if dual else {}
-
-    def flow(weights: Sequence[float]) -> torch.Tensor:
-        if dual:
-            weighted = [factors[i] * math.sqrt(weights[i]) for i in contributing]
-            residuals = [deltas[i] - initial for i in contributing]
-            if lam:
-                weighted.append(anchor * math.sqrt(lam))
-                residuals.append(-initial)
-            return initial + _dual_step(weighted, residuals, time)
-
+    def dense_flow(weights: Sequence[float]) -> torch.Tensor:
         # Recompute per-domain Grams instead of keeping K dense width² matrices.
         hessian = base_work.new_zeros((width, width))
         gradient = torch.zeros_like(initial)
@@ -162,16 +152,32 @@ def calibflow_merge(
         return initial + _spectral_step(hessian, gradient, time)
 
     weights = [1.0] * count
-    pilot = flow(weights)
+    if dual:
+        factors = {i: metric_factor(i) for i in contributing}
+        blocks = list(factors.values())
+        residuals = [(deltas[i] - initial) @ f.mT for i, f in factors.items()]
+        if lam:
+            blocks.append(anchor)
+            residuals.append((-initial) @ anchor.mT)
+        sizes = [f.shape[0] for f in blocks]
+        joined = torch.cat(blocks)
+        gram = joined @ joined.mT
+        projected = torch.cat(residuals, dim=1)
+        anchor_weight = [lam] if lam else []
+        coefficients = _weighted_row_step(gram, projected, sizes, [1.0] * len(factors) + anchor_weight, time)
+        # (pilot - delta) @ F.T = coefficients @ (F @ F.T) - projected residual.
+        pilot_errors = dict(zip(contributing, (coefficients @ gram - projected).split(sizes, dim=1)))
+    else:
+        pilot = dense_flow(weights)
+
     log_residuals = []
     for i in active:
         delta = deltas[i]
-        error = pilot - delta
         if dual:
-            f = factors[i]
-            error_energy = (error @ f.mT).square().sum()
-            delta_energy = (delta @ f.mT).square().sum()
+            error_energy = pilot_errors[i].square().sum()
+            delta_energy = (delta @ factors[i].mT).square().sum()
         else:
+            error = pilot - delta
             g = metric(i)
             error_energy = ((error @ g) * error).sum()
             delta_energy = ((delta @ g) * delta).sum()
@@ -182,7 +188,11 @@ def calibflow_merge(
     calibrated = (math.log(1.26) * (centered / (2.0 * spread)).tanh()).softmax(0) * len(active)
     for i, weight in zip(active, calibrated.tolist()):
         weights[i] = weight
-    return (base_work + flow(weights)).to(base.dtype)
+    if dual:
+        row_weights = [weights[i] for i in contributing] + anchor_weight
+        coefficients = _weighted_row_step(gram, projected, sizes, row_weights, time)
+        return (base_work + (initial + coefficients @ joined)).to(base.dtype)
+    return (base_work + dense_flow(weights)).to(base.dtype)
 
 
 @contextmanager

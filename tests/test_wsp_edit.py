@@ -8,7 +8,9 @@ a model with known answers.
 """
 from __future__ import annotations
 
+import copy
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -17,6 +19,8 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
+import bench_wsp_gates as bench
+import loopres_recall_gate as lrg
 import lt2
 import wsp_edit as wsp
 
@@ -49,7 +53,7 @@ def test_extract_matches_manual_loop_capture():
     block = model.looped.block
     mask = lt2.causal_mask(8)
     with torch.no_grad():
-        x = model.embed(ids) + model.pos.weight[:8]
+        x = start = model.embed(ids) + model.pos.weight[:8]
         outs = []
         for _ in range(3):
             y = block(x, attn_mask=mask)
@@ -57,12 +61,43 @@ def test_extract_matches_manual_loop_capture():
             x = x + y
     positions = 2 * 8
     want_closing = ((outs[-1] - outs[0]) / positions).float()
-    want_loop = (sum((b - a) for a, b in zip(outs, outs[1:]))
-                 / (positions * 2)).float()
+    # the residual stream's whole movement, shared over the 3 loops
+    want_loop = ((x - start).sum(dim=(0, 1)) / (positions * 3)).float()
     assert torch.allclose(got.closing, want_closing, atol=1e-4)
     assert torch.allclose(got.loop, want_loop, atol=1e-4)
     assert got.provenance["n_loops"] == 3
     assert got.provenance["model_digest"] == wsp.model_digest(model)
+
+
+def test_loop_direction_is_not_the_closing_direction_again():
+    """The mean difference between consecutive outputs telescopes to (last - first):
+    the closing direction, rescaled. The increment itself does not."""
+    dirs = directions_of(tiny_lt2(loops=3))
+    ratio = dirs.loop / dirs.closing
+    assert not torch.allclose(ratio, ratio[0].expand_as(ratio), rtol=1e-3)
+
+
+def test_loop_direction_without_a_residual_stream():
+    model = tiny_lt2(loops=2)
+    model.looped.residual = False
+    ids = torch.randint(3, 60, (2, 8))
+    got = wsp.extract_loop_directions(model, [ids])
+    with torch.no_grad():
+        start = model.embed(ids) + model.pos.weight[:8]
+        end = model.looped(start, attn_mask=lt2.causal_mask(8))
+    assert torch.allclose(got.loop, (end - start).sum(dim=(0, 1)) / (2 * 8 * 2), atol=1e-4)
+
+
+def test_extract_weighs_every_row_once_in_uneven_batches():
+    model = tiny_lt2()
+    ids = torch.randint(3, 60, (9, 8))
+    whole = wsp.extract_loop_directions(model, [ids])
+    split = wsp.extract_loop_directions(model, [ids[:4], ids[4:8], ids[8:]])
+    assert torch.allclose(split.closing, whole.closing, atol=1e-5)
+    assert torch.allclose(split.loop, whole.loop, atol=1e-5)
+    assert split.provenance["rows"] == 9
+    with pytest.raises(wsp.Refused, match="batches are empty"):
+        wsp.extract_loop_directions(model, [ids[:0]])
 
 
 def test_extract_refuses_a_single_loop_model():
@@ -163,6 +198,15 @@ def test_placebo_refuses_zero_direction():
         wsp.placebo_directions(dirs, seed=0)
 
 
+@pytest.mark.parametrize("vec, reason", [
+    (torch.ones(1), "width 1"),
+    (torch.tensor([math.inf, 1.0, 1.0]), "not finite"),
+    (torch.tensor([math.nan, 1.0, 1.0]), "not finite")])
+def test_placebo_refuses_instead_of_returning_nan(vec, reason):
+    with pytest.raises(wsp.Refused, match=reason):
+        wsp.placebo_directions(wsp.DirectionSet(vec, vec.clone(), {}), seed=0)
+
+
 # ---------------------------------------------------------------------------
 # LoRA packaging
 
@@ -253,6 +297,28 @@ def test_save_roundtrip_fp16_and_under_budget(tmp_path: Path):
         assert torch.equal(loaded["tensors"][key], value)  # the gated values are the shipped ones
 
 
+def _broken(patch, name="looped.block.mlp.2", **factors):
+    """The patch with some factors of one target replaced, or dropped for None."""
+    keys = {f"base_model.model.{name}.lora_{side}.weight": value for side, value in factors.items()}
+    tensors = {k: v for k, v in {**patch["tensors"], **keys}.items() if v is not None}
+    return {**patch, "tensors": tensors}
+
+
+@pytest.mark.parametrize("break_it, reason", [
+    (lambda p: _broken(p, "gone", A=torch.zeros(1, 16), B=torch.zeros(16, 1)), "not in this model"),
+    (lambda p: _broken(p, B=None), "both LoRA factors"),
+    (lambda p: _broken(p, A=None), "both LoRA factors"),
+    (lambda p: _broken(p, A=torch.zeros(1, 5)), "16x5 but the layer is 16x64"),
+    (lambda p: _broken(p, B=torch.full((16, 1), math.nan)), "not finite")])
+def test_a_refused_lora_patch_changes_nothing(break_it, reason):
+    model = tiny_lt2(d=16, loops=2)
+    patch = break_it(wsp.build_lora_patch(model, directions_of(model)))
+    before = wsp.model_digest(model)
+    with pytest.raises(wsp.Refused, match=reason):
+        wsp.apply_lora_patch(model, patch)
+    assert wsp.model_digest(model) == before  # mlp.0 was fine, and must not have landed alone
+
+
 # ---------------------------------------------------------------------------
 # GDN dt_bias sweep
 
@@ -335,6 +401,44 @@ def test_apply_dt_patch_refuses_unknown_params():
         wsp.apply_dt_patch(ToyGDN(), {"per_param_offsets": {"nope.dt_bias": 0.1}})
 
 
+@pytest.mark.parametrize("second, reason", [
+    ({"nope.dt_bias": 0.1}, "does not have"),
+    ({"other": 0.1}, "not a dt_bias"),
+    ({"spare_dt_bias": math.nan}, "not finite"),
+    ({"spare_dt_bias": math.inf}, "not finite")])
+def test_a_refused_dt_patch_changes_nothing(second, reason):
+    module = ToyGDN()
+    module.spare_dt_bias = torch.nn.Parameter(torch.zeros(1))
+    before = wsp.model_digest(module)
+    with pytest.raises(wsp.Refused, match=reason):
+        wsp.apply_dt_patch(module, {"per_param_offsets": {"dt_bias": 0.125, **second}})
+    assert wsp.model_digest(module) == before
+
+
+def test_dt_curve_must_run_in_order_through_zero():
+    """Row order decides what counts as a bound, so a shuffled curve hid a peak there."""
+    rows = [{"offset": o, "recall": r} for o, r in
+            zip((-0.25, -0.125, 0.0, 0.125, 0.25), (0.1, 0.2, 0.3, 0.5, 0.9))]
+    chosen, gate = wsp.judge_dt_curve(rows)
+    assert rows[chosen]["offset"] == 0.25 and gate["at_boundary"] is True
+    shuffled = [rows[i] for i in (0, 1, 4, 3, 2)]
+    for bad in (shuffled, rows[::-1], [*rows, rows[-1]], rows[:2] + rows[3:], []):
+        with pytest.raises(wsp.Refused, match="lowest offset"):
+            wsp.judge_dt_curve(bad)
+    with pytest.raises(wsp.Refused, match="'recall'"):
+        wsp.judge_dt_curve([{"offset": 0.0}])
+
+
+def test_dt_sweep_owns_its_offsets_and_needs_a_recall():
+    report = wsp.gdn_dt_sweep(ToyGDN(), lambda _work, offset: {
+        "recall": 1.0 - abs(offset - 0.125), "offset": 9.0})
+    assert [row["offset"] for row in report["curve"]] == [-0.25, -0.125, 0.0, 0.125, 0.25]
+    calls = []
+    with pytest.raises(wsp.Refused, match="'recall'"):
+        wsp.gdn_dt_sweep(ToyGDN(), lambda *_: calls.append(1) or {"slice": 1.0})
+    assert len(calls) == 1  # said after the first evaluation, not after the whole sweep
+
+
 def test_monotonic_effort_gate_units():
     ok = wsp.monotonic_effort_gate([0.2, 0.4, 0.7, 0.6], chosen=2,
                                    effort=[0.0, 0.1, 0.2, 0.3])
@@ -410,6 +514,70 @@ def test_closed_slice_is_stratified_by_contract_depth():
     assert score["strata"] == [{"n": 2, "solved": 2}] * 4
 
 
+def _late_contract(task):
+    tokens = [3 if t == task["answer"] else t for t in task["tokens"]]
+    tokens[-3:-1] = wsp.CLOSED_SLICE_MARKER, task["answer"]
+    return {**task, "tokens": tokens}
+
+
+def test_a_stratum_is_measured_instead_of_read_from_its_label():
+    """Four contracts from the nearest quarter, labelled 0 to 3, hid an edit
+    that could not read the other three quarters."""
+    tasks = wsp.build_closed_slice(16, min_context=512, seed=5)
+    assert [wsp.contract_stratum(task) for task in tasks] == [task["stratum"] for task in tasks]
+    near = [{**task, "stratum": k} for k, task in
+            enumerate(task for task in tasks if task["stratum"] == 3)]
+    score = wsp.score_closed_slice(lambda _tokens: -1, near)
+    assert [s["n"] for s in score["strata"]] == [0, 0, 0, 4]
+    with pytest.raises(wsp.Refused, match="each of the 4 depth strata"):
+        wsp.closed_slice_gate(score, score)
+
+
+@pytest.mark.parametrize("break_it", [
+    _late_contract,
+    lambda t: {**t, "tokens": [*t["tokens"][:-2], t["answer"], t["tokens"][-1]]},  # stated twice
+    lambda t: {**t, "answer": 300},
+    lambda t: {**t, "tokens": [3 if i == t["contract_position"] else v
+                               for i, v in enumerate(t["tokens"])]}])  # no marker before it
+def test_a_task_that_is_not_closed_book_and_early_is_refused(break_it):
+    task = wsp.build_closed_slice(1, min_context=512, seed=5)[0]
+    with pytest.raises(wsp.Refused, match="first eighth"):
+        wsp.score_closed_slice(lambda _tokens: -1, [break_it(task)])
+
+
+def test_a_task_with_a_second_contract_is_refused():
+    task = wsp.build_closed_slice(1, min_context=512, seed=5)[0]
+    tokens = [*task["tokens"]]
+    tokens[300:302] = wsp.CLOSED_SLICE_MARKER, 210 + (task["answer"] == 210)
+    with pytest.raises(wsp.Refused, match="second contract"):
+        wsp.score_closed_slice(lambda _tokens: -1, [{**task, "tokens": tokens}])
+
+
+def test_closed_slice_gate_names_a_task_lost_inside_a_stratum():
+    """Tasks 0 and 4 share a stratum: its count cannot show one traded for the other."""
+    tasks = wsp.build_closed_slice(12, min_context=512, seed=3)
+
+    def all_but(lost):
+        known = {id(t["tokens"]): t["answer"] for i, t in enumerate(tasks) if i != lost}
+        return wsp.score_closed_slice(lambda tokens: known.get(id(tokens), -1), tasks)
+
+    gate = wsp.closed_slice_gate(all_but(0), all_but(4))
+    assert gate["strata"][0]["base"] == gate["strata"][0]["edit"]
+    assert gate["regressed_strata"] == [] and gate["pass"] is True
+    assert gate["lost_tasks"] == [4]
+    assert wsp.closed_slice_gate(all_but(0), all_but(None))["lost_tasks"] == []
+
+
+def test_closed_slice_gate_refuses_scores_of_different_slices():
+    base, other = (wsp.score_closed_slice(lambda _tokens: -1, wsp.build_closed_slice(
+        4, min_context=512, seed=seed)) for seed in (1, 2))
+    again = wsp.score_closed_slice(lambda _tokens: 0, wsp.build_closed_slice(
+        4, min_context=512, seed=1))
+    assert wsp.closed_slice_gate(base, again)["slice_digest"] == base["slice_digest"]
+    with pytest.raises(wsp.Refused, match="different slices"):
+        wsp.closed_slice_gate(base, other)
+
+
 def _blind_to(tasks, stratum):
     """An oracle that cannot read one depth stratum (None: reads them all)."""
     known = {id(t["tokens"]): t["answer"] for t in tasks if t["stratum"] != stratum}
@@ -457,7 +625,9 @@ def test_weight_outlier_gate_fails_a_spike_past_the_limit():
 
     flat = linear(1.0)
     at_limit = wsp.weight_outlier_gate(flat, linear(2.0), ["weight"])
-    assert at_limit["per_tensor"]["weight"] == {"base": 1.0, "edit": 2.0, "pass": True}
+    assert at_limit["per_tensor"]["weight"] == {
+        "base": 1.0, "edit": 2.0, "growth": 2.0, "max": [1.0, 2.0], "median": [1.0, 1.0],
+        "pass": True}
     assert at_limit["limit"] == wsp.OUTLIER_GROWTH_LIMIT == 2.0 and at_limit["pass"] is True
     spiked = wsp.weight_outlier_gate(flat, linear(2.5), ["weight"])
     assert spiked["per_tensor"]["weight"]["pass"] is False and spiked["pass"] is False
@@ -465,8 +635,11 @@ def test_weight_outlier_gate_fails_a_spike_past_the_limit():
     assert wsp.weight_outlier_gate(flat, linear(2.5), ["weight"], limit=3.0)["pass"] is True
     # a sparse base has no ratio: reported as unmeasured, never as a pass on a number
     sparse = wsp.weight_outlier_gate(linear(5.0, fill=0.0), linear(50.0, fill=0.0), ["weight"])
-    assert sparse["per_tensor"]["weight"] == {"base": None, "edit": None, "pass": True}
+    assert sparse["per_tensor"]["weight"] == {
+        "base": None, "edit": None, "growth": None, "max": [5.0, 50.0], "median": [0.0, 0.0],
+        "pass": True}
     assert sparse["measured"] == 0 and at_limit["measured"] == 1
+    assert sparse["unmeasured"] == ["weight"] and at_limit["unmeasured"] == []
     # an edit that zeroes a measured tensor's median is not a pass
     assert wsp.weight_outlier_gate(flat, linear(5.0, fill=0.0), ["weight"])["pass"] is False
     # one spiked tensor fails the edit however many others stay flat
@@ -475,6 +648,107 @@ def test_weight_outlier_gate_fails_a_spike_past_the_limit():
                                     ["0.weight", "1.weight"])
     assert [row["pass"] for row in mixed["per_tensor"].values()] == [True, False]
     assert mixed["measured"] == 2 and mixed["pass"] is False
+
+
+def test_weight_outlier_report_tells_a_grown_max_from_a_shrunken_median():
+    """Both edits double the ratio; only the report's max and median tell them apart."""
+    def linear(values):
+        layer = torch.nn.Linear(4, 1, bias=False)
+        with torch.no_grad():
+            layer.weight.copy_(torch.tensor([values]))
+        return layer
+
+    base = linear([2.0, 2.0, -2.0, 4.0])
+    grown, shrunk = (wsp.weight_outlier_gate(base, linear(v), ["weight"])["per_tensor"]["weight"]
+                     for v in ([2.0, 2.0, 2.0, -8.0], [1.0, 1.0, 1.0, 4.0]))
+    assert (grown["base"], grown["edit"]) == (shrunk["base"], shrunk["edit"]) == (2.0, 4.0)
+    assert (grown["max"], grown["median"]) == ([4.0, 8.0], [2.0, 2.0])
+    assert (shrunk["max"], shrunk["median"]) == ([4.0, 4.0], [2.0, 1.0])
+
+
+@pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf])
+@pytest.mark.parametrize("arm", ["base", "edit"])
+def test_weight_outlier_gate_refuses_a_weight_that_is_not_finite(arm, bad):
+    """NaN in the base read as "no typical weight" and Inf as a ratio no edit can double: both passed."""
+    layers = {"base": torch.nn.Linear(4, 4), "edit": torch.nn.Linear(4, 4)}
+    with torch.no_grad():
+        layers[arm].weight[0, 0] = bad
+    with pytest.raises(wsp.Refused, match="not finite"):
+        wsp.weight_outlier_gate(layers["base"], layers["edit"], ["weight"])
+
+
+def test_weight_outlier_gate_refuses_names_it_cannot_judge():
+    """No names at all passed, and an unknown name was a bare KeyError."""
+    layer = torch.nn.Linear(4, 4)
+    for names in ([], ["nope.weight"], ["weight", "nope.weight"]):
+        with pytest.raises(wsp.Refused, match="names of weights both models have"):
+            wsp.weight_outlier_gate(layer, layer, names)
+
+
+def test_weight_outlier_ratio_reaches_the_cpu_before_float64():
+    """Metal has no float64. This stands in for the device: it refuses
+    ``.double()`` on any tensor that did not come out of ``.cpu()``."""
+    class NoFloat64OffCpu(torch.overrides.TorchFunctionMode):
+        on_cpu: list = []
+
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            if func is torch.Tensor.double and not any(args[0] is t for t in self.on_cpu):
+                raise TypeError("Cannot convert a MPS Tensor to float64 dtype")
+            out = func(*args, **(kwargs or {}))
+            if func is torch.Tensor.cpu:
+                self.on_cpu.append(out)
+            return out
+
+    with NoFloat64OffCpu():
+        assert wsp.weight_outlier_ratio(torch.tensor([1.0, 1.0, 2.0, 8.0])) == 8.0
+
+
+def test_an_edit_of_a_tied_head_leaves_the_embedding_alone():
+    """PEFT changes only the head. The gates scored a model whose embedding had
+    changed too, and the outlier gate could not find ``head.weight``."""
+    model = tiny_lt2(d=16, loops=2, seed=1)
+    model.head = torch.nn.Linear(16, 320, bias=False)
+    model.head.weight = model.embed.weight
+    tasks = wsp.build_closed_slice(4, min_context=512, seed=5)
+    dirs = wsp.directions_from_tasks(model, tasks)
+    patch = wsp.build_lora_patch(model, dirs, targets=["head"])
+    edited = copy.deepcopy(model)
+    wsp.apply_lora_patch(edited, patch)
+    assert torch.equal(edited.embed.weight, model.embed.weight)
+    a, b = (patch["tensors"][f"base_model.model.head.lora_{x}.weight"] for x in "AB")
+    assert torch.equal(edited.head.weight, model.head.weight + b @ a)
+    report = wsp.run_gates(model, directions=dirs, patch=patch, slice_tasks=tasks,
+                           niah_ctx=512, n_loops=2)
+    assert list(report["gates"]["weight_outlier"]["per_tensor"]) == ["head.weight"]
+    assert model.head.weight is model.embed.weight  # the base model stays tied
+
+
+def test_one_recalled_needle_is_not_recall(monkeypatch):
+    """A model that gives one value for every key recalls exactly one of four."""
+    model = tiny_lt2(d=16, loops=2, seed=1)
+    tasks = wsp.build_closed_slice(4, min_context=512, seed=5)
+    dirs = wsp.directions_from_tasks(model, tasks)
+    fixture = lrg.build_multi_needle_ntk4k_fixture(ctx_len=512, shuffle_values=True)
+    for values, passes in (([221] * 4, False),
+                           ([n.value_id for n in fixture.needles[:2]] + [0, 0], True)):
+        guess = {n.label: value for n, value in zip(fixture.needles, values)}
+        score = lrg.score_needle_hits(fixture, guess, seed=10815)
+        monkeypatch.setattr(wsp, "score_niah_recall", lambda *_a, **_k: score)
+        gate = wsp.run_gates(model, directions=dirs, patch=wsp.build_lora_patch(model, dirs),
+                             slice_tasks=tasks, niah_ctx=512)["gates"]["niah_recall_nonregression"]
+        assert (gate["edit"], gate["pass"]) == (0.5 if passes else 0.25, passes)
+
+
+def test_gate_verdict_is_not_a_plain_pass_with_a_short_needle_context():
+    def gates(ctx_len, **closed):
+        return {"closed": {"pass": True, **closed},
+                "niah_recall_nonregression": {"pass": True, "ctx_len": ctx_len}}
+
+    assert wsp.NIAH_FLOOR == lrg.NTK_4K_CTX == 4096
+    assert wsp.gate_verdict(gates(4096), 5120) == "pass"
+    assert wsp.gate_verdict(gates(4095), 5120) == "pass-short-niah"
+    assert wsp.gate_verdict(gates(512), 512) == "pass-below-5k"
+    assert wsp.gate_verdict(gates(512, unmeasured_strata=[0]), 5120) == "pass-short-niah"
 
 
 def test_gate_verdict_keeps_pass_for_the_5k_slice():
@@ -495,6 +769,146 @@ def test_gate_verdict_is_not_a_plain_pass_with_an_unmeasured_depth():
     assert wsp.gate_verdict(gates([0]), 5120) == "pass-unmeasured-depth"
     assert wsp.gate_verdict(gates([0]), 4999) == "pass-below-5k"  # the 5k slice never ran at all
     assert wsp.gate_verdict(gates([0], passes=False), 5120) == "fail"
+
+
+def test_gate_verdict_is_not_a_plain_pass_with_an_unjudged_weight():
+    """A touched weight that is half zeros has no ratio. The outlier gate passed it unjudged, and
+    the verdict was ``pass``."""
+    def gates(unmeasured, **closed):
+        return {"closed": {"pass": True, **closed}, "dt": None,
+                "weight_outlier": {"pass": True, "unmeasured": unmeasured}}
+
+    assert wsp.gate_verdict(gates([]), 5120) == "pass"
+    assert wsp.gate_verdict(gates(["mlp.0.weight"]), 5120) == "pass-unmeasured-weights"
+    assert wsp.gate_verdict(gates(["mlp.0.weight"]), 4999) == "pass-below-5k"
+    assert wsp.gate_verdict(gates(["mlp.0.weight"], unmeasured_strata=[0]),
+                            5120) == "pass-unmeasured-depth"
+    assert wsp.gate_verdict({"weight_outlier": {"pass": False, "unmeasured": ["w"]}}, 5120) == "fail"
+
+
+def test_paired_gate_needs_a_gain_over_the_unedited_model():
+    def gate(base, placebo=0.5):
+        return wsp.paired_seed_gate(lambda _seed: {"edit": 0.75, "placebo": placebo, "base": base})
+
+    won = gate(0.5)
+    assert won["mean_gain"] == 0.25 and won["pass"] is True
+    assert [row["gain"] for row in won["per_seed"]] == [0.25, 0.25]
+    for base in (0.75, 1.0):  # no better than the model without the edit
+        level = gate(base)
+        assert level["all_seed_wins"] is True and level["pass"] is False
+    assert gate(0.5, placebo=0.75)["pass"] is False  # a gain alone is not a win over the placebo
+    # one seed gains and one loses as much: the mean is not a gain
+    bases = {0: 0.5, 1: 1.0}
+    mixed = wsp.paired_seed_gate(lambda seed: {"edit": 0.75, "placebo": 0.5, "base": bases[seed]})
+    assert mixed["mean_gain"] == 0.0 and mixed["pass"] is False
+    for bad in (math.nan, math.inf):
+        with pytest.raises(wsp.Refused, match="non-finite"):
+            gate(bad)
+    with pytest.raises(wsp.Refused, match="some seeds only"):
+        wsp.paired_seed_gate(lambda seed: {"edit": 1.0, "placebo": 0.0, **({"base": 0.0} if seed else {})})
+    # a caller's own effect_fn without a base is judged against the placebo alone
+    plain = wsp.paired_seed_gate(lambda _seed: {"edit": 1.0, "placebo": 0.0})
+    assert plain["mean_gain"] is None and plain["pass"] is True
+
+
+def test_an_edit_that_only_beats_a_harmful_placebo_does_not_pass():
+    """The edit left every answer of a healthy model as it was. Its placebos broke some, so the
+    paired gate counted three wins and every gate passed."""
+    healthy = bench.planted_model(0.0)
+    dirs, patch = bench.idle_edit(healthy)
+    report = wsp.run_gates(healthy, directions=dirs, patch=patch, seeds=(0, 1, 2), niah_ctx=512,
+                           slice_tasks=wsp.build_closed_slice(8, min_context=512, seed=11))
+    gates = report["gates"]
+    assert gates["closed_slice_nonregression"]["base"] == gates["closed_slice_nonregression"]["edit"] == 1.0
+    paired = gates["paired_seed_placebo"]
+    assert all(row["edit"] == row["base"] == 1.0 > row["placebo"] for row in paired["per_seed"])
+    assert paired["all_seed_wins"] is True and paired["mean_delta"] > 0.0
+    assert paired["mean_gain"] == 0.0 and paired["pass"] is False
+    assert [name for name, gate in gates.items() if gate and not gate["pass"]] == ["paired_seed_placebo"]
+    assert report["verdict"] == "fail"
+    # the same run: no weight of this sparse model was judged, and the report says which
+    assert gates["weight_outlier"]["measured"] == 0
+    assert gates["weight_outlier"]["unmeasured"] == [f"{name}.weight" for name in patch["targets"]]
+    # and it says how far each recalled needle was from its question
+    fixture = lrg.build_multi_needle_ntk4k_fixture(ctx_len=512, shuffle_values=True)
+    niah = gates["niah_recall_nonregression"]
+    assert niah["recalled_keys"] == ["k0", "k1", "k2", "k3"]
+    assert niah["needle_distance"] == {
+        needle.label: asked - needle.position
+        for needle, asked in zip(fixture.needles, fixture.query_positions)}
+    assert all(0 < distance < 512 for distance in niah["needle_distance"].values())
+
+
+def test_the_gain_of_a_lora_edit_is_over_the_dt_patch_alone():
+    """With a dt patch that repairs the model, the LoRA edit next to it has nothing left to gain."""
+    model = bench.planted_model()
+    dirs, patch = bench.closing_edit(model)
+    sweep = wsp.gdn_dt_sweep(model, bench.slice_recall)
+    tasks = wsp.build_closed_slice(8, min_context=512, seed=11)
+    alone = wsp.run_gates(model, directions=dirs, patch=patch, slice_tasks=tasks, niah_ctx=512)
+    assert alone["gates"]["paired_seed_placebo"]["mean_gain"] > 0.0
+    assert alone["gates"]["paired_seed_placebo"]["pass"] is True
+    both = wsp.run_gates(model, directions=dirs, patch=patch, dt_patch=sweep, slice_tasks=tasks,
+                         niah_ctx=512)["gates"]["paired_seed_placebo"]
+    assert [row["base"] for row in both["per_seed"]] == [1.0, 1.0]
+    assert both["mean_gain"] <= 0.0 and both["pass"] is False
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_a_merge_that_rounds_the_delta_away_is_refused(dtype):
+    """PEFT adds the adapter's output to the layer's. The gates add the delta to the weight, and a
+    half-precision weight kept three quarters of it or less."""
+    model = tiny_lt2(d=16, loops=2, seed=1)
+    dirs = wsp.directions_from_tasks(model, wsp.build_closed_slice(4, min_context=512, seed=5))
+    patch = wsp.build_lora_patch(model, dirs, scale=0.05)
+    half = copy.deepcopy(model).to(dtype)
+    before = copy.deepcopy(half.state_dict())
+    with pytest.raises(wsp.Refused, match=rf"{dtype}.*rounds away.*float32 copy"):
+        wsp.apply_lora_patch(half, patch)
+    assert all(torch.equal(value, before[name]) for name, value in half.state_dict().items())
+    # the float32 copy of the same half-precision weights holds the whole delta
+    wide = half.float()
+    assert wsp.apply_lora_patch(wide, patch) == sorted(patch["targets"])
+    for name in patch["targets"]:
+        a, b = (patch["tensors"][f"base_model.model.{name}.lora_{x}.weight"] for x in "AB")
+        landed = wide.get_submodule(name).weight.detach() - before[f"{name}.weight"].float()
+        assert float((landed - b @ a).norm() / (b @ a).norm()) < 1e-4
+
+
+CONFIG_CHANGES = [{"lora_alpha": 2}, {"r": 2}, {"target_modules": ["looped.block.mlp.0"]},
+                  {"target_modules": "looped.block.mlp.*"}, {"lora_dropout": 0.1},
+                  {"use_rslora": True}, {"bias": "all"}, {"peft_type": "LOHA"},
+                  {"alpha_pattern": {"looped.block.mlp.0": 4}}]
+
+
+@pytest.mark.parametrize("change", CONFIG_CHANGES, ids=lambda change: next(iter(change)))
+def test_load_refuses_a_config_that_peft_would_apply_differently(tmp_path: Path, change):
+    """``load_lora_patch`` read the tensors and never the config. With ``lora_alpha`` 2 the gates
+    scored the edit at half the strength PEFT runs it at, under the same ``adapter_digest``."""
+    model = tiny_lt2(d=16, loops=2, seed=1)
+    dirs = wsp.directions_from_tasks(model, wsp.build_closed_slice(4, min_context=512, seed=5))
+    patch = wsp.build_lora_patch(model, dirs)
+    adapter = wsp.save_lora_patch(patch, tmp_path / "adapter")
+    assert wsp.patch_digest(wsp.load_lora_patch(adapter)) == wsp.patch_digest(patch)
+    config = json.loads((adapter / "adapter_config.json").read_text())
+    (adapter / "adapter_config.json").write_text(json.dumps({**config, **change}))
+    with pytest.raises(wsp.Refused, match=rf"adapter_config.json.*{next(iter(change))}"):
+        wsp.load_lora_patch(adapter)
+
+
+def test_load_accepts_the_config_peft_itself_writes(tmp_path: Path):
+    """PEFT writes every option it knows, at its default, and the targets in any order."""
+    import peft
+
+    model = tiny_lt2(d=16, loops=2, seed=1)
+    dirs = wsp.directions_from_tasks(model, wsp.build_closed_slice(4, min_context=512, seed=5))
+    patch = wsp.build_lora_patch(model, dirs)
+    adapter = wsp.save_lora_patch(patch, tmp_path / "adapter")
+    resaved = tmp_path / "resaved"
+    peft.PeftModel.from_pretrained(copy.deepcopy(model), str(adapter)).save_pretrained(str(resaved))
+    (resaved / "wsp_metadata.json").write_text((adapter / "wsp_metadata.json").read_text())
+    assert len(json.loads((resaved / "adapter_config.json").read_text())) > 7
+    assert wsp.patch_digest(wsp.load_lora_patch(resaved)) == wsp.patch_digest(patch)
 
 
 def test_run_gates_measures_the_slice_instead_of_trusting_its_label():
@@ -525,6 +939,22 @@ def test_run_gates_draws_a_size_matched_placebo_for_every_seed(monkeypatch):
     assert seeds == [3, 5]
     rows = report["gates"]["paired_seed_placebo"]["per_seed"]
     assert [row["placebo_delta_ratio"] for row in rows] == pytest.approx([1.0, 1.0], rel=1e-5)
+
+
+def test_the_placebo_arm_gets_the_dt_patch_too():
+    """An idle LoRA edit passed the paired gate on what the dt patch repaired."""
+    model = bench.planted_model()
+    dirs, patch = bench.closing_edit(model)
+    idle = wsp.placebo_directions(dirs, seed=99)
+    idle_patch = wsp.build_lora_patch(model, idle, scale=patch["scale"])
+    sweep = wsp.gdn_dt_sweep(model, bench.slice_recall)
+    gates = {"niah_ctx": 512, "slice_tasks": wsp.build_closed_slice(8, min_context=512, seed=11)}
+    both = wsp.run_gates(model, directions=idle, patch=idle_patch, dt_patch=sweep, **gates)
+    assert both["gates"]["dt_monotonic"]["pass"] is True
+    assert both["gates"]["closed_slice_nonregression"]["edit"] == 1.0  # dt did repair the model
+    paired = both["gates"]["paired_seed_placebo"]
+    assert [row["placebo"] for row in paired["per_seed"]] == [1.0, 1.0]
+    assert paired["mean_delta"] == 0.0 and both["verdict"] == "fail"
 
 
 def test_run_gates_fails_a_model_that_solves_nothing():
@@ -560,6 +990,36 @@ def test_run_gates_fails_a_model_that_solves_nothing():
         wsp.run_gates(model, patch=patch)
     with pytest.raises(wsp.Refused, match="every delta in the patch is 0"):
         wsp.run_gates(model, directions=dirs, patch=wsp.build_lora_patch(model, dirs, scale=0.0))
+
+
+def test_run_gates_refuses_a_dt_patch_that_skips_a_swept_parameter():
+    """Naming only a parameter the model never reads, the patch changed nothing and passed."""
+    model = tiny_lt2(d=16, loops=2)
+    model.a_dt_bias = torch.nn.Parameter(torch.zeros(1))
+    model.spare_dt_bias = torch.nn.Parameter(torch.zeros(1))
+    sweep = wsp.gdn_dt_sweep(model, lambda _work, offset: {"recall": 1.0 - abs(offset - 0.125)})
+    sweep["per_param_offsets"] = {"spare_dt_bias": 0.125}
+    with pytest.raises(wsp.Refused, match="every parameter its sweep moved"):
+        wsp.run_gates(model, dt_patch=sweep)
+
+
+def test_run_gates_keeps_the_budget_and_mode_and_names_what_it_judged(tmp_path: Path):
+    model = tiny_lt2(d=16, loops=2)
+    model.wide = torch.nn.Linear(16, 60_000, bias=False)  # over the default 100 KB
+    dirs = directions_of(model)
+    patch = wsp.build_lora_patch(model, dirs, targets=["wide"], budget_bytes=200_000)
+    model.train()
+    model.norm.eval()
+    # the placebo is as big as the edit, and was refused under the default budget
+    report = wsp.run_gates(model, directions=dirs, patch=patch, niah_ctx=512,
+                           slice_tasks=wsp.build_closed_slice(4, min_context=512, seed=5))
+    assert model.training and model.looped.training and not model.norm.training
+    assert report["model_digest"] == report["directions_model_digest"] == wsp.model_digest(model)
+    shipped = wsp.load_lora_patch(wsp.save_lora_patch(patch, tmp_path / "adapter"))
+    assert report["adapter_digest"] == wsp.patch_digest(shipped)
+    other = wsp.build_lora_patch(model, dirs, targets=["wide"], budget_bytes=200_000, scale=0.5)
+    assert report["adapter_digest"] != wsp.patch_digest(other)
+    assert report["dt_offsets"] is None
 
 
 def test_cli_definitions_prints_schema_terms(capsys):

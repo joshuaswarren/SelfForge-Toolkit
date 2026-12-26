@@ -60,6 +60,7 @@ no half-written directory behind.
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import json
 import math
@@ -67,6 +68,7 @@ import re
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -130,6 +132,8 @@ class Wrap:
     b: torch.Tensor
     scale: float
     trainable: bool
+    fused: bool = False
+    recompute_rank: bool = False
     calls: int = 0
     handles: list = field(default_factory=list)
 
@@ -148,6 +152,9 @@ class Adapter:
             if wrap.trainable:
                 params += [wrap.a, wrap.b]
         return params
+
+    def fused_factors(self) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        return [(wrap.a, wrap.b) for wrap in self.wraps.values() if wrap.trainable and wrap.fused]
 
     def state_dict(self) -> dict[str, torch.Tensor]:
         out = {}
@@ -170,26 +177,28 @@ class Adapter:
         return out
 
 
-def _hook(wrap: Wrap):
-    def hook(_module, inputs, output):
-        wrap.calls += 1
-        x = inputs[0]
-        xf = x.reshape(-1, wrap.a.shape[1]).to(wrap.a.dtype)
-        delta = torch.nn.functional.linear(xf, wrap.b @ wrap.a) * wrap.scale
-        return output + delta.reshape(*output.shape[:-1], delta.shape[-1]).to(output.dtype)
-    return hook
+# Registered as partials, not closures: copy.deepcopy gives a copied model a partial of its own Wrap.
+# It shares a closure as it is, so with one the copy followed the original's LoRA as it trained.
+def _hook(wrap: Wrap, _module, inputs, output):
+    wrap.calls += 1
+    x = inputs[0]
+    if wrap.fused:
+        from fused_lora_backward import fused_lora_add
+
+        return fused_lora_add(x, output, wrap.a, wrap.b, wrap.scale, recompute_rank=wrap.recompute_rank)
+    xf = x.reshape(-1, wrap.a.shape[1]).to(wrap.a.dtype)
+    delta = torch.nn.functional.linear(xf, wrap.b @ wrap.a) * wrap.scale
+    return output + delta.reshape(*output.shape[:-1], delta.shape[-1]).to(output.dtype)
 
 
-def _pre_hook(wrap: Wrap):
-    def pre(_module, args):
-        if wrap.trainable and torch.is_grad_enabled() and args and \
-                isinstance(args[0], torch.Tensor) and not args[0].requires_grad:
-            args[0].requires_grad_(True)
-    return pre
+def _pre_hook(wrap: Wrap, _module, args):
+    if wrap.trainable and torch.is_grad_enabled() and args and \
+            isinstance(args[0], torch.Tensor) and not args[0].requires_grad:
+        args[0].requires_grad_(True)
 
 
 def attach_lora(model: torch.nn.Module, *, rank: int, alpha: float, target_modules: str,
-                seed: int, trainable: bool = True) -> Adapter:
+                seed: int, trainable: bool = True, fused: bool = False, recompute_rank: bool = False) -> Adapter:
     """Attach LoRA to every matching ``nn.Linear`` and freeze the base model.
 
     ``A`` is seeded Kaiming-uniform and ``B`` starts at zero, so an untrained
@@ -207,14 +216,21 @@ def attach_lora(model: torch.nn.Module, *, rank: int, alpha: float, target_modul
         weight = getattr(module, "weight", None)
         if not isinstance(module, torch.nn.Linear) or weight is None or weight.ndim != 2:
             continue
-        a = torch.empty(rank, weight.shape[1], dtype=torch.float32, device=weight.device)
+        if fused and weight.dtype != torch.bfloat16:
+            raise Refused(f"{name}: fused adapter path needs native BF16 weights")
+        # The seeded generator is CPU-side; initialize the small factor there
+        # before placing it beside its shard's projection.
+        a = torch.empty(rank, weight.shape[1], dtype=torch.float32)
         torch.nn.init.kaiming_uniform_(a, a=math.sqrt(5), generator=generator)
+        a = a.to(weight.device)
         b = torch.zeros(weight.shape[0], rank, dtype=torch.float32, device=weight.device)
         a.requires_grad_(trainable)
         b.requires_grad_(trainable)
-        wrap = Wrap(module, f"{name}.weight", a, b, alpha / rank, trainable)
-        wrap.handles = [module.register_forward_pre_hook(_pre_hook(wrap)),
-                        module.register_forward_hook(_hook(wrap))]
+        wrap = Wrap(module, f"{name}.weight", a, b, alpha / rank, trainable, fused=fused,
+                    recompute_rank=recompute_rank)
+        wrap.handles = [module.register_forward_hook(functools.partial(_hook, wrap))]
+        if not fused:
+            wrap.handles.append(module.register_forward_pre_hook(functools.partial(_pre_hook, wrap)))
         adapter.wraps[name] = wrap
     if not adapter.wraps:
         raise Refused(f"no module matches target_modules {target_modules!r}")
@@ -304,11 +320,16 @@ def make_loss_fns(device):
 
     def score(model, example):
         batch = example["tensors"]
-        logits = model(input_ids=batch["ids"]).logits[:, :-1].float()
-        targets = batch["ids"][:, 1:]
-        positions = torch.arange(targets.shape[1], device=device) >= batch["start"] - 1
+        ids = batch["ids"]
+        # The final prompt row predicts the first completion token. For
+        # unprompted text start at row zero (no target precedes token zero).
+        # Softmax is independent across rows, so trim before the FP32 cast
+        # and log-softmax rather than masking the gathered scores afterward.
+        first = max(batch["start"] - 1, 0)
+        logits = model(input_ids=ids).logits[:, first:-1].float()
+        targets = ids[:, first + 1:]
         token_lp = torch.log_softmax(logits, dim=-1).gather(-1, targets.unsqueeze(-1)).squeeze(-1)
-        return token_lp[:, positions], batch["count"]
+        return token_lp, batch["count"]
 
     def train_loss(model, example):
         supervised, count = score(model, example)
@@ -414,7 +435,8 @@ class Credit:
 
 def fit(model: torch.nn.Module, params: Sequence[torch.nn.Parameter], windows: Sequence[Sequence[Mapping]],
         credit: Credit, train_loss: Callable, score: Callable, *, lr: float, warmup: int,
-        schedule: str, weight_decay: float, clip: float, seed: int, gen8: bool) -> list[dict]:
+        schedule: str, weight_decay: float, clip: float, seed: int, gen8: bool,
+        fused_factors: Sequence[tuple[torch.Tensor, torch.Tensor]] = ()) -> list[dict]:
     """One pass over the windows: a no-gradient scoring pass for grouped
     windows, one backward per example, gradient normalization by the window's
     weighted token count, clip, step. Runs in eval mode (see the module
@@ -449,6 +471,11 @@ def fit(model: torch.nn.Module, params: Sequence[torch.nn.Parameter], windows: S
     model.eval()
     device = next(iter(params)).device
     history = []
+    accumulator = None
+    if fused_factors:
+        from fused_lora_backward import GradientWindow
+
+        accumulator = GradientWindow(fused_factors)
     for step, window in enumerate(windows):
         prepared = credit.prepare_window(model, window, score, device)
         if step == 0:
@@ -456,17 +483,28 @@ def fit(model: torch.nn.Module, params: Sequence[torch.nn.Parameter], windows: S
         opt.zero_grad(set_to_none=True)
         tokens = 0.0
         window_loss = 0.0
-        for item in prepared:
-            if item["weight"] == 0.0 and item["contrast_coeff"] == 0.0:
-                continue
-            loss, count = train_loss(model, item)
-            if not torch.isfinite(loss):
-                raise Refused(f"window {step}: non-finite loss")
-            loss.backward()
-            tokens += count
-            window_loss += float(loss.detach()) * count
+        deferred_losses = []
+        with accumulator if accumulator is not None else nullcontext():
+            for item in prepared:
+                if item["weight"] == 0.0 and item["contrast_coeff"] == 0.0:
+                    continue
+                loss, count = train_loss(model, item)
+                if accumulator is None:
+                    if not torch.isfinite(loss):
+                        raise Refused(f"window {step}: non-finite loss")
+                    window_loss += float(loss.detach()) * count
+                else:
+                    # Don't synchronize the CUDA stream on every microbatch.
+                    # The window still cannot reach opt.step() with bad loss.
+                    deferred_losses.append(loss.detach() * count)
+                loss.backward()
+                tokens += count
         if tokens <= 0.0:
             raise Refused(f"window {step}: every candidate has zero weight")
+        if deferred_losses:
+            window_loss = float(torch.stack(deferred_losses).sum())
+            if not math.isfinite(window_loss):
+                raise Refused(f"window {step}: non-finite loss")
         for p in params:
             if p.grad is not None:
                 p.grad.div_(tokens)
@@ -518,6 +556,10 @@ def activation_fisher(model: torch.nn.Module, adapter: Adapter, examples: Sequen
         for index, example in enumerate(examples):
             for w in wraps:
                 w.calls = 0
+                if w.fused:
+                    # Hook-owned leaves aren't model parameters; the fused
+                    # trainer can arrive here with a published optimizer window.
+                    w.a.grad = w.b.grad = None
             model.zero_grad(set_to_none=True)
             loss, _count = train_loss(model, example)
             if not torch.isfinite(loss):
@@ -536,6 +578,9 @@ def activation_fisher(model: torch.nn.Module, adapter: Adapter, examples: Sequen
         fisher = {name: tensor / len(examples) for name, tensor in fisher.items()}
     finally:
         model.zero_grad(set_to_none=True)
+        for w in wraps:
+            if w.fused:
+                w.a.grad = w.b.grad = None
         if checkpointing and hasattr(model, "gradient_checkpointing_enable"):
             model.gradient_checkpointing_enable()
     for name, tensor in fisher.items():
@@ -608,7 +653,9 @@ def _shared_flags(args) -> dict:
             "batch": args.batch, "lr": args.lr, "warmup": args.warmup, "schedule": args.schedule,
             "weight_decay": args.weight_decay, "clip": args.clip, "seed": args.seed,
             "seq_len": args.seq_len, "gen8_optimizer": args.gen8_optimizer,
-            "nf4": args.nf4, "dtype": args.dtype}
+            "tau": args.tau, "contrast": args.contrast, "device": args.device,
+            "grad_checkpoint": args.grad_checkpoint, "nf4": args.nf4, "dtype": args.dtype,
+            **({"fused_lora": True, "lora_recompute_rank": args.lora_recompute_rank} if args.fused_lora else {})}
 
 
 def _run_stage(model, rows, args, tokenizer_source: Path, epochs: float,
@@ -619,17 +666,19 @@ def _run_stage(model, rows, args, tokenizer_source: Path, epochs: float,
                for row in rows if row.get("group") is not None]
     tables = path_credit.compile_path_credit(grouped) if grouped else {}
     adapter = attach_lora(model, rank=args.rank, alpha=args.alpha,
-                          target_modules=args.target_modules, seed=args.seed)
+                          target_modules=args.target_modules, seed=args.seed, fused=args.fused_lora,
+                          recompute_rank=args.lora_recompute_rank)
     train_loss, score = make_loss_fns(_device_of(model))
     windows = expand_windows(plan_windows(examples, args.batch), epochs, cap)
     history = fit(model, adapter.parameters(), windows,
                   Credit(tables, args.tau, args.contrast), train_loss, score,
                   lr=args.lr, warmup=args.warmup, schedule=args.schedule,
                   weight_decay=args.weight_decay, clip=args.clip, seed=args.seed,
-                  gen8=args.gen8_optimizer)
+                  gen8=args.gen8_optimizer, fused_factors=adapter.fused_factors())
     adapter_dir = adapter.save(out)
     receipt = {"schema": SCHEMA, "stage": stage, "steps": len(history),
                "history_tail": history[-5:], "targets": len(adapter.wraps),
+               "fused_lora": args.fused_lora, "lora_recompute_rank": args.lora_recompute_rank,
                "groups": {name: table.summary() for name, table in tables.items()}}
     (out / "train_receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
     log(f"{stage} adapter written to {out}")
@@ -639,16 +688,16 @@ def _run_stage(model, rows, args, tokenizer_source: Path, epochs: float,
 def cmd_catalyst(args) -> int:
     post = Path(args.post)
     rows = read_jsonl(Path(args.corpus))
+    epochs = args.epochs if args.epochs is not None else 1.0
     recipe = {"stage": "catalyst", "corpus_sha256": sha256_file(Path(args.corpus)),
-              **_shared_flags(args)}
+              "epochs": epochs, "steps": args.steps, **_shared_flags(args)}
     cache = CatalystCache(Path(args.cache))
 
     def build(work: Path) -> None:
         model = load_model(post, dtype=args.dtype, nf4=args.nf4, device=args.device,
                            grad_checkpoint=args.grad_checkpoint)
         try:
-            _run_stage(model, rows, args, post, epochs=args.epochs if args.epochs is not None else 1.0,
-                       cap=args.steps, out=work, stage="catalyst")
+            _run_stage(model, rows, args, post, epochs=epochs, cap=args.steps, out=work, stage="catalyst")
         finally:
             del model
             if torch.cuda.is_available():
@@ -760,6 +809,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     common.add_argument("--steps", type=int, default=None, help="cap on optimizer windows")
     common.add_argument("--dtype", default="bfloat16")
     common.add_argument("--nf4", action="store_true", help="load the base in 4-bit NF4")
+    common.add_argument("--fused-lora", action="store_true",
+                        help="single-device BF16 LoRA with fused FP32 gradient windows")
+    common.add_argument("--lora-recompute-rank", action="store_true",
+                        help="with --fused-lora, replay the rank projection instead of saving its activation")
     common.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     common.add_argument("--no-grad-checkpoint", dest="grad_checkpoint", action="store_false",
                         help="leave gradient checkpointing off (on by default for CUDA)")
@@ -784,6 +837,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     t.add_argument("--out", required=True)
 
     args = ap.parse_args(argv)
+    if args.fused_lora and (args.nf4 or args.dtype != "bfloat16"):
+        ap.error("--fused-lora needs native BF16 projections (--dtype bfloat16, no --nf4)")
+    if args.lora_recompute_rank and not args.fused_lora:
+        ap.error("--lora-recompute-rank needs --fused-lora")
     if args.lr is None:
         args.lr = 2e-4 if args.command == "catalyst" else 1e-4
     if args.schedule is None:

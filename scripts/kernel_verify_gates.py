@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import gc
 import hashlib
+import math
 import mmap
 import multiprocessing
 import os
@@ -177,9 +178,12 @@ def roofline_pct(achieved_bytes_per_s: float, ring_bytes: int = 256 << 20,
     percentage of the empirical copy bandwidth (wxray normalize-to-roofline).
     Pass ref_bw to reuse a bandwidth measured earlier; otherwise one is
     measured here."""
-    if achieved_bytes_per_s <= 0:
-        raise ValueError("achieved must be positive")
+    if not isinstance(achieved_bytes_per_s, (int, float)) or isinstance(achieved_bytes_per_s, bool) \
+            or not math.isfinite(achieved_bytes_per_s) or achieved_bytes_per_s <= 0:
+        raise ValueError(f"achieved must be a positive finite number, got {achieved_bytes_per_s!r}")
     bw = ref_bw if ref_bw is not None else cold_copy_bandwidth(ring_bytes)
+    if not isinstance(bw, (int, float)) or isinstance(bw, bool) or not math.isfinite(bw) or bw <= 0:
+        raise ValueError(f"reference bandwidth {bw!r} is not a positive finite number")
     return round(100.0 * achieved_bytes_per_s / bw, 2)
 
 
@@ -199,10 +203,12 @@ def verify_kernel(candidate, input_bytes: bytes, expected: bytes,
         buf = (ctypes.c_char * length).from_address(addr)
         buf.raw = input_bytes
         data = buf.raw
-        candidate(data)  # warm-up, so the timed run is not the first
+        warm = bytes(candidate(data))  # warm-up, so the timed run is not the first
         t0 = time.perf_counter()
         out = bytes(candidate(data))
         dt = time.perf_counter() - t0
+        if warm != out:
+            raise ValueError("candidate output changes between two calls on one input")
         if len(out) > length:
             raise ValueError("candidate output exceeds the guarded page")
         buf[: len(out)] = out

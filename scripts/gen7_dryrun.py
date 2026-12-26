@@ -16,7 +16,8 @@ config names actually composes end-to-end before a launch burns H200 hours:
   * dflash2 recipe (#49): the selfforge-35b preset validates and emits the
     speculators-train yaml dict with tap layers resolved.
 
-Exits 0 when the config validates and every stage smoke is green, else 1.
+Exits 0 when the config validates and every stage smoke is green, 1 when a
+check failed, and 2 when the config cannot be read.
 """
 from __future__ import annotations
 
@@ -33,6 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dflash2_speculator_recipe as dflash  # noqa: E402
 import gen7_qwen4                           # noqa: E402
 import gen7_route8                          # noqa: E402
+import kernel_gspo                          # noqa: E402
 import moe_combine                          # noqa: E402
 import moe_soup                             # noqa: E402
 import moe_topk_ablate                      # noqa: E402
@@ -49,39 +51,54 @@ def check(cond: bool, msg: str, failures: list[str]) -> None:
 
 
 def load_config(path: Path) -> dict:
-    cfg = yaml.safe_load(path.read_text())
+    try:
+        cfg = yaml.safe_load(path.read_text())
+    except yaml.YAMLError as err:  # not a ValueError, so every command here would show a traceback
+        raise ValueError(f"{path}: not YAML: {err}") from err
     if not isinstance(cfg, dict):
         raise ValueError(f"{path}: config must be a mapping")
     return cfg
+
+
+def validate_seed(seed) -> None:
+    """The rollout plans format the seed into text, so None or a list would plan without a word."""
+    if type(seed) is not int:
+        raise ValueError(f"seed must be a whole number, got {seed!r}")
+
+
+def _mapping(value) -> dict:
+    """A section to look things up in. An empty YAML section is None, and then every check on it fails by name."""
+    return value if isinstance(value, dict) else {}
 
 
 def validate_config(cfg: dict, failures: list[str]) -> None:
     print("[config] structural checks")
     for key in REQUIRED_TOP_KEYS:
         check(key in cfg, f"top-level key {key!r} present", failures)
-    for key, recipe in (("qwen4_lora", gen7_qwen4), ("muse_route8", gen7_route8)):
+    for key, validate in (("seed", validate_seed), ("qwen4_lora", gen7_qwen4.validate),
+                          ("muse_route8", gen7_route8.validate), ("kernel_gspo", kernel_gspo.validate)):
         try:
-            recipe.validate(cfg[key])
+            validate(cfg.get(key))
         except (KeyError, TypeError, ValueError) as err:
             check(False, f"{key}: {err}", failures)
         else:
-            check(True, f"{key} preset validates", failures)
-    wsd = cfg.get("wsd") or {}
-    branches = wsd.get("branches") or {}
+            check(True, f"{key} validates", failures)
+    wsd = _mapping(cfg.get("wsd"))
+    branches = _mapping(wsd.get("branches"))
     check(set(branches) == {"stage2a_hq", "stage2b_broad"},
           "wsd.branches = {stage2a_hq, stage2b_broad}", failures)
-    for name, br in branches.items():
+    for name, br in ((name, _mapping(br)) for name, br in branches.items()):
         check(br.get("moe_combine") == "deterministic",
               f"{name}.moe_combine == deterministic", failures)
         check(br.get("top_k_train") == 3, f"{name}.top_k_train == 3", failures)
     check(bool(wsd.get("stable_checkpoint")), "wsd.stable_checkpoint named", failures)
-    soup = cfg.get("moe_soup") or {}
+    soup = _mapping(cfg.get("moe_soup"))
     check(soup.get("w_hq") == 0.80, "moe_soup.w_hq == 0.80", failures)
     check(soup.get("gate") == "beats_all_bpb", "moe_soup.gate == beats_all_bpb", failures)
-    abl = cfg.get("topk_ablation") or {}
+    abl = _mapping(cfg.get("topk_ablation"))
     check(abl.get("trained_k") == 3 and abl.get("candidate_ks") == [4],
           "topk_ablation trained_k=3 candidate_ks=[4]", failures)
-    spec = cfg.get("dflash2_speculator") or {}
+    spec = _mapping(cfg.get("dflash2_speculator"))
     check(spec.get("verifier") == "${verifier_out}" or spec.get("verifier") == cfg.get("verifier_out"),
           "dflash2 verifier resolves to the gated soup output", failures)
     check(cfg.get("flagship_repo") == "joshuaswarren/SelfForge-35B",
@@ -166,7 +183,10 @@ def main(argv=None) -> int:
     ap.add_argument("--emit-json", type=Path)
     a = ap.parse_args(argv)
 
-    cfg = load_config(a.config)
+    try:
+        cfg = load_config(a.config)
+    except (OSError, ValueError) as err:
+        ap.error(str(err))  # exit 2: nothing was checked, so this is not a failed check
     failures: list[str] = []
     validate_config(cfg, failures)
     smoke_moe_combine(failures)
@@ -178,6 +198,7 @@ def main(argv=None) -> int:
                "ok": not failures, "failures": failures, "strong_rsi": scorecard()}
     print(json.dumps(receipt))
     if a.emit_json:
+        a.emit_json.parent.mkdir(parents=True, exist_ok=True)
         a.emit_json.write_text(json.dumps(receipt, indent=2) + "\n")
     return 0 if not failures else 1
 

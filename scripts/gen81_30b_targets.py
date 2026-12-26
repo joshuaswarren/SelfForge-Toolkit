@@ -68,9 +68,16 @@ def cmd_plan() -> int:
 def _load_overrides(path: Path | None) -> dict:
     if path is None:
         return {}
-    data = json.loads(path.read_text())
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as error:
+        raise ValueError(f"{path}: overrides are not JSON: {error}") from error
     if not isinstance(data, dict):
         raise ValueError(f"{path}: overrides must be an object of target -> GB")
+    for name, gigabytes in data.items():
+        if isinstance(gigabytes, bool) or not isinstance(gigabytes, (int, float)) \
+                or not math.isfinite(gigabytes) or gigabytes <= 0:
+            raise ValueError(f"{path}: overrides[{name!r}] must be a positive GB number; got {gigabytes!r}")
     return data
 
 
@@ -110,8 +117,12 @@ def cmd_verify(artifacts: Path, overrides: Path | None) -> int:
                 problems.append(f"{name}: missing provenance sidecar {sidecar.name} "
                                 "(a QAD build records its calibration imatrix)")
             else:
-                meta = json.loads(sidecar.read_text())
-                if not meta.get("imatrix"):
+                try:
+                    meta = json.loads(sidecar.read_text(encoding="utf-8"))
+                except ValueError as error:
+                    problems.append(f"{name}: {sidecar.name} is not JSON: {error}")
+                    continue
+                if not isinstance(meta, dict) or not meta.get("imatrix"):
                     problems.append(f"{name}: {sidecar.name} names no imatrix file")
     if problems:
         return _fail("; ".join(problems))
@@ -121,10 +132,13 @@ def cmd_verify(artifacts: Path, overrides: Path | None) -> int:
 
 def read_rows(path: Path) -> list[dict]:
     rows = []
-    for line in path.read_text().splitlines():
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         line = line.strip()
         if line:
-            rows.append(json.loads(line))
+            try:
+                rows.append(json.loads(line))
+            except ValueError as error:
+                raise ValueError(f"{path} line {number}: not JSON: {error}") from error
     return rows
 
 
@@ -133,9 +147,13 @@ def _task(row: dict) -> str | None:
 
 
 def _reward(row: dict) -> float | None:
-    """The row's score, or None when it is not a finite number."""
+    """The row's score, or None when it is not a finite number. A bool is not a
+    score: `isinstance(True, int)` holds, and a ledger that wrote booleans
+    would otherwise read as a clean 1.0."""
     value = row.get("reward", row.get("score"))
-    return value if isinstance(value, (int, float)) and math.isfinite(value) else None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value if math.isfinite(value) else None
 
 
 def clean_rows(rows: list[dict]) -> list[dict]:

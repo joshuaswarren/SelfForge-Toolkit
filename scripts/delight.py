@@ -16,6 +16,7 @@ between hard gating (eta -> 0) and standard PG (eta -> inf, w -> 1/2).
 from __future__ import annotations
 
 import argparse
+import math
 from dataclasses import dataclass
 
 
@@ -57,6 +58,14 @@ def dg_weights(log_probs, advantages, config: DelightConfig = DelightConfig()):
     return dg_gate(chi, config.eta), chi
 
 
+def finite_loss(loss):
+    """Refuse a NaN or infinite loss: one optimizer step on it destroys the weights."""
+    if not loss.isfinite():
+        raise ValueError("the loss is not finite: check the log-probs and advantages, also of "
+                         "rollouts that keep_mask drops (0 * nan is nan)")
+    return loss
+
+
 def dg_pg_loss(log_probs, advantages, config: DelightConfig = DelightConfig(),
                keep_mask=None):
     """DG policy-gradient loss: -mean(w * U * log pi), the negative of the
@@ -68,8 +77,8 @@ def dg_pg_loss(log_probs, advantages, config: DelightConfig = DelightConfig(),
         keep_mask = chi >= config.filter_threshold
     if keep_mask is not None:
         n = keep_mask.sum().clamp(min=1)
-        return -(terms * keep_mask).sum() / n
-    return -terms.mean()
+        return finite_loss(-(terms * keep_mask).sum() / n)
+    return finite_loss(-terms.mean())
 
 
 def pg_loss(log_probs, advantages, keep_mask=None):
@@ -80,8 +89,8 @@ def pg_loss(log_probs, advantages, keep_mask=None):
     terms = advantages.detach() * log_probs
     if keep_mask is not None:
         n = keep_mask.sum().clamp(min=1)
-        return -(terms * keep_mask).sum() / n
-    return -terms.mean()
+        return finite_loss(-(terms * keep_mask).sum() / n)
+    return finite_loss(-terms.mean())
 
 
 def delight_diagnostics(log_probs, advantages,
@@ -120,10 +129,19 @@ def group_advantages(rewards, eps: float = 1e-6):
     on them."""
     import torch
     r = torch.as_tensor(rewards, dtype=torch.float32)
+    if not torch.isfinite(r).all():
+        raise ValueError("rewards must be finite")
+    # A NaN eps gives NaN advantages and a negative one flips their sign.
+    if not 0 <= eps < math.inf:
+        raise ValueError(f"eps must be finite and at least 0, got {eps}")
     std = r.std(dim=-1, unbiased=False, keepdim=True)
-    flat = std.squeeze(-1) <= eps
+    # Equal rewards above about 10 can miss eps: their float32 mean is rounded.
+    flat = (std.squeeze(-1) <= eps) | (r.amax(-1) == r.amin(-1))
     adv = (r - r.mean(dim=-1, keepdim=True)) / (std + eps)
     adv = torch.where(flat.unsqueeze(-1), torch.zeros_like(adv), adv)
+    # Finite rewards near the float32 limit overflow the mean.
+    if not torch.isfinite(adv).all():
+        raise ValueError("rewards are too large to normalize in float32")
     return adv, flat
 
 
@@ -200,6 +218,9 @@ def delight_trainer_cls():
         def __init__(self, *a, delight: DelightConfig = DelightConfig(),
                      **kw):
             super().__init__(*a, **kw)
+            # compute_loss returns a per-batch mean. Trainer reads this flag from the model's
+            # signature, and when it is true it does not divide by gradient_accumulation_steps.
+            self.model_accepts_loss_kwargs = False
             self.dg = delight
 
         def compute_loss(self, model, inputs, return_outputs=False,

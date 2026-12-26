@@ -37,7 +37,12 @@ def load_rows(corpus: Path) -> list[dict]:
     rows = []
     for f in files:
         with open(f) as fh:
-            rows.extend(json.loads(line) for line in fh if line.strip())
+            for n, line in enumerate(fh, 1):
+                if line.strip():
+                    try:
+                        rows.append(json.loads(line))
+                    except ValueError as e:  # its own "line 1" counts within this line
+                        raise ValueError(f"{f}: line {n} is not JSON: {e}") from e
     log(f"{len(rows)} rows from {corpus}")
     return rows
 

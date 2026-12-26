@@ -11,10 +11,10 @@ Composes the held-out legs a Gen-8 candidate must clear before it promotes:
 
 Each leg is a receipt file. A leg is **ok** when its coverage is complete
 (every expected id answered, nothing unknown), its floor is met, and - when a
-baseline receipt is given for that leg - the paired exact McNemar decision
-(``optbench_v5_confirm.confirm_decision``) does not show a significant loss.
-The gate promotes only when every leg is present and ok; every failing check
-is listed as a reason, nothing is silently waived.
+baseline receipt is given for that leg - it passes the paired exact McNemar
+decision (``optbench_v5_confirm.confirm_decision``). A requested comparison
+needs per-item outcomes from both arms; aggregate counts alone cannot supply
+pairs. The gate promotes only when every required leg is present and ok.
 
 Floors (overridable per leg): v5h has no floor of its own (promotion there is
 the paired comparison), canary >= 40/50 (the canary script's own rule),
@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -221,10 +222,30 @@ def _rows_for(items: Sequence[tuple[str, bool]]) -> list[dict[str, Any]]:
     return [{"task_id": rid, "solved": ok} for rid, ok in items]
 
 
+def _check_alpha(alpha: Any) -> float:
+    """A significance level: finite, in (0, 1). Anything else silently moves
+    the McNemar decision instead of refusing it."""
+    if (isinstance(alpha, bool) or not isinstance(alpha, (int, float))
+            or not math.isfinite(alpha) or not 0.0 < float(alpha) < 1.0):
+        raise ValueError(f"alpha must be a finite number in (0, 1), got {alpha!r}")
+    return float(alpha)
+
+
+def _check_min_knowledge(value: Any) -> float | None:
+    """The knowledge-suite floor is a fraction of the 24 items."""
+    if value is None:
+        return None
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value) or not 0.0 <= float(value) <= 1.0):
+        raise ValueError(f"min_knowledge must be None or a finite number in [0, 1], got {value!r}")
+    return float(value)
+
+
 def decide_leg(leg: str, cand: Mapping[str, Any], base: Mapping[str, Any] | None = None, *,
                min_pass: int | None = None, min_knowledge: float | None = None,
                alpha: float = DEFAULT_ALPHA) -> dict[str, Any]:
     """Coverage + floor + (optional) paired decision for one leg."""
+    alpha = _check_alpha(alpha)
     defaults = DEFAULT_FLOORS[leg]
     min_pass = defaults["min_pass"] if min_pass is None else min_pass
     if leg == LEG_APPLE:
@@ -256,20 +277,27 @@ def decide_leg(leg: str, cand: Mapping[str, Any], base: Mapping[str, Any] | None
         if not knowledge_ok:
             reasons.append(f"knowledge: {score:.3f} < {min_knowledge}")
     paired = None
-    if base is not None and cand["items"] and base["items"]:
-        paired = _confirm.confirm_decision(
-            _rows_for(cand["items"]), _rows_for(base["items"]), "task_id",
-            expect_n=len(cand["expected"]) if cand["coverage"]["ok"] else 0,
-            min_pass=min_pass or 0, alpha=alpha)
-        if not paired["ok"]:
-            reasons.extend(f"paired: {r}" for r in paired["reasons"])
-    ok = cov["ok"] and floor_ok and knowledge_ok and (paired is None or paired["ok"])
+    pairing_required = base is not None
+    if base is not None:
+        missing = [side for side, arm in (("candidate", cand), ("baseline", base)) if not arm["items"]]
+        if missing:
+            reasons.append("paired: per-item outcomes unavailable for " + " and ".join(missing))
+        else:
+            paired = _confirm.confirm_decision(
+                _rows_for(cand["items"]), _rows_for(base["items"]), "task_id",
+                expect_n=len(cand["expected"]) if cand["coverage"]["ok"] else 0,
+                min_pass=min_pass or 0, alpha=alpha)
+            if not paired["ok"]:
+                reasons.extend(f"paired: {r}" for r in paired["reasons"])
+    pairing_ok = not pairing_required or (paired is not None and paired["ok"])
+    ok = cov["ok"] and floor_ok and knowledge_ok and pairing_ok
     return {"leg": leg, "label": LEG_LABELS[leg], "passed": passed, "of": of,
             "pass_rate": round(passed / of, 4) if of else 0.0,
             "coverage_ok": cov["ok"], "floor": {"min_pass": min_pass, "ok": floor_ok},
             "knowledge": ({"score": cand["meta"].get("knowledge_score"), "min": min_knowledge,
                            "ok": knowledge_ok} if leg == LEG_APPLE else None),
-            "paired": paired, "ok": ok, "reasons": reasons, "meta": cand["meta"]}
+            "pairing_required": pairing_required, "paired": paired,
+            "ok": ok, "reasons": reasons, "meta": cand["meta"]}
 
 
 def build_gate(candidate: Mapping[str, Any], baseline: Mapping[str, Any] | None = None, *,
@@ -278,8 +306,22 @@ def build_gate(candidate: Mapping[str, Any], baseline: Mapping[str, Any] | None 
     """The full ``gen8-promotion-gate/1`` receipt from already-normalized legs.
 
     ``candidate`` / ``baseline`` map leg name -> ``load_leg`` output."""
-    baseline = baseline or {}
+    alpha = _check_alpha(alpha)
+    min_knowledge = _check_min_knowledge(min_knowledge)
+    require = list(require)
+    unknown = sorted({str(leg) for leg in require if leg not in LEGS})
+    if unknown:
+        raise ValueError(f"unknown legs in require: {unknown}; known: {', '.join(LEGS)}")
+    if not require:
+        raise ValueError("require is empty; the gate would promote with nothing "
+                         f"required (known legs: {', '.join(LEGS)})")
     floors = dict(floors or {})
+    for leg, floor in floors.items():
+        if leg not in LEGS:
+            raise ValueError(f"unknown leg in floors: {leg!r}; known: {', '.join(LEGS)}")
+        if isinstance(floor, bool) or not isinstance(floor, int) or floor < 0:
+            raise ValueError(f"floors[{leg}] must be a non-negative integer, got {floor!r}")
+    baseline = baseline or {}
     legs: dict[str, Any] = {}
     reasons: list[str] = []
     for leg in LEGS:
@@ -325,9 +367,11 @@ def render_markdown(report: Mapping[str, Any]) -> str:
                          f"{'n/a' if leg not in report['require'] else 'FAIL'} |")
             continue
         paired = d["paired"]
-        ptxt = "n/a" if paired is None else (
-            f"b={paired['b_cand_only']} c={paired['c_base_only']} p={paired['mcnemar_p']:.3g}"
-            + ("" if paired["ok"] else " (loss)"))
+        if paired is None:
+            ptxt = "unavailable" if d.get("pairing_required") else "n/a"
+        else:
+            ptxt = (f"b={paired['b_cand_only']} c={paired['c_base_only']} p={paired['mcnemar_p']:.3g}"
+                    + ("" if paired["ok"] else " (loss)"))
         know = d["knowledge"]
         ktxt = "n/a" if know is None else f"{_fmt(know['score'])} >= {_fmt(know['min'])}"
         verdict = "PASS" if d["ok"] else "FAIL"
@@ -362,7 +406,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--candidate", action="append", default=[], metavar="LEG=PATH",
                     help="candidate receipt for a leg (repeatable)")
     ap.add_argument("--baseline", action="append", default=[], metavar="LEG=PATH",
-                    help="baseline receipt for the paired McNemar decision (repeatable)")
+                    help="require a paired McNemar decision for this leg; both arms need per-item outcomes")
     ap.add_argument("--min-pass", action="append", default=[], metavar="LEG=N",
                     help="override a leg's pass floor")
     ap.add_argument("--min-knowledge", type=float, default=None,
@@ -380,10 +424,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         floors: dict[str, int] = {}
         for item in args.min_pass:
             leg, sep, n = item.partition("=")
-            if not sep or leg not in LEGS or not n.strip().lstrip("-").isdigit():
-                raise ValueError(f"--min-pass expects LEG=N, got {item!r}")
+            if not sep or leg not in LEGS or not n.strip().isdigit():
+                raise ValueError(f"--min-pass expects a non-negative integer LEG=N, got {item!r}")
             floors[leg] = int(n)
+        if args.min_knowledge is not None:
+            _check_min_knowledge(args.min_knowledge)
         require = [r for r in args.require.split(",") if r.strip()]
+        if not require:
+            raise ValueError('--require names no legs; pass leg names such as '
+                             f'--require "{",".join(LEGS)}"')
         unknown = [r for r in require if r not in LEGS]
         if unknown:
             raise ValueError(f"unknown legs in --require: {unknown}")

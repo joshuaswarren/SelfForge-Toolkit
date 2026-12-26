@@ -1,0 +1,35 @@
+name: RLVR rollout packing benchmark
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/rlvr_rollout_pack.py'
+      - 'scripts/bench_rlvr_rollout_pack.py'
+      - 'tests/test_rlvr_rollout_pack.py'
+      - '.github/workflows/rlvr-rollout-packing.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install CPU test dependencies
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu 'torch>=2.6'
+          python -m pip install pytest numpy
+      - name: Test rollout handoff parity
+        run: python -m pytest -q tests/test_rlvr_rollout_pack.py
+      - name: Compare scalar and vectorized handoffs
+        run: |
+          set -o pipefail
+          python -m scripts.bench_rlvr_rollout_pack | tee -a "$GITHUB_STEP_SUMMARY"

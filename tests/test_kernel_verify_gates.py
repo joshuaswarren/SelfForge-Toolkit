@@ -104,6 +104,28 @@ def test_cold_ring_rejects_warm_sizes():
         cold_copy_bandwidth(ring_bytes=4 << 20)
 
 
+def test_roofline_pct_refuses_a_broken_reference_bandwidth():
+    # the reuse path divided by ref_bw unguarded: 0 was a raw
+    # ZeroDivisionError, and a negative or non-finite value put a negative
+    # or NaN percentage into the gate report
+    bw = 4e9
+    for bad in (0, -bw, float("nan"), float("inf"), True, "4e9"):
+        with pytest.raises(ValueError):
+            roofline_pct(bw * 0.5, ref_bw=bad)
+
+
+def test_roofline_pct_refuses_a_broken_achieved_value():
+    for bad in (0, -1.0, float("nan"), float("inf"), False):
+        with pytest.raises(ValueError):
+            roofline_pct(bad, ref_bw=4e9)
+
+
+def test_roofline_pct_reuse_path_still_scales_exactly():
+    bw = 4e9
+    assert roofline_pct(bw * 0.5, ref_bw=bw) == 50.0
+    assert roofline_pct(bw * 1.25, ref_bw=bw) == 125.0
+
+
 def test_roofline_pct_bounds():
     bw = cold_copy_bandwidth(rounds=1)
     assert roofline_pct(bw * 0.5, ref_bw=bw) == pytest.approx(50.0, abs=0.1)
@@ -135,6 +157,18 @@ def test_verify_kernel_isolates_a_fault_that_needs_the_real_input(fault):
     """)
     assert rep["pass"] is False
     assert [(g["gate"], g["pass"]) for g in rep["gates"]] == [("bounds", False), ("parity", False)]
+
+
+def test_verify_kernel_fails_a_candidate_that_is_wrong_on_its_first_call_only():
+    """The first call is the warm-up. Its wrong answer used to be thrown away."""
+    rep = _run_gate_in_subprocess("""\
+        calls = []
+        def candidate(x):  # pragma: no cover - child body
+            calls.append(x)
+            return x.upper() if len(calls) > 1 else b"JUNK"
+        report = verify_kernel(candidate, b"boom", b"BOOM")
+    """)
+    assert rep["pass"] is False
 
 
 def test_verify_kernel_never_runs_the_candidate_in_the_grader():

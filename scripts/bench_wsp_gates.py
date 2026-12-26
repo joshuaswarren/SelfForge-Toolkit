@@ -129,6 +129,16 @@ def fires_on(token: int) -> wsp.DirectionSet:
     return wsp.DirectionSet(vec, vec.clone(), {"planted": f"token {token} + drift"})
 
 
+class KeyGuesser(torch.nn.Module):
+    """Answers key + 10, which is right for every key of the default needle
+    prompt. It never reads the context."""
+
+    head = torch.nn.Identity()
+
+    def forward_hidden(self, ids, n_loops=None):
+        return torch.nn.functional.one_hot(ids + 10, VOCAB).float()
+
+
 class Suite(list):
     """Checks with the expected value fixed before the gate runs."""
 
@@ -144,15 +154,42 @@ class Suite(list):
             self.expect(name, "accepted", "refused")
 
 
-def clean_verdict(closed_ctx: int) -> str:
-    """What a run with every gate passing earns at this slice length."""
-    return "pass" if closed_ctx >= wsp.CLOSED_SLICE_FLOOR else "pass-below-5k"
+def clean_verdict(closed_ctx: int, niah_ctx: int, unjudged_weights: bool = False) -> str:
+    """What a run with every gate passing earns at these context lengths. The
+    planted model is mostly zeros, so a LoRA edit of it has no outlier ratio."""
+    if closed_ctx < 5000:
+        return "pass-below-5k"
+    if niah_ctx < 4096:
+        return "pass-short-niah"
+    return "pass-unmeasured-weights" if unjudged_weights else "pass"
+
+
+def slice_recall(work: torch.nn.Module, _offset: float) -> dict:
+    """The score a dt sweep climbs in this benchmark: a short closed slice."""
+    probe = wsp.build_closed_slice(12, min_context=512, seed=23)
+    return {"recall": wsp.score_closed_slice(wsp.lt2_policy(work), probe)["solve_rate"]}
 
 
 def closing_edit(model: torch.nn.Module, strength: float = 1.0) -> tuple[wsp.DirectionSet, dict]:
     """Extract the closing direction and build the patch that removes it."""
     dirs = wsp.directions_from_tasks(model, wsp.build_closed_slice(4, min_context=512, seed=7))
     return dirs, wsp.build_lora_patch(model, dirs, scale=-strength / float(dirs.closing.norm()))
+
+
+def idle_edit(model: torch.nn.Module) -> tuple[wsp.DirectionSet, dict]:
+    """An edit a healthy model does not feel: it reads the drift channel, which
+    is empty there, and a channel nothing writes. Its placebos read channels in
+    use, so they do harm."""
+    vec = torch.zeros(D_MODEL)
+    vec[DRIFT] = vec[D_MODEL - 1] = 1.0
+    dirs = wsp.DirectionSet(vec, vec.clone(), {"planted": "drift + an idle channel"})
+    return dirs, wsp.build_lora_patch(model, dirs, scale=8.0)
+
+
+def dense_model() -> lt2.LoopedTransformerHybrid:
+    """A random LT2: no weight is zero, as in a trained model."""
+    torch.manual_seed(331)
+    return lt2.LoopedTransformerHybrid(64, 64, n_heads=2, n_loops=2, max_len=16).eval()
 
 
 def orthogonal_suite(closed_ctx: int, niah_ctx: int, n_tasks: int) -> Suite:
@@ -183,9 +220,14 @@ def orthogonal_suite(closed_ctx: int, niah_ctx: int, n_tasks: int) -> Suite:
     tasks = wsp.build_closed_slice(n_tasks, min_context=closed_ctx, seed=11)
     gates = {"slice_tasks": tasks, "niah_ctx": niah_ctx, "seeds": (0, 1, 2)}
     good = wsp.run_gates(model, directions=dirs, patch=patch, **gates)
-    out.expect("closing edit: verdict", good["verdict"], clean_verdict(closed_ctx))
+    out.expect("closing edit: verdict", good["verdict"],
+               clean_verdict(closed_ctx, niah_ctx, unjudged_weights=True))
+    outlier = good["gates"]["weight_outlier"]
     out.expect("closing edit: no weight on the sparse planted model has a ratio to judge",
-               [good["gates"]["weight_outlier"][k] for k in ("measured", "pass")], [0, True])
+               [outlier["measured"], outlier["unmeasured"], outlier["pass"]],
+               [0, [f"{name}.weight" for name in patch["targets"]], True])
+    out.expect("closing edit: it beats the model without it on the holdouts",
+               (good["gates"]["paired_seed_placebo"].get("mean_gain") or 0.0) > 0.0, True)
     out.expect("closing edit: closed slice",
                [good["gates"]["closed_slice_nonregression"][k] for k in ("base", "edit")],
                [odd_share(tasks), 1.0])
@@ -201,6 +243,20 @@ def orthogonal_suite(closed_ctx: int, niah_ctx: int, n_tasks: int) -> Suite:
                 "closed_slice_nonregression", "niah_recall_nonregression")],
                [False, True, True])
     out.expect("placebo as edit: verdict", idle["verdict"], "fail")
+    sweep = wsp.gdn_dt_sweep(model, slice_recall)
+    rider = wsp.run_gates(model, directions=fake, patch=fake_patch, dt_patch=sweep, **gates)
+    out.expect("placebo as edit, next to a dt patch that repairs the model: the edit earns nothing",
+               [rider["gates"]["closed_slice_nonregression"]["edit"],
+                rider["gates"]["paired_seed_placebo"].get("mean_delta"), rider["verdict"]],
+               [1.0, 0.0, "fail"])
+    healthy = planted_model(0.0)
+    idle_dirs, idle_patch = idle_edit(healthy)
+    paired = wsp.run_gates(healthy, directions=idle_dirs, patch=idle_patch,
+                           **gates)["gates"]["paired_seed_placebo"]
+    out.expect("edit that changes no answer, against placebos that break some: no gain, no pass",
+               [all(row["edit"] == row.get("base") > row["placebo"]
+                    for row in paired.get("per_seed", [{"edit": 0.0, "placebo": 0.0}])),
+                paired.get("mean_gain"), paired["pass"]], [True, 0.0, False])
     out.refuses("one seed is not a replication",
                 lambda: wsp.paired_seed_gate(lambda _: {"edit": 1.0, "placebo": 0.0}, seeds=(0,)))
     out.refuses("a repeated seed is not a replication",
@@ -238,6 +294,26 @@ def export_suite(closed_ctx: int, niah_ctx: int, n_tasks: int) -> Suite:
                 lambda: wsp.build_lora_patch(model, dirs, targets=["looped.block.attn.out_proj"]))
     out.refuses("a delta that overflows FP16",
                 lambda: wsp.build_lora_patch(model, dirs, scale=1e6))
+
+    def louder_config() -> dict:
+        _, patch = closing_edit(model)
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter = wsp.save_lora_patch(patch, Path(tmp) / "adapter")
+            config = json.loads((adapter / "adapter_config.json").read_text())
+            (adapter / "adapter_config.json").write_text(json.dumps({**config, "lora_alpha": 2}))
+            return wsp.load_lora_patch(adapter)
+
+    out.refuses("a saved adapter whose config doubles its scale", louder_config)
+    dense = dense_model()
+    spike = torch.zeros(64)
+    spike[0] = 1.0
+    small = wsp.build_lora_patch(dense, wsp.DirectionSet(spike, spike.clone(), {}), scale=0.01,
+                                 targets=wsp.DEFAULT_TARGETS[:1])
+    out.expect("a float32 weight holds a 1% edit of one column",
+               wsp.apply_lora_patch(copy.deepcopy(dense), small), list(wsp.DEFAULT_TARGETS[:1]))
+    for dtype in (torch.bfloat16, torch.float16):
+        out.refuses(f"a {dtype} weight, which rounds part of that edit away",
+                    lambda d=dtype: wsp.apply_lora_patch(copy.deepcopy(dense).to(d), small))
     return out
 
 
@@ -287,6 +363,20 @@ def closed_suite(closed_ctx: int, niah_ctx: int, n_tasks: int) -> Suite:
                [trade["edit"] >= trade["base"], trade["regressed_strata"], trade["pass"]],
                [True, [1], False])
 
+    nearest = [task for task in tasks if task["stratum"] == wsp.CLOSED_SLICE_STRATA - 1]
+    relabelled = [{**nearest[0], "stratum": k} for k in range(wsp.CLOSED_SLICE_STRATA)]
+    one_depth = wsp.score_closed_slice(reader, relabelled)
+    out.expect("one depth under four labels fills one stratum",
+               [stratum["n"] for stratum in one_depth["strata"]], [0, 0, 0, 4])
+    late = [*tasks[0]["tokens"]]
+    late[late.index(tasks[0]["answer"])] = 3
+    late[-3:-1] = wsp.CLOSED_SLICE_MARKER, tasks[0]["answer"]
+    out.refuses("a contract right before the question", lambda: wsp.score_closed_slice(
+        reader, [{**tasks[0], "tokens": late}]))
+    other = wsp.build_closed_slice(n_tasks, min_context=closed_ctx, seed=18)
+    out.refuses("base and edit scored on different slices", lambda: wsp.closed_slice_gate(
+        full, wsp.score_closed_slice(reader, other)))
+
     bad = fires_on(wsp.CLOSED_SLICE_MARKER)
     report = wsp.run_gates(healthy, directions=bad, slice_tasks=tasks, niah_ctx=niah_ctx,
                            patch=wsp.build_lora_patch(healthy, bad))
@@ -319,12 +409,15 @@ def niah_suite(closed_ctx: int, niah_ctx: int, n_tasks: int) -> Suite:
                wsp.score_niah_recall(healthy, ctx_len=niah_ctx, n_loops=1)["hits"], 0)
 
     tasks = wsp.build_closed_slice(wsp.CLOSED_SLICE_STRATA, min_context=512, seed=19)
-    bad = fires_on(210)
+    asked = lrg.build_multi_needle_ntk4k_fixture(
+        rng=random.Random(10815), ctx_len=niah_ctx, shuffle_values=True)
+    even, odd = ([n for n in asked.needles if n.value_id % 2 == parity] for parity in (0, 1))
+    bad = fires_on(even[0].key_id)  # the suppression only reaches even values
     gate = wsp.run_gates(healthy, directions=bad, slice_tasks=tasks, niah_ctx=niah_ctx,
                          patch=wsp.build_lora_patch(healthy, bad))["gates"]
     out.expect("edit that breaks one key",
                [gate["niah_recall_nonregression"][k] for k in ("edit", "lost_keys", "pass")],
-               [0.75, ["k0"], False])
+               [0.75, [even[0].label], False])
     out.expect("edit that breaks one key: slice untouched",
                gate["closed_slice_nonregression"]["pass"], True)
     dirs, overshoot = closing_edit(drifted, strength=2.0)
@@ -332,7 +425,10 @@ def niah_suite(closed_ctx: int, niah_ctx: int, n_tasks: int) -> Suite:
                          niah_ctx=niah_ctx)["gates"]["niah_recall_nonregression"]
     out.expect("edit that trades two keys for two others at equal recall",
                [gate[k] for k in ("base", "edit", "lost_keys", "pass")],
-               [0.5, 0.5, ["k1", "k3"], False])
+               [0.5, 0.5, [n.label for n in odd], False])
+    out.expect("a model that guesses each value from its key recalls nothing",
+               [wsp.score_niah_recall(KeyGuesser(), ctx_len=niah_ctx, seed=s)["hits"]
+                for s in (10815, *seeds)], [0] * 5)
     return out
 
 
@@ -367,17 +463,16 @@ def monotonic_suite(closed_ctx: int, niah_ctx: int, n_tasks: int) -> Suite:
             out.refuses(f"{bad} at point {at}", lambda r=recall: wsp.judge_dt_curve(
                 [{"offset": o, "recall": v} for o, v in zip(offsets, r)]))
 
-    probe = wsp.build_closed_slice(12, min_context=512, seed=23)
-
-    def recall(work, _offset):
-        return {"recall": wsp.score_closed_slice(wsp.lt2_policy(work), probe)["solve_rate"]}
+    peak_at_bound = [{"offset": o, "recall": r} for o, r in zip(offsets, CURVES[3][1])]
+    out.refuses("a shuffled curve that hides a peak at the bound", lambda: wsp.judge_dt_curve(
+        [peak_at_bound[i] for i in (0, 1, 4, 3, 2)]))
 
     sweeps = {}
     for name, dt, chosen, passes in (("optimum inside the range", 0.125, 1, True),
                                      ("optimum at the lower bound", 0.25, 0, False),
                                      ("optimum at the upper bound", -0.25, 4, False),
                                      ("optimum out of range", 1.0, 2, True)):
-        sweeps[name] = wsp.gdn_dt_sweep(planted_model(dt), recall)
+        sweeps[name] = wsp.gdn_dt_sweep(planted_model(dt), slice_recall)
         out.expect(f"model sweep, {name}",
                    [sweeps[name]["chosen_index"], sweeps[name]["monotonic_gate"]["pass"]],
                    [chosen, passes])
@@ -388,18 +483,18 @@ def monotonic_suite(closed_ctx: int, niah_ctx: int, n_tasks: int) -> Suite:
     out.expect("dt patch alone: verdict and scores",
                [report["verdict"], report["gates"]["closed_slice_nonregression"]["edit"],
                 report["gates"]["niah_recall_nonregression"]["edit"]],
-               [clean_verdict(closed_ctx), 1.0, 1.0])
+               [clean_verdict(closed_ctx, niah_ctx), 1.0, 1.0])
     blind = planted_model()
     lo, span = closed_ctx // 64, closed_ctx // 8 - closed_ctx // 64
     with torch.no_grad():  # no position code, so nothing in the farthest stratum can be read
         blind.pos.weight[lo:lo + span // wsp.CLOSED_SLICE_STRATA] = 0.0
-    report = wsp.run_gates(blind, dt_patch=wsp.gdn_dt_sweep(blind, recall),
+    report = wsp.run_gates(blind, dt_patch=wsp.gdn_dt_sweep(blind, slice_recall),
                            slice_tasks=tasks, niah_ctx=niah_ctx)
+    clean = clean_verdict(closed_ctx, niah_ctx)
     out.expect("dt patch that repairs every depth but one that neither model reads",
                [report["verdict"],
                 report["gates"]["closed_slice_nonregression"]["unmeasured_strata"]],
-               ["pass-unmeasured-depth" if closed_ctx >= wsp.CLOSED_SLICE_FLOOR
-                else "pass-below-5k", [0]])
+               ["pass-unmeasured-depth" if clean == "pass" else clean, [0]])
     out.refuses("a sweep that chose no edit", lambda: wsp.run_gates(
         planted_model(1.0), dt_patch=sweeps["optimum out of range"], slice_tasks=tasks))
     out.refuses("a dt patch from another model", lambda: wsp.run_gates(
@@ -407,7 +502,7 @@ def monotonic_suite(closed_ctx: int, niah_ctx: int, n_tasks: int) -> Suite:
     out.refuses("a dt patch that ignores its own curve", lambda: wsp.run_gates(
         model, dt_patch={**inside, "per_param_offsets": {"looped.block.dt_bias": 0.2}},
         slice_tasks=tasks))
-    lower = wsp.gdn_dt_sweep(planted_model(0.25), recall)
+    lower = wsp.gdn_dt_sweep(planted_model(0.25), slice_recall)
     lower["monotonic_gate"] = {"pass": True}
     out.expect("a forged pass is judged again from the curve", wsp.run_gates(
         planted_model(0.25), dt_patch=lower, slice_tasks=tasks[:wsp.CLOSED_SLICE_STRATA],
@@ -423,8 +518,10 @@ def outlier_suite(closed_ctx: int, niah_ctx: int, n_tasks: int) -> Suite:
                wsp.weight_outlier_ratio(torch.tensor([1.0, -1.0, 2.0, -8.0])), 8.0)
     out.expect("a tensor that is mostly zero has no ratio",
                wsp.weight_outlier_ratio(torch.tensor([0.0, 0.0, 0.0, 5.0])), None)
-    torch.manual_seed(331)
-    model = lt2.LoopedTransformerHybrid(64, 64, n_heads=2, n_loops=2, max_len=16).eval()
+    for bad in (math.nan, math.inf):
+        out.refuses(f"a tensor with a {bad} in it",
+                    lambda b=bad: wsp.weight_outlier_ratio(torch.tensor([1.0, 1.0, 2.0, b])))
+    model = dense_model()
     target = wsp.DEFAULT_TARGETS[0]
     name = f"{target}.weight"
     weight = dict(model.named_parameters())[name].detach()
@@ -436,7 +533,7 @@ def outlier_suite(closed_ctx: int, niah_ctx: int, n_tasks: int) -> Suite:
         wsp.apply_lora_patch(edited, wsp.build_lora_patch(model, dirs, scale=scale,
                                                           targets=[target]))
         gate = wsp.weight_outlier_gate(model, edited, [name])
-        growth = gate["per_tensor"][name]["edit"] / gate["per_tensor"][name]["base"]
+        growth = gate["per_tensor"][name]["growth"]
         # the scaled column is 1/64 of the tensor, so the median barely moves
         out.expect(f"largest column scaled by {1 + scale}: growth and verdict",
                    [0.95 * (1 + scale) < growth <= 1.001 * (1 + scale), gate["pass"]],
@@ -459,6 +556,7 @@ def _sabotages() -> dict[str, tuple[str, object, str, Callable]]:
     build_slice, recall_gate = wsp.build_closed_slice, lrg.recall_regression_gate
     monotonic, save = wsp.monotonic_effort_gate, wsp.save_lora_patch
     closed_gate, outlier_gate = wsp.closed_slice_gate, wsp.weight_outlier_gate
+    paired_gate, load, apply = wsp.paired_seed_gate, wsp.load_lora_patch, wsp.apply_lora_patch
 
     def total_only(base, edit):
         return {**closed_gate(base, edit), "regressed_strata": [],
@@ -466,6 +564,21 @@ def _sabotages() -> dict[str, tuple[str, object, str, Callable]]:
 
     def no_limit(base, edited, tensors, **_):
         return outlier_gate(base, edited, tensors, limit=math.inf)
+
+    def unjudged_hidden(base, edited, tensors, **kwargs):
+        return {**outlier_gate(base, edited, tensors, **kwargs), "unmeasured": []}
+
+    def placebo_only(effect_fn, seeds=(0, 1)):
+        return paired_gate(lambda seed: {key: value for key, value in effect_fn(seed).items()
+                                         if key != "base"}, seeds=seeds)
+
+    def config_unread(adapter_dir):
+        with mock.patch.object(wsp, "_check_adapter_config", lambda *_: None):
+            return load(adapter_dir)
+
+    def merge_unchecked(model, patch):
+        with mock.patch.object(wsp, "MERGE_TOLERANCE", math.inf):
+            return apply(model, patch)
 
     def no_question(*args, **kwargs):
         return [{**task, "tokens": [*task["tokens"][:-1], 3]}
@@ -477,6 +590,11 @@ def _sabotages() -> dict[str, tuple[str, object, str, Callable]]:
         return lrg.score_needle_hits(fixture, {
             n.label: policy(fixture.tokens[:q])
             for n, q in zip(fixture.needles, fixture.query_positions)}, seed=seed)
+
+    def values_follow_keys(model, *, ctx_len=4096, n_loops=None, seed=10815):
+        fixture = lrg.build_multi_needle_ntk4k_fixture(rng=random.Random(seed), ctx_len=ctx_len)
+        return lrg.probe_lt2_model(
+            lambda ids: model.head(model.forward_hidden(ids, n_loops=n_loops)), fixture, seed=seed)
 
     def rate_only(base, edit, **_):
         report = recall_gate(base, edit)
@@ -512,9 +630,19 @@ def _sabotages() -> dict[str, tuple[str, object, str, Callable]]:
         "closed slice without a question": ("closed_5k", wsp, "build_closed_slice", no_question),
         "closed gate on the total alone": ("closed_5k", wsp, "closed_slice_gate", total_only),
         "blind depth not reported": ("closed_5k", wsp, "closed_slice_gate", blind_depth_hidden),
+        "depth read from the label": ("closed_5k", wsp, "contract_stratum",
+                                      lambda task: task["stratum"]),
         "outlier gate without a limit": ("outlier", wsp, "weight_outlier_gate", no_limit),
+        "unjudged weights not reported": ("orthogonal", wsp, "weight_outlier_gate",
+                                          unjudged_hidden),
+        "paired gate that ignores the unedited model": ("orthogonal", wsp, "paired_seed_gate",
+                                                        placebo_only),
+        "adapter config not read": ("export", wsp, "load_lora_patch", config_unread),
+        "merge into any precision": ("export", wsp, "apply_lora_patch", merge_unchecked),
         "NIAH prompt without its key": ("niah", wsp, "score_niah_recall", key_cut_off),
         "NIAH gate on the rate alone": ("niah", lrg, "recall_regression_gate", rate_only),
+        "NIAH values that follow their keys": ("niah", wsp, "score_niah_recall",
+                                               values_follow_keys),
         "only the upper bound checked": ("monotonic", wsp, "monotonic_effort_gate",
                                          upper_bound_only),
         "only the rising side checked": ("monotonic", wsp, "monotonic_effort_gate",

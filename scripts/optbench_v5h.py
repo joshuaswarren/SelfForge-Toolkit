@@ -435,24 +435,26 @@ def main(argv=None) -> int:
     ap.add_argument("--tier", choices=v5.TIERS)
     args = ap.parse_args(argv)
 
-    tasks = load_tasks_v5h(tier=args.tier)
     if args.verify_manifest:
+        tasks = load_tasks_v5h()
         print(json.dumps({
             "version": HELDOUT_VERSION,
             "split": HELDOUT_SPLIT,
             "tasks": len(tasks),
             "families": len(H_FAMILY_SPECS),
             "heldout_manifest_sha256": HELDOUT_MANIFEST_SHA256,
-            "disjointness": validate_heldout_disjointness(),
+            "disjointness": validate_heldout_disjointness(tasks),
         }, indent=2))
         return 0
+    tasks = load_tasks_v5h(tier=args.tier)
     if args.list:
         for t in tasks:
             print(f"{t.task_id}  {t.tier:22s}  {t.family:26s}  v{t.variant} ({t.regime})")
         return 0
     if args.smoke_parity:
+        families = sorted({t.family for t in tasks})
         fails = []
-        for family in sorted(H_FAMILY_SPECS):
+        for family in families:
             t = next(t for t in tasks if t.family == family)
             smoke = H_FAMILY_SPECS[family]["smoke_shapes"]
             verdict = v5.verify_v5_pair(t.bench_impl, t, device="cpu",
@@ -462,7 +464,7 @@ def main(argv=None) -> int:
                   f"err={verdict.get('max_abs_err', 0.0):.2e}")
             if status != "PASS":
                 fails.append((family, verdict.get("reason")))
-        print(f"smoke parity: {len(H_FAMILY_SPECS) - len(fails)}/{len(H_FAMILY_SPECS)} families")
+        print(f"smoke parity: {len(families) - len(fails)}/{len(families)} families")
         return 0 if not fails else 1
     ap.print_help()
     return 0

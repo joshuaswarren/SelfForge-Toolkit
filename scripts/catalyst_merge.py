@@ -259,7 +259,11 @@ def catalyst_targets(names: Iterable[str], adapter: Mapping[str, torch.Tensor],
     if unsupported or config.get("bias", "none") != "none":
         raise Refused(f"adapter uses {unsupported or ['bias']}, which this merge does not apply")
     known, found = set(names), {}
-    pairs = soup._lora_pairs(adapter)
+    try:
+        pairs = soup._lora_pairs(adapter)
+    except ValueError as exc:
+        # _lora_pairs refuses strays and orphans first; keep the caller-visible Refused
+        raise Refused(f"adapter has tensors that are not LoRA pairs: {exc}") from None
     stray = set(adapter) - {k for _, a, b in pairs for k in (a, b)}
     if stray:
         raise Refused(f"adapter has {len(stray)} tensors that are not LoRA pairs, first {min(stray)}")

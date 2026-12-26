@@ -177,6 +177,34 @@ def test_budget_without_params_logs_nulls(tmp_path):
 
 # --- determinism ------------------------------------------------------------
 
+def test_valid_frac_at_or_above_one_is_refused(tmp_path):
+    # 1.5 used to write an empty train.jsonl and exit 0; nan crashed int().
+    src = _write_corpus(tmp_path, [_row("a"), _row("b")])
+    for frac in ("1.0", "1.5", "-0.5", "nan"):
+        sys.argv = ["prepare_corpus.py", "--corpus", str(src),
+                    "--out", str(tmp_path / "out_bad"),
+                    "--valid-frac", frac]
+        try:
+            pc.main()
+        except SystemExit as e:
+            assert e.code == 2, (frac, e.code)
+        else:
+            raise AssertionError(f"--valid-frac {frac} was not refused")
+
+
+def test_valid_slice_never_empties_train(tmp_path):
+    # A one-record corpus used to put its only row in valid and emit an
+    # empty train.jsonl.
+    src = _write_corpus(tmp_path, [_row("only")])
+    sys.argv = ["prepare_corpus.py", "--corpus", str(src),
+                "--out", str(tmp_path / "out_one"), "--valid-frac", "0.5"]
+    assert pc.main() == 0
+    train = (tmp_path / "out_one" / "train.jsonl").read_text().splitlines()
+    valid = (tmp_path / "out_one" / "mlx" / "valid.jsonl"
+             ).read_text().splitlines()
+    assert len(train) == 1 and len(valid) == 0
+
+
 def test_full_pipeline_is_deterministic(tmp_path):
     rows = [_row(f"answer {i}") for i in range(6)] + [_row("answer 0")]
     ev = tmp_path / "heldout"

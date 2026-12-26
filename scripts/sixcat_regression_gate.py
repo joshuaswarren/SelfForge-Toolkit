@@ -58,7 +58,15 @@ LOOP_FAILURES_MAX_DELTA = 0
 def _num(v: Any) -> float | None:
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
-    return float(v)
+    try:
+        f = float(v)
+    except OverflowError:
+        # a JSON integer too large for a float is not a measurement
+        return None
+    # nan > x and inf > x are both False: a non-finite metric compared
+    # against a threshold would silently pass the gate, so it reads as
+    # missing data (a named violation) instead
+    return f if math.isfinite(f) else None
 
 
 def _int(v: Any) -> int | None:

@@ -38,16 +38,19 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import math
 import os
 import re
 import sys
 import time
 import urllib.request
 from collections.abc import Iterable, Mapping, Sequence
+from itertools import combinations
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from eval_artifacts import atomic_texts, require_distinct_paths  # noqa: E402
 import optbench_apple as v5  # noqa: E402
 import optbench_apple_diagnostics as diag  # noqa: E402
 import optbench_apple_hf as hf_export  # noqa: E402
@@ -97,11 +100,20 @@ def task_from_public_row(row: Mapping[str, Any]) -> v5.TaskApple:
 def _normalized_public_row(row: Mapping[str, Any]) -> dict[str, Any]:
     """Canonical dict shape matching ``TaskV5.to_public_row()`` output."""
     out = dict(row)
-    out["input_meta"] = (
-        json.loads(out["input_meta"])
-        if isinstance(out.get("input_meta"), str)
-        else dict(out.get("input_meta") or {})
-    )
+    meta = out.get("input_meta")
+    if isinstance(meta, str):
+        try:
+            meta = json.loads(meta)     # parquet stores it as a JSON string
+        except ValueError:
+            pass                        # validate_task_row reports the non-object
+    elif isinstance(meta, Mapping):
+        meta = dict(meta)
+    elif meta is None:
+        meta = {}
+    # any other value (a number, a list, unparsable JSON) passes through
+    # untouched so validate_task_row reports the non-object instead of
+    # crashing here
+    out["input_meta"] = meta
     return out
 
 
@@ -159,13 +171,23 @@ def _iter_source_rows(path: Path) -> Iterable[Mapping[str, Any]]:
             return
         raise ValueError(f"{path}: no public_benchmark.jsonl or {PARQUET_GLOB}")
     if path.suffix == ".jsonl":
-        with path.open(encoding="utf-8") as f:
-            for n, line in enumerate(f, 1):
-                if line.strip():
-                    try:
-                        yield json.loads(line)
-                    except ValueError as exc:
-                        raise ValueError(f"{path}:{n}: {exc}") from exc
+        # Decode one physical line at a time so a bad byte cannot be reported
+        # against an unrelated line read into the text stream's buffer.
+        with path.open("rb") as f:
+            for n, raw in enumerate(f, 1):
+                try:
+                    line = raw.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise ValueError(f"{path}:{n}: invalid UTF-8: {exc.reason}") from exc
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except (ValueError, RecursionError) as exc:
+                    raise ValueError(f"{path}:{n}: not valid JSON: {exc}") from exc
+                if not isinstance(row, dict):
+                    raise ValueError(f"{path}:{n}: expected a JSON object")
+                yield row
         return
     if path.suffix == ".parquet":
         try:
@@ -201,6 +223,10 @@ def load_public_tasks(source: str | Path) -> list[v5.TaskApple]:
 # Endpoint + candidate extraction
 # ---------------------------------------------------------------------------
 
+class ChatReplyError(ValueError):
+    """The provider did not return a usable completion envelope."""
+
+
 def chat_with_usage(
     endpoint: str, model: str, messages: list[dict[str, str]],
     max_tokens: int = 8192,
@@ -223,23 +249,24 @@ def chat_with_usage(
     )
     t0 = time.monotonic()
     with urllib.request.urlopen(req, timeout=1800) as r:
-        payload = json.loads(r.read())
+        try:
+            payload = json.loads(r.read())
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise ChatReplyError("chat reply is not valid JSON") from None
     gen_s = time.monotonic() - t0
-    msg = payload["choices"][0]["message"]
-    content = msg.get("content") or ""
-    reasoning = msg.get("reasoning_content") or ""
-    text = content or reasoning
+    try:
+        text, reasoning = ta.completion_text(payload)
+    except ValueError as exc:
+        raise ChatReplyError(str(exc)) from None
     prompt_text = "\n".join(str(m.get("content") or "") for m in messages)
     sample = ta.extract_usage_tokens(
         payload, text=text, prompt_text=prompt_text, reasoning_text=reasoning)
     return text, sample, gen_s
 
 
-def extract_candidate_source(body: str) -> str:
-    """Pull the candidate's forward() source out of a model reply."""
-    m = re.findall(r"```(?:python)?\s*(.*?)```", body, re.S)
-    src = (m[-1] if m else
-           body[body.index("def forward"):] if "def forward" in body else body)
+def _trim_to_definitions(src: str) -> str:
+    """Strip chat artifacts, imports and trailing prose from a source slice;
+    "" when nothing parseable is left."""
     src = re.sub(r"<\|[^|]*\|>", "", src)
     keep = [ln for ln in src.splitlines()
             if not ln.lstrip().startswith(("import ", "from "))]
@@ -257,6 +284,26 @@ def extract_candidate_source(body: str) -> str:
     if ends:
         keep = keep[: max(ends)]
     return "\n".join(keep)
+
+
+def extract_candidate_source(body: str) -> str:
+    """Pull the candidate's forward() source out of a model reply."""
+    m = re.findall(r"```(?:python)?\s*(.*?)```", body, re.S)
+    if m:
+        return _trim_to_definitions(m[-1])
+    if "def forward" not in body:
+        return _trim_to_definitions(body)
+    # Unfenced reply: the prompt restates the signature, so prose can
+    # mention `def forward` well before the code. Slice from every
+    # occurrence and keep the first that parses instead of dying on the
+    # first mention (which turned such replies into an empty submission).
+    idx = body.find("def forward")
+    while idx != -1:
+        src = _trim_to_definitions(body[idx:])
+        if src:
+            return src
+        idx = body.find("def forward", idx + 1)
+    return ""
 
 
 def feedback_msg_v5(verdict: Mapping[str, Any], *,
@@ -325,6 +372,19 @@ def run_task_eval(
             # MPS tensor state) — that is a failed task, not a dead run.
             verdict = {"verdict": "fail",
                        "reason": f"verify error: {type(exc).__name__}: {exc}"}
+        speedup = verdict.get("speedup")
+        if verdict.get("verdict") == "pass" and speedup is not None:
+            # nan/inf slip the `< min_speedup` comparison (nan < x is False)
+            # and a non-number raises TypeError here — a "pass" carrying an
+            # unmeasurable speedup is a fail, not a solve.
+            if (isinstance(speedup, bool)
+                    or not isinstance(speedup, (int, float))
+                    or not math.isfinite(speedup)):
+                verdict["verdict"] = "fail"
+                verdict["reason"] = f"non-finite speedup {speedup!r} on a pass verdict"
+            elif speedup < task.min_speedup:
+                verdict["verdict"] = "fail"
+                verdict["reason"] = f"speedup {speedup:.3f}x < required {task.min_speedup}x"
         if include_trace:
             trace_turns.append({
                 "turn": turn + 1,
@@ -340,19 +400,6 @@ def run_task_eval(
                 {"role": "user", "content": feedback_msg_v5(verdict)},
             ]
     wall_s = time.monotonic() - t0
-    speedup = verdict.get("speedup")
-    # A parity pass below the floor is not solved — emit verdict='fail' so
-    # solved and verdict never disagree on the receipt row (the trace
-    # harvester raises on conflicting rows).
-    if (verdict.get("verdict") == "pass" and speedup is not None
-            and speedup < task.min_speedup):
-        verdict["verdict"] = "fail"
-        verdict["reason"] = (verdict.get("reason")
-                             or f"speedup {speedup:.3f}x < required "
-                             f"{task.min_speedup}x")
-        if trace_turns:
-            trace_turns[-1]["verdict"] = "fail"
-            trace_turns[-1]["reason"] = verdict["reason"]
     solved = verdict.get("verdict") == "pass"
     row: dict[str, Any] = {
         "dataset": DATASET_ID,
@@ -365,7 +412,7 @@ def run_task_eval(
         "verdict": verdict.get("verdict"),
         "solved": solved,
         "reason": verdict.get("reason"),
-        "speedup": speedup,
+        "speedup": verdict.get("speedup"),
         "max_abs_err": verdict.get("max_abs_err"),
         "cand_median_s": verdict.get("cand_median_s"),
         "ref_median_s": verdict.get("ref_median_s"),
@@ -411,7 +458,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--endpoint", required=True)
     ap.add_argument("--model", required=True)
     ap.add_argument("--out", type=Path, required=True,
-                    help="JSONL receipt rows; <out>.summary.json gets the run summary")
+                    help="JSONL receipt rows; .summary.json replaces the suffix for the run summary")
     ap.add_argument("--tasks", type=int, default=0,
                     help="cap the number of tasks (0 = all 93)")
     ap.add_argument("--tier", choices=v5.TIERS)
@@ -441,6 +488,41 @@ def main(argv: Sequence[str] | None = None) -> int:
                     help="Bearer token for authenticated endpoints "
                     "(or set OPTBENCH_API_KEY)")
     args = ap.parse_args(argv)
+    # Refuse counts that would silently change the requested task set or turn budget.
+    if args.tasks < 0:
+        ap.error("--tasks must be nonnegative")
+    if args.turns < 1:
+        ap.error("--turns must be at least 1")
+    if args.completion_cap < 0:
+        ap.error("--completion-cap must be nonnegative")
+
+    summary_path = args.out.with_suffix(".summary.json")
+    destinations = [args.out, summary_path]
+    if args.trace_out:
+        destinations.append(args.trace_out)
+    for a, b in combinations(destinations, 2):
+        same = a.resolve() == b.resolve()
+        if not same:
+            try:
+                same = a.samefile(b)
+            except FileNotFoundError:
+                pass
+        if same:
+            ap.error(f"receipt, summary, and trace outputs must be distinct: {a} and {b}")
+
+    summary_path = args.out.with_suffix(".summary.json")
+    paths = {"--out": args.out, "summary": summary_path}
+    if args.trace_out:
+        paths["--trace-out"] = args.trace_out
+    if args.audit:
+        paths["--audit"] = args.audit
+    source = Path(args.source)
+    if source.is_file():
+        paths["--source"] = source
+    try:
+        require_distinct_paths(paths)
+    except ValueError as exc:
+        ap.error(str(exc))
 
     tasks = load_public_tasks(args.source)
     if args.tier:
@@ -450,6 +532,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         tasks = [t for t in tasks if t.family in keep]
     if args.tasks:
         tasks = tasks[: args.tasks]
+    if not tasks:
+        ap.error("no Apple tasks selected")
     audit = None
     if args.audit:
         try:  # fail before any tokens are spent
@@ -459,8 +543,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             ap.error(str(e))
 
     def chat_fn(messages, max_tokens):
-        return chat_with_usage(args.endpoint, args.model, messages,
-                               max_tokens, api_key=args.api_key)
+        try:
+            return chat_with_usage(args.endpoint, args.model, messages,
+                                   max_tokens, api_key=args.api_key)
+        except ChatReplyError as exc:
+            # A malformed provider reply is not a failed solve and must not be scored.
+            ap.error(str(exc))
 
     def verify_fn(src, task):
         return v5.verify_apple_pair(
@@ -478,50 +566,41 @@ def main(argv: Sequence[str] | None = None) -> int:
           f"completion_cap={args.completion_cap})", flush=True)
 
     rows: list[dict[str, Any]] = []
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    trace_fh = None
-    if args.trace_out:
-        args.trace_out.parent.mkdir(parents=True, exist_ok=True)
-        trace_fh = args.trace_out.open("w")
-    try:
-        with args.out.open("w") as out:
-            for i, task in enumerate(tasks):
-                row = run_task_eval(
-                    task, chat_fn, verify_fn,
-                    turns=args.turns, max_tokens=base,
-                    completion_cap=cap,
-                    include_trace=bool(trace_fh))
-                rows.append({k: v for k, v in row.items() if k != "trace"})
-                out.write(json.dumps(rows[-1]) + "\n")
-                if trace_fh:
-                    trace_fh.write(json.dumps(row) + "\n")
-                    trace_fh.flush()
-                out.flush()
-                solved = sum(1 for r in rows if r["solved"])
-                print(f"[{i + 1}/{len(tasks)}] {task.task_id} "
-                      f"{row['verdict']} solved={solved} "
-                      f"tok={row['total_tokens']} "
-                      f"wall_s={row['wall_s']}", flush=True)
-    finally:
-        if trace_fh:
-            trace_fh.close()
+    outputs = [args.out, args.trace_out, summary_path] if args.trace_out else [args.out, summary_path]
+    with atomic_texts(*outputs) as streams:
+        out, summary_out = streams[0], streams[-1]
+        trace_fh = streams[1] if args.trace_out else None
+        for i, task in enumerate(tasks):
+            row = run_task_eval(
+                task, chat_fn, verify_fn,
+                turns=args.turns, max_tokens=base,
+                completion_cap=cap,
+                include_trace=bool(trace_fh))
+            rows.append({k: v for k, v in row.items() if k != "trace"})
+            out.write(json.dumps(rows[-1]) + "\n")
+            if trace_fh:
+                trace_fh.write(json.dumps(row) + "\n")
+            solved = sum(1 for r in rows if r["solved"])
+            print(f"[{i + 1}/{len(tasks)}] {task.task_id} "
+                  f"{row['verdict']} solved={solved} "
+                  f"tok={row['total_tokens']} "
+                  f"wall_s={row['wall_s']}", flush=True)
 
-    summary = v5.summarize_apple_run(rows)
-    summary.update({
-        "eval_schema": SCHEMA,
-        "dataset": DATASET_ID,
-        "license": LICENSE_ID,
-        "endpoint": args.endpoint,
-        "model": args.model,
-        "device": args.device,
-        "turns": args.turns,
-        "max_tokens": budget,
-        "completion_cap": cap,
-        "timing_iters": args.timing_iters,
-        "diagnostics": diag.diagnose(rows, audit),
-    })
-    args.out.with_suffix(".summary.json").write_text(
-        json.dumps(summary, indent=2) + "\n")
+        summary = v5.summarize_apple_run(rows)
+        summary.update({
+            "eval_schema": SCHEMA,
+            "dataset": DATASET_ID,
+            "license": LICENSE_ID,
+            "endpoint": args.endpoint,
+            "model": args.model,
+            "device": args.device,
+            "turns": args.turns,
+            "max_tokens": budget,
+            "completion_cap": cap,
+            "timing_iters": args.timing_iters,
+            "diagnostics": diag.diagnose(rows, audit),
+        })
+        summary_out.write(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary, indent=2))
     return 0
 

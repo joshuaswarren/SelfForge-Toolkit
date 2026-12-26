@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import re
 import sys
 from bisect import bisect_right
 from collections import defaultdict
@@ -29,6 +31,11 @@ from gated_erl import paired_bootstrap_gate  # noqa: E402
 from gen7_qwen4 import EFFORTS, MODES  # noqa: E402
 
 SCHEMA = "gen7-checkpoint-select/1"
+# Solve-rate points or token ratios this close are equal. One attempt moves a setting's rate by
+# 100 / (tasks * attempts) points; sums of thirds differ by about 1e-14 with the tasks they fall on.
+LEVEL = 1e-9
+# The training step in a checkpoint's name: step-90, checkpoint-90, global_step90, ckpt_90, iter90.
+STEP = re.compile(r"(?:step|checkpoint|ckpt|iter|iteration)[-_ =]?(\d+)", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -61,7 +68,10 @@ def load_attempts(lines) -> dict:
     for number, line in enumerate(lines, 1):
         if not line.strip():
             continue
-        row = json.loads(line)
+        try:
+            row = json.loads(line)
+        except ValueError as err:  # its own "line 1" counts within this line
+            raise ValueError(f"line {number}: not JSON: {err}") from err
         if not isinstance(row, dict):
             raise ValueError(f"line {number}: malformed attempt")
         names = [row.get(k) for k in ("policy", "benchmark", "effort", "task_id")]
@@ -81,6 +91,8 @@ def load_attempts(lines) -> dict:
 
 
 def _complete(tasks: dict, n: int) -> set:
+    if type(n) is not int or n < 1:
+        raise ValueError("attempts_per_task must be a positive integer")
     if any(len(attempts) > n for attempts in tasks.values()):
         raise ValueError(f"a task has more than {n} attempts; pass --attempts-per-task")
     return {task for task, attempts in tasks.items() if len(attempts) == n}
@@ -117,15 +129,39 @@ def refusals(settings: list[Setting], mode: str, max_drop: float, min_coverage: 
         if not s.tasks or s.coverage < min_coverage:
             reasons.append(f"{where}: {s.coverage:.0%} of tasks graded for both models")
             continue
-        if s.delta < -max_drop:
+        # NaN fails every comparison below, so it would pass as eligible.
+        if not all(math.isfinite(v) for v in (s.delta, s.lo, s.hi, s.token_ratio, s.tool_ratio) if v is not None):
+            reasons.append(f"{where}: a measured value is not finite")
+            continue
+        if s.delta < -max_drop - LEVEL:
             reasons.append(f"{where}: solve rate {s.delta:+.1f} points")
-        if s.hi < 0:
+        if s.hi < -LEVEL:
             reasons.append(f"{where}: solve rate interval [{s.lo:+.1f}, {s.hi:+.1f}] is below zero")
         if mode == "compression":
             for name, ratio in (("output tokens", s.token_ratio), ("tool calls", s.tool_ratio)):
-                if ratio is None or ratio >= 1:
+                if ratio is None or ratio >= 1 - LEVEL:
                     reasons.append(f"{where}: no saving in {name} per solved attempt")
     return reasons
+
+
+def _best(policies: list[str], value, sign: int = 1) -> list[str]:
+    """The policies level with the largest ``sign * value``."""
+    top = max(sign * value(p) for p in policies)
+    return [p for p in policies if sign * value(p) >= top - LEVEL]
+
+
+def _step_order(policy: str) -> tuple[int, int, list, str]:
+    """Sort key that reads numbers as numbers: step-90 comes before step-100.
+
+    Names that state a step come first, by that step: the 7 in ``gen7-final`` and the 1 in
+    ``seed1-step-100`` are none. Then other names with a number, then those without, such as ``final``.
+    The name itself comes last, so step-90 and step-090 have a fixed order too.
+    """
+    parts = [int(part) if i % 2 else part for i, part in enumerate(re.split(r"(\d+)", policy))]
+    steps = STEP.findall(policy)
+    if steps:
+        return 0, int(steps[-1]), parts, policy
+    return 1 if len(parts) > 1 else 2, 0, parts, policy
 
 
 def select(results: dict[str, list[Setting]], mode: str, *, max_drop: float = 5.0,
@@ -137,12 +173,15 @@ def select(results: dict[str, list[Setting]], mode: str, *, max_drop: float = 5.
     setting, then takes the fewest tokens within ``tie_points`` of the best
     mean. The three limits are our choice, set so that the published results
     of the Pi and OpenCode adapters lead to the released step 140 in both.
+
+    Checkpoints still level after that go to the earliest step, and the rest
+    are listed under ``tied``. Two values are level within ``LEVEL``, so
+    neither rounding nor the order of ``results`` decides.
     """
     if mode not in MODES:
         raise ValueError(f"unknown mode: {mode}")
-    # Written as one positive test: a NaN limit fails it, and would otherwise switch its rule off.
-    if not (max_drop >= 0 and tie_points >= 0 and 0 <= min_coverage <= 1):
-        raise ValueError("max_drop and tie_points must be at least 0 and min_coverage between 0 and 1")
+    if not (0 <= max_drop < math.inf and 0 <= tie_points < math.inf and 0 <= min_coverage <= 1):
+        raise ValueError("max_drop and tie_points must be finite and at least 0 and min_coverage between 0 and 1")
     table = {}
     for policy, settings in results.items():
         deltas = [s.delta for s in settings if s.delta is not None]
@@ -154,18 +193,17 @@ def select(results: dict[str, list[Setting]], mode: str, *, max_drop: float = 5.
             "refused": refusals(settings, mode, max_drop, min_coverage),
             "settings": [asdict(s) for s in settings],
         }
-    eligible = {p: row for p, row in table.items() if not row["refused"]}
-
-    def quality(policy):
-        row = eligible[policy]
-        return row["mean_delta"], row["worst_delta"]
-
-    chosen = max(eligible, key=quality, default=None)
-    if chosen and mode == "compression":
-        bar = eligible[chosen]["mean_delta"] - tie_points
-        tied = [p for p in eligible if eligible[p]["mean_delta"] >= bar]
-        chosen = min(tied, key=lambda p: (eligible[p]["mean_token_ratio"], *(-q for q in quality(p))))
-    return {"chosen": chosen, "candidates": table}
+    level = [p for p, row in table.items() if not row["refused"]]
+    if not level:
+        return {"chosen": None, "tied": [], "candidates": table}
+    if mode == "compression":
+        bar = max(table[p]["mean_delta"] for p in level) - tie_points
+        level = [p for p in level if table[p]["mean_delta"] >= bar - LEVEL]
+        level = _best(level, lambda p: table[p]["mean_token_ratio"], -1)
+    for key in ("mean_delta", "worst_delta"):
+        level = _best(level, lambda p: table[p][key])
+    chosen, *tied = sorted(level, key=_step_order)
+    return {"chosen": chosen, "tied": tied, "candidates": table}
 
 
 def budget_curve(attempts: list[Attempt], budgets: list[int]) -> dict:
@@ -188,7 +226,7 @@ def budget_curves(base: dict, candidate: dict, benchmark: str, budgets: list[int
                   attempts_per_task: int = 3) -> dict:
     """Base and candidate curves at each effort, all on the tasks complete in every one of those runs."""
     arms = {"base": base, "candidate": candidate}
-    tasks = set.intersection(*(_complete(arm[benchmark, e], attempts_per_task)
+    tasks = set.intersection(*(_complete(arm.get((benchmark, e), {}), attempts_per_task)
                                for arm in arms.values() for e in EFFORTS))
     if not tasks:
         return {"tasks": 0}
@@ -202,14 +240,18 @@ def report(runs: dict, mode: str, *, base: str = "base", budgets: list[int],
            attempts_per_task: int = 3, **limits) -> dict:
     if base not in runs or len(runs) < 2:
         raise ValueError(f"need attempts for {base!r} and at least one checkpoint")
+    # A negative budget reads as "nothing solved" for both models, and NaN as "everything solved".
+    for budget in budgets:
+        if type(budget) is not int or budget < 0:
+            raise ValueError(f"a token budget must be a whole number of at least 0, got {budget!r}")
     benchmarks = sorted({benchmark for run in runs.values() for benchmark, _ in run})
     keys = [(benchmark, effort) for benchmark in benchmarks for effort in EFFORTS]
-    known = {key: set().union(*(run[key] for run in runs.values())) for key in keys}
+    known = {key: set().union(*(run.get(key, {}) for run in runs.values())) for key in keys}
     for key in keys:
-        if not _complete(runs[base][key], attempts_per_task):
+        if not _complete(runs[base].get(key, {}), attempts_per_task):
             raise ValueError(f"no complete {base!r} task for {'/'.join(key)}")
     checkpoints = sorted(set(runs) - {base})
-    results = {p: [compare(runs[base][key], runs[p][key], *key, len(known[key]), attempts_per_task)
+    results = {p: [compare(runs[base][key], runs[p].get(key, {}), *key, len(known[key]), attempts_per_task)
                    for key in keys] for p in checkpoints}
     chosen = select(results, mode, **limits)
     for policy, row in chosen["candidates"].items():
@@ -237,7 +279,8 @@ def main(argv=None) -> int:
             out = report(load_attempts(lines), args.mode, base=args.base, budgets=args.budgets,
                          attempts_per_task=args.attempts_per_task, max_drop=args.max_drop,
                          tie_points=args.tie_points, min_coverage=args.min_coverage)
-    except (OSError, ValueError) as err:
+    # A count too large for a float, or JSON nested too deep. A traceback exits 1, which means "none is eligible".
+    except (OSError, ValueError, OverflowError, RecursionError) as err:
         print(f"gen7_checkpoint_select: {err}", file=sys.stderr)
         return 2
     print(json.dumps(out, indent=1))

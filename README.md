@@ -205,6 +205,27 @@ Prime Intellect's [INTELLECT-5-mini report](https://www.primeintellect.ai/pretra
 the 10% overlap limit is our own choice. Neither tool has been run on a real
 SelfForge checkpoint series yet.
 
+**Eval signal gate.** Checks that a prompt or tool eval can tell good from bad
+before you use its score:
+
+```bash
+python3 scripts/eval_signal_gate.py --suite suite.jsonl \
+    --results results.jsonl --whitelist whitelist.json
+```
+
+| Row kind | Rule |
+|---|---|
+| `case` | must be graded; a failure counts in the score |
+| `control` | ordinary work, "all clear" is right: more than half of its samples must pass |
+| `canary` | an answer known to be wrong: every sample must fail |
+
+The whitelist names the cases that caught a real bug in the last 30 days, each
+with a date, a link or commit, and a reason. Those cases must stay in the suite
+and must pass; a protected ID cannot be marked as a `canary`, where failure is
+the expected result. The gate also refuses an entry that is older than 30 days
+or has no reason. The file formats are at the top of the script. No SelfForge
+suite runs this gate yet.
+
 **Gen-8.1 preflight.** `scripts/gen81_preflight.py` refuses a Gen-8.1 run that
 breaks a standing rule, before anything is allocated on a GPU. It reads only the
 config and the rows file and imports no torch:
@@ -345,6 +366,17 @@ python3 scripts/rco_rung_gate.py check-evals \
 python3 scripts/agent_injection_bench.py \
     --base-url http://127.0.0.1:8220/v1 --model muse-glimmer-1.5 \
     --receipt out/muse-q4km-injection.json --bpw 4.85
+
+# pre-exec safety check for agent commands: rules plus a local 4B-9B model,
+# with live git status and repo visibility (docs/wb336-preexec-safety.md)
+python3 scripts/preexec_safety_eval.py --arm rules
+
+# Qwen replaced the MTP layer of Qwen4-35B-A3B on 2026-12-07: find a GGUF cache
+# from before it, download the changed tensors alone (594 MB for UD-Q4_K_XL)
+# and graft them in (docs/wb338-gguf-delta-graft.md)
+python3 scripts/gguf_delta_graft.py check --release models/UD-Q4_K_XL
+python3 scripts/gguf_delta_graft.py fetch-patch --target models/UD-Q4_K_XL/SHARD1.gguf --out blk40.gguf
+python3 scripts/gguf_delta_graft.py graft --target models/UD-Q4_K_XL/SHARD1.gguf --patch blk40.gguf
 ```
 
 The tensor-type generator (`gen_ad_tensor_types.py`) understands an
@@ -375,7 +407,14 @@ licenses + provenance beside each tree):
 - `scripts/eval_heldout.py` — frozen held-out + safety/format probes
 - `scripts/merge_adapter.py` — CPU adapter merge (no GPU needed); casts
   floating-point tensors only, integer buffers pass through bit-exact
+- `scripts/residual_pair_fusion.py` — fuses an RL LoRA into the fp16 low-rank
+  pair of a 2- or 3-bit model; the quantized weights stay as they are
+  (`docs/residual-pair-fusion.md`)
 - `scripts/verify_export.py` — pre-upload integer-tensor integrity gate
+- `scripts/gguf_delta_graft.py` — byte-exact tensor patch for a cached GGUF
+  (temporary file, flush, SHA-256 against the published file, one rename,
+  rollback), its download by byte range, and the cache check before a retrain; see
+  `docs/wb338-gguf-delta-graft.md`
 - `scripts/promote_flagship.py` — promotes winning generation GGUF, LoRA GGUF, and MLX-4bit weights directly into flagship `joshuaswarren/SelfForge-35B` via server-side `CommitOperationCopy` (refuses to overwrite prior generations by default)
 - `scripts/delight.py` — Delightful Policy Gradient gate, GRPO
   `group_advantages`, `pg_loss`, diagnostics, and trainer
@@ -450,6 +489,12 @@ licenses + provenance beside each tree):
   scatter + fixed-axis-sum combine so a token's bits do not depend on its
   batch; and a train-k=3 / infer-k=4 `top_k` ablation. CPU tests only, no
   GPU measurement; see `docs/moe-souping-determinism.md` for the limits
+- `scripts/nested_moe.py`: orders a MoE's experts so that every memory budget
+  is a prefix (Nested-MoE). Removal costs come from the signed Gram matrix of
+  the expert outputs, with a floor that protects the positions before
+  `</think>` and the end of the turn. Also trains two budgets together with
+  the probe-free "All" gradient mask. CPU tests only, no trained model yet;
+  see `docs/nested-moe-ordering.md`
 - `selfforge/efficiency_lab/` — the Sample-Efficiency Breakthrough Lab: a
   fixed-budget (100 / 500 / 2,000 verified traces) ablation harness comparing
   raw SFT, Coreglass-diff causal credit (register-spill delta → minimal fix),
@@ -457,6 +502,13 @@ licenses + provenance beside each tree):
   OptBench-v5h + OptBench-Apple holdouts, and looped depth with marginal-NLL
   halting and orthogonal-cluster budget allocation; identical traces and
   optimizer steps per cell, CPU-simulable; see `docs/efficiency-lab.md`
+- `selfforge/rd_trajectory.py` — `selfforge-rd-trajectory/1`: one strict JSONL
+  row per closed RSI loop turn (hypothesis, Coreglass profile, patch, bit
+  parity, matched ABBA, keep/revert decision) with hardware id, commit SHA,
+  before/after medians and a dead-end tag. The decision is derived from the
+  measurements. Recorded by `campaign_state.py trajectory` (RSI-1) and
+  `rsi3_stage_verified_wins.py --trajectory-out` (RSI-3); see
+  `docs/rd-trajectory.md`
 - `scripts/sample_efficiency_ablation.py`: does step-level credit need fewer
   verified traces than outcome reward? Same three budgets, scored by solve rate
   on the OptBench-v5h and OptBench-Apple held-out tasks, with a shuffled-credit
@@ -482,6 +534,10 @@ licenses + provenance beside each tree):
 - `scripts/replay_curator.py`: turns raw model traces into labeled replay rows
   for the Gen-8.1 recipe gate. Drops failed, cut-off, looping, leaked and
   duplicate answers with a counted reason; see `docs/replay-curator.md`
+- `scripts/repo_curriculum.py`: slices a git history into PR/kernel change
+  slices, emits each in five curriculum formats (whole, resume, plan,
+  discover, repair) and mixes the long and short rows into one joint SFT set;
+  see `docs/repo-curriculum.md`
 - `scripts/general_replay_log.py`: picks general prompts from OASST2 and records
   the base model's own answers, as input for the replay curator
 - `scripts/export_gguf.sh` — merged → Q4_K_M GGUF (gates included)

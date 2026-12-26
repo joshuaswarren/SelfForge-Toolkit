@@ -10,6 +10,7 @@ torch or third-party dependencies.
 """
 from __future__ import annotations
 
+import math
 import statistics
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
@@ -53,13 +54,40 @@ class TaskTokenRecord:
         return asdict(self)
 
 
+def completion_text(payload: object) -> tuple[str, str]:
+    """Return text and reasoning from a well-formed text completion, even on HTTP 200."""
+    if not isinstance(payload, Mapping):
+        raise ValueError("invalid chat completion: expected a JSON object")
+    if payload.get("error") is not None:
+        # an error payload leaks no provider detail; it simply carries no choice
+        raise ValueError("invalid chat completion: chat reply must contain a choice object")
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], Mapping):
+        raise ValueError("invalid chat completion: chat reply must contain a choice object")
+    message = choices[0].get("message")
+    if not isinstance(message, Mapping):
+        raise ValueError("invalid chat completion: expected a message object")
+    content, reasoning = message.get("content"), message.get("reasoning_content")
+    if content is not None and not isinstance(content, str):
+        raise ValueError("invalid chat completion: content must be text or null")
+    if reasoning is not None and not isinstance(reasoning, str):
+        raise ValueError("invalid chat completion: reasoning_content must be text or null")
+    return content or reasoning or "", reasoning or ""
+
+
 def _as_nonneg_int(val: Any) -> int | None:
-    if isinstance(val, bool) or val is None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
         return None
-    if isinstance(val, (int, float)):
-        n = int(val)
-        return n if n >= 0 else None
-    return None
+    if isinstance(val, float) and not val.is_integer():
+        return None  # includes non-finite values
+    return int(val) if 0 <= val <= (1 << 63) - 1 else None
+
+
+def _as_nonneg_float(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    return f if math.isfinite(f) and f >= 0.0 else None
 
 
 def _estimate_tokens(text: str) -> int:
@@ -156,9 +184,12 @@ def _coerce_record(item: TaskTokenRecord | Mapping[str, Any]) -> TaskTokenRecord
         completion_tokens=c,
         reasoning_tokens=r,
         total_tokens=t,
-        wall_s=float(item.get("wall_s") or item.get("gen_s") or 0.0),
-        gen_s=float(item.get("gen_s") or 0.0),
-        turns=int(item.get("turns_used") or item.get("turns") or 1),
+        # Same tolerance as the token fields: a malformed value counts as 0,
+        # it must not crash the aggregation or NaN-poison it. `or` is load-
+        # bearing here: None and a real 0 both fall through to the next key.
+        wall_s=_as_nonneg_float(item.get("wall_s")) or _as_nonneg_float(item.get("gen_s")) or 0.0,
+        gen_s=_as_nonneg_float(item.get("gen_s")) or 0.0,
+        turns=_as_nonneg_int(item.get("turns_used")) or _as_nonneg_int(item.get("turns")) or 1,
         estimated=bool(item.get("tokens_estimated") or item.get("estimated") or False),
     )
 

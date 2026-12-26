@@ -208,3 +208,52 @@ def test_deepswe_regressions_pair_by_task_id():
                  row("ple", "x", 0.0)]
     regressions = t.deepswe_regressions(candidate, baseline)
     assert len(regressions) == 1 and "b:" in regressions[0]
+
+
+def test_a_bool_reward_is_not_a_clean_score():
+    """isinstance(True, int) holds, so a ledger that wrote booleans would read
+    every True as a clean 1.0; a bool is not a score."""
+    rows = [row("deep-swe", "a", True), row("deep-swe", "b", False), row("deep-swe", "c", 1)]
+    assert [r["task_id"] for r in t.clean_rows(rows)] == ["c"]
+
+
+def test_read_rows_names_the_offending_line(tmp_path):
+    path = tmp_path / "rows.jsonl"
+    path.write_text('{"suite": "deep-swe", "task_id": "a", "reward": 1}\n{not json}\n')
+    try:
+        t.read_rows(path)
+    except ValueError as error:
+        assert "line 2" in str(error) and "not JSON" in str(error)
+    else:
+        raise AssertionError("a malformed ledger line must refuse with the line named")
+
+
+def test_overrides_refuse_non_numbers_and_the_sidecar_refuses_bad_json(tmp_path, capsys):
+    bad = tmp_path / "overrides.json"
+    bad.write_text(json.dumps({"Q8_0": "thirty"}))
+    try:
+        t._load_overrides(bad)
+    except ValueError as error:
+        assert "Q8_0" in str(error) and "positive GB number" in str(error)
+    else:
+        raise AssertionError("a string override must refuse with the target named")
+    truthy = tmp_path / "truthy.json"
+    truthy.write_text(json.dumps({"Q8_0": True}))
+    try:
+        t._load_overrides(truthy)
+    except ValueError as error:
+        assert "Q8_0" in str(error)
+    else:
+        raise AssertionError("a bool override must refuse like a non-number")
+
+    # a corrupt provenance sidecar is a named problem, not a traceback
+    artifacts = tmp_path / "artifacts"
+    (artifacts / "pack").mkdir(parents=True)
+    target = next(name for name, (kind, *_rest) in t.TARGETS.items() if kind == "gguf")
+    (artifacts / f"m-{target}.gguf").write_bytes(b"x" * 10)
+    qad = next(name for name in t.TARGETS if name.startswith("QAD-"))
+    qad_path = artifacts / f"m-{qad}.gguf"
+    qad_path.write_bytes(b"y" * 10)
+    qad_path.with_suffix(".quant.json").write_text("{not json")
+    done = t.cmd_verify(artifacts, None)
+    assert done == t.REFUSE and "is not JSON" in capsys.readouterr().out

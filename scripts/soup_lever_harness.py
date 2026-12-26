@@ -55,6 +55,7 @@ from adapter_soup_lab import (  # noqa: E402
     merge_swudi,
     merge_ties,
     save_adapter_dir,
+    staged_grid,
 )
 from soup_module_diagnostics import _classify_module  # noqa: E402
 
@@ -273,17 +274,26 @@ def build_lever_grid(
 ) -> dict[str, Any]:
     """Build every (method x scope) candidate adapter dir; return manifest."""
     sft_sd, sft_cfg = load_adapter_dir(sft_dir)
-    rl_sd, _ = load_adapter_dir(rl_dir)
-    extra_sds = [load_adapter_dir(p)[0] for p in extra_rl_dirs]
+    rl_sd, rl_cfg = load_adapter_dir(rl_dir)
+    extra_sds, extra_cfgs = [], []
+    for p in extra_rl_dirs:
+        sd, cfg = load_adapter_dir(p)
+        extra_sds.append(sd)
+        extra_cfgs.append(cfg)
     lora_mode = is_lora_state_dict(sft_sd)
     lora_alpha = float(sft_cfg.get("lora_alpha", 64.0))
+    # Each adapter scales Delta W by its own alpha/r; the SFT alpha must not
+    # be reused for differently-scaled RL/extra adapters.
+    rl_alpha = float(rl_cfg.get("lora_alpha", lora_alpha))
+    extra_alphas = [float(c.get("lora_alpha", lora_alpha)) for c in extra_cfgs]
     rank = int(sft_cfg.get("r", 32))
 
     if lora_mode:
         work_sft, meta = lora_to_effective_deltas(sft_sd, lora_alpha=lora_alpha)
-        work_rl, _ = lora_to_effective_deltas(rl_sd, lora_alpha=lora_alpha)
+        work_rl, _ = lora_to_effective_deltas(rl_sd, lora_alpha=rl_alpha)
         work_extras = [
-            lora_to_effective_deltas(e, lora_alpha=lora_alpha)[0] for e in extra_sds
+            lora_to_effective_deltas(e, lora_alpha=a)[0]
+            for e, a in zip(extra_sds, extra_alphas, strict=True)
         ]
         target_rank = rank
     else:
@@ -298,58 +308,57 @@ def build_lever_grid(
     params_by_method = {m: dict((method_params or {}).get(m, {})) for m in methods}
 
     manifest: list[dict[str, Any]] = []
-    out_dir.mkdir(parents=True, exist_ok=True)
-    for method in methods:
-        cand_sd, info = merge_scoped(
-            method,
-            params_by_method.get(method, {}),
-            work_sft,
-            work_rl,
-            work_extras,
-            lora_mode=lora_mode,
-            in_scope=in_scope,
-        )
-        if lora_mode:
-            cand_sd, svd_err = effective_deltas_to_lora(
-                cand_sd,
-                meta,
-                target_rank=target_rank,
-                lora_alpha=lora_alpha,
+    with staged_grid(out_dir) as staging:
+        for method in methods:
+            cand_sd, info = merge_scoped(
+                method,
+                params_by_method.get(method, {}),
+                work_sft,
+                work_rl,
+                work_extras,
+                lora_mode=lora_mode,
+                in_scope=in_scope,
             )
-            info["svd_max_fro_error_pct"] = max(svd_err.values()) if svd_err else 0.0
-        dest = save_adapter_dir(
-            cand_sd,
-            out_dir / method,
-            template_dir=template_dir or sft_dir,
-            cfg_override={"r": rank, "lora_alpha": int(lora_alpha)}
-            if lora_mode
-            else None,
-        )
-        row = {
-            "name": method,
-            "method": method,
-            "adapter_dir": str(dest),
-            "params": params_by_method.get(method, {}),
-            "scope": {
-                "focus_types": sorted(focus_types) if focus_types else None,
-                "layers": sorted(scope_layers) if scope_layers else None,
-            },
+            if lora_mode:
+                cand_sd, svd_err = effective_deltas_to_lora(
+                    cand_sd,
+                    meta,
+                    target_rank=target_rank,
+                    lora_alpha=lora_alpha,
+                )
+                info["svd_max_fro_error_pct"] = max(svd_err.values()) if svd_err else 0.0
+            save_adapter_dir(
+                cand_sd,
+                staging / method,
+                template_dir=template_dir or sft_dir,
+                cfg_override={"r": rank, "lora_alpha": int(lora_alpha)}
+                if lora_mode
+                else None,
+            )
+            row = {
+                "name": method,
+                "method": method,
+                "adapter_dir": str(out_dir / method),
+                "params": params_by_method.get(method, {}),
+                "scope": {
+                    "focus_types": sorted(focus_types) if focus_types else None,
+                    "layers": sorted(scope_layers) if scope_layers else None,
+                },
+                "lora_mode": lora_mode,
+                **{k: v for k, v in info.items() if k != "method"},
+            }
+            manifest.append(row)
+        receipt = {
+            "schema": SCHEMA,
+            "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "sft": str(sft_dir),
+            "rl": str(rl_dir),
+            "extra_rl": [str(p) for p in extra_rl_dirs],
             "lora_mode": lora_mode,
-            **{k: v for k, v in info.items() if k != "method"},
+            "candidates": len(manifest),
         }
-        manifest.append(row)
-
-    receipt = {
-        "schema": SCHEMA,
-        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "sft": str(sft_dir),
-        "rl": str(rl_dir),
-        "extra_rl": [str(p) for p in extra_rl_dirs],
-        "lora_mode": lora_mode,
-        "candidates": len(manifest),
-    }
-    (out_dir / "sweep_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    (out_dir / "lever_receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+        (staging / "sweep_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        (staging / "lever_receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
     return receipt
 
 

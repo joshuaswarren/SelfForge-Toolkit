@@ -63,15 +63,24 @@ The loss is the mean of one token mean per effort, so long `xhigh` rollouts do n
 `effort_weight_cap: 3` limits how far an effort with few tokens in a step is scaled up. It caps the
 effort's weight, not the advantage of a rollout. If a step accumulates several micro-batches, pass
 `step_tokens`, the step's trained tokens per effort, to every call. The losses then sum to the step's
-loss, so do not average them.
+loss, so do not average them. Pass the counts as integers: half precision is refused, because the sum
+of a normal step overflows float16 and the loss would be 0.
 
 The loss raises `ValueError` when a trained token's probability ratio is not a finite float32, which
 happens when the rollout server reported that token as `-inf` or `-9999`. Skip the step or drop the
 rollout: the alternative was a finite loss with NaN gradients. Values under the mask are never read.
 
+To go on after a stop, call `gen7_qwen4.load(model, cfg["qwen4_lora"], adapter_dir)` on a fresh copy of the base.
+Don't use `PeftModel.from_pretrained` for this. When a tensor is missing or named for another layout, PEFT warns
+and trains a fresh adapter in its place. `load` refuses that, a NaN, and an adapter saved with other settings.
+Save the optimizer's state next to the adapter and load it too. An ESC and an expert order have files of their
+own (`esc_skip.load`, `NestedOrder.from_json`). The tests stop a run with all three and get the same bits.
+
 ### Choose the checkpoint
 
-Save a checkpoint every 10 steps. Run the last few and the base model on held-out benchmarks at all
+Do not take the last step by default. A group where every rollout passes still rewards the shorter
+ones, and a group where every rollout fails has no gradient, so a long run can get shorter than its
+hard tasks allow. Save a checkpoint every 10 steps. Run the last few and the base model on held-out benchmarks at all
 three efforts, three attempts per task. Write one JSON line per attempt; the script's docstring shows the fields.
 
 ```sh
@@ -89,6 +98,13 @@ within 1.5 points of the best mean. These limits are our choice. With the result
 [Pi](https://huggingface.co/harness-hub/Qwen4-35B-A3B-pi-adapted) and
 [OpenCode](https://huggingface.co/harness-hub/Qwen4-35B-A3B-opencode-adapted) adapters they pick step 140, as released.
 The chosen checkpoint's scores are biased upward, because the same runs chose it. Report a fresh run.
+
+Checkpoints that are still level go to the earliest step, read as a number: `step-90` before `step-100`.
+The step is the number after `step`, `checkpoint`, `ckpt` or `iter`, so `seed2-step-90` comes before
+`seed1-step-100`. A name that states no step, such as `final` or `gen7-final`, comes after those that do.
+The report lists the others under `tied`. With a small eval this happens: three attempts on 89 tasks
+move a setting's solve rate in steps of 0.37 points. A non-empty `tied` means the eval could not
+separate those checkpoints, not that the first is better.
 
 The report also has `budget_curves`: the share of all attempts solved within each `--budgets` value of
 output tokens, for the base and the checkpoint on the same tasks. Failed attempts count as unsolved.

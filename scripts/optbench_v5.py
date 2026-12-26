@@ -44,11 +44,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
+import signal
+import subprocess
 import sys
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +61,7 @@ import token_accounting as ta  # noqa: E402
 OPTBENCH_V5_VERSION = "OptBench-v5.0"
 MIN_SPEEDUP_V5 = 1.5
 DEFAULT_VRAM_MULT_V5 = 16.0
+DEFAULT_VERIFY_TIMEOUT_S = 180.0
 
 PUBLIC_SPLIT = "public_benchmark"
 PRIVATE_CONFIRM_SPLIT = "private_confirm"
@@ -1620,10 +1624,13 @@ def make_inputs_v5(
     seed: int = 0,
 ) -> list[Any]:
     """Generate valid typed inputs for any OptBench-v5 task across distributions."""
+    chosen_shapes = task.shapes if shapes_override is None else shapes_override
+    if len(chosen_shapes) != len(task.inputs):
+        raise ValueError("OptBench inputs need exactly one shape per input")
+    shapes = tuple(tuple(int(d) for d in s) for s in chosen_shapes)
     import torch
 
     gen = torch.Generator(device="cpu").manual_seed(seed)
-    shapes = tuple(tuple(int(d) for d in s) for s in (shapes_override or task.shapes))
     meta = task.input_meta or {}
     tensors: list[torch.Tensor] = []
 
@@ -1694,6 +1701,17 @@ def _compile_fn(src: str):
     return env["forward"]
 
 
+def _verify_fail(reason: str) -> dict[str, Any]:
+    return {"verdict": "fail", "reason": reason}
+
+
+def parse_verify_timeout(value: str) -> float:
+    seconds = float(value)
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise argparse.ArgumentTypeError("verification timeout must be finite and positive")
+    return seconds
+
+
 def verify_v5_pair(
     candidate_src: str,
     task: TaskV5,
@@ -1703,8 +1721,133 @@ def verify_v5_pair(
     dists: Sequence[str] = ("uniform", "sparse", "unaligned"),
     timing_iters: int = 0,
     min_speedup: float = 0.0,
+    timeout_s: float = DEFAULT_VERIFY_TIMEOUT_S,
 ) -> dict[str, Any]:
-    """Check parity (and optional ABBA timing) for a candidate against a TaskV5."""
+    """Grade one candidate in a fresh interpreter, never in the caller's CUDA context.
+
+    The deadline includes interpreter startup, parity, timing and teardown.
+    Only a verdict from a worker that exited cleanly is accepted. A fresh
+    process isolates device-context failures; it is not a security sandbox.
+    """
+    if not math.isfinite(timeout_s) or timeout_s <= 0:
+        raise ValueError("verification timeout must be finite and positive")
+    payload = json.dumps({
+        "candidate": candidate_src,
+        "task": asdict(task),
+        "options": {
+            "device": device,
+            "shapes_override": None if shapes_override is None else [[int(d) for d in s] for s in shapes_override],
+            "dists": list(dists),
+            "timing_iters": timing_iters, "min_speedup": min_speedup,
+        },
+    }).encode("utf-8")
+    separate_group = os.name == "posix"
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "--verify-worker"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            start_new_session=separate_group,
+        )
+    except OSError as exc:
+        return _verify_fail(f"verifier worker could not start: {exc.strerror or type(exc).__name__}")
+
+    with proc:
+        try:
+            output, _ = proc.communicate(payload, timeout=timeout_s)
+        except BaseException as exc:
+            _stop_verify_worker(proc, separate_group)
+            if isinstance(exc, subprocess.TimeoutExpired):
+                return _verify_fail(f"verifier worker timed out after {timeout_s:g}s")
+            raise
+    if proc.returncode < 0:
+        number = -proc.returncode
+        try:
+            name = signal.Signals(number).name
+        except ValueError:
+            name = str(number)
+        return _verify_fail(f"verifier worker crashed ({name}, signal {number})")
+    if proc.returncode:
+        return _verify_fail(f"verifier worker exited non-zero (status {proc.returncode})")
+    if not output:
+        return _verify_fail("verifier worker produced no verdict")
+    try:
+        verdict = json.loads(output)
+    except (ValueError, RecursionError):
+        return _verify_fail("verifier worker produced invalid JSON")
+    if not _worker_verdict_ok(verdict):
+        return _verify_fail("verifier worker produced an invalid verdict")
+    return verdict
+
+
+def _stop_verify_worker(proc: subprocess.Popen, separate_group: bool) -> None:
+    # Kill timeout stragglers in the worker's own POSIX group, not the
+    # parent or its model. Avoid draining a descendant's pipe.
+    try:
+        if not separate_group:
+            proc.kill()
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                # A group kill can be refused independently of the child.
+                proc.kill()
+    except ProcessLookupError:
+        pass
+    proc.wait()
+
+
+def _worker_verdict_ok(verdict: Any) -> bool:
+    if not isinstance(verdict, dict):
+        return False
+    status = verdict.get("verdict")
+    if status == "fail":
+        if not isinstance(verdict.get("reason"), str):
+            return False
+    elif status == "pass":
+        if verdict.get("max_abs_err") is None:
+            return False
+    else:
+        return False
+    return all(
+        value is None or (type(value) in (int, float) and 0 <= value < math.inf)
+        for value in (verdict.get(key) for key in ("max_abs_err", "speedup", "cand_median_s", "ref_median_s"))
+    )
+
+
+def _verify_worker() -> int:
+    # Keep a private stdout pipe for JSON. Python print(), native diagnostics
+    # and subprocess stdout go to stderr instead, not into the verdict.
+    if os.name == "posix":
+        import resource
+
+        try:
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        except (OSError, ValueError):
+            pass
+    with os.fdopen(os.dup(sys.stdout.fileno()), "wb") as result:
+        os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+        try:
+            job = json.load(sys.stdin.buffer)
+            verdict = _verify_v5_pair_impl(job["candidate"], TaskV5(**job["task"]), **job["options"])
+        except Exception as exc:  # noqa: BLE001 - no worker exception stops the campaign
+            verdict = _verify_fail(f"verifier runtime error: {type(exc).__name__}: {exc}")
+        result.write(json.dumps(verdict, allow_nan=False).encode("utf-8"))
+    return 0
+
+
+def _verify_v5_pair_impl(
+    candidate_src: str,
+    task: TaskV5,
+    *,
+    device: str,
+    shapes_override: Sequence[Sequence[int]] | None,
+    dists: Sequence[str],
+    timing_iters: int,
+    min_speedup: float,
+) -> dict[str, Any]:
+    """Runs only inside the short-lived verifier worker."""
     import torch
 
     try:
@@ -1714,6 +1857,8 @@ def verify_v5_pair(
     except Exception as e:  # noqa: BLE001
         return {"verdict": "fail", "reason": f"compile error: {e}"}
 
+    cuda = device.startswith("cuda")
+    sync_device = None if device == "cuda" else device
     max_abs_err = 0.0
     for dist in dists:
         inputs = make_inputs_v5(task, shapes_override=shapes_override, dist=dist, device=device)
@@ -1721,6 +1866,10 @@ def verify_v5_pair(
             expected = ref_fn(*inputs)
             try:
                 actual = cand_fn(*inputs)
+                if cuda:
+                    # Surface an asynchronous device assertion in this job,
+                    # including when a candidate returns a cached output.
+                    torch.cuda.synchronize(sync_device)
             except Exception as exc:  # noqa: BLE001
                 return {
                     "verdict": "fail",
@@ -1767,12 +1916,12 @@ def verify_v5_pair(
                 for i in range(timing_iters):
                     order = (cand_fn, bench_fn, bench_fn, cand_fn) if i % 2 == 0 else (bench_fn, cand_fn, cand_fn, bench_fn)
                     for fn in order:
-                        if device.startswith("cuda"):
-                            torch.cuda.synchronize()
+                        if cuda:
+                            torch.cuda.synchronize(sync_device)
                         t0 = time.perf_counter()
                         fn(*inputs)
-                        if device.startswith("cuda"):
-                            torch.cuda.synchronize()
+                        if cuda:
+                            torch.cuda.synchronize(sync_device)
                         dt = time.perf_counter() - t0
                         (cand_t if fn is cand_fn else ref_t).append(dt)
         except Exception as exc:  # noqa: BLE001
@@ -1951,4 +2100,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(_verify_worker() if sys.argv[1:] == ["--verify-worker"] else main())

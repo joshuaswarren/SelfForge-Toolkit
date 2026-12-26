@@ -12,8 +12,10 @@ import pytest
 import torch
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
+import delight  # noqa: E402
 import fineenvs  # noqa: E402
 import gen5_recipe as gr  # noqa: E402
+import sid1_rlvr_guards as sid1  # noqa: E402
 
 
 FIXTURE_ROOT = Path(__file__).parent / "fixtures" / "fineenvs"
@@ -162,9 +164,93 @@ def test_invariant_gap_fails_step_when_train_logits_diverge():
     assert "logp gap" in rec["error"]
 
 
-def test_rl_step_sid1_tito_strict_and_dr_grpo_watchdog():
-    import sid1_rlvr_guards as sid1
+PROMPT_IDS, GEN_IDS = [1, 2, 3], [10, 11, 12, 13]
+ALIGNED = [-100, -100, -100, 10, 11, 12, 13]
 
+
+def _sampled_group(task, labels):
+    """A right and a wrong rollout over the same ids, each with a live trainer tensor."""
+    g = torch.Generator().manual_seed(0)
+    rollouts = []
+    for response in (task["verifier"].get("answer", "x"), "definitely wrong"):
+        logits = torch.randn(len(labels), 24, generator=g)
+        rollouts.append(gr.PolicyRollout(
+            harness="h", response=response, logits=logits, labels=torch.tensor(labels),
+            train_logits=logits.clone().requires_grad_(),
+            prompt_ids=PROMPT_IDS, gen_ids=GEN_IDS))
+    return rollouts
+
+
+def _trained_targets(rollout):
+    """{position: token} the update makes more likely. The gradient of -logp on a row of logits
+    is negative at the trained token alone, and a row that is not trained has none."""
+    return {t: int(row.argmin()) for t, row in enumerate(rollout.train_logits.grad) if row.any()}
+
+
+def test_tito_strict_trains_each_sampled_token_at_the_position_before_it():
+    rollouts = _sampled_group(
+        _train_task(), sid1.labels_for_continuation_training(PROMPT_IDS, GEN_IDS))
+    rec = gr.rl_step(_train_task(), rollouts, gr.RecipeConfig(tito_strict=True, opd_weight=0.0))
+    assert rec["ok"] is True
+    rec["loss"].backward()
+    # The logits at position 2, the end of the prompt, sampled the first token.
+    assert _trained_targets(rollouts[0]) == {2: 10, 3: 11, 4: 12, 5: 13}
+
+
+def test_tito_strict_checks_the_labels_and_does_not_change_the_loss():
+    losses = [gr.rl_step(_train_task(), _sampled_group(_train_task(), ALIGNED),
+                         gr.RecipeConfig(tito_strict=strict, opd_weight=0.0))["loss"].item()
+              for strict in (False, True)]
+    assert losses[0] == losses[1] != 0.0
+
+
+def test_tito_strict_refuses_labels_that_are_already_shifted():
+    shifted = [-100, -100, 10, 11, 12, 13, -100]
+    with pytest.raises(sid1.TitoIntegrityError, match="labels disagree"):
+        gr.rl_step(_train_task(), _sampled_group(_train_task(), shifted),
+                   gr.RecipeConfig(tito_strict=True, opd_weight=0.0))
+
+
+def _masked_group(task, n_prompt, n_pad=0):
+    """A right and a wrong rollout. The logits that sampled GEN_IDS are the same for every
+    prompt length and padding; only the number of masked positions around them changes."""
+    g = torch.Generator().manual_seed(0)
+    labels = torch.tensor([-100] * n_prompt + GEN_IDS + [-100] * n_pad)
+    first = n_prompt - 1  # the logits here sampled GEN_IDS[0]
+    rollouts = []
+    for response in (task["verifier"].get("answer", "x"), "definitely wrong"):
+        logits = torch.zeros(len(labels), 24)
+        logits[first:first + len(GEN_IDS)] = torch.randn(len(GEN_IDS), 24, generator=g)
+        rollouts.append(gr.PolicyRollout(
+            harness="h", response=response, logits=logits, labels=labels,
+            train_logits=logits.clone().requires_grad_()))
+    return rollouts
+
+
+@pytest.mark.parametrize("n_prompt, n_pad", [(1, 0), (3, 0), (300, 0), (1, 200)])
+def test_pg_loss_averages_logp_over_the_sampled_tokens_only(n_prompt, n_pad):
+    """Same average as delight.per_example_logp, which divides by the labeled tokens. With
+    n_prompt=1 and no padding nothing masked is scored, so any average gives this value."""
+    rollouts = _masked_group(_train_task(), n_prompt, n_pad)
+    rec = gr.rl_step(_train_task(), rollouts, gr.RecipeConfig(opd_weight=0.0))
+    assert rec["ok"] is True and rec["rewards"] == [1.0, 0.0]
+    logp = torch.cat([delight.per_example_logp(r.logits[None], r.labels[None]) for r in rollouts])
+    adv, _ = delight.group_advantages(torch.tensor(rec["rewards"]))
+    assert rec["loss"].item() == pytest.approx(delight.dg_pg_loss(logp, adv).item(), rel=1e-5)
+
+
+def test_pg_update_does_not_depend_on_the_prompt_length():
+    grads = []
+    for n_prompt in (3, 300):
+        rollouts = _masked_group(_train_task(), n_prompt)
+        gr.rl_step(_train_task(), rollouts, gr.RecipeConfig(opd_weight=0.0))["loss"].backward()
+        sampled = slice(n_prompt - 1, n_prompt - 1 + len(GEN_IDS))
+        grads.append(torch.stack([r.train_logits.grad[sampled] for r in rollouts]))
+    assert grads[0].abs().max() > 0.01
+    torch.testing.assert_close(grads[1], grads[0])
+
+
+def test_rl_step_sid1_tito_strict_and_dr_grpo_watchdog():
     task = _train_task()
     rollouts = _group(task)
     prompt_ids, gen_ids = [1, 2, 3], [10, 11, 12, 13]
@@ -296,3 +382,15 @@ def test_assert_training_ids_flags_leaks():
     held = {"a/1", "b/2"}
     assert gr.assert_training_ids(["a/1", "c/3"], held) == ["a/1"]
     assert gr.assert_training_ids(["c/3"], held) == []
+
+
+def test_rl_step_records_valid_hybrid_swa_and_refuses_an_invalid_one():
+    """WB #335: the receipt must not echo a hybrid SWA plan nothing can apply."""
+    task = _train_task()
+    good = gr.RecipeConfig(hybrid_swa={"pattern": "3L2G", "swa_window": 512})
+    rec = gr.rl_step(task, _group(task), good)
+    assert rec["hybrid_swa"] == {
+        "pattern": "3L2G", "swa_window": 512, "pin_terminal_global_layer": True}
+    for bad in ({"pattern": "2L3G"}, {"swa_window": 0}, {"swa_windw": 512}):
+        with pytest.raises(ValueError):
+            gr.rl_step(task, _group(task), gr.RecipeConfig(hybrid_swa=bad))

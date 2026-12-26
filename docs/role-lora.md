@@ -109,6 +109,17 @@ The manifest holds the file hashes and the gate result of every adapter on one b
 adapters that replace whole modules, and a PEFT adapter that was trained on another base. The score is not tied to the
 weights by a hash, so score the same files you list.
 
+Before you serve, check that the files are still the ones the manifest lists. Run it in the folder where you made the
+manifest, because relative paths stay relative:
+
+```bash
+python3 scripts/role_lora.py verify --manifest roles.json
+```
+
+It names every file that is missing, has changed or cannot be read, and exits 44. It also refuses an entry in
+`mlx_serve_args` that is not a listed adapter with a passed gate, and an adapter without a hash for the exact config and
+weight file that a server loads from its folder.
+
 | Server | Status |
 |---|---|
 | mlx-serve | `mlx_serve_args` lists `--lora-module ROLE=DIR` for each role that passed. A request picks one with `"model": "ROLE"` |

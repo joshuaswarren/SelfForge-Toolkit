@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import heapq
 import json
+import math
 import re
 import sys
 from dataclasses import dataclass
@@ -48,6 +49,13 @@ class Criterion:
     name: str
     description: str
     weight: float = 1.0
+
+    def __post_init__(self) -> None:
+        if (not isinstance(self.weight, (int, float)) or isinstance(self.weight, bool)
+                or not math.isfinite(self.weight) or self.weight < 0):
+            raise ValueError(
+                f"criterion {self.name!r} weight must be a finite non-negative number, "
+                f"got {self.weight!r}")
 
 
 @dataclass
@@ -123,9 +131,11 @@ def parse_verdict(text, criteria: list[Criterion]) -> JudgeVerdict:
     for c in criteria:
         try:
             s = float(raw.get(c.name, 0.0))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             s = 0.0
-        s = min(max(s, 0.0), 1.0)
+        # min/max clipping cannot see NaN - it survives both comparisons and
+        # poisons the aggregate with ok=True; score it like a missing criterion
+        s = 0.0 if not math.isfinite(s) else min(max(s, 0.0), 1.0)
         scores[c.name] = s
         num += s * c.weight
         den += c.weight
@@ -197,13 +207,27 @@ def prune_zero_signal_groups(groups) -> tuple[list, list[tuple[dict, str]]]:
     Returns (kept, [(group, reason)])."""
     kept, pruned = [], []
     for g in groups:
-        rewards = [float(r) for r in g.get("rewards", [])]
+        raw_rewards = g.get("rewards", [])
+        if not isinstance(raw_rewards, (list, tuple)):
+            pruned.append((g, "rewards is not a list"))
+            continue
+        try:
+            rewards = [float(r) for r in raw_rewards]
+        except (TypeError, ValueError, OverflowError):
+            pruned.append((g, "rewards are not all numeric"))
+            continue
         comps = g.get("completions", [])
         if not rewards:
             pruned.append((g, "group has no rewards"))
             continue
         if g.get("judge_error"):
             pruned.append((g, "judge error — rewards untrustworthy"))
+            continue
+        if not all(math.isfinite(r) for r in rewards):
+            # NaN is invisible to set() (nan != nan) and to every variance
+            # comparison, so an all-NaN or mixed group reads as varying -
+            # and inf/nan rewards propagate into GRPO advantages
+            pruned.append((g, "non-finite reward — untrustworthy"))
             continue
         if comps and all(not (c or "").strip() for c in comps):
             pruned.append((g, "all completions empty"))

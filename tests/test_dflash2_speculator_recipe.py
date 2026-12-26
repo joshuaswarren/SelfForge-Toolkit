@@ -1,4 +1,5 @@
 """Unit tests for scripts/dflash2_speculator_recipe.py (Workbook #76)."""
+import math
 import re
 import sys
 from pathlib import Path
@@ -348,6 +349,22 @@ def test_glm_loop_taps_span_coda_to_pre_norm():
         d2.glm_loop_taps(82, 3)
 
 
+def test_glm_loop_taps_single_count():
+    # count=1 has no intervals to space over; it must not divide by
+    # count - 1 = 0. The single tap sits at the committed loop output.
+    assert d2.glm_loop_taps(82, 24, count=1) == [82]
+    assert d2.glm_loop_taps(82, 0, count=1) == [82]
+
+
+@pytest.mark.parametrize("count", [0, -1, -5])
+def test_glm_loop_taps_count_below_one_refused(count):
+    # count <= 0 used to fall through to `coda_layers / (count - 1)`
+    # and either crash (ZeroDivisionError at count=1) or silently
+    # return an empty tap list (count <= 0).
+    with pytest.raises(ValueError, match="tap count"):
+        d2.glm_loop_taps(82, 24, count=count)
+
+
 @pytest.mark.parametrize("tap", [81, 107])
 def test_a_tap_outside_the_coda_is_refused(tap):
     r = d2.DFlash2TrainRecipe(verifier_num_hidden_layers=78, tap_layer_ids=[82, tap], **GLM_54)
@@ -378,3 +395,210 @@ def test_physical_taps_are_unchanged_when_no_loop_is_declared():
     r.validate()
     assert r.effective_layers is None
     assert r.resolved_tap_layers() == [4, 20, 36]
+
+
+# ---------------------------------------------------------------- OmegaLoop
+def test_mtp_position_weights_decay_front_loaded():
+    w = d2.mtp_position_weights(8)
+    assert len(w) == 8
+    assert w[0] == 1.0
+    assert w[0] > w[-1]
+    assert w[1] == pytest.approx(math.exp(-1 / 7.0))
+
+
+@pytest.mark.parametrize("bad", [0, -1, 2.5, True, "8"])
+def test_mtp_position_weights_refuses_bad_block(bad):
+    with pytest.raises(ValueError):
+        d2.mtp_position_weights(bad)
+
+
+def test_mtp_position_weights_refuses_bad_decay():
+    for bad in (0, -1, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            d2.mtp_position_weights(8, decay=bad)
+
+
+def test_omegaloop_mtp_loss_finite_and_front_weighted():
+    torch.manual_seed(0)
+    b, m, v = 4, 8, 32
+    logits = torch.randn(b, m, v)
+    targets = torch.randint(0, v, (b, m))
+    teacher = torch.softmax(torch.randn(b, m, v), dim=-1)
+    loss, stats = d2.omegaloop_mtp_loss(logits, targets, teacher)
+    assert torch.isfinite(loss).item()
+    assert stats["weight_sum"] == pytest.approx(sum(math.exp(-j / 7.0) for j in range(m)))
+    # matching the teacher is the loss floor: q=p zeroes the L1 term, and a
+    # teacher concentrated on the targets keeps the CE term near zero, while
+    # a uniform drafter pays both
+    teacher = torch.full((b, m, v), 1e-3)
+    teacher.scatter_(-1, targets.unsqueeze(-1), 0.9)
+    teacher = teacher / teacher.sum(-1, keepdim=True)
+    loss_perfect, stats_perfect = d2.omegaloop_mtp_loss(teacher.log(), targets, teacher)
+    assert stats_perfect["l1_mean"] == pytest.approx(0.0, abs=1e-5)
+    loss_uniform, _ = d2.omegaloop_mtp_loss(torch.zeros(b, m, v), targets, teacher)
+    assert loss_perfect.item() < loss_uniform.item()
+
+
+def test_omegaloop_mtp_loss_refuses_grad_teacher():
+    """Stop-gradient: a teacher that still tracks grad leaks MTP loss into the
+    backbone — refuse instead of silently corrupting the frozen trunk."""
+    logits = torch.randn(2, 4, 8)
+    targets = torch.randint(0, 8, (2, 4))
+    teacher = torch.softmax(torch.randn(2, 4, 8), dim=-1).requires_grad_()
+    with pytest.raises(ValueError, match="stop-gradient|detach"):
+        d2.omegaloop_mtp_loss(logits, targets, teacher)
+
+
+def test_omegaloop_mtp_loss_shape_guards():
+    logits = torch.randn(2, 4, 8)
+    targets = torch.randint(0, 8, (2, 4))
+    teacher = torch.softmax(torch.randn(2, 4, 8), dim=-1)
+    with pytest.raises(ValueError):
+        d2.omegaloop_mtp_loss(torch.randn(4, 8), targets, teacher)
+    with pytest.raises(ValueError):
+        d2.omegaloop_mtp_loss(logits, torch.randint(0, 8, (2, 3)), teacher)
+    with pytest.raises(ValueError):
+        d2.omegaloop_mtp_loss(logits, targets, torch.softmax(torch.randn(2, 5, 8), -1))
+
+
+@pytest.mark.parametrize("bad_target", [-100, -1, 8, 99])
+def test_omegaloop_mtp_loss_refuses_negative_and_oob_targets(bad_target):
+    """Negative target IDs (such as -100 ignore tokens) must fail closed instead
+    of being clamped to token 0 and training CE on token 0."""
+    logits = torch.randn(2, 4, 8)
+    targets = torch.randint(0, 8, (2, 4))
+    targets[1, 2] = bad_target
+    teacher = torch.softmax(torch.randn(2, 4, 8), dim=-1)
+    with pytest.raises(ValueError, match="target_ids must lie in"):
+        d2.omegaloop_mtp_loss(logits, targets, teacher)
+
+
+def test_omegaloop_mtp_loss_target_dtype_guards():
+    logits = torch.randn(2, 4, 8)
+    teacher = torch.softmax(torch.randn(2, 4, 8), dim=-1)
+    targets_i64 = torch.randint(0, 8, (2, 4), dtype=torch.int64)
+    loss_i64, _ = d2.omegaloop_mtp_loss(logits, targets_i64, teacher)
+    loss_i32, _ = d2.omegaloop_mtp_loss(logits, targets_i64.to(torch.int32), teacher)
+    assert torch.allclose(loss_i64, loss_i32)
+    for bad in (torch.zeros((2, 4), dtype=torch.bool), torch.zeros((2, 4), dtype=torch.float32)):
+        with pytest.raises(ValueError, match="integer tensor"):
+            d2.omegaloop_mtp_loss(logits, bad, teacher)
+
+
+@pytest.mark.parametrize("shape", [(0, 4, 8), (2, 0, 8), (2, 4, 0)])
+def test_omegaloop_mtp_loss_refuses_empty_dims(shape):
+    b, m, _ = shape
+    logits = torch.zeros(shape)
+    targets = torch.zeros((b, m), dtype=torch.int64)
+    teacher = torch.zeros(shape)
+    with pytest.raises(ValueError, match="must all be >= 1"):
+        d2.omegaloop_mtp_loss(logits, targets, teacher)
+
+
+def test_omegaloop_mtp_loss_refuses_bool_scalars():
+    """Scalar params must stay cheap metadata checks -- full tensor scans in a
+    per-step loss would sync the device every call (w1a CHANGES)."""
+    logits = torch.randn(2, 4, 8)
+    targets = torch.randint(0, 8, (2, 4))
+    teacher = torch.softmax(torch.randn(2, 4, 8), dim=-1)
+
+    with pytest.raises(ValueError, match="mtp lambda"):
+        d2.omegaloop_mtp_loss(logits, targets, teacher, lam=True)
+    with pytest.raises(ValueError, match="mtp weight decay"):
+        d2.omegaloop_mtp_loss(logits, targets, teacher, decay=True)
+
+
+def test_first_pass_kv_context_is_enforced():
+    assert d2.assert_first_pass_kv(1) == 0
+    for bad in (0, 2, 4):
+        with pytest.raises(ValueError, match="first-pass"):
+            d2.assert_first_pass_kv(bad)
+
+
+def test_default_depth_counts_are_flops_aligned():
+    counts = d2.validate_loop_depth_counts((28, 16, 12, 8), 64, 2)
+    assert counts == (28, 16, 12, 8)
+    # 28 + 16 + 12 + 8 = 64 sequences; 28*1 + 16*2 + 12*3 + 8*4 = 128 passes
+    assert sum(counts) == 64
+    assert sum((k + 1) * n for k, n in enumerate(counts)) == 128
+
+
+def test_depth_counts_refuse_misalignment():
+    # wrong batch total
+    with pytest.raises(ValueError, match="sum"):
+        d2.validate_loop_depth_counts((27, 16, 12, 8), 64, 2)
+    # sums to 64 but spends 124 passes, not 128
+    with pytest.raises(ValueError, match="FLOPs"):
+        d2.validate_loop_depth_counts((32, 16, 12, 4), 64, 2)
+    # non-positive / non-int entries
+    with pytest.raises(ValueError):
+        d2.validate_loop_depth_counts((28, 0, 12, 8), 64, 2)
+    with pytest.raises(ValueError):
+        d2.validate_loop_depth_counts((28.5, 16, 12, 8), 64, 2)
+
+
+def test_loop_depth_assignments_shuffles_but_keeps_counts():
+    for seed in (0, 1, 2):
+        depths = d2.loop_depth_assignments((28, 16, 12, 8), 64, 2, seed=seed)
+        assert len(depths) == 64
+        assert depths.count(1) == 28 and depths.count(2) == 16
+        assert depths.count(3) == 12 and depths.count(4) == 8
+    # same seed -> same shuffle; different seeds -> (almost surely) different order
+    a = d2.loop_depth_assignments((28, 16, 12, 8), 64, 2, seed=7)
+    b = d2.loop_depth_assignments((28, 16, 12, 8), 64, 2, seed=7)
+    c = d2.loop_depth_assignments((28, 16, 12, 8), 64, 2, seed=8)
+    assert a == b and a != c
+
+
+def test_drafter_param_budget_and_check():
+    budget = d2.mtp_drafter_param_budget(4_786_000_000)
+    assert budget == int(4_786_000_000 * 0.007)
+    d2.check_drafter_param_budget(33_500_000, 4_786_000_000)
+    with pytest.raises(ValueError, match="budget|attention-only"):
+        d2.check_drafter_param_budget(60_000_000, 4_786_000_000)
+    with pytest.raises(ValueError):
+        d2.mtp_drafter_param_budget(0)
+    with pytest.raises(ValueError):
+        d2.mtp_drafter_param_budget(1000, fraction=1.5)
+
+
+def test_omegaloop_options_validate_and_yaml():
+    opts = d2.OmegaLoopOptions()
+    opts.validate()
+    y = opts.to_yaml_dict()
+    assert y["drafter"]["kv_context"] == "first-pass"
+    assert y["drafter"]["stop_gradient"] is True
+    assert y["drafter"]["param_fraction"] == 0.007
+    assert y["drafter"]["mask_embeddings"] == 7
+    assert y["stochastic_loop_training"]["depth_counts"] == [28, 16, 12, 8]
+
+
+def test_omegaloop_options_refuse_deep_kv_and_disabled_stopgrad():
+    with pytest.raises(ValueError):
+        d2.OmegaLoopOptions(kv_context_pass=2).validate()
+    with pytest.raises(ValueError):
+        d2.OmegaLoopOptions(stop_gradient=False).validate()
+    with pytest.raises(ValueError):
+        d2.OmegaLoopOptions(loop_depth_counts=(64, 0, 0, 0)).validate()
+    with pytest.raises(ValueError):
+        d2.OmegaLoopOptions(mtp_lambda=1.5).validate()
+
+
+def test_recipe_omegaloop_integrates_yaml_and_cli():
+    recipe = d2.DFlash2TrainRecipe(tap_layer_ids=[4, 20, 36])
+    recipe.omegaloop = d2.OmegaLoopOptions()
+    recipe.validate()
+    y = recipe.to_speculators_yaml_dict()
+    assert y["selfforge_extensions"]["omegaloop"]["drafter"]["kv_context"] == "first-pass"
+    argv = recipe.speculators_cli_argv(data_path="d", save_path="s")
+    assert "--omegaloop-loop-depth-counts" in argv
+    assert "28" in argv and "16" in argv and "12" in argv and "8" in argv
+    d = recipe.to_dict()
+    assert "omegaloop" in d
+
+
+def test_recipe_without_omegaloop_keeps_yaml_clean():
+    recipe = d2.DFlash2TrainRecipe(tap_layer_ids=[4, 20, 36])
+    y = recipe.to_speculators_yaml_dict()
+    assert "omegaloop" not in y["selfforge_extensions"]
+    assert "omegaloop" not in recipe.to_dict()

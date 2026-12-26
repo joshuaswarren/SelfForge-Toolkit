@@ -349,3 +349,80 @@ def test_rows_that_differ_only_in_a_number_are_not_duplicates(tmp_path):
     rows = [{"op": "x", "speedup": 1.5}, {"op": "x", "speedup": 2.0}]
     rep = hy.run_hygiene([_traces(tmp_path, rows)], _heldout_benches(), near_dedup=False)
     assert rep["counts"]["clean"] == 2
+
+
+# ---------------------------------------------------------------------------
+# shapes and inputs that used to pass without being checked
+
+# One word per line: an escaped newline would glue the words together and hide them.
+LEAKED_CODE = SECRET_PHRASE.replace(" ", "\n")
+
+
+def _call(arguments, name="write", call_id="call_1"):
+    return {"role": "assistant", "content": None,
+            "tool_calls": [{"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}}]}
+
+
+@pytest.mark.parametrize("row", [
+    {"messages": [{"role": "assistant", "content": [{"type": "text", "text": LEAKED_CODE}]}]},
+    {"messages": [{"role": "assistant", "content": "done", "reasoning_content": LEAKED_CODE}]},
+    {"messages": [_call({"code": LEAKED_CODE})]},
+    {"messages": [_call(json.dumps({"code": LEAKED_CODE}))]},
+    {"messages": [_call("not JSON: " + LEAKED_CODE)]},
+    {"messages": [{"role": "assistant", "tool_calls": [{"name": "write", "arguments": {"code": LEAKED_CODE}}]}]},
+    {"messages": [], "payload": LEAKED_CODE},
+    {"messages": [{"role": "assistant", "content": ""}], "payload": LEAKED_CODE},
+    {"prompt": [{"role": "user", "content": LEAKED_CODE}], "completion": "done"},
+    {"prompt": [{"role": "user", "content": "hi"}], "payload": LEAKED_CODE},
+    {"prompt": ["pick a role"], "payload": LEAKED_CODE},
+    {"prompt": "hi", "response": "done", "reasoning_content": LEAKED_CODE},
+], ids=["content-parts", "reasoning", "tool-args", "tool-args-json", "tool-args-text", "tool-args-flat",
+        "no-messages", "blank-messages", "chat-prompt", "beside-chat-prompt", "beside-list-prompt", "row-reasoning"])
+def test_a_leak_is_caught_wherever_a_chat_row_keeps_text(tmp_path, row):
+    rep = hy.run_hygiene([_traces(tmp_path, [row])], _benches(tmp_path))
+    assert rep["counts"]["contaminated"] == 1 and rep["counts"]["clean"] == 0
+
+
+def test_chats_that_differ_only_in_a_tool_call_are_not_duplicates(tmp_path):
+    path = {"path": "a.py"}
+    calls = _call(path), _call({"path": "b.py"}), _call(path, name="read"), _call(path, call_id="call_2")
+    rows = [{"messages": [m]} for m in calls]
+    rep = hy.run_hygiene([_traces(tmp_path, rows)], _benches(tmp_path), near_dedup=False)
+    assert [q["index"] for q in rep["quarantine"]] == [3]  # a new id alone does not make a new chat
+    assert rep["counts"]["clean"] == 3
+
+
+def test_an_empty_benchmark_file_is_refused(tmp_path):
+    """A download that failed must not turn into a firewall that passes every row."""
+    folder = tmp_path / "corpus"
+    folder.mkdir()
+    _write_jsonl(folder / "good.jsonl", [{"prompt": SECRET_PHRASE}])
+    for name in ("bad.jsonl", "bad.txt"):
+        (folder / name).write_text("\n")
+        for path in (folder, folder / name):
+            with pytest.raises(ValueError, match=f"{name} is empty"):
+                hy.load_bench(path)
+        (folder / name).unlink()
+
+
+def _refused(capsys, tmp_path, *argv):
+    with pytest.raises(SystemExit) as stop:
+        hy.main([*map(str, argv), "--out-dir", str(tmp_path / "out")])
+    assert stop.value.code == 2 and not (tmp_path / "out").exists()
+    return capsys.readouterr().err
+
+
+def test_main_refuses_traces_without_a_row(tmp_path, capsys):
+    empty = tmp_path / "empty.jsonl"
+    empty.write_text("\n")
+    bench = _write_jsonl(tmp_path / "b.jsonl", [{"prompt": SECRET_PHRASE}])
+    assert "no trace rows" in _refused(capsys, tmp_path, "--traces", empty, "--bench", f"b:{bench}")
+
+
+@pytest.mark.parametrize("name, extra", [("b", ["--bench", "b:{other}"]), ("optbench-v5", ["--bench-v5"])])
+def test_main_refuses_two_benchmarks_with_one_name(tmp_path, capsys, name, extra):
+    """The second used to replace the first, so its leaks passed."""
+    leak = _write_jsonl(tmp_path / "leak.jsonl", [{"prompt": SECRET_PHRASE}])
+    other = _write_jsonl(tmp_path / "other.jsonl", [{"prompt": "nothing alike"}])
+    err = _refused(capsys, tmp_path, "--traces", leak, "--bench", f"{name}:{leak}", *(e.format(other=other) for e in extra))
+    assert f"{name!r} is given twice" in err

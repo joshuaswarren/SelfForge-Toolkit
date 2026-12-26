@@ -15,8 +15,25 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from eval_artifacts import atomic_texts, require_distinct_paths  # noqa: E402
 import quiet_host_gate as qhg  # noqa: E402
 import token_accounting as ta  # noqa: E402
+
+
+def _bar_met(verdict: dict, min_speedup: float) -> bool:
+    """Only a pass that clears the speedup bar ends the retry loop; a pass
+    below the bar is feedback-worthy like any other miss."""
+    return verdict.get("verdict") == "pass" and (verdict.get("speedup") or 0) >= min_speedup
+
+
+def _slow_pass_feedback(verdict: dict, min_speedup: float) -> str:
+    """A pass under the bar is a miss on speed, not a failure: feedback_msg
+    is written for failing verdicts (the in-repo v5 forms tell the model the
+    kernel "did not pass verification", and read a "reason" a pass lacks), so
+    this case builds its own message with the two numbers that matter."""
+    return (f"The submitted kernel passed verification, but its measured "
+            f"speedup {verdict.get('speedup') or 0:.3g}x is below the "
+            f"{min_speedup:g}x bar. Keep it correct and make it faster.")
 
 
 def server_props(endpoint: str, timeout: float = 5.0, *, model: str | None = None) -> dict | None:
@@ -69,10 +86,7 @@ def chat_with_usage(
     with urllib.request.urlopen(req, timeout=900) as r:
         payload = json.loads(r.read())
     gen_s = time.monotonic() - t0
-    msg = payload["choices"][0]["message"]
-    content = msg.get("content") or ""
-    reasoning = msg.get("reasoning_content") or ""
-    text = content or reasoning
+    text, reasoning = ta.completion_text(payload)
     prompt_text = "\n".join(str(m.get("content") or "") for m in messages)
     sample = ta.extract_usage_tokens(
         payload, text=text, prompt_text=prompt_text, reasoning_text=reasoning
@@ -125,7 +139,16 @@ def main() -> int:
     ap.add_argument("--llama-server-flags", default="",
                     help="exact llama-server launch flags, stamped into the summary")
     args = ap.parse_args()
+    if args.turns < 1:
+        ap.error("--turns must be at least 1")
+    if args.tasks < 0:
+        ap.error("--tasks must be nonnegative")
 
+    summary_path = args.out.with_suffix(".summary.json")
+    try:
+        require_distinct_paths({"--out": args.out, "summary": summary_path})
+    except ValueError as exc:
+        ap.error(str(exc))
     props = server_props(args.endpoint, model=args.model)
     effort_levels = reasoning_effort_levels(props)
     effort = args.reasoning_effort
@@ -149,6 +172,8 @@ def main() -> int:
     tasks = load_tasks_v4()
     if args.tasks:
         tasks = tasks[: args.tasks]
+    if not tasks:
+        ap.error("no OptBench-v4 tasks selected")
 
     sampling = {"temperature": args.temperature}
     if args.top_p is not None:
@@ -158,8 +183,7 @@ def main() -> int:
 
     passed = gpu_wins = failed = 0
     token_records: list[ta.TaskTokenRecord] = []
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    with args.out.open("w") as out:
+    with atomic_texts(args.out, summary_path) as (out, summary_out):
         for i, task in enumerate(tasks):
             t0 = time.monotonic()
             messages = [{"role": "user", "content": task_prompt(task)}]
@@ -180,16 +204,27 @@ def main() -> int:
                 gen_s_total += turn_gen_s
                 any_est = any_est or sample.estimated
                 src = extract(body)
-                verdict = verify_kernel(src, task, device=args.device, min_speedup=MIN_SPEEDUP)
-                if verdict["verdict"] == "pass":
+                try:
+                    verdict = verify_kernel(src, task, device=args.device,
+                                            min_speedup=MIN_SPEEDUP)
+                except Exception as exc:  # noqa: BLE001
+                    # A candidate kernel can fault the verifier's device
+                    # backend (corrupt CUDA/MPS tensor state, OOM) — that is
+                    # a failed task, not a dead run: the OptBench-Apple
+                    # evaluator makes the same call for the same reason.
+                    verdict = {"verdict": "fail",
+                               "reason": f"verify error: {type(exc).__name__}: {exc}"}
+                if _bar_met(verdict, MIN_SPEEDUP):
                     break
                 if turn + 1 < args.turns:
+                    feedback = (feedback_msg(verdict) if verdict["verdict"] != "pass"
+                                else _slow_pass_feedback(verdict, MIN_SPEEDUP))
                     messages += [
                         {"role": "assistant", "content": body},
-                        {"role": "user", "content": feedback_msg(verdict)},
+                        {"role": "user", "content": feedback},
                     ]
             wall_s = time.monotonic() - t0
-            solved = verdict["verdict"] == "pass" and (verdict.get("speedup") or 0) >= MIN_SPEEDUP
+            solved = _bar_met(verdict, MIN_SPEEDUP)
             token_records.append(ta.TaskTokenRecord(
                 task_id=task.task_id,
                 solved=solved,
@@ -231,35 +266,35 @@ def main() -> int:
                 f"pass={passed} gpu_wins={gpu_wins} tok={tot_toks}",
                 flush=True,
             )
-    tokens_summary = ta.aggregate_tokens_to_solve(token_records)
-    gpu_names = [args.gpu_name] if args.gpu_name else qhg.gpu_names()
-    summary = {
-        "schema": "muse-glimmer-optbench-v4/1",
-        "endpoint": args.endpoint,
-        "model": args.model,
-        "environment": {
-            "gpu_names": gpu_names,
-            "llama_server_flags": args.llama_server_flags or None,
-            "server_props": props,
-            "reasoning_effort_levels": effort_levels,
-            "reasoning_effort_mode": "pinned" if effort is not None else "server-default",
-            "request_payload": {
-                **sampling,
-                "max_tokens": 2048,
-                "top_p": sampling.get("top_p"),
-                "reasoning_effort": sampling.get("reasoning_effort"),
+        tokens_summary = ta.aggregate_tokens_to_solve(token_records)
+        gpu_names = [args.gpu_name] if args.gpu_name else qhg.gpu_names()
+        summary = {
+            "schema": "muse-glimmer-optbench-v4/1",
+            "endpoint": args.endpoint,
+            "model": args.model,
+            "environment": {
+                "gpu_names": gpu_names,
+                "llama_server_flags": args.llama_server_flags or None,
+                "server_props": props,
+                "reasoning_effort_levels": effort_levels,
+                "reasoning_effort_mode": "pinned" if effort is not None else "server-default",
+                "request_payload": {
+                    **sampling,
+                    "max_tokens": 2048,
+                    "top_p": sampling.get("top_p"),
+                    "reasoning_effort": sampling.get("reasoning_effort"),
+                },
             },
-        },
-        "tasks": len(tasks),
-        "parity_pass": passed,
-        "gpu_wins": gpu_wins,
-        "fail": failed,
-        "min_speedup": MIN_SPEEDUP,
-        "gen4_baseline_gpu_wins": 34,
-        "total_tokens_to_solve": tokens_summary,
-    }
+            "tasks": len(tasks),
+            "parity_pass": passed,
+            "gpu_wins": gpu_wins,
+            "fail": failed,
+            "min_speedup": MIN_SPEEDUP,
+            "gen4_baseline_gpu_wins": 34,
+            "total_tokens_to_solve": tokens_summary,
+        }
+        summary_out.write(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary, indent=2))
-    args.out.with_suffix(".summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     return 0
 
 

@@ -93,3 +93,106 @@ def test_cli_exit_codes(tmp_path):
         r["critic_score"] = 0.5                        # flat score = no margin
     p.write_text("\n".join(json.dumps(r) for r in rows))
     assert cb.main(["--input", str(p), "--min-margin", "0.05"]) == 1
+
+
+def test_sigmoid_saturates_instead_of_overflowing():
+    # std floors at 1e-9, so a held-out row far outside the training range
+    # gives |z| >> 709 and a bare math.exp(-z) raises OverflowError.
+    assert cb._sigmoid(1e18) == 1.0
+    assert cb._sigmoid(-1e18) == 0.0
+    probs = cb.predict_proba(["x " * 10_000_000], [1.0] * len(cb.FEATURE_NAMES), 0.0,
+                             [0.0] * len(cb.FEATURE_NAMES), [1e-9] * len(cb.FEATURE_NAMES))
+    assert probs == [1.0]  # z ~ +1e16 saturates at 1, not OverflowError
+
+
+def test_predict_proba_far_from_training_distribution_no_crash():
+    # uniform training features -> std = 1e-9 -> a 10M-char text is ~1e16 stddevs out
+    X = [[0.0] * len(cb.FEATURE_NAMES) for _ in range(10)]
+    y = [i % 2 for i in range(10)]
+    w, b, mean, std = cb.fit_logistic(X, y, epochs=10)
+    probs = cb.predict_proba(["x " * 10_000_000], w, b, mean, std)
+    assert len(probs) == 1 and 0.0 <= probs[0] <= 1.0
+
+
+@pytest.mark.parametrize("bad", [float("inf"), float("-inf"), float("nan"),
+                                 10 ** 400, "not-a-score", [1]])
+def test_non_finite_learned_score_is_refused_not_scored(bad):
+    # Infinity would win every AUC comparison and claim beats_baseline; NaN and
+    # out-of-float-range values are not measurements either. The row is refused.
+    rows = _surface_correlated_rows(10)
+    for r in rows:
+        r["critic_score"] = 0.5
+    rows[3]["critic_score"] = bad
+    with pytest.raises(ValueError):
+        cb.evaluate(rows)
+
+
+def test_cli_refuses_a_poisoned_score_with_exit_2(tmp_path):
+    rows = _surface_correlated_rows(10)
+    for r in rows:
+        r["critic_score"] = 0.5
+    rows[0]["critic_score"] = float("inf")
+    p = tmp_path / "rows.jsonl"
+    p.write_text("\n".join(json.dumps(r) for r in rows))
+    assert cb.main(["--input", str(p)]) == 2  # refused, never "beats_baseline"
+
+
+def test_finite_scores_still_evaluate():
+    rows = _surface_correlated_rows(10)
+    for r in rows:
+        r["critic_score"] = 1.0 if len(r["text"]) > 100 else 0.0
+    rep = cb.evaluate(rows, folds=2)
+    assert rep["learned"]["auc"] == 1.0
+
+
+def _reference_oof(rows, folds, seed):
+    """The per-fold path this change replaced: features recomputed in every fold."""
+    texts = [str(r["text"]) for r in rows]
+    labels = [1 if r["label"] else 0 for r in rows]
+    k = max(2, min(folds, min(sum(labels), len(labels) - sum(labels)) or folds))
+    k = max(2, min(k, len(labels)))
+    oof = [0.0] * len(texts)
+    for held in cb._stratified_folds(labels, k, seed):
+        train = [i for i in range(len(texts)) if i not in set(held)]
+        X = [[cb.surface_features(texts[i])[n] for n in cb.FEATURE_NAMES] for i in train]
+        w, b, mean, std = cb.fit_logistic(X, [labels[i] for i in train])
+        for i, p in zip(held, cb.predict_proba([texts[i] for i in held], w, b, mean, std)):
+            oof[i] = p
+    return oof, labels
+
+
+def test_each_row_is_featurized_once_not_once_per_fold(monkeypatch):
+    rows = _surface_correlated_rows(40, seed=3)
+    calls = []
+    real = cb.surface_features
+
+    def counting(text):
+        calls.append(text)
+        return real(text)
+
+    monkeypatch.setattr(cb, "surface_features", counting)
+    rep = cb.evaluate(rows, folds=5, seed=0)
+    assert rep["folds"] == 5
+    assert len(calls) == len(rows)     # one text scan per row
+    assert len(calls) < 5 * len(rows)  # the old path rescanned once per fold
+
+
+def test_the_reused_features_score_identically_to_the_per_fold_path():
+    rows = _surface_correlated_rows(40, seed=3)
+    rep = cb.evaluate(rows, folds=5, seed=0)
+    oof, labels = _reference_oof(rows, 5, 0)
+    assert rep["baseline"] == cb._metrics(oof, labels)
+
+
+def test_predict_proba_still_scores_texts():
+    rows = _surface_correlated_rows(12, seed=1)
+    texts = [str(r["text"]) for r in rows]
+    labels = [1 if r["label"] else 0 for r in rows]
+    X = [[cb.surface_features(t)[n] for n in cb.FEATURE_NAMES] for t in texts]
+    w, b, mean, std = cb.fit_logistic(X, labels)
+    want = []
+    for t in texts:
+        f = cb.surface_features(t)
+        x = [(f[cb.FEATURE_NAMES[j]] - mean[j]) / std[j] for j in range(len(cb.FEATURE_NAMES))]
+        want.append(cb._sigmoid(sum(wj * xj for wj, xj in zip(w, x)) + b))
+    assert cb.predict_proba(texts, w, b, mean, std) == want

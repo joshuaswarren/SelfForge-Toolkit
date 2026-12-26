@@ -1,0 +1,130 @@
+# R&D optimization trajectory (`selfforge/rd_trajectory.py`)
+
+One JSONL row per closed turn of the RSI-1 / RSI-3 loops. A turn runs six stages in order:
+
+```
+hypothesis -> coreglass_profile -> patch -> bit_parity -> matched_abba -> decision
+```
+
+A `selfforge-rd-trajectory/1` row records all six, with the hardware the turn was measured on
+and the commit the patch applies to. Every field is required and no other field is allowed.
+
+| field | type | rule |
+|---|---|---|
+| `schema` | string | `"selfforge-rd-trajectory/1"` |
+| `trajectory_id` | string | one-line label, unique in a file |
+| `loop` | string | `"rsi1"` or `"rsi3"` |
+| `hardware_id` | string | one-line label of the measured device |
+| `commit_sha` | string | full 40-character lowercase git SHA the patch applies to (the "before" side) |
+| `hypothesis` | object | `text` non-empty; `fingerprint` equals `fingerprint(text)` |
+| `coreglass_profile` | object | `report_sha256` of the report; `counters`: one or more name -> finite number |
+| `patch` | object | `diff` non-empty; `sha256` of the diff text |
+| `bit_parity` | object | `ok` boolean; `base_digest` and `patch_digest` (both or neither); `max_abs_err` >= 0 or null |
+| `matched_abba` | object or null | `rounds` integer >= 1; `unit`; `higher_is_better` boolean; `before_median` and `after_median` finite and > 0 |
+| `decision` | object | `verdict` `"keep"` or `"revert"`; `min_speedup` >= 1; `dead_end` null, `"parity_mismatch"` or `"no_gain"` |
+
+Parity needs evidence: the two output digests (then `ok` must say whether they are equal),
+or `max_abs_err`, or both. Numbers are JSON numbers; `true`, `NaN` and `Infinity` are not.
+
+## The decision follows from the measurements
+
+`decide` derives the decision, and a row that records a different one is invalid.
+
+| measured | verdict | `dead_end` | `matched_abba` |
+|---|---|---|---|
+| parity failed | revert | `"parity_mismatch"` | null |
+| speedup <= 1 | revert | `"no_gain"` | required |
+| 1 < speedup < `min_speedup` | revert | null | required |
+| speedup >= `min_speedup` | keep | null | required |
+
+Speedup is `after_median / before_median` when higher is better, else
+`before_median / after_median`, compared as exact decimals: 11.8 -> 12.036 tok/s meets a 1.02
+bar although the float quotient is 1.0199999999999998. A gain under the bar is reverted but is
+not a dead end: the idea was not falsified. A blocked turn (the patch did not apply, the build
+failed, the host was down) measured nothing and is not a trajectory.
+
+## Example
+
+```json
+{
+  "schema": "selfforge-rd-trajectory/1",
+  "trajectory_id": "rsi1:gen9-fp8-a1b2:0007",
+  "loop": "rsi1",
+  "hardware_id": "m4-max",
+  "commit_sha": "0123456789abcdef0123456789abcdef01234567",
+  "hypothesis": {"text": "Hoist the row stride out of the gemv inner loop", "fingerprint": "7f8641ea79c33e18"},
+  "coreglass_profile": {
+    "report_sha256": "bbd565b111ae3978ac153db249d4573a7e4e970e3567280722ce4a6ad877303c",
+    "counters": {"gemv_share_pct": 61.5, "tok_s": 40.1}
+  },
+  "patch": {
+    "diff": "--- a/gemv_f32.comp\n+++ b/gemv_f32.comp\n@@ -1 +1 @@\n-acc += a[r * stride + i] * x[i];\n+acc += a[row + i] * x[i];\n",
+    "sha256": "5a27b4f6b73794b6a2cffc4099283597feb591e3a649534b471484f4d1e3f0e8"
+  },
+  "bit_parity": {"ok": true, "base_digest": "9f2c41aa", "patch_digest": "9f2c41aa", "max_abs_err": null},
+  "matched_abba": {"rounds": 4, "unit": "decode_tok_s", "higher_is_better": true,
+                   "before_median": 40.0, "after_median": 42.0},
+  "decision": {"verdict": "keep", "min_speedup": 1.02, "dead_end": null}
+}
+```
+
+## Library and command
+
+```python
+from selfforge import rd_trajectory as rd
+
+row = rd.build(trajectory_id=..., loop="rsi1", hardware_id=..., commit_sha=..., hypothesis=...,
+               coreglass_profile=..., patch_diff=..., bit_parity={"ok": True, "max_abs_err": 0.0},
+               matched_abba=..., min_speedup=1.02)   # derives fingerprint, patch hash, decision
+rd.validate(row)            # every problem as "field: reason"; [] when the row conforms
+rd.append(path, row)        # refuses an invalid row, an invalid file or a repeated trajectory_id
+rd.write(path, rows)        # atomic replace; nothing is written when any row is invalid
+rd.load(path)               # TrajectoryError names the file and line
+```
+
+```bash
+python3 -m selfforge.rd_trajectory validate trajectories.jsonl   # exit 0 when every row conforms, else 1
+```
+
+Files are written one canonical line per row (sorted keys, no spaces), so the same rows give
+the same bytes. Reading refuses `NaN`, `Infinity` and an object that repeats a key.
+
+## Harvester hooks
+
+**RSI-1: the per-GPU campaign journal** (`scripts/campaign_state.py`)
+
+```bash
+python3 scripts/campaign_state.py trajectory --campaign gen9-fp8-a1b2 --row turn.json
+```
+
+The row must conform and its `hardware_id` must be the campaign's GPU. It is appended to
+`trajectories/<cid>.jsonl`. A turn tagged a dead end also enters `deadends.jsonl` (the two
+fingerprints are the same function), so `deadend check` finds the hypothesis however it is
+re-phrased. Recording the same row again changes nothing; the same `trajectory_id` with other
+content is refused. `resume` reports the campaign's keep / revert / dead-end counts.
+
+**RSI-3: the verified-win stager** (`scripts/rsi3_stage_verified_wins.py`)
+
+```bash
+python3 scripts/rsi3_stage_verified_wins.py --traces traces.jsonl --out staged \
+    --trajectory-out staged/trajectories.jsonl --loop-context loop-context.jsonl
+```
+
+Writes one row per harvested row that closed the whole loop, wins and dead ends alike, with
+`trajectory_id` `rsi3:<trace_id>`. The patch, parity and ABBA medians come from the same
+extractors the receipt uses. The stager fills in nothing the loop did not record:
+
+- `hypothesis`, `commit_sha` and `coreglass_profile` are read from fields of those names on
+  the harvested row, and the hardware from `hardware_id`, else `host` / `machine` / `hostname`
+  / `box`. A GPU model name is not a hardware id.
+- `--loop-context FILE` joins the loop's own turn journal (one JSON object per line, keyed by
+  `trace_id`) for wins whose trace rows were harvested before those fields went in-band. Journal
+  values are copied verbatim, fill only what the row lacks, and never override the row. A
+  malformed journal line, or one `trace_id` recorded twice with different context, stops the run.
+- A row still without them gets no trajectory, and `staging-manifest.json` lists it under
+  `trajectories.skipped` with what it lacks. So does a row with no patch, no parity evidence
+  or no matched medians, and one whose decision disagrees with the compiled-baseline grade.
+
+The trace files harvested before this schema carry none of the four loop fields, so they yield
+no trajectories unless the journal supplies them: `data/receipts/gen7_r6_triton_verified_traces_all.jsonl`
+gives 0 of 56 on its own.

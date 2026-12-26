@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -204,16 +205,28 @@ def mine_task(
 
     scored = []
     for c in pool:
-        score = cbs_score(float(c.get("seq_logp_base", 0.0)),
-                          float(c["seq_logp_plus"]), float(c["seq_logp_minus"]),
-                          lam)
-        scored.append((score, c))
+        lps = (float(c.get("seq_logp_base", 0.0)),
+               float(c["seq_logp_plus"]), float(c["seq_logp_minus"]))
+        if not all(math.isfinite(v) for v in lps):
+            raise ValueError(
+                "task %s: candidate %r has a non-finite seq_logp field "
+                "(base/plus/minus must all be finite) - the maj gate cannot "
+                "score it" % (tid, str(c.get("answer", ""))[:40]))
+        scored.append((cbs_score(*lps, lam), c))
     scored.sort(key=lambda e: e[0], reverse=True)
     cbs_score_val, cbs_cand = scored[0]
     cbs_answer = str(cbs_cand.get("answer", ""))
     cbs_ok = _verify(task, cbs_answer, verify_fn)
 
-    maj_calls = sum(int(c.get("calls", 1)) for c in pool)
+    maj_calls = 0
+    for c in pool:
+        v = c.get("calls", 1)
+        if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                or (isinstance(v, float) and not math.isfinite(v)) or v < 0:
+            raise ValueError(
+                "task %s: candidate calls must be a finite non-negative "
+                "number, got %r" % (tid, v))
+        maj_calls += int(v)
     # Re-rank scoring costs one oracle call per candidate (the contrastive
     # forward), so matched budget = candidate count, not generations.
     cbs_calls = len(pool)

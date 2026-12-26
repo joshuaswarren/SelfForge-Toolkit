@@ -181,18 +181,18 @@ def test_breadcrumbs_ties_rejects_bad_trims():
 
 
 def test_breadcrumbs_mask_drops_nan_deltas_like_the_unfused_mask():
-    # The pre-fusion keep-mask `abs_d >= lo & abs_d <= hi` dropped a NaN delta
-    # (NaN >= lo is False -> torch.where zeroed it). The fused drop-mask kept
-    # it: NaN < lo and NaN > hi are both False. It must be masked, not merged.
-    sft = {"w": torch.zeros(100)}
-    rl = torch.linspace(0.01, 1.0, 100)
-    rl[40] = float("nan")
-    merged, _ = lab.merge_breadcrumbs(sft, {"w": rl}, alpha=1.0, beta=0.20, gamma=0.05)
-    assert torch.isfinite(merged["w"]).all()
-    merged, _ = lab.merge_breadcrumbs_ties(
-        [sft, {"w": rl}], [0.5, 0.5], density=1.0, beta=0.20, gamma=0.05,
-        scale=1.0)
-    assert torch.isfinite(merged["w"]).all()
+    # Public merges reject non-finite checkpoints before reaching the mask.
+    delta = torch.linspace(0.01, 1.0, 100, dtype=torch.float64)
+    delta[40] = float("nan")
+    magnitudes = delta.abs()
+    lo = lab._exact_quantile_1d(magnitudes, 0.20)
+    hi = lab._exact_quantile_1d(magnitudes, 0.95)
+    keep = (magnitudes >= lo) & (magnitudes <= hi)
+    expected = torch.where(keep, delta, 0.0)
+
+    kept = lab._breadcrumbs_mask_inplace(delta, beta=0.20, gamma=0.05)
+    assert torch.equal(delta, expected)
+    assert kept == pytest.approx(keep.count_nonzero().item() / keep.numel())
 
 
 def test_ties_micro_sweep_grid_covers_winner_neighbourhood():

@@ -21,9 +21,10 @@ def flood_distances(walls: np.ndarray, sources: np.ndarray) -> np.ndarray:
     rows, cols = walls.shape
     stride = cols + 2
     # The blocked border makes every neighbor lookup valid without wrapping rows.
-    unseen = np.pad(~walls, 1).ravel().tolist()
+    open_cells = np.logical_not(walls)
+    unseen = np.pad(open_cells, 1).ravel().tolist()
     distance = [-1] * len(unseen)
-    queue = deque(np.flatnonzero(np.pad(sources & ~walls, 1)).tolist())
+    queue = deque(np.flatnonzero(np.pad(sources & open_cells, 1)).tolist())
     for cell in queue:
         distance[cell] = 0
         unseen[cell] = False

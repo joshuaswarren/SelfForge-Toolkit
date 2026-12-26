@@ -24,9 +24,10 @@ def test_flood_distances_walls_and_unreachable_region():
                                   [[0, -1, 6, 7], [1, -1, 5, -1], [2, 3, 4, -1], [-1, -1, -1, -1]])
 
 
-def test_flood_distances_multiple_sources_in_strided_rectangles():
-    walls = np.array([[0, 1, 0, 0, 0], [0, 1, 0, 1, 0]], dtype=bool)
-    sources = np.array([[1, 1, 0, 0, 0], [0, 0, 0, 0, 1]], dtype=bool)
+@pytest.mark.parametrize("dtype", [bool, np.uint8])
+def test_flood_distances_multiple_sources_in_strided_rectangles(dtype):
+    walls = np.array([[0, 1, 0, 0, 0], [0, 1, 0, 1, 0]], dtype=dtype)
+    sources = np.array([[1, 1, 0, 0, 0], [0, 0, 0, 0, 1]], dtype=dtype)
     expected = np.array([[0, -1, 3, 2, 1], [1, -1, 4, -1, 0]])
     np.testing.assert_array_equal(flood_distances(walls.T, sources.T), expected.T)
     np.testing.assert_array_equal(flood_distances(walls, np.zeros_like(sources)), np.full_like(expected, -1))

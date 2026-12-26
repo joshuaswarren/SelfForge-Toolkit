@@ -105,6 +105,59 @@ def test_dollar_literal_rows_digest_identically():
         == t.row_digest(nested)
 
 
+def test_escaped_dollar_keys_have_the_same_digest_and_dedup(tmp_path):
+    raw = br'{"a":[{"\u0024bytes":"eHk="}],"b":1}'
+    literal = b'{"a":[{"$bytes":"eHk="}],"b":1}'
+    row = json.loads(raw)
+    assert b'"$' not in raw and row == json.loads(literal)
+    for fields in (None, ("a",)):
+        assert t._row_digest_fast(row, raw, fields) == t.row_digest(row, fields)
+        wide = literal.decode().encode("utf-16")
+        assert t._row_digest_fast(json.loads(wide), wide, fields) == t.row_digest(row, fields)
+    path = tmp_path / "escaped.jsonl"
+    path.write_bytes(raw + b"\n" + literal + b"\n")
+    for fields in (None, ("a",)):
+        idx = t.build_index([path], workers=1, key_fields=fields)
+        ref = _ref_build_index([path], key_fields=fields)
+        assert idx.manifest() == ref.manifest()
+        assert idx.duplicate_rows == 1 and idx.kept_refs() == ref.kept_refs()
+
+
+def _cache_misses(monkeypatch, tmp_path, rows, *, byte_limit, entry_limit):
+    path = tmp_path / "memo.jsonl"
+    path.write_bytes(b"\n".join(rows) + b"\n")
+    monkeypatch.setattr(t, "_RAW_CACHE_BYTES", byte_limit)
+    monkeypatch.setattr(t, "_RAW_CACHE_ENTRIES", entry_limit)
+    original = t._row_digest_fast
+    misses = []
+
+    def record(row, raw, key_fields):
+        misses.append(raw)
+        return original(row, raw, key_fields)
+
+    monkeypatch.setattr(t, "_row_digest_fast", record)
+    idx = t.build_index([path], workers=1)
+    ref = _ref_build_index([path])
+    assert idx.manifest() == ref.manifest()
+    assert idx.kept_refs() == ref.kept_refs()
+    return misses
+
+
+def test_raw_memo_bounds_bytes_and_does_not_admit_oversized_rows(monkeypatch, tmp_path):
+    a, b = b'{"a":"short"}', b'{"b":"short"}'
+    large = b'{"c":"' + b"x" * 1024 + b'"}'
+    misses = _cache_misses(monkeypatch, tmp_path, [a, a, b, a, large, large, a],
+                           byte_limit=16, entry_limit=10)
+    assert misses == [a, b, a, large, large]
+
+
+def test_raw_memo_bounds_entries_and_keeps_recent_hits(monkeypatch, tmp_path):
+    a, b, c = (f'{{"i":{i}}}'.encode() for i in range(3))
+    misses = _cache_misses(monkeypatch, tmp_path, [a, b, a, c, b],
+                           byte_limit=1024, entry_limit=2)
+    assert misses == [a, b, c, b]
+
+
 def test_fast_digest_equals_row_digest():
     rows = [
         {"trace_id": "t1", "op": "x", "score": 1.5, "tags": ["a", "b"]},

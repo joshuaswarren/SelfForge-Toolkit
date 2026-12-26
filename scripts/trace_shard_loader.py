@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import array
 import base64
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor
 import contextlib
 import datetime as dt
@@ -129,12 +130,14 @@ def _row_digest_fast(row, raw: bytes | None,
     A ``json.loads`` product holds only JSON natives, so ``_normalize_value``
     is the identity except for ``$``-shaped literal keys (rewrapped) and
     non-finite floats (``allow_nan=False`` refuses them, so the fallback
-    below still produces the canonical bytes). ``raw`` carries the source
-    line: no ``\"$`` byte sequence means no ``$``-prefixed key can exist.
+    below still produces the canonical bytes). A raw JSON line can rule
+    out tag-shaped keys only when it has no dollar-key prefix, Unicode
+    escape, or NUL (which can also occur in wide-encoded JSON).
     """
     payload = _row_payload(row, key_fields)
-    if raw is not None and b'"$' not in raw and (
-            not isinstance(payload, dict) or payload.keys() not in _TAG_SHAPES):
+    if (raw is not None and b'"$' not in raw and b'\\u' not in raw
+            and b'\\U' not in raw and b'\0' not in raw
+            and (not isinstance(payload, dict) or payload.keys() not in _TAG_SHAPES)):
         try:
             return hashlib.sha256(json.dumps(
                 payload, sort_keys=True, separators=(",", ":"),
@@ -514,6 +517,8 @@ def manifest_digest(manifest: dict) -> str:
 _FORK_KEYS: tuple[str, ...] | None = None
 _FORK_BATCH = 65536
 _INDEX_PARALLEL_MIN = 2  # shards
+_RAW_CACHE_BYTES = 2 * 1024 * 1024  # retained raw bytes per shard worker
+_RAW_CACHE_ENTRIES = 2048         # also bound the Python-object overhead
 
 
 def _index_shard(path: Path):
@@ -539,7 +544,8 @@ def _index_shard(path: Path):
                 locs.tobytes(), bytes(digests), None if rshas is None else bytes(rshas)
         loads = json.loads
         digest_row = _row_digest_fast
-        raw_seen: dict[bytes, tuple[bytes, bytes]] = {}
+        raw_seen: OrderedDict[bytes, tuple[bytes, bytes]] = OrderedDict()
+        raw_seen_bytes = 0
         with open(path, "rb") as fh:
             with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
                 file_hash = hashlib.sha256(mm).hexdigest()
@@ -552,6 +558,7 @@ def _index_shard(path: Path):
                         # A byte-identical repeat line is canonically identical:
                         # emit the first occurrence's digests, skip the
                         # parse + canonicalize + hash entirely.
+                        raw_seen.move_to_end(raw)
                         digests += hit[0]
                         if rshas is not None:
                             rshas += hit[1]
@@ -561,13 +568,20 @@ def _index_shard(path: Path):
                     except ValueError as exc:
                         raise TraceShardError(
                             f"{path}: invalid JSON at offset {start}: {exc}") from exc
-                    digests += digest_row(row, raw, keys)
+                    digest = digest_row(row, raw, keys)
+                    row_sha = digest_row(row, raw, None) if rshas is not None else b""
+                    digests += digest
                     if rshas is not None:
-                        rshas += digest_row(row, raw, None)
-                        raw_seen[raw] = (bytes(digests[-32:]),
-                                         bytes(rshas[-32:]))
-                    else:
-                        raw_seen[raw] = (bytes(digests[-32:]), b"")
+                        rshas += row_sha
+                    # The cache only saves parsing work. A miss or eviction
+                    # still emits the same digests, and real dedup is later.
+                    if len(raw) <= _RAW_CACHE_BYTES:
+                        while (len(raw_seen) >= _RAW_CACHE_ENTRIES
+                               or raw_seen_bytes + len(raw) > _RAW_CACHE_BYTES):
+                            expired, _ = raw_seen.popitem(last=False)
+                            raw_seen_bytes -= len(expired)
+                        raw_seen[raw] = (digest, row_sha)
+                        raw_seen_bytes += len(raw)
     else:
         file_hash, size = file_sha256(path)
         for (row_group, row_in_group), row in iter_parquet_rows(path, _FORK_BATCH):

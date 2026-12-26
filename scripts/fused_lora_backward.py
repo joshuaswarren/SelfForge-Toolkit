@@ -15,6 +15,7 @@ No CUDA dependencies are needed for the CPU reference path.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 
@@ -160,11 +161,12 @@ def factor_gradients(x, dy, z, dz, ga, gb, scale, *, add=False, backend="auto"):
     chunk = tr.cdiv(m, parts * tile_m) * tile_m
     scratch = torch.empty((parts, tiles, tile_r, tile_w), dtype=torch.float32,
                           device=x.device) if parts > 1 else ga
-    _factor_kernel[(tiles, parts)](x, dy, z, dz, ga, gb, scratch, m, r, i, o, a_tiles, width_tiles, tiles,
-                                   parts, chunk, tile_r, tile_w, tile_m, add, scale, num_warps=4)
-    if parts > 1:
-        _reduce_factor_kernel[(tiles,)](scratch, ga, gb, r, i, o, a_tiles, width_tiles, tiles,
-                                        parts, tile_r, tile_w, add, scale, num_warps=4)
+    with torch.cuda.device(x.device) if x.is_cuda else nullcontext():
+        _factor_kernel[(tiles, parts)](x, dy, z, dz, ga, gb, scratch, m, r, i, o, a_tiles, width_tiles, tiles,
+                                       parts, chunk, tile_r, tile_w, tile_m, add, scale, num_warps=4)
+        if parts > 1:
+            _reduce_factor_kernel[(tiles,)](scratch, ga, gb, r, i, o, a_tiles, width_tiles, tiles,
+                                            parts, tile_r, tile_w, add, scale, num_warps=4)
 
 
 def dequantize_e4m3(codes, scales):
@@ -188,10 +190,11 @@ def _fp8_mm(x, codes, scales, *, transpose, backend):
     red, col = (o, i) if transpose else (i, o)
     bm, bn, bk = 32, 64, 32
     y = torch.empty((x.shape[0], col), dtype=torch.bfloat16, device=x.device)
-    _fp8_kernel[(tr.cdiv(x.shape[0], bm), tr.cdiv(col, bn))](
-        x.contiguous(), codes.view(torch.uint8), scales, y, x.shape[0], i, o, red, col, tr.cdiv(i, BLOCK),
-        transpose, scales.numel() == 1, bm, bn, bk, num_warps=4,
-    )
+    with torch.cuda.device(x.device) if x.is_cuda else nullcontext():
+        _fp8_kernel[(tr.cdiv(x.shape[0], bm), tr.cdiv(col, bn))](
+            x.contiguous(), codes.view(torch.uint8), scales, y, x.shape[0], i, o, red, col, tr.cdiv(i, BLOCK),
+            transpose, scales.numel() == 1, bm, bn, bk, num_warps=4,
+        )
     return y
 
 

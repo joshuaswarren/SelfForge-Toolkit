@@ -37,7 +37,7 @@ jobs:
       - name: Install CPU dependencies
         run: |
           python -m pip install --index-url https://download.pytorch.org/whl/cpu 'torch>=2.8'
-          python -m pip install pytest triton safetensors
+          python -m pip install pytest triton safetensors numpy
       - name: CPU reference and Triton interpreter parity (not GPU timing)
         run: python -m pytest -q tests/test_fused_lora_backward.py
 
@@ -58,7 +58,7 @@ jobs:
           echo "$RUNNER_TEMP/fused-lora-venv/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/fused-lora-venv/bin/python" -m pip install \
             --index-url https://download.pytorch.org/whl/cu128 'torch>=2.8'
-          "$RUNNER_TEMP/fused-lora-venv/bin/python" -m pip install pytest safetensors
+          "$RUNNER_TEMP/fused-lora-venv/bin/python" -m pip install pytest safetensors numpy
       - name: Require native CUDA and run parity tests
         run: |
           nvidia-smi

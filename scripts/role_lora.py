@@ -36,6 +36,8 @@ import argparse
 import gzip
 import hashlib
 import json
+import multiprocessing
+import os
 import re
 import shlex
 import statistics
@@ -44,6 +46,7 @@ import sys
 import tempfile
 import urllib.request
 from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -311,16 +314,72 @@ def _row(role: str, item: Mapping[str, Any], source: str, max_chars: int, redact
     return row
 
 
-def _collect(role: str, sources: Sequence[tuple[str, str | Path]], max_chars: int) -> tuple[list[dict], Counter, Counter]:
+# Rows scan for secrets independently, so a fork pool can spread the regex work
+# across cores: workers inherit _FORK_COLLECT copy-on-write and only the small
+# per-item results come back pickled. A fork pool pays off only past a few
+# dozen items; below that the serial loop runs.
+_FORK_COLLECT: tuple[str, int] | None = None
+_FORK_ITEMS: Sequence[tuple[str, Any]] | None = None
+_COLLECT_PARALLEL_MIN = 32
+
+
+def _collect_item(arg: tuple[str, Any]) -> tuple[dict | None, str | None, dict[str, int]]:
+    """One source item -> (row, refusal, redaction counts); exactly one of row/refusal."""
+    role, max_chars = _FORK_COLLECT
+    kind, item = arg
+    redacted: Counter = Counter()
+    try:
+        if isinstance(item, str):
+            raise Refused(item)
+        return _row(role, item, kind, max_chars, redacted), None, dict(redacted)
+    except Refused as why:
+        return None, str(why), dict(redacted)
+
+
+def _collect_index(i: int) -> tuple[dict | None, str | None, dict[str, int]]:
+    # Workers inherit _FORK_ITEMS copy-on-write; only indices cross the wire.
+    return _collect_item(_FORK_ITEMS[i])
+
+
+def _pool_width(requested: int, items: int) -> int:
+    """0 auto-selects a small pool past the serial threshold, 1 forces serial."""
+    if requested == 1 or items < _COLLECT_PARALLEL_MIN:
+        return 1
+    if requested == 0:
+        return min(8, os.cpu_count() or 1)
+    return requested
+
+
+def _collect_items(items: Sequence[tuple[str, Any]], workers: int) -> list[tuple[dict | None, str | None, dict[str, int]]]:
+    width = _pool_width(workers, len(items))
+    if width > 1:
+        try:
+            ctx = multiprocessing.get_context("fork")
+            with ProcessPoolExecutor(max_workers=width, mp_context=ctx) as pool:
+                return list(pool.map(_collect_index, range(len(items)),
+                                     chunksize=max(1, len(items) // (width * 4))))
+        except (OSError, ValueError, ImportError):
+            pass  # no fork (restricted sandbox or spawn-only platform): serial
+    return [_collect_item(arg) for arg in items]
+
+
+def _collect(role: str, sources: Sequence[tuple[str, str | Path]], max_chars: int,
+             *, workers: int = 0) -> tuple[list[dict], Counter, Counter]:
+    items = [(kind, item) for kind, path in sources
+             for item in READERS[kind](Path(path), role, max_chars)]
+    global _FORK_COLLECT, _FORK_ITEMS
+    _FORK_COLLECT, _FORK_ITEMS = (role, max_chars), items
+    try:
+        results = _collect_items(items, workers)
+    finally:
+        _FORK_COLLECT = _FORK_ITEMS = None
     rows, dropped, redacted = [], Counter(), Counter()
-    for kind, path in sources:
-        for item in READERS[kind](Path(path), role, max_chars):
-            try:
-                if isinstance(item, str):
-                    raise Refused(item)
-                rows.append(_row(role, item, kind, max_chars, redacted))
-            except Refused as why:
-                dropped[str(why)] += 1
+    for row, why, hits in results:
+        redacted.update(hits)
+        if why is None:
+            rows.append(row)
+        else:
+            dropped[why] += 1
     return rows, dropped, redacted
 
 
@@ -363,7 +422,7 @@ def recipe_config() -> dict:
 
 
 def build(role: str, sources: Sequence[tuple[str, str | Path]], out: str | Path, *, heldout_frac: float = 0.2,
-          seed: int = 10815, max_chars: int | None = None) -> dict:
+          seed: int = 10815, max_chars: int | None = None, workers: int = 0) -> dict:
     out = Path(out)
     if out.exists():
         raise Refused(f"{out} exists; a data set is never overwritten")
@@ -373,7 +432,7 @@ def build(role: str, sources: Sequence[tuple[str, str | Path]], out: str | Path,
     if not secret_scan.canary_eval()["passed"]:
         raise Refused("the secret scan missed its own canary")
     max_chars = max_chars or recipe_config()["roles"][role]["seq_len"] * CHARS_PER_TOKEN
-    rows, dropped, redacted = _collect(role, sources, max_chars)
+    rows, dropped, redacted = _collect(role, sources, max_chars, workers=workers)
     rows = _clean(rows, dropped)
     if not rows:
         raise Refused(f"no usable rows; dropped: {dict(dropped)}")
@@ -662,6 +721,8 @@ def _parser() -> argparse.ArgumentParser:
     for kind in READERS:
         commands["build"].add_argument(f"--{kind}", dest="sources", action="append", type=lambda path, kind=kind: (kind, path), default=[])
     commands["build"].add_argument("--heldout-frac", type=float, default=0.2)
+    commands["build"].add_argument("--collect-workers", type=int, default=0,
+                                   help="fork pool width for the row scan: 0 auto-selects, 1 forces serial")
     commands["recipe"].add_argument("--model", required=True)
     commands["recipe"].add_argument("--data", required=True)
     commands["recipe"].add_argument("--backend", choices=("qlora", "mlx"), default="qlora")
@@ -690,7 +751,8 @@ def _run(args: argparse.Namespace) -> str:
     if args.command == "verify":
         return verify(args.manifest)
     if args.command == "build":
-        return json.dumps(build(args.role, args.sources, args.out, heldout_frac=args.heldout_frac), indent=2)
+        return json.dumps(build(args.role, args.sources, args.out, heldout_frac=args.heldout_frac,
+                                workers=args.collect_workers), indent=2)
     if args.command == "recipe":
         return recipe(args.role, args.model, args.data, args.out, args.backend)
     if args.command == "ask":

@@ -818,6 +818,24 @@ def test_concat_lora_supports_extra_rl_checkpoints():
     torch.testing.assert_close(d_out["m"], expected, rtol=1e-12, atol=1e-12)
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_concat_lora_low_precision_scaling_before_rounding(dtype):
+    ranks, alphas, weight = (2, 3, 5), (5.0, 7.0, 8.0), 0.817
+    ka, kb = "m.lora_A.weight", "m.lora_B.weight"
+    gen = torch.Generator().manual_seed(94)
+    parents = [{ka: torch.randn(r, 7, generator=gen).to(dtype),
+                kb: torch.randn(r, 513, generator=gen).T.to(dtype)} for r in ranks]
+    result = lab.concat_lora_soup(*parents[:2], w_sft=weight,
+                                 extra_rl_sds=parents[2:], parent_alphas=alphas)
+    weights = (weight, (1 - weight) / 2, (1 - weight) / 2)
+    expected_b = torch.cat([
+        (sd[kb].float() * (w * ((alpha / r) / (alphas[0] / ranks[0])))).to(dtype)
+        for sd, w, alpha, r in zip(parents, weights, alphas, ranks)
+    ], dim=1)
+    assert torch.equal(result[kb].view(torch.int16), expected_b.view(torch.int16))
+    assert result[kb].is_contiguous()
+
+
 def test_concat_lora_refuses_incompatible_parents():
     good_sft, good_rl = _hetero_pair(rank_sft=2, rank_rl=2, seed=61)
     spec = lab.SoupSpec("concat", "concat_lora", {"w_sft": 0.8})

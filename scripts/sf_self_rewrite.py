@@ -57,6 +57,7 @@ HOLDOUT_ALPHA = 0.05
 MIN_HOLDOUT = 8
 MAX_CASES = 256
 CONCEPT_TOL = 0.02
+_RANK1_TILE_VALUES = 1 << 18  # at most 2 MiB of FP64 outer product for usual row widths
 
 
 def digest(data) -> str:
@@ -178,15 +179,36 @@ def norm(x: torch.Tensor) -> float:
     return float(torch.linalg.vector_norm(x))
 
 
+def _rank1_attenuation(base, direction, alpha):
+    """Use the same FP64 projection and separate multiply/subtract operations."""
+    work = base.double()
+    projected = work.T @ direction
+    if work is base:  # .double() aliases an already-FP64 before tensor.
+        work = work.clone()
+    rows = max(1, _RANK1_TILE_VALUES // work.shape[1])
+    for tile, u in zip(work.split(rows, dim=0), direction.split(rows)):
+        delta = torch.outer(u, projected)
+        delta.mul_(alpha)
+        tile.sub_(delta)
+    return work
+
+
 def checked_replacement(backend, name, base, work, *, forbid_scalar=True):
     actual = backend.materialize(name, work).detach().cpu().contiguous()
-    if actual.shape != base.shape or not actual.isfinite().all() or torch.equal(actual, base):
+    if actual.shape != base.shape or torch.equal(actual, base):
+        raise Refused("wrong-shaped, non-finite, or rounded-away edit")
+    a = actual.flatten()
+    if not all(tile.isfinite().all() for tile in a.split(_RANK1_TILE_VALUES)):
         raise Refused("wrong-shaped, non-finite, or rounded-away edit")
     if forbid_scalar:
-        b, a = base.double().flatten(), actual.double().flatten()
+        b = base.flatten()
+        # The stored floats are exactly representable in FP64, so widening
+        # doesn't change the argmax or its first-index tie break.
         pivot = int(b.abs().argmax())
-        ratio = a[pivot] / b[pivot] if b[pivot] != 0 else 0.0
-        if torch.allclose(a, ratio * b, rtol=1e-5, atol=0):
+        pivot_weight = b[pivot].double()
+        ratio = a[pivot].double() / pivot_weight if pivot_weight != 0 else 0.0
+        if all(torch.allclose(a_tile.double(), ratio * b_tile.double(), rtol=1e-5, atol=0)
+               for a_tile, b_tile in zip(a.split(_RANK1_TILE_VALUES), b.split(_RANK1_TILE_VALUES))):
             raise Refused("a global tensor rescale is not an edit")
     return actual
 
@@ -208,8 +230,7 @@ def prepare(target, name: str, direction, strength, offset: float | None) -> Pre
     u /= size
     alpha = number(strength, 1e-6, 1.0, "attenuation")
     base = target.weight(name)
-    b = base.double()
-    work = b - alpha * torch.outer(u, b.T @ u)
+    work = _rank1_attenuation(base, u, alpha)
     before, after = {name: base}, {name: checked_replacement(target, name, base, work)}
     if offset is not None:
         offset = number(offset, -wsp.DEFAULT_DT_MAX_OFFSET, wsp.DEFAULT_DT_MAX_OFFSET, "dt_bias offset")

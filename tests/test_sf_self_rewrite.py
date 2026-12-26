@@ -213,6 +213,37 @@ def test_dtype_rounding_and_scalar_replacements_refused():
         sf.checked_replacement(target, NAME, x, x.double() + 1e-12)
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.float64])
+@pytest.mark.parametrize("direction", [1, [1.0, -0.5, 0.25, 0.0, 0.75]])
+def test_tiled_prepare_matches_dense_edit_bytes(monkeypatch, dtype, direction):
+    monkeypatch.setattr(sf, "_RANK1_TILE_VALUES", 11)  # 2 rows per tile, a short tail
+    target = Target(GEMMA)
+    target.original = torch.tensor([[0.0, -0.0, 2.0, 1.0, 1.7],
+                                    [3.0, -1.0, -2.0, 0.5, -1.3],
+                                    [2.0, 1.0, 0.0, -0.0, 0.5],
+                                    [4.0, -1.0, 2.0, 0.0, 2.3],
+                                    [-2.0, 3.0, 0.1, -1.9, 1.0]], dtype=dtype)
+    target.materialize = lambda name, work: work.to(dtype)
+    before = target.original.clone()
+    edit = sf.prepare(target, NAME, direction, 0.37, None)
+    dense = before.double()
+    expected = (dense - 0.37 * torch.outer(edit.direction, dense.T @ edit.direction)).to(dtype)
+    assert torch.equal(edit.after[NAME].view(torch.uint8), expected.view(torch.uint8))
+    assert torch.equal(edit.before[NAME].view(torch.uint8), before.view(torch.uint8))
+    assert torch.equal(target.original.view(torch.uint8), before.view(torch.uint8))
+
+
+def test_tiled_scalar_gate_keeps_global_and_late_edit_decisions(monkeypatch):
+    monkeypatch.setattr(sf, "_RANK1_TILE_VALUES", 3)
+    target = Target()
+    original = torch.tensor([[4., 1., 2., -4.], [0., 3., -2., 1.]])
+    rescaled = original.double() * 0.5
+    with pytest.raises(sf.Refused, match="global tensor rescale"):
+        sf.checked_replacement(target, NAME, original, rescaled)
+    rescaled[-1, -1] += 0.125
+    assert torch.equal(sf.checked_replacement(target, NAME, original, rescaled), rescaled.float())
+
+
 @pytest.mark.parametrize("failure,key", [(None, None), ("bad_closed", "closed_5k"),
     ("bad_niah", "niah_4k"), ("bad_replication", "paired_seed")])
 def test_real_wsp_gate_suite(failure, key):

@@ -36,12 +36,18 @@ def _activation_factor(rows: torch.Tensor, weight: torch.Tensor) -> torch.Tensor
 
 
 def _spectral_step(hessian: torch.Tensor, gradient: torch.Tensor, time: float) -> torch.Tensor:
-    # Eq. (5): the initial negative gradient times t*phi_1(tH). expm1 avoids
-    # subtractive cancellation; a kernel mode takes the continuous limit t.
+    """Apply the finite-time response, including the continuous limit at zero."""
     eigenvalues, modes = torch.linalg.eigh(hessian)
     z = time * eigenvalues.clamp_min_(0)
     phi = torch.where(z > 0, -torch.expm1(-z) / z, 1.0)
     return ((gradient @ modes) * (time * phi)) @ modes.mT
+
+
+def _dual_step(factors: list[torch.Tensor], residuals: list[torch.Tensor], time: float) -> torch.Tensor:
+    """For H = F.T @ F and gradient = P @ F, use F f(H) = f(F @ F.T) F."""
+    joined = torch.cat(factors)
+    projected = torch.cat([r @ f.mT for r, f in zip(residuals, factors)], dim=1)
+    return _spectral_step(joined @ joined.mT, projected, time) @ joined
 
 
 @torch.no_grad()
@@ -87,14 +93,22 @@ def calibflow_merge(
     if not anchor.numel():
         lam = 0.0
 
-    # Frobenius alignment of the normalized weight and activation Grams.
+    factor_count = anchor.shape[0] + sum(
+        (d.shape[0] if n else 0) + x.shape[0] for d, x, n in zip(deltas, rows, norms)
+    )
+    dual = factor_count < width
+
+    # <D.T D, X.T X> = ||D X.T||_F²; ||D.T D||_F = ||D D.T||_F.
     alignments = []
     for delta, x, norm in zip(deltas, rows, norms):
         if norm and x.numel():
-            proxy, act = delta.mT @ delta, x.mT @ x
-            alignment = (proxy * act).sum() / (proxy.norm() * act.norm())
+            if dual:
+                alignment = (delta @ x.mT).norm().square() / ((delta @ delta.mT).norm() * (x @ x.mT).norm())
+            else:
+                proxy, act = delta.mT @ delta, x.mT @ x
+                alignment = (proxy * act).sum() / (proxy.norm() * act.norm())
+                del proxy, act
             alignments.append(alignment.item())
-            del proxy, act
         else:
             alignments.append(0.0)
     contributing = [i for i, (n, x) in enumerate(zip(norms, rows)) if n or x.numel()]
@@ -115,7 +129,26 @@ def calibflow_merge(
             gram.mul_(a).addmm_(d.mT, d, alpha=(1 - a) / norm)
         return gram
 
+    def metric_factor(i: int) -> torch.Tensor:
+        x, d, norm = rows[i], deltas[i], norms[i]
+        if not x.numel():
+            return d / math.sqrt(norm)
+        if not norm:
+            return x
+        a = alphas[i]
+        return torch.cat([x * math.sqrt(a), d * math.sqrt((1 - a) / norm)])
+
+    factors = {i: metric_factor(i) for i in contributing} if dual else {}
+
     def flow(weights: Sequence[float]) -> torch.Tensor:
+        if dual:
+            weighted = [factors[i] * math.sqrt(weights[i]) for i in contributing]
+            residuals = [deltas[i] - initial for i in contributing]
+            if lam:
+                weighted.append(anchor * math.sqrt(lam))
+                residuals.append(-initial)
+            return initial + _dual_step(weighted, residuals, time)
+
         # Recompute per-domain Grams instead of keeping K dense width² matrices.
         hessian = base_work.new_zeros((width, width))
         gradient = torch.zeros_like(initial)
@@ -132,11 +165,17 @@ def calibflow_merge(
     pilot = flow(weights)
     log_residuals = []
     for i in active:
-        g = metric(i)
         delta = deltas[i]
         error = pilot - delta
-        relative = ((error @ g) * error).sum() / ((delta @ g) * delta).sum().clamp_min(1e-12)
-        log_residuals.append(relative.clamp_min(1e-12).log())
+        if dual:
+            f = factors[i]
+            error_energy = (error @ f.mT).square().sum()
+            delta_energy = (delta @ f.mT).square().sum()
+        else:
+            g = metric(i)
+            error_energy = ((error @ g) * error).sum()
+            delta_energy = ((delta @ g) * delta).sum()
+        log_residuals.append((error_energy / delta_energy.clamp_min(1e-12)).clamp_min(1e-12).log())
     log_r = torch.stack(log_residuals)
     centered = log_r - torch.quantile(log_r, 0.5)
     spread = (1.4826 * torch.quantile(centered.abs(), 0.5)).clamp_min(0.25)

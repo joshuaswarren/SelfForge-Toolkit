@@ -33,11 +33,9 @@ import hashlib
 import json
 import multiprocessing
 import random
-import re
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
-_WS = re.compile(r"\s+")
 
 # MinHash signature layout: 128 permutations split into 16 bands x 8 rows.
 # The LSH S-curve knee sits near (1/16)^(1/8) ~= 0.71 Jaccard, loose enough
@@ -113,7 +111,7 @@ def sha256_file(p: Path) -> str:
 
 def norm_text(text: str) -> str:
     """Dedup/decontam normalization: lowercase + whitespace collapse."""
-    return _WS.sub(" ", text.lower()).strip()
+    return " ".join(text.lower().split())
 
 
 def doc_text(msgs) -> str:

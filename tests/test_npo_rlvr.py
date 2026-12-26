@@ -243,6 +243,39 @@ def test_apply_anchor_swaps_and_restores_even_on_exception() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_sampler_distribution_ignores_masked_values_and_keeps_empty_head(dtype: torch.dtype) -> None:
+    logp = torch.tensor([[0.25, 0.5], [-math.log(2), 1.0]], dtype=dtype)
+    valid = torch.tensor([[False, False], [True, False]])
+    top, tail, has_tail = npo.build_sampler_distribution(
+        logp, top_valid_mask=valid, compute_dtype=dtype
+    )
+    torch.testing.assert_close(top, torch.tensor([[0.0, 0.0], [0.5, 0.0]], dtype=dtype))
+    torch.testing.assert_close(tail, torch.tensor([1.0, 0.5], dtype=dtype))
+    assert has_tail.tolist() == [True, True]
+    inferred = npo.build_sampler_distribution(
+        logp.masked_fill(~valid, -math.inf), compute_dtype=dtype
+    )
+    for actual, expected in zip(inferred, (top, tail, has_tail)):
+        assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize(
+    ("logp", "valid", "message"),
+    [
+        (-math.inf, True, "non-finite values on valid"),
+        (math.nan, False, "contains NaN or"),
+        (math.inf, False, "contains NaN or"),
+        (0.001, True, "positive log-probability"),
+    ],
+)
+def test_sampler_distribution_keeps_validation(logp: float, valid: bool, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        npo.build_sampler_distribution(
+            torch.tensor([[logp]]), top_valid_mask=torch.tensor([[valid]])
+        )
+
+
 def test_tail_bucket_probability_conservation_and_exact_tail_log_ratio() -> None:
     # Full vocab of size 200; sampler returns top-128 tokens.
     gen = torch.Generator().manual_seed(3)

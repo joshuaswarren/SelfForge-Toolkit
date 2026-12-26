@@ -480,20 +480,20 @@ def build_sampler_distribution(
                 f"top_sampler_logp {tuple(top_sampler_logp.shape)}"
             )
         valid = top_valid_mask.bool()
-        if not torch.isfinite(top_sampler_logp[valid]).all():
+        if (valid & ~torch.isfinite(top_sampler_logp)).any():
             raise ValueError("top_sampler_logp contains non-finite values on valid top-K entries")
 
-    if torch.isnan(top_sampler_logp).any() or (top_sampler_logp == math.inf).any():
+    if (torch.isnan(top_sampler_logp) | (top_sampler_logp == math.inf)).any():
         raise ValueError("top_sampler_logp contains NaN or +inf")
 
-    lp = top_sampler_logp.detach().to(dtype)
-    if valid.any() and float(lp[valid].max().item()) > _MAX_SAMPLER_LOGP_JITTER:
-        raise ValueError(
-            f"top_sampler_logp contains positive log-probability {float(lp[valid].max().item()):.6f}"
-        )
+    # Reduce over the fixed-shape mask instead of gathering valid entries;
+    # exp(-inf) already zeroes the masked probabilities.
+    lp = top_sampler_logp.detach().to(dtype).masked_fill(~valid, -math.inf)
+    max_lp = float(lp.max().item())
+    if max_lp > _MAX_SAMPLER_LOGP_JITTER:
+        raise ValueError(f"top_sampler_logp contains positive log-probability {max_lp:.6f}")
 
-    safe_lp = torch.where(valid, lp.clamp(max=0.0), lp.new_full((), -math.inf))
-    top_probs = torch.where(valid, torch.exp(safe_lp), torch.zeros_like(lp))
+    top_probs = lp.clamp(max=0.0).exp()
     head_mass = top_probs.sum(dim=-1)
 
     if float(head_mass.max().item()) > 1.0 + _MAX_SAMPLER_OVERSHOOT:

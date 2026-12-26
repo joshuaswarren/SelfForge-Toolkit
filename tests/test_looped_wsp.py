@@ -111,3 +111,68 @@ def test_sparse_allows_grid_above_dense_reference_cap():
     with pytest.raises(ValueError, match="dense reference"):
         wsp.run(block, x, 1, backend="dense")
     np.testing.assert_array_equal(wsp.run(block, x, 1), x)
+
+
+def test_lowered_edge_cases_match_dense_across_stencil_gemm_and_fallback():
+    rng = np.random.default_rng(17)
+
+    # 1. Multi-rule (>2 exprs -> GEMM path) with non-unit scales, non-pow2 coeffs,
+    #    constant-bias rule, out-of-bounds offset, clear-only field, and mixed clear/accum.
+    block_gemm = wsp.compile_block(
+        ("a", "b", "c", "gone"),
+        (
+            wsp.Lookup("far", (3, 0), ("a",)),
+            wsp.Lookup("east", (0, 1), ("a", "b")),
+            wsp.Lookup("south", (1, 0), ("b",)),
+        ),
+        (
+            wsp.Snap("a", {"east.a": 0.3, "south.b": -1.7, "a": 2.0}, -0.25, scale=0.5),
+            wsp.Snap("b", {"east.b": 2.0, "far.a": 2.0}, -0.5, scale=-1.5),
+            wsp.Snap("c", {}, 1.25, scale=2.0),  # constant-bias rule (zero terms)
+            wsp.Snap("a", {"b": -1.0, "c": 1.0}, 0.1, scale=0.75),
+        ),
+        clear=("b", "gone"),
+    )
+    x_small = rng.normal(0.0, 0.8, size=(2, 3, 4))
+    np.testing.assert_allclose(
+        wsp.run(block_gemm, x_small, 3, backend="sparse"),
+        wsp.run(block_gemm, x_small, 3, backend="dense"),
+        atol=1e-12,
+    )
+
+    # 2. Stencil path (<=2 exprs) with out-of-bounds offset and constant-bias rule.
+    block_stencil = wsp.compile_block(
+        ("a", "b"),
+        (wsp.Lookup("far", (0, -5), ("a",)),),
+        (
+            wsp.Snap("a", {"far.a": 2.0}, -0.5, scale=1.0),
+            wsp.Snap("b", {}, 0.75, scale=-2.0),
+        ),
+        clear=("a",),
+    )
+    x_tiny = rng.normal(0.0, 1.0, size=(2, 2, 2))
+    np.testing.assert_allclose(
+        wsp.run(block_stencil, x_tiny, 2, backend="sparse"),
+        wsp.run(block_stencil, x_tiny, 2, backend="dense"),
+        atol=1e-12,
+    )
+
+    # 3. Hand-constructed non-compiled Block (odd hidden width -> general 2D-slice fallback).
+    base = wsp.compile_block(("x", "y"), (wsp.Lookup("e", (0, 1), ("x",)),), (), clear=())
+    w1_odd = rng.normal(0.0, 0.2, size=(3, 5))
+    b1_odd = rng.normal(0.0, 0.1, size=(5,))
+    w2_odd = rng.normal(0.0, 0.2, size=(5, 3))
+    custom = wsp.Block(base.fields, base.heads, w1_odd, b1_odd, w2_odd)
+    x_custom = rng.normal(0.0, 1.0, size=(3, 4, 2))
+    np.testing.assert_allclose(
+        wsp.run(custom, x_custom, 4, backend="sparse"),
+        wsp.run(custom, x_custom, 4, backend="dense"),
+        atol=1e-12,
+    )
+
+    # 4. In-place mutation of block.b1 invalidates the cached lowered plan.
+    mut = wsp.compile_block(("x",), (), (wsp.Snap("x", {"x": 2.0}, -0.5),), clear=("x",))
+    xm = np.array([[[1.0]]])
+    assert wsp.run(mut, xm, 1, backend="sparse")[0, 0, 0] == 1.0
+    mut.b1[:] = [-10.0, -11.0, 0.0, 0.0]
+    assert wsp.run(mut, xm, 1, backend="sparse")[0, 0, 0] == 0.0

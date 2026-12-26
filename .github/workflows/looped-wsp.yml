@@ -1,0 +1,37 @@
+name: LoopedWSP parity and benchmark
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/looped_wsp.py'
+      - 'scripts/bench_looped_wsp.py'
+      - 'tests/test_looped_wsp.py'
+      - '.github/workflows/looped-wsp.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  parity-and-abba:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install NumPy and pytest
+        run: python -m pip install 'numpy>=1.24,<3' pytest
+      - name: Verify compiler, dense parity and fixed points
+        run: python -m pytest -q tests/test_looped_wsp.py
+      - name: Compare dense and sparse positional lookup
+        run: |
+          set -o pipefail
+          python -m scripts.bench_looped_wsp | tee -a "$GITHUB_STEP_SUMMARY"

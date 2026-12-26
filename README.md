@@ -87,10 +87,17 @@ python3 scripts/train_qlora.py \
     --out runs/selfforge-9b-gen1 --merge
 ```
 
-Loads the base in 4-bit NF4, LoRA r=64 α=128 on the language-model
-linears only (vision tower + MTP head frozen), `paged_adamw_8bit`,
-seq 2048, grad-checkpointing. Peak VRAM ≈ 11–14 GiB. Writes
-`adapter/` and, with `--merge`, `merged/` (BF16 safetensors).
+Loads the base in 4-bit NF4, with LoRA r=64 α=128, `paged_adamw_8bit`,
+seq 2048, and grad-checkpointing. The default `--lora-mode auto` targets
+only the full-attention text projections declared by hybrid SSM/DeltaNet
+checkpoints. Recurrent blocks, MLPs, the vision tower and MTP heads stay
+frozen in that mode. Dense checkpoints retain the previous language-model
+linear scope; `--lora-mode all` explicitly requests that legacy scope.
+Writes `adapter/` and, with `--merge`, `merged/` (BF16 safetensors).
+
+For exact-answer tasks, use [multi-turn online RLVR](docs/verifiable-rlvr.md#multi-turn-online-rlvr)
+to sample and update the current adapter policy rather than training on
+recorded completions.
 
 **Delightful Policy Gradient** (Osband, arXiv:2603.14608) — optional
 gate on contrastive corpora:

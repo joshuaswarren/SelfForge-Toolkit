@@ -3,7 +3,7 @@
 
 The old path rebuilds ``rank_of``/``new_id_of`` from the whole merges table
 inside ``encode_symbols`` for every word. The new path builds them once via
-``merge_index()`` and passes ``index=`` down. Both arms run on the same
+``build_index()`` and passes ``index=`` down. Both arms run on the same
 deterministic corpus with the same seeds, alternating rounds on one boot;
 outputs are compared element-wise every round and must be identical.
 
@@ -65,7 +65,7 @@ def encode_corpus(words: list[str], merges: list[tuple[str, str]], index,
         if index is None:
             out.append(bd.encode_word(w, merges, p, random.Random(seed)))
         else:
-            out.append(bd.encode_word(w, merges, p, random.Random(seed), index))
+            out.append(bd.encode_word(w, merges, p, random.Random(seed), index=index))
     return out
 
 
@@ -87,7 +87,7 @@ def main() -> int:
     words = synthetic_words(args.words, args.seed)
 
     t0 = time.perf_counter()
-    index = bd.merge_index(merges)
+    index = bd.build_index(merges)
     t_build = time.perf_counter() - t0
     print(f"index build (once): {t_build * 1e3:.1f} ms for {len(merges)} merges")
 

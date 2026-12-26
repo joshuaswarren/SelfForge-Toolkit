@@ -137,6 +137,20 @@ def test_invalid_graph_is_not_scored_as_a_failed_rollout(edges, diagnostic):
         dag.parse_prompt(_prompt(edges))
 
 
+def test_graph_preserves_ascii_row_and_field_separators():
+    prompt = dag._prefix(A, E) + f"\t{A}\x1f{B}\t is  on \r\n{B} {E}\t on\x1e{A} {E} off"
+    graph = dag.parse_prompt(prompt)
+    assert graph == dag.parse_prompt(_prompt([(A, B, "on"), (B, E, "on"), (A, E, "off")]))
+    assert dag.shortest_path(graph) == [A, B, E]
+
+
+@pytest.mark.parametrize("row", ["", f"{A} {B} is on off", f"{A} v000001 on"])
+def test_malformed_graph_row_is_not_skipped_by_batch_parser(row):
+    prompt = dag._prefix(A, E) + f"{A} {B} on\n{row}\n{B} {E} on\n"
+    with pytest.raises(ValueError, match=rf"invalid edge at line {len(dag.HEADER) + 5}$"):
+        dag.parse_prompt(prompt)
+
+
 @pytest.mark.parametrize(("kwargs", "diagnostic"), [
     ({"target_tokens": 16_383}, "target_tokens"), ({"target_tokens": 65_537}, "target_tokens"),
     ({"target_tokens": True}, "target_tokens"), ({"seed": -1}, "seed"),

@@ -5,6 +5,7 @@ Run: python3 -m pytest tests/test_checkpoint_contamination_audit.py
 from __future__ import annotations
 
 import json
+import random
 import subprocess
 import sys
 from pathlib import Path
@@ -118,6 +119,31 @@ def test_document_shorter_than_n_words_is_matched_whole_on_word_boundaries():
     miss = _verdict(curve, text="Return the cat", train=[("a", "return the catalog")])
     assert (hit["verdict"], hit["overlap"]) == ("overlap_only", 1.0)
     assert (miss["verdict"], miss["overlap"]) == ("clean", 0.0)
+
+
+@pytest.mark.parametrize("n", [1, 2, 3, 4, 5, 6, 13])
+def test_overlap_equals_a_full_ngram_comparison(n):
+    rng = random.Random(n)
+
+    def text(low, high):
+        return " ".join(rng.choice("abcde") for _ in range(rng.randint(low, high)))
+
+    for _ in range(200):
+        docs = {f"d{i}": text(n, 40) for i in range(3)}
+        copied = rng.choice(list(docs.values())).split()[rng.randint(0, 5):]
+        train = [("t0", text(0, 60)), ("t1", text(0, 60)), ("leak", f"{text(0, 20)} {' '.join(copied)} {text(0, 20)}")]
+        rows = {source: cca.pc.word_ngrams(t, n) for source, t in train}
+        got = cca.overlaps(docs, train, n)
+        for doc, body in docs.items():
+            grams = cca.pc.word_ngrams(body, n)
+            shared = {source: len(grams & seen) for source, seen in rows.items()}
+            assert got[doc]["overlap"] == len(grams & frozenset().union(*rows.values())) / len(grams)
+            assert got[doc]["best_source"] == (max(shared, key=shared.get) if any(shared.values()) else None)
+
+
+def test_norm_text_collapses_every_kind_of_whitespace():
+    for space in filter(str.isspace, map(chr, range(sys.maxunicode + 1))):
+        assert cca.pc.norm_text(f"{space}The{space} {space}CAT{space}") == "the cat"
 
 
 def test_small_category_is_unscreened_never_clean():

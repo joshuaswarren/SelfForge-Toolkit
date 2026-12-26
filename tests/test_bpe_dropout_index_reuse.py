@@ -1,6 +1,6 @@
 """Equivalence: a hoisted merge index encodes exactly like the per-call build.
 
-The index (``rank_of``/``new_id_of``) is pure constant state for a merges
+The index (pair -> (rank, merged symbol)) is pure constant state for a merges
 table; building it once and passing ``index=`` down must not move a single
 output word. Pinned across dropout values, seeds, and words that exercise
 cascades, repeat runs and unicode.
@@ -32,37 +32,36 @@ WORDS = ["", "a", "hello", "aaaa", "aaloaa", "aaaa" * 8, "ababab",
 
 
 def test_index_matches_the_inline_build():
-    rank_of, new_id_of = bd.merge_index(MERGES)
+    info = bd.build_index(MERGES)
     for i, (a, b) in enumerate(MERGES):
-        assert rank_of[(a, b)] == i
-        assert new_id_of[(a, b)] == a + b
+        assert info[(a, b)] == (i, a + b)
 
 
 def test_indexed_encoding_equals_per_call_build():
-    idx = bd.merge_index(MERGES)
+    idx = bd.build_index(MERGES)
     for word in WORDS:
         for p in (0.0, 0.1, 0.4, 1.0):
             for seed in range(32):
                 old = bd.encode_word(word, MERGES, p, random.Random(seed))
-                new = bd.encode_word(word, MERGES, p, random.Random(seed), idx)
+                new = bd.encode_word(word, MERGES, p, random.Random(seed), index=idx)
                 assert new == old, (word, p, seed, old, new)
 
 
 def test_one_shared_index_across_a_corpus():
     # One index reused for every word of a pass: each word still gets the
     # segmentation its own per-call build would give it.
-    idx = bd.merge_index(MERGES)
+    idx = bd.build_index(MERGES)
     corpus = [WORDS[s % len(WORDS)] * (1 + s % 3) for s in range(64)]
     old = [bd.encode_word(w, MERGES, 0.4, random.Random(s))
            for s, w in enumerate(corpus)]
-    new = [bd.encode_word(w, MERGES, 0.4, random.Random(s), idx)
+    new = [bd.encode_word(w, MERGES, 0.4, random.Random(s), index=idx)
            for s, w in enumerate(corpus)]
     assert new == old
 
 
 def test_p_zero_is_deterministic_bpe_with_and_without_index():
-    idx = bd.merge_index(MERGES)
+    idx = bd.build_index(MERGES)
     assert bd.encode_word("aaaa", MERGES, 0.0, random.Random(0)) == ["aaaa"]
-    assert bd.encode_word("aaaa", MERGES, 0.0, random.Random(0), idx) == ["aaaa"]
+    assert bd.encode_word("aaaa", MERGES, 0.0, random.Random(0), index=idx) == ["aaaa"]
     assert bd.encode_word("hello", MERGES, 0.0, random.Random(0)) == ["hello"]
-    assert bd.encode_word("hello", MERGES, 0.0, random.Random(0), idx) == ["hello"]
+    assert bd.encode_word("hello", MERGES, 0.0, random.Random(0), index=idx) == ["hello"]

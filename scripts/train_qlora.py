@@ -2,9 +2,9 @@
 """SelfForge-9B NF4 QLoRA SFT — fits a 24 GB RTX 3090.
 
 Loads the abliterated base in 4-bit NF4 (bitsandbytes), attaches a rank-64
-LoRA to the language-model linears only (vision tower and MTP head stay
-frozen), trains on ChatML-rendered corpus rows, and writes a PEFT adapter
-plus a merged BF16 checkpoint.
+LoRA to full-attention projections in hybrid models by default (vision,
+MTP and recurrent blocks stay frozen), trains on supervised chat rows or
+a fresh multi-turn RLVR task stream, and writes a PEFT adapter.
 
 Tested shape: ~11-14 GiB VRAM for seq_len 2048, batch 1, grad-accum 8.
 
@@ -23,6 +23,14 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from lora_target_scope import LORA_MODES, peft_targets  # noqa: E402
+
+_LEGACY_LORA_TARGETS = (
+    r"model\.language_model\..*\."
+    r"(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj|"
+    r"in_proj_a|in_proj_b|in_proj_qkv|in_proj_z|out_proj)$"
+)
 
 
 def log(msg: str) -> None:
@@ -108,6 +116,14 @@ def main() -> int:
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--lora-r", type=int, default=64)
     ap.add_argument("--lora-alpha", type=int, default=128)
+    ap.add_argument("--lora-mode", choices=LORA_MODES, default="auto",
+                    help="auto scopes hybrid models to full attention; all selects the legacy policy")
+    ap.add_argument("--online-rlvr", action="store_true",
+                    help="train on live, verified retries; corpus rows need prompt and answer")
+    ap.add_argument("--rlvr-steps", type=int, default=32, help="number of fresh rollout groups")
+    ap.add_argument("--rlvr-group-size", type=int, default=4, help="episodes per prompt and update")
+    ap.add_argument("--rlvr-turns", type=int, default=3, help="maximum assistant turns per episode")
+    ap.add_argument("--rlvr-turn-tokens", type=int, default=256, help="generation budget per assistant turn")
     ap.add_argument("--merge", action="store_true",
                     help="also write a merged BF16 checkpoint under OUT/merged")
     ap.add_argument("--seed", type=int, default=10815)
@@ -139,17 +155,27 @@ def main() -> int:
         ap.error("--opd requires --opd-teacher-packets (pre-transported .sfopd hidden states)")
     if args.answer_only and (args.opd or args.delight_gate):
         ap.error("--answer-only is plain SFT; it does not combine with --opd or --delight-gate")
+    if args.online_rlvr:
+        if args.answer_only or args.opd or args.delight_gate:
+            ap.error("--online-rlvr is a separate training objective from SFT, OPD and DELIGHT")
+        from online_rlvr import OnlineRLVRConfig, parse_tasks, train_online
+        try:
+            online_cfg = OnlineRLVRConfig(
+                steps=args.rlvr_steps, group_size=args.rlvr_group_size, max_turns=args.rlvr_turns,
+                max_new_tokens=args.rlvr_turn_tokens, max_seq_len=args.seq_len, lr=args.lr, seed=args.seed,
+            )
+            tasks = parse_tasks(load_rows(Path(args.corpus)))
+        except (OSError, ValueError) as error:
+            ap.error(str(error))
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     log(f"run dir {out}")
 
     import torch
-    from datasets import Dataset
     from peft import LoraConfig, get_peft_model
     from transformers import (AutoModelForImageTextToText, AutoTokenizer,
                               BitsAndBytesConfig)
-    from trl import SFTConfig, SFTTrainer
 
     # Models whose root tokenizer config points at custom code (e.g.
     # Qwen4-35B-A3B's Qwen4Tokenizer auto_map, which needs
@@ -174,22 +200,25 @@ def main() -> int:
         device_map={"": 0})
     model.config.use_cache = False
 
-    # LoRA on the language model's linear projections only. The vision tower
-    # and the MTP head carry no LoRA and stay frozen. The regex matches both
-    # full-attention (q/k/v/o_proj) and linear-attention (in_proj_*/out_proj)
-    # blocks plus every MLP.
+    if args.online_rlvr:
+        torch.manual_seed(args.seed)  # initialize LoRA as well as seeding online rollouts
     lora = LoraConfig(
-        r=args.lora_r, lora_alpha=args.lora_alpha, lora_dropout=0.05,
-        target_modules=(
-            r"model\.language_model\..*\."
-            r"(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj|"
-            r"in_proj_a|in_proj_b|in_proj_qkv|in_proj_z|out_proj)$"),
+        r=args.lora_r, lora_alpha=args.lora_alpha, lora_dropout=0.0 if args.online_rlvr else 0.05,
+        target_modules=peft_targets(model, args.lora_mode, _LEGACY_LORA_TARGETS),
         task_type="CAUSAL_LM",
     )
     model = get_peft_model(model, lora)
     model.print_trainable_parameters()
     model.gradient_checkpointing_enable()
     model.enable_input_require_grads()
+
+    if args.online_rlvr:
+        report = train_online(model, tok, tasks, online_cfg)
+        (out / "rlvr_receipt.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+        return _save_outputs(args, out, model, tok)
+
+    from datasets import Dataset
+    from trl import SFTConfig, SFTTrainer
 
     rows = load_rows(Path(args.corpus))
     teacher_head = None
@@ -385,18 +414,24 @@ def main() -> int:
         trainer = SFTTrainer(model=model, args=cfg, train_dataset=data,
                              processing_class=tok, callbacks=callbacks)
     trainer.train()
+    return _save_outputs(args, out, model, tok)
 
+
+def _save_outputs(args, out, model, tok):
     adapter_dir = out / "adapter"
     model.save_pretrained(adapter_dir)
     tok.save_pretrained(adapter_dir)
     log(f"adapter saved to {adapter_dir}")
 
     if args.merge:
+        import torch
+
         log("merging adapter into BF16 weights (uses host RAM, not VRAM)")
         from muse_fro import is_muse_30b, merge_lora
 
         if is_muse_30b(model.config):
             from peft import PeftModel
+            from transformers import AutoModelForImageTextToText
 
             # The NF4 storage cannot hold the projected matrix. Merge on its original dense CPU base.
             dense = AutoModelForImageTextToText.from_pretrained(args.model, device_map="cpu", dtype="auto")

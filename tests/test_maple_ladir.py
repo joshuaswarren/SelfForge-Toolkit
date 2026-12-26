@@ -278,3 +278,235 @@ def test_fused_elbo_deterministic_under_seed():
     l1 = ml.maple_ladir_elbo(m1, dag, o1, x0, ctx)
     l2 = ml.maple_ladir_elbo(m2, dag, o2, x0, ctx)
     assert torch.equal(l1, l2)
+
+
+# ---------------- Parity & edge-case tests against step-by-step refs ----------------
+
+
+def _ref_peel(d: torch.Tensor) -> torch.Tensor:
+    work = d.clone()
+    k = d.shape[0]
+    removed = torch.zeros(k, dtype=torch.bool, device=d.device)
+    progress = True
+    while progress:
+        zero_in = (~removed) & (work.sum(0) == 0)
+        progress = bool(zero_in.any())
+        if progress:
+            removed[zero_in] = True
+            work[zero_in, :] = False
+            work[:, zero_in] = False
+    return ~removed
+
+
+def _ref_break_cycles(dep: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
+    dep = dep.clone()
+    for b in range(dep.shape[0]):
+        d = dep[b]
+        while True:
+            cyclic = _ref_peel(d)
+            if not cyclic.any():
+                break
+            core = cyclic[:, None] & cyclic[None, :]
+            edge_scores = torch.where(d & core, scores[b],
+                                      torch.full_like(scores[b], math.inf))
+            flat = int(edge_scores.argmin())
+            d[flat // d.shape[1], flat % d.shape[1]] = False
+    return dep
+
+
+def _ref_sample_reveal_order(dag, generator=None, weights=None):
+    B, K = dag.shape[:2]
+    revealed = torch.zeros(B, K, dtype=torch.bool, device=dag.device)
+    order = torch.empty(B, K, dtype=torch.long, device=dag.device)
+    for t in range(K):
+        ready = ml.ready_mask(dag, revealed)
+        w = ready.float() if weights is None else ready.float() * weights
+        fallback = torch.where(ready.any(-1, keepdim=True), ready.float(),
+                               (~revealed).float())
+        w = torch.where(w.sum(-1, keepdim=True) > 0, w, fallback)
+        pick = torch.multinomial(w, 1, generator=generator).squeeze(-1)
+        order[:, t] = pick
+        revealed.scatter_(1, pick.unsqueeze(1), True)
+    return order
+
+
+def _ref_reveal_logprob(dag, order, weights=None):
+    B, K = order.shape
+    revealed = torch.zeros(B, K, dtype=torch.bool, device=dag.device)
+    logp = torch.zeros(B, device=dag.device)
+    for t in range(K):
+        ready = ml.ready_mask(dag, revealed)
+        w = ready.float() if weights is None else ready.float() * weights
+        total = w.sum(-1).clamp(min=1e-9)
+        pw = torch.gather(w, 1, order[:, t:t + 1]).squeeze(-1)
+        logp = logp + torch.log(pw / total)
+        revealed.scatter_(1, order[:, t:t + 1], True)
+    return logp
+
+
+def _ref_maple_elbo(pos_logits, value_logprob, dag, order):
+    B, T, K = pos_logits.shape
+    revealed = torch.zeros(B, K, dtype=torch.bool, device=pos_logits.device)
+    terms = []
+    for t in range(T):
+        ready = ml.ready_mask(dag, revealed)
+        logits = pos_logits[:, t].masked_fill(~ready, -math.inf)
+        lp_pos = torch.nn.functional.log_softmax(logits, -1).gather(
+            -1, order[:, t:t + 1]).squeeze(-1)
+        lp_val = value_logprob[:, t].gather(-1, order[:, t:t + 1]).squeeze(-1)
+        terms.append(-(lp_pos + lp_val))
+        revealed.scatter_(1, order[:, t:t + 1], True)
+    return torch.stack(terms, -1).mean(-1)
+
+
+def test_break_cycles_exact_parity_dense_ties_selfloops_and_permuted():
+    g = torch.Generator().manual_seed(101)
+    # Dense cyclic graphs with tied scores, negative scores, and -inf edges.
+    scores = torch.randint(-3, 5, (6, 18, 18), generator=g).float()
+    scores[0, 1, 2] = -math.inf
+    dep = (scores > 0.0) & (scores > scores.transpose(-1, -2))
+    # Inject self-loops and mixed cyclic/acyclic batch entries.
+    dep[1, 4, 4] = True
+    dep[2] = torch.zeros(18, 18, dtype=torch.bool)
+    perm = torch.randperm(18, generator=g)
+    dep[3] = ml.chain_dag(18)[perm][:, perm]
+    # Disconnected two-component graph: one cycle, one acyclic chain.
+    dep[4] = torch.zeros(18, 18, dtype=torch.bool)
+    dep[4, 0, 1] = dep[4, 1, 2] = dep[4, 2, 0] = True
+    dep[4, 5, 6] = dep[4, 6, 7] = True
+    got = ml.break_cycles(dep, scores)
+    expect = _ref_break_cycles(dep, scores)
+    assert torch.equal(got, expect)
+    # Result must be strictly acyclic.
+    for b in range(dep.shape[0]):
+        assert not _ref_peel(got[b]).any()
+
+
+def test_break_cycles_empty_and_singleton_and_nan_fallback():
+    empty_dep = torch.zeros(0, 4, 4, dtype=torch.bool)
+    empty_scores = torch.zeros(0, 4, 4)
+    assert ml.break_cycles(empty_dep, empty_scores).shape == (0, 4, 4)
+
+    zero_k = torch.zeros(2, 0, 0, dtype=torch.bool)
+    assert ml.break_cycles(zero_k, torch.zeros(2, 0, 0)).shape == (2, 0, 0)
+
+    # NaN score on a cyclic edge must hit the exact fallback and match baseline.
+    dep = torch.zeros(1, 3, 3, dtype=torch.bool)
+    dep[0, 0, 1] = dep[0, 1, 2] = dep[0, 2, 0] = True
+    scores = torch.tensor([[[0.0, 0.9, 0.0], [0.0, 0.0, float("nan")], [0.6, 0.0, 0.0]]])
+    assert torch.equal(ml.break_cycles(dep, scores), _ref_break_cycles(dep, scores))
+
+
+def test_sample_reveal_order_bitwise_rng_parity():
+    g = torch.Generator().manual_seed(202)
+    dag = (torch.rand(8, 20, 20, generator=g) > 0.6).triu(1)
+    shared = dag[0:1].expand(8, -1, -1)
+    weights_1d = torch.linspace(2.0, 0.1, 20)
+    weights_zero = torch.zeros(8, 20)
+    cyclic = torch.zeros(2, 4, 4, dtype=torch.bool)
+    cyclic[0, 0, 1] = cyclic[0, 1, 0] = True  # triggers unrevealed fallback
+
+    for d, w in (
+        (dag, None),
+        (shared, None),
+        (dag, weights_1d),
+        (shared, weights_1d),
+        (dag, weights_zero),
+        (cyclic, None),
+    ):
+        g1 = torch.Generator().manual_seed(777)
+        g2 = torch.Generator().manual_seed(777)
+        assert torch.equal(
+            ml.sample_reveal_order(d, generator=g1, weights=w),
+            _ref_sample_reveal_order(d, generator=g2, weights=w),
+        )
+
+
+def test_reveal_logprob_exact_parity_and_extreme_dynamic_range():
+    g = torch.Generator().manual_seed(303)
+    B, K = 6, 16
+    dag = (torch.rand(B, K, K, generator=g) > 0.55).triu(1)
+    order = ml.sample_reveal_order(dag, generator=torch.Generator().manual_seed(11))
+
+    # Uniform, 1D weights, [1, K] broadcast weights, [B, K] weights, and 10^-i extreme range.
+    w_extreme = 10.0 ** (-torch.arange(K).float())
+    w_2d = torch.rand(B, K, generator=g) + 0.05
+    for w in (None, w_extreme, w_extreme.unsqueeze(0), w_2d):
+        got = ml.reveal_logprob(dag, order, weights=w)
+        ref = _ref_reveal_logprob(dag, order, weights=w)
+        assert torch.allclose(got, ref, atol=1e-5, rtol=1e-5)
+
+    # Violating order and duplicate-node order produce -inf identically.
+    bad_order = order.clone()
+    bad_order[0] = torch.arange(K - 1, -1, -1)
+    bad_order[1, 1] = bad_order[1, 0]
+    for w in (None, w_extreme):
+        got = ml.reveal_logprob(dag, bad_order, weights=w)
+        ref = _ref_reveal_logprob(dag, bad_order, weights=w)
+        assert torch.equal(torch.isneginf(got), torch.isneginf(ref))
+        finite = torch.isfinite(ref)
+        assert torch.allclose(got[finite], ref[finite], atol=1e-5, rtol=1e-5)
+
+
+def test_maple_elbo_forward_and_backward_parity_and_partial_orders():
+    g = torch.Generator().manual_seed(404)
+    B, K = 5, 14
+    dag = (torch.rand(B, K, K, generator=g) > 0.6).triu(1)
+    order_full = ml.sample_reveal_order(dag, generator=torch.Generator().manual_seed(21))
+
+    for T in (K, 7):  # full order and partial T < K prefix
+        order = order_full[:, :T]
+        pl1 = torch.randn(B, T, K, generator=g, requires_grad=True)
+        vl1 = torch.randn(B, T, K, generator=g, requires_grad=True)
+        pl2 = pl1.detach().clone().requires_grad_(True)
+        vl2 = vl1.detach().clone().requires_grad_(True)
+
+        l1 = ml.maple_elbo(pl1, vl1, dag, order)
+        l2 = _ref_maple_elbo(pl2, vl2, dag, order)
+        assert torch.allclose(l1, l2, atol=1e-6, rtol=1e-6)
+        l1.sum().backward()
+        l2.sum().backward()
+        assert torch.allclose(pl1.grad, pl2.grad, atol=1e-6, rtol=1e-6)
+        assert torch.allclose(vl1.grad, vl2.grad, atol=1e-6, rtol=1e-6)
+
+
+def test_maple_ladir_elbo_and_model_reveal_order_exact_parity():
+    g = torch.Generator().manual_seed(505)
+    B, K, D, C = 4, 10, 16, 12
+    dag = (torch.rand(B, K, K, generator=g) > 0.55).triu(1)
+    order = ml.sample_reveal_order(dag, generator=torch.Generator().manual_seed(31))
+    x0 = torch.randn(B, K, D, generator=g)
+    ctx = torch.randn(B, C, generator=g)
+
+    m_fast = _model(dim=D, ctx_dim=C, seed=19, layers=2)
+    m_ref = _model(dim=D, ctx_dim=C, seed=19, layers=2)
+
+    # Force step-by-step reference on m_ref via a thin subclass overriding forward_step.
+    class _StepModel(ml.MapleLaDiR):
+        def forward_step(self, x0, revealed, t, ctx):
+            return super().forward_step(x0, revealed, t, ctx)
+
+    m_sub = _StepModel({"text": 12, "vision": 32}, D, C, layers=2)
+    m_sub.load_state_dict(m_ref.state_dict())
+
+    loss_fast = ml.maple_ladir_elbo(m_fast, dag, order, x0, ctx)
+    loss_sub = ml.maple_ladir_elbo(m_sub, dag, order, x0, ctx)
+    assert torch.allclose(loss_fast, loss_sub, atol=1e-5, rtol=1e-5)
+
+    loss_fast.mean().backward()
+    loss_sub.mean().backward()
+    for (n1, p1), (_, p2) in zip(m_fast.named_parameters(), m_sub.named_parameters()):
+        if p1.grad is None and p2.grad is None:
+            continue
+        assert p1.grad is not None and p2.grad is not None, f"grad mismatch on {n1}"
+        assert torch.allclose(p1.grad, p2.grad, atol=1e-5, rtol=1e-5), f"grad diff on {n1}"
+
+    # model_reveal_order greedy and sampled parity.
+    assert torch.equal(
+        ml.model_reveal_order(m_fast, x0, ctx, greedy=True),
+        ml.model_reveal_order(m_sub, x0, ctx, greedy=True),
+    )
+    assert torch.equal(
+        ml.model_reveal_order(m_fast, x0, ctx, generator=torch.Generator().manual_seed(8)),
+        ml.model_reveal_order(m_sub, x0, ctx, generator=torch.Generator().manual_seed(8)),
+    )

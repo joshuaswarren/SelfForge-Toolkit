@@ -8,6 +8,7 @@ Run: python3 -m pytest tests/test_train_gguf_unsloth.py   (needs torch only)
 """
 import hashlib
 import json
+import re
 import sys
 import types
 from pathlib import Path
@@ -35,6 +36,14 @@ ROWS = [
                   {"role": "assistant", "content": ""}]},   # zero tokens
 ]
 FITTING = [{"input_ids": [0, 1, 2]}, {"input_ids": [0, 1, 2, 3]}]
+ATTN_TARGETS = tuple(f"model.language_model.layers.1.self_attn.{p}_proj" for p in "qkvo")
+OFF_SCOPE = (
+    "model.language_model.layers.0.self_attn.q_proj",
+    "model.language_model.layers.0.linear_attn.in_proj_qkv",
+    "model.language_model.layers.1.mlp.gate_proj",
+    "model.visual.layers.1.self_attn.q_proj",
+    "model.language_model.mtp.layers.1.self_attn.q_proj",
+)
 
 
 class FakeTokenizer:
@@ -59,6 +68,15 @@ def calls(monkeypatch, tmp_path):
     log = []
 
     class Model:
+        config = {"model_type": "qwen4_moe", "text_config": {
+            "model_type": "qwen4_moe_text", "num_hidden_layers": 2,
+            "layer_types": ["linear_attention", "indexed_attention"],
+        }}
+
+        def named_modules(self):
+            for name in (*ATTN_TARGETS, *OFF_SCOPE):
+                yield name, types.SimpleNamespace(weight=torch.empty(2, 2))
+
         def print_trainable_parameters(self):
             pass
 
@@ -154,9 +172,9 @@ def test_main_trains_on_the_packed_gguf_and_exports_a_lora(calls, tmp_path):
     }
 
     peft = by["peft"][1]
-    # attention + Gated DeltaNet only: MLP / routed experts stay frozen
-    assert not {"gate_proj", "up_proj", "down_proj"} & set(
-        peft["target_modules"])
+    assert (peft["r"], peft["lora_alpha"]) == (32, 64)
+    assert all(re.fullmatch(peft["target_modules"], name) for name in ATTN_TARGETS)
+    assert not any(re.fullmatch(peft["target_modules"], name) for name in OFF_SCOPE)
     assert "target_parameters" not in peft
     assert peft["lora_dropout"] == 0
 
@@ -191,12 +209,13 @@ def test_lora_mode_attention_is_rank32_full_attention_only(calls, tmp_path):
     alpha=64. Unset rank flags take the recipe defaults."""
     assert run(tmp_path, ROWS, "--lora-mode", "attention") == 0
     peft = {c[0]: c for c in calls}["peft"][1]
-    assert sorted(peft["target_modules"]) == ["k_proj", "o_proj", "q_proj", "v_proj"]
+    assert all(re.fullmatch(peft["target_modules"], name) for name in ATTN_TARGETS)
+    assert not any(re.fullmatch(peft["target_modules"], name) for name in OFF_SCOPE)
     assert (peft["r"], peft["lora_alpha"]) == (32, 64)
 
 
 def test_lora_mode_all_keeps_the_original_targets_and_rank(calls, tmp_path):
-    assert run(tmp_path, ROWS) == 0
+    assert run(tmp_path, ROWS, "--lora-mode", "all") == 0
     peft = {c[0]: c for c in calls}["peft"][1]
     assert sorted(peft["target_modules"]) == [
         "in_proj_qkv", "in_proj_z", "k_proj", "o_proj", "out_proj", "q_proj", "v_proj"]
@@ -222,7 +241,7 @@ def test_lora_mode_attention_accepts_the_recipe_rank(calls, tmp_path):
 
 
 def test_lora_mode_all_still_takes_a_custom_rank(calls, tmp_path):
-    assert run(tmp_path, ROWS, "--lora-r", "8", "--lora-alpha", "8") == 0
+    assert run(tmp_path, ROWS, "--lora-mode", "all", "--lora-r", "8", "--lora-alpha", "8") == 0
     peft = {c[0]: c for c in calls}["peft"][1]
     assert (peft["r"], peft["lora_alpha"]) == (8, 8)
 

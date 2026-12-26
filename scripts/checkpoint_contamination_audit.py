@@ -65,6 +65,7 @@ DEFAULT_MIN_CATEGORY = 5
 VERDICTS = ("loss_and_overlap", "loss_only", "overlap_only", "unscreened", "clean")
 _EPS = 1e-9  # a drop of exactly the threshold counts, despite float rounding
 _LOG_EXP_MAX = 700.0  # math.exp raises OverflowError past ~709.7; clamp below that
+_SEED_WORDS = 4  # 4 and 5 were fastest on this repository's text; the result does not depend on it
 
 
 def load_losses(rows: Iterable[Mapping[str, Any]]) -> tuple[dict[str, dict[int, float]], dict[str, str]]:
@@ -141,7 +142,12 @@ def overlaps(eval_docs: Mapping[str, str], train_docs: Iterable[tuple[str, str]]
     A document shorter than n words is matched whole, on word boundaries."""
     if n < 1:
         raise ValueError(f"n-gram length must be >= 1, got {n}")
-    index: dict[tuple, list[str]] = defaultdict(list)
+    # An n-gram holds exactly one k-word seed that starts at a multiple of n - k + 1.
+    # So only training n-grams around a sampled seed from an eval document can match.
+    k = min(_SEED_WORDS, n)
+    step = n - k + 1
+    seeds: set[tuple] = set()
+    index: dict[tuple, tuple[str] | list[str]] = {}
     total: dict[str, int] = {}
     short: dict[str, str] = {}
     for doc, text in eval_docs.items():
@@ -150,20 +156,33 @@ def overlaps(eval_docs: Mapping[str, str], train_docs: Iterable[tuple[str, str]]
             raise ValueError(f"{doc}: empty text")
         grams = pc.word_ngrams(norm, n)
         total[doc] = len(grams)
-        if len(norm.split()) < n:
+        words = norm.split()
+        if len(words) < n:
             short[doc] = f" {norm} "
         else:
+            # Most n-grams have one owner: share its tuple, and make a list only for a second owner.
+            owner = (doc,)
             for g in grams:
-                index[g].append(doc)
+                docs = index.setdefault(g, owner)
+                if docs is not owner:
+                    if type(docs) is tuple:
+                        docs = index[g] = [*docs]
+                    docs.append(doc)
+            seeds.update(zip(*(words[j:] for j in range(k)), strict=False))
 
     found: dict[str, set[tuple]] = defaultdict(set)
     best: dict[str, tuple[int, str]] = {}
     for source, text in train_docs:
         norm = pc.norm_text(text)
+        words = norm.split()
         hits = defaultdict(set)
-        for g in pc.word_ngrams(norm, n):
-            for doc in index.get(g, ()):
-                hits[doc].add(g)
+        for at, seed in enumerate(zip(*(words[j::step] for j in range(k)), strict=False)):
+            if seed in seeds:
+                p = at * step
+                for i in range(max(0, p - step + 1), min(p, len(words) - n) + 1):
+                    g = tuple(words[i:i + n])
+                    for doc in index.get(g, ()):
+                        hits[doc].add(g)
         padded = f" {norm} "
         for doc, whole in short.items():
             if whole in padded:

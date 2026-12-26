@@ -205,3 +205,20 @@ def test_cli_splits_on_tabs_and_crlf(tmp_path):
     # tab and CRLF are pretoken separators; neither can glue two words into
     # one mergeable word (wB1 review).
     assert r.stdout == "hello\nlo\nlo\n"
+
+
+def test_hoisted_index_matches_per_call_index():
+    # The corpus path passes a shared index; it must produce the same
+    # segmentation (and the same postponed-dropout outcome, same rng stream)
+    # as letting encode_symbols build the index itself.
+    merges = [("a", "b"), ("ab", "c"), ("b", "c"), ("a", "bc"), ("x", "y")]
+    index = bd.build_index(merges)
+    for p in (0.0, 0.4, 1.0):
+        want = bd.encode_word("abcabcx", merges, p, random.Random(11))
+        got = bd.encode_word("abcabcx", merges, p, random.Random(11), index=index)
+        assert got == want
+
+
+def test_build_index_last_duplicate_wins():
+    merges = [("a", "b"), ("c", "d"), ("a", "b")]
+    assert bd.build_index(merges)[("a", "b")] == (2, "ab")

@@ -82,8 +82,6 @@ def support_to_top_k_tensors(
     columns = torch.arange(k, device=device)
     valid = columns < lengths_dev[:, None]
     source = (starts_dev[:, None] + columns).clamp_max_(support.ids.numel() - 1)
-    ids = support.ids[source].long().masked_fill_(~valid, 0)
-    scores = logprobs[source].masked_fill_(~valid, -torch.inf)
 
     if largest > k:
         # vLLM can include the sampled token in addition to the head. Group
@@ -99,9 +97,14 @@ def support_to_top_k_tensors(
             for tile in segment.split(max(1, _OVERFLOW_TILE_ENTRIES // width)):
                 tile = tile.to(device, non_blocking=True)
                 index = starts_dev[tile, None] + tile_cols
-                head, rank = logprobs[index].topk(k, dim=-1)
-                ids[tile] = support.ids[index.gather(-1, rank)].long()
-                scores[tile] = head
+                rank = logprobs.index_select(0, index.flatten()).view_as(index).topk(k, dim=-1).indices
+                source.index_copy_(0, tile, index.gather(-1, rank))
+
+    # Finalize the indices before gathering so overflow rows aren't packed twice.
+    flat = source.flatten()
+    invalid = ~valid
+    ids = support.ids.index_select(0, flat).view_as(source).long().masked_fill_(invalid, 0)
+    scores = logprobs.index_select(0, flat).view_as(source).masked_fill_(invalid, -torch.inf)
     return ids, scores, valid
 
 

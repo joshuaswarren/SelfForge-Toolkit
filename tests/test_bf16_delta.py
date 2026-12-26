@@ -162,6 +162,21 @@ def test_malformed_runs_varints_and_out_of_range_results(word, payload):
         c.restore_delta(base, header + struct.pack("<I", len(payload)) + payload)
 
 
+@pytest.mark.parametrize("payloads,error", [
+    ([b"\x00\x82", b"\x01\x01"], "truncated varint"),
+    ([b"\x01\x00", b"\x02\x01"], "missing or empty zero run"),
+    ([b"\x00\x01", b"\x00\x03"], "stripe length"),
+])
+def test_malformed_stripe_cannot_borrow_bytes_or_words_from_the_next(payloads, error):
+    c = codec()
+    base = b"\x80\x3f" * 4
+    digest = hashlib.sha256(base).digest()
+    header = c.HEADER.pack(c.MAGIC, 4, 2, 4, digest, digest)
+    patch = header + b"".join(c.LENGTH.pack(len(p)) + p for p in payloads)
+    with pytest.raises(ValueError, match=error):
+        c.restore_delta(base, patch)
+
+
 def test_benchmark_reports_all_baselines_with_verified_hashes():
     import json
     import subprocess

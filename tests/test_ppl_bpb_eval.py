@@ -109,6 +109,30 @@ def test_logits_not_row_multiple_refused(tmp_path):
         pbe.evaluate(ids_path, ragged)
 
 
+def test_logits_byte_multiple_is_not_an_element_multiple(tmp_path):
+    ids_path, logits_path, _, _ = write_fixture(tmp_path, 4)
+    np.zeros(7, dtype=np.float32).tofile(logits_path)  # 28 bytes but 7 logits
+    with pytest.raises(ValueError, match="7 elements; not a multiple of 4 token rows"):
+        pbe.evaluate(ids_path, logits_path)
+
+
+def test_empty_ids_shard_refused_before_mapping(tmp_path):
+    ids_path, logits_path, _, _ = write_fixture(tmp_path, 0)
+    with pytest.raises(ValueError, match="ids shard is empty"):
+        pbe.evaluate(ids_path, logits_path)
+
+
+@pytest.mark.parametrize("lengths", [(0, 0, 16), (-3, 2, 16)])
+def test_nonpositive_counted_byte_total_refused(tmp_path, lengths):
+    ids_path, logits_path, ids, _ = write_fixture(tmp_path, 3)
+    ids[-1] = -100
+    ids.tofile(ids_path)
+    lens_path = tmp_path / "lens.bin"
+    np.array(lengths, dtype=np.int64).tofile(lens_path)
+    with pytest.raises(ValueError, match="positive byte total"):
+        pbe.evaluate(ids_path, logits_path, byte_lens_path=lens_path)
+
+
 def test_shard_loader_is_zero_copy_memmap(tmp_path):
     ids_path, logits_path, _, logits = write_fixture(tmp_path, 16, seed=6)
     view = pbe.load_shard(logits_path, shape=(16, VOCAB))

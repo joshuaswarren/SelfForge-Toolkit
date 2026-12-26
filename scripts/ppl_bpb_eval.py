@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import math
 import sys
+from pathlib import Path
 
 import numpy as np
 
@@ -54,13 +55,16 @@ def evaluate(ids_path, logits_path, *, chunk_tokens: int = 4096,
              ignore_index: int = -100, byte_lens_path=None,
              logits_dtype=np.float32, ids_dtype=np.int64) -> dict:
     """One receipt over the whole shard; chunking is invisible in the result."""
+    # NumPy cannot mmap an empty file, so reject that input before loading.
+    if Path(ids_path).stat().st_size == 0:
+        raise ValueError("no counted tokens (ids shard is empty)")
     ids = load_shard(ids_path, dtype=ids_dtype)
     tokens = int(ids.shape[0])
     raw_logits = load_shard(logits_path, dtype=logits_dtype)
-    if raw_logits.nbytes % tokens != 0:
+    if raw_logits.size % tokens != 0:
         raise ValueError(
-            f"logits file is {raw_logits.nbytes} bytes; not a multiple of {tokens} token rows")
-    logits = raw_logits.reshape(tokens, raw_logits.nbytes // (tokens * raw_logits.itemsize))
+            f"logits file has {raw_logits.size} elements; not a multiple of {tokens} token rows")
+    logits = raw_logits.reshape(tokens, -1)
 
     byte_lens = None
     if byte_lens_path is not None:
@@ -89,6 +93,8 @@ def evaluate(ids_path, logits_path, *, chunk_tokens: int = 4096,
         raise ValueError("no counted tokens (every id is ignore_index)")
     mean_nll = nll_sum / counted
     bytes_total = int(byte_lens[ids != ignore_index].sum()) if byte_lens is not None else counted
+    if bytes_total <= 0:
+        raise ValueError(f"counted tokens must have a positive byte total; got {bytes_total}")
     return {
         "tokens": int(ids.shape[0]),
         "counted": counted,

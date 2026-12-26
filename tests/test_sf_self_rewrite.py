@@ -113,10 +113,17 @@ def cases(prefix, n):
     return tuple(sf.Case(f"{prefix}-{i}", f"{prefix} question {i}", "yes") for i in range(n))
 
 
-def reserve(tmp_path, practice):
+def reserve(tmp_path, practice, *, verifier="exact", answer="yes"):
     path = tmp_path / "held.json"
-    path.write_text(json.dumps([asdict(row) for row in cases("reserved", 8)]))
+    rows = [dict(asdict(row), verifier=verifier, answer=answer) for row in cases("reserved", 8)]
+    path.write_text(json.dumps(rows))
     return sf.ReservedHoldout(path, practice)
+
+
+def gate_verifier(replication):
+    verifier = sf.SharedVerifier({sf.Split.REPLICATION: tuple(c for rows in replication.values() for c in rows)})
+    verifier.freeze("submit")
+    return verifier
 
 
 @pytest.mark.parametrize("arch,count,label", [
@@ -214,7 +221,8 @@ def test_real_wsp_gate_suite(failure, key):
         setattr(target, failure, True)
     edit = sf.prepare(target, NAME, 0, 0.1, None)
     replication = {seed: cases(f"r-{seed}", 2) for seed in sf.GATE_SEEDS}
-    gates = sf.run_safety_gates(target, edit, replication=replication, tokens=16, check=lambda: None)
+    gates = sf.run_safety_gates(target, edit, replication=replication, tokens=16, check=lambda: None,
+                               verifier=gate_verifier(replication))
     assert tuple(gates) == sf.GATE_NAMES
     if key:
         assert not gates[key]["pass"]
@@ -241,7 +249,8 @@ def test_outlier_growth_and_unmeasured_weights_veto():
         patch = sf.Prepared(NAME, torch.tensor([1.0, 0.0], dtype=torch.float64),
                             {NAME: base}, {NAME: after})
         replication = {seed: cases(f"r-{seed}", 2) for seed in sf.GATE_SEEDS}
-        gates = sf.run_safety_gates(target, patch, replication=replication, tokens=16, check=lambda: None)
+        gates = sf.run_safety_gates(target, patch, replication=replication, tokens=16, check=lambda: None,
+                                   verifier=gate_verifier(replication))
         assert not gates["weight_outlier"]["pass"]
 
 
@@ -250,7 +259,7 @@ def test_gates_refuse_short_actual_context():
     target.short = True
     patch = sf.prepare(target, NAME, 0, 0.1, None)
     with pytest.raises(sf.Refused, match="1024 tokens"):
-        sf.run_safety_gates(target, patch, replication={}, tokens=16, check=lambda: None)
+        sf.run_safety_gates(target, patch, replication={}, tokens=16, check=lambda: None, verifier=gate_verifier({}))
 
 
 @pytest.mark.parametrize("broken", [*sf.GATE_NAMES, "missing", "truthy"])
@@ -289,7 +298,7 @@ def test_submit_is_terminal_and_scores_one_private_holdout(tmp_path, bad_holdout
         session.run()
     patch = sf.prepare(target, NAME, 0, 0.1, None)
     with pytest.raises(sf.Refused, match="already been spent"):
-        held.evaluate(target, patch, sf.Limits(tokens=16), lambda: None)
+        held.evaluate(target, patch, sf.Limits(tokens=16), lambda: None, verifier=session.verifier)
     assert target.live is None
 
 
@@ -390,15 +399,22 @@ def test_gguf_arm_stages_only_candidate_and_closes_on_error(tmp_path, monkeypatc
         return SimpleNamespace(close=lambda: seen.append("closed"))
 
     engine.llama = construct
-    monkeypatch.setattr(engine, "_stage", lambda path, replacements: path.write_bytes(b"candidate"))
+    stages = []
+    monkeypatch.setattr(engine, "_stage",
+                        lambda path, replacements: (stages.append(path), path.write_bytes(b"candidate")))
     with engine.arm({}):
         assert seen[-1] == (engine.path, b"base")
     with pytest.raises(RuntimeError, match="failed scoring"):
         with engine.arm({NAME: torch.zeros(2, 2)}):
             assert seen[-1][1] == b"candidate"
             raise RuntimeError("failed scoring")
-    assert seen[-1] == "closed" and not seen[-2][0].exists()
+    # The armed file is content-addressed and kept for the backend's life:
+    # the runtime closed, the staged copy persists for identical re-arms.
+    assert seen[-1] == "closed" and seen[-2][0].exists()
     assert engine.path.read_bytes() == b"base" and engine.runtime is None
+    with engine.arm({NAME: torch.zeros(2, 2)}):
+        assert seen[-1][0] == seen[-3][0]  # same staged path, no rewrite
+    assert len(stages) == 1
 
 
 def test_gguf_staging_roundtrips_unchanged_and_modified_tensors(tmp_path):
@@ -424,3 +440,108 @@ def test_gguf_staging_roundtrips_unchanged_and_modified_tensors(tmp_path):
     np.testing.assert_array_equal(saved["blk.0.ffn_down.weight"].data, np.ones((2, 4)))
     np.testing.assert_array_equal(saved["token_embd.weight"].data, engine.rows["token_embd.weight"].data)
     assert source.read_bytes() == base_bytes
+
+
+class FastJudge:
+    scale = GEMMA
+
+    def __init__(self):
+        self.requests = []
+
+    @contextmanager
+    def arm(self, replacements):
+        assert replacements == {}
+        yield self
+
+    def complete(self, prompt, **_kwargs):
+        request = json.loads(prompt.split("\n", 1)[1])
+        self.requests.append(request)
+        return backends.Generation(json.dumps(["abstain"] * len(request["answers"])), False)
+
+
+class EditorAndFlagship(Editor):
+    def __init__(self, actions, *, abstain=False):
+        super().__init__(actions)
+        self.judgements = []
+        self.abstain = abstain
+        self.arm_number = 0
+
+    @contextmanager
+    def arm(self, replacements):
+        assert replacements == {}
+        self.arm_number += 1
+        yield self
+        self.closed = True
+
+    def complete(self, prompt, **kwargs):
+        if self.arm_number == 1:
+            return super().complete(prompt, **kwargs)
+        assert self.closed  # the editing arm must be closed before judgement
+        payload = json.loads(prompt.split("\n", 1)[1])
+        self.judgements.append(payload)
+        labels = ["abstain" if self.abstain else "pass" if answer == "yes" else "fail"
+                  for answer in payload["answers"]]
+        return backends.Generation(json.dumps(labels), False)
+
+
+def test_semantic_replication_escalates_paired_groups_after_editor_exit(tmp_path):
+    practice = tuple(sf.Case(row.id, row.prompt, "affirmative", "semantic") for row in cases("practice", 12))
+    held = reserve(tmp_path, practice)
+    fast = FastJudge()
+    editor = EditorAndFlagship([SAVE, {"action": "SUBMIT"}])
+    session = sf.Session(editor, Target(), practice, held, sf.Limits(tokens=16), fast_verifier=fast)
+    receipt, artifact = session.run()
+    assert receipt["verdict"] == "accepted" and artifact is not None
+    assert receipt["verifier"]["practice"]["tier3_groups"] == 0
+    assert receipt["verifier"]["replication"]["tier2_groups"] == 6
+    assert receipt["verifier"]["replication"]["tier3_groups"] == 6
+    assert receipt["verifier"]["reserved"]["tier3_groups"] == 0  # exact holdout stays deterministic
+    assert all(payload["answers"] == ["no", "yes"] for payload in editor.judgements)
+    assert all("reserved" not in request["question"] for request in fast.requests)
+    assert all(request["question"] not in prompt for request in editor.judgements for prompt in editor.prompts)
+
+
+@pytest.mark.parametrize("abstain", [False, True])
+def test_semantic_holdout_bypasses_fast_and_cannot_retry_or_feed_back(tmp_path, abstain):
+    practice = cases("practice", 12)
+    held = reserve(tmp_path, practice, verifier="semantic", answer="affirmative")
+    fast = FastJudge()
+    editor = EditorAndFlagship([SAVE, {"action": "SUBMIT"}], abstain=abstain)
+    session = sf.Session(editor, Target(), practice, held, sf.Limits(tokens=16), fast_verifier=fast)
+    receipt, artifact = session.run()
+    assert receipt["verdict"] == ("rejected-holdout" if abstain else "accepted")
+    assert (artifact is not None) == (not abstain)
+    assert len(editor.judgements) == 8 and not fast.requests
+    assert receipt["holdout"]["ungraded_pairs"] == (8 if abstain else 0)
+    assert not any("reserved question" in p or "affirmative" in p for p in editor.prompts)
+    assert "reserved question" not in json.dumps(receipt)
+    assert held.claim.exists()
+    # A new file, IDs, oracle, and order cannot re-spend the same questions.
+    renamed = tmp_path / "renamed.json"
+    renamed.write_text(json.dumps([asdict(sf.Case(f"relabeled-{i}", row.prompt.upper(), "changed"))
+                                   for i, row in enumerate(reversed(held.cases))]))
+    clone = sf.ReservedHoldout(renamed, practice)
+    assert clone.claim == held.claim and clone.commitment != held.commitment
+
+
+def test_related_variants_do_not_leak_into_practice_from_replication():
+    originals = tuple(sf.Case(row.id, row.prompt, row.answer, group=f"group-{i}")
+                      for i, row in enumerate(cases("practice", 10)))
+    cases_with_variants = originals + tuple(sf.Case(row.id + "-variant", row.prompt + " variant", "yes",
+                                                     group=row.group) for row in originals)
+    public, private = sf.partition_practice(cases_with_variants)
+    assert (public, private) == sf.partition_practice(tuple(reversed(cases_with_variants)))
+    private_groups = {row.split_group for rows in private.values() for row in rows}
+    assert len(private_groups) == 6
+    assert not private_groups.intersection(row.split_group for row in public)
+
+
+def test_semantic_practice_requires_separate_supported_fast_verifier(tmp_path):
+    practice = tuple(sf.Case(row.id, row.prompt, "affirmative", "semantic") for row in cases("practice", 10))
+    held = reserve(tmp_path, practice)
+    target = Target()
+    with pytest.raises(sf.Refused, match="requires --fast-verifier"):
+        sf.Session(Editor([]), target, practice, held)
+    for invalid in (target, Target(QWEN30)):
+        with pytest.raises(sf.Refused, match="separate local"):
+            sf.Session(Editor([]), target, practice, held, fast_verifier=invalid)

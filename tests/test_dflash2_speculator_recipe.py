@@ -461,6 +461,53 @@ def test_omegaloop_mtp_loss_shape_guards():
         d2.omegaloop_mtp_loss(logits, targets, torch.softmax(torch.randn(2, 5, 8), -1))
 
 
+@pytest.mark.parametrize("bad_target", [-100, -1, 8, 99])
+def test_omegaloop_mtp_loss_refuses_negative_and_oob_targets(bad_target):
+    """Negative target IDs (such as -100 ignore tokens) must fail closed instead
+    of being clamped to token 0 and training CE on token 0."""
+    logits = torch.randn(2, 4, 8)
+    targets = torch.randint(0, 8, (2, 4))
+    targets[1, 2] = bad_target
+    teacher = torch.softmax(torch.randn(2, 4, 8), dim=-1)
+    with pytest.raises(ValueError, match="target_ids must lie in"):
+        d2.omegaloop_mtp_loss(logits, targets, teacher)
+
+
+def test_omegaloop_mtp_loss_target_dtype_guards():
+    logits = torch.randn(2, 4, 8)
+    teacher = torch.softmax(torch.randn(2, 4, 8), dim=-1)
+    targets_i64 = torch.randint(0, 8, (2, 4), dtype=torch.int64)
+    loss_i64, _ = d2.omegaloop_mtp_loss(logits, targets_i64, teacher)
+    loss_i32, _ = d2.omegaloop_mtp_loss(logits, targets_i64.to(torch.int32), teacher)
+    assert torch.allclose(loss_i64, loss_i32)
+    for bad in (torch.zeros((2, 4), dtype=torch.bool), torch.zeros((2, 4), dtype=torch.float32)):
+        with pytest.raises(ValueError, match="integer tensor"):
+            d2.omegaloop_mtp_loss(logits, bad, teacher)
+
+
+@pytest.mark.parametrize("shape", [(0, 4, 8), (2, 0, 8), (2, 4, 0)])
+def test_omegaloop_mtp_loss_refuses_empty_dims(shape):
+    b, m, _ = shape
+    logits = torch.zeros(shape)
+    targets = torch.zeros((b, m), dtype=torch.int64)
+    teacher = torch.zeros(shape)
+    with pytest.raises(ValueError, match="must all be >= 1"):
+        d2.omegaloop_mtp_loss(logits, targets, teacher)
+
+
+def test_omegaloop_mtp_loss_refuses_bool_scalars():
+    """Scalar params must stay cheap metadata checks -- full tensor scans in a
+    per-step loss would sync the device every call (w1a CHANGES)."""
+    logits = torch.randn(2, 4, 8)
+    targets = torch.randint(0, 8, (2, 4))
+    teacher = torch.softmax(torch.randn(2, 4, 8), dim=-1)
+
+    with pytest.raises(ValueError, match="mtp lambda"):
+        d2.omegaloop_mtp_loss(logits, targets, teacher, lam=True)
+    with pytest.raises(ValueError, match="mtp weight decay"):
+        d2.omegaloop_mtp_loss(logits, targets, teacher, decay=True)
+
+
 def test_first_pass_kv_context_is_enforced():
     assert d2.assert_first_pass_kv(1) == 0
     for bad in (0, 2, 4):

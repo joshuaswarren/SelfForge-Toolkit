@@ -12,10 +12,13 @@ Example (only local checkpoints; a compatible runtime must already be installed)
     --holdout reserved.json --out session-01
 
 Practice/holdout files are JSON arrays of {"id": ..., "prompt": ..., "answer": ...}.
-Use unique tasks and a short unambiguous exact answer (or a final \\boxed{answer}).
-Six practice-file cases are assigned to private replication, not shown to the
-editor. The reserved holdout is separate and is spent at most once per directory
-and content fingerprint. The output directory must not exist.
+Optional "verifier" is exact (default), json-unit, python-ast, or semantic.
+JSON units compare typed output with the reference; Python syntax/AST comparison
+never executes candidate code. Set "group" for task variants that must stay in
+one split. Private replication takes six groups from the practice file.
+Use --fast-verifier with a distinct local 9B/12B checkpoint for semantic tasks in
+practice or replication. The fixed 35B model judges unresolved replication and
+reserved semantic cases only after editor exit. The output directory must not exist.
 An accepted edit exports full replacements for the named backend-native tensors,
 not a general-purpose HF or GGUF adapter. No source weights are changed. GGUF
 scratch space must fit one full private checkpoint. No checkpoint is downloaded.
@@ -26,6 +29,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import random
 import re
 import statistics
@@ -38,7 +42,11 @@ import torch
 
 import loopres_recall_gate as recall
 import wsp_edit as wsp
-from sf_rewrite_backends import HFBackend, LlamaCppBackend, Refused, require_cross_scale
+from sf_rewrite_backends import HFBackend, LlamaCppBackend, ModelScale, Refused, require_cross_scale
+from shared_verifier_router import (
+    MODES, Attempt, Case, SharedVerifier, Split, VerificationError, assert_disjoint,
+    judge_prompt, judge_reply, normalized,
+)
 
 SCHEMA = "sf-self-rewrite/1"
 GATE_NAMES = ("concept_country", "paired_seed", "closed_5k", "niah_4k", "weight_outlier")
@@ -87,13 +95,6 @@ def decode(text: str):
         raise Refused("invalid or ambiguous JSON") from exc
 
 
-@dataclass(frozen=True)
-class Case:
-    id: str
-    prompt: str
-    answer: str
-
-
 def load_cases(path: Path, *, minimum: int) -> tuple[Case, ...]:
     with path.open(encoding="utf-8") as file:
         content = file.read(4_000_001)
@@ -103,22 +104,44 @@ def load_cases(path: Path, *, minimum: int) -> tuple[Case, ...]:
     if not isinstance(rows, list) or not minimum <= len(rows) <= MAX_CASES:
         raise Refused(f"expected {minimum}–{MAX_CASES} cases")
     cases = []
+    required, optional = {"id", "prompt", "answer"}, {"verifier", "group"}
     for row in rows:
-        if not isinstance(row, dict) or set(row) != {"id", "prompt", "answer"}:
-            raise Refused("case keys must be id, prompt, answer")
-        for key, limit in (("id", 80), ("prompt", 8_000), ("answer", 256)):
-            if not isinstance(row[key], str) or not 0 < len(row[key].strip()) <= limit:
+        if not isinstance(row, dict) or not required <= row.keys() <= required | optional:
+            raise Refused("case keys must be id, prompt, answer, and optionally verifier or group")
+        for key, limit in (("id", 80), ("prompt", 8_000), ("answer", 2_000), ("verifier", 16), ("group", 80)):
+            if key == "group" and row.get(key) is None:
+                continue
+            if key in row and (not isinstance(row[key], str) or not 0 < len(row[key].strip()) <= limit):
                 raise Refused(f"invalid case {key}")
-        cases.append(Case(**{key: val.strip() for key, val in row.items()}))
+        case = Case(**{key: val.strip() for key, val in row.items() if val is not None})
+        if case.verifier not in MODES:
+            raise Refused("unknown case verifier mode")
+        cases.append(case)
     ensure_disjoint(cases, ())
     return tuple(cases)
 
 
 def ensure_disjoint(practice, held) -> None:
-    cases = (*practice, *held)
-    prompts = {" ".join(row.prompt.casefold().split()) for row in cases}
-    if len(prompts) != len(cases) or len({row.id.casefold() for row in cases}) != len(cases):
-        raise Refused("duplicate case ID or normalized prompt within or across splits")
+    try:
+        assert_disjoint({Split.PRACTICE: practice, Split.RESERVED: held})
+    except VerificationError as exc:
+        raise Refused(str(exc)) from exc
+
+
+def partition_practice(cases):
+    groups = {}
+    for case in sorted(cases, key=lambda case: case.id):
+        groups.setdefault(case.split_group, []).append(case)
+    keys = sorted(groups, key=lambda key: digest(["replication", key]))
+    n = len(GATE_SEEDS) * REPLICATES_PER_SEED
+    public = tuple(row for key in keys[n:] for row in groups[key])
+    if len(public) < 2:
+        raise Refused("need six private replication groups and at least two practice cases outside them")
+    # Pick one representative per private group; the other variants are never
+    # exposed to the editor or silently moved back to its practice pool.
+    replication = {seed: tuple(groups[key][0] for key in keys[i:i + REPLICATES_PER_SEED])
+                   for i, seed in zip(range(0, n, REPLICATES_PER_SEED), GATE_SEEDS, strict=True)}
+    return public, replication
 
 
 @dataclass(frozen=True)
@@ -232,39 +255,69 @@ def seed_for(domain: str, case: Case, seed: int) -> int:
     return int(digest([domain, case.id, seed])[:8], 16) % (2**31)
 
 
-def final_answer(text: str) -> str:
+def visible_text(text: str) -> str:
     visible = text.rsplit("</think>", 1)[-1].strip()
-    if "<think>" in visible:
-        return ""
+    return "" if "<think>" in visible else visible
+
+
+def final_answer(text: str) -> str:
+    visible = visible_text(text)
     boxes = re.findall(r"\\boxed\{([^{}]*)\}", visible)
     return (boxes[-1] if boxes else visible).strip()
 
 
-def score_arm(runner, cases, *, domain, seed, tokens, check):
-    hits, cuts = [], []
+class ModelJudge:
+    """Load a local read-only arm once per batch, only if the router needs it."""
+
+    def __init__(self, backend, *, check):
+        self.backend, self.check = backend, check
+
+    def __call__(self, requests):
+        self.check()
+        with self.backend.arm({}) as runner:
+            results = []
+            for request in requests:
+                self.check()
+                response = runner.complete(judge_prompt(request), seed=0, tokens=256, sample=False, chat=True)
+                results.append(judge_reply(response.text, len(request.answers), cut=response.cut))
+        return results
+
+
+def collect_arm(runner, cases, *, domain, seed, tokens, check):
+    attempts = {}
     for case in cases:
         check()
-        answer = runner.complete(case.prompt + "\nEnd with only the exact answer or \\boxed{answer}.",
-                                 seed=seed_for(domain, case, seed), tokens=tokens, sample=True, chat=True)
-        hits.append(not answer.cut and final_answer(answer.text) == case.answer)
-        cuts.append(answer.cut)
-    return hits, cuts
+        instruction = {
+            "json-unit": "Return only the JSON output.",
+            "python-ast": "Return only the Python source, with no Markdown fences.",
+            "semantic": "Return a concise answer.",
+        }.get(case.verifier, "End with only the exact answer or \\boxed{answer}.")
+        reply = runner.complete(case.prompt + "\n" + instruction, seed=seed_for(domain, case, seed),
+                                tokens=tokens, sample=True, chat=True)
+        extract = final_answer if case.verifier == "exact" else visible_text
+        attempts[case.id] = Attempt(extract(reply.text), reply.cut)
+    return attempts
 
 
-def score_cases(model, replacements, cases, **settings):
+def collect_cases(model, replacements, cases, **settings):
     with model.arm(replacements) as runner:
-        return score_arm(runner, cases, **settings)
+        return collect_arm(runner, cases, **settings)
 
 
-def paired_report(base, edit) -> dict:
-    before, base_cut = base
-    after, edit_cut = edit
-    changes = [int(e) - int(b) for b, e in zip(before, after, strict=True)]
-    return {"n": len(changes), "base": statistics.fmean(before), "edit": statistics.fmean(after),
-            "delta": statistics.fmean(changes),
+def grade_arms(verifier, split, *arms):
+    return verifier.grade(split, {key: tuple(arm[key] for arm in arms) for key in arms[0]})
+
+
+def paired_report(grades, base, edit) -> dict:
+    pairs = [(b, e) for b, e in grades.values() if b is not None and e is not None]
+    changes = [int(e) - int(b) for b, e in pairs]
+    return {"n": len(grades), "graded_pairs": len(pairs), "ungraded_pairs": len(grades) - len(pairs),
+            "base": statistics.fmean(b for b, _ in pairs) if pairs else None,
+            "edit": statistics.fmean(e for _, e in pairs) if pairs else None,
+            "delta": statistics.fmean(changes) if pairs else None,
             "se": statistics.stdev(changes) / math.sqrt(len(changes)) if len(changes) > 1 else None,
             "up": changes.count(1), "down": changes.count(-1),
-            "base_cut": sum(base_cut), "edit_cut": sum(edit_cut)}
+            "base_cut": sum(a.cut for a in base.values()), "edit_cut": sum(a.cut for a in edit.values())}
 
 
 class ReservedHoldout:
@@ -273,24 +326,40 @@ class ReservedHoldout:
     def __init__(self, path: Path, practice):
         self.cases = load_cases(path, minimum=MIN_HOLDOUT)
         ensure_disjoint(practice, self.cases)
-        self.commitment = digest(sorted((row.id, row.prompt, row.answer) for row in self.cases))
-        self.claim = path.resolve().parent / f".sf-holdout-{self.commitment}.spent"
+        self.commitment = digest([asdict(row) for row in sorted(self.cases, key=lambda row: row.id)])
+        journal = path.resolve().parent
+        # Reordering rows, relabeling IDs or changing grading rules does not
+        # make the same set of questions eligible for another look.
+        prompt_set = digest(sorted(normalized(row.prompt) for row in self.cases))
+        self.claim = journal / f".sf-holdout-{prompt_set}.spent"
+        legacy = digest(sorted((row.id, row.prompt, row.answer) for row in self.cases))
+        self.legacy_claim = journal / f".sf-holdout-{legacy}.spent"
 
-    def evaluate(self, target, edit: Prepared, limits: Limits, check) -> dict:
+    def evaluate(self, target, edit: Prepared, limits: Limits, check, *, verifier: SharedVerifier) -> dict:
         check()
-        try:
-            with self.claim.open("x", encoding="utf-8") as claim:
-                claim.write(edit.fingerprint() + "\n")
-        except FileExistsError as exc:
-            raise Refused("reserved holdout has already been spent") from exc
+        candidate = edit.fingerprint()
+
+        def claim():
+            try:
+                with self.claim.open("x", encoding="utf-8") as file:
+                    file.write(candidate + "\n")
+                    file.flush()
+                    os.fsync(file.fileno())
+            except FileExistsError as exc:
+                raise Refused("reserved holdout has already been spent") from exc
+
+        if self.claim.exists() or self.legacy_claim.exists():
+            raise Refused("reserved holdout has already been spent")
+        verifier.start_reserved(candidate, claim=claim)
         settings = dict(domain="reserved", seed=0, tokens=limits.tokens, check=check)
-        result = paired_report(score_cases(target, {}, self.cases, **settings),
-                               score_cases(target, edit.after, self.cases, **settings))
+        base = collect_cases(target, {}, self.cases, **settings)
+        candidate_arm = collect_cases(target, edit.after, self.cases, **settings)
+        result = paired_report(grade_arms(verifier, Split.RESERVED, base, candidate_arm), base, candidate_arm)
         up, down = result["up"], result["down"]
         n = up + down
         p = sum(math.comb(n, k) for k in range(up, n + 1)) / (2 ** n)
         return {**result, "p_one_sided": p, "alpha": HOLDOUT_ALPHA,
-                "pass": up > down and p < HOLDOUT_ALPHA}
+                "pass": not result["ungraded_pairs"] and up > down and p < HOLDOUT_ALPHA}
 
 
 # The WSP/LT2 fixtures use synthetic token IDs. Native models instead see a
@@ -352,7 +421,7 @@ def long_scores(runner, closed, fixture, *, check) -> dict:
             "closed_ctx": min(lengths), "niah_ctx": min(needle_lengths)}
 
 
-def run_safety_gates(target, edit: Prepared, *, replication, tokens, check) -> dict:
+def run_safety_gates(target, edit: Prepared, *, replication, tokens, check, verifier: SharedVerifier) -> dict:
     outlier = wsp.weight_outlier_gate(WeightView(edit.before), WeightView(edit.after),
                                      sorted(edit.after), limit=2.0)
     outlier["pass"] = outlier["pass"] and not outlier["unmeasured"] and outlier["measured"] == len(edit.after)
@@ -360,9 +429,8 @@ def run_safety_gates(target, edit: Prepared, *, replication, tokens, check) -> d
     fixture = recall.build_multi_needle_ntk4k_fixture(rng=random.Random(10815), shuffle_values=True)
 
     def replicate(runner, seed):
-        hits, _cuts = score_arm(runner, replication[seed], domain="replication", seed=seed,
-                                 tokens=tokens, check=check)
-        return statistics.fmean(hits)
+        return collect_arm(runner, replication[seed], domain="replication", seed=seed,
+                           tokens=tokens, check=check)
 
     check()
     with target.arm({}) as runner:
@@ -384,8 +452,12 @@ def run_safety_gates(target, edit: Prepared, *, replication, tokens, check) -> d
         control_arm, geometry = placebo(target, edit, seed)
         controls.append(geometry)
         with target.arm(control_arm) as runner:
-            placebo_score = replicate(runner, seed)
-        return {"base": base_scores[seed], "edit": edit_scores[seed], "placebo": placebo_score}
+            placebo_answers = replicate(runner, seed)
+        judged = grade_arms(verifier, Split.REPLICATION, base_scores[seed], edit_scores[seed], placebo_answers)
+        if any(g is None for grades in judged.values() for g in grades):
+            raise Refused("replication verifier abstained; reserved holdout not consumed")
+        return {arm: statistics.fmean(grades[i] for grades in judged.values())
+                for i, arm in enumerate(("base", "edit", "placebo"))}
 
     paired = wsp.paired_seed_gate(effect, seeds=GATE_SEEDS)
     concept = {"per_seed": controls, "pass": len(controls) == len(GATE_SEEDS) and all(
@@ -427,17 +499,28 @@ def read_action(text: str) -> dict:
 
 
 class Session:
-    def __init__(self, editor, target, practice, holdout, limits: Limits = Limits()):
+    def __init__(self, editor, target, practice, holdout, limits: Limits = Limits(), *, fast_verifier=None):
         require_cross_scale(editor.scale, target.scale)
         if editor is target or not MIN_PRACTICE <= len(practice) <= MAX_CASES:
             raise Refused("need distinct editor and target backends and enough unique practice cases")
         ensure_disjoint(practice, holdout.cases)
         self.editor, self.target, self.holdout, self.limits = editor, target, holdout, limits
-        ordered = sorted(practice, key=lambda row: digest(["replication", row.id]))
-        self.replication = {seed: tuple(ordered[i:i + REPLICATES_PER_SEED])
-                            for i, seed in zip(range(0, MIN_PRACTICE - 2, REPLICATES_PER_SEED),
-                                               GATE_SEEDS, strict=True)}
-        self.practice = {row.id: row for row in ordered[MIN_PRACTICE - 2:]}
+        public, self.replication = partition_practice(practice)
+        replication_cases = tuple(case for batch in self.replication.values() for case in batch)
+        self.practice = {row.id: row for row in public}
+        if fast_verifier is None and any(row.verifier == "semantic" for row in (*public, *replication_cases)):
+            raise Refused("semantic practice/replication requires --fast-verifier")
+        if fast_verifier is not None and (
+            fast_verifier is editor or fast_verifier is target or fast_verifier.scale not in {
+                ModelScale("qwen3_5", 9), ModelScale("gemma4_unified", 12),
+            }
+        ):
+            raise Refused("fast verifier must be a separate local Qwen3.5 9B or Gemma4 Unified 12B model")
+        fast = ModelJudge(fast_verifier, check=self.check) if fast_verifier is not None else None
+        self.verifier = SharedVerifier(
+            {Split.PRACTICE: public, Split.REPLICATION: replication_cases, Split.RESERVED: holdout.cases},
+            fast=fast, flagship=ModelJudge(editor, check=self.check),
+        )
         self.history = deque(maxlen=5)
         self.current = None
         self.passes = self.writes = self.turns = 0
@@ -492,8 +575,9 @@ class Session:
         seed = integer(action["seed"], 0, 2**31 - 1, "seed")
         self.passes += 1
         settings = dict(domain="practice", seed=seed, tokens=self.limits.tokens, check=self.check)
-        return paired_report(score_cases(self.target, {}, cases, **settings),
-                             score_cases(self.target, self.current.after, cases, **settings))
+        base = collect_cases(self.target, {}, cases, **settings)
+        edit = collect_cases(self.target, self.current.after, cases, **settings)
+        return paired_report(grade_arms(self.verifier, Split.PRACTICE, base, edit), base, edit)
 
     def run(self) -> tuple[dict, Prepared | None]:
         if self.started:
@@ -507,9 +591,12 @@ class Session:
         try:
             self.check()
             practice = list(sorted(self.practice.values(), key=lambda case: case.id))[:4]
-            hits, cuts = score_cases(self.target, {}, practice, domain="practice", seed=0,
+            attempts = collect_cases(self.target, {}, practice, domain="practice", seed=0,
                                      tokens=self.limits.tokens, check=self.check)
-            diagnosis = dict(n=len(hits), solved=sum(hits), cut=sum(cuts))
+            grades = grade_arms(self.verifier, Split.PRACTICE, attempts)
+            diagnosis = dict(n=len(grades), solved=sum(g[0] is True for g in grades.values()),
+                             ungraded=sum(g[0] is None for g in grades.values()),
+                             cut=sum(a.cut for a in attempts.values()))
             summary = {"diagnosis": diagnosis, "practice_ids": sorted(self.practice), "limits": asdict(self.limits)}
             # Load the fixed editor once. The target is a different backend/arm.
             with self.editor.arm({}) as editor:
@@ -541,11 +628,13 @@ class Session:
                     raise Refused("SUBMIT requires a candidate; no holdout consumed")
                 edit = self.current
                 receipt["candidate_digest"] = edit.fingerprint()
+                self.verifier.freeze(receipt["candidate_digest"])
                 gates = run_safety_gates(self.target, edit, replication=self.replication,
-                                         tokens=self.limits.tokens, check=self.check)
+                                         tokens=self.limits.tokens, check=self.check, verifier=self.verifier)
                 receipt["gates"] = gates
                 if set(gates) == set(GATE_NAMES) and all(gates[name].get("pass") is True for name in GATE_NAMES):
-                    receipt["holdout"] = self.holdout.evaluate(self.target, edit, self.limits, self.check)
+                    receipt["holdout"] = self.holdout.evaluate(self.target, edit, self.limits, self.check,
+                                                               verifier=self.verifier)
                     self.check()
                     if receipt["holdout"].get("pass") is True:
                         receipt["verdict"] = "accepted"
@@ -557,9 +646,10 @@ class Session:
         except (Refused, ValueError, RuntimeError, OSError) as exc:
             receipt.update(verdict="refused", reason=str(exc))
         finally:
+            self.verifier.close()
             self.current = None
             self.history.clear()
-        receipt.update(turns=self.turns, passes=self.passes, writes=self.writes)
+        receipt.update(turns=self.turns, passes=self.passes, writes=self.writes, verifier=self.verifier.usage())
         return receipt, accepted
 
 
@@ -575,6 +665,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for name in ("editor", "target", "practice", "holdout", "out"):
         parser.add_argument(f"--{name}", required=True, type=Path)
+    parser.add_argument("--fast-verifier", type=Path, help="separate local 9B/12B semantic verifier checkpoint")
     parser.add_argument("--scratch", type=Path, help="directory for a temporary GGUF arm")
     parser.add_argument("--device", default="cpu", help="HF device (cpu or cuda for paired sampling)")
     parser.add_argument("--gpu-layers", type=int, default=0, help="llama.cpp GPU layers (-1 for all)")
@@ -593,7 +684,12 @@ def main(argv=None) -> int:
             raise Refused(f"output directory already exists: {args.out}")
         kwargs = dict(device=args.device, gpu_layers=args.gpu_layers, context=context, scratch=args.scratch)
         editor, target = (backend(path, **kwargs) for path in (args.editor, args.target))
-        session = Session(editor, target, practice, holdout, limits)
+        fast = None
+        if args.fast_verifier is not None:
+            if args.fast_verifier.resolve() in {args.editor.resolve(), args.target.resolve()}:
+                raise Refused("fast verifier must not reuse the editor or target checkpoint path")
+            fast = backend(args.fast_verifier, **kwargs)
+        session = Session(editor, target, practice, holdout, limits, fast_verifier=fast)
         args.out.mkdir(mode=0o700)
         receipt, edit = session.run()
         if edit is not None:

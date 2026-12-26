@@ -495,26 +495,12 @@ def test_omegaloop_mtp_loss_refuses_empty_dims(shape):
         d2.omegaloop_mtp_loss(logits, targets, teacher)
 
 
-def test_omegaloop_mtp_loss_refuses_nonfinite_unnormalized_and_bool_scalars():
+def test_omegaloop_mtp_loss_refuses_bool_scalars():
+    """Scalar params must stay cheap metadata checks -- full tensor scans in a
+    per-step loss would sync the device every call (w1a CHANGES)."""
     logits = torch.randn(2, 4, 8)
     targets = torch.randint(0, 8, (2, 4))
     teacher = torch.softmax(torch.randn(2, 4, 8), dim=-1)
-
-    bad_logits = logits.clone()
-    bad_logits[0, 0, 0] = float("nan")
-    with pytest.raises(ValueError, match="draft_logits must be a finite"):
-        d2.omegaloop_mtp_loss(bad_logits, targets, teacher)
-
-    bad_teacher = teacher.clone()
-    bad_teacher[0, 0, 0] = float("inf")
-    with pytest.raises(ValueError, match="teacher_probs must be a finite"):
-        d2.omegaloop_mtp_loss(logits, targets, bad_teacher)
-
-    # Raw teacher logits (negative or unnormalized) must not slip into L1 silently
-    with pytest.raises(ValueError, match="non-negative"):
-        d2.omegaloop_mtp_loss(logits, targets, torch.full((2, 4, 8), -0.5))
-    with pytest.raises(ValueError, match="sum to 1"):
-        d2.omegaloop_mtp_loss(logits, targets, torch.full((2, 4, 8), 0.5))
 
     with pytest.raises(ValueError, match="mtp lambda"):
         d2.omegaloop_mtp_loss(logits, targets, teacher, lam=True)

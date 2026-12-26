@@ -291,15 +291,10 @@ def omegaloop_mtp_loss(
         or not 0 <= lam <= 1
     ):
         raise ValueError(f"mtp lambda must lie in [0, 1], got {lam!r}")
-    if not draft_logits.is_floating_point() or not bool(torch.isfinite(draft_logits).all().item()):
-        raise ValueError("draft_logits must be a finite floating-point tensor")
-    if not teacher_probs.is_floating_point() or not bool(torch.isfinite(teacher_probs).all().item()):
-        raise ValueError("teacher_probs must be a finite floating-point tensor")
-    if bool((teacher_probs < 0).any().item()):
-        raise ValueError("teacher_probs must be non-negative probabilities")
-    prob_sums = teacher_probs.float().sum(dim=-1)
-    if not bool(torch.allclose(prob_sums, torch.ones_like(prob_sums), rtol=0.0, atol=1e-2)):
-        raise ValueError("teacher_probs must sum to 1 along the vocab dimension")
+    if not draft_logits.is_floating_point():
+        raise ValueError("draft_logits must be a floating-point tensor")
+    if not teacher_probs.is_floating_point():
+        raise ValueError("teacher_probs must be a floating-point tensor")
     if target_ids.dtype not in (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64):
         raise ValueError(f"target_ids must be an integer tensor, got dtype {target_ids.dtype}")
     target_idx = target_ids.to(torch.int64)

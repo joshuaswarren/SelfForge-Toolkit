@@ -50,7 +50,6 @@ REFUSE = 44
 JSONL_SUFFIXES = (".jsonl", ".ndjson")
 PARQUET_SUFFIXES = (".parquet", ".pq")
 HASH_CHUNK = 1 << 20
-_JSONL_WS = b" \t\r"
 
 
 def _optional_numpy():
@@ -216,9 +215,13 @@ def discover_shards(paths, *, recursive: bool = True) -> list[Path]:
 # ---------------------------------------------------------------------------
 
 def _is_blank(mm, start: int, end: int) -> bool:
-    # slice+strip runs at C speed; the old per-byte Python loop was O(line)
-    # in interpreter steps and dominated whole-shard row scans
-    return not mm[start:end].strip(_JSONL_WS)
+    # Early exit on the first non-blank byte: a normal JSONL row answers at
+    # byte 0, so the per-byte loop is O(1) on the dominant case. A C-side
+    # slice+strip would copy and scan every line instead.
+    for i in range(start, end):
+        if mm[i] not in (0x20, 0x09, 0x0D):
+            return False
+    return True
 
 
 def _iter_jsonl_spans(mm, size: int):

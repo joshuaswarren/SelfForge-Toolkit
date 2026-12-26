@@ -7,7 +7,8 @@ shards plus a tree of verifier files — and times three arms interleaved
 ABBA:
 
   legacy    — the old per-shard pipeline: file_sha256 + count_shard_rows
-              run serially for every shard (two full reads per shard).
+              run serially for every shard (two full reads per shard),
+              loaded from --base-ref so it measures the pre-change code.
   serial    — verify_manifest(workers=1): the fused single-pass hash +
               row count, still one shard at a time.
   parallel  — verify_manifest(workers=N): fused pass fanned across
@@ -25,9 +26,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import random
 import statistics
+import subprocess
 import sys
 import tempfile
 import time
@@ -37,6 +40,24 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import cascade_rl_gate as gate  # noqa: E402
 import trace_shard_loader as t  # noqa: E402
+
+
+def load_baseline(ref, directory):
+    """The base commit's trace_shard_loader: the legacy arm must measure the
+    pre-change module, not the current one (its count_shard_rows shares any
+    new _is_blank, which would bill new work to the old pipeline)."""
+    commit = subprocess.check_output(
+        ["git", "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"],
+        cwd=ROOT, text=True, timeout=10,
+    ).strip()
+    source = subprocess.check_output(
+        ["git", "show", f"{commit}:scripts/trace_shard_loader.py"], cwd=ROOT, timeout=10)
+    path = Path(directory) / "trace_shard_loader_baseline.py"
+    path.write_bytes(source)
+    spec = importlib.util.spec_from_file_location("trace_shard_loader_baseline", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def _write_corpus(out: Path, shards: int, rows: int, seed: int) -> Path:
@@ -71,14 +92,15 @@ def _write_verifier_tree(out: Path, files: int, size: int, seed: int) -> Path:
     return root
 
 
-def _legacy_verify(manifest_path: Path):
+def _legacy_verify(manifest_path: Path, base):
     """The old per-shard pipeline: a serial sha256 pass plus a separate
-    serial row recount — the work ``verify_manifest`` used to do."""
+    serial row recount — the work ``verify_manifest`` used to do. ``base``
+    is the base commit's module so the recount runs the pre-change code."""
     manifest = json.loads(Path(manifest_path).read_text())
     receipts = []
     for shard in manifest["shards"]:
-        digest, size = t.file_sha256(manifest_path.parent / shard["path"])
-        rows = t.count_shard_rows(manifest_path.parent / shard["path"])
+        digest, size = base.file_sha256(manifest_path.parent / shard["path"])
+        rows = base.count_shard_rows(manifest_path.parent / shard["path"])
         receipts.append((digest, size, rows))
     return receipts
 
@@ -111,21 +133,24 @@ def main(argv=None) -> int:
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--seed", type=int, default=17309)
+    ap.add_argument("--base-ref", default="origin/main",
+                    help="trusted baseline commit for the legacy arm")
     ap.add_argument("--json-out", type=Path, default=None)
     args = ap.parse_args(argv)
 
     results = {}
     with tempfile.TemporaryDirectory(prefix="sf-verify-bench-") as tmp:
         tmp = Path(tmp)
+        base = load_baseline(args.base_ref, tmp)
 
         manifest = _write_corpus(tmp, args.shards, args.rows, args.seed)
-        legacy = _legacy_verify(manifest)
+        legacy = _legacy_verify(manifest, base)
         serial = t.verify_manifest(manifest, workers=1)
         parallel = t.verify_manifest(manifest, workers=args.workers)
         assert serial == parallel, "parallel manifest verify diverged from serial"
         assert legacy == _receipts(parallel), "fused verify diverged from the old pipeline"
         arms = {
-            "legacy": lambda: _legacy_verify(manifest),
+            "legacy": lambda: _legacy_verify(manifest, base),
             "serial": lambda: t.verify_manifest(manifest, workers=1),
             "parallel": lambda: t.verify_manifest(manifest, workers=args.workers),
         }

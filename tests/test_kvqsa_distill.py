@@ -67,6 +67,31 @@ def test_head_shapes_and_scores_mask():
     assert torch.isfinite(s[8, 2])      # block 2 visible to query 8
 
 
+@pytest.mark.parametrize("step", [0, 300])
+def test_causal_tiles_match_dense_scores_and_gradients(step):
+    cfg = _cfg(block_size=7)
+    g = torch.Generator().manual_seed(29)
+    head = QSARoutingHead(cfg).double()
+    head.set_step(step)
+    # Neither the tile boundary nor the final query is block-aligned.
+    x = torch.randn(1073, cfg.d_model, generator=g, dtype=torch.float64, requires_grad=True)
+    q, k = head.queries(x), head.block_keys(x)
+    dots = torch.einsum("thd,bd->thb", q, k)
+    visible = causal_block_mask(len(x), len(k), cfg.block_size)
+    expected = torch.nn.functional.leaky_relu(dots, negative_slope=float(head.leak)).sum(dim=1)
+    expected = expected.masked_fill(~visible, float("-inf"))
+    actual = head.scores(x)
+
+    torch.testing.assert_close(actual, expected, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(head.topk_blocks(x, 4), expected.topk(4, dim=1).indices)
+    upstream = torch.randn(actual.shape, generator=g, dtype=x.dtype)
+    params = (x, *head.parameters())
+    dense_grads = torch.autograd.grad(expected, params, grad_outputs=upstream)
+    tiled_grads = torch.autograd.grad(actual, params, grad_outputs=upstream)
+    for tiled, dense in zip(tiled_grads, dense_grads, strict=True):
+        torch.testing.assert_close(tiled, dense, rtol=1e-11, atol=1e-11)
+
+
 def test_leak_anneals_to_zero_over_300_steps():
     cfg = _cfg()
     head = QSARoutingHead(cfg)

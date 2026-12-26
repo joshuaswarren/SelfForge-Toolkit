@@ -37,6 +37,17 @@ def test_life_blinker_and_dead_boundary():
     np.testing.assert_array_equal(life_step(edge), expected)
 
 
+def test_life_on_every_strided_two_by_three_board():
+    for bits in product((False, True), repeat=6):
+        alive = np.array(bits).reshape(3, 2).T
+        expected = np.empty_like(alive)
+        for r, c in np.ndindex(alive.shape):
+            total = np.count_nonzero(alive[max(0, r - 1):r + 2, max(0, c - 1):c + 2])
+            expected[r, c] = total == 3 or (total == 4 and alive[r, c])
+        np.testing.assert_array_equal(life_step(alive), expected)
+        np.testing.assert_array_equal(alive.T.ravel(), bits)
+
+
 @pytest.mark.parametrize("name", tuple(TASKS))
 def test_compiler_matches_oracle_on_unseen_rectangles(name):
     task = TASKS[name]

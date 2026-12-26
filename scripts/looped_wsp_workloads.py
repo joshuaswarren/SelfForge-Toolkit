@@ -35,9 +35,11 @@ def flood_distances(walls: np.ndarray, sources: np.ndarray) -> np.ndarray:
 def life_step(alive: np.ndarray) -> np.ndarray:
     """Synchronous Conway B3/S23 with dead exterior (no wraparound)."""
     rows, cols = alive.shape
-    padded = np.pad(alive.astype(np.uint8), 1)
+    padded = np.zeros((rows + 2, cols + 2), dtype=np.uint8)
+    padded[1:-1, 1:-1] = alive
+    vertical = padded[:-2] + padded[1:-1] + padded[2:]
     # Include the center here: an alive cell survives at totals 3 and 4.
-    total = sum(padded[r:r + rows, c:c + cols] for r in range(3) for c in range(3))
+    total = vertical[:, :-2] + vertical[:, 1:-1] + vertical[:, 2:]
     return (total == 3) | (alive & (total == 4))
 
 

@@ -77,7 +77,7 @@ def test_heldout_cli_promotes_only_a_complete_cohort(tmp_path, monkeypatch, caps
     paired.write_text("\n".join(json.dumps({"eval_id": row["eval_id"], "prompt": "p", "expect": "e"})
                                for row in candidate), encoding="utf-8")
     if confirm:
-        dev.write_text('{"eval_id": "dev-only", "prompt": "p", "expect": "e"}\n', encoding="utf-8")
+        dev.write_text('{"eval_id": "dev-only", "prompt": "dev prompt", "expect": "e"}\n', encoding="utf-8")
     if mismatched:
         baseline.append({"eval_id": "omitted", "pass": True})
     frozen = tmp_path / "baseline.jsonl"

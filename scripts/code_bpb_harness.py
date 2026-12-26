@@ -33,11 +33,9 @@ import json
 import math
 import random
 import subprocess
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any, TypeVar
-
-_R = TypeVar("_R")
+from typing import Any, NamedTuple, TypedDict
 
 SCHEMA = "code-bpb-harness/1"
 SIDES = ("private_file", "recent_diff")
@@ -189,9 +187,14 @@ def score_items(model: Any, tokenizer: Any, items: Iterable[Mapping[str, Any]],
 # report
 
 
-def load_records(rows: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, dict[str, list[dict[str, Any]]]]]:
-    """Records -> {side: {repo: {item_id: [record]}}}, validated."""
-    sides: dict[str, dict[str, dict[str, list[dict[str, Any]]]]] = {s: {} for s in SIDES}
+class _LossRecord(TypedDict):
+    nats: float
+    bytes: int
+
+
+def load_records(rows: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, dict[str, _LossRecord]]]:
+    """Records -> {side: {repo: {item_id: record}}}, validated."""
+    sides: dict[str, dict[str, dict[str, _LossRecord]]] = {s: {} for s in SIDES}
     for row in rows:
         side = row.get("side")
         if side not in SIDES:
@@ -213,19 +216,24 @@ def load_records(rows: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, dict[
     return sides
 
 
-def _draw_repos(repos: Mapping[str, _R], rng: random.Random) -> dict[str, _R]:
-    """One bootstrap draw: whole repositories, with replacement."""
-    names = sorted(repos)
-    return {name: repos[name] for name in (rng.choice(names) for _ in names)}
+class _RepoTotals(NamedTuple):
+    nats: float
+    n_bytes: int
+    n_items: int
 
 
-def _side_bpb(repos: Mapping[str, Mapping[str, Mapping[str, float]]]) -> float:
-    nats = sum(r["nats"] for repo in repos.values() for r in repo.values())
-    n_bytes = sum(r["bytes"] for repo in repos.values() for r in repo.values())
-    return nats / (n_bytes * LN2)
+def _side_bpb(totals: Collection[_RepoTotals]) -> float:
+    return sum(r.nats for r in totals) / (sum(r.n_bytes for r in totals) * LN2)
 
 
-def bpb_report(sides: Mapping[str, Mapping[str, Mapping[str, Mapping[str, float]]]], *,
+def _sample_bpb(repos: Mapping[str, _RepoTotals], names: Sequence[str], rng: random.Random) -> float:
+    # Preserve the report's existing seeded draw order and one contribution
+    # per sampled name, even when the RNG draws that name more than once.
+    sampled = dict.fromkeys(rng.choice(names) for _ in names)
+    return _side_bpb([repos[name] for name in sampled])
+
+
+def bpb_report(sides: Mapping[str, Mapping[str, Mapping[str, _LossRecord]]], *,
                private_weight: float = 0.5, bootstraps: int = DEFAULT_BOOTSTRAPS,
                seed: int = DEFAULT_SEED) -> dict[str, Any]:
     """Point BPBs and repo-level bootstrap 95% CIs for each side and combined."""
@@ -234,17 +242,26 @@ def bpb_report(sides: Mapping[str, Mapping[str, Mapping[str, Mapping[str, float]
     if bootstraps < 1:
         raise ValueError(f"bootstraps must be >= 1, got {bootstraps}")
     rng = random.Random(seed)
-    stats: dict[str, dict[str, Any]] = {}
-    for side, repos in sides.items():
-        stats[side] = {"bpb": _side_bpb(repos),
-                       "n_repos": len(repos),
-                       "n_items": sum(len(r) for r in repos.values()),
-                       "n_bytes": sum(r["bytes"] for repo in repos.values() for r in repo.values())}
+    # BPB is a ratio of totals, so rescanning individual records for every
+    # draw isn't needed. Reduce once, then bootstrap only the repo totals.
+    totals = {
+        side: {name: _RepoTotals(sum(r["nats"] for r in items.values()),
+                                 sum(r["bytes"] for r in items.values()), len(items))
+               for name, items in repos.items()}
+        for side, repos in sides.items()
+    }
+    names = {side: sorted(repos) for side, repos in totals.items()}
+    stats = {
+        side: {"bpb": _side_bpb(repos.values()), "n_repos": len(repos),
+               "n_items": sum(r.n_items for r in repos.values()),
+               "n_bytes": sum(r.n_bytes for r in repos.values())}
+        for side, repos in totals.items()
+    }
     combined_point = private_weight * stats["private_file"]["bpb"] + (1 - private_weight) * stats["recent_diff"]["bpb"]
 
     def one_draw() -> tuple[float, float]:
-        left = _side_bpb(_draw_repos(sides["private_file"], rng))
-        right = _side_bpb(_draw_repos(sides["recent_diff"], rng))
+        left = _sample_bpb(totals["private_file"], names["private_file"], rng)
+        right = _sample_bpb(totals["recent_diff"], names["recent_diff"], rng)
         return private_weight * left + (1 - private_weight) * right, left, right
 
     samples = [one_draw() for _ in range(bootstraps)]
@@ -257,11 +274,10 @@ def bpb_report(sides: Mapping[str, Mapping[str, Mapping[str, Mapping[str, float]
 
     repos_rows = []
     for side in SIDES:
-        for repo in sorted(sides[side]):
-            items = sides[side][repo]
-            repos_rows.append({"side": side, "repo": repo, "items": len(items),
-                               "bytes": sum(r["bytes"] for r in items.values()),
-                               "bpb": sum(r["nats"] for r in items.values()) / (sum(r["bytes"] for r in items.values()) * LN2)})
+        for repo in names[side]:
+            row = totals[side][repo]
+            repos_rows.append({"side": side, "repo": repo, "items": row.n_items,
+                               "bytes": row.n_bytes, "bpb": row.nats / (row.n_bytes * LN2)})
     return {
         "schema": SCHEMA,
         "settings": {"private_weight": private_weight, "bootstraps": bootstraps,

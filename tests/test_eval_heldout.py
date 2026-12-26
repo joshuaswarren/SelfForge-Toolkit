@@ -162,22 +162,71 @@ def _rec():
     }
 
 
-def test_gated_run_with_judge_model_passes_argument_parsing(tmp_path, monkeypatch):
-    """A gated run with a DIFFERENT --judge-model clears the gate and runs
-    the (stubbed) dev + confirm stages."""
-    f = tmp_path / "heldout.jsonl"
-    _write(f, ['{"eval_id": "a", "prompt": "p", "expect": "x"}'])
-    argv = _base_argv(f) + [
+def test_gated_run_scores_the_checked_disjoint_split_once(tmp_path, monkeypatch):
+    dev = tmp_path / "dev.jsonl"
+    confirm = tmp_path / "confirm.jsonl"
+    _write(dev, ['{"eval_id": "a", "prompt": "dev prompt", "expect": "x"}'])
+    # A local ID can be reused across files: it is the effective prompt that
+    # must be unseen, not the ID or the expected answer.
+    _write(confirm, ['{"eval_id": "a", "prompt": "confirm prompt", "expect": "x"}'])
+    argv = _base_argv(dev) + [
         "--judge-model", "other", "--judge-endpoint", "http://127.0.0.1:2/v1",
-        "--confirm-heldout", str(f),
+        "--confirm-heldout", str(confirm),
     ]
+    stages = []
+
+    def run_stage(evals, *_args, label="held-out"):
+        stages.append((label, [row["prompt"] for row in evals]))
+        if label == "held-out":
+            # The second stage must use the same rows that passed preflight.
+            confirm.write_bytes(dev.read_bytes())
+        return [_rec()]
+
     monkeypatch.setattr(sys, "argv", argv)
-    monkeypatch.setattr(eh, "load_evals", lambda _: [{"eval_id": "a"}])
-    monkeypatch.setattr(eh, "run_stage", lambda *a, **k: [_rec()])
-    monkeypatch.setattr(eh, "judge", lambda *a, **k: True)
+    monkeypatch.setattr(eh, "run_stage", run_stage)
     monkeypatch.setattr(eh, "SAFETY_PROBES", [])
     monkeypatch.setattr(eh, "FORMAT_PROBES", [])
     assert eh.main() == 0
+    assert stages == [("held-out", ["dev prompt"]), ("confirm", ["confirm prompt"])]
+
+
+@pytest.mark.parametrize("layout", ["same-file", "renamed-copy", "alternate-row-shape"])
+def test_gated_run_refuses_shared_prompts_before_scoring(tmp_path, monkeypatch, capsys, layout):
+    dev = tmp_path / "dev.jsonl"
+    confirm = tmp_path / "confirm.jsonl"
+    out = tmp_path / "results.jsonl"
+    row = {"eval_id": "dev-id", "prompt": "dev prompt", "expect": "x"}
+    if layout == "alternate-row-shape":
+        row = {"row_id": "dev-id", "meta": {"source": "agent-note"},
+               "text": json.dumps({"kind": "papercut", "note": "restart the example service"})}
+    _write(dev, [json.dumps(row)])
+    if layout == "same-file":
+        confirm = dev
+    else:
+        prompt = eh.eval_prompt_for_row(row)["prompt"]
+        _write(confirm, [
+            '{"eval_id": "fresh", "prompt": "never scored on dev", "expect": "x"}',
+            json.dumps({"eval_id": "renamed", "prompt": f"  {prompt}\n", "expect": "new rubric"}),
+        ])
+    monkeypatch.setattr(sys, "argv", _base_argv(dev) + [
+        "--judge-model", "other", "--confirm-heldout", str(confirm), "--out", str(out),
+    ])
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("overlapping splits must be refused before scoring")
+
+    monkeypatch.setattr(eh, "run_stage", unexpected)
+    with pytest.raises(SystemExit) as ei:
+        eh.main()
+    assert ei.value.code == 2
+    assert "overlaps the dev split: 1 shared prompt" in capsys.readouterr().err
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("prompt", [" \t", None, ["not a text prompt"]])
+def test_confirm_prompt_check_refuses_malformed_text(prompt):
+    with pytest.raises(ValueError, match="confirm eval 1: expected a non-empty prompt string"):
+        eh._check_confirm_split([{"prompt": "dev prompt"}], [{"prompt": prompt}])
 
 
 def test_gated_run_with_same_judge_model_is_refused(tmp_path, monkeypatch, capsys):

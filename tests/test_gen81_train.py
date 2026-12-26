@@ -93,6 +93,15 @@ def test_plan_windows_keeps_groups_atomic():
     assert all(len(g) <= 1 for g in groups_per_window)
 
 
+def test_plan_windows_keeps_first_occurrence_and_original_references():
+    groups = ("g", None, "h", "g", None, "h", "g")
+    examples = [{"row": i, "group": group, "completion_ids": [i, i + 1]} for i, group in enumerate(groups)]
+    windows = gt.plan_windows(examples, batch=4)
+    assert [[ex["row"] for ex in window] for window in windows] == [[0, 3, 6, 1], [2, 5, 4]]
+    assert all(ex is examples[ex["row"]] for window in windows for ex in window)
+    assert [ex["group"] for ex in examples] == list(groups)
+
+
 def test_plan_windows_refuses_oversized_group():
     examples = make_examples(StubTokenizer(), rows_plain(5))
     for ex in examples:
@@ -110,6 +119,15 @@ def test_expand_windows_epochs_and_cap():
         gt.expand_windows(windows, 0.0, None)
     with pytest.raises(gt.Refused, match="--steps"):
         gt.expand_windows(windows, 1.0, 0)
+
+
+def test_expand_windows_capped_epochs_preserve_the_exact_prefix():
+    windows = [[1], [2], [3], [4]]
+    expanded = gt.expand_windows(windows, epochs=50_000.75, cap=6)
+    assert expanded == [[1], [2], [3], [4], [1], [2]]
+    assert all(window is windows[i % 4] for i, window in enumerate(expanded))
+    assert gt.expand_windows(windows, epochs=0.01, cap=6) == [[1]]
+    assert gt.expand_windows([], epochs=0.25, cap=1) == []
 
 
 # ---- encoding -------------------------------------------------------------------------------

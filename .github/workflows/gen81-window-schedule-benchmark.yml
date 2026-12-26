@@ -1,0 +1,49 @@
+name: Gen-8.1 window schedule benchmark
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/gen81-window-schedule-benchmark.yml'
+      - 'scripts/gen81_train.py'
+      - 'scripts/bench_gen81_window_schedule.py'
+      - 'tests/test_gen81_train.py'
+
+permissions:
+  contents: read
+
+jobs:
+  window-schedule-abba:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install CPU verification dependencies
+        run: |
+          python -m pip install --only-binary=:all: pytest numpy safetensors
+          python -m pip install --only-binary=:all: --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple 'torch==2.7.1+cpu'
+      - name: Check exact optimizer window order and expansion
+        run: python -m pytest -q tests/test_gen81_train.py -k 'plan_windows or expand_windows'
+      - name: Compare planning with the exact PR base
+        shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git show "$PR_BASE_SHA:scripts/gen81_train.py" > "$RUNNER_TEMP/gen81_train_before.py"
+          python scripts/bench_gen81_window_schedule.py --baseline "$RUNNER_TEMP/gen81_train_before.py" | tee gen81-window-schedule-abba.json
+          {
+            printf '### Gen-8.1 window packing, matched CPU ABBA\n\n'
+            printf 'Base: `%s` · Tested tree: `%s`\n' "$PR_BASE_SHA" "$(git rev-parse HEAD)"
+            printf '\n```json\n'
+            cat gen81-window-schedule-abba.json
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gen81-window-schedule-abba
+          path: gen81-window-schedule-abba.json

@@ -342,26 +342,30 @@ def make_loss_fns(device):
 
 
 def plan_windows(examples: Sequence[Mapping], batch: int) -> list[list[Mapping]]:
-    """Optimizer windows in file order. A group's candidates never split —
-    the listwise softmax scores them together, so they must land in one
-    window; a group larger than the window is refused outright."""
-    blocks: list[list[Mapping]] = []
-    pending = list(examples)
-    while pending:
-        first = pending[0]
-        if first["group"] is None:
-            blocks.append([first])
-            pending = pending[1:]
-            continue
-        block = [ex for ex in pending if ex["group"] == first["group"]]
-        if len(block) > batch:
-            raise Refused(f"group {first['group']!r} has {len(block)} candidates, more than "
-                          f"the window of {batch}; raise --batch")
-        blocks.append(block)
-        pending = [ex for ex in pending if ex["group"] != first["group"]]
+    """Pack optimizer windows in two linear passes over encoded examples.
+
+    A group is placed at its first occurrence, with its rows still in file
+    order. It must fit wholly in one window for the listwise softmax.
+    """
+    groups: dict[str, list[Mapping]] = {}
+    for example in examples:
+        group = example["group"]
+        if group is not None:
+            groups.setdefault(group, []).append(example)
+
     windows: list[list[Mapping]] = []
     current: list[Mapping] = []
-    for block in blocks:
+    for example in examples:
+        group = example["group"]
+        if group is None:
+            block = (example,)
+        else:
+            block = groups.pop(group, None)
+            if block is None:
+                continue
+            if len(block) > batch:
+                raise Refused(f"group {group!r} has {len(block)} candidates, more than "
+                              f"the window of {batch}; raise --batch")
         if current and len(current) + len(block) > batch:
             windows.append(current)
             current = []
@@ -372,18 +376,20 @@ def plan_windows(examples: Sequence[Mapping], batch: int) -> list[list[Mapping]]
 
 
 def expand_windows(windows: Sequence[Sequence[Mapping]], epochs: float, cap: int | None) -> list:
-    """Repeat the windows for multi-epoch runs; a fractional epoch takes that
-    share of the window list, in order."""
+    """Materialize just the requested prefix of whole and fractional epochs."""
     if not 0 < epochs:
         raise Refused(f"epochs must be above 0, got {epochs}")
-    out: list = []
-    while len(out) < epochs * len(windows):
-        out.extend(windows)
-    out = out[:max(int(epochs * len(windows)), 1)]
+    if cap is not None and cap <= 0:
+        raise Refused(f"--steps must be above 0, got {cap}")
+    size = len(windows)
+    if size == 0:
+        return []
+    count = epochs * size
     if cap is not None:
-        if cap <= 0:
-            raise Refused(f"--steps must be above 0, got {cap}")
-        out = out[:cap]
+        count = min(count, cap)
+    whole, tail = divmod(max(int(count), 1), size)
+    out = list(windows) * whole if whole else []
+    out.extend(windows[:tail])
     return out
 
 

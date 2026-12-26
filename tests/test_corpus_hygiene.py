@@ -69,6 +69,13 @@ def test_dedup_off_by_default_preserves_everything(tmp_path):
 
 # --- MinHash-LSH near-dedup -------------------------------------------------
 
+def test_word_ngrams_keeps_short_documents_and_deduplicates_windows():
+    assert pc.word_ngrams("", 5) == frozenset()
+    assert pc.word_ngrams("one\t two\n", 5) == frozenset({("one", "two")})
+    assert pc.word_ngrams("a b a b", 2) == frozenset({("a", "b"), ("b", "a")})
+    assert pc.word_ngrams("a b", 0) == frozenset({()})
+
+
 def test_minhash_signature_is_deterministic():
     shingles = pc.word_ngrams(_words_doc("a", 20), 5)
     assert pc.minhash_sig(shingles) == pc.minhash_sig(shingles)

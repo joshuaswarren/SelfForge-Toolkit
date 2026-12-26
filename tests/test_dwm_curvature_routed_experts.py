@@ -68,6 +68,43 @@ def test_cap_and_byte_exact_noop():
     assert capped.dtype == w.dtype and report["capped"] and report["rel_fro"] == pytest.approx(.01, abs=1e-7)
 
 
+@pytest.mark.parametrize("dtype", [np.float16, np.float32, np.float64])
+@pytest.mark.parametrize("cap", [None, .003])
+def test_tiled_deployment_matches_dense_math_and_post_cast_telemetry(dtype, cap):
+    rng = np.random.default_rng(7)
+    # A noncontiguous weight crossing several tiles, with a short tail tile.
+    w = rng.uniform(-2, 2, (319, 514)).astype(dtype)[:, ::2]
+    original = w.copy()
+    q = np.linalg.qr(rng.normal(size=(len(w), 3)))[0]
+    q[:, 0] *= 1.0000004  # Valid, but the cap must use Q's measured Gram.
+    wf64 = w.astype(np.float64)
+    step = q @ (q.T @ wf64)
+    magnitude = np.linalg.norm(step) / np.linalg.norm(wf64)
+    effective = 2. if cap is None else cap / magnitude
+    expected = (wf64 - effective * step).astype(dtype)
+
+    out, report = dwm.routed_diagonal_curvature_update(
+        w, q, np.ones(w.shape[1]), 16, cap_rel_fro=cap,
+    )
+    np.testing.assert_equal(w, original)
+    assert out.dtype == w.dtype
+    np.testing.assert_allclose(out, expected, rtol=0, atol=2e-15)
+    assert report["capped"] is (cap is not None)
+    assert report["alpha_eff"] == pytest.approx(effective, rel=1e-12)
+    assert report["rel_fro"] == pytest.approx(
+        np.linalg.norm(out - wf64) / np.linalg.norm(wf64), rel=1e-12,
+    )
+
+
+def test_unrepresentable_deployment_in_tail_tile():
+    w = np.full((319, 257), 60_000, dtype=np.float16)
+    q = np.zeros((len(w), 1))
+    q[-1] = 1
+    with pytest.raises(ValueError, match="not representable"):
+        dwm.routed_diagonal_curvature_update(w, q, np.ones(w.shape[1]), 16, alpha=3)
+    np.testing.assert_equal(w, np.float16(60_000))
+
+
 def test_degenerate_curvature_is_well_conditioned():
     w, q, diag = fixture()
     # This W has rank one in a three-column projected basis.

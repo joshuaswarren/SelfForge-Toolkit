@@ -932,6 +932,12 @@ def _validate_concat_parent(label, header, config):
     aux = [t["name"] for t in header["tensors"] if not ST_TENSOR_KEY.fullmatch(t["name"])]
     if aux:
         errors.append(f"{label}: auxiliary/non-LoRA tensors unsupported by rank-concat: {aux[:4]}")
+    peft_type = config.get("peft_type")
+    if peft_type is not None and str(peft_type).upper() != "LORA":
+        errors.append(f"{label}: peft_type {peft_type!r} is not plain LoRA")
+    for pattern in ("rank_pattern", "alpha_pattern", "layer_replication"):
+        if config.get(pattern):
+            errors.append(f"{label}: {pattern} is unsupported by rank-concat")
     if config.get("use_dora"):
         errors.append(f"{label}: DoRA adapters cannot use exact rank-concat")
     if config.get("use_rslora"):

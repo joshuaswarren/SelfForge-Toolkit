@@ -818,6 +818,24 @@ def test_surgical_lora_audit_flags_undeclared_hybrid_schedule():
     assert res_dense["hybrid"] is False and res_dense["surgical_compliant"] is True
 
 
+@pytest.mark.parametrize("override", [
+    {"peft_type": "IA3"},
+    {"rank_pattern": {"q_proj": 16}},
+    {"alpha_pattern": {"q_proj": 64}},
+    {"layer_replication": [[0, 2]]},
+])
+def test_rank_concat_preflight_refuses_unsupported_adapter_config(client, hub, override):
+    for label, config in (("plain", {}), ("override", override)):
+        hub.add_repo(f"acme/{label}", "main", {
+            "adapter_config.json": json.dumps({"r": 16, "lora_alpha": 32, **config}).encode(),
+            "adapter_model.safetensors": _surgical_lora_bytes(rank=16, dtype="BF16"),
+        })
+    report = tx.cmd_diff(client, "acme/plain", "main", "acme/override", "main")
+    compat = report["lora"]["rank_concat_compat"]
+    assert not compat["compatible"]
+    assert next(iter(override)) in " ".join(compat["reasons"])
+
+
 def test_lora_diff_zero_svd_rank_concat_compat_and_refusals(client, hub):
     # Compatible heterogeneous ranks (16 + 32 -> 48) and alphas (32, 96 -> 96.0)
     hub.add_repo("acme/qwen4-base", "main", {

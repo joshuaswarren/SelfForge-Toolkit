@@ -1,0 +1,75 @@
+name: Fused LoRA backward parity
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/fused_lora_backward.py'
+      - 'scripts/bench_fused_lora_backward.py'
+      - 'scripts/gen81_train.py'
+      - 'tests/test_fused_lora_backward.py'
+      - '.github/workflows/fused-lora-backward.yml'
+  workflow_dispatch:
+    inputs:
+      gpu_runner:
+        description: 'Label of an attached Linux GPU runner'
+        required: true
+        type: choice
+        options:
+          - gpu-rtx-pro-6000
+          - gpu-h200
+          - gpu-a100
+
+permissions:
+  contents: read
+
+jobs:
+  cpu-parity:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install CPU dependencies
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu 'torch>=2.8'
+          python -m pip install pytest triton safetensors
+      - name: CPU reference and Triton interpreter parity (not GPU timing)
+        run: python -m pytest -q tests/test_fused_lora_backward.py
+
+  gpu-parity-and-benchmark:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: [self-hosted, linux, x64, '${{ inputs.gpu_runner }}']
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Set up isolated CUDA test environment
+        run: |
+          python -m venv "$RUNNER_TEMP/fused-lora-venv"
+          echo "$RUNNER_TEMP/fused-lora-venv/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/fused-lora-venv/bin/python" -m pip install \
+            --index-url https://download.pytorch.org/whl/cu128 'torch>=2.8'
+          "$RUNNER_TEMP/fused-lora-venv/bin/python" -m pip install pytest safetensors
+      - name: Require native CUDA and run parity tests
+        run: |
+          nvidia-smi
+          python -c 'import torch, triton; assert torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8'
+          python -m pytest -q tests/test_fused_lora_backward.py
+      - name: Matched CUDA benchmark for both weight formats
+        run: |
+          python scripts/bench_fused_lora_backward.py --storage bf16 --out fused-lora-bf16.json
+          python scripts/bench_fused_lora_backward.py --storage fp8 --out fused-lora-fp8.json
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: fused-lora-cuda-receipts
+          path: fused-lora-*.json

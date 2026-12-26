@@ -211,25 +211,23 @@ def _fork_minhash_index(i: int) -> list:
     return minhash_sig(_FORK_SHINGLE_SETS[i])
 
 
-def _near_dup_pairs(buckets: set[tuple[int, ...]], sizes: list[int], threshold: float) -> list:
+def _near_dup_pairs(buckets: dict[tuple[int, ...], None], sizes: list[int], threshold: float) -> list:
     """Enumerate pairs only within the Jaccard length window of each LSH bucket.
 
     Jaccard is at most min(size) / max(size). In size order the window's left
-    edge only moves forward. Stable sorting keeps tied sizes in document order
-    so a pair has the same orientation across bands.
+    edge only moves forward, and each pair has the same orientation across bands.
     """
     n_docs = len(sizes)
     seen: set[int] = set()
     pairs: list = []
     for members in buckets:
-        ordered = sorted(members, key=sizes.__getitem__)
         first = 0
-        for j, b in enumerate(ordered):
+        for j, b in enumerate(members):
             size = sizes[b]
-            while first < j and sizes[ordered[first]] / size < threshold:
+            while first < j and sizes[members[first]] / size < threshold:
                 first += 1
             for i in range(first, j):
-                a = ordered[i]
+                a = members[i]
                 key = a * n_docs + b
                 if key not in seen:
                     seen.add(key)
@@ -255,14 +253,16 @@ def near_dup_drop(shingle_sets: list, threshold: float, *, workers: int = 1,
         sigs = minhash_sigs(shingle_sets, workers)
     else:
         sigs = list(sigs)
-    nonempty = [(idx, sig) for idx, sig in enumerate(sigs) if sizes[idx]]
-    buckets = set()
+    nonempty = sorted((idx for idx in range(len(sigs)) if sizes[idx]), key=sizes.__getitem__)
+    buckets = {}
     for start in range(0, _MH_PERMS, rows_per_band):
         end = start + rows_per_band
         band = defaultdict(list)
-        for idx, sig in nonempty:
-            band[tuple(sig[start:end])].append(idx)
-        buckets.update(tuple(rows) for rows in band.values() if len(rows) > 1)
+        for idx in nonempty:
+            band[tuple(sigs[idx][start:end])].append(idx)
+        for rows in band.values():
+            if len(rows) > 1:
+                buckets[tuple(rows)] = None
 
     parent = list(range(len(shingle_sets)))
 

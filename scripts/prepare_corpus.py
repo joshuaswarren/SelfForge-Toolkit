@@ -33,6 +33,7 @@ import hashlib
 import json
 import multiprocessing
 import random
+import struct
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from itertools import combinations
@@ -47,6 +48,14 @@ from pathlib import Path
 _MH_PERMS = 128
 _MH_BANDS = 16
 _MH_PRIME = (1 << 61) - 1
+
+# Each 72-bit lane holds 1 + h1 + i*h2 (< 2**68) without carrying.
+_MH_PACK = struct.Struct("<" + "Qx" * _MH_PERMS)
+_MH_INDICES = int.from_bytes(_MH_PACK.pack(*range(_MH_PERMS)), "little")
+_MH_ONES = int.from_bytes(_MH_PACK.pack(*([1] * _MH_PERMS)), "little")
+_MH_RESIDUES = _MH_ONES * _MH_PRIME
+_MH_QUOTIENTS = _MH_ONES * (_MH_PERMS - 1)
+_MH_COMPARE = _MH_ONES << 61
 
 
 def rows_from(path: Path):
@@ -139,26 +148,24 @@ def _shingle_hash(shingle) -> tuple[int, int]:
 
 
 def minhash_sig(shingles: frozenset) -> list:
-    """128-perm MinHash via double hashing: sig_i = min(h1 + i*h2) mod p.
-    blake2b (not builtin hash()) keeps signatures identical across
-    processes — the PYTHONHASHSEED salt would break determinism."""
+    """Minimize (h1 + i*h2) mod p for each permutation using packed integer lanes.
+
+    Store residues in [1, p] so that folding the upper bits into the low 61
+    wraps only if bit 61 is set. Reuse that bit to keep the minimum per lane
+    without a cross-lane borrow. Subtract one when unpacking the signature.
+    """
     if not shingles:
         return []
-    sig = [_MH_PRIME] * _MH_PERMS
+    sig = _MH_RESIDUES
     for s in shingles:
         h1, h2 = _shingle_hash(s)
-        # (h1 + i*h2) mod p stepped incrementally: v_{i+1} = (v_i + h2) mod p,
-        # so each permutation costs one add + one conditional subtract instead
-        # of a 64x61-bit multiply and full division — identical values.
-        step = h2 % _MH_PRIME
-        v = h1 % _MH_PRIME
-        for i in range(_MH_PERMS):
-            if v < sig[i]:
-                sig[i] = v
-            v += step
-            if v >= _MH_PRIME:
-                v -= _MH_PRIME
-    return sig
+        values = _MH_ONES * (h1 % _MH_PRIME + 1) + _MH_INDICES * (h2 % _MH_PRIME)
+        values = (values & _MH_RESIDUES) + ((values >> 61) & _MH_QUOTIENTS)
+        wraps = values & _MH_COMPARE
+        values -= wraps - (wraps >> 61)
+        smaller = ((sig | _MH_COMPARE) - values) & _MH_COMPARE
+        sig ^= (sig ^ values) & (smaller - (smaller >> 61))
+    return list(_MH_PACK.unpack((sig - _MH_ONES).to_bytes(_MH_PACK.size, "little")))
 
 
 # Below this many documents the fork + pickle round-trip costs more than the

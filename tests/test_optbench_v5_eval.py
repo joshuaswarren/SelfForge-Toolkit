@@ -198,6 +198,26 @@ def test_run_task_eval_speedup_below_min_fails_not_solved():
     assert hf_export.validate_result_row(row) == []
 
 
+def test_run_task_eval_nonfinite_speedup_fails_not_solved():
+    # nan/inf slip the `< min_speedup` recheck (nan < x is False) and a
+    # non-number raised TypeError — a pass with an unmeasurable speedup is
+    # a fail, not a solve.
+    for bad in (float("nan"), float("inf"), float("-inf"), "2.0x", True):
+        verdict = dict(PASS_VERDICT)
+        verdict["speedup"] = bad
+        chat = _chat([("src", _sample(), 0.1)])
+        row = ev.run_task_eval(CANON[0], chat, lambda s, t: verdict)
+        assert row["verdict"] == "fail" and row["solved"] is False, bad
+        assert "non-finite" in row["reason"]
+
+
+def test_a_parity_pass_below_the_speed_floor_uses_the_remaining_turn():
+    verdicts = iter([{**PASS_VERDICT, "speedup": CANON[0].min_speedup / 2}, PASS_VERDICT])
+    chat = _chat([("a", _sample(), 0.1), ("b", _sample(), 0.1)])
+    row = ev.run_task_eval(CANON[0], chat, lambda *_: next(verdicts), turns=2)
+    assert row["solved"] and row["turns"] == 2
+
+
 def test_below_min_receipt_harvests_without_conflict(tmp_path):
     verdict = dict(PASS_VERDICT)
     verdict["speedup"] = 1.1

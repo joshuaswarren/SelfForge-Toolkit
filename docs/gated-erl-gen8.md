@@ -62,6 +62,9 @@ loss_mask = 0 on prompt + hint, 1 on the positions that predict response tokens
 - `masked_grpo_loss(logits, labels, loss_mask, advantages=...)` is the
   token-level loss over `loss_mask == 1` positions only; context (including the
   `[repair_hint]`) stays in the forward pass but gets zero gradient.
+  The trained rows are upcast to float32, which takes
+  `trained tokens x vocab x 4` bytes. A trained token with a non-finite NLL or a
+  non-finite advantage raises `GatedErlError`.
   `group_relative_advantages(rewards)` gives the GRPO `(r - mean) / (std + eps)`
   per-slot advantage.
 

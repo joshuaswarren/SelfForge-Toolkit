@@ -5,6 +5,7 @@ reference written here from the formula, not against the code under test.
 """
 import contextlib
 import io
+import itertools
 import json
 import math
 import random
@@ -99,13 +100,60 @@ def test_effort_weights_do_not_depend_on_the_count_dtype(dtype):
         torch.testing.assert_close(got.double(), expected, rtol=1e-5, atol=0)
 
 
-@pytest.mark.parametrize("tokens", [[float("nan"), 5., 5.], [float("inf"), 5., 5.], [5., -1., 5.], [0., 0., 0.]])
+def test_fractional_optimizer_step_counts_are_refused():
+    batch = _batch(6, seed=4)
+    counts = batch[MASK].sum((1, 2))
+    exact_float = counts.to(torch.float64)
+    torch.testing.assert_close(
+        qwen.grpo_loss(CFG, "compression", *batch, step_tokens=exact_float).float(),
+        qwen.grpo_loss(CFG, "compression", *batch, step_tokens=counts),
+    )
+    exact_float[0] += 0.5
+    with pytest.raises(ValueError, match="step_tokens.*whole"):
+        qwen.grpo_loss(CFG, "compression", *batch, step_tokens=exact_float)
+    assert batch[0].grad is None
+
+
+def test_the_step_total_does_not_wrap_at_int64():
+    step = torch.tensor([2**62, 2**62, 2**61])
+    torch.testing.assert_close(qwen.effort_weights(step, CAP), torch.tensor([5/6, 5/6, 5/3]))
+    batch = _batch(6, seed=4)
+    loss = qwen.grpo_loss(CFG, "compression", *batch, step_tokens=step)
+    torch.testing.assert_close(loss.double(), _reference(batch, step), rtol=1e-4, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_token_counts_in_half_precision_are_refused(dtype):
+    # Each count fits float16 and their sum does not: the loss and every gradient were exactly 0.
+    # bfloat16 rounds a count above 256, which moved the weights without a word.
+    step = torch.tensor([40_000, 50_000, 60_000])
+    with pytest.raises(ValueError, match="half precision"):
+        qwen.effort_weights(step.to(dtype), CAP)
+    with pytest.raises(ValueError, match="half precision"):
+        qwen.grpo_loss(CFG, "compression", *_batch(5), step_tokens=step.to(dtype))
+    batch = _batch(5)
+    qwen.grpo_loss(CFG, "compression", *batch, step_tokens=step).backward()
+    assert batch[0].grad.abs().sum() > 0
+
+
+@pytest.mark.parametrize("cap", [2**64 - 1, 2**64, int(qwen.MAX_CAP)])
+def test_a_whole_number_cap_that_validate_takes_works_at_the_first_step(cap):
+    """The cap went to torch as a whole number. From 2**64 on, the preset passed and the first step did not."""
+    cfg, tokens = CFG | {"effort_weight_cap": cap}, torch.tensor([90, 9, 1])
+    qwen.validate(cfg)
+    assert torch.equal(qwen.effort_weights(tokens, cap), qwen.effort_weights(tokens, float(cap)))
+    assert torch.isfinite(qwen.grpo_loss(cfg, "compression", *_batch(5)))
+
+
+@pytest.mark.parametrize("tokens", [
+    [float("nan"), 5., 5.], [float("inf"), 5., 5.], [5., -1., 5.], [0., 0., 0.], [2e38, 2e38, 2e38],
+])
 def test_effort_weights_refuse_counts_that_are_not_counts(tokens):
     with pytest.raises(ValueError, match="trained tokens"):
         qwen.effort_weights(torch.tensor(tokens), CAP)
 
 
-@pytest.mark.parametrize("cap", [float("nan"), 0, -1, 0.5, None, True, "3"])
+@pytest.mark.parametrize("cap", [float("nan"), float("inf"), 10**100, 0, -1, 0.5, None, True, "3"])
 def test_effort_weights_refuse_a_cap_that_validate_would_refuse(cap):
     # grpo_loss reads the cap from the config without calling validate(): 0 silenced the loss,
     # -1 turned it upside down and NaN made it NaN.
@@ -116,6 +164,14 @@ def test_effort_weights_refuse_a_cap_that_validate_would_refuse(cap):
 
 
 # --- loss: values ----------------------------------------------------------------------------
+
+
+def test_loss_refuses_a_nonfinite_tool_count_instead_of_paying_for_the_rollout():
+    batch = _batch(5)
+    batch[-1] = batch[-1].float()
+    batch[-1][0, 1] = float("inf")  # a verified pass still received credit after the tool term clamped
+    with pytest.raises(ValueError, match="tool counts must be finite"):
+        qwen.grpo_loss(CFG, "compression", *batch)
 
 
 @pytest.mark.parametrize("seed", range(12))
@@ -263,6 +319,61 @@ def test_a_nan_log_prob_on_a_trained_token_is_refused_and_a_large_finite_ratio_i
     assert torch.isfinite(loss) and torch.isfinite(grad).all() and grad[1, 1, 1] == 0
 
 
+def test_fp16_refuses_a_finite_loss_with_an_unrepresentable_gradient():
+    batch = _batch(6, seed=4, dtype=torch.float16)
+    failed = int((~batch[3][1]).nonzero()[0])
+    passed = int(batch[3][1].nonzero()[0])
+    batch[1][1, failed, 0] = -35.0  # unclipped negative advantage; fp16 backward would be inf
+    with pytest.raises(ValueError, match="float16.*gradient"):
+        qwen.grpo_loss(CFG, "compression", *batch)
+
+    logp32 = batch[0].detach().float().requires_grad_()
+    grad, = torch.autograd.grad(qwen.grpo_loss(CFG, "compression", logp32, *batch[1:]), logp32)
+    assert torch.isfinite(grad).all() and grad[1, failed, 0] > torch.finfo(torch.float16).max
+
+    batch[1][1, failed, 0] = batch[0][1, failed, 0].detach()
+    batch[1][1, passed, 0] = -35.0  # high ratio, but the positive advantage is clipped
+    grad, = torch.autograd.grad(qwen.grpo_loss(CFG, "compression", *batch), batch[0])
+    assert torch.isfinite(grad).all() and grad[1, passed, 0] == 0
+
+
+def test_large_finite_surrogates_are_normalized_before_summing():
+    batch = _batch(6, seed=4)
+    # Each failed rollout has a finite per-token surrogate, but their sum overflows float32.
+    batch[1][~batch[3]] = -88.0
+    loss = qwen.grpo_loss(CFG, "compression", *batch)
+    grad, = torch.autograd.grad(loss, batch[0])
+    assert torch.isfinite(grad).all()
+    torch.testing.assert_close(loss.double(), _reference(batch), rtol=1e-5, atol=0)
+
+
+LOGP, OLD, MASK, PASSED, TOOLS = range(5)
+
+
+@pytest.mark.parametrize("which, damage", [
+    # One value per rollout or per effort broadcasts, and gives a loss, over tokens or rollouts it does not describe.
+    ((OLD,), lambda t: t[..., :1]), ((MASK,), lambda t: t[..., :1]),
+    ((PASSED,), lambda t: t[:, :1]), ((TOOLS,), lambda t: t[:, :1]),
+    # `~` of an integer mask is not its opposite, and a float pass could be a score.
+    ((MASK,), lambda t: t.long()), ((PASSED,), lambda t: t.float()),
+    ((LOGP, OLD, MASK), lambda t: t[:2]), ((LOGP, OLD, MASK), lambda t: t.unsqueeze(-1)),
+], ids=["old-one-token", "mask-one-token", "passed-one-rollout", "tools-one-rollout", "mask-integer", "passed-float",
+        "two-efforts", "four-dimensions"])
+def test_one_argument_of_the_wrong_shape_or_type_is_refused(which, damage):
+    batch = _batch(5)
+    for i in which:
+        batch[i] = damage(batch[i])
+    with pytest.raises(ValueError, match=r"expected \[effort, rollout, token\]"):
+        qwen.grpo_loss(CFG, "compression", *batch)
+
+
+def test_one_rollout_without_a_trained_token_is_refused():
+    batch = _batch(5)
+    batch[MASK][1, 3] = False
+    with pytest.raises(ValueError, match="empty rollout"):
+        qwen.grpo_loss(CFG, "compression", *batch)
+
+
 def test_nan_counts_and_a_nan_clip_are_refused():
     batch = _batch(6, seed=4)
     tools = batch[4].float()
@@ -272,7 +383,7 @@ def test_nan_counts_and_a_nan_clip_are_refused():
     for step in ([float("nan"), 100., 100.], [math.inf, 100., 100.], [47, 48, 48], [48, 48]):
         with pytest.raises(ValueError, match="step_tokens"):
             qwen.grpo_loss(CFG, "compression", *batch, step_tokens=torch.tensor(step))
-    for clip in (float("nan"), -0.1):
+    for clip in (float("nan"), float("inf"), 10**100, -0.1):
         with pytest.raises(ValueError, match="clip"):
             qwen.grpo_loss(CFG, "compression", *batch, clip=clip)
     assert torch.isfinite(qwen.grpo_loss(CFG, "compression", *batch, clip=0))
@@ -420,3 +531,154 @@ def test_report_does_not_depend_on_the_order_of_the_attempt_lines():
         random.Random(seed).shuffle(rows)
         assert _report(rows, "compression") == first
     assert first["candidates"]["step-10"]["refused"]
+
+
+# --- checkpoint selector: ties ---------------------------------------------------------------
+
+
+def _solved_rows(policy, solved_per_task):
+    """Three attempts per task at every effort; ``solved_per_task[t]`` of them solved."""
+    return [dict(policy=policy, benchmark="tb", effort=effort, task_id=f"t{t}", attempt=a, solved=a < k,
+                 output_tokens=8000, tool_calls=10)
+            for effort in qwen.EFFORTS for t, k in enumerate(solved_per_task) for a in range(3)]
+
+
+def test_checkpoints_with_the_same_result_tie_instead_of_being_ranked_by_rounding():
+    # Each checkpoint solves one attempt of twelve more than the base, on different tasks: +8.33 points.
+    # Summed in task order that is 8.333333333333336, ...334 and ...332, and the largest float used to win.
+    # Python 3.11, whose sum() does not compensate, gives two values and not three.
+    solved = {"step-90": (0, 0, 1, 2), "step-100": (0, 3, 0, 0), "step-110": (0, 0, 0, 3)}
+    rows = _solved_rows("base", (0, 0, 1, 1)) + [r for p, k in solved.items() for r in _solved_rows(p, k)]
+    out = _report(rows)
+    means = {p: out["candidates"][p]["mean_delta"] for p in solved}
+    assert len(set(means.values())) > 1 and max(means, key=means.get) != "step-90"
+    assert all(m == pytest.approx(100 / 12) for m in means.values())
+    assert (out["chosen"], out["tied"]) == ("step-90", ["step-100", "step-110"])
+    # The names do not matter, only the order they give: the earliest step.
+    renamed = {"step-90": "step-110", "step-110": "step-90"}
+    swapped = [{**r, "policy": renamed.get(r["policy"], r["policy"])} for r in rows]
+    assert (_report(swapped)["chosen"], _report(swapped)["tied"]) == ("step-90", ["step-100", "step-110"])
+
+
+@pytest.mark.parametrize("mode", qwen.MODES)
+def test_a_tie_goes_to_the_earliest_step_whatever_the_listing_order(mode):
+    def settings(delta, ratio=0.8):
+        return [select.Setting("tb", e, 20, 1.0, d, d - 2, d + 2, 15, ratio, 0.9)
+                for e, d in zip(qwen.EFFORTS, delta)]
+
+    # [0.1, 0.2, 0.3] and [0.2, 0.2, 0.2] have the same mean; fmean gives 0.19999999999999998 and 0.20000000000000004.
+    level = {"step-100": settings([0.3, 0.2, 0.1]), "step-20": settings([0.2, 0.2, 0.2]),
+             "step-9": settings([0.1, 0.2, 0.3]), "step-30": settings([0.1, 0.1, 0.1])}
+    names = list(level)
+    for order in (names, names[::-1], sorted(names)):
+        out = select.select({p: level[p] for p in order}, mode)
+        # step-20 has the best worst setting (0.2 against 0.1), so it wins before the step is asked.
+        assert (out["chosen"], out["tied"]) == ("step-20", [])
+        out = select.select({p: level[p] for p in order if p != "step-20"}, mode)
+        assert (out["chosen"], out["tied"]) == ("step-9", ["step-100"])
+    assert sorted(["step-100", "step-9", "step-20", "ckpt", "step-9b"], key=select._step_order) == [
+        "step-9", "step-9b", "step-20", "step-100", "ckpt"]
+    # A real difference still decides, however small against the tolerance's scale.
+    out = select.select({"step-10": settings([1.0, 1.0, 1.0]), "step-20": settings([1.0, 1.0, 1.001])}, "capability")
+    assert (out["chosen"], out["tied"]) == ("step-20", [])
+    assert select.select({"step-10": settings([-9, -9, -9])}, mode) | {"candidates": 0} == {
+        "chosen": None, "tied": [], "candidates": 0}
+
+
+def test_compression_breaks_a_token_tie_by_quality_before_the_step():
+    def settings(delta, ratio):
+        return [select.Setting("tb", e, 20, 1.0, delta, delta - 2, delta + 2, 15, ratio, 0.9) for e in qwen.EFFORTS]
+
+    runs = {"step-10": settings(1.0, 0.7), "step-20": settings(2.0, 0.7 + 1e-13), "step-30": settings(2.0, 0.7),
+            "step-40": settings(3.0, 0.9)}
+    out = select.select(runs, "compression")
+    assert (out["chosen"], out["tied"]) == ("step-20", ["step-30"])
+    # At exactly tie_points below the best mean a checkpoint is still in: 3.1 - 1.5 is 1.6 in floats or not.
+    edge = {"hi": settings(3.1, 0.9), "lo": settings(1.6, 0.5), "below": settings(1.59, 0.4)}
+    assert select.select(edge, "compression")["chosen"] == "lo"
+
+
+@pytest.mark.parametrize("mode", qwen.MODES)
+def test_names_that_give_the_same_step_number_do_not_tie_on_the_listing_order(mode):
+    level = [select.Setting("tb", e, 20, 1.0, 1.0, -1.0, 3.0, 15, 0.8, 0.9) for e in qwen.EFFORTS]
+    names = ["step-100", "step-90", "step-090", "step-0090"]
+    results = [select.select(dict.fromkeys(order, level), mode) for order in itertools.permutations(names)]
+    assert {(r["chosen"], *r["tied"]) for r in results} == {("step-0090", "step-090", "step-90", "step-100")}
+
+
+@pytest.mark.parametrize("mode", qwen.MODES)
+def test_a_name_without_a_number_never_counts_as_the_earliest_step(mode):
+    level = [select.Setting("tb", e, 20, 1.0, 1.0, -1.0, 3.0, 15, 0.7, 0.9) for e in qwen.EFFORTS]
+    for order in itertools.permutations(["final", "step-140", "step-90", "best"]):
+        out = select.select({name: level for name in order}, mode)
+        assert (out["chosen"], out["tied"]) == ("step-90", ["step-140", "best", "final"])
+
+
+@pytest.mark.parametrize("mode", qwen.MODES)
+@pytest.mark.parametrize("field", ["delta", "lo", "hi", "token_ratio", "tool_ratio"])
+@pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf])
+def test_a_checkpoint_with_a_value_that_is_not_finite_is_never_chosen(mode, field, bad):
+    """NaN passed every limit. Then it won, vanished or raised, depending on the order of the results."""
+    fields = dict(benchmark="tb", tasks=20, coverage=1.0, delta=1.0, lo=-1.0, hi=3.0, shared=15, token_ratio=0.7, tool_ratio=0.9)
+    good = [select.Setting(effort=e, **fields) for e in qwen.EFFORTS]
+    broken = [*good[:2], select.Setting(effort="xhigh", **fields | {field: bad})]
+    for order in (("step-10", "step-20"), ("step-20", "step-10")):
+        out = select.select({name: {"step-10": broken, "step-20": good}[name] for name in order}, mode)
+        assert (out["chosen"], out["tied"]) == ("step-20", [])
+        assert out["candidates"]["step-10"]["refused"] == ["tb/xhigh: a measured value is not finite"]
+    assert select.select({"step-10": broken}, mode)["chosen"] is None
+
+
+@pytest.mark.parametrize("damage", ["count", "nesting"])
+def test_input_the_selector_cannot_compute_exits_2_not_1(tmp_path, capsys, damage):
+    """A traceback exits 1, which this command defines as "no checkpoint is eligible"."""
+    rows = [dict(row, output_tokens=10**400) for policy in ("base", "step-10") for row in _solved_rows(policy, [3, 3])]
+    path = tmp_path / "attempts.jsonl"
+    path.write_text("\n".join(map(json.dumps, rows)) if damage == "count" else "[" * 100_000 + "]" * 100_000)
+    assert select.main(["--attempts", str(path), "--mode", "capability"]) == 2
+    assert "gen7_checkpoint_select: " in capsys.readouterr().err
+
+
+def test_a_limit_met_exactly_is_not_failed_by_rounding():
+    def setting(**change):
+        fields = dict(benchmark="tb", effort="low", tasks=20, coverage=1.0, delta=1.0, lo=-1.0, hi=3.0, shared=15,
+                      token_ratio=0.8, tool_ratio=0.8) | change
+        return [select.Setting(**fields)]
+
+    noise = 1e-13
+    assert not select.refusals(setting(delta=-5.0 - noise, lo=-9.0, hi=0.0), "capability", 5.0, 0.9)
+    assert not select.refusals(setting(hi=-noise), "capability", 5.0, 0.9)
+    assert select.refusals(setting(delta=-5.01, lo=-9.0), "capability", 5.0, 0.9)
+    assert select.refusals(setting(hi=-0.01), "capability", 5.0, 0.9)
+    # Spending the same is not a saving, also when the quotient comes out one ulp under 1.
+    for name in ("token_ratio", "tool_ratio"):
+        assert select.refusals(setting(**{name: 1.0 - 1e-16}), "compression", 5.0, 0.9)
+        assert not select.refusals(setting(**{name: 0.999}), "compression", 5.0, 0.9)
+
+
+# --- Oh My Pi preset -------------------------------------------------------------------------
+
+
+def test_every_role_of_the_preset_asks_for_a_trained_effort_and_the_serve_command_matches():
+    import yaml
+
+    preset = ROOT / "configs/omp-qwen4-multi-effort"
+    (provider, spec), = yaml.safe_load((preset / "models.yml").read_text())["providers"].items()
+    model, = spec["models"]
+    (_, roles), = yaml.safe_load((preset / "config.yml").read_text())["modelPresets"].items()
+    # `plan` too: an effort outside the trained three reaches the adapter as a value it never saw.
+    for role, selector in roles["modelRoles"].items():
+        target, effort = selector.rsplit(":", 1)
+        assert target == f"{provider}/{model['id']}" and effort in qwen.EFFORTS, role
+    assert {"smol", "default", "slow", "plan"} <= set(roles["modelRoles"])
+    assert set(model["thinking"]["efforts"]) == set(qwen.EFFORTS)
+    # The documented server must serve this adapter name, rank and context.
+    doc = (ROOT / "docs/gated-erl-gen7.md").read_text()
+    serve = doc[doc.index("vllm serve"):doc.index("omp --config")]
+    assert f"--lora-modules {model['id']}=" in serve
+    assert f"--max-lora-rank {CFG['rank']} " in serve
+    assert f"--max-model-len {model['contextWindow']}" in serve
+    assert f"--preset {next(iter(yaml.safe_load((preset / 'config.yml').read_text())['modelPresets']))}" in doc
+    # A reply may use the largest trained token budget and still fit the window.
+    largest = max(tokens for mode in qwen.MODES for tokens, _ in CFG[mode]["budgets"].values())
+    assert largest <= model["maxTokens"] < model["contextWindow"]

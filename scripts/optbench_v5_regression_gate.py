@@ -6,9 +6,10 @@ Gen-8 is the candidate. Promotion requires matching task coverage, complete
 candidate traces, no loss of measured-speedup coverage, and no increase in
 sample variance of per-task speedups beyond the configured ratio.
 
-Variance uses the same task IDs on both sides. Candidate-only speedups do not
-change the variance comparison. Missing candidate speedups fail the gate, so
-a candidate cannot reduce variance by omitting difficult measurements.
+Variance uses the same tasks on both sides. A reused task ID with different
+workload metadata fails the gate and is excluded from the variance comparison.
+Missing candidate speedups also fail the gate, so a candidate cannot reduce
+variance by omitting difficult measurements.
 
 Usage:
     python3 scripts/optbench_v5_regression_gate.py \
@@ -34,6 +35,7 @@ import optbench_v5_hf as hf_export  # noqa: E402
 SCHEMA = "optbench-v5-regression-gate/1"
 DEFAULT_MAX_VARIANCE_RATIO = 1.0
 DEFAULT_MIN_TRACE_COMPLETENESS = 1.0
+WORKLOAD_FIELDS = ("dataset", "tier", "family", "variant", "regime")
 REQUIRED_TRACE_FIELDS = (
     "dataset", "license", "task_id", "tier", "family", "variant", "regime",
     "verdict", "solved", "gen_s", "wall_s", "turns", "prompt_tokens",
@@ -112,8 +114,8 @@ def _speedups(rows: Sequence[Mapping[str, Any]]) -> dict[str, float]:
     return values
 
 
-def _task_ids(rows: Sequence[Mapping[str, Any]]) -> set[str]:
-    return {row["task_id"] for row in rows if isinstance(row.get("task_id"), str)}
+def _tasks(rows: Sequence[Mapping[str, Any]]) -> dict[str, Mapping[str, Any]]:
+    return {row["task_id"]: row for row in rows if isinstance(row.get("task_id"), str)}
 
 
 def compare_candidates(
@@ -142,10 +144,10 @@ def compare_candidates(
     for label, trace in (("Gen-8", gen8_trace), ("Gen-7", gen7_trace)):
         violations.extend(f"{label}: {issue}" for issue in trace["structural_issues"])
 
-    gen8_ids = _task_ids(gen8_rows)
-    gen7_ids = _task_ids(gen7_rows)
-    paired_ids = gen8_ids & gen7_ids
-    if not paired_ids:
+    gen8_tasks, gen7_tasks = _tasks(gen8_rows), _tasks(gen7_rows)
+    gen8_ids, gen7_ids = gen8_tasks.keys(), gen7_tasks.keys()
+    shared_ids = gen8_ids & gen7_ids
+    if not shared_ids:
         violations.append("no shared OptBench-v5 task IDs")
     if gen8_ids != gen7_ids:
         violations.append(
@@ -153,9 +155,17 @@ def compare_candidates(
             f"{len(gen7_ids - gen8_ids)} Gen-7-only"
         )
 
+    paired_ids = set()
+    for task_id in sorted(shared_ids):
+        changed = [field for field in WORKLOAD_FIELDS if gen8_tasks[task_id].get(field) != gen7_tasks[task_id].get(field)]
+        if changed:
+            violations.append(f"workload differs for {task_id}: {', '.join(changed)}")
+        else:
+            paired_ids.add(task_id)
+
     gen8_speedups = _speedups(gen8_rows)
     gen7_speedups = _speedups(gen7_rows)
-    paired_speedup_ids = sorted(gen8_speedups.keys() & gen7_speedups.keys())
+    paired_speedup_ids = sorted(paired_ids & gen8_speedups.keys() & gen7_speedups.keys())
     gen8_values = [gen8_speedups[task_id] for task_id in paired_speedup_ids]
     gen7_values = [gen7_speedups[task_id] for task_id in paired_speedup_ids]
     missing_gen8_speedups = sorted(gen7_speedups.keys() - gen8_speedups.keys())

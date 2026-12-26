@@ -38,8 +38,10 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import math
 import re
 import sys
+import threading
 import time
 import urllib.request
 from collections.abc import Iterable, Mapping, Sequence
@@ -47,6 +49,8 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from eval_artifacts import atomic_texts, require_distinct_paths  # noqa: E402
+import optbench_eval_pool as pool  # noqa: E402
 import optbench_v5 as v5  # noqa: E402
 import optbench_v5_hf as hf_export  # noqa: E402
 import token_accounting as ta  # noqa: E402
@@ -93,13 +97,24 @@ def task_from_public_row(row: Mapping[str, Any]) -> v5.TaskV5:
 
 
 def _normalized_public_row(row: Mapping[str, Any]) -> dict[str, Any]:
-    """Canonical dict shape matching ``TaskV5.to_public_row()`` output."""
+    """Canonical dict shape matching ``TaskV5.to_public_row()`` output.
+
+    ``input_meta`` arrives as an object (JSONL) or as a JSON string (parquet).
+    Anything else — a list, a number, a string that is not a JSON object — is
+    left as it is, so ``validate_task_row`` reports it as an issue instead of
+    this function raising TypeError or JSONDecodeError on the way there.
+    """
     out = dict(row)
-    out["input_meta"] = (
-        json.loads(out["input_meta"])
-        if isinstance(out.get("input_meta"), str)
-        else dict(out.get("input_meta") or {})
-    )
+    meta = out.get("input_meta")
+    if isinstance(meta, str):
+        try:
+            parsed = json.loads(meta)
+        except json.JSONDecodeError:
+            parsed = meta
+        meta = parsed if isinstance(parsed, dict) else meta
+    if meta is None:
+        meta = {}
+    out["input_meta"] = dict(meta) if isinstance(meta, dict) else meta
     return out
 
 
@@ -219,10 +234,7 @@ def chat_with_usage(
     with urllib.request.urlopen(req, timeout=1800) as r:
         payload = json.loads(r.read())
     gen_s = time.monotonic() - t0
-    msg = payload["choices"][0]["message"]
-    content = msg.get("content") or ""
-    reasoning = msg.get("reasoning_content") or ""
-    text = content or reasoning
+    text, reasoning = ta.completion_text(payload)
     prompt_text = "\n".join(str(m.get("content") or "") for m in messages)
     sample = ta.extract_usage_tokens(
         payload, text=text, prompt_text=prompt_text, reasoning_text=reasoning)
@@ -302,6 +314,19 @@ def run_task_eval(
         any_est = any_est or sample.estimated
         src = extract_candidate_source(body)
         verdict = dict(verify_fn(src, task))
+        speedup = verdict.get("speedup")
+        if verdict.get("verdict") == "pass" and speedup is not None:
+            # nan/inf slip the `< min_speedup` comparison (nan < x is False)
+            # and a non-number raises TypeError here — a "pass" carrying an
+            # unmeasurable speedup is a fail, not a solve.
+            if (isinstance(speedup, bool)
+                    or not isinstance(speedup, (int, float))
+                    or not math.isfinite(speedup)):
+                verdict["verdict"] = "fail"
+                verdict["reason"] = f"non-finite speedup {speedup!r} on a pass verdict"
+            elif speedup < task.min_speedup:
+                verdict["verdict"] = "fail"
+                verdict["reason"] = f"speedup {speedup:.3f}x < required {task.min_speedup}x"
         if verdict.get("verdict") == "pass":
             break
         if turn + 1 < turns:
@@ -310,16 +335,6 @@ def run_task_eval(
                 {"role": "user", "content": feedback_msg_v5(verdict)},
             ]
     wall_s = time.monotonic() - t0
-    speedup = verdict.get("speedup")
-    # A parity pass below the floor is not solved — emit verdict='fail' so
-    # solved and verdict never disagree on the receipt row (the trace
-    # harvester raises on conflicting rows).
-    if (verdict.get("verdict") == "pass" and speedup is not None
-            and speedup < task.min_speedup):
-        verdict["verdict"] = "fail"
-        verdict["reason"] = (verdict.get("reason")
-                             or f"speedup {speedup:.3f}x < required "
-                             f"{task.min_speedup}x")
     solved = verdict.get("verdict") == "pass"
     row: dict[str, Any] = {
         "dataset": DATASET_ID,
@@ -332,7 +347,7 @@ def run_task_eval(
         "verdict": verdict.get("verdict"),
         "solved": solved,
         "reason": verdict.get("reason"),
-        "speedup": speedup,
+        "speedup": verdict.get("speedup"),
         "max_abs_err": verdict.get("max_abs_err"),
         "cand_median_s": verdict.get("cand_median_s"),
         "ref_median_s": verdict.get("ref_median_s"),
@@ -377,7 +392,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--timing-iters", type=int, default=16,
                     help="ABBA timing iterations per task (0 = parity only)")
+    ap.add_argument("--verify-timeout", type=v5.parse_verify_timeout, default=v5.DEFAULT_VERIFY_TIMEOUT_S,
+                    help="max seconds for each verification subprocess (default: %(default)s)")
+    ap.add_argument("--workers", type=int, default=1,
+                    help="task-eval workers; >1 overlaps endpoint chats and "
+                    "verify subprocesses across tasks")
+    ap.add_argument("--verify-workers", type=int, default=0,
+                    help="cap concurrent verifier subprocesses (0 = "
+                    "--workers when parallel)")
+    ap.add_argument("--cache-dir", type=Path, default=None,
+                    help="compiled-kernel verdict cache dir: repeat "
+                    "candidates replay recorded verdicts")
     args = ap.parse_args(argv)
+
+    summary_path = args.out.with_suffix(".summary.json")
+    paths = {"--out": args.out, "summary": summary_path}
+    source = Path(args.source)
+    if source.is_file():
+        paths["--source"] = source
+    try:
+        require_distinct_paths(paths)
+    except ValueError as exc:
+        ap.error(str(exc))
 
     tasks = load_public_tasks(args.source)
     if args.tier:
@@ -387,43 +423,82 @@ def main(argv: Sequence[str] | None = None) -> int:
         tasks = [t for t in tasks if t.family in keep]
     if args.tasks:
         tasks = tasks[: args.tasks]
+    if not tasks:
+        ap.error("no OptBench-v5 tasks selected")
 
     def chat_fn(messages, max_tokens):
         return chat_with_usage(args.endpoint, args.model, messages, max_tokens)
 
-    def verify_fn(src, task):
-        return v5.verify_v5_pair(
-            src, task, device=args.device,
-            timing_iters=args.timing_iters,
-            min_speedup=task.min_speedup if args.timing_iters else 0.0)
+    # Parallel eval (#17938): --workers threads overlap endpoint chats and
+    # verifier subprocesses across tasks; --verify-workers caps concurrent
+    # verifier processes (each verify already exec's in its own subprocess
+    # via verify_v5_pair, #330); --cache-dir replays identical verifies.
+    verify_sem = None
+    if args.workers > 1 or args.verify_workers > 0:
+        verify_sem = threading.BoundedSemaphore(
+            args.verify_workers or args.workers)
 
+    def verify_fn(src, task):
+        if verify_sem is None:
+            return v5.verify_v5_pair(
+                src, task, device=args.device,
+                timing_iters=args.timing_iters, timeout_s=args.verify_timeout,
+                min_speedup=task.min_speedup if args.timing_iters else 0.0)
+        with verify_sem:
+            return v5.verify_v5_pair(
+                src, task, device=args.device,
+                timing_iters=args.timing_iters, timeout_s=args.verify_timeout,
+                min_speedup=task.min_speedup if args.timing_iters else 0.0)
+
+    cache = pool.VerdictCache(args.cache_dir) if args.cache_dir else None
+    if cache is not None:
+        verify_fn = cache.wrap(
+            verify_fn, device=args.device, timing_iters=args.timing_iters,
+            extra={"timeout_s": args.verify_timeout})
+
+    t_run = time.monotonic()
     rows: list[dict[str, Any]] = []
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    with args.out.open("w") as out:
-        for i, task in enumerate(tasks):
-            row = run_task_eval(task, chat_fn, verify_fn,
-                                turns=args.turns, max_tokens=args.max_tokens)
-            rows.append(row)
+    solved = 0
+    with atomic_texts(args.out, summary_path) as (out, summary_out):
+        def emit(i, row):
+            nonlocal solved
             out.write(json.dumps(row) + "\n")
             out.flush()
-            solved = sum(1 for r in rows if r["solved"])
-            print(f"[{i + 1}/{len(tasks)}] {task.task_id} "
-                  f"{row['verdict']} solved={solved} tok={row['total_tokens']} "
-                  f"wall_s={row['wall_s']}", flush=True)
+            solved += int(row["solved"])
+            print(f"[{i + 1}/{len(tasks)}] {tasks[i].task_id} "
+                  f"{row['verdict']} solved={solved} "
+                  f"tok={row['total_tokens']} wall_s={row['wall_s']}",
+                  flush=True)
 
-    summary = v5.summarize_v5_run(rows)
-    summary.update({
-        "eval_schema": SCHEMA,
-        "dataset": DATASET_ID,
-        "license": LICENSE_ID,
-        "endpoint": args.endpoint,
-        "model": args.model,
-        "device": args.device,
-        "turns": args.turns,
-        "timing_iters": args.timing_iters,
-    })
-    args.out.with_suffix(".summary.json").write_text(
-        json.dumps(summary, indent=2) + "\n")
+        def work(task):
+            return run_task_eval(task, chat_fn, verify_fn,
+                                 turns=args.turns,
+                                 max_tokens=args.max_tokens)
+
+        rows = pool.run_eval_ordered(
+            tasks, work, workers=max(1, args.workers), on_row=emit)
+
+        summary = v5.summarize_v5_run(rows)
+        summary.update({
+            "eval_schema": SCHEMA,
+            "dataset": DATASET_ID,
+            "license": LICENSE_ID,
+            "endpoint": args.endpoint,
+            "model": args.model,
+            "device": args.device,
+            "turns": args.turns,
+            "timing_iters": args.timing_iters,
+            "verify_timeout_s": args.verify_timeout,
+            "workers": args.workers,
+            "verify_workers": args.verify_workers or (
+                args.workers if args.workers > 1 else 0),
+            "run_wall_s": round(time.monotonic() - t_run, 3),
+        })
+        if cache is not None:
+            summary["cache_dir"] = str(cache.dir)
+            summary["cache_hits"] = cache.hits
+            summary["cache_misses"] = cache.misses
+        summary_out.write(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary, indent=2))
     return 0
 

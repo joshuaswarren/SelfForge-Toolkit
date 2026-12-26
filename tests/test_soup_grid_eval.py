@@ -206,6 +206,50 @@ def test_gate_parity_with_adapter_soup_lab(tmp_path):
     assert mine["beats_primary"] == theirs["beats_primary"]
     assert mine["regressions"] == theirs["regressions"]
 
+    huge = 10 ** 400
+    with pytest.raises(ValueError, match="not a finite number"):
+        sge.zero_regression_gate(
+            _metrics(optbench_v4=huge, python_bpb=0.88, coding_canary=41),
+            INCUMBENT)
+    # the adapter_soup_lab twin refuses the same way since #365; the parity
+    # holdout above pins sge alone
+
+
+def test_first_metric_treats_an_out_of_range_whole_number_as_absent():
+    huge = 10 ** 400
+    assert sge._first_metric({"optbench_v4": huge, "primary": 12},
+                             ["optbench_v4", "primary"]) == 12.0
+    assert sge._first_metric({"optbench_v4": huge}, ["optbench_v4"]) is None
+
+
+def test_tokens_summary_ignores_a_nonfinite_total():
+    assert sge._tokens_summary({"total_tokens_to_solve": float("inf")}) is None
+    assert sge._tokens_summary({"total_tokens_to_solve": 1234}) == \
+        {"tasks": 1, "solved": 0, "total_tokens": 1234}
+    huge = 10 ** 400
+    assert sge._tokens_summary({"total_tokens_to_solve": huge}) == \
+        {"tasks": 1, "solved": 0, "total_tokens": huge}
+
+
+def test_gate_refuses_a_huge_int_metric_not_a_traceback():
+    # A candidate receipt with a whole number past the float range must fail
+    # the gate's named ValueError, not overflow float() with a traceback.
+    pytest.importorskip("torch")
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+    import adapter_soup_lab as lab  # noqa: E402
+
+    huge = 10 ** 400
+    with pytest.raises(ValueError, match="is not finite"):
+        lab._finite_metric({"optbench_v4": huge}, "optbench_v4", "candidate")
+    with pytest.raises(ValueError, match="is not finite"):
+        lab.evaluate_promotion_gate(
+            _metrics(optbench_v4=huge, python_bpb=0.88, coding_canary=41),
+            INCUMBENT)
+    with pytest.raises(ValueError, match="is not finite"):
+        lab.evaluate_promotion_gate(
+            _metrics(optbench_v4=12, python_bpb=0.88, coding_canary=41),
+            {**INCUMBENT, "python_bpb": huge})
+
 
 # ---------------------------------------------------------------------------
 # evaluate_adapter + run_grid_eval + render + CLI
@@ -383,6 +427,14 @@ def test_tokens_per_solved_unifies_receipt_shapes(tmp_path):
         {"total_tokens_to_solve": {"total_tokens": 1500, "solved": 0}}) is None
 
 
+def test_pos_finite_treats_a_whole_number_past_the_float_range_as_absent():
+    huge = 10 ** 400
+    assert sge._pos_finite(huge) is None
+    assert sge.tco_multiplier({"tok_per_s": huge, "cost_per_h": 4.0},
+                              {"tok_per_s": 90.0, "cost_per_h": 4.0}) is None
+    assert sge._pos_finite(120.0) == 120.0
+
+
 def test_main_end_to_end(tmp_path, capsys):
     cand = {
         "ties": {"optbench": {"optbench_v4": 12}, "canary": {"coding_canary": 41},
@@ -424,3 +476,20 @@ def test_main_no_legs_errors_and_all_fail_returns_1(tmp_path):
         "--optbench-cmd", f"{sys.executable} {bad} --out {{out}}",
     ])
     assert rc == 1
+
+
+@pytest.mark.parametrize("text,match", [
+    ("{oops", "invalid JSON"),
+    (json.dumps({"adapters": []}), "expected a list of adapter entries"),
+    (json.dumps(["ties"]), "entry 1 needs a non-empty string"),
+    (json.dumps([{"name": "x", "method": "m"}]), "entry 1 needs a non-empty string"),
+    (json.dumps([{"adapter_dir": 5}]), "entry 1 needs a non-empty string"),
+    (json.dumps([{"adapter_dir": ""}]), "entry 1 needs a non-empty string"),
+    (json.dumps([{"adapter_dir": "ties"}, "dare_ties"]), "entry 2 needs a non-empty string"),
+])
+def test_discover_names_a_malformed_manifest(tmp_path, text, match):
+    gdir = tmp_path / "grid"
+    (gdir / "ties").mkdir(parents=True)
+    (gdir / "sweep_manifest.json").write_text(text)
+    with pytest.raises(ValueError, match=match):
+        sge.discover_adapters(gdir)

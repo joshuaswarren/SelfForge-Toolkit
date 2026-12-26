@@ -397,3 +397,50 @@ def test_select_on_holdout_min_gain_and_empty_plans():
     assert report["decision"] == "HOLD"
     with pytest.raises(ValueError, match="at least one plan"):
         sap.select_on_holdout([], anchor, ckpts, _bowl_eval(torch.tensor([0.0])))
+
+
+# ---------------------------------------------------------------------------
+# Audit: TIES sign-election ties & atomic candidate export
+# ---------------------------------------------------------------------------
+
+def test_ties_merge_deltas_exact_tie_elects_no_sign():
+    """An exact weighted-mass tie has no consensus: the coordinate is zeroed,
+    matching adapter_soup_lab.merge_ties(base_sd=anchor) dense-mode behavior."""
+    d1 = torch.tensor([1.0, 2.0])
+    d2 = torch.tensor([-1.0, 1.0])  # coord 0 ties exactly; coord 1 agrees
+    merged = sap._ties_merge_deltas([d1, d2], [0.5, 0.5], 1.0)
+    assert merged[0].item() == 0.0  # never inherits one checkpoint's sign
+    assert merged[1].item() == pytest.approx(1.5)
+
+
+def test_materialize_ties_exact_tie_matches_adapter_soup_lab_merge_ties():
+    """The planner's ties materialization must stay equivalent to
+    adapter_soup_lab.merge_ties(base_sd=anchor) — including on exact ties."""
+    import adapter_soup_lab as lab  # noqa: E402
+
+    anchor = {"w": torch.tensor([5.0, 5.0]), "step": torch.tensor(7)}
+    cks = {
+        "c0": {"w": torch.tensor([6.0, 4.0]), "step": torch.tensor(7)},
+        "c1": {"w": torch.tensor([4.0, 6.0]), "step": torch.tensor(7)},
+    }
+    plan = sap.AllocationPlan(
+        name="ties_tie", strategy="uniform", window=("c0", "c1"),
+        weights=(0.5, 0.5), t_star=1.0, cos_theta=1.0, density=0.5, merge="ties")
+    m = sap.materialize(plan, anchor, cks)
+    lab_sd, _ = lab.merge_ties(
+        [anchor, cks["c0"], cks["c1"]], [0.0, 0.5, 0.5],
+        density=0.5, base_sd=anchor, scale=1.0)
+    assert torch.allclose(m["w"], lab_sd["w"])
+    assert torch.allclose(m["w"], anchor["w"])  # tie dropped -> anchor untouched
+    assert m["step"].item() == 7  # non-float buffer passes through in both
+
+
+def test_save_sd_is_atomic_with_no_temp_leftovers(tmp_path):
+    from safetensors.torch import load_file  # noqa: E402
+
+    d = tmp_path / "sd"
+    sap._save_sd({"w": torch.tensor([1.0, 2.0]), "step": torch.tensor(7)}, d)
+    assert [p.name for p in d.iterdir()] == ["model.safetensors"]
+    sd = load_file(str(d / "model.safetensors"))
+    assert torch.equal(sd["w"], torch.tensor([1.0, 2.0]))
+    assert sd["step"].item() == 7

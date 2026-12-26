@@ -64,6 +64,7 @@ DEFAULT_MIN_OVERLAP = 0.10
 DEFAULT_MIN_CATEGORY = 5
 VERDICTS = ("loss_and_overlap", "loss_only", "overlap_only", "unscreened", "clean")
 _EPS = 1e-9  # a drop of exactly the threshold counts, despite float rounding
+_LOG_EXP_MAX = 700.0  # math.exp raises OverflowError past ~709.7; clamp below that
 
 
 def load_losses(rows: Iterable[Mapping[str, Any]]) -> tuple[dict[str, dict[int, float]], dict[str, str]]:
@@ -76,13 +77,21 @@ def load_losses(rows: Iterable[Mapping[str, Any]]) -> tuple[dict[str, dict[int, 
             raise ValueError(f"loss row needs a doc_id and a category: {dict(row)}")
         if type(step) is not int:
             raise ValueError(f"{doc}: checkpoint must be an integer step, got {step!r}")
-        if type(loss) not in (int, float) or not math.isfinite(loss) or loss <= 0:
+        if type(loss) not in (int, float):
+            raise ValueError(f"{doc}: loss at checkpoint {step} must be finite and > 0, got {loss!r}")
+        try:
+            loss_f = float(loss)
+        except OverflowError:
+            # a whole number past the float range overflows isfinite itself;
+            # it is refused under the same named error as any other bad loss
+            raise ValueError(f"{doc}: loss at checkpoint {step} must be finite and > 0, got {loss!r}") from None
+        if not math.isfinite(loss_f) or loss_f <= 0:
             raise ValueError(f"{doc}: loss at checkpoint {step} must be finite and > 0, got {loss!r}")
         if categories.setdefault(doc, cat) != cat:
             raise ValueError(f"{doc}: listed under two categories")
         if step in losses[doc]:
             raise ValueError(f"{doc}: two losses for checkpoint {step}")
-        losses[doc][step] = float(loss)
+        losses[doc][step] = loss_f
     steps = set().union(*losses.values())
     if len(steps) < 2:
         raise ValueError("need losses at two or more checkpoints")
@@ -107,10 +116,22 @@ def loss_drops(losses: Mapping[str, Mapping[int, float]], categories: Mapping[st
             continue
         out.update({d: [] for d in docs})
         for a, b in pairwise(sorted(losses[docs[0]])):
-            change = {d: math.log(losses[d][b] / losses[d][a]) for d in docs}
+            ratio = {d: losses[d][b] / losses[d][a] for d in docs}
+            if bad := {d: r for d, r in ratio.items() if not math.isfinite(r) or r <= 0.0}:
+                # both losses are finite and positive, but their quotient left the
+                # float range (1e300 -> 5e-324 underflows to 0, 1.0 -> 1e308
+                # overflows to inf); the log would crash or lie
+                raise ValueError(
+                    f"the loss change from checkpoint {a} to {b} overflows the float range "
+                    f"for {sorted(bad)}: refuse the receipt instead of a half-audited verdict")
+            change = {d: math.log(ratio[d]) for d in docs}
             typical = statistics.median(change.values())
             for d in docs:
-                out[d].append({"from": a, "to": b, "drop": 1.0 - math.exp(change[d] - typical)})
+                # exp of an interval change past ~709.7 raises OverflowError; the
+                # verdict cannot change either way (no drop that negative is ever
+                # flagged), so clamp and stay inside the float range
+                delta = min(change[d] - typical, _LOG_EXP_MAX)
+                out[d].append({"from": a, "to": b, "drop": 1.0 - math.exp(delta)})
     return out
 
 

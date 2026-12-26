@@ -16,6 +16,17 @@ Layout (deterministic, idempotent):
     <out>/patches/<op>-<trace_id>.patch
     <out>/receipts/<op>-<trace_id>.json
     <out>/staging-manifest.json      # staged + skipped rows, with reasons
+
+``--trajectory-out FILE`` also writes one ``selfforge-rd-trajectory/1`` row
+(``selfforge/rd_trajectory.py``) per harvested row that closed the whole loop,
+wins and dead ends alike. The hypothesis, commit and Coreglass profile are read
+from the row's ``hypothesis``, ``commit_sha`` and ``coreglass_profile`` fields
+and the hardware from ``hardware_id`` or the host; a row without them gets no
+trajectory and the manifest names what it lacks. ``--loop-context FILE`` joins
+the loop's own turn journal (one JSON object per line, keyed by ``trace_id``)
+so wins whose trace rows predate those in-band fields still close the loop: it
+fills only what the row lacks, never overrides the row, and a row still missing
+a field gets no trajectory.
 """
 from __future__ import annotations
 
@@ -24,6 +35,7 @@ import ast
 import difflib
 import hashlib
 import json
+import math
 import re
 import sys
 import tempfile
@@ -32,6 +44,9 @@ from typing import Any
 
 import rsi3_promote_wins as _promote  # noqa: E402 — same scripts/ dir, stdlib-only
 import rsi3_real_baseline_grader as _grader  # noqa: E402 — same scripts/ dir, stdlib-only
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from selfforge import rd_trajectory as _trajectory  # noqa: E402 — repo root, stdlib-only
 
 SCHEMA_MANIFEST = "selfforge-rsi3-staging/1"
 SCHEMA_RECEIPT = "selfforge-rsi3-abba-receipt/1"
@@ -86,11 +101,16 @@ def extract_baseline_source(row: dict[str, Any]) -> str:
     return ""
 
 
+def _positive_measurement(value: Any) -> bool:
+    return ((type(value) is int and 0 < value < 2**63)
+            or (type(value) is float and 0 < value < math.inf))
+
+
 def abba_evidence(row: dict[str, Any]) -> dict[str, Any] | None:
     """The measured ABBA block, or None when the row lacks a matched pair.
 
-    Never invents numbers: medians come only from measured fields on the row
-    (top level or ``timing``), and rounds come only from an explicit count.
+    Medians come only from measured fields on the row (top level or ``timing``).
+    Older traces without a round count record one pairing.
     """
     timing = _dict_field(row, "timing")
     containers: list[dict[str, Any]] = [row] + ([timing] if timing is not None else [])
@@ -99,30 +119,38 @@ def abba_evidence(row: dict[str, Any]) -> dict[str, Any] | None:
         for container in containers:
             for key in keys:
                 v = container.get(key)
-                if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
-                    found[out_key] = float(v)
+                if _positive_measurement(v):
+                    found[out_key] = v
                     break
             if out_key in found:
                 break
     if set(found) != {k for k, _ in _ABBA_MEDIAN_KEYS}:
         return None
     rounds = row.get("abba_rounds")
-    if not isinstance(rounds, (int, float)) or isinstance(rounds, bool) or rounds < 1:
+    if not _positive_measurement(rounds) or not 1 <= rounds < 2**63:
         rounds = timing.get("abba_rounds") if timing is not None else None
-        if not isinstance(rounds, (int, float)) or isinstance(rounds, bool) or rounds < 1:
+        if not _positive_measurement(rounds) or not 1 <= rounds < 2**63:
             # Timed pairs in the trace without a round count still count as
             # one matched ABBA pairing — the receipt says exactly that.
             rounds = 1
     for container in containers:
         for key in ("eager_median_ms", "eager_ms", "do_bench_eager_ms"):
             v = container.get(key)
-            if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
-                found["eager_median_ms"] = float(v)
+            if _positive_measurement(v):
+                found["eager_median_ms"] = v
                 break
         if "eager_median_ms" in found:
             break
     found["rounds"] = int(rounds)
     return found
+
+
+def _matched_abba(evidence: dict[str, Any]) -> _trajectory.MatchedAbba:
+    return {
+        "rounds": evidence["rounds"], "unit": "ms", "higher_is_better": False,
+        "before_median": evidence["baseline_median_ms"],
+        "after_median": evidence["candidate_median_ms"],
+    }
 
 
 def build_patch(row: dict[str, Any]) -> str | None:
@@ -194,6 +222,100 @@ def build_receipt(
     }
 
 
+# What only the loop knows about a turn. No harvested number stands in for these.
+_LOOP_KEYS = ("trace_id", "hypothesis", "commit_sha", "coreglass_profile")
+_CONTEXT_KEYS = _LOOP_KEYS[1:] + ("hardware_id",)
+_HARDWARE_KEYS = ("hardware_id", "host", "machine", "hostname", "box")
+
+
+def load_loop_context(path: Path) -> dict[str, dict[str, Any]]:
+    """The loop's own turn journal, keyed by ``trace_id``.
+
+    One JSON object per line with a ``trace_id`` and the loop fields a turn
+    recorded out of band: ``hypothesis``, ``commit_sha``, ``coreglass_profile``
+    and optionally ``hardware_id``. Values are copied verbatim; a
+    ``coreglass_profile`` given as a Python-repr string is parsed like the trace
+    rows'. A line that is not such an object is refused loudly, and a
+    ``trace_id`` recorded twice with different context is a broken journal.
+    """
+    context: dict[str, dict[str, Any]] = {}
+    with Path(path).open("r", encoding="utf-8") as fh:
+        for lineno, line in enumerate(fh, 1):
+            if not line.strip():
+                continue
+            where = f"{path}:{lineno}"
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError as why:
+                raise SystemExit(f"{where}: not JSON: {why}") from why
+            if not isinstance(entry, dict):
+                raise SystemExit(f"{where}: not a JSON object")
+            trace_id = entry.get("trace_id")
+            if not isinstance(trace_id, str) or not trace_id.strip():
+                raise SystemExit(f"{where}: needs a trace_id string")
+            fields: dict[str, Any] = {}
+            for key in _CONTEXT_KEYS:
+                value = entry.get(key)
+                if key == "coreglass_profile" and not isinstance(value, dict):
+                    parsed = _dict_field(entry, key)
+                    if parsed is not None:
+                        value = parsed
+                if (isinstance(value, str) and value.strip()) or (isinstance(value, dict) and value):
+                    fields[key] = value
+            known = context.get(trace_id)
+            if known is not None and known != fields:
+                raise SystemExit(f"{where}: trace_id {trace_id!r} is recorded twice with different context")
+            context[trace_id] = fields
+    return context
+
+
+def trajectory_row(row: dict[str, Any], grade: dict[str, Any], *, min_speedup: float,
+                   loop_context: dict[str, dict[str, Any]] | None = None,
+                   ) -> tuple[dict[str, Any] | None, str]:
+    """The row's R&D trajectory, or the reason it has none.
+
+    The patch, parity and ABBA medians come from the extractors the receipt uses,
+    so both artifacts carry the same numbers. The loop fields come from the row;
+    a loop-context journal fills in only what the row itself lacks and never
+    overrides it. A decision that disagrees with the compiled-baseline grade is
+    not emitted.
+    """
+    def present(key: str) -> bool:
+        return row.get(key) not in (None, "")  # the row's own presence rule, unchanged
+
+    extra = (loop_context or {}).get(row["trace_id"], {}) if isinstance(row.get("trace_id"), str) else {}
+    values = {k: row.get(k) if present(k) else extra.get(k) for k in _LOOP_KEYS[1:]}
+    hardware = next((row[k] for k in _HARDWARE_KEYS if isinstance(row.get(k), str) and row[k].strip()), None)
+    if hardware is None:
+        hardware = extra.get("hardware_id")  # the journal's, only when the row names no device
+    missing = (([] if present("trace_id") else ["trace_id"])
+               + [k for k in _LOOP_KEYS[1:] if values[k] in (None, "")]
+               + ([] if hardware else ["hardware_id"]))
+    if missing:
+        return None, "missing_" + "+".join(missing)
+    patch = build_patch(row)
+    if patch is None:
+        return None, "patch_missing"
+    parity_ok, parity_err = _promote.extract_parity(row)
+    evidence = abba_evidence(row) if parity_ok else None
+    if parity_ok and evidence is None:
+        return None, "missing_matched_abba_medians"
+    try:
+        trajectory = _trajectory.build(
+            trajectory_id=f"rsi3:{row['trace_id']}", loop="rsi3", hardware_id=hardware,
+            commit_sha=values["commit_sha"], hypothesis=values["hypothesis"],
+            coreglass_profile=values["coreglass_profile"], patch_diff=patch,
+            bit_parity={"ok": parity_ok, "max_abs_err": parity_err},
+            matched_abba=_matched_abba(evidence) if evidence is not None else None,
+            min_speedup=min_speedup)
+    except _trajectory.TrajectoryError as why:
+        return None, f"invalid: {why}"
+    verdict = trajectory["decision"]["verdict"]
+    if (verdict == "keep") != (grade["grade"] == "win"):
+        return None, f"decision_{verdict}_but_grade={grade['grade']}"
+    return dict(trajectory), ""
+
+
 def _write_atomic(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".stg-", suffix=path.suffix)
@@ -228,26 +350,46 @@ def stage_wins(
     *,
     min_speedup: float = _grader.MIN_SPEEDUP,
     registry: dict | None = None,
+    trajectory_out: Path | None = None,
+    loop_context: Path | None = None,
 ) -> dict[str, Any]:
-    """Grade every harvested row and stage patch+receipt for compiled-baseline wins."""
+    """Stage graded wins whose matched ABBA medians also clear the promotion floor."""
+    if not _positive_measurement(min_speedup) or min_speedup < 1:
+        raise ValueError("min_speedup must be a finite number >= 1")
     out_dir = Path(out_dir)
+    if loop_context is not None:
+        loop_context = Path(loop_context)
+        context = load_loop_context(loop_context)  # a broken journal stops the run, before any write
+    else:
+        context = None
     rows = _promote.load_jsonl([Path(p) for p in trace_paths])
     staged: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     files: set[str] = set()
     seen: set[str] = set()
+    trajectories: dict[str, dict[str, Any]] = {}
+    no_trajectory: list[dict[str, Any]] = []
 
     for source, raw_row in sorted(rows, key=lambda sr: (str(sr[1].get("op") or ""), str(sr[1].get("trace_id") or ""))):
         row = dict(raw_row)
         # Harvesters serialize sub-objects as Python-repr strings; the grader
         # and extractors only read real dicts — materialize them up front.
-        for key in ("timing", "parity", "shape", "meta", "sweep", "compile_stats"):
+        for key in ("timing", "parity", "shape", "meta", "sweep", "compile_stats", "coreglass_profile"):
             parsed = _dict_field(row, key)
             if parsed is not None:
                 row[key] = parsed
         trace_id = str(row.get("trace_id") or "unknown")
         stem = _safe_stem(row)
         grade = _grader.grade_proposal(row, registry=registry, min_speedup=min_speedup)
+        if trajectory_out is not None:
+            trajectory, reason = trajectory_row(row, grade, min_speedup=min_speedup,
+                                                loop_context=context)
+            if trajectory is not None and trajectory["trajectory_id"] in trajectories:
+                trajectory, reason = None, "duplicate_trace_id"
+            if trajectory is None:
+                no_trajectory.append({"trace_id": trace_id, "source": source, "reason": reason})
+            else:
+                trajectories[trajectory["trajectory_id"]] = trajectory
         if grade["grade"] != "win":
             skipped.append({"trace_id": trace_id, "source": source,
                             "reason": f"grade={grade['grade']}", "grade": grade})
@@ -259,6 +401,12 @@ def stage_wins(
         if evidence is None:
             skipped.append({"trace_id": trace_id, "source": source,
                             "reason": "missing_matched_abba_medians"})
+            continue
+        # A stale/rounded speedup can win the grader while its measured pair
+        # fails the trajectory's gate. Do not publish that pair as a win.
+        if _trajectory.decide(True, _matched_abba(evidence), min_speedup)["verdict"] != "keep":
+            skipped.append({"trace_id": trace_id, "source": source,
+                            "reason": "matched_abba_does_not_clear_speedup_floor", "grade": grade})
             continue
         patch = build_patch(row)
         receipt = build_receipt(row, grade, evidence, source_trace=source)
@@ -291,6 +439,15 @@ def stage_wins(
         "pruned": removed,
         "counts": {"staged": len(staged), "skipped": len(skipped), "pruned": len(removed)},
     }
+    if trajectory_out is not None:
+        _trajectory.write(trajectory_out, trajectories.values())
+        manifest["trajectories"] = {"schema": _trajectory.SCHEMA, "path": str(trajectory_out),
+                                    "emitted": len(trajectories), "skipped": no_trajectory}
+        if loop_context is not None:
+            manifest["trajectories"]["loop_context"] = {
+                "path": str(loop_context), "entries": len(context),
+                "sha256": _sha256(loop_context.read_text(encoding="utf-8")),
+            }
     _write_atomic(out_dir / "staging-manifest.json", json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     return manifest
 
@@ -303,10 +460,19 @@ def main(argv: list[str] | None = None) -> int:
                         help="staging directory for patches/, receipts/ and the manifest")
     parser.add_argument("--min-speedup", type=float, default=_grader.MIN_SPEEDUP,
                         help="minimum speedup vs the compiled baseline (default %(default)s)")
+    parser.add_argument("--trajectory-out", type=Path,
+                        help="also write one selfforge-rd-trajectory/1 row per closed loop turn here")
+    parser.add_argument("--loop-context", type=Path,
+                        help="the loop's turn journal (JSONL, keyed by trace_id); fills only "
+                             "the loop fields the trace rows lack")
     args = parser.parse_args(argv)
-    manifest = stage_wins(list(args.traces), args.out, min_speedup=args.min_speedup)
+    manifest = stage_wins(list(args.traces), args.out, min_speedup=args.min_speedup,
+                          trajectory_out=args.trajectory_out, loop_context=args.loop_context)
     c = manifest["counts"]
     print(f"staged {c['staged']} win(s), skipped {c['skipped']}, pruned {c['pruned']} stale -> {args.out}")
+    if args.trajectory_out is not None:
+        t = manifest["trajectories"]
+        print(f"wrote {t['emitted']} trajectories, {len(t['skipped'])} row(s) without one -> {args.trajectory_out}")
     return 0
 
 

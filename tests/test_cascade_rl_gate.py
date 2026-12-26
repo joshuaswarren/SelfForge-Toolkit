@@ -330,3 +330,70 @@ def test_cli_manifest_prints_the_digest_to_pin(run, capsys):
     out = tmp_path / "again.json"
     assert gate.main(["manifest", "--data", str(tmp_path / "sft.jsonl"), "--out", str(out)]) == 0
     assert capsys.readouterr().out.strip() == config["sft"]["manifest_sha256"]
+
+
+def test_a_json_integer_past_the_float_range_is_not_a_number():
+    # math.isfinite() raises OverflowError for a 400-digit int, and _number is
+    # the gate's only numeric guard. An escaping OverflowError is not a
+    # GateError, so main() cannot turn it into "cannot judge": it ends the run
+    # with a traceback and exit 1, which is the code a real finding returns.
+    assert gate._number(10**400) is False
+    assert gate._number(-(10**400)) is False
+    # what it already refused stays refused, and real numbers stay numbers
+    assert gate._number(True) is False
+    assert gate._number("1.0") is False
+    assert gate._number(float("nan")) is False
+    assert gate._number(float("inf")) is False
+    assert gate._number(2) is True
+    assert gate._number(0.5) is True
+    assert gate._number(10**300) is True  # representable, so still a number
+
+
+@pytest.mark.parametrize("key", ["max_repeat_fraction", "penalty"])
+def test_anti_loop_refuses_a_huge_integer_by_name(key):
+    with pytest.raises(gate.GateError):
+        gate._check_anti_loop({**ANTI_LOOP, key: 10**400})
+
+
+def test_a_huge_reward_weight_is_refused_by_name():
+    with pytest.raises(gate.GateError):
+        gate.reward_conflicts([{"name": "a", "kind": "rlhf",
+                                "rewards": {"brevity": 10**400}}])
+
+
+def test_a_huge_score_is_refused_by_name():
+    # stage "a" must not be a constant list, or the run would stop at
+    # "every completion scored the same" before it ever reached the score.
+    with pytest.raises(gate.GateError, match="finite scores"):
+        gate.measured_reward_conflicts({"a": [float(i) for i in range(20)],
+                                        "b": [10**400] * 20})
+
+
+def test_a_huge_integer_in_the_anti_loop_hook_is_a_named_finding_not_a_traceback(run):
+    # cascade_order_findings turns a GateError from _check_anti_loop into a
+    # bad_hook finding, so the run is blocked with a receipt that names the
+    # field. Before the fix the OverflowError escaped that handler too, and the
+    # run ended in a traceback with no receipt written at all.
+    config, _, go = run
+    config["stages"][0]["anti_loop"] = {**ANTI_LOOP, "max_repeat_fraction": 10**400}
+    code, receipt = go()
+    assert code == 1 and not receipt["ok"]
+    hook = [f for f in receipt["findings"] if f["kind"] == "bad_hook"]
+    assert len(hook) == 1 and "max_repeat_fraction" in hook[0]["detail"]
+
+
+def test_a_huge_reward_weight_in_the_config_is_cannot_judge_not_blocked(run):
+    config, _, go = run
+    config["stages"][1]["rewards"] = {"verifier_pass": 10**400}
+    assert go()[0] == 2
+
+
+def test_a_huge_integer_in_the_reward_scores_is_cannot_judge_not_blocked(run):
+    config, tmp_path, go = run
+    # both stages vary, so neither stops at "every completion scored the same"
+    scores = {"rlhf": [float(i) for i in range(20)],
+              "math": [float(i) for i in range(20)]}
+    scores["math"][3] = 10**400
+    (tmp_path / "scores.json").write_text(json.dumps(scores))
+    config["reward_scores"] = "scores.json"
+    assert go()[0] == 2

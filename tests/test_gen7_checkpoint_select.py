@@ -101,6 +101,22 @@ def test_limits_are_inclusive():
     assert sel.select({"edge": edge}, "compression")["chosen"] == "edge"
 
 
+@pytest.mark.parametrize("earliest_first", [
+    ["gen7-step-100", "gen7-final"],  # the 7 is no step
+    ["qwen4-omp-checkpoint-90", "qwen4-omp-checkpoint-100", "qwen4-omp-best"],
+    ["seed2-step-90", "seed1-step-100"],
+    ["lr2e-5/checkpoint-140", "lr1e-5/checkpoint-150"],
+    ["global_step90", "global_step100"],
+    ["seed1-step-90", "seed2-step-90"],  # one step: the name decides
+    ["90", "100", "final"],  # a bare number still counts
+])
+def test_a_tie_goes_to_the_earliest_step_whatever_else_the_name_holds(earliest_first):
+    level = published((0.0,) * 6)
+    for names in (earliest_first, earliest_first[::-1]):
+        out = sel.select({name: level for name in names}, "compression")
+        assert [out["chosen"], *out["tied"]] == earliest_first
+
+
 def test_compare_pairs_complete_tasks_and_counts_each_shared_task_once():
     def task(*solves):
         return [Attempt(s is not None, *(s or (999_999, 999))) for s in solves]
@@ -170,6 +186,20 @@ def test_cli_reports_choice_reasons_and_curves_on_common_tasks(tmp_path, capsys)
     assert tb["high"]["base"]["median_solved_tokens"] == 2000
 
 
+def test_report_refuses_a_missing_setting_without_mutating_the_input():
+    data = rows("base", 1000) + rows("step-10", 600)
+    data += [row for row in rows("step-20", 300) if row["effort"] != "xhigh"]
+    loaded = sel.load_attempts(map(json.dumps, data))
+    runs = {policy: dict(settings) for policy, settings in loaded.items()}
+
+    out = sel.report(runs, "compression", budgets=[600])
+    assert out["chosen"] == "step-10"
+    assert len(out["candidates"]["step-20"]["refused"]) == 2
+    assert out["candidates"]["step-20"]["budget_curves"]["swe-bench-pro"] == {"tasks": 0}
+    assert sel.report(loaded, "compression", budgets=[600]) == out
+    assert set(loaded["step-20"]) == set(runs["step-20"]) == {key for key in SETTINGS if key[1] != "xhigh"}
+
+
 def test_cli_exit_codes(tmp_path, capsys):
     base = rows("base", 1000)
     code, out, _ = run(tmp_path, capsys, base + rows("step-10", 1000))
@@ -185,6 +215,19 @@ def test_cli_exit_codes(tmp_path, capsys):
         code, out, err = run(tmp_path, capsys, bad)
         assert code == 2 and out is None and message in err
     assert sel.main(["--attempts", str(tmp_path / "missing"), "--mode", "capability"]) == 2
+    code, out, err = run(tmp_path, capsys, base + rows("step-10", 500), "--budgets", "1000", "-30000")
+    assert code == 2 and out is None and "-30000" in err
+    for flag, value, message in (
+        ("--attempts-per-task", "0", "attempts_per_task"),
+        ("--max-drop", "inf", "finite"),
+        ("--tie-points", "inf", "finite"),
+    ):
+        code, out, err = run(tmp_path, capsys, base + rows("step-10", 500), flag, value)
+        assert code == 2 and out is None and message in err
+    runs = sel.load_attempts(map(json.dumps, base + rows("step-10", 500)))
+    for budget in (float("nan"), 10.5, True):
+        with pytest.raises(ValueError, match="budget"):
+            sel.report(runs, "compression", budgets=[10, budget])
 
 
 @pytest.mark.parametrize("change,message", [
@@ -195,3 +238,16 @@ def test_loader_names_the_bad_line(change, message):
     good, bad = rows("base", 100)[:2]
     with pytest.raises(ValueError, match=f"line 2.*{message}"):
         sel.load_attempts([json.dumps(good), json.dumps({**bad, **change})])
+
+
+def test_a_log_cut_short_is_refused_by_its_line(tmp_path, capsys):
+    """A killed eval leaves half a line, and one that went on in the same file has more after it. JSON's own
+    message said "line 1" for every line of the file."""
+    good = [json.dumps(row) for row in rows("base", 100)[:3]]
+    for lines in ([*good, good[0][:40]], [*good, good[0][:40] + good[1], good[2]]):
+        with pytest.raises(ValueError, match="line 4: not JSON"):
+            sel.load_attempts(lines)
+    path = tmp_path / "evals.jsonl"
+    path.write_text("\n".join([*good, good[0][:40]]))
+    assert sel.main(["--attempts", str(path), "--mode", "capability"]) == 2
+    assert "line 4: not JSON" in capsys.readouterr().err

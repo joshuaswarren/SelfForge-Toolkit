@@ -55,12 +55,15 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import shlex
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable, Mapping, Sequence
+import tempfile
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -187,10 +190,24 @@ def _in_layer_scope(key: str, layer_indices: frozenset[int] | None) -> bool:
 def _normalize_weights(weights: Sequence[float], n: int) -> list[float]:
     if len(weights) != n:
         raise ValueError(f"Expected {n} weights, got {len(weights)}")
-    vals = [float(w) for w in weights]
+    # a bool is not a weight: float(True) is 1.0 and would silently scale a
+    # model by its truthiness
+    if any(isinstance(w, bool) for w in weights):
+        raise ValueError(f"Weights must be numbers, not bools, got {weights!r}")
+    if any(isinstance(w, bool) for w in weights):
+        raise ValueError(f"Weights must be numbers, not bools, got {weights!r}")
+    try:
+        vals = [float(w) for w in weights]
+    except OverflowError:
+        # a JSON whole number past the float range is not a weight we can scale by
+        raise ValueError(f"Weights must be finite and >= 0, got {weights!r}") from None
     if any(not math.isfinite(w) or w < 0.0 for w in vals):
         raise ValueError(f"Weights must be finite and >= 0, got {weights!r}")
     total = sum(vals)
+    if not math.isfinite(total):
+        peak = max(vals)
+        vals = [w / peak for w in vals]
+        total = sum(vals)
     if total <= 0.0:
         raise ValueError("Sum of weights must be > 0")
     return [w / total for w in vals]
@@ -219,6 +236,17 @@ def _lora_pairs(sd: StateDict) -> list[tuple[str, str, str]]:
             pairs.append((prefix, k, kb))
     if not pairs:
         raise ValueError("No .lora_A. / .lora_B. tensor pairs found")
+    if len({prefix for prefix, _, _ in pairs}) != len(pairs):
+        raise ValueError("multiple LoRA adapter pairs for the same module")
+    paired = {k for _, ka, kb in pairs for k in (ka, kb)}
+    orphan_b = sorted(k for k in sd if ".lora_B." in k and k not in paired)
+    if orphan_b:
+        raise ValueError(f"lora_B without matching lora_A: {orphan_b[:5]}")
+    non_lora = sorted(k for k in sd if k not in paired)
+    if non_lora:
+        raise ValueError(
+            f"LoRA state dict has non-LoRA tensors that delta conversion would "
+            f"silently drop: {non_lora[:5]}")
     return pairs
 
 
@@ -238,6 +266,8 @@ def lora_to_effective_deltas(
         A = sd[ka]
         B = sd[kb]
         rank = int(r) if r is not None else int(A.shape[0])
+        if r is not None and rank != int(A.shape[0]):
+            raise ValueError(f"{prefix}: r={rank} does not match A rank {int(A.shape[0])}")
         if A.shape[0] != B.shape[1]:
             raise ValueError(f"{prefix}: rank mismatch A={tuple(A.shape)} vs B={tuple(B.shape)}")
         scale = float(lora_alpha) / float(rank)
@@ -324,7 +354,7 @@ def concat_lora_soup(
     ``w_sft * dW_sft + (1 - w_sft) * dW_rl`` bit-for-bit (matches Gen-7
     ``build_soup.py``).
     """
-    if not (0.0 <= w_sft <= 1.0 and math.isfinite(w_sft)):
+    if isinstance(w_sft, bool) or not (0.0 <= w_sft <= 1.0 and math.isfinite(w_sft)):
         raise ValueError(f"w_sft must be in [0, 1], got {w_sft!r}")
     _validate_same_schema([sft_sd, rl_sd])
     w_rl = 1.0 - float(w_sft)
@@ -354,6 +384,8 @@ def merge_linear(
 ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
     """Weighted linear soup ``sum_i w_i * sd[i]`` with optional layer scoping."""
     keys = _validate_same_schema(state_dicts)
+    if type(anchor_idx) is not int or anchor_idx not in range(len(state_dicts)):
+        raise ValueError(f"anchor_idx must name a checkpoint at index 0 to {len(state_dicts) - 1}, got {anchor_idx!r}")
     ws = _normalize_weights(weights, len(state_dicts))
     out: dict[str, torch.Tensor] = {}
     merged_keys = 0
@@ -372,7 +404,8 @@ def merge_linear(
 
 def _trim_tensor(delta: torch.Tensor, density: float) -> torch.Tensor:
     """Keep top-``density`` fraction of entries by absolute magnitude; zero rest."""
-    if not (0.0 < density <= 1.0):
+    # True == 1.0 numerically, so a bool density would silently mean "keep all"
+    if isinstance(density, bool) or not (0.0 < density <= 1.0):
         raise ValueError(f"density must be in (0, 1], got {density!r}")
     if density >= 1.0 or delta.numel() == 0:
         return delta.clone()
@@ -406,9 +439,14 @@ def merge_ties(
     outside those layers are copied verbatim from ``state_dicts[anchor_idx]``.
     """
     keys = _validate_same_schema(state_dicts)
+    if type(anchor_idx) is not int or anchor_idx not in range(len(state_dicts)):
+        raise ValueError(f"anchor_idx must name a checkpoint at index 0 to {len(state_dicts) - 1}, got {anchor_idx!r}")
     if base_sd is not None:
         _validate_same_schema([base_sd, state_dicts[0]])
     ws = _normalize_weights(weights, len(state_dicts))
+    scale = float(scale)
+    if not math.isfinite(scale):
+        raise ValueError("scale must be finite")
 
     out: dict[str, torch.Tensor] = {}
     agree_rates: list[float] = []
@@ -424,7 +462,10 @@ def merge_ties(
         base = base_sd[k].to(torch.float64) if base_sd is not None else torch.zeros_like(t_anchor, dtype=torch.float64)
         trimmed = [_trim_tensor(sd[k].to(torch.float64) - base, density) for sd in state_dicts]
 
-        # Elect sign by weighted total mass (tie-break toward anchor sign)
+        # Elect sign by weighted total mass (tie-break toward anchor sign).
+        # With ``base_sd`` set, the anchor's own task vector is identically
+        # zero, so an exact weighted-mass tie elects sign 0 -> the coordinate
+        # is dropped (no consensus), never silently inherited from one side.
         mass = torch.zeros_like(base)
         for tr, w in zip(trimmed, ws):
             mass = mass + tr * w
@@ -434,7 +475,6 @@ def merge_ties(
         # Disjoint merge: weighted mean over strictly sign-agreeing non-zero trimmed entries
         num = torch.zeros_like(base)
         den = torch.zeros_like(base)
-        active = torch.zeros_like(base, dtype=torch.bool)
         agreed = 0.0
         total_nz = 0.0
         for tr, w in zip(trimmed, ws):
@@ -442,12 +482,12 @@ def merge_ties(
             same_sign = nz & (torch.sign(tr) == elected_sign) & (elected_sign != 0)
             num = num + torch.where(same_sign, tr * w, torch.zeros_like(base))
             den = den + torch.where(same_sign, torch.full_like(base, w), torch.zeros_like(base))
-            active = active | same_sign
             agreed += float(same_sign.sum().item())
             total_nz += float(nz.sum().item())
 
-        merged_delta = torch.where(active, num / den.clamp(min=1e-12), torch.zeros_like(base))
-        out[k] = (base + float(scale) * merged_delta).to(dtype=t_anchor.dtype)
+        active = den > 0
+        merged_delta = num / den.masked_fill(~active, 1.0)
+        out[k] = (base + scale * merged_delta).to(dtype=t_anchor.dtype)
         merged_keys += 1
         if total_nz > 0:
             agree_rates.append(agreed / total_nz)
@@ -457,7 +497,7 @@ def merge_ties(
         "method": "ties",
         "density": float(density),
         "weights": ws,
-        "scale": float(scale),
+        "scale": scale,
         "merged_keys": merged_keys,
         "mean_sign_agreement": round(sum(agree_rates) / len(agree_rates), 4) if agree_rates else 1.0,
         "mean_active_fraction": round(sum(nonzero_rates) / len(nonzero_rates), 4) if nonzero_rates else 0.0,
@@ -1057,6 +1097,8 @@ def merge_swudi(
     participation-ratio rank per layer).
     """
     keys = _validate_same_schema(state_dicts)
+    if type(anchor_idx) is not int or anchor_idx not in range(len(state_dicts)):
+        raise ValueError(f"anchor_idx must name a checkpoint at index 0 to {len(state_dicts) - 1}, got {anchor_idx!r}")
     method = "swudi" if rank_ratio is not None else "aswudi"
     out: dict[str, torch.Tensor] = {}
     spectral_keys = 0
@@ -1209,6 +1251,8 @@ def build_soup_candidate(
     target_rank: int | None = None,
     hessians: Mapping[str, torch.Tensor] | None = None,
     extra_rl_sds: Sequence[StateDict] | None = None,
+    rl_lora_alpha: float | None = None,
+    extra_lora_alphas: Sequence[float] | None = None,
 ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
     """Build one soup candidate from SFT + RL (plus optional extra RL checkpoints).
 
@@ -1218,20 +1262,37 @@ def build_soup_candidate(
     PEFT ``(lora_A, lora_B)``.
     """
     p = dict(spec.params)
+
+    def number(key: str, default: float) -> float:
+        value = p.get(key, default)
+        if isinstance(value, bool):
+            raise ValueError(f"{spec.name}: {key} must be a number, not a boolean")
+        return float(value)
+
     raw_layers = p.get("layer_indices")
     layer_scope = frozenset(raw_layers) if raw_layers is not None else None
     lora_mode = is_lora_state_dict(sft_sd)
+    w_sft = number("w_sft", 0.80)
 
     # Exact rank-concat fast path for 2-way linear LoRA when requested explicitly
     if lora_mode and spec.method == "concat_lora" and not extra_rl_sds:
-        w_sft = float(p.get("w_sft", 0.80))
+        if rl_lora_alpha is not None and rl_lora_alpha != lora_alpha:
+            raise ValueError("concat_lora requires equal parent alphas; use linear to merge different alphas")
         sd_out = concat_lora_soup(sft_sd, rl_sd, w_sft=w_sft)
         return sd_out, {"name": spec.name, "method": "concat_lora", "w_sft": w_sft, "lora_mode": True}
 
     if lora_mode:
         d_sft, meta = lora_to_effective_deltas(sft_sd, lora_alpha=lora_alpha)
-        d_rl, _ = lora_to_effective_deltas(rl_sd, lora_alpha=lora_alpha)
-        d_extras = [lora_to_effective_deltas(e, lora_alpha=lora_alpha)[0] for e in (extra_rl_sds or [])]
+        # Each adapter's Delta W is (its own alpha / r) * B @ A; reusing the
+        # SFT alpha for a differently-scaled RL/extra adapter silently
+        # rescales its task vector (e.g. alpha 16 read as 64 = 4x weight).
+        d_rl, _ = lora_to_effective_deltas(
+            rl_sd, lora_alpha=float(rl_lora_alpha) if rl_lora_alpha is not None else lora_alpha)
+        alphas = list(extra_lora_alphas) if extra_lora_alphas is not None else [lora_alpha] * len(extra_rl_sds or [])
+        if len(alphas) != len(extra_rl_sds or []):
+            raise ValueError("extra_lora_alphas length must match extra_rl_sds")
+        d_extras = [lora_to_effective_deltas(e, lora_alpha=float(a))[0]
+                    for e, a in zip(extra_rl_sds or [], alphas, strict=True)]
         work_sft, work_rl, work_extras = d_sft, d_rl, d_extras
         in_rank = next(iter(meta.values()))["in_rank"]
         out_rank = int(target_rank or in_rank)
@@ -1241,7 +1302,6 @@ def build_soup_candidate(
         out_rank = 0
 
     all_sds = [work_sft, work_rl, *work_extras]
-    w_sft = float(p.get("w_sft", 0.80))
     n_rl = 1 + len(work_extras)
     weights = [w_sft] + [(1.0 - w_sft) / n_rl] * n_rl
 
@@ -1249,21 +1309,21 @@ def build_soup_candidate(
         merged, info = merge_linear(all_sds, weights, layer_indices=layer_scope)
     elif spec.method == "ties":
         ties_base = None if lora_mode else work_sft
-        ties_scale = float(p.get("scale", 1.0 if lora_mode else (1.0 - w_sft)))
+        ties_scale = number("scale", 1.0 if lora_mode else (1.0 - w_sft))
         merged, info = merge_ties(
             all_sds, weights,
-            density=float(p.get("density", 0.35)),
+            density=number("density", 0.35),
             base_sd=ties_base,
             layer_indices=layer_scope,
             scale=ties_scale,
         )
     elif spec.method == "dare_ties":
         dare_base = None if lora_mode else work_sft
-        dare_scale = float(p.get("scale", 1.0 if lora_mode else (1.0 - w_sft)))
+        dare_scale = number("scale", 1.0 if lora_mode else (1.0 - w_sft))
         merged, info = merge_dare_ties(
             all_sds, weights,
-            drop_rate=float(p.get("drop_rate", 0.50)),
-            density=float(p.get("density", 0.40)),
+            drop_rate=number("drop_rate", 0.50),
+            density=number("density", 0.40),
             base_sd=dare_base,
             layer_indices=layer_scope,
             seed=int(p.get("seed", 42)),
@@ -1279,12 +1339,12 @@ def build_soup_candidate(
         )
     elif spec.method == "breadcrumbs_ties":
         bties_base = None if lora_mode else work_sft
-        bties_scale = float(p.get("scale", 1.0 if lora_mode else (1.0 - w_sft)))
+        bties_scale = number("scale", 1.0 if lora_mode else (1.0 - w_sft))
         merged, info = merge_breadcrumbs_ties(
             all_sds, weights,
-            density=float(p.get("density", 0.35)),
-            beta=float(p.get("beta", 0.20)),
-            gamma=float(p.get("gamma", 0.02)),
+            density=number("density", 0.35),
+            beta=number("beta", 0.20),
+            gamma=number("gamma", 0.02),
             base_sd=bties_base,
             layer_indices=layer_scope,
             scale=bties_scale,
@@ -1365,9 +1425,16 @@ def _finite_metric(metrics: Mapping[str, Any], key: str, label: str) -> float:
     if key not in metrics:
         raise ValueError(f"{label} missing required metric {key!r}")
     val = metrics[key]
-    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{label} metric {key!r} is not a number: {val!r}")
+    try:
+        fval = float(val)
+    except OverflowError:
+        # a whole number past the float range: float("9"*400)-scale ingress
+        raise ValueError(f"{label} metric {key!r} is not finite: {val!r}") from None
+    if not math.isfinite(fval):
         raise ValueError(f"{label} metric {key!r} is not finite: {val!r}")
-    return float(val)
+    return fval
 
 
 def evaluate_promotion_gate(
@@ -1438,11 +1505,14 @@ def evaluate_soup_sweep(
     target_rank: int | None = None,
     hessians: Mapping[str, torch.Tensor] | None = None,
     extra_rl_sds: Sequence[StateDict] | None = None,
+    rl_lora_alpha: float | None = None,
+    extra_lora_alphas: Sequence[float] | None = None,
 ) -> dict[str, Any]:
     """Run a zero-training-cost sweep over soup candidates and pick a winner if and only if strictly better."""
     grid = list(specs) if specs is not None else default_soup_grid(has_hessians=bool(hessians))
     p_name, p_dir = primary_metric
     rows: list[dict[str, Any]] = []
+    n_evaluated = 0
     best_row: dict[str, Any] | None = None
     best_sd: dict[str, torch.Tensor] | None = None
 
@@ -1453,14 +1523,20 @@ def evaluate_soup_sweep(
             target_rank=target_rank,
             hessians=hessians,
             extra_rl_sds=extra_rl_sds,
+            rl_lora_alpha=rl_lora_alpha,
+            extra_lora_alphas=extra_lora_alphas,
         )
-        metrics = dict(eval_fn(spec.name, cand_sd))
-        gate = evaluate_promotion_gate(
-            metrics, incumbent_metrics,
-            sft_metrics=sft_metrics,
-            primary_metric=primary_metric,
-            guard_metrics=guard_metrics,
-        )
+        try:
+            metrics = dict(eval_fn(spec.name, cand_sd))
+            gate = evaluate_promotion_gate(
+                metrics, incumbent_metrics,
+                sft_metrics=sft_metrics,
+                primary_metric=primary_metric,
+                guard_metrics=guard_metrics,
+            )
+        except Exception as exc:  # fail-closed: a failed eval leg is INCOMPLETE, never eligible
+            metrics = {}
+            gate = {"eligible": False, "verdict": "INCOMPLETE", "reason": str(exc)}
         row = {
             "name": spec.name,
             "method": spec.method,
@@ -1469,6 +1545,8 @@ def evaluate_soup_sweep(
             "gate": gate,
         }
         rows.append(row)
+        if gate.get("verdict") != "INCOMPLETE":
+            n_evaluated += 1
         if gate["eligible"]:
             if best_row is None:
                 best_row, best_sd = row, cand_sd
@@ -1491,6 +1569,7 @@ def evaluate_soup_sweep(
         "winner": best_row["name"] if best_row else None,
         "winner_metrics": best_row["metrics"] if best_row else None,
         "winner_state_dict": best_sd,
+        "evaluated": n_evaluated,
         "primary_metric": {"name": p_name, "direction": p_dir},
         "guard_metrics": dict(guard_metrics),
         "incumbent_metrics": dict(incumbent_metrics),
@@ -1516,10 +1595,12 @@ def render_sweep_markdown(report: Mapping[str, Any]) -> str:
     for r in report["candidates"]:
         m = r["metrics"]
         g = r["gate"]
-        reg_metrics = list(dict.fromkeys(x["metric"] for x in g["regressions"]))
+        reg_metrics = list(dict.fromkeys(x["metric"] for x in g.get("regressions") or []))
         verdict = "ELIGIBLE" if g["eligible"] else (
-            "REGRESSED (" + ",".join(reg_metrics) + ")"
-            if reg_metrics else "NO_GAIN"
+            f"INCOMPLETE ({str(g.get('reason') or 'eval failed')[:40]})"
+            if g.get("verdict") == "INCOMPLETE"
+            else ("REGRESSED (" + ",".join(reg_metrics) + ")"
+                  if reg_metrics else "NO_GAIN")
         )
         toks = m.get("total_tokens_to_solve", "—")
         vals = [
@@ -1561,7 +1642,16 @@ def save_adapter_dir(
     from safetensors.torch import save_file
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    save_file(dict(sd), str(out_dir / "adapter_model.safetensors"), metadata={"format": "pt"})
+    # Write through a sibling temp file so a crash mid-save can never leave a
+    # truncated adapter_model.safetensors at the final path.
+    final = out_dir / "adapter_model.safetensors"
+    tmp = out_dir / f".adapter_model.safetensors.tmp-{os.getpid()}"
+    try:
+        save_file(dict(sd), str(tmp), metadata={"format": "pt"})
+        os.replace(tmp, final)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     cfg: dict[str, Any] = {}
     if template_dir is not None and (template_dir / "adapter_config.json").is_file():
         cfg = json.loads((template_dir / "adapter_config.json").read_text())
@@ -1574,6 +1664,20 @@ def save_adapter_dir(
     if cfg:
         (out_dir / "adapter_config.json").write_text(json.dumps(cfg, indent=2) + "\n")
     return out_dir
+
+
+@contextmanager
+def staged_grid(out_dir: Path) -> Iterator[Path]:
+    """Publish a complete grid with one rename, without overwriting an existing run."""
+    if out_dir.is_symlink() or (out_dir.exists() and (not out_dir.is_dir() or any(out_dir.iterdir()))):
+        raise ValueError(f"{out_dir} must be a new or empty directory")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f".{out_dir.name}.staging-", dir=out_dir.parent) as tmp:
+        stage = Path(tmp) / "grid"
+        stage.mkdir()
+        yield stage
+        # Directory rename also refuses a destination that became nonempty meanwhile.
+        os.replace(stage, out_dir)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1597,38 +1701,52 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--primary-metric", default="optbench_v4")
     args = ap.parse_args(argv)
 
+    if not args.build_grid_only:
+        for name in ("promoted_winner", "candidates", "sweep_receipt.json", "leaderboard.md"):
+            path = args.out_dir / name
+            if path.exists() or path.is_symlink():
+                ap.error(f"{path} already exists; use a fresh --out-dir for an evaluation")
+
     sft_sd, sft_cfg = load_adapter_dir(args.sft)
-    rl_sd, _ = load_adapter_dir(args.rl)
-    extra_sds = [load_adapter_dir(p)[0] for p in args.extra_rl]
+    rl_sd, rl_cfg = load_adapter_dir(args.rl)
+    extra_sds, extra_cfgs = [], []
+    for p in args.extra_rl:
+        sd, cfg = load_adapter_dir(p)
+        extra_sds.append(sd)
+        extra_cfgs.append(cfg)
     lora_alpha = float(sft_cfg.get("lora_alpha", 64.0))
+    rl_lora_alpha = float(rl_cfg.get("lora_alpha", lora_alpha))
+    extra_lora_alphas = [float(c.get("lora_alpha", lora_alpha)) for c in extra_cfgs]
     rank = int(sft_cfg.get("r", 32))
 
     specs = (ties_micro_sweep_grid(full_attn_only=args.full_attn_only)
              if args.grid == "ties-micro"
              else default_soup_grid(full_attn_only=args.full_attn_only))
-    args.out_dir.mkdir(parents=True, exist_ok=True)
 
     if args.build_grid_only:
-        manifest = []
-        for spec in specs:
-            cand_sd, info = build_soup_candidate(
-                spec, sft_sd, rl_sd,
-                lora_alpha=lora_alpha, target_rank=rank, extra_rl_sds=extra_sds,
-            )
-            dest = save_adapter_dir(
-                cand_sd, args.out_dir / spec.name,
-                template_dir=args.sft,
-                cfg_override={"r": rank, "lora_alpha": int(lora_alpha)},
-            )
-            info["adapter_dir"] = str(dest)
-            manifest.append(info)
-        (args.out_dir / "sweep_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        manifest: list[dict[str, Any]] = []
+        with staged_grid(args.out_dir) as staging:
+            for spec in specs:
+                cand_sd, info = build_soup_candidate(
+                    spec, sft_sd, rl_sd,
+                    lora_alpha=lora_alpha, target_rank=rank, extra_rl_sds=extra_sds,
+                    rl_lora_alpha=rl_lora_alpha, extra_lora_alphas=extra_lora_alphas,
+                )
+                save_adapter_dir(
+                    cand_sd, staging / spec.name,
+                    template_dir=args.sft,
+                    cfg_override={"r": rank, "lora_alpha": int(lora_alpha)},
+                )
+                info["adapter_dir"] = str(args.out_dir / spec.name)
+                manifest.append(info)
+            (staging / "sweep_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         print(json.dumps({"built": len(manifest), "out_dir": str(args.out_dir)}, indent=2))
         return 0
 
     if not args.incumbent_metrics or not args.eval_cmd:
         ap.error("--incumbent-metrics and --eval-cmd are required unless --build-grid-only is set")
 
+    args.out_dir.mkdir(parents=True, exist_ok=True)
     incumbent = json.loads(args.incumbent_metrics.read_text())
     sft_m = json.loads(args.sft_metrics.read_text()) if args.sft_metrics else None
 
@@ -1647,6 +1765,7 @@ def main(argv: list[str] | None = None) -> int:
         specs=specs, sft_metrics=sft_m,
         primary_metric=(args.primary_metric, "higher"),
         lora_alpha=lora_alpha, target_rank=rank, extra_rl_sds=extra_sds,
+        rl_lora_alpha=rl_lora_alpha, extra_lora_alphas=extra_lora_alphas,
     )
     winner_sd = report.pop("winner_state_dict")
     if report["decision"] == "PROMOTE" and winner_sd is not None:
@@ -1659,6 +1778,11 @@ def main(argv: list[str] | None = None) -> int:
     md = render_sweep_markdown(report)
     (args.out_dir / "leaderboard.md").write_text(md)
     print(md)
+    if report["evaluated"] == 0:
+        # every eval leg failed (e.g. a mistyped --eval-cmd): that is an
+        # unusable sweep, not a "no candidate was good enough" HOLD
+        print("[soup] error: no candidate was evaluated", file=sys.stderr)
+        return 1
     return 0
 
 

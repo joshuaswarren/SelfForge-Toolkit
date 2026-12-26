@@ -21,7 +21,7 @@ message-board harness, and the agentic citation grader.
 from __future__ import annotations
 
 import torch
-from delight import group_advantages
+from delight import finite_loss, group_advantages
 
 # Hydra Appendix B, Table 7: penalty weights per reasoning effort.
 SINGLE_AGENT_COST = {"low": 0.06, "high": 0.03, "max": 0.0}
@@ -143,5 +143,5 @@ def cispo_pg_loss(log_probs, sample_log_probs, advantages, clip: float = 6.0,
     w = torch.exp(log_probs.detach() - sample_log_probs.detach()).clamp(max=clip)
     terms = advantages.detach() * w * log_probs
     if keep_mask is not None:
-        return -(terms * keep_mask).sum() / keep_mask.sum().clamp(min=1)
-    return -terms.mean()
+        return finite_loss(-(terms * keep_mask).sum() / keep_mask.sum().clamp(min=1))
+    return finite_loss(-terms.mean())

@@ -41,6 +41,7 @@ from full_vocab_opd import (
     blockwise_opd_loss,
     blockwise_opd_per_token_loss,
     blockwise_per_example_logp,
+    blockwise_target_logp,
     chunk_hidden_packet,
     deserialize_hidden_packet,
     extract_lm_head,
@@ -538,6 +539,57 @@ class _GuardedCausalLM(nn.Module):
 
 
 class TestGen5DPGFusion:
+    @pytest.mark.parametrize("case", ["product-rounding", "bias-rounding"])
+    @pytest.mark.parametrize("softcap", [None, 2.0])
+    def test_bfloat16_target_logp_uses_its_normalizer_tile(self, case, softcap, monkeypatch):
+        import full_vocab_opd as opd
+
+        if case == "product-rounding":
+            # The linear projection computes 129*129 - 16640 = 1. A BF16
+            # elementwise product rounds 16641 to 16640 before the sum.
+            h = [129, 1]
+            row = [129, -16640]
+            bias = None
+        else:
+            # The biased projection rounds 1 + 2^-8 to 1 in BF16. Adding
+            # the target bias after casting to FP32 would skip that rounding.
+            h = [1, 1]
+            row = [1, 0]
+            bias = torch.tensor([2**-8, 0, 2**-8, 0, 2**-8], dtype=torch.bfloat16)
+        hidden = torch.tensor([[h] * 5], dtype=torch.bfloat16)
+        weight = torch.tensor([row, [0, 0], row, [0, 0], row], dtype=torch.bfloat16)
+        labels = torch.tensor([[-100, 0, -100, 2, 4]])
+        config = OPDConfig(token_chunk_size=2, vocab_tile_size=2, tile_projection=True,
+                           student_temperature=1.3, student_softcap=softcap)
+
+        raw = nn.functional.linear(hidden[:, :-1], weight, bias).float()
+        if softcap is not None:
+            raw = softcap * torch.tanh(raw / softcap)
+        dense = torch.log_softmax(raw / config.student_temperature, dim=-1)
+        want = dense.gather(-1, labels[:, 1:].clamp_min(0).unsqueeze(-1)).squeeze(-1)
+        want = want.masked_fill(labels[:, 1:] == -100, 0.0)
+
+        projected_widths = []
+        project = opd._project_chunk
+
+        def track_projection(h_chunk, w_chunk, b_chunk):
+            projected_widths.append(w_chunk.shape[0])
+            return project(h_chunk, w_chunk, b_chunk)
+
+        monkeypatch.setattr(opd, "_project_chunk", track_projection)
+        got = blockwise_target_logp(hidden, labels, weight, bias, config=config)
+        torch.testing.assert_close(got, want, atol=1e-6, rtol=1e-6)
+        assert projected_widths == [2, 2, 1] * 2  # one sweep per active chunk, no full-vocabulary tensor
+
+    @pytest.mark.parametrize("label", [-1, 5])
+    def test_tiled_target_logp_refuses_out_of_vocab_labels(self, label):
+        config = OPDConfig(vocab_tile_size=2, tile_projection=True)
+        with pytest.raises(ValueError, match="active labels.*student vocabulary"):
+            blockwise_target_logp(
+                torch.ones((1, 2, 2)), torch.tensor([[-100, label]]),
+                torch.ones((5, 2)), config=config,
+            )
+
     def test_blockwise_per_example_logp_matches_delight_exact(self):
         g = torch.Generator().manual_seed(314)
         bsz, seq, d, v = 3, 8, 12, 71
@@ -713,3 +765,34 @@ class TestGen5DPGFusion:
         assert cfg.tile_projection is True
         assert cfg.student_temperature == 1.5 and cfg.teacher_temperature == 1.5
         assert cfg.student_softcap == 30.0 and cfg.teacher_softcap == 30.0
+
+
+def test_config_refuses_nonfinite_temperatures():
+    with pytest.raises(ValueError, match="student_temperature"):
+        OPDConfig(student_temperature=float("nan")).validate()
+    with pytest.raises(ValueError, match="student_temperature"):
+        OPDConfig(student_temperature=float("inf")).validate()
+    with pytest.raises(ValueError, match="teacher_temperature"):
+        OPDConfig(teacher_temperature=float("nan")).validate()
+
+
+def test_config_refuses_nonfinite_softcaps():
+    with pytest.raises(ValueError, match="student_softcap"):
+        OPDConfig(student_softcap=float("nan")).validate()
+    with pytest.raises(ValueError, match="teacher_softcap"):
+        OPDConfig(teacher_softcap=float("inf")).validate()
+    assert OPDConfig(student_softcap=None).validate() is None
+
+
+def test_head_ref_from_dict_refuses_bad_scaling():
+    good = {"vocab_size": 8, "hidden_size": 4, "has_bias": False,
+            "head_sha256": "ab" * 32}
+    with pytest.raises(ValueError, match="temperature"):
+        LMHeadRef.from_dict({**good, "temperature": 0.0})
+    with pytest.raises(ValueError, match="temperature"):
+        LMHeadRef.from_dict({**good, "temperature": float("nan")})
+    with pytest.raises(ValueError, match="softcap"):
+        LMHeadRef.from_dict({**good, "softcap": -2.0})
+    ref = LMHeadRef.from_dict({**good, "temperature": 0.7, "softcap": 2.0})
+    assert ref.temperature == 0.7 and ref.softcap == 2.0
+    assert LMHeadRef.from_dict(good).softcap is None

@@ -61,13 +61,14 @@ NEAR_SHINGLE_N = 5
 # Text-bearing row fields. A row with none of them is checked whole. A row with
 # one is checked on these fields alone, so every field that the packager reads
 # for a prompt or an answer must be here: a GRPO shard row keeps its answer in
-# ``completion``, and an Apple trace its baseline in ``baseline_source``.
+# ``completion``, an Apple trace its baseline in ``baseline_source``, and the
+# replay log its chain of thought in ``reasoning_content``.
 _TEXT_KEYS = (
     "prompt", "spec", "expect", "response", "text", "title", "summary",
     "prompt_md", "instruction", "problem", "completion",
     "candidate_source", "optimized_code", "source", "code",
     "ref_impl", "bench_impl", "baseline_code", "baseline_source",
-    "ref_impl_code", "ref_source", "solution",
+    "ref_impl_code", "ref_source", "solution", "reasoning_content",
 )
 _ID_KEYS = ("task_id", "task", "id")
 
@@ -96,20 +97,41 @@ def _leaves(value: Any) -> Iterator[str]:
         yield str(value)
 
 
+def _chat_parts(msgs: Sequence[Mapping[str, Any]]) -> Iterator[Any]:
+    """What each message says: reasoning, content and tool calls. A tool call's
+    id is left out, because it differs between copies of the same chat."""
+    for m in msgs:
+        yield m.get("reasoning_content")
+        yield m.get("content")
+        for call in m.get("tool_calls") or ():
+            function = call.get("function") or call
+            args = function.get("arguments")
+            if isinstance(args, str):  # raw harness traces send JSON, which escapes newlines
+                try:
+                    args = json.loads(args)
+                except ValueError:
+                    pass
+            yield function.get("name")
+            yield args
+
+
+def _chat_text(msgs: Sequence[Mapping[str, Any]]) -> str:
+    return " ".join(leaf for part in _chat_parts(msgs) if part for leaf in _leaves(part))
+
+
+def _is_chat(value: Any) -> bool:
+    return isinstance(value, list) and all(isinstance(m, Mapping) and "role" in m for m in value)
+
+
 def row_docs(row: Mapping[str, Any]) -> list[str]:
     """Field-granular documents: each text field is its own doc so a short
     leakable field (an 11-word spec) is checkable on its own terms."""
-    parts: list[str] = []
     msgs = row.get("messages")
-    if isinstance(msgs, list):
-        parts.append(pc.doc_text(msgs))
-    for k in _TEXT_KEYS:
-        v = row.get(k)
-        if isinstance(v, str) and v.strip():
-            parts.append(v)
-    if not parts:
-        parts.append(" ".join(_leaves(row)))
-    return parts
+    parts = [_chat_text(msgs)] if isinstance(msgs, list) else []
+    parts += [v for k in _TEXT_KEYS if isinstance(v := row.get(k), str)]
+    parts = [p for p in parts if p.strip()] or [" ".join(_leaves(row))]
+    # A prompt or an answer can itself be a chat (TRL's conversational rows).
+    return parts + [_chat_text(v) for k in _TEXT_KEYS if _is_chat(v := row.get(k))]
 
 
 def row_ids(row: Mapping[str, Any]) -> frozenset:
@@ -151,10 +173,13 @@ def load_bench(path: str | Path, n: int = DEFAULT_NGRAM) -> dict[str, Any]:
     ids: set[str] = set()
     docs: list[str] = []
     for f in files:
+        text = f.read_text()
+        if not text.strip():
+            raise ValueError(f"benchmark file {f} is empty: it would pass every row")
         if f.suffix == ".txt":
-            docs.append(f.read_text())
+            docs.append(text)
             continue
-        for line in f.read_text().splitlines():
+        for line in text.splitlines():
             if not line.strip():
                 continue
             row = json.loads(line)
@@ -364,25 +389,29 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     benches: dict[str, Mapping[str, Any]] = {}
-    for spec in args.bench:
-        name, sep, path = spec.partition(":")
-        if not sep or not name:
-            ap.error(f"--bench must be NAME:PATH, got {spec!r}")
-        benches[name] = load_bench(path, args.n_gram)
     if args.bench_v5:
         benches["optbench-v5"] = bench_v5(args.n_gram)
     if args.bench_v5h:
         benches["optbench-v5h"] = bench_v5h(args.n_gram)
     if args.bench_apple_heldout:
         benches["optbench-apple-heldout"] = bench_apple_heldout(args.n_gram)
+    for spec in args.bench:
+        name, sep, path = spec.partition(":")
+        if not sep or not name:
+            ap.error(f"--bench must be NAME:PATH, got {spec!r}")
+        if name in benches:
+            ap.error(f"benchmark {name!r} is given twice")
+        benches[name] = load_bench(path, args.n_gram)
     if not benches:
         ap.error("declare at least one --bench/--bench-v5/--bench-v5h/--bench-apple-heldout")
 
     report = run_hygiene(_expand(args.traces), benches,
                          n_gram=args.n_gram, jaccard=args.jaccard,
                          near_dedup=not args.no_near_dedup)
-    write_outputs(report, args.out_dir)
     c = report["counts"]
+    if not c["input"]:
+        ap.error("no trace rows to check")
+    write_outputs(report, args.out_dir)
     print(f"{c['clean']}/{c['input']} clean "
           f"({c['exact_duplicates']} exact dup, {c['near_duplicates']} near dup, "
           f"{c['contaminated']} contaminated) -> {args.out_dir}")

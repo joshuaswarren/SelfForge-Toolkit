@@ -304,3 +304,48 @@ def test_cli(tmp_path, capsys):
     assert {p.name: p.read_bytes() for p in out.iterdir()} == before
     assert c.main(["--traces", str(tmp_path / "none.jsonl"), "--base-model", BASE, "--out", str(tmp_path / "x")]) == 44
     assert "none.jsonl" in json.loads(capsys.readouterr().out)["refused"]
+
+
+# ---- WB #354 gate 7: provider thinking heartbeats are stripped before loop detection -------------
+
+HB = '{"type":"thinking","thinking":"Let me continue.","signature":"sig"}'
+
+
+def test_embedded_thinking_blocks_do_not_read_as_a_loop():
+    body = words(random.Random(1), 90)
+    answer = body + HB * 12
+    assert len(answer.encode()) >= c.LOOP_CHARS
+    assert c.trace_problem(general(response=answer), BASE) is None
+
+
+def test_sse_heartbeat_lines_are_stripped():
+    body = words(random.Random(2), 90)
+    sse = ('data: {"type":"content_block_delta","index":0,'
+           '"delta":{"type":"thinking_delta","thinking":"still thinking"}}\n') * 10
+    assert c.trace_problem(general(response=body + sse), BASE) is None
+
+
+def test_tagged_thinking_sections_are_stripped():
+    body = words(random.Random(0), 90)
+    answer = body + "<thinking>working</thinking>" * 8
+    assert c.strip_thinking_heartbeats(answer) == body
+    assert c.trace_problem(general(response=answer), BASE) is None
+
+
+def test_a_real_loop_is_still_flagged_when_heartbeats_are_present():
+    assert c.trace_problem(general(response="and then " * 100 + HB), BASE) == "the answer repeats itself"
+
+
+def test_non_heartbeat_json_is_kept_verbatim():
+    text = 'prefix {"type":"text","text":"actual answer content"} suffix'
+    assert c.strip_thinking_heartbeats(text) == text
+
+
+def test_a_truncated_heartbeat_fragment_is_kept():
+    text = 'the answer ends mid-block {"type":"thinking","thinking":"cut'
+    assert c.strip_thinking_heartbeats(text) == text
+
+
+def test_a_data_line_that_is_not_a_heartbeat_is_kept():
+    text = 'data: {"type":"text_delta","delta":{"type":"text_delta","text":"hi"}}'
+    assert c.strip_thinking_heartbeats(text) == text

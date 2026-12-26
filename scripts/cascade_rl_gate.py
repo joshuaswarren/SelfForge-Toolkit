@@ -199,8 +199,15 @@ _ANTI_LOOP_KEYS = {"ngram", "max_repeat_fraction", "penalty"}
 
 
 def _number(value: Any) -> bool:
-    return (isinstance(value, (int, float)) and not isinstance(value, bool)
-            and math.isfinite(value))
+    """A finite int or float, or False. A JSON integer past the float range is
+    not one: math.isfinite() raises OverflowError for it, and that is not a
+    GateError, so it would escape main()'s handler as a traceback and exit 1."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _check_anti_loop(cfg: Any) -> Mapping[str, Any]:

@@ -92,6 +92,9 @@ def test_real_peft_no_router_expert_indexer_gdn_or_vision_gradients(tmp_path):
                         "--tasks", str(tasks), "--out", str(out)]) == 0
     reloaded = peft.PeftModel.from_pretrained(AutoModelForImageTextToText.from_config(model.config), out,
                                               is_trainable=True)
+    resumed = qwen.load(AutoModelForImageTextToText.from_config(model.config), CFG, out)
+    assert {n for n, p in resumed.named_parameters() if p.requires_grad} == {
+        n for n, p in reloaded.named_parameters() if p.requires_grad}
     model.decoy = torch.nn.Module()
     model.decoy.model = torch.nn.Module()
     model.decoy.model.language_model = torch.nn.Module()

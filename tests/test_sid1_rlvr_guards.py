@@ -23,11 +23,15 @@ class TestTito:
     def test_labels_from_ids_only_no_retokenize(self):
         p, g = [1, 2, 3], [40, 41, 42]
         labels = sid1.labels_for_continuation_training(p, g)
-        seq = sid1.concat_prompt_gen(p, g)
-        assert labels == [-100, -100, 40, 41, 42, -100]
-        for i, lab in enumerate(labels):
-            if lab != -100:
-                assert lab == seq[i + 1]
+        # Aligned with the ids. The losses shift: logits[:, :-1] against labels[:, 1:].
+        assert labels == [-100, -100, -100, 40, 41, 42]
+
+    def test_train_label_positions_counts_what_the_loss_can_train(self):
+        def count(prompt, gen):
+            return sid1.validate_policy_rollout_tito(
+                _Rollout(prompt_ids=prompt, gen_ids=gen))["train_label_positions"]
+        assert count([1, 2, 3], [40, 41, 42]) == 3
+        assert count([], [40, 41, 42]) == 2  # nothing comes before the first id to predict it
 
     def test_roundtrip_drift_raises(self):
         stored = [10, 11, 12]
@@ -133,3 +137,53 @@ class TestHybridSwa:
         assert (tail == float("-inf")).all()
         oov = sid1.oov_logit_mass(stacked, valid_vocab_size=1000).item()
         assert oov < 1e-6
+
+
+class TestHybridSwaConfigFailsClosed:
+    """WB #335: a hybrid SWA dict that cannot be applied must not load."""
+
+    def test_example_yaml_loads(self):
+        import yaml
+
+        raw = yaml.safe_load(
+            (Path(__file__).resolve().parent.parent / "configs"
+             / "hybrid-swa-3l2g.example.yaml").read_text())
+        cfg = sid1.hybrid_swa_from_dict(raw["hybrid_swa"])
+        assert cfg == sid1.HybridSwaConfig("3L2G", 1024, True)
+
+    def test_none_and_empty_mean_no_hybrid(self):
+        assert sid1.hybrid_swa_from_dict(None) is None
+        assert sid1.hybrid_swa_from_dict({}) is None
+
+    def test_misspelled_key_is_refused_not_defaulted(self):
+        with pytest.raises(ValueError, match="swa_windw"):
+            sid1.hybrid_swa_from_dict({"swa_windw": 256})
+
+    @pytest.mark.parametrize("window", [0, -1, -1024, 1.5, "1024", True, None])
+    def test_window_must_be_a_positive_int(self, window):
+        with pytest.raises(ValueError, match="swa_window"):
+            sid1.hybrid_swa_from_dict({"swa_window": window})
+
+    @pytest.mark.parametrize("pin", ["false", "true", 0, 1, None])
+    def test_pin_flag_must_be_a_real_bool(self, pin):
+        # bool("false") is True: the string would silently pin the layer.
+        with pytest.raises(ValueError, match="pin_terminal_global_layer"):
+            sid1.hybrid_swa_from_dict({"pin_terminal_global_layer": pin})
+
+    @pytest.mark.parametrize("pattern", ["2L3G", "3l2g", "", 32, None])
+    def test_unsupported_pattern_is_refused_at_load(self, pattern):
+        with pytest.raises(ValueError, match="unsupported hybrid pattern"):
+            sid1.hybrid_swa_from_dict({"pattern": pattern})
+
+    def test_not_a_mapping_is_refused(self):
+        with pytest.raises(ValueError, match="mapping"):
+            sid1.hybrid_swa_from_dict(["3L2G"])
+
+    def test_modes_refuse_a_bad_window_on_a_hand_built_config(self):
+        with pytest.raises(ValueError, match="swa_window"):
+            sid1.attention_modes_for_stack(5, sid1.HybridSwaConfig(swa_window=0))
+
+    def test_unpinned_short_stack_has_no_global_layer(self):
+        cfg = sid1.HybridSwaConfig(pin_terminal_global_layer=False)
+        assert sid1.attention_modes_for_stack(3, cfg) == ["swa"] * 3
+        assert sid1.attention_modes_for_stack(4, cfg)[-1] == "global"

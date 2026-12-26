@@ -52,6 +52,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import subprocess
 import sys
 import tempfile
@@ -386,22 +387,24 @@ def _ties_merge_deltas(
     Same semantics as ``adapter_soup_lab.merge_ties`` restricted to delta
     space: per-checkpoint magnitude trim at ``density``, weighted-mass sign
     election, then a weighted mean over strictly sign-agreeing kept entries.
+    An exact weighted-mass tie elects no sign and the coordinate stays at
+    zero, matching ``merge_ties(base_sd=anchor)`` where the anchor's own task
+    vector is identically zero and its tie-break therefore cannot inherit
+    either side.
     """
     trimmed = [_trim_top_density(d, density) for d in deltas]
     mass = torch.zeros_like(deltas[0])
     for tr, w in zip(trimmed, weights):
         mass = mass + tr * w
-    elected_sign = torch.where(mass != 0, torch.sign(mass), torch.sign(trimmed[0]))
+    elected_sign = torch.sign(mass)
 
     num = torch.zeros_like(mass)
     den = torch.zeros_like(mass)
-    active = torch.zeros_like(mass, dtype=torch.bool)
     for tr, w in zip(trimmed, weights):
         same = (tr != 0) & (torch.sign(tr) == elected_sign) & (elected_sign != 0)
         num = num + torch.where(same, tr * w, torch.zeros_like(mass))
         den = den + torch.where(same, torch.full_like(mass, w), torch.zeros_like(mass))
-        active = active | same
-    return torch.where(active, num / den.clamp(min=1e-12), torch.zeros_like(mass))
+    return num / torch.where(den > 0, den, torch.ones_like(den))
 
 
 # ---------------------------------------------------------------------------
@@ -554,7 +557,16 @@ def _load_sd(path: Path) -> dict[str, torch.Tensor]:
 def _save_sd(sd: StateDict, out_dir: Path) -> None:
     from safetensors.torch import save_file
     out_dir.mkdir(parents=True, exist_ok=True)
-    save_file(dict(sd), str(out_dir / "model.safetensors"), metadata={"format": "pt"})
+    # Write through a sibling temp file so a crash mid-save can never leave a
+    # truncated model.safetensors at the final path.
+    final = out_dir / "model.safetensors"
+    tmp = out_dir / f".model.safetensors.tmp-{os.getpid()}"
+    try:
+        save_file(dict(sd), str(tmp), metadata={"format": "pt"})
+        os.replace(tmp, final)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _run_eval_cmd(template: str, ctx: Mapping[str, str], timeout: float) -> dict[str, Any]:

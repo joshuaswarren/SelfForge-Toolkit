@@ -26,8 +26,9 @@ fails is dropped and counted in report.json. Rows built from private traces are 
   python3 scripts/role_lora.py ask --heldout data/c/heldout.jsonl --endpoint URL/v1 --base BASE --adapter compaction --out eval/answers.jsonl
   python3 scripts/role_lora.py score --role compaction --heldout data/c/heldout.jsonl --answers eval/answers.jsonl --out eval/score.json
   python3 scripts/role_lora.py manifest --base BASE --adapter compaction=runs/c/adapter --score compaction=eval/score.json --out roles.json
+  python3 scripts/role_lora.py verify --manifest roles.json
 
-Exit 0 when written, 44 when refused. Guide: docs/role-lora.md. Tests: tests/test_role_lora.py.
+Exit 0 when written or verified, 44 when refused. Guide: docs/role-lora.md. Tests: tests/test_role_lora.py.
 """
 from __future__ import annotations
 
@@ -62,6 +63,8 @@ REPORT_SCHEMA, SCORE_SCHEMA, MANIFEST_SCHEMA = "role-data/1", "role-score/1", "r
 REFUSE = 44
 ARMS = ("base", "adapter")
 CHARS_PER_TOKEN = 3  # low on purpose: train_qlora --answer-only refuses a row that is too long
+# The files a server loads from an adapter folder, by the format the manifest records.
+CONFIG, WEIGHTS = "adapter_config.json", {"peft": "adapter_model.safetensors", "mlx-lm": "adapters.safetensors"}
 MIN_FACTS = 5
 TOOL_CHARS = 1500  # a tool result keeps its head and tail, as an agent harness trims stale output
 
@@ -512,11 +515,23 @@ def score(role: str, heldout: str | Path, answers: str | Path, verdicts: str | P
 # ---- adapter manifest ---------------------------------------------------------------------------
 
 def _tensor_names(path: Path) -> list[str]:
-    with path.open("rb") as fh:
-        size = struct.unpack("<Q", fh.read(8))[0]
-        if size > path.stat().st_size:
-            raise Refused(f"{path} is not a safetensors file")
-        return [name for name in json.loads(fh.read(size)) if name != "__metadata__"]
+    """The names in the header, once the data after it is as long as the header says.
+
+    The header comes first, so a half-copied file still names every tensor.
+    """
+    held = path.stat().st_size - 8
+    try:
+        with path.open("rb") as fh:
+            size = struct.unpack("<Q", fh.read(8))[0]
+            if size > held:
+                raise ValueError("the header is cut off")
+            tensors = {name: entry for name, entry in json.loads(fh.read(size)).items() if name != "__metadata__"}
+        wanted = max((entry["data_offsets"][1] for entry in tensors.values()), default=0)
+    except (struct.error, ValueError, RecursionError, KeyError, IndexError, TypeError, AttributeError) as why:
+        raise Refused(f"{path} is not a safetensors file") from why
+    if held - size != wanted:
+        raise Refused(f"{path} has {held - size} bytes of tensor data, not {wanted}; copy it again")
+    return list(tensors)
 
 
 def _check_weights(path: Path) -> None:
@@ -540,20 +555,26 @@ def _check_config(folder: Path, config: Mapping[str, Any], kind: Any) -> None:
 
 def _adapter(folder: Path, base: str) -> dict:
     """One adapter that can be attached to, and detached from, a shared base."""
-    config_path = folder / "adapter_config.json"
+    config_path = folder / CONFIG
     if not config_path.is_file():
-        raise Refused(f"{folder} has no adapter_config.json")
-    config = json.loads(config_path.read_text())
+        raise Refused(f"{folder} has no {CONFIG}")
+    try:
+        config = json.loads(config_path.read_text())
+    except (ValueError, RecursionError):
+        config = None
+    if not isinstance(config, dict):
+        raise Refused(f"{config_path} is not a JSON object")
     peft = "peft_type" in config
     _check_config(folder, config, config.get("peft_type" if peft else "fine_tune_type"))
     trained_on = config.get("base_model_name_or_path" if peft else "model")
     if peft and trained_on != base:  # mlx-lm records its local 4-bit conversion, so there is nothing to compare
         raise Refused(f"{folder} was trained on {trained_on}, not {base}")
-    weights = folder / ("adapter_model.safetensors" if peft else "adapters.safetensors")
+    form = "peft" if peft else "mlx-lm"
+    weights = folder / WEIGHTS[form]
     if not weights.is_file():
         raise Refused(f"{folder} has no {weights.name}")
     _check_weights(weights)
-    return {"path": str(folder), "format": "peft" if peft else "mlx-lm", "trained_on": trained_on,
+    return {"path": str(folder), "format": form, "trained_on": trained_on,
             "files": {p.name: sha256(p) for p in (config_path, weights)}}
 
 
@@ -563,20 +584,62 @@ def _evidence(role: str, data: str | Path | None, score_file: str | Path | None)
         out["heldout_sha256"] = _data_report(role, data)["files"]["heldout.jsonl"]
         out["data_report_sha256"] = sha256(Path(data) / "report.json")
     if score_file:
-        result = json.loads(Path(score_file).read_text())
-        if result["role"] != role:
-            raise Refused(f"{score_file} scores {result['role']}, not {role}")
-        if out.get("heldout_sha256", result["heldout_sha256"]) != result["heldout_sha256"]:
+        try:
+            result = json.loads(Path(score_file).read_text())
+            scored, rows, gate = result["role"], result["heldout_sha256"], result["gate"]
+        except (ValueError, KeyError, TypeError, RecursionError) as why:
+            raise Refused(f"{score_file} is not a {SCORE_SCHEMA} report") from why
+        if scored != role:
+            raise Refused(f"{score_file} scores {scored}, not {role}")
+        if out.get("heldout_sha256", rows) != rows:
             raise Refused(f"{score_file} was scored on other held-out rows than {data} has")
-        out |= {"gate": result["gate"], "score_sha256": sha256(score_file)}
+        out |= {"gate": gate, "score_sha256": sha256(score_file)}
     return out
 
 
 def manifest(base: str, adapters: Mapping[str, str | Path], data: Mapping[str, str | Path], scores: Mapping[str, str | Path]) -> dict:
     """All role adapters of one base, with their hashes. Only a role that passed its gate gets a serving argument."""
-    made = {role: _adapter(Path(folder), base) | _evidence(role, data.get(role), scores.get(role)) for role, folder in adapters.items()}
+    try:
+        made = {role: _adapter(Path(folder), base) | _evidence(role, data.get(role), scores.get(role)) for role, folder in adapters.items()}
+    except OSError as why:  # missing, no permission, or a disk error; the message names the file
+        raise Refused(f"cannot read an input: {why}") from why
     return {"schema": MANIFEST_SCHEMA, "base": base, "merged": False, "adapters": made,
             "mlx_serve_args": [arg for role, a in made.items() if a["gate"] == "pass" for arg in ("--lora-module", f"{role}={a['path']}")]}
+
+
+def verify(path: str | Path) -> str:
+    """Compare each adapter file with its hash in the manifest. The same bytes still pass every check manifest() made."""
+    try:
+        made = json.loads(Path(path).read_text())
+        schema = made["schema"]
+        listed = {role: {Path(a["path"]) / name: recorded for name, recorded in a["files"].items()}
+                  for role, a in made["adapters"].items()}
+        # By name, inside the folder: the hash of any other file says nothing about what the server loads.
+        unhashed = [f"{role}: the manifest has no hash for its {what}" for role, a in made["adapters"].items()
+                    for what, name in (("weights", WEIGHTS.get(a.get("format"))), ("config", CONFIG)) if name not in a["files"]]
+        may_serve = {"--lora-module", *(f"{role}={a['path']}" for role, a in made["adapters"].items() if a.get("gate") == "pass")}
+        unproven = [str(arg) for arg in made.get("mlx_serve_args", []) if arg not in may_serve]
+    except (OSError, ValueError, RecursionError) as why:  # JSON nested too deep is a RecursionError
+        raise Refused(f"{path} cannot be read: {why}") from why
+    except (KeyError, TypeError, AttributeError):
+        schema, listed, unhashed, unproven = None, {}, [], []
+    if schema != MANIFEST_SCHEMA:
+        raise Refused(f"{path} is not a {MANIFEST_SCHEMA} manifest")
+    if not listed:
+        raise Refused(f"{path} lists no adapters")
+    bad = [f"mlx_serve_args has {arg}, which is no listed adapter that passed its gate" for arg in unproven] + unhashed
+    for role, files in listed.items():
+        for file, recorded in files.items():
+            try:
+                if not file.is_file():
+                    bad.append(f"{role}: {file} is missing")
+                elif sha256(file) != recorded:
+                    bad.append(f"{role}: {file} has changed")
+            except OSError as why:
+                bad.append(f"{role}: {file} cannot be read: {why.strerror or why}")
+    if bad:
+        raise Refused("; ".join(bad))
+    return f"{len(listed)} adapters match {path}"
 
 
 # ---- command line -------------------------------------------------------------------------------
@@ -612,10 +675,20 @@ def _parser() -> argparse.ArgumentParser:
     commands["manifest"].add_argument("--adapter", type=_pair, action="append", required=True, metavar="ROLE=DIR")
     commands["manifest"].add_argument("--data", type=_pair, action="append", default=[], metavar="ROLE=DIR")
     commands["manifest"].add_argument("--score", type=_pair, action="append", default=[], metavar="ROLE=FILE")
+    sub.add_parser("verify").add_argument("--manifest", required=True)
     return ap
 
 
+def _by_role(flag: str, pairs: Sequence[tuple[str, str]]) -> dict[str, str]:
+    made = dict(pairs)
+    if len(made) != len(pairs):  # dict() would keep the last one and drop the others
+        raise Refused(f"{flag} names the same role twice")
+    return made
+
+
 def _run(args: argparse.Namespace) -> str:
+    if args.command == "verify":
+        return verify(args.manifest)
     if args.command == "build":
         return json.dumps(build(args.role, args.sources, args.out, heldout_frac=args.heldout_frac), indent=2)
     if args.command == "recipe":
@@ -623,7 +696,7 @@ def _run(args: argparse.Namespace) -> str:
     if args.command == "ask":
         return f"{ask(args.heldout, args.endpoint, {'base': args.base, 'adapter': args.adapter}, args.out)} answers in {args.out}"
     result = (score(args.role, args.heldout, args.answers, args.verdicts) if args.command == "score"
-              else manifest(args.base, dict(args.adapter), dict(args.data), dict(args.score)))
+              else manifest(args.base, *(_by_role(f"--{name}", getattr(args, name)) for name in ("adapter", "data", "score"))))
     text = json.dumps(result, indent=2)
     Path(args.out).write_text(text + "\n")
     return text

@@ -1,8 +1,8 @@
 """SID-1 RLVR collapse guards (workbook #81, Joshua #14223)."""
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Sequence
+from dataclasses import dataclass, fields
+from typing import Mapping, Sequence
 
 import torch
 
@@ -11,22 +11,18 @@ class TitoIntegrityError(ValueError):
     """Round-trip tokenization disagrees with the stored rollout ids."""
 
 
-def concat_prompt_gen(prompt_ids: Sequence[int], gen_ids: Sequence[int]) -> list[int]:
-    return list(prompt_ids) + list(gen_ids)
-
-
 def labels_for_continuation_training(
     prompt_ids: Sequence[int],
     gen_ids: Sequence[int],
     *,
     ignore_index: int = -100,
 ) -> list[int]:
-    seq = concat_prompt_gen(prompt_ids, gen_ids)
-    labels = [ignore_index] * len(seq)
-    start = max(0, len(prompt_ids) - 1)
-    for i in range(start, len(seq) - 1):
-        labels[i] = seq[i + 1]
-    return labels
+    """Labels aligned with ``prompt_ids + gen_ids``: the prompt masked, each sampled id its own label.
+
+    They are not shifted. The losses do that: ``logits[:, :-1]`` against ``labels[:, 1:]``. Shifted
+    here as well, the logits at position ``t`` would learn the id at ``t + 2``.
+    """
+    return [ignore_index] * len(prompt_ids) + list(gen_ids)
 
 
 def continuation_drift_positions(
@@ -74,12 +70,13 @@ def validate_policy_rollout_tito(
         if lab != expected:
             raise TitoIntegrityError(
                 "TI/TO: labels disagree with ids-only construction "
-                "(chat re-tokenization or manual drift)"
+                "(chat re-tokenization, manual drift, or labels already shifted: "
+                "they must line up with prompt_ids + gen_ids)"
             )
     return {
         "prompt_len": len(prompt_ids),
         "gen_len": len(gen_ids),
-        "train_label_positions": sum(1 for x in expected if x != -100),
+        "train_label_positions": sum(1 for x in expected[1:] if x != -100),
     }
 
 
@@ -87,11 +84,20 @@ def dr_grpo_advantages(rewards, eps: float = 1e-6):
     r = torch.as_tensor(rewards, dtype=torch.float32)
     if r.dim() == 0:
         r = r.view(1, 1)
+    if not torch.isfinite(r).all():
+        raise ValueError("rewards must be finite")
+    # An infinite eps calls every group a tie, and nothing trains.
+    if not 0 <= eps < float("inf"):
+        raise ValueError(f"eps must be finite and at least 0, got {eps}")
     mean = r.mean(dim=-1, keepdim=True)
     std = r.std(dim=-1, unbiased=False)
-    flat = std.squeeze(-1) <= eps
+    # Equal rewards above about 10 can miss eps: their float32 mean is rounded.
+    flat = (std <= eps) | (r.amax(-1) == r.amin(-1))
     adv = r - mean
     adv = torch.where(flat.unsqueeze(-1), torch.zeros_like(adv), adv)
+    # Finite rewards near the float32 limit overflow the mean.
+    if not torch.isfinite(adv).all():
+        raise ValueError("rewards are too large to center in float32")
     return adv, flat
 
 
@@ -197,11 +203,32 @@ def stack_rollout_last_logits(rollouts, valid_vocab_size: int) -> torch.Tensor |
     return torch.stack(rows)
 
 
+HYBRID_SWA_PATTERNS = ("3L2G",)
+
+
 @dataclass(frozen=True)
 class HybridSwaConfig:
     pattern: str = "3L2G"
     swa_window: int = 1024
     pin_terminal_global_layer: bool = True
+
+    def validate(self) -> None:
+        """Refuse a plan no attention stack can apply.
+
+        ``swa_window`` follows the usual sliding-window convention (a query
+        sees keys less than ``swa_window`` positions away), so it is a
+        positive int: MLX rejects 0 and reads -1 as "no window".
+        """
+        if self.pattern not in HYBRID_SWA_PATTERNS:
+            raise ValueError(f"unsupported hybrid pattern {self.pattern!r}")
+        window = self.swa_window
+        if isinstance(window, bool) or not isinstance(window, int) or window < 1:
+            raise ValueError(f"swa_window must be a positive int, got {window!r}")
+        if not isinstance(self.pin_terminal_global_layer, bool):
+            raise ValueError(
+                "pin_terminal_global_layer must be true or false, got "
+                f"{self.pin_terminal_global_layer!r}"
+            )
 
 
 def attention_modes_for_stack(n_layers: int, cfg: HybridSwaConfig) -> list[str]:
@@ -213,8 +240,7 @@ def attention_modes_for_stack(n_layers: int, cfg: HybridSwaConfig) -> list[str]:
     """
     if n_layers < 1:
         raise ValueError("n_layers must be >= 1")
-    if cfg.pattern != "3L2G":
-        raise ValueError(f"unsupported hybrid pattern {cfg.pattern!r}")
+    cfg.validate()
     modes: list[str] = []
     for i in range(n_layers):
         if cfg.pin_terminal_global_layer and i == n_layers - 1:
@@ -228,10 +254,23 @@ def attention_modes_for_stack(n_layers: int, cfg: HybridSwaConfig) -> list[str]:
 
 
 def hybrid_swa_from_dict(raw: dict | None) -> HybridSwaConfig | None:
+    """Build the config from a recipe dict; ``None`` or ``{}`` means no hybrid.
+
+    Values are taken as written, never coerced: ``int(1.5)`` would shrink a
+    window and ``bool("false")`` would pin the layer. A key this function
+    does not know is an error, so a misspelled key cannot fall back to a
+    default.
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"hybrid_swa must be a mapping, got {type(raw).__name__}")
     if not raw:
         return None
-    return HybridSwaConfig(
-        pattern=str(raw.get("pattern", "3L2G")),
-        swa_window=int(raw.get("swa_window", 1024)),
-        pin_terminal_global_layer=bool(raw.get("pin_terminal_global_layer", True)),
-    )
+    known = {f.name for f in fields(HybridSwaConfig)}
+    unknown = sorted(str(k) for k in raw if k not in known)
+    if unknown:
+        raise ValueError(f"unknown hybrid_swa keys {unknown}; known: {sorted(known)}")
+    cfg = HybridSwaConfig(**raw)
+    cfg.validate()
+    return cfg

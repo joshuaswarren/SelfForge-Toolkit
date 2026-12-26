@@ -1,0 +1,72 @@
+# MemoraX memory-writer pipeline (WB #355, remnic #4096).
+# Local 0.8B/4B writer for the remnic 5-field grounded write contract.
+schema: memorax-writer-pipeline/1
+
+writer_models:
+  small: qwen3-0.8b      # draft/cheap lane
+  large: qwen3-4b        # quality lane (spec-head target)
+
+contract:
+  fields: [category, content, entityRef, confidence, quote]
+  abstention: '{"memories": []}'
+  grounding: quote-verbatim-in-current-turn
+  quote_min_evidence_chars: 3   # remnic MIN_QUOTE_EVIDENCE_CHARS; no whitespace, one a letter or digit of any script
+  quote_max_chars: 1024         # remnic STRUCTURED_ATTRIBUTE_LIMITS.maxValueLength
+
+stages:
+  - name: sft
+    script: scripts/memorax_writer_sft.py
+    input: data/memorax_segments.jsonl      # teacher-labeled current_turn segments
+    output: data/memorax_sft_pairs.jsonl
+    notes: contract-validated pairs only; rejected segments never reach the corpus
+
+  - name: quality_grpo
+    script: scripts/cross_judge_quality_grpo.py
+    requires:
+      judge_family_differs_from_writer: true
+    rollout_fields: [contract_valid, abstained, judge_score, judge_family,
+                     writer_family, gold_abstain]
+    rewards:
+      contract_invalid: 0.0
+      abstain_correct: 0.6
+      abstain_wrong: 0.1
+      abstain_unlabeled: 0.3
+
+  - name: directional_dpo
+    script: scripts/directional_dpo.py
+    requires:
+      judge_family_differs_from_writer: true
+    rollout_fields: [text, contract_valid, quote_grounded, abstained, judge_score,
+                     n_tokens, judge_family, writer_family, gold_abstain]
+    directions: [abstention, grounding, brevity]
+    quality_tie_band: 0.15
+
+  - name: efficiency_grpo
+    script: scripts/efficiency_grpo.py
+    requires:
+      judge_family_differs_from_writer: true
+    rollout_fields: [contract_valid, abstained, n_tokens, judge_score, judge_family,
+                     writer_family, gold_abstain]
+    rewards:
+      length_coef: 2.0
+      abstain_correct: 0.7
+      abstain_unlabeled: 0.3
+
+spec_head:
+  script: scripts/spec_head_export.py
+  arch: lowrank-head          # W_down: rank x hidden, W_up: vocab x rank
+  hidden: 2560                # 4B writer hidden size
+  rank: 416
+  vocab: 151936
+  dtype: bf16
+  seed: 20261222
+  bytes: 128540672            # ~130 MB self-generated scaffold
+  refit: on-harvested-hidden-states
+
+retention_floor:
+  script: scripts/retention_floor.py
+  eval_after_each_stage: true
+  floors:
+    gpqa-d: 0.30
+    lcb: 0.10
+  missing_suite_is_fail: true

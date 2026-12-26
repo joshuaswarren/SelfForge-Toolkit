@@ -26,6 +26,10 @@ LoopRes and LT2 eval loops.
 - `recall_regression_gate` — fail-closed receipt (`loopres-recall-gate/1`) if any
   per-key hit regresses vs baseline.
 - No Hugging Face downloads; synthetic ids only.
+- In the default prompt every value is its key plus 10, so a model that has
+  learned the pattern scores 4 of 4 without reading the context.
+  `shuffle_values=True` closes that. It is not the default because saved
+  receipts are compared by the hash of the default prompt.
 
 ```bash
 python3 scripts/loopres_recall_gate.py demo

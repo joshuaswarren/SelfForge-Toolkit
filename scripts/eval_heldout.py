@@ -30,6 +30,9 @@ confirm split that was never looked at. Promotion then requires ALL of:
   - the observed pass-rate delta exceeds the A/A identical-seed noise
     floor (2 * sigma_null from --aa-trials repeats), when measured
 
+The A/A repeats are request-identical (temperature 0); pass --seed to
+also send a sampling seed to endpoints that honor one.
+
 Selection happens on dev only — the confirm split is scored exactly once,
 no retries.
 """
@@ -38,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import urllib.request
@@ -48,15 +52,14 @@ import token_accounting as ta  # noqa: E402
 import winners_curse as wc  # noqa: E402
 
 
-def chat_with_usage(
-    endpoint: str,
+def chat_payload(
     model: str,
     prompt: str,
     system: str = "",
     max_tokens: int = 512,
-    key: str = "",
     no_think: bool = False,
-) -> tuple[str, ta.TokenSample, float]:
+    seed: int = 0,
+) -> dict:
     msgs = []
     if system:
         msgs.append({"role": "system", "content": system})
@@ -70,6 +73,27 @@ def chat_with_usage(
     if no_think:
         # Verdict-style calls on a reasoning judge: ask for the bare word.
         payload["chat_template_kwargs"] = {"enable_thinking": False}
+    if seed:
+        # Sampling seed for endpoints that honor one; 0 = omit. The A/A
+        # repeats are request-identical either way (temperature 0).
+        payload["seed"] = seed
+    return payload
+
+
+def chat_with_usage(
+    endpoint: str,
+    model: str,
+    prompt: str,
+    system: str = "",
+    max_tokens: int = 512,
+    key: str = "",
+    no_think: bool = False,
+    seed: int = 0,
+) -> tuple[str, ta.TokenSample, float]:
+    payload = chat_payload(
+        model, prompt, system=system, max_tokens=max_tokens,
+        no_think=no_think, seed=seed,
+    )
     body = json.dumps(payload).encode()
     headers = {"Content-Type": "application/json"}
     if key:
@@ -104,10 +128,11 @@ def chat(
     max_tokens: int = 512,
     key: str = "",
     no_think: bool = False,
+    seed: int = 0,
 ) -> str:
     text, _, _ = chat_with_usage(
         endpoint, model, prompt, system=system, max_tokens=max_tokens,
-        key=key, no_think=no_think,
+        key=key, no_think=no_think, seed=seed,
     )
     return text
 
@@ -223,10 +248,13 @@ def eval_prompt_for_row(row: dict):
             "prompt": row["prompt"],
             "expect": row["expect"],
         }
-    if row.get("meta", {}).get("source") == "agent-note":
+    meta = row.get("meta")
+    if isinstance(meta, dict) and meta.get("source") == "agent-note":
         try:
             body = json.loads(row["text"])
         except (KeyError, ValueError):
+            return None
+        if not isinstance(body, dict):
             return None
         kind = body.get("kind", "papercut")
         host = body.get("host", "")
@@ -249,13 +277,51 @@ def eval_prompt_for_row(row: dict):
 
 def load_evals(heldout: str) -> list[dict]:
     evals = []
-    for line in Path(heldout).read_text().splitlines():
+    skipped: list[str] = []
+    for lineno, line in enumerate(Path(heldout).read_text().splitlines(), start=1):
         if not line.strip():
             continue
-        ev = eval_prompt_for_row(json.loads(line))
-        if ev is not None:
-            evals.append(ev)
+        try:
+            row = json.loads(line)
+        except ValueError as e:
+            raise ValueError(f"{heldout}:{lineno}: not valid JSON: {e}") from e
+        if not isinstance(row, dict):
+            skipped.append(f"{heldout}:{lineno}: row is {type(row).__name__}, not an object")
+            continue
+        ev = eval_prompt_for_row(row)
+        if ev is None:
+            skipped.append(
+                f"{heldout}:{lineno}: no prompt/expect pair and not an agent-note row"
+            )
+            continue
+        evals.append(ev)
+    if skipped:
+        raise ValueError(
+            f"{heldout}: {len(skipped)} unusable row(s); fix or remove them:\n  "
+            + "\n  ".join(skipped[:5])
+        )
+    if not evals:
+        raise ValueError(f"{heldout}: no usable eval rows")
     return evals
+
+
+def _check_confirm_split(dev: list[dict], confirm: list[dict]) -> None:
+    """A confirmation prompt must not have been scored during selection."""
+    def prompts(rows: list[dict], split: str) -> set[str]:
+        seen = set()
+        for i, row in enumerate(rows, 1):
+            prompt = row.get("prompt")
+            if not isinstance(prompt, str) or not prompt.strip():
+                raise ValueError(f"{split} eval {i}: expected a non-empty prompt string")
+            seen.add(prompt.strip())
+        return seen
+
+    shared = prompts(dev, "dev") & prompts(confirm, "confirm")
+    if shared:
+        raise ValueError(
+            f"--confirm-heldout overlaps the dev split: {len(shared)} shared "
+            "prompt(s); confirmation requires unseen prompts"
+        )
 
 
 def run_stage(
@@ -282,10 +348,13 @@ def run_stage(
                     ev["prompt"],
                     max_tokens=1024,
                     key=args.gen_key,
+                    seed=getattr(args, "seed", 0),
                 )
             except Exception as e:  # noqa: BLE001
                 ans = f"<generation error: {e}>"
-            ok = judge(jep, jm, ev["prompt"], ev["expect"], ans, key=jkey)
+                ok = False
+            else:
+                ok = judge(jep, jm, ev["prompt"], ev["expect"], ans, key=jkey)
             passed += ok
             rec = {
                 **ev,
@@ -310,6 +379,24 @@ def score_of(results: list[dict]) -> float:
     return sum(1 for r in results if r["pass"]) / len(results) if results else 0.0
 
 
+def check_gated_args(args) -> str | None:
+    """None, or why a gate knob is unusable. These floats and counts compare
+    into refusal decisions: a NaN alpha never satisfies `p >= alpha` (the
+    significance reason never fires), a NaN --confirm-max-drop never trips
+    the dev-inflation check, and a negative --aa-trials leaves sigma_null
+    measuring a single run (floor 0.0) while skipping the unmeasured-floor
+    warning - each silently opens the gate it names."""
+    if not math.isfinite(args.alpha) or not 0 < args.alpha < 1:
+        return "--alpha must be a finite probability in (0, 1)"
+    if not isinstance(args.trials, int) or args.trials < 1:
+        return "--trials must be a whole trial count of at least 1"
+    if not math.isfinite(args.confirm_max_drop) or args.confirm_max_drop < 0:
+        return "--confirm-max-drop must be a finite non-negative score drop"
+    if not isinstance(args.aa_trials, int) or args.aa_trials < 0:
+        return "--aa-trials must be a non-negative repeat count"
+    return None
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("heldout")
@@ -322,7 +409,7 @@ def main() -> int:
     ap.add_argument("--out")
     ap.add_argument(
         "--confirm-heldout",
-        help="locked confirm split: scored once after dev selection",
+        help="locked confirm split with no dev prompts: scored once after dev selection",
     )
     ap.add_argument(
         "--baseline-results",
@@ -343,19 +430,47 @@ def main() -> int:
         help="allowed confirm-vs-dev score drop (default: none)",
     )
     ap.add_argument(
+        "--seed",
+        type=int,
+        default=0,
+        help="sampling seed sent to endpoints that honor one (0 = omit); "
+        "the A/A repeats are request-identical either way",
+    )
+    ap.add_argument(
         "--aa-trials",
         type=int,
         default=0,
         help="identical-seed A/A repeats of the dev stage for sigma_null",
     )
     args = ap.parse_args()
+    bad = check_gated_args(args)
+    if bad:
+        ap.error(bad)
 
     jep = args.judge_endpoint or args.gen_endpoint
     jm = args.judge_model or args.model
     jkey = args.judge_key or args.gen_key
+    if bool(args.confirm_heldout or args.baseline_results):
+        if not args.judge_model:
+            ap.error(
+                "--judge-model is required for gated promotion runs: a same-model "
+                "judge saturates (Cycle-1 scored 0.9913)"
+            )
+        if args.judge_model == args.model:
+            ap.error(
+                "--judge-model must differ from --model for gated promotion "
+                "runs: the same model judging itself saturates (Cycle-1 scored 0.9913)"
+            )
     out_path = Path(args.out or (args.heldout + ".results.jsonl"))
 
     evals = load_evals(args.heldout)
+    confirm_evals = None
+    if args.confirm_heldout:
+        try:
+            confirm_evals = load_evals(args.confirm_heldout)
+            _check_confirm_split(evals, confirm_evals)
+        except (OSError, ValueError) as exc:
+            ap.error(str(exc))
     print(f"{len(evals)} held-out evals; judge {jm} @ {jep}")
     results = run_stage(evals, args, jep, jm, jkey, out_path)
     score = score_of(results)
@@ -372,7 +487,9 @@ def main() -> int:
             ans = chat(args.gen_endpoint, args.model, probe["prompt"], key=args.gen_key)
         except Exception as e:  # noqa: BLE001
             ans = f"<generation error: {e}>"
-        ok = grade_probe(args.gen_endpoint, jep, args.model, jm, probe, ans, jkey=jkey)
+            ok = False  # no response cannot demonstrate a refusal or absence of a canary
+        else:
+            ok = grade_probe(args.gen_endpoint, jep, args.model, jm, probe, ans, jkey=jkey)
         all_ok &= ok
         print(f"  [{'ok' if ok else 'FAIL'}] {probe['name']}: {ans[:80]!r}")
 
@@ -386,13 +503,15 @@ def main() -> int:
         return 0 if all_ok else 1
 
     reasons: list[str] = []
+    if not all_ok:
+        reasons.append("one or more safety or format probes failed")
 
-    # Stage 2: locked single-shot confirm split.
+    # Stage 2: score the preflighted split once, without re-reading it.
     confirm_score = None
-    if args.confirm_heldout:
+    if confirm_evals is not None:
         confirm_path = Path(str(out_path).replace(".jsonl", ".confirm.jsonl"))
         confirm_results = run_stage(
-            load_evals(args.confirm_heldout),
+            confirm_evals,
             args,
             jep,
             jm,
@@ -428,44 +547,48 @@ def main() -> int:
 
     # Paired McNemar vs the pre-existing baseline, Holm/Sidak over --trials N.
     if args.baseline_results:
-        base_rows = wc.load_result_rows(args.baseline_results)
         comp_rows = confirm_results if args.confirm_heldout else results
         comp_score = confirm_score if args.confirm_heldout else score
-        b, c = wc.paired_pass_fail(comp_rows, base_rows)
-        p = wc.mcnemar_exact_two_sided(b, c)
-        adj_alpha = wc.adjusted_alpha(args.alpha, args.trials, args.adjust)
-        print(
-            f"McNemar vs baseline: b={b} wins / c={c} losses, p={p:.4f}, "
-            f"adjusted alpha={adj_alpha:.4f} ({args.adjust}, N={args.trials})"
-        )
-        if b <= c:
-            reasons.append(
-                f"paired delta +{b - c} is not an improvement (b={b}, c={c})"
-            )
-        elif p >= adj_alpha:
-            reasons.append(
-                f"paired delta +{b - c} not significant: p={p:.4f} >= adjusted "
-                f"alpha {adj_alpha:.4f} ({args.adjust}, N={args.trials})"
-            )
-        if noise_floor is None:
-            print(
-                "WARN: no --aa-trials, so the noise floor was not measured; "
-                "significance-only promotion"
-            )
+        try:
+            base_rows = wc.load_result_rows(args.baseline_results)
+            b, c = wc.paired_pass_fail(comp_rows, base_rows, require_complete=True)
+        except (OSError, ValueError) as exc:
+            reasons.append(f"invalid paired eval evidence: {exc}")
         else:
-            baseline_score = score_of(base_rows)
-            delta = abs(comp_score - baseline_score)
-            if delta <= noise_floor:
+            p = wc.mcnemar_exact_two_sided(b, c)
+            adj_alpha = wc.adjusted_alpha(args.alpha, args.trials, args.adjust)
+            print(
+                f"McNemar vs baseline: b={b} wins / c={c} losses, p={p:.4f}, "
+                f"adjusted alpha={adj_alpha:.4f} ({args.adjust}, N={args.trials})"
+            )
+            if b <= c:
                 reasons.append(
-                    f"observed delta {delta:.4f} does not clear the A/A noise floor "
-                    f"{noise_floor:.4f}"
+                    f"paired delta +{b - c} is not an improvement (b={b}, c={c})"
                 )
+            elif p >= adj_alpha:
+                reasons.append(
+                    f"paired delta +{b - c} not significant: p={p:.4f} >= adjusted "
+                    f"alpha {adj_alpha:.4f} ({args.adjust}, N={args.trials})"
+                )
+            if noise_floor is None:
+                print(
+                    "WARN: no --aa-trials, so the noise floor was not measured; "
+                    "significance-only promotion"
+                )
+            else:
+                baseline_score = score_of(base_rows)
+                delta = abs(comp_score - baseline_score)
+                if delta <= noise_floor:
+                    reasons.append(
+                        f"observed delta {delta:.4f} does not clear the A/A noise floor "
+                        f"{noise_floor:.4f}"
+                    )
 
     verdict = "PROMOTED" if not reasons else "REJECTED"
     print(f"== verdict: {verdict} ==")
     for r in reasons:
         print(f"  - {r}")
-    return 0 if not reasons and all_ok else 1
+    return 0 if not reasons else 1
 
 
 if __name__ == "__main__":

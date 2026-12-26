@@ -419,10 +419,22 @@ def group_relative_advantages(
     values = [float(reward) for reward in rewards]
     if not values:
         raise GatedErlError("rewards must not be empty")
-    mean = sum(values) / len(values)
-    var = sum((v - mean) ** 2 for v in values) / len(values)
-    scale = math.sqrt(var)
-    return tuple((v - mean) / (scale + eps) for v in values)
+    if not all(math.isfinite(value) for value in values):
+        raise GatedErlError(f"rewards must be finite, got {values}")
+    # A NaN eps gives NaN advantages, a negative one flips their sign, and 0 divides a tie by 0.
+    if not 0 < eps < math.inf:
+        raise GatedErlError(f"eps must be finite and positive, got {eps}")
+    try:
+        mean = sum(values) / len(values)
+        scale = math.sqrt(sum((v - mean) ** 2 for v in values) / len(values))
+        advantages = tuple((v - mean) / (scale + eps) for v in values)
+    except OverflowError:
+        scale, advantages = math.inf, ()
+    # Finite rewards near the float limit overflow the sum or the square. An infinite
+    # scale turns every advantage into 0: finite, but the group trains nothing.
+    if not all(map(math.isfinite, (scale, *advantages))):
+        raise GatedErlError("rewards are too large to normalize")
+    return advantages
 
 
 def masked_grpo_loss(
@@ -441,7 +453,12 @@ def masked_grpo_loss(
     tokens (mask 0, including the [repair_hint]) stay in the forward pass but
     never contribute. ``advantages`` is a scalar or ``[B]`` (group-relative
     advantage per sequence). Returns the NLL mean over active tokens, weighted
-    by the advantage when given.
+    by the advantage when given, and 0 when no token is active.
+
+    The trained rows are upcast to float32 first. In bfloat16 a probability
+    above about 0.998 rounds to 1 and its gradient to 0, and in float16 the
+    token count overflows past 65,504. Raises on a non-finite advantage, and
+    on a trained token whose NLL is not finite.
     """
     if logits.dim() == 2:
         logits_b = logits.unsqueeze(0)
@@ -465,26 +482,23 @@ def masked_grpo_loss(
             raise GatedErlError("loss_mask must match labels")
     if bool(((mask_b != 0) & (mask_b != 1)).any()):
         raise GatedErlError("loss_mask must contain only 0 and 1")
-    nll = F.cross_entropy(
-        logits_b.reshape(-1, logits_b.size(-1)),
-        labels_b.reshape(-1),
-        ignore_index=ignore_index,
-        reduction="none",
-    ).reshape(labels_b.shape)
     active = (mask_b == 1) & (labels_b != ignore_index)
-    weighted = torch.where(active, nll, torch.zeros_like(nll))
+    dtype = torch.promote_types(logits_b.dtype, torch.float32)
+    nll = F.cross_entropy(logits_b[active].to(dtype), labels_b[active], reduction="none")
+    if not bool(torch.isfinite(nll).all()):
+        raise GatedErlError("a trained token has a non-finite NLL: check its logits and label")
     if advantages is not None:
-        adv = torch.as_tensor(advantages, dtype=logits_b.dtype, device=logits_b.device)
-        if adv.dim() == 0:
-            weighted = weighted * adv
-        elif adv.shape == (logits_b.size(0),):
-            weighted = weighted * adv.unsqueeze(1)
-        else:
+        adv = torch.as_tensor(advantages, dtype=dtype, device=logits_b.device)
+        if adv.dim() != 0 and adv.shape != (logits_b.size(0),):
             raise GatedErlError("advantages must be a scalar or a [B] tensor")
-    active_count = active.sum()
-    if int(active_count) == 0:
-        return logits_b.sum() * 0.0
-    return weighted.sum() / active_count.to(weighted.dtype)
+        if not bool(torch.isfinite(adv).all()):
+            raise GatedErlError("advantages must be finite")
+        nll = nll * adv.reshape(-1, 1).expand(labels_b.shape)[active]
+    loss = nll.sum() / max(1, nll.numel())
+    # Finite advantages near the float32 limit overflow the product or the sum.
+    if not bool(torch.isfinite(loss)):
+        raise GatedErlError("the loss is not finite: the advantages are too large")
+    return loss
 
 
 # ------------------------------------------------------------- sparse STIRs

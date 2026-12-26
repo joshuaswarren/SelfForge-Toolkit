@@ -526,7 +526,10 @@ def _merge_ties_tensor(
     # is dropped (no consensus), never silently inherited from one side.
     mass = torch.zeros_like(trimmed[0])
     for tr, w in zip(trimmed, ws):
-        mass.add_(tr, alpha=w)
+        # Two-rounding form (mul then add), NOT add_(alpha=) — FMA single-rounds
+        # and breaks exact tie detection that TIES sign election depends on
+        # (bit-exactness against the un-fused reference, issue: soup bench).
+        mass = mass + tr * w
     elected_pos = mass > 0
     elected_neg = mass < 0
     tie = mass == 0

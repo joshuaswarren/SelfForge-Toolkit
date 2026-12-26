@@ -309,6 +309,20 @@ def test_main_dpo_trains_and_writes_report(harness, tmp_path):
     assert [c[1] for c in loads] == ["fake/base", "fake/base"]
 
 
+def test_main_dpo_scores_each_frozen_reference_pair_once(harness, monkeypatch, tmp_path):
+    forward = TinyLM.forward
+    calls = {True: [], False: []}
+
+    def record_forward(self, input_ids):
+        calls[self.training].append(tuple(input_ids[0].tolist()))
+        return forward(self, input_ids)
+
+    monkeypatch.setattr(TinyLM, "forward", record_forward)
+    assert _run(tmp_path, "--objective", "dpo", "--epochs", "3") == 0
+    assert len(calls[True]) == 12
+    assert calls[False] == calls[True][:4]
+
+
 def test_main_simpo_skips_the_reference_and_normalizes(harness, tmp_path):
     assert _run(tmp_path, "--objective", "simpo", "--lora", "0") == 0
     report = json.loads(

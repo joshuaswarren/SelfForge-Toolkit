@@ -30,7 +30,7 @@ Legs, each recorded in a ``sf-rewrite-harness/1`` receipt:
   adapter    — measured FP16 byte size of the rank-1 adapter factors
                (direction u + fused row u^T W) at the synthetic shape and at
                the protocol's maximum direction width; must stay < 100 KiB
-  throughput — paired probe cases/second through score_cases, per arm
+  throughput — paired probe cases/second through collect_cases scoring, per arm
   parity     — synthetic-vs-quantized agreement: same gate pass set, same
                session verdict, fused weights inside the quantization bound
 
@@ -242,8 +242,10 @@ def run_arm(quant: bool, *, width: int, iters: int, findings: list) -> dict:
 
         probe_cases = make_cases("probe", 8)
         wall = time.perf_counter()
-        hits, _cuts = sf.score_cases(target, edit.after, probe_cases, domain="probe", seed=0,
-                                     tokens=64, check=lambda: None)
+        attempts = sf.collect_cases(target, edit.after, probe_cases, domain="probe",
+                                    seed=0, tokens=64, check=lambda: None)
+        hits = tuple(attempts[case.id].answer == case.answer for case in probe_cases)
+        cuts = tuple(attempts[case.id].cut for case in probe_cases)
         probe_s = time.perf_counter() - wall
         footprint = adapter_bytes(edit, base)
         if footprint["total_bytes"] >= ADAPTER_BUDGET_BYTES:

@@ -222,29 +222,42 @@ def _check_span(file: Path, name: str, dtype: str, shape, nbytes: int) -> None:
             f"{list(shape)} needs {math.prod(shape) * width}")
 
 
+_NPZ_HANDLES: dict[str, zipfile.ZipFile] = {}
+
+
+def _npz_for(file: Path) -> zipfile.ZipFile:
+    """One open ZipFile per archive: ZipFile() re-parses the whole central
+    directory, so per-member / per-tensor opens are O(members^2) without it."""
+    zf = _NPZ_HANDLES.get(str(file))
+    if zf is None:
+        zf = zipfile.ZipFile(file)
+        _NPZ_HANDLES[str(file)] = zf
+    return zf
+
+
 def _iter_tensor_bytes(tensor: TensorRef, chunk_size: int = 1 << 20):
     """Yield the tensor's little-endian bytes in chunks, never reading it all at once."""
     if tensor.format == "npz":
-        with zipfile.ZipFile(tensor.file) as zf:
-            with zf.open(tensor.zip_member) as fh:
-                skip = tensor.zip_data_offset
-                while skip > 0:
-                    chunk = fh.read(min(skip, chunk_size))
-                    if not chunk:
-                        raise CheckpointError(f"{tensor.file}: truncated npy header")
-                    skip -= len(chunk)
-                remaining = tensor.nbytes
-                while remaining > 0:
-                    want = min(remaining, chunk_size)
-                    chunk = fh.read(want)
-                    if len(chunk) != want:
-                        raise CheckpointError(f"{tensor.file}: truncated tensor {tensor.name}")
-                    remaining -= want
-                    if tensor.swap_width:
-                        items = array.array(_SWAP_CODES[tensor.swap_width], chunk)
-                        items.byteswap()
-                        chunk = items.tobytes()
-                    yield chunk
+        zf = _npz_for(tensor.file)
+        with zf.open(tensor.zip_member) as fh:
+            skip = tensor.zip_data_offset
+            while skip > 0:
+                chunk = fh.read(min(skip, chunk_size))
+                if not chunk:
+                    raise CheckpointError(f"{tensor.file}: truncated npy header")
+                skip -= len(chunk)
+            remaining = tensor.nbytes
+            while remaining > 0:
+                want = min(remaining, chunk_size)
+                chunk = fh.read(want)
+                if len(chunk) != want:
+                    raise CheckpointError(f"{tensor.file}: truncated tensor {tensor.name}")
+                remaining -= want
+                if tensor.swap_width:
+                    items = array.array(_SWAP_CODES[tensor.swap_width], chunk)
+                    items.byteswap()
+                    chunk = items.tobytes()
+                yield chunk
         return
     with open(tensor.file, "rb") as fh:
         fh.seek(tensor.data_offset)
@@ -364,27 +377,42 @@ def _scan_safetensors(files: list[Path]) -> tuple[list[TensorRef], int]:
     return tensors, total
 
 
-def _npy_header_info(file: Path, info: zipfile.ZipInfo
+def _npy_header_info(file: Path, zf: zipfile.ZipFile, info: zipfile.ZipInfo
                      ) -> tuple[str, tuple[int, ...], int, int, int]:
     """Return (dtype, shape, data_offset_in_member, nbytes, swap_width) for a .npy member."""
-    with zipfile.ZipFile(file) as zf:
-        with zf.open(info) as fh:
-            magic = fh.read(6)
-            if magic != b"\x93NUMPY":
-                raise CheckpointError(f"{file}:{info.filename}: not a .npy member")
-            version = fh.read(2)
-            if len(version) != 2:
-                raise CheckpointError(f"{file}:{info.filename}: truncated npy header")
-            major = version[0]
-            if major == 1:
-                hlen, = struct.unpack("<H", fh.read(2))
-                prefix = 10
-            elif major in (2, 3):
-                hlen, = struct.unpack("<I", fh.read(4))
-                prefix = 12
-            else:
-                raise CheckpointError(f"{file}:{info.filename}: unsupported npy version {major}")
-            header_raw = fh.read(hlen)
+    # Read the local file header straight off the archive: zf.open() builds a
+    # decompressor stream per member just to fetch a ~100-byte npy header.
+    fp = zf.fp
+    local = b""
+    if info.compress_type == zipfile.ZIP_STORED:
+        fp.seek(info.header_offset)
+        local = fp.read(30)
+    if len(local) == 30 and local[:4] == b"PK\x03\x04":
+        name_len, extra_len = struct.unpack_from("<HH", local, 26)
+        fp.seek(info.header_offset + 30 + name_len + extra_len)
+        fh = fp
+    else:
+        fh = zf.open(info)  # compressed or exotic layout: the decompressor path still works
+    try:
+        magic = fh.read(6)
+        if magic != b"\x93NUMPY":
+            raise CheckpointError(f"{file}:{info.filename}: not a .npy member")
+        version = fh.read(2)
+        if len(version) != 2:
+            raise CheckpointError(f"{file}:{info.filename}: truncated npy header")
+        major = version[0]
+        if major == 1:
+            hlen, = struct.unpack("<H", fh.read(2))
+            prefix = 10
+        elif major in (2, 3):
+            hlen, = struct.unpack("<I", fh.read(4))
+            prefix = 12
+        else:
+            raise CheckpointError(f"{file}:{info.filename}: unsupported npy version {major}")
+        header_raw = fh.read(hlen)
+    finally:
+        if fh is not fp:
+            fh.close()
     try:
         header = ast.literal_eval(header_raw.decode("latin1"))
     except (SyntaxError, ValueError) as exc:
@@ -418,7 +446,7 @@ def _scan_npz(files: list[Path]) -> tuple[list[TensorRef], int]:
                 if not info.filename.endswith(".npy"):
                     continue
                 name = info.filename[:-4].replace("/", ".")
-                dtype, shape, data_offset, nbytes, swap_width = _npy_header_info(file, info)
+                dtype, shape, data_offset, nbytes, swap_width = _npy_header_info(file, zf, info)
                 total += 1
                 variant = classify_router_bias(name)
                 if variant is None:

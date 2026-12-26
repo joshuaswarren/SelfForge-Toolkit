@@ -79,6 +79,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import path_credit  # noqa: E402
 from catalyst_cache import CatalystCache  # noqa: E402
 from catalyst_merge import REFUSE, Refused, simulate_dir  # noqa: E402
+from lora_target_scope import LORA_MODES, peft_targets  # noqa: E402
 
 SCHEMA = "selfforge-gen81-trainer/1"
 LAMBDAS = (0.25, 0.5, 0.75, 1.0)
@@ -656,6 +657,7 @@ def _device_of(model) -> torch.device:
 
 def _shared_flags(args) -> dict:
     return {"rank": args.rank, "alpha": args.alpha, "target_modules": args.target_modules,
+            "lora_mode": args.lora_mode,
             "batch": args.batch, "lr": args.lr, "warmup": args.warmup, "schedule": args.schedule,
             "weight_decay": args.weight_decay, "clip": args.clip, "seed": args.seed,
             "seq_len": args.seq_len, "gen8_optimizer": args.gen8_optimizer,
@@ -671,8 +673,11 @@ def _run_stage(model, rows, args, tokenizer_source: Path, epochs: float,
     grouped = [{k: row[k] for k in ("id", "group", "parents", "outcome", "score") if k in row}
                for row in rows if row.get("group") is not None]
     tables = path_credit.compile_path_credit(grouped) if grouped else {}
+    targets = args.target_modules
+    if targets is None:
+        targets = peft_targets(model, args.lora_mode, DEFAULT_TARGETS)
     adapter = attach_lora(model, rank=args.rank, alpha=args.alpha,
-                          target_modules=args.target_modules, seed=args.seed, fused=args.fused_lora,
+                          target_modules=targets, seed=args.seed, fused=args.fused_lora,
                           recompute_rank=args.lora_recompute_rank)
     train_loss, score = make_loss_fns(_device_of(model))
     windows = expand_windows(plan_windows(examples, args.batch), epochs, cap)
@@ -799,7 +804,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     common.add_argument("--post", required=True, help="the post-trained checkpoint directory")
     common.add_argument("--rank", type=int, default=64)
     common.add_argument("--alpha", type=float, default=128.0)
-    common.add_argument("--target-modules", default=DEFAULT_TARGETS)
+    common.add_argument("--lora-mode", choices=LORA_MODES, default="auto",
+                        help="auto scopes hybrid models to full attention; all uses the legacy scope")
+    common.add_argument("--target-modules", help="explicit target regex, overrides --lora-mode")
     common.add_argument("--batch", type=int, default=8, help="examples per optimizer window")
     common.add_argument("--lr", type=float, default=None, help="default 2e-4 catalyst / 1e-4 task")
     common.add_argument("--warmup", type=int, default=None)

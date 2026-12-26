@@ -1,5 +1,36 @@
 # Verifiable RLVR toolkit — T1-06 (Reasoning Compression & Verifiable RLVR)
 
+## Multi-turn online RLVR
+
+`train_qlora.py --online-rlvr` switches the trainer from supervised training
+to online reinforcement learning. Supply one task per JSONL line:
+
+```json
+{"prompt":"What is 6 multiplied by 7? Reply with just the number.","answer":"42"}
+```
+
+```bash
+python3 scripts/train_qlora.py --online-rlvr \
+    --model /path/to/base --corpus tasks.jsonl --out runs/online-rlvr
+```
+
+By default each step samples four independent trajectories from the current
+policy. Each trajectory gets up to three attempts; a miss receives fixed
+retry feedback without the expected answer. A stripped exact match ends
+the trajectory and earns reward 1. The group-relative update scores only
+assistant-generated tokens, not the original prompt or retry instructions.
+Groups with identical rewards provide no learning signal and are skipped.
+The output includes `adapter/` and `rlvr_receipt.json`, which records
+rollout outcomes and optimizer steps. This mode uses the same default
+hybrid full-attention LoRA policy as supervised training.
+
+Use `--rlvr-steps`, `--rlvr-group-size`, `--rlvr-turns`,
+`--rlvr-turn-tokens`, and `--seq-len` to bound the work. This is a local
+text-only verifier: it does not execute completions, call tools, or use the
+offline program verifiers below.
+
+## Offline primitives
+
 Three clean-room, stdlib-only pieces for the Gen-8 offline-RL path:
 
 ## `scripts/prob_weighted_grpo.py` — self-damping prob-weighted GRPO

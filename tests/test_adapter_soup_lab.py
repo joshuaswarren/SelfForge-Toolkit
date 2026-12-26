@@ -389,12 +389,13 @@ def test_cli_build_grid_only_roundtrip(tmp_path):
         "--sft", str(sft_dir),
         "--rl", str(rl_dir),
         "--out-dir", str(out_dir),
+        "--grid", "default",
         "--full-attn-only",
         "--build-grid-only",
     ])
     assert rc == 0
     manifest = json.loads((out_dir / "sweep_manifest.json").read_text())
-    assert len(manifest) >= 7
+    assert len(manifest) >= 7  # legacy research sweep preserved on the explicit flag
     for entry in manifest:
         adir = Path(entry["adapter_dir"])
         assert (adir / "adapter_model.safetensors").is_file()
@@ -480,11 +481,26 @@ def test_lora_conversion_refuses_non_lora_and_orphan_tensors():
         lab.lora_to_effective_deltas(duplicate, lora_alpha=64.0)
 
 
-def test_rank_concatenation_refuses_mismatched_parent_alphas():
-    sd = _make_fake_lora_sd(1, rank=2, dim=4)
-    with pytest.raises(ValueError, match="equal parent alphas"):
-        lab.build_soup_candidate(lab.SoupSpec("concat", "concat_lora", {}), sd, sd,
-                                 lora_alpha=64.0, rl_lora_alpha=16.0)
+def test_concat_lora_mismatched_parent_alphas_merge_exactly():
+    """The RL parent's own alpha is respected exactly (never reused from SFT):
+    identical A/B tensors with alpha 64 vs alpha 16 (r=2) must soup to
+    0.5*(32*B@A) + 0.5*(8*B@A) = 0.625 of the SFT delta, under the saved
+    (r=4, alpha=128) config."""
+    g = torch.Generator().manual_seed(0)
+    A = torch.randn(2, 4, generator=g, dtype=torch.float64)
+    B = torch.randn(3, 2, generator=g, dtype=torch.float64)
+    sft = {"m.lora_A.weight": A.clone(), "m.lora_B.weight": B.clone()}
+    rl = {"m.lora_A.weight": A.clone(), "m.lora_B.weight": B.clone()}
+    out, info = lab.build_soup_candidate(
+        lab.SoupSpec("concat", "concat_lora", {"w_sft": 0.5}), sft, rl,
+        lora_alpha=64.0, rl_lora_alpha=16.0)
+    assert info["out_r"] == 4 and info["out_alpha"] == 128.0
+    d_out, _ = lab.lora_to_effective_deltas(out, lora_alpha=info["out_alpha"])
+    d_sft, _ = lab.lora_to_effective_deltas(sft, lora_alpha=64.0)
+    d_rl, _ = lab.lora_to_effective_deltas(rl, lora_alpha=16.0)
+    expected = 0.5 * d_sft["m"] + 0.5 * d_rl["m"]
+    torch.testing.assert_close(d_out["m"], expected, rtol=1e-12, atol=1e-12)
+    assert d_out["m"].norm().item() / d_sft["m"].norm().item() == pytest.approx(0.625, abs=1e-12)
 # ---------------------------------------------------------------------------
 # Audit: TIES prune ties & sign-election ties (offline synthetic fixtures)
 # ---------------------------------------------------------------------------
@@ -570,7 +586,7 @@ def test_build_grid_only_failure_is_all_or_nothing(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="boom"):
         lab.main([
             "--sft", str(sft_dir), "--rl", str(rl_dir),
-            "--out-dir", str(out_dir), "--build-grid-only",
+            "--out-dir", str(out_dir), "--grid", "default", "--build-grid-only",
         ])
     assert calls["n"] == 2  # failed on the second candidate, after writing the first
     assert out_dir.is_dir()
@@ -592,6 +608,7 @@ def test_sweep_eval_failure_is_fail_closed_incomplete_row(tmp_path):
 
     rc = lab.main([
         "--sft", str(sft_dir), "--rl", str(rl_dir), "--out-dir", str(out_dir),
+        "--grid", "default",
         "--incumbent-metrics", str(incumbent),
         "--eval-cmd", f"{sys.executable} -c 'import sys; sys.exit(3)'",
     ])
@@ -627,6 +644,7 @@ def test_sweep_with_one_evaluated_candidate_still_exits_zero(tmp_path):
 
     rc = lab.main([
         "--sft", str(sft_dir), "--rl", str(rl_dir), "--out-dir", str(out_dir),
+        "--grid", "default",
         "--incumbent-metrics", str(incumbent),
         "--eval-cmd", f"{sys.executable} {eval_stub} {{name}}",
     ])
@@ -634,3 +652,335 @@ def test_sweep_with_one_evaluated_candidate_still_exits_zero(tmp_path):
     report = json.loads((out_dir / "sweep_receipt.json").read_text())
     assert report["evaluated"] == 1
     assert report["decision"] == "PROMOTE" and report["winner"] == "uniform_80_20"
+# ---------------------------------------------------------------------------
+# Exact default grid (--grid exact): zero-SVD concat soup, PEFT-consistent save
+# ---------------------------------------------------------------------------
+
+def _save_lora_pair(tmp_path, rank=4, dim=16, alpha=8, seed_sft=1, seed_rl=2, rl_cfg=None):
+    cfg = {"r": rank, "lora_alpha": alpha, "peft_type": "LORA"}
+    sft_dir = tmp_path / "sft"
+    rl_dir = tmp_path / "rl"
+    lab.save_adapter_dir(_make_fake_lora_sd(seed_sft, rank=rank, dim=dim), sft_dir, cfg_override=cfg)
+    lab.save_adapter_dir(_make_fake_lora_sd(seed_rl, rank=rank, dim=dim), rl_dir,
+                         cfg_override=rl_cfg if rl_cfg is not None else dict(cfg))
+    return sft_dir, rl_dir
+
+
+def test_default_cli_grid_is_exact_concat(tmp_path, capsys):
+    """Running the CLI with no --grid builds exactly ONE zero-SVD concat
+    candidate whose saved PEFT config (r=2r, alpha=2a) is consistent with the
+    concatenated tensors and reproduces 0.8 dW_sft + 0.2 dW_rl on reload."""
+    from safetensors.torch import load_file
+
+    sft_dir, rl_dir = _save_lora_pair(tmp_path)
+    out_dir = tmp_path / "grid"
+    rc = lab.main([
+        "--sft", str(sft_dir), "--rl", str(rl_dir),
+        "--out-dir", str(out_dir), "--build-grid-only",
+    ])
+    assert rc == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["grid"] == "exact" and summary["built"] == 1
+    manifest = json.loads((out_dir / "sweep_manifest.json").read_text())
+    assert len(manifest) == 1
+    entry = manifest[0]
+    assert entry["name"] == "concat_80_20" and entry["method"] == "concat_lora"
+    assert entry["parent_ranks"] == [4, 4]
+    assert entry["out_r"] == 8 and entry["out_alpha"] == 16  # Gen-7 (2r, 2a) recipe
+    adir = Path(entry["adapter_dir"])
+    saved_cfg = json.loads((adir / "adapter_config.json").read_text())
+    assert saved_cfg["r"] == 8 and saved_cfg["lora_alpha"] == 16
+    saved = load_file(str(adir / "adapter_model.safetensors"))
+    assert saved["base_model.model.model.layers.3.self_attn.q_proj.lora_A.weight"].shape == (8, 16)
+    d_sft, _ = lab.lora_to_effective_deltas(_make_fake_lora_sd(1, rank=4, dim=16), lora_alpha=8.0)
+    d_rl, _ = lab.lora_to_effective_deltas(_make_fake_lora_sd(2, rank=4, dim=16), lora_alpha=8.0)
+    d_out, _ = lab.lora_to_effective_deltas(saved, lora_alpha=16.0)
+    for prefix in d_sft:
+        expected = 0.80 * d_sft[prefix] + 0.20 * d_rl[prefix]
+        torch.testing.assert_close(d_out[prefix], expected, rtol=1e-6, atol=1e-6)
+
+
+def test_exact_mode_never_invokes_svd(tmp_path, monkeypatch):
+    sft_dir, rl_dir = _save_lora_pair(tmp_path)
+    out_dir = tmp_path / "grid"
+
+    def _no_svd(*_a, **_k):
+        raise AssertionError("torch.linalg.svd must not run in exact mode")
+
+    monkeypatch.setattr(torch.linalg, "svd", _no_svd)
+    assert lab.main([
+        "--sft", str(sft_dir), "--rl", str(rl_dir),
+        "--out-dir", str(out_dir), "--build-grid-only",
+    ]) == 0
+    out, info = lab.build_soup_candidate(
+        lab.SoupSpec("concat", "concat_lora", {"w_sft": 0.8}),
+        _make_fake_lora_sd(1, rank=2, dim=6), _make_fake_lora_sd(2, rank=2, dim=6),
+        lora_alpha=4.0)
+    assert info["method"] == "concat_lora" and info["out_r"] == 4 and info["out_alpha"] == 8.0
+    # control: the patch really guards the SVD path (legacy delta-space leg)
+    with pytest.raises(AssertionError, match="must not run"):
+        lab.build_soup_candidate(
+            lab.SoupSpec("ties", "ties", {"w_sft": 0.8, "density": 1.0}),
+            _make_fake_lora_sd(1, rank=2, dim=6), _make_fake_lora_sd(2, rank=2, dim=6),
+            lora_alpha=4.0, target_rank=2)
+
+
+def _hetero_pair(rank_sft=4, alpha_sft=8.0, rank_rl=6, alpha_rl=9.0, dim=12, seed=7):
+    def mk(rank, off):
+        g = torch.Generator().manual_seed(seed + off)
+        sd = {}
+        for prefix in ("m", "n"):
+            sd[f"{prefix}.lora_A.weight"] = torch.randn(rank, dim, generator=g, dtype=torch.float64) * 0.2
+            sd[f"{prefix}.lora_B.weight"] = torch.randn(dim, rank, generator=g, dtype=torch.float64) * 0.2
+        return sd
+    return mk(rank_sft, 0), mk(rank_rl, 1)
+
+
+def test_concat_lora_heterogeneous_ranks_and_alphas_parity():
+    """Unequal parent ranks AND alphas merge exactly: the concatenated adapter
+    under (r=sum r_i, alpha=(alpha_sft/r_sft)*r_out) equals the weighted B@A
+    sum 0.7 dW_sft + 0.3 dW_rl in FP64."""
+    sft, rl = _hetero_pair()
+    out, info = lab.build_soup_candidate(
+        lab.SoupSpec("concat", "concat_lora", {"w_sft": 0.70}), sft, rl,
+        lora_alpha=8.0, rl_lora_alpha=9.0)
+    assert info["parent_ranks"] == [4, 6]
+    assert info["out_r"] == 10
+    assert info["out_alpha"] == 20.0  # SFT ratio 8/4 = 2 scaled by r_out=10
+    assert out["m.lora_A.weight"].shape == (10, 12)
+    assert out["m.lora_B.weight"].shape == (12, 10)
+    d_sft, _ = lab.lora_to_effective_deltas(sft, lora_alpha=8.0)
+    d_rl, _ = lab.lora_to_effective_deltas(rl, lora_alpha=9.0)
+    d_out, _ = lab.lora_to_effective_deltas(out, lora_alpha=info["out_alpha"])
+    for prefix in d_sft:
+        expected = 0.70 * d_sft[prefix] + 0.30 * d_rl[prefix]
+        torch.testing.assert_close(d_out[prefix], expected, rtol=1e-12, atol=1e-12)
+
+
+def test_concat_lora_scope_and_sft_retention():
+    """With a layer scope, in-scope modules soup; out-of-scope modules keep the
+    SFT tensors verbatim and still evaluate to the exact SFT delta."""
+    def mk(layer, rank, seed):
+        g = torch.Generator().manual_seed(seed)
+        return {
+            f"base.model.layers.{layer}.attn.m.lora_A.weight": torch.randn(rank, 6, generator=g, dtype=torch.float64) * 0.3,
+            f"base.model.layers.{layer}.attn.m.lora_B.weight": torch.randn(6, rank, generator=g, dtype=torch.float64) * 0.3,
+        }
+
+    sft = {**mk(3, 2, 31), **mk(7, 2, 32)}
+    rl = {**mk(3, 2, 41), **mk(7, 2, 42)}
+    out = lab.concat_lora_soup(sft, rl, w_sft=0.8, layer_indices=frozenset({3}))
+    # Layer 7 is outside the scope: the SFT delta is retained, expressed at the
+    # concatenated rank ([A_sft; 0] / [B_sft | 0]) so one global r stays valid
+    ka7 = "base.model.layers.7.attn.m.lora_A.weight"
+    kb7 = "base.model.layers.7.attn.m.lora_B.weight"
+    assert out[ka7].shape == (4, 6) and out[kb7].shape == (6, 4)
+    assert torch.equal(out[ka7][:2], sft[ka7]) and torch.equal(out[ka7][2:], torch.zeros(2, 6))
+    assert torch.equal(out[kb7][:, :2], sft[kb7]) and torch.equal(out[kb7][:, 2:], torch.zeros(6, 2))
+    # Layer 3 is souped: rank-concat layout
+    assert out["base.model.layers.3.attn.m.lora_A.weight"].shape == (4, 6)
+    d_sft, _ = lab.lora_to_effective_deltas(sft, lora_alpha=8.0)
+    d_rl, _ = lab.lora_to_effective_deltas(rl, lora_alpha=8.0)
+    d_out, _ = lab.lora_to_effective_deltas(out, lora_alpha=16.0)
+    expected3 = 0.8 * d_sft["base.model.layers.3.attn.m"] + 0.2 * d_rl["base.model.layers.3.attn.m"]
+    torch.testing.assert_close(d_out["base.model.layers.3.attn.m"], expected3, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(d_out["base.model.layers.7.attn.m"],
+                               d_sft["base.model.layers.7.attn.m"], rtol=1e-12, atol=1e-12)
+
+
+def test_concat_lora_supports_extra_rl_checkpoints():
+    """--extra-rl semantics are preserved in exact mode: each RL checkpoint is
+    weighted (1 - w_sft) / n_rl, exactly as the linear research candidate."""
+    def mk(rank, seed):
+        g = torch.Generator().manual_seed(seed)
+        return {
+            "m.lora_A.weight": torch.randn(rank, 8, generator=g, dtype=torch.float64) * 0.25,
+            "m.lora_B.weight": torch.randn(8, rank, generator=g, dtype=torch.float64) * 0.25,
+        }
+
+    sft, rl1, rl2 = mk(2, 51), mk(2, 52), mk(3, 53)
+    out, info = lab.build_soup_candidate(
+        lab.SoupSpec("concat", "concat_lora", {"w_sft": 0.8}), sft, rl1,
+        lora_alpha=8.0, rl_lora_alpha=8.0,
+        extra_rl_sds=[rl2], extra_lora_alphas=[12.0])
+    assert info["parent_ranks"] == [2, 2, 3]
+    assert info["out_r"] == 7 and info["out_alpha"] == 28.0  # SFT ratio 8/2=4 * 7
+    d = [lab.lora_to_effective_deltas(sd, lora_alpha=a)[0]
+         for sd, a in ((sft, 8.0), (rl1, 8.0), (rl2, 12.0))]
+    d_out, _ = lab.lora_to_effective_deltas(out, lora_alpha=info["out_alpha"])
+    expected = 0.8 * d[0]["m"] + 0.1 * d[1]["m"] + 0.1 * d[2]["m"]
+    torch.testing.assert_close(d_out["m"], expected, rtol=1e-12, atol=1e-12)
+
+
+def test_concat_lora_refuses_incompatible_parents():
+    good_sft, good_rl = _hetero_pair(rank_sft=2, rank_rl=2, seed=61)
+    spec = lab.SoupSpec("concat", "concat_lora", {"w_sft": 0.8})
+    # incompatible bases: mixed LoRA/dense parents
+    dense = {"model.layers.3.self_attn.v_proj.weight": torch.randn(4, 4)}
+    with pytest.raises(ValueError, match="incompatible soup parents"):
+        lab.build_soup_candidate(spec, good_sft, dense, lora_alpha=8.0)
+    with pytest.raises(ValueError, match="is not a plain-LoRA state dict"):
+        lab.build_soup_candidate(spec, good_sft, good_rl,
+                                 lora_alpha=8.0, extra_rl_sds=[dense])
+    # inconsistent parent layout: different module sets
+    rl_missing = {k: v for k, v in good_rl.items() if not k.startswith("n.")}
+    with pytest.raises(ValueError, match="incompatible parent layouts"):
+        lab.build_soup_candidate(spec, good_sft, rl_missing, lora_alpha=8.0)
+    # inconsistent base shapes: same key, different in-dim
+    rl_wrong_dim = {k: (torch.randn(2, 5, dtype=torch.float64) if k.endswith("lora_A.weight")
+                        else torch.randn(12, 2, dtype=torch.float64))
+                    for k in good_rl}
+    with pytest.raises(ValueError, match="incompatible base shapes"):
+        lab.build_soup_candidate(spec, good_sft, rl_wrong_dim, lora_alpha=8.0)
+    # dtype mismatch across parents
+    rl_f32 = {k: v.to(torch.float32) for k, v in good_rl.items()}
+    with pytest.raises(ValueError, match="dtype mismatch"):
+        lab.concat_lora_soup(good_sft, rl_f32, w_sft=0.8)
+    # auxiliary / nonlinear PEFT tensors are never silently dropped: the key
+    # sets must match first, so the aux tensor is added to BOTH parents
+    aux = torch.ones(12, dtype=torch.float64)
+    with pytest.raises(ValueError, match="non-LoRA tensors"):
+        lab.concat_lora_soup({**good_sft, "m.lora_magnitude_vector.weight": aux},
+                             {**good_rl, "m.lora_magnitude_vector.weight": aux},
+                             w_sft=0.8, parent_alphas=[8.0, 8.0])
+    orphan = torch.ones(12, 2, dtype=torch.float64)
+    with pytest.raises(ValueError, match="lora_B without matching"):
+        lab.concat_lora_soup({**good_sft, "x.lora_B.weight": orphan},
+                             {**good_rl, "x.lora_B.weight": orphan.clone()},
+                             w_sft=0.8)
+    # rank/alpha patterns not implemented: mixed per-module ranks in one adapter
+    mixed_rank = {**good_sft,
+                  "n.lora_A.weight": torch.randn(5, 12, dtype=torch.float64),
+                  "n.lora_B.weight": torch.randn(12, 5, dtype=torch.float64)}
+    with pytest.raises(ValueError, match="mixed per-module LoRA ranks"):
+        lab.concat_lora_soup(mixed_rank, good_rl, w_sft=0.8)
+    with pytest.raises(ValueError, match="mixed per-module LoRA ranks"):
+        lab.lora_parent_rank(mixed_rank)
+
+
+def test_validate_plain_lora_config_refuses_unsupported_peft_variants():
+    lab.validate_plain_lora_config({"r": 4, "lora_alpha": 8, "peft_type": "LORA"})
+    lab.validate_plain_lora_config({})  # minimal config still accepted
+    bad = [
+        ({"peft_type": "IA3"}, "is not plain LoRA"),
+        ({"peft_type": "LORA", "use_rslora": True}, "use_rslora"),
+        ({"peft_type": "LORA", "use_dora": True}, "use_dora"),
+        ({"peft_type": "LORA", "rank_pattern": {"q_proj": 2}}, "rank_pattern"),
+        ({"peft_type": "LORA", "alpha_pattern": {"q_proj": 16}}, "alpha_pattern"),
+        ({"peft_type": "LORA", "layer_replication": [[0, 1]]}, "layer_replication"),
+    ]
+    for cfg, match in bad:
+        with pytest.raises(ValueError, match=match):
+            lab.validate_plain_lora_config(cfg, source="rl")
+
+
+def test_cli_refuses_lora_configs_it_does_not_implement(tmp_path, capsys):
+    sft_dir, rl_dir = _save_lora_pair(tmp_path)
+    out_dir = tmp_path / "grid"
+    # RL trained with rsLoRA scaling: refuse, never silently misinterpret
+    rslora_dir = tmp_path / "rl_rslora"
+    lab.save_adapter_dir(_make_fake_lora_sd(2, rank=4, dim=16), rslora_dir,
+                         cfg_override={"r": 4, "lora_alpha": 8, "peft_type": "LORA",
+                                       "use_rslora": True})
+    with pytest.raises(SystemExit) as err:
+        lab.main(["--sft", str(sft_dir), "--rl", str(rslora_dir),
+                  "--out-dir", str(out_dir), "--build-grid-only"])
+    assert err.value.code == 2
+    assert "use_rslora" in capsys.readouterr().err
+    assert list(out_dir.iterdir()) == [] if out_dir.exists() else True
+    # config r inconsistent with the saved tensors: refuse the layout
+    out_dir2 = tmp_path / "grid2"
+    bad_rank_dir = tmp_path / "rl_bad_rank"
+    lab.save_adapter_dir(_make_fake_lora_sd(2, rank=4, dim=16), bad_rank_dir,
+                         cfg_override={"r": 8, "lora_alpha": 8, "peft_type": "LORA"})
+    with pytest.raises(SystemExit) as err2:
+        lab.main(["--sft", str(sft_dir), "--rl", str(bad_rank_dir),
+                  "--out-dir", str(out_dir2), "--build-grid-only"])
+    assert err2.value.code == 2
+    assert "does not match adapter tensor rank" in capsys.readouterr().err
+
+
+def test_legacy_research_grids_preserved_on_explicit_flag(tmp_path):
+    sft_dir, rl_dir = _save_lora_pair(tmp_path)
+    for grid, count, first in (("default", 9, "uniform_80_20"),
+                               ("ties-micro", 24, "ties_85_15_d20")):
+        out_dir = tmp_path / f"grid_{grid}"
+        rc = lab.main([
+            "--sft", str(sft_dir), "--rl", str(rl_dir),
+            "--out-dir", str(out_dir), "--grid", grid, "--build-grid-only",
+        ])
+        assert rc == 0
+        manifest = json.loads((out_dir / "sweep_manifest.json").read_text())
+        assert len(manifest) == count
+        assert manifest[0]["name"] == first
+        # legacy candidates keep the parents' rank/alpha in the saved config
+        cfg = json.loads(
+            (Path(manifest[0]["adapter_dir"]) / "adapter_config.json").read_text())
+        assert cfg["r"] == 4 and cfg["lora_alpha"] == 8
+
+
+def test_exact_grid_dense_parents_build_exact_linear_candidate(tmp_path):
+    sft_dir = tmp_path / "sft"
+    rl_dir = tmp_path / "rl"
+    sft_sd = _make_fake_moe_sd(70, scale=0.05)
+    rl_sd = _make_fake_moe_sd(71, scale=0.05)
+    lab.save_adapter_dir(sft_sd, sft_dir, cfg_override={"r": 4, "lora_alpha": 8})
+    lab.save_adapter_dir(rl_sd, rl_dir, cfg_override={"r": 4, "lora_alpha": 8})
+    out_dir = tmp_path / "grid"
+    rc = lab.main([
+        "--sft", str(sft_dir), "--rl", str(rl_dir),
+        "--out-dir", str(out_dir), "--build-grid-only",
+    ])
+    assert rc == 0
+    manifest = json.loads((out_dir / "sweep_manifest.json").read_text())
+    assert len(manifest) == 1
+    assert manifest[0]["name"] == "linear_80_20" and manifest[0]["method"] == "linear"
+    from safetensors.torch import load_file
+    saved = load_file(str(Path(manifest[0]["adapter_dir"]) / "adapter_model.safetensors"))
+    for k in sft_sd:
+        if sft_sd[k].is_floating_point():
+            expected = 0.8 * sft_sd[k] + 0.2 * rl_sd[k]
+            torch.testing.assert_close(saved[k], expected.to(saved[k].dtype), rtol=1e-5, atol=1e-6)
+        else:
+            assert torch.equal(saved[k], sft_sd[k])
+
+
+def test_exact_sweep_promotes_with_concat_config(tmp_path):
+    """Full default sweep (with eval): the promoted winner is saved with the
+    concatenated (r, lora_alpha), not the parents'."""
+    sft_dir, rl_dir = _save_lora_pair(tmp_path)
+    out_dir = tmp_path / "sweep"
+    incumbent = tmp_path / "incumbent.json"
+    incumbent.write_text(json.dumps(
+        {"optbench_v4": 47.0, "python_bpb": 0.337, "coding_canary": 49.0}))
+    eval_stub = tmp_path / "eval_stub.py"
+    eval_stub.write_text(
+        "import json, sys\n"
+        "print(json.dumps({'optbench_v4': 52.0, 'python_bpb': 0.30, 'coding_canary': 51.0}))\n")
+    rc = lab.main([
+        "--sft", str(sft_dir), "--rl", str(rl_dir), "--out-dir", str(out_dir),
+        "--incumbent-metrics", str(incumbent),
+        "--eval-cmd", f"{sys.executable} {eval_stub}",
+    ])
+    assert rc == 0
+    report = json.loads((out_dir / "sweep_receipt.json").read_text())
+    assert report["decision"] == "PROMOTE" and report["winner"] == "concat_80_20"
+    winner_cfg = json.loads((out_dir / "promoted_winner" / "adapter_config.json").read_text())
+    assert winner_cfg["r"] == 8 and winner_cfg["lora_alpha"] == 16
+
+
+def test_exact_soup_grid_shape_and_defaults():
+    grid = lab.exact_soup_grid()
+    assert len(grid) == 1
+    assert grid[0].name == "concat_80_20"
+    assert grid[0].method == "concat_lora"
+    assert grid[0].params["w_sft"] == 0.80 and grid[0].params["layer_indices"] is None
+    scoped = lab.exact_soup_grid(full_attn_only=True)
+    assert scoped[0].params["layer_indices"] == sorted(lab.QWEN4_FULL_ATTN_LAYERS)
+    dense = lab.exact_soup_grid(lora=False)
+    assert dense[0].name == "linear_80_20" and dense[0].method == "linear"
+    with pytest.raises(ValueError, match="w_sft must be in"):
+        lab.exact_soup_grid(w_sft=True)
+    assert lab.concat_lora_output_config([4, 6], [8.0, 9.0]) == (10, 20.0)
+    with pytest.raises(ValueError, match="parent alphas"):
+        lab.concat_lora_output_config([4, 4], [8.0, 0.0])

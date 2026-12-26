@@ -32,21 +32,32 @@ state dicts and PEFT LoRA adapters:
    applying any merge algorithm above, and re-factorizing via truncated SVD
    back to a drop-in PEFT ``(lora_A, lora_B)`` adapter (or exact rank-concat
    linear soup matching Gen-7's ``r=64, alpha=128`` recipe bit-for-bit).
-8. **Zero-Cost Adapter Soup Evaluator CLI**: Sweeps Uniform, Curvature-DWM,
-   TIES, DARE-TIES, Breadcrumbs, SLERP, and Layer-Typed soups over held-out
-   SFT + RL adapters and promotes ONLY if strictly beating the prior flagship
-   incumbent with zero regressions on any guard metric.
+8. **Zero-Cost Adapter Soup Evaluator CLI**: The default ``--grid exact``
+   materializes the single zero-loss rank-concat candidate; the research
+   sweeps (``--grid default``: Uniform, Curvature-DWM, TIES, DARE-TIES,
+   Breadcrumbs, SLERP, Layer-Typed, SWUDI; ``--grid ties-micro``) remain
+   available explicitly, evaluating over held-out SFT + RL adapters and
+   promoting ONLY if strictly beating the prior flagship incumbent with zero
+   regressions on any guard metric.
 
 Usage:
-    # Materialize a zero-training-cost candidate grid on CPU from SFT + RL adapters
+    # Default (--grid exact): ONE zero-loss exact rank-concat soup candidate on
+    # CPU from SFT + RL adapters (plain LoRA; no SVD, no rank truncation). With
+    # equal-rank/equal-alpha parents it matches the Gen-7 ``r=64, alpha=128``
+    # recipe bit-for-bit; heterogeneous parent ranks/alphas are merged exactly
+    # by scaling each concatenated B block to its own alpha/r ratio, and the
+    # saved PEFT config records the matching ``r`` / ``lora_alpha``.
     python3 scripts/adapter_soup_lab.py \
         --sft /path/to/sft_adapter --rl /path/to/rl_adapter \
         --out-dir /tmp/gen7-soup-grid --build-grid-only
 
+    # Legacy research sweeps remain available explicitly:
+    #   --grid default     the original 9-candidate research sweep (SVD re-factorization)
+    #   --grid ties-micro  the 24-candidate TIES/Breadcrumbs-TIES micro-sweep
     # Evaluate every candidate via a live GPU eval command and enforce zero-regression gate
     python3 scripts/adapter_soup_lab.py \
         --sft /path/to/sft_adapter --rl /path/to/rl_adapter \
-        --out-dir /tmp/gen7-soup-sweep \
+        --out-dir /tmp/gen7-soup-sweep --grid default \
         --incumbent-metrics incumbent.json --sft-metrics sft.json \
         --eval-cmd "python3 eval_adapter.py --adapter {adapter_dir}"
 """
@@ -224,6 +235,56 @@ def is_lora_state_dict(sd: StateDict) -> bool:
     return has_a and has_b
 
 
+def validate_plain_lora_config(cfg: Mapping[str, Any], *, source: str = "adapter") -> None:
+    """Refuse PEFT configs whose scaling/layout the plain-LoRA soup does not implement.
+
+    The exact concat soup and the delta-space merges assume PEFT's plain LoRA
+    convention ``Delta W = (lora_alpha / r) * B @ A`` with ONE global rank and
+    alpha per adapter. Configs that change that contract would make a souped
+    adapter mean something different once reloaded by PEFT, so they fail closed:
+
+    * ``peft_type`` other than ``LORA`` (e.g. IA3 rescaling vectors) — the
+      ``lora_A``/``lora_B`` tensors would not be B@A factors at all.
+    * ``use_rslora`` — scaling becomes ``alpha / sqrt(r)`` instead of ``alpha / r``.
+    * ``use_dora`` — adds a magnitude vector that plain B@A souping ignores.
+    * non-empty ``rank_pattern`` / ``alpha_pattern`` — per-module rank/alpha
+      overrides; a single saved ``r`` / ``lora_alpha`` could not reproduce the merge.
+    * non-empty ``layer_replication`` — replicated modules share reshaped
+      weights that this lab does not model.
+    """
+    peft_type = cfg.get("peft_type")
+    if peft_type is not None and str(peft_type).upper() != "LORA":
+        raise ValueError(
+            f"{source}: peft_type {peft_type!r} is not plain LoRA; refusing to soup")
+    if bool(cfg.get("use_rslora", False)):
+        raise ValueError(
+            f"{source}: use_rslora=true scales by alpha/sqrt(r), which the "
+            f"plain-LoRA soup (alpha/r) does not implement")
+    if bool(cfg.get("use_dora", False)):
+        raise ValueError(
+            f"{source}: use_dora=true adds magnitude vectors that plain-LoRA "
+            f"B@A souping does not implement")
+    for pattern in ("rank_pattern", "alpha_pattern", "layer_replication"):
+        if cfg.get(pattern):
+            raise ValueError(
+                f"{source}: non-empty {pattern} is a per-module rank/alpha/layout "
+                f"pattern the plain-LoRA soup does not implement")
+
+
+def lora_parent_rank(sd: StateDict) -> int:
+    """The single LoRA rank of an adapter, read from its tensors.
+
+    Raises when the adapter mixes per-module ranks (PEFT ``rank_pattern``):
+    rank-concat and the saved single-``r`` config could not stay consistent.
+    """
+    ranks = {int(sd[ka].shape[0]) for _, ka, _ in _lora_pairs(sd)}
+    if len(ranks) != 1:
+        raise ValueError(
+            f"mixed per-module LoRA ranks {sorted(ranks)} (rank_pattern) are "
+            f"not supported: a single saved r could not match the tensors")
+    return ranks.pop()
+
+
 def _lora_pairs(sd: StateDict) -> list[tuple[str, str, str]]:
     """Return sorted list of ``(module_prefix, key_A, key_B)`` tuples."""
     pairs: list[tuple[str, str, str]] = []
@@ -340,34 +401,155 @@ def effective_deltas_to_lora(
     return out, err_pct
 
 
+def _validate_concat_lora_parents(parent_sds: Sequence[StateDict]) -> None:
+    """Refuse parent adapters the exact rank-concat cannot merge faithfully.
+
+    Rejects: different target-module sets (incompatible bases / layouts),
+    inconsistent A/B shapes or dtypes across parents, orphan or auxiliary
+    (non-LoRA) tensors, and non-floating tensors. Parent RANKS may differ —
+    unequal parent ranks are supported and concatenated.
+    """
+    if len(parent_sds) < 2:
+        raise ValueError("concat soup needs at least two parent adapters")
+    base_keys = set(parent_sds[0].keys())
+    for idx, sd in enumerate(parent_sds[1:], start=1):
+        keys_i = set(sd.keys())
+        if keys_i != base_keys:
+            missing = sorted(base_keys - keys_i)[:5]
+            extra = sorted(keys_i - base_keys)[:5]
+            raise ValueError(
+                f"incompatible parent layouts: adapter #{idx} target modules "
+                f"differ from adapter #0 (missing={missing}, extra={extra})")
+    for sd in parent_sds:
+        lora_parent_rank(sd)
+    for prefix, ka, kb in _lora_pairs(parent_sds[0]):
+        a0, b0 = parent_sds[0][ka], parent_sds[0][kb]
+        if not (a0.is_floating_point() and b0.is_floating_point()):
+            raise ValueError(f"{prefix}: LoRA A/B tensors must be floating point")
+        for idx, sd in enumerate(parent_sds[1:], start=1):
+            ai, bi = sd[ka], sd[kb]
+            if ai.shape[1] != a0.shape[1] or bi.shape[0] != b0.shape[0]:
+                raise ValueError(
+                    f"{prefix}: incompatible base shapes across parents: "
+                    f"A{tuple(a0.shape)} vs A{tuple(ai.shape)}, "
+                    f"B{tuple(b0.shape)} vs B{tuple(bi.shape)} (adapter #{idx})")
+            if ai.shape[0] != bi.shape[1]:
+                raise ValueError(
+                    f"{prefix}: adapter #{idx} rank mismatch A={tuple(ai.shape)} "
+                    f"vs B={tuple(bi.shape)}")
+            if ai.dtype != a0.dtype or bi.dtype != b0.dtype:
+                raise ValueError(
+                    f"{prefix}: dtype mismatch across parents "
+                    f"({a0.dtype}/{b0.dtype} vs {ai.dtype}/{bi.dtype}); the exact "
+                    f"concat requires one shared dtype")
+
+
+def concat_lora_output_config(
+    parent_ranks: Sequence[int],
+    parent_alphas: Sequence[float],
+) -> tuple[int, float]:
+    """The ``(r, lora_alpha)`` a saved rank-concat adapter must carry.
+
+    The soup keeps the SFT parent's scale ratio ``s = alpha_sft / r_sft`` as the
+    output ``alpha / r`` ratio, so ``r_out = sum(r_i)`` and
+    ``alpha_out = s * r_out``. With equal-rank ``r`` equal-alpha ``a`` parents
+    that is the Gen-7 ``(2r, 2a)`` recipe. ``alpha_out`` may be fractional for
+    odd heterogeneous combinations; callers write an int when it is integral.
+    """
+    ranks = [int(r) for r in parent_ranks]
+    alphas = [float(a) for a in parent_alphas]
+    if len(ranks) != len(alphas):
+        raise ValueError("parent_ranks and parent_alphas length must match")
+    if len(ranks) < 2:
+        raise ValueError("concat output config needs at least two parents")
+    if any(isinstance(r, bool) or r <= 0 for r in ranks):
+        raise ValueError(f"parent ranks must be positive, got {parent_ranks!r}")
+    if any(isinstance(a, bool) or not math.isfinite(a) or a <= 0.0 for a in alphas):
+        raise ValueError(f"parent alphas must be finite and > 0, got {parent_alphas!r}")
+    r_out = sum(ranks)
+    alpha_out = (alphas[0] / ranks[0]) * r_out
+    return r_out, alpha_out
+
+
 def concat_lora_soup(
     sft_sd: StateDict,
     rl_sd: StateDict,
     *,
     w_sft: float = 0.80,
+    layer_indices: frozenset[int] | None = None,
+    extra_rl_sds: Sequence[StateDict] | None = None,
+    parent_alphas: Sequence[float] | None = None,
 ) -> dict[str, torch.Tensor]:
     """Exact rank-concatenated linear LoRA soup (zero SVD loss).
 
-    Concatenates ``lora_A`` along rank dim 0 and scales ``lora_B`` by ``w_sft``
-    and ``(1 - w_sft)`` along rank dim 1. With equal-rank ``r`` parents, the
-    resulting ``r_out = 2*r``, ``alpha_out = 2*alpha`` adapter reproduces
-    ``w_sft * dW_sft + (1 - w_sft) * dW_rl`` bit-for-bit (matches Gen-7
-    ``build_soup.py``).
+    Concatenates ``lora_A`` along rank dim 0 and scales ``lora_B`` blocks along
+    rank dim 1. With equal-rank ``r``, equal-alpha parents the resulting
+    ``r_out = 2*r``, ``alpha_out = 2*alpha`` adapter reproduces
+    ``w_sft * dW_sft + (1 - w_sft) * dW_rl`` up to floating-point rounding
+    (the same factor layout as Gen-7 ``build_soup.py``).
+
+    * ``extra_rl_sds``: further RL checkpoints, each weighted
+      ``(1 - w_sft) / n_rl`` (the same weighting the ``linear`` research
+      candidate applies to ``--extra-rl``).
+    * ``parent_alphas``: each parent's PEFT ``lora_alpha`` (SFT first). When
+      given, every concatenated B block is scaled by
+      ``w_i * (alpha_i / r_i) / (alpha_sft / r_sft)`` so unequal parent ranks
+      AND alphas merge exactly. When ``None`` (historical two-way calls),
+      parents are assumed to share one alpha/r ratio, i.e. blocks are scaled by
+      ``w_i`` only. The SFT ratio defines the output config — see
+      :func:`concat_lora_output_config` — so out-of-scope modules keep the
+      exact SFT delta under the saved config.
+    * ``layer_indices``: only these transformer layers are souped; every other
+      module keeps the exact SFT delta, expressed as ``[A_sft; 0]`` /
+      ``[B_sft | 0]`` at the concatenated rank so the saved single-``r`` config
+      stays loadable by real PEFT.
     """
     if isinstance(w_sft, bool) or not (0.0 <= w_sft <= 1.0 and math.isfinite(w_sft)):
         raise ValueError(f"w_sft must be in [0, 1], got {w_sft!r}")
-    _validate_same_schema([sft_sd, rl_sd])
-    w_rl = 1.0 - float(w_sft)
+    parents = [sft_sd, rl_sd, *(extra_rl_sds or [])]
+    n = len(parents)
+    _validate_concat_lora_parents(parents)
+    if parent_alphas is None:
+        ratios: list[float | None] = [None] * n
+    else:
+        if len(parent_alphas) != n:
+            raise ValueError(
+                f"parent_alphas length must match the parent count ({n}), "
+                f"got {parent_alphas!r}")
+        for a in parent_alphas:
+            if isinstance(a, bool) or not math.isfinite(float(a)) or float(a) <= 0.0:
+                raise ValueError(f"parent alphas must be finite and > 0, got {parent_alphas!r}")
+        parent_ranks = [lora_parent_rank(sd) for sd in parents]
+        ratios = [float(a) / r for a, r in zip(parent_alphas, parent_ranks)]
+    s_out = ratios[0]
+    w_rl_each = (1.0 - float(w_sft)) / (n - 1)
+    weights = [float(w_sft)] + [w_rl_each] * (n - 1)
     out: dict[str, torch.Tensor] = {}
-    for _, ka, kb in _lora_pairs(sft_sd):
-        A1, A2 = sft_sd[ka], rl_sd[ka]
-        B1, B2 = sft_sd[kb], rl_sd[kb]
-        wide = torch.promote_types(B1.dtype, torch.float32)
-        out[ka] = torch.cat([A1, A2], dim=0).contiguous()
-        out[kb] = torch.cat(
-            [(B1.to(wide) * w_sft).to(B1.dtype), (B2.to(wide) * w_rl).to(B2.dtype)],
-            dim=1,
-        ).contiguous()
+    for prefix, ka, kb in _lora_pairs(sft_sd):
+        As = [sd[ka] for sd in parents]
+        Bs = [sd[kb] for sd in parents]
+        r_out = sum(int(A.shape[0]) for A in As)
+        wide = torch.promote_types(Bs[0].dtype, torch.float32)
+        if not _in_layer_scope(prefix, layer_indices):
+            # Outside the scoped modules the full SFT delta is retained, not
+            # the w_sft blend. It is expressed in the concatenated rank
+            # ([A_sft; 0] / [B_sft | 0]) so every module shares r_out and the
+            # saved single-r config stays loadable by real PEFT; alpha_out /
+            # r_out equals the SFT alpha/r ratio, so the reconstructed delta
+            # is the exact SFT delta.
+            a0, b0 = As[0], Bs[0]
+            pad_rows = r_out - int(a0.shape[0])
+            out[ka] = torch.cat(
+                [a0, a0.new_zeros((pad_rows, a0.shape[1]))], dim=0).contiguous()
+            out[kb] = torch.cat(
+                [b0, b0.new_zeros((b0.shape[0], pad_rows))], dim=1).contiguous()
+            continue
+        out[ka] = torch.cat(As, dim=0).contiguous()
+        blocks = []
+        for B, w, ratio in zip(Bs, weights, ratios):
+            factor = w * (1.0 if ratio is None else ratio / s_out)
+            blocks.append((B.to(wide) * factor).to(B.dtype))
+        out[kb] = torch.cat(blocks, dim=1).contiguous()
     return out
 
 
@@ -1451,6 +1633,32 @@ def ties_micro_sweep_grid(
     return grid
 
 
+def exact_soup_grid(
+    *,
+    full_attn_only: bool = False,
+    lora: bool = True,
+    w_sft: float = 0.80,
+) -> list[SoupSpec]:
+    """The clean default exact grid: ONE zero-loss candidate, no SVD anywhere.
+
+    Plain-LoRA parents get the exact rank-concat soup ``concat_lora``: the
+    concatenated ``(r_out, alpha_out)`` adapter reproduces
+    ``w_sft * dW_sft + (1 - w_sft) * dW_rl`` bit-for-bit (Gen-7 ``r=64,
+    alpha=128`` recipe for equal parents). Dense full-weight parents get the
+    equally exact weighted-linear candidate (dense souping never factorizes).
+    ``full_attn_only`` scopes both to the Qwen4 full-attention layers; modules
+    outside the scope retain the SFT delta exactly.
+    """
+    if isinstance(w_sft, bool) or not (math.isfinite(w_sft) and 0.0 <= w_sft <= 1.0):
+        raise ValueError(f"w_sft must be in [0, 1], got {w_sft!r}")
+    scope = sorted(QWEN4_FULL_ATTN_LAYERS) if full_attn_only else None
+    tag = f"{int(round(w_sft * 100))}_{int(round((1.0 - w_sft) * 100))}"
+    params = {"w_sft": w_sft, "layer_indices": scope}
+    if lora:
+        return [SoupSpec(f"concat_{tag}", "concat_lora", params)]
+    return [SoupSpec(f"linear_{tag}", "linear", params)]
+
+
 def build_soup_candidate(
     spec: SoupSpec,
     sft_sd: StateDict,
@@ -1483,12 +1691,47 @@ def build_soup_candidate(
     lora_mode = is_lora_state_dict(sft_sd)
     w_sft = number("w_sft", 0.80)
 
-    # Exact rank-concat fast path for 2-way linear LoRA when requested explicitly
-    if lora_mode and spec.method == "concat_lora" and not extra_rl_sds:
-        if rl_lora_alpha is not None and rl_lora_alpha != lora_alpha:
-            raise ValueError("concat_lora requires equal parent alphas; use linear to merge different alphas")
-        sd_out = concat_lora_soup(sft_sd, rl_sd, w_sft=w_sft)
-        return sd_out, {"name": spec.name, "method": "concat_lora", "w_sft": w_sft, "lora_mode": True}
+    if lora_mode != is_lora_state_dict(rl_sd):
+        raise ValueError(
+            "incompatible soup parents: SFT and RL must both be plain-LoRA "
+            "adapters or both be dense state dicts; mixed LoRA/dense souping "
+            "would silently misinterpret one side")
+    if lora_mode:
+        for i, extra in enumerate(extra_rl_sds or []):
+            if not is_lora_state_dict(extra):
+                raise ValueError(
+                    f"extra RL adapter #{i + 1} is not a plain-LoRA state dict "
+                    f"while SFT/RL are; refusing to mix")
+
+    # Exact rank-concat fast path for LoRA: zero-SVD weighted B@A soup over all
+    # parents (SFT first), optionally scoped to specific layers.
+    if lora_mode and spec.method == "concat_lora":
+        parent_sds = [sft_sd, rl_sd, *(extra_rl_sds or [])]
+        alphas = list(extra_lora_alphas) if extra_lora_alphas is not None else [
+            lora_alpha] * len(extra_rl_sds or [])
+        if len(alphas) != len(extra_rl_sds or []):
+            raise ValueError("extra_lora_alphas length must match extra_rl_sds")
+        parent_alphas = [
+            float(lora_alpha),
+            float(rl_lora_alpha) if rl_lora_alpha is not None else float(lora_alpha),
+            *[float(a) for a in alphas],
+        ]
+        sd_out = concat_lora_soup(
+            sft_sd, rl_sd, w_sft=w_sft, layer_indices=layer_scope,
+            extra_rl_sds=extra_rl_sds or None, parent_alphas=parent_alphas)
+        parent_ranks = [lora_parent_rank(sd) for sd in parent_sds]
+        out_r, out_alpha = concat_lora_output_config(parent_ranks, parent_alphas)
+        return sd_out, {
+            "name": spec.name,
+            "method": "concat_lora",
+            "w_sft": w_sft,
+            "lora_mode": True,
+            "layer_scope": sorted(layer_scope) if layer_scope is not None else None,
+            "parent_ranks": parent_ranks,
+            "parent_alphas": parent_alphas,
+            "out_r": out_r,
+            "out_alpha": out_alpha,
+        }
 
     if lora_mode:
         d_sft, meta = lora_to_effective_deltas(sft_sd, lora_alpha=lora_alpha)
@@ -1829,6 +2072,19 @@ def render_sweep_markdown(report: Mapping[str, Any]) -> str:
 # Safetensors / PEFT directory IO + CLI
 # ---------------------------------------------------------------------------
 
+def _peft_config_alpha(alpha: float) -> int | float:
+    """Write ``lora_alpha`` as an int when integral (real PEFT configs), else float.
+
+    Heterogeneous rank-concats can produce a fractional alpha/r ratio; the
+    saved value must still satisfy ``alpha_out / r_out == SFT alpha / r`` so a
+    real PEFT load reproduces the merged delta exactly.
+    """
+    alpha = float(alpha)
+    if not math.isfinite(alpha) or alpha <= 0.0:
+        raise ValueError(f"lora_alpha must be finite and > 0, got {alpha!r}")
+    return int(alpha) if alpha.is_integer() else alpha
+
+
 def load_adapter_dir(adapter_dir: Path) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
     from safetensors.torch import load_file
 
@@ -1894,13 +2150,20 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--sft", type=Path, required=True, help="Stage-1 SFT adapter directory")
     ap.add_argument("--rl", type=Path, required=True, help="Stage-2 RL adapter directory")
     ap.add_argument("--extra-rl", type=Path, action="append", default=[],
-                    help="Optional extra RL checkpoints (e.g. rl-35, rl-70, rl-105) for multi-checkpoint TIES/DARE")
+                    help="Optional extra RL checkpoints (e.g. rl-35, rl-70, rl-105). "
+                         "Weighted (1 - w_sft) / n_rl each, as documented: the "
+                         "TIES/DARE research grids and the exact concat soup all "
+                         "follow that weighting")
     ap.add_argument("--out-dir", type=Path, required=True, help="Output directory for grid & sweep receipt")
     ap.add_argument("--full-attn-only", action="store_true",
-                    help="Scope souping to Qwen4-35B-A3B 10 full-attention layers")
-    ap.add_argument("--grid", choices=["default", "ties-micro"], default="default",
-                    help="Candidate grid: default sweep, or the TIES/Breadcrumbs-TIES "
-                         "micro-sweep around ties_80_20_d35")
+                    help="Scope souping to Qwen4-35B-A3B 10 full-attention layers "
+                         "(modules outside the scope keep the SFT delta)")
+    ap.add_argument("--grid", choices=["exact", "default", "ties-micro"], default="exact",
+                    help="Candidate grid: exact (default) builds ONE zero-SVD "
+                         "rank-concat soup candidate; 'default' is the legacy "
+                         "9-candidate research sweep (SVD re-factorization); "
+                         "'ties-micro' is the TIES/Breadcrumbs-TIES micro-sweep "
+                         "around ties_80_20_d35")
     ap.add_argument("--build-grid-only", action="store_true",
                     help="Build all candidate adapter dirs on CPU without running eval")
     ap.add_argument("--incumbent-metrics", type=Path, help="JSON file of incumbent flagship metrics")
@@ -1928,9 +2191,51 @@ def main(argv: list[str] | None = None) -> int:
     extra_lora_alphas = [float(c.get("lora_alpha", lora_alpha)) for c in extra_cfgs]
     rank = int(sft_cfg.get("r", 32))
 
-    specs = (ties_micro_sweep_grid(full_attn_only=args.full_attn_only)
+    # Plain-LoRA parents must implement exactly the features the soup models:
+    # refuse mismatched layouts, auxiliary/nonlinear PEFT variants, and
+    # rank/alpha patterns this lab does not implement — never silently accept.
+    lora_mode = is_lora_state_dict(sft_sd)
+    if lora_mode:
+        parents = [("sft", sft_sd, sft_cfg), ("rl", rl_sd, rl_cfg)] + [
+            (f"extra-rl #{i}", sd, cfg)
+            for i, (sd, cfg) in enumerate(zip(extra_sds, extra_cfgs), start=1)]
+        for label, sd, cfg in parents:
+            if not is_lora_state_dict(sd):
+                ap.error(
+                    f"--{label} is not a plain-LoRA state dict while --sft is; "
+                    f"mixed LoRA/dense parents are not supported")
+            try:
+                validate_plain_lora_config(cfg, source=label)
+                cfg_r = cfg.get("r")
+                tensor_r = lora_parent_rank(sd)
+                if cfg_r is not None and int(cfg_r) != tensor_r:
+                    raise ValueError(
+                        f"config r={cfg_r} does not match adapter tensor rank {tensor_r}")
+            except ValueError as exc:
+                ap.error(f"{label}: {exc}")
+
+    specs = (exact_soup_grid(full_attn_only=args.full_attn_only, lora=lora_mode)
+             if args.grid == "exact"
+             else ties_micro_sweep_grid(full_attn_only=args.full_attn_only)
              if args.grid == "ties-micro"
              else default_soup_grid(full_attn_only=args.full_attn_only))
+
+    # Candidates that concat ranks need the saved (r, lora_alpha) to describe
+    # the concatenated tensors, not the parents' (r, alpha).
+    concat_names = {s.name for s in specs if s.method == "concat_lora"}
+    concat_override: dict[str, Any] | None = None
+    if lora_mode and concat_names:
+        parent_ranks = [lora_parent_rank(sd) for sd in (sft_sd, rl_sd, *extra_sds)]
+        out_r, out_alpha = concat_lora_output_config(
+            parent_ranks, [lora_alpha, rl_lora_alpha, *extra_lora_alphas])
+        concat_override = {"r": int(out_r), "lora_alpha": _peft_config_alpha(out_alpha)}
+
+    def _save_cfg_override(name: str, info: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        if info is not None and "out_r" in info:
+            return {"r": int(info["out_r"]), "lora_alpha": _peft_config_alpha(info["out_alpha"])}
+        if concat_override is not None and name in concat_names:
+            return dict(concat_override)
+        return {"r": rank, "lora_alpha": int(lora_alpha)}
 
     if args.build_grid_only:
         manifest: list[dict[str, Any]] = []
@@ -1944,12 +2249,14 @@ def main(argv: list[str] | None = None) -> int:
                 save_adapter_dir(
                     cand_sd, staging / spec.name,
                     template_dir=args.sft,
-                    cfg_override={"r": rank, "lora_alpha": int(lora_alpha)},
+                    cfg_override=_save_cfg_override(spec.name, info),
                 )
                 info["adapter_dir"] = str(args.out_dir / spec.name)
                 manifest.append(info)
             (staging / "sweep_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-        print(json.dumps({"built": len(manifest), "out_dir": str(args.out_dir)}, indent=2))
+        print(json.dumps(
+            {"built": len(manifest), "out_dir": str(args.out_dir), "grid": args.grid},
+            indent=2))
         return 0
 
     if not args.incumbent_metrics or not args.eval_cmd:
@@ -1963,7 +2270,7 @@ def main(argv: list[str] | None = None) -> int:
         dest = save_adapter_dir(
             cand_sd, args.out_dir / "candidates" / name,
             template_dir=args.sft,
-            cfg_override={"r": rank, "lora_alpha": int(lora_alpha)},
+            cfg_override=_save_cfg_override(name),
         )
         cmd = args.eval_cmd.format(adapter_dir=str(dest), name=name)
         proc = subprocess.run(shlex.split(cmd), capture_output=True, text=True, check=True)
@@ -1981,7 +2288,7 @@ def main(argv: list[str] | None = None) -> int:
         save_adapter_dir(
             winner_sd, args.out_dir / "promoted_winner",
             template_dir=args.sft,
-            cfg_override={"r": rank, "lora_alpha": int(lora_alpha)},
+            cfg_override=_save_cfg_override(str(report["winner"])),
         )
     (args.out_dir / "sweep_receipt.json").write_text(json.dumps(report, indent=2) + "\n")
     md = render_sweep_markdown(report)

@@ -245,6 +245,18 @@ def _mixed_corpus(tmp_path):
     return [first, second, third], receipts
 
 
+@pytest.mark.parametrize("endings", [(b"\r",) * 4, (b"\r\n", b"\r", b"\n", b"\r\n")])
+def test_parallel_spans_split_universal_newlines(tmp_path, endings):
+    path = tmp_path / "universal.jsonl"
+    row = '{"prompt":"café"}'.encode()
+    path.write_bytes(b"".join(row + end for end in endings) + row)
+
+    # The first read ends at CR, including in the CRLF case.
+    spans = gate._spans(path, len(row) + 1)
+    assert len(spans) > 1
+    assert [item for span in spans for item in gate._span_rows(*span)] == list(gate._rows(path))
+
+
 def test_parallel_audit_is_byte_identical_to_serial(tmp_path):
     files, receipts_path = _mixed_corpus(tmp_path)
     receipts = gate._load_receipts([receipts_path])

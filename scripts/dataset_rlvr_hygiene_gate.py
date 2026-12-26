@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
+import io
 import json
 import math
 import os
@@ -446,7 +447,7 @@ def _line_count(raw: bytes, lo: int, hi: int) -> int:
 
 
 def _spans(path: Path, chunk_bytes: int) -> list[tuple[Path, int, int, int]]:
-    """(path, lo, hi, base_line) byte ranges split after ``\\n`` boundaries.
+    """(path, lo, hi, base_line) byte ranges split at universal newlines.
     ``base_line`` is the number of text-mode lines before ``lo``.
     Streams the file: the boundary scan holds at most one chunk plus one
     line in memory, so a parallel run no longer allocates a whole shard
@@ -454,6 +455,7 @@ def _spans(path: Path, chunk_bytes: int) -> list[tuple[Path, int, int, int]]:
     spans: list[tuple[Path, int, int, int]] = []
     lo = base = 0
     window = b""
+    newline = re.compile(rb"\r\n|\r(?!\Z)|\n")
     with path.open("rb") as f:
         while True:
             block = f.read(chunk_bytes)
@@ -465,12 +467,11 @@ def _spans(path: Path, chunk_bytes: int) -> list[tuple[Path, int, int, int]]:
             if not block:
                 # EOF: the trailing bytes are the last span.
                 spans.append((path, lo, lo + len(window), base))
-                base += _line_count(window, 0, len(window))
                 return spans
-            nl = window.find(b"\n", chunk_bytes - 1)
-            if nl < 0:
-                continue  # keep growing until the next boundary or EOF
-            hi_rel = nl + 1
+            boundary = newline.search(window, chunk_bytes - 1)
+            if boundary is None:
+                continue  # A trailing CR needs another byte to tell CR from CRLF.
+            hi_rel = boundary.end()
             spans.append((path, lo, lo + hi_rel, base))
             base += _line_count(window, 0, hi_rel)
             lo += hi_rel
@@ -478,30 +479,13 @@ def _spans(path: Path, chunk_bytes: int) -> list[tuple[Path, int, int, int]]:
 
 
 def _span_rows(path: Path, lo: int, hi: int, line_no: int):
-    """(line_no, row) for the text-mode lines inside bytes ``[lo, hi)``.
-    Byte lines end at ``\\n``; a trailing ``\\r`` is part of the terminator and
-    interior ``\\r`` bytes split logical lines exactly like text mode."""
     with path.open("rb") as file:
         file.seek(lo)
-        while file.tell() < hi:
-            raw = file.readline()
-            if not raw:
-                break
-            text = raw.decode("utf-8")
-            terminated = text.endswith(("\n", "\r"))
-            if text.endswith("\n"):
-                text = text[:-1]
-                if text.endswith("\r"):
-                    text = text[:-1]
-            pieces = text.split("\r")
-            for index, piece in enumerate(pieces):
-                line_no += 1
-                if not piece.strip():
-                    continue
-                # Text mode delivers each line with its (translated) \n, and the
-                # parser error offsets depend on it.
-                ended = index < len(pieces) - 1 or terminated
-                yield line_no, _parse_row(path, line_no, piece + "\n" if ended else piece)
+        raw = file.read(hi - lo)
+    with io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8") as lines:
+        for line_no, line in enumerate(lines, line_no + 1):
+            if line.strip():
+                yield line_no, _parse_row(path, line_no, line)
 
 
 def _load_receipts(paths):

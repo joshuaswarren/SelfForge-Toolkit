@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
+import io
 import json
 import math
 import os
@@ -417,21 +418,74 @@ def _finite_float(text):
     return value
 
 
+def _parse_row(path, line_no, line):
+    try:
+        row = json.loads(line, object_pairs_hook=_strict_object, parse_float=_finite_float,
+                         parse_constant=_finite_float)
+        if not isinstance(row, dict):
+            raise ValueError("expected a JSON object")
+        # Refuse strings that cannot round trip as UTF-8, including escaped lone surrogates.
+        json.dumps(row, ensure_ascii=False).encode()
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"{path}:{line_no}: {exc}") from exc
+    return row
+
+
 def _rows(path):
     with path.open(encoding="utf-8") as file:
         for line_no, line in enumerate(file, 1):
             if not line.strip():
                 continue
-            try:
-                row = json.loads(line, object_pairs_hook=_strict_object, parse_float=_finite_float,
-                                 parse_constant=_finite_float)
-                if not isinstance(row, dict):
-                    raise ValueError("expected a JSON object")
-                # Refuse strings that cannot round trip as UTF-8, including escaped lone surrogates.
-                json.dumps(row, ensure_ascii=False).encode()
-            except (ValueError, RecursionError) as exc:
-                raise ValueError(f"{path}:{line_no}: {exc}") from exc
-            yield line_no, row
+            yield line_no, _parse_row(path, line_no, line)
+
+
+def _line_count(raw: bytes, lo: int, hi: int) -> int:
+    """Terminated text-mode lines inside ``raw[lo:hi]`` (``\\n``, ``\\r\\n`` and
+    lone ``\\r`` each end one line, matching ``open(encoding="utf-8")``)."""
+    return (raw.count(b"\n", lo, hi) + raw.count(b"\r", lo, hi)
+            - raw.count(b"\r\n", lo, hi))
+
+
+def _spans(path: Path, chunk_bytes: int) -> list[tuple[Path, int, int, int]]:
+    """(path, lo, hi, base_line) byte ranges split at universal newlines.
+    ``base_line`` is the number of text-mode lines before ``lo``.
+    Streams the file: the boundary scan holds at most one chunk plus one
+    line in memory, so a parallel run no longer allocates a whole shard
+    before the workers start."""
+    spans: list[tuple[Path, int, int, int]] = []
+    lo = base = 0
+    window = b""
+    newline = re.compile(rb"\r\n|\r(?!\Z)|\n")
+    with path.open("rb") as f:
+        while True:
+            block = f.read(chunk_bytes)
+            if not block and not window:
+                if not spans:
+                    spans.append((path, 0, 0, 0))
+                return spans
+            window += block
+            if not block:
+                # EOF: the trailing bytes are the last span.
+                spans.append((path, lo, lo + len(window), base))
+                return spans
+            boundary = newline.search(window, chunk_bytes - 1)
+            if boundary is None:
+                continue  # A trailing CR needs another byte to tell CR from CRLF.
+            hi_rel = boundary.end()
+            spans.append((path, lo, lo + hi_rel, base))
+            base += _line_count(window, 0, hi_rel)
+            lo += hi_rel
+            window = window[hi_rel:]
+
+
+def _span_rows(path: Path, lo: int, hi: int, line_no: int):
+    with path.open("rb") as file:
+        file.seek(lo)
+        raw = file.read(hi - lo)
+    with io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8") as lines:
+        for line_no, line in enumerate(lines, line_no + 1):
+            if line.strip():
+                yield line_no, _parse_row(path, line_no, line)
 
 
 def _load_receipts(paths):
@@ -449,7 +503,56 @@ def _write(file, row):
     file.write(json.dumps(row, ensure_ascii=False, allow_nan=False, sort_keys=True) + "\n")
 
 
-def audit(paths, out_dir, *, benchmark, receipts=None, deny=DEFAULT_DENY, kind="auto"):
+def _eval_serial(paths, *, kind, deny, benchmark, receipts):
+    for path in paths:
+        for line, row in _rows(path):
+            yield (path, line, *evaluate_row(row, kind=kind, deny=deny,
+                                           benchmark=benchmark, receipts=receipts))
+
+
+_EVAL_CTX: dict = {}
+
+
+def _init_eval(benchmark, receipts, deny, kind):
+    _EVAL_CTX.update(benchmark=benchmark, receipts=receipts, deny=deny, kind=kind)
+
+
+def _eval_span(task):
+    """Parse + evaluate one byte span; returns (path, results, failure).  Rows
+    before a parse failure still come back so the writer matches serial order."""
+    path, lo, hi, base_line = task
+    results = []
+    try:
+        for line_no, row in _span_rows(path, lo, hi, base_line):
+            results.append((line_no, *evaluate_row(row, kind=_EVAL_CTX["kind"],
+                                                   deny=_EVAL_CTX["deny"],
+                                                   benchmark=_EVAL_CTX["benchmark"],
+                                                   receipts=_EVAL_CTX["receipts"])))
+    except Exception as exc:  # ferried to the serial writer, raised in order
+        return str(path), results, exc
+    return str(path), results, None
+
+
+def _eval_pool(paths, workers, *, benchmark, receipts, deny, kind):
+    from concurrent.futures import ProcessPoolExecutor
+
+    paths = list(paths)  # one-shot iterables must survive both passes below
+    tasks = []
+    total = sum(path.stat().st_size for path in paths)
+    chunk_bytes = max(1 << 18, -(-total // (workers * 8)))
+    for path in paths:
+        tasks.extend(_spans(path, chunk_bytes))
+    with ProcessPoolExecutor(max_workers=workers, initializer=_init_eval,
+                             initargs=(benchmark, receipts or {}, deny, kind)) as pool:
+        for path, results, failure in pool.map(_eval_span, tasks):
+            yield from ((path, line, disposition, why, warnings, annotated, teacher)
+                        for line, disposition, why, warnings, annotated, teacher in results)
+            if failure is not None:
+                raise failure
+
+
+def audit(paths, out_dir, *, benchmark, receipts=None, deny=DEFAULT_DENY, kind="auto",
+          workers=1):
     if out_dir.is_symlink() or out_dir.exists():
         raise ValueError("output directory must not exist")
     out_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -463,26 +566,28 @@ def audit(paths, out_dir, *, benchmark, receipts=None, deny=DEFAULT_DENY, kind="
             outputs = {k: stack.enter_context((stage / f"{k}.jsonl").open("w", encoding="utf-8"))
                        for k in ("clean", "quarantine", "env_fail")}
             flagged = stack.enter_context((stage / "flags.jsonl").open("w", encoding="utf-8"))
-            for path in paths:
-                for line, row in _rows(path):
-                    disposition, why, warnings, annotated, teacher = evaluate_row(
-                        row, kind=kind, deny=deny, benchmark=benchmark, receipts=receipts)
-                    counts["input"] += 1
-                    counts[disposition] += 1
-                    reasons.update(set(why))
-                    flags.update(set(warnings))
-                    location = {"input": str(path), "line": line}
-                    if disposition == "clean":
-                        thinking[annotated["thinking_style"]] += 1
-                        if teacher:
-                            domain, name = teacher
-                            domains[domain][name] += 1
-                        _write(outputs[disposition], annotated)
-                    else:
-                        _write(outputs[disposition], {**location, "disposition": disposition,
-                                                     "reasons": why, "row": row})
-                    if warnings:
-                        _write(flagged, {**location, "flags": warnings})
+            rows = (_eval_pool(paths, workers, benchmark=benchmark, receipts=receipts,
+                               deny=deny, kind=kind)
+                    if workers and workers > 1
+                    else _eval_serial(paths, kind=kind, deny=deny,
+                                      benchmark=benchmark, receipts=receipts))
+            for path, line, disposition, why, warnings, annotated, teacher in rows:
+                counts["input"] += 1
+                counts[disposition] += 1
+                reasons.update(set(why))
+                flags.update(set(warnings))
+                location = {"input": str(path), "line": line}
+                if disposition == "clean":
+                    thinking[annotated["thinking_style"]] += 1
+                    if teacher:
+                        domain, name = teacher
+                        domains[domain][name] += 1
+                    _write(outputs[disposition], annotated)
+                else:
+                    _write(outputs[disposition], {**location, "disposition": disposition,
+                                                  "reasons": why, "row": annotated})
+                if warnings:
+                    _write(flagged, {**location, "flags": warnings})
         confounded = sorted(domain for domain, teachers in domains.items() if len(teachers) == 1)
         released = counts["clean"] > 0 and not confounded
         if not released:
@@ -511,6 +616,8 @@ def main(argv=None):
     parser.add_argument("--receipts", type=Path, action="append", default=[], help="trusted verification receipt JSONL")
     parser.add_argument("--deny-source", action="append", default=[], help="add a source ID to the built-in denylist")
     parser.add_argument("--kind", choices=("auto", *sorted(KINDS)), default="auto")
+    parser.add_argument("--workers", type=int, default=min(32, os.cpu_count() or 4),
+                        help="row-evaluation worker processes (1 = serial)")
     args = parser.parse_args(argv)
     try:
         benchmark = {"ids": set(), "grams": set(), "short_docs": set()}
@@ -525,7 +632,8 @@ def main(argv=None):
         if {p.resolve() for p in args.input} & {p.resolve() for p in args.receipts}:
             raise ValueError("a training input cannot also be a trusted receipt file")
         report = audit(args.input, args.out_dir, benchmark=benchmark, receipts=_load_receipts(args.receipts),
-                       deny=(*DEFAULT_DENY, *args.deny_source), kind=args.kind)
+                       deny=(*DEFAULT_DENY, *args.deny_source), kind=args.kind,
+                       workers=args.workers)
     except (OSError, ValueError, TypeError, AttributeError, RecursionError) as exc:
         parser.exit(REFUSE, f"hygiene gate: {exc}\n")
     print(json.dumps(report, sort_keys=True))

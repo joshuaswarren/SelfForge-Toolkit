@@ -305,7 +305,7 @@ def _lower_block_cached(
 def _lower_block(block: Block) -> _LoweredPlan | None:
     if block.w1.dtype != np.float64 or block.b1.dtype != np.float64 or block.w2.dtype != np.float64:
         return None
-    heads_key = tuple((h.offset[0], h.offset[1], h.source, h.buffer_start) for h in block.heads)
+    heads_key = tuple((h.offset[0], h.offset[1], tuple(h.source), h.buffer_start) for h in block.heads)
     return _lower_block_cached(
         len(block.fields),
         heads_key,
@@ -373,6 +373,7 @@ def _run_lowered_gemm(plan: _LoweredPlan, x: np.ndarray, loops: int) -> np.ndarr
             bound_dyn.append((feat_3d[dst0:dst1], padded[f0:f1, r0:r0 + rows, c0:c0 + cols]))
 
     z_buf = np.empty((k_rules, n), dtype=np.float64)
+    u1_buf = np.empty((k_rules, n), dtype=np.float64)
     delta_buf = np.empty((n_upd, n), dtype=np.float64)
     delta_3d = delta_buf.reshape((n_upd, rows, cols))
 
@@ -405,14 +406,17 @@ def _run_lowered_gemm(plan: _LoweredPlan, x: np.ndarray, loops: int) -> np.ndarr
     np_add = np.add
     np_max = np.maximum
     np_min = np.minimum
+    np_sub = np.subtract
 
     for _ in range(loops):
         for dst, src in bound_dyn:
             dst[...] = src
         np_matmul(w1_t, feat, out=z_buf)
         np_add(z_buf, b1_col, out=z_buf)
+        np_add(z_buf, -1.0, out=u1_buf)
         np_max(z_buf, 0.0, out=z_buf)
-        np_min(z_buf, 1.0, out=z_buf)
+        np_max(u1_buf, 0.0, out=u1_buf)
+        np_sub(z_buf, u1_buf, out=z_buf)
         np_matmul(w2_t, z_buf, out=delta_buf)
         for view in clear_only_views:
             view.fill(0.0)
@@ -520,11 +524,14 @@ def _run_lowered_stencil(plan: _LoweredPlan, x: np.ndarray, loops: int) -> np.nd
 
             for bias, targets in rules:
                 if bias == 0.0:
+                    np_add(u_buf, -1.0, out=tmp_buf)
                     np_max(u_buf, 0.0, out=z_buf)
                 else:
                     np_add(u_buf, bias, out=z_buf)
+                    np_add(z_buf, -1.0, out=tmp_buf)
                     np_max(z_buf, 0.0, out=z_buf)
-                np_min(z_buf, 1.0, out=z_buf)
+                np_max(tmp_buf, 0.0, out=tmp_buf)
+                np_sub(z_buf, tmp_buf, out=z_buf)
                 for target, scale in targets:
                     dst = deltas[target]
                     if target not in written:
@@ -634,8 +641,8 @@ def run(block: Block, inputs: np.ndarray, loops: int, *, backend: str = "sparse"
                     continue
                 dst_r, dst_c, src_r, src_c = sp
                 start = head.buffer_start
-                for off, src_f in enumerate(head.source):
-                    grid[dst_r, dst_c, start + off] += grid[src_r, src_c, src_f]
+                vals = grid[src_r, src_c, list(head.source)]
+                grid[dst_r, dst_c, start:start + len(head.source)] += vals
             hidden += np.maximum(hidden @ block.w1 + block.b1, 0.0) @ block.w2
         return grid[:, :, :d].copy()
 

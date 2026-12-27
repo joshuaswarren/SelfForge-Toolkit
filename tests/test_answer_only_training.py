@@ -26,6 +26,17 @@ def test_the_final_turn_becomes_the_completion():
         {"prompt": ROW["messages"][:1], "completion": ROW["messages"][1:]}]
 
 
+@pytest.mark.parametrize("prompt", ["different", "abcd"])
+def test_tool_template_must_leave_a_nonempty_answer(prompt):
+    class Template(CharTokenizer):
+        def apply_chat_template(self, messages, tokenize, add_generation_prompt, tools=None):
+            assert tools == []
+            return prompt if add_generation_prompt else "abcd"
+
+    with pytest.raises(SystemExit, match="cannot isolate"):
+        train_qlora.answer_only([ROW | {"tools": []}], Template(), 4)
+
+
 def test_a_row_that_would_be_truncated_or_has_no_answer_is_refused():
     with pytest.raises(SystemExit, match="row 1: 4 tokens"):
         train_qlora.answer_only([{"messages": [ROW["messages"][1]]}, ROW], CharTokenizer(), 3)

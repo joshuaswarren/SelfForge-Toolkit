@@ -55,6 +55,10 @@ def load_rows(corpus: Path) -> list[dict]:
     return rows
 
 
+def _tool_context(row):
+    return {"tools": row["tools"]} if "tools" in row else {}
+
+
 def to_sft(rows: list[dict], tokenizer, delight: bool = False) -> list[dict]:
     """Render each row to one training text via the model's chat template.
 
@@ -75,11 +79,11 @@ def to_sft(rows: list[dict], tokenizer, delight: bool = False) -> list[dict]:
                 for cand, a in ((r["chosen"], 1.0), (r["rejected"], -1.0)):
                     out.append({"text": tokenizer.apply_chat_template(
                         msgs + list(cand), tokenize=False,
-                        add_generation_prompt=False), "adv": a})
+                        add_generation_prompt=False, **_tool_context(r)), "adv": a})
             else:
                 out.append({"text": tokenizer.apply_chat_template(
                     msgs + list(r.get("chosen", [])), tokenize=False,
-                    add_generation_prompt=False), "adv": 1.0})
+                    add_generation_prompt=False, **_tool_context(r)), "adv": 1.0})
         elif "prompt" in r and "response" in r:
             msgs = [{"role": "user", "content": r["prompt"]},
                     {"role": "assistant", "content": r["response"]}]
@@ -93,16 +97,26 @@ def answer_only(rows: list[dict], tokenizer, seq_len: int) -> list[dict]:
     """Prompt/completion rows: TRL puts loss on the completion only, here the
     final assistant turn. A row over seq_len is refused, because truncation
     cuts the end, which is the answer."""
+    # Arrow unifies nested tool schemas and call arguments across rows. Keep
+    # the whole batch in TRL's string prompt/completion format if any use tools.
+    render = any("tools" in row for row in rows)
     out = []
     for n, r in enumerate(rows):
         msgs = r["messages"]
         if msgs[-1]["role"] != "assistant":
             raise SystemExit(f"row {n}: --answer-only needs a final assistant turn")
-        size = len(tokenizer(tokenizer.apply_chat_template(
-            msgs, tokenize=False, add_generation_prompt=False))["input_ids"])
+        tools = _tool_context(r)
+        text = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=False, **tools)
+        size = len(tokenizer(text)["input_ids"])
         if size > seq_len:
             raise SystemExit(f"row {n}: {size} tokens, over --seq-len {seq_len}")
-        out.append({"prompt": msgs[:-1], "completion": msgs[-1:]})
+        if render:
+            prompt = tokenizer.apply_chat_template(msgs[:-1], tokenize=False, add_generation_prompt=True, **tools)
+            if not text.startswith(prompt) or len(prompt) == len(text):
+                raise SystemExit(f"row {n}: cannot isolate --answer-only completion in chat template")
+            out.append({"prompt": prompt, "completion": text[len(prompt):]})
+        else:
+            out.append({"prompt": msgs[:-1], "completion": msgs[-1:]})
     return out
 
 
@@ -257,7 +271,7 @@ def main() -> int:
         if replay_rows:
             for r in replay_rows[:args.probe_rows]:
                 text = tok.apply_chat_template(
-                    r["messages"], tokenize=False, add_generation_prompt=False)
+                    r["messages"], tokenize=False, add_generation_prompt=False, **_tool_context(r))
                 probe_enc.append(
                     tok(text, return_tensors="pt", truncation=True,
                         max_length=args.seq_len))

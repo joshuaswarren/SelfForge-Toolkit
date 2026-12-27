@@ -84,6 +84,78 @@ def test_solve_rate_ci_resamples_whole_families():
     assert got == diag.solve_rate(rows[::-1])
 
 
+def test_paired_solve_delta_uses_common_tasks_and_whole_families():
+    a = {str(i): _row(str(i), "a" if i < 20 else "b", i < 20) for i in range(60)}
+    b = {t: _row(t, r["family"], not r["solved"]) for t, r in reversed(a.items())}
+    a["extra"] = _row("extra", "c", False)
+
+    def delta(candidate):
+        return cmp.compare(a, candidate, "base", "new")["paired_solve_delta_b_minus_a"]
+
+    assert delta(b)["mean"] == 0.3333
+    assert delta(b)["ci95"] == [-1, 1]
+    assert delta(a)["ci95"] == [0, 0]
+    legacy = {"1": {"solved": True}, "2": {"solved": False}}
+    missing = cmp.compare(legacy, legacy, "a", "b")["paired_solve_delta_b_minus_a"]
+    assert missing["mean"] == 0 and missing["ci95"] is None
+    assert delta({})["mean"] is delta({})["ci95"] is None
+    b["0"]["family"] = "other"
+    with pytest.raises(ValueError, match="family"):
+        delta(b)
+
+
+def test_three_seed_cli_scores_each_task_before_resampling(tmp_path, capsys):
+    def receipts(name, outcomes):
+        paths = []
+        for i, bits in enumerate(outcomes):
+            path = tmp_path / f"{name}{i}.jsonl"
+            rows = [_row(t, t, bit == "1") for t, bit in zip("abc", bits)]
+            path.write_text("".join(json.dumps(r) + "\n" for r in (rows if i else rows[::-1])))
+            paths.append(str(path))
+        return paths
+
+    new = receipts("new", ["100", "110", "100"])
+    base = receipts("base", ["000", "100", "100"])
+    assert diag.main(["three-seed", *new, "--baseline", *base]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["candidate"]["pass@1"]["mean"] == 0.4444
+    assert report["candidate"]["Best@3"]["mean"] == 0.6667
+    assert report["candidate"]["Worst@3"]["mean"] == 0.3333
+    assert report["baseline"]["pass@1"]["mean"] == 0.2222
+    delta = report["paired_delta"]
+    assert delta["pass@1"]["mean"] == 0.2222
+    assert delta["pass@1"]["ci95"] == [0, 0.3333]
+    assert delta["Best@3"]["mean"] == delta["Worst@3"]["mean"] == 0.3333
+    assert diag.main(["three-seed", *new]) == 0
+    assert json.loads(capsys.readouterr().out) == {"candidate": report["candidate"]}
+
+    with pytest.raises(SystemExit):
+        diag.main(["three-seed", *([new[0]] * 3)])
+    Path(base[0]).write_text("")
+    with pytest.raises(SystemExit):
+        diag.main(["three-seed", *new, "--baseline", *base])
+
+
+def test_three_seed_requires_complete_matched_receipts():
+    run = {"x": _row("x", "f", True)}
+    with pytest.raises(ValueError, match="three"):
+        diag.three_seed_report([run, run])
+    with pytest.raises(ValueError, match="empty"):
+        diag.three_seed_report([{}, {}, {}])
+    with pytest.raises(ValueError, match="family"):
+        diag.three_seed_report([run, run, {"x": _row("x", "g", True)}])
+    with pytest.raises(ValueError, match="family"):
+        diag.three_seed_report([{"x": {"solved": True}}] * 3)
+    with pytest.raises(ValueError, match="unmatched"):
+        diag.three_seed_report([run, {}, run])
+    with pytest.raises(ValueError, match="three"):
+        diag.three_seed_report([run] * 3, [])
+    got = diag.three_seed_report([run] * 3, [run] * 3)
+    for metric in ("pass@1", "Best@3", "Worst@3"):
+        assert got["candidate"][metric]["ci95"] == [1, 1]
+        assert got["paired_delta"][metric]["ci95"] == [0, 0]
+
+
 def test_audit_excludes_every_document_that_is_not_clean(tmp_path):
     rows = [_row("oa-pub-001", "a", True), _row("oa-pub-002", "b", True),
             _row("oa-pub-003", "c", False, "no_turn")]

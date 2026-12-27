@@ -19,17 +19,24 @@ MOORE = tuple((r, c) for r in (-1, 0, 1) for c in (-1, 0, 1) if (r, c) != (0, 0)
 def flood_distances(walls: np.ndarray, sources: np.ndarray) -> np.ndarray:
     """Shortest 4-neighbor distance from any source, or -1 if unreachable."""
     rows, cols = walls.shape
-    distance = np.full((rows, cols), -1, dtype=int)
-    queue = deque(map(tuple, np.argwhere(sources & ~walls)))
-    for r, c in queue:
-        distance[r, c] = 0
+    stride = cols + 2
+    # The blocked border makes every neighbor lookup valid without wrapping rows.
+    open_cells = np.logical_not(walls)
+    unseen = np.pad(open_cells, 1).ravel().tolist()
+    distance = [-1] * len(unseen)
+    queue = deque(np.flatnonzero(np.pad(sources & open_cells, 1)).tolist())
+    for cell in queue:
+        distance[cell] = 0
+        unseen[cell] = False
     while queue:
-        r, c = queue.popleft()
-        for rr, cc in ((r - 1, c), (r + 1, c), (r, c - 1), (r, c + 1)):
-            if 0 <= rr < rows and 0 <= cc < cols and not walls[rr, cc] and distance[rr, cc] < 0:
-                distance[rr, cc] = distance[r, c] + 1
-                queue.append((rr, cc))
-    return distance
+        cell = queue.popleft()
+        next_distance = distance[cell] + 1
+        for neighbor in (cell - stride, cell + stride, cell - 1, cell + 1):
+            if unseen[neighbor]:
+                distance[neighbor] = next_distance
+                unseen[neighbor] = False
+                queue.append(neighbor)
+    return np.array(distance, dtype=int).reshape(rows + 2, stride)[1:-1, 1:-1].copy()
 
 
 def life_step(alive: np.ndarray) -> np.ndarray:

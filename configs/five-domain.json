@@ -1,0 +1,11 @@
+{
+  "models": {
+    "SelfForge-35B": {"model": "Qwen/Qwen4-35B-A3B", "model_type": "qwen4_moe", "lr": 0.00002},
+    "SelfForge-30B-Dense": {"model": "meta-models/Muse-Glimmer-1.5-30B", "model_type": "muse_glimmer", "lr": 0.00003},
+    "SelfForge-12B": {"model": "google/gemma-4-12B-it", "model_type": "gemma4_unified", "lr": 0.00002}
+  },
+  "profiles": {
+    "colab-a100": {"min_gib": 38, "seq_len": 2048},
+    "cloudrift-96gb": {"min_gib": 89, "seq_len": 4096}
+  }
+}

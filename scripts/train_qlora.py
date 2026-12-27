@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""SelfForge-9B NF4 QLoRA SFT — fits a 24 GB RTX 3090.
+"""SelfForge NF4 QLoRA SFT. For the production five-domain recipe:
+    python scripts/train_qlora.py --model SelfForge-35B --five-domain colab-a100 \\
+        --corpus train.jsonl --out run --dry-run
 
-Loads the abliterated base in 4-bit NF4 (bitsandbytes), attaches a rank-64
+Loads the base in 4-bit NF4 (bitsandbytes), attaches a rank-64 (production: 32)
 LoRA to full-attention projections in hybrid models by default (vision,
 MTP and recurrent blocks stay frozen), trains on supervised chat rows or
 a fresh multi-turn RLVR task stream, and writes a PEFT adapter.
@@ -24,7 +26,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from lora_target_scope import LORA_MODES, peft_targets  # noqa: E402
+from lora_target_scope import LORA_MODES, peft_targets, target_regex  # noqa: E402
 
 _LEGACY_LORA_TARGETS = (
     r"model\.language_model\..*\."
@@ -123,6 +125,9 @@ def answer_only(rows: list[dict], tokenizer, seq_len: int) -> list[dict]:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
+    ap.add_argument("--five-domain", metavar="PROFILE",
+                    help="colab-a100 or cloudrift-96gb; --model names the SelfForge family")
+    ap.add_argument("--dry-run", action="store_true", help="check five-domain corpus and print launch plan")
     ap.add_argument("--corpus", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--seq-len", type=int, default=2048)
@@ -165,6 +170,20 @@ def main() -> int:
     add_delight_args(ap)
     add_opd_args(ap)
     args = ap.parse_args()
+    recipe = rows = None
+    plan = {}
+    if args.five_domain is not None:
+        import five_domain_recipe as recipe
+        try:
+            rows, plan = recipe.configure(args)
+        except (ValueError, OSError) as error:
+            print(json.dumps({"refused": str(error)}))
+            return 44
+        if args.dry_run:
+            print(json.dumps(plan))
+            return 0
+    elif args.dry_run:
+        ap.error("--dry-run requires --five-domain")
     if args.opd and not args.opd_teacher_packets:
         ap.error("--opd requires --opd-teacher-packets (pre-transported .sfopd hidden states)")
     if args.answer_only and (args.opd or args.delight_gate):
@@ -183,13 +202,16 @@ def main() -> int:
             ap.error(str(error))
 
     out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
+    out.mkdir(parents=True, exist_ok=recipe is None)
     log(f"run dir {out}")
 
     import torch
     from peft import LoraConfig, get_peft_model
     from transformers import (AutoModelForImageTextToText, AutoTokenizer,
                               BitsAndBytesConfig)
+
+    if recipe:
+        recipe.check_device(torch.cuda.get_device_properties(0), args.five_domain)
 
     # Models whose root tokenizer config points at custom code (e.g.
     # Qwen4-35B-A3B's Qwen4Tokenizer auto_map, which needs
@@ -216,12 +238,19 @@ def main() -> int:
 
     if args.online_rlvr:
         torch.manual_seed(args.seed)  # initialize LoRA as well as seeding online rollouts
+    if recipe:
+        plan["targets"] = recipe.targets(model, plan["family"])
+        targets = target_regex(plan["targets"])
+    else:
+        targets = peft_targets(model, args.lora_mode, _LEGACY_LORA_TARGETS)
     lora = LoraConfig(
         r=args.lora_r, lora_alpha=args.lora_alpha, lora_dropout=0.0 if args.online_rlvr else 0.05,
-        target_modules=peft_targets(model, args.lora_mode, _LEGACY_LORA_TARGETS),
+        target_modules=targets,
         task_type="CAUSAL_LM",
     )
     model = get_peft_model(model, lora)
+    if recipe:
+        recipe.verify_trainables(model, plan["targets"])
     model.print_trainable_parameters()
     model.gradient_checkpointing_enable()
     model.enable_input_require_grads()
@@ -234,7 +263,8 @@ def main() -> int:
     from datasets import Dataset
     from trl import SFTConfig, SFTTrainer
 
-    rows = load_rows(Path(args.corpus))
+    if rows is None:
+        rows = load_rows(Path(args.corpus))
     teacher_head = None
 
     from transformers import TrainerCallback
@@ -369,6 +399,7 @@ def main() -> int:
         lr_scheduler_type="cosine",
         warmup_steps=37,
         logging_steps=10,
+        logging_nan_inf_filter=False,  # Preserve non-finite steps for the pre-export loss gate.
         save_strategy="epoch",
         bf16=True,
         max_length=args.seq_len,
@@ -427,8 +458,14 @@ def main() -> int:
     else:
         trainer = SFTTrainer(model=model, args=cfg, train_dataset=data,
                              processing_class=tok, callbacks=callbacks)
-    trainer.train()
-    return _save_outputs(args, out, model, tok)
+    result = trainer.train()
+    if recipe:
+        recipe.verify_trainables(model, plan["targets"])
+        plan.update(recipe.verify_run(trainer, result.training_loss))
+    status = _save_outputs(args, out, model, tok)
+    if plan:
+        (out / "train_receipt.json").write_text(json.dumps(plan, indent=2) + "\n")
+    return status
 
 
 def _save_outputs(args, out, model, tok):

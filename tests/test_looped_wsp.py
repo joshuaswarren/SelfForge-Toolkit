@@ -176,3 +176,34 @@ def test_lowered_edge_cases_match_dense_across_stencil_gemm_and_fallback():
     assert wsp.run(mut, xm, 1, backend="sparse")[0, 0, 0] == 1.0
     mut.b1[:] = [-10.0, -11.0, 0.0, 0.0]
     assert wsp.run(mut, xm, 1, backend="sparse")[0, 0, 0] == 0.0
+
+
+def test_lowered_fp64_relu_parity_and_head_source_gather():
+    # codex/fable findings: lowered paths must keep the two-ReLU FP64 form so
+    # |u| > 2**53 (and non-finite) inputs round exactly like main.
+    block = wsp.compile_block(("src", "dst"), (), (
+        wsp.Snap("dst", {"src": 2.0 ** 54}, 0.0),
+    ))
+    x = np.array([[[1.0, 0.0]]])
+    expected = wsp.run(block, x, 1, backend="dense")
+    assert expected[0, 0, 1] == 0.0
+    np.testing.assert_array_equal(wsp.run(block, x, 1, backend="sparse"), expected)
+    x_inf = np.array([[[np.inf, 0.0]]])
+    np.testing.assert_array_equal(
+        wsp.run(block, x_inf, 1, backend="sparse"),
+        wsp.run(block, x_inf, 1, backend="dense"),
+    )
+
+    # A hand-built head whose source names its own earlier buffer slot must
+    # gather all sources before writing (main's order), and a list source must
+    # not TypeError on the lowered-plan cache key.
+    ref = wsp.compile_block(("a", "b", "c"), (wsp.Lookup("x", (0, 0), ("a", "b")),), ())
+    head = wsp.Head((0, 0), ref.heads[0].query, ref.heads[0].key, [0, 1], 1)
+    custom = wsp.Block(("a",), (head,), np.array([[0.0], [0.0], [1.0]]),
+                       np.array([0.0]), np.array([[1.0, 0.0, 0.0]]))
+    x = np.array([[[1.0]]])
+    assert wsp.run(custom, x, 1, backend="dense")[0, 0, 0] == 1.0
+    np.testing.assert_array_equal(
+        wsp.run(custom, x, 1, backend="sparse"),
+        wsp.run(custom, x, 1, backend="dense"),
+    )

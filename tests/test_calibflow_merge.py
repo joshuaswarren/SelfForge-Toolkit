@@ -89,6 +89,18 @@ def test_prompt_grams_give_each_prompt_equal_weight_after_even_sampling():
     torch.testing.assert_close(got, expected, rtol=1e-12, atol=1e-12)
 
 
+def test_strided_bf16_prompts_match_explicit_sampling():
+    rng = torch.Generator().manual_seed(520)
+    base = torch.zeros((2, 64), dtype=torch.float64)
+    experts = [torch.randn(base.shape, generator=rng, dtype=base.dtype) for _ in range(4)]
+    prompts = torch.randn((3, 131, 128), generator=rng, dtype=torch.bfloat16)[..., ::2]
+    prompts[0].zero_()
+    sampled = prompts[:, [i * 131 // 32 for i in range(32)]].to(base)
+    got = calibflow_merge(base, experts, [prompts] * 4, general=prompts)
+    expected = calibflow_merge(base, experts, [sampled] * 4, general=sampled)
+    torch.testing.assert_close(got, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("width", [4, 40])
 def test_two_pass_flow_matches_augmented_matrix_exponential(width):
     # Independent affine ODE solution using matrix_exp, not eigendecomposition.

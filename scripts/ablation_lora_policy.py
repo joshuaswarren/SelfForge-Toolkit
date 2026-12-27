@@ -177,6 +177,14 @@ class LoraPolicy:
         return self.tokenizer.decode(out[0, prompt.shape[1]:].tolist(), skip_special_tokens=True)
 
 
+def load_model(model: str, device: str) -> tuple[Any, Any]:
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(model)
+    base = AutoModelForCausalLM.from_pretrained(model, dtype=torch.bfloat16, device_map=device).eval()
+    return base, tokenizer
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--model", required=True, help="Hugging Face id or local path")
@@ -188,11 +196,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-
     pool = load_pool(args.pool)  # refuse a bad pool before loading a model
-    tokenizer = AutoTokenizer.from_pretrained(args.model)
-    base = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.bfloat16).to(args.device).eval()
+    base, tokenizer = load_model(args.model, args.device)
 
     def evaluate(policy: LoraPolicy) -> dict[str, bool]:
         solved = solve_heldout(policy.reply, args.max_tokens)

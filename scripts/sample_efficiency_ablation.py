@@ -84,6 +84,9 @@ class Trace:
     forward_verifier_score: float | None = None
 
     def __post_init__(self) -> None:
+        score = self.forward_verifier_score
+        if score is not None and type(score) is not int and not (type(score) is float and math.isfinite(score)):
+            raise ValueError(f"{self.trace_id}: expected a finite forward_verifier_score")
         if not self.steps or (self.steps[-1].ok is True) != self.solved:
             raise ValueError(f"{self.trace_id}: solved must match the last step's verdict")
         if not self.solved and all(step.ok is not False for step in self.steps):

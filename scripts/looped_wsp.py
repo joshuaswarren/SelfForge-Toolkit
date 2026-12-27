@@ -400,6 +400,7 @@ def _run_lowered_gemm(plan: _LoweredPlan, x: np.ndarray, loops: int) -> np.ndarr
     clear_only_views = tuple(state[f] for f in plan.clear_only_fields)
     w1_t = plan.w1_t
     b1_col = plan.b1_col
+    b1_col_m1 = b1_col - 1.0
     w2_t = plan.w2_t
 
     np_matmul = np.matmul
@@ -412,10 +413,15 @@ def _run_lowered_gemm(plan: _LoweredPlan, x: np.ndarray, loops: int) -> np.ndarr
         for dst, src in bound_dyn:
             dst[...] = src
         np_matmul(w1_t, feat, out=z_buf)
-        np_add(z_buf, b1_col, out=z_buf)
-        np_add(z_buf, -1.0, out=u1_buf)
-        np_max(z_buf, 0.0, out=z_buf)
+        # relu(u + b) - relu(u + (b - 1)): the second term must be u plus the
+        # precomputed bias pair value, matching the dense row's own addition —
+        # (u + b) - 1 diverges from u + (b - 1) at the 2**53 boundary (u=2**53,
+        # b=1: dense rounds u+1 to u and the pair cancels; the shifted-subtract
+        # form yields 1).
+        np_add(z_buf, b1_col_m1, out=u1_buf)
         np_max(u1_buf, 0.0, out=u1_buf)
+        np_add(z_buf, b1_col, out=z_buf)
+        np_max(z_buf, 0.0, out=z_buf)
         np_sub(z_buf, u1_buf, out=z_buf)
         np_matmul(w2_t, z_buf, out=delta_buf)
         for view in clear_only_views:
@@ -523,14 +529,14 @@ def _run_lowered_stencil(plan: _LoweredPlan, x: np.ndarray, loops: int) -> np.nd
                 u_buf.fill(0.0)
 
             for bias, targets in rules:
+                # u + (b - 1), not (u + b) - 1: same boundary-order reason as above.
+                np_add(u_buf, bias - 1.0, out=tmp_buf)
+                np_max(tmp_buf, 0.0, out=tmp_buf)
                 if bias == 0.0:
-                    np_add(u_buf, -1.0, out=tmp_buf)
                     np_max(u_buf, 0.0, out=z_buf)
                 else:
                     np_add(u_buf, bias, out=z_buf)
-                    np_add(z_buf, -1.0, out=tmp_buf)
                     np_max(z_buf, 0.0, out=z_buf)
-                np_max(tmp_buf, 0.0, out=tmp_buf)
                 np_sub(z_buf, tmp_buf, out=z_buf)
                 for target, scale in targets:
                     dst = deltas[target]

@@ -194,6 +194,18 @@ def test_lowered_fp64_relu_parity_and_head_source_gather():
         wsp.run(block, x_inf, 1, backend="dense"),
     )
 
+    # Same boundary at nonzero bias: u=2**53 with bias 1 — the second ReLU's
+    # argument must be u + (b - 1) (the dense row's own addition); (u + b) - 1
+    # yields 1.0 where the dense pair cancels to 0.0.
+    block_b1 = wsp.compile_block(("src", "dst"), (), (
+        wsp.Snap("dst", {"src": 1.0}, 1.0),
+    ))
+    x53 = np.array([[[2.0 ** 53, 0.0]]])
+    np.testing.assert_array_equal(
+        wsp.run(block_b1, x53, 1, backend="sparse"),
+        wsp.run(block_b1, x53, 1, backend="dense"),
+    )
+
     # A hand-built head whose source names its own earlier buffer slot must
     # gather all sources before writing (main's order), and a list source must
     # not TypeError on the lowered-plan cache key.

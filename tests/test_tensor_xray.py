@@ -818,6 +818,23 @@ def test_surgical_lora_audit_flags_undeclared_hybrid_schedule():
     assert res_dense["hybrid"] is False and res_dense["surgical_compliant"] is True
 
 
+def test_surgical_lora_audit_reports_malformed_base_config_fields():
+    from selfforge.lora_scope import audit_lora_surgical_scope
+
+    for bad_cfg in (
+        {"layer_types": 5},
+        {"layer_types": [["full_attention"], ["linear_attention"]]},
+        {"attn_layer_indices": 3},
+        {"attn_layer_indices": [0, "1", 2]},
+        {"layers_block_type": "full_attention"},
+    ):
+        res = audit_lora_surgical_scope(
+            ["base_model.model.model.layers.0.self_attn.q_proj"], base_config=bad_cfg,
+        )
+        assert res["schedule_error"] is not None
+        assert res["surgical_compliant"] is False
+
+
 @pytest.mark.parametrize("override", [
     {"peft_type": "IA3"},
     {"rank_pattern": {"q_proj": 16}},

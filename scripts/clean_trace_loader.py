@@ -6,8 +6,8 @@ appears in the training set. Four kinds, each with its own flag, so every row is
 the shape its kind promises:
 
   --kernel      verified kernel traces, JSONL: schema selfforge-rsi3-verified-trace/* with
-                ``verified`` true, or selfforge-apple-rsi3-trace/* with ``verdict`` pass
-  --inference   inference pairs, JSONL: ``prompt`` and ``response`` (lxe-inference-technique-pair/1)
+                ``verified`` true, or selfforge-apple-rsi3-trace/1 with ``verdict`` pass
+  --inference   inference pairs, JSONL: schema lxe-inference-technique-pair/1 with ``prompt`` and ``response``
   --rsi         RSI-3 attempts, JSONL: ``prompt`` and ``source``
   --remnic      a Remnic ``export --format json`` directory (manifest.json + bundle.json); every
                 record must match the SHA-256 and size its manifest lists, or the export is refused
@@ -54,6 +54,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sys
 import unicodedata
 from collections import Counter
@@ -68,12 +69,14 @@ import prepare_corpus as pc  # noqa: E402
 from selfforge import upgrade_pack as up  # noqa: E402
 
 SCHEMA = "selfforge-clean-trace-loader/1"
-KERNEL_SCHEMAS = ("selfforge-rsi3-verified-trace/", "selfforge-apple-rsi3-trace/")
+VERIFIED_KERNEL_SCHEMA = re.compile(r"selfforge-rsi3-verified-trace/[^/\s]+")
+APPLE_KERNEL_SCHEMA = "selfforge-apple-rsi3-trace/1"
+INFERENCE_SCHEMA = "lxe-inference-technique-pair/1"
 BOILERPLATE_ROWS = 10  # a window this many distinct training rows carry is boilerplate, not a leak
 MIN_CONTAINMENT = 0.5  # this share of a trace's windows in the training set is contamination, common or not
 HELP = {
-    "kernel": "JSONL of verified kernel traces: verified true, or verdict pass",
-    "inference": "JSONL of inference pairs: prompt and response",
+    "kernel": f"JSONL of selfforge-rsi3-verified-trace/* with verified true, or {APPLE_KERNEL_SCHEMA} with verdict pass",
+    "inference": f"JSONL of {INFERENCE_SCHEMA} pairs: prompt and response",
     "rsi": "JSONL of RSI-3 attempts: prompt and source",
     "remnic": "a Remnic `export --format json` directory: manifest.json and bundle.json",
 }
@@ -180,13 +183,23 @@ def _files(paths: Sequence[str], *, remnic: bool = False) -> list[Path]:
     return out
 
 
+def _kernel_problem(row: Mapping[str, Any]) -> str | None:
+    schema = row.get("schema")
+    if schema == APPLE_KERNEL_SCHEMA:
+        verified = row.get("verdict") == "pass"
+    elif isinstance(schema, str) and VERIFIED_KERNEL_SCHEMA.fullmatch(schema):
+        verified = row.get("verified") is True
+    else:
+        return "kernel trace is not a verified trace schema"
+    return None if verified else "kernel trace is not verified"
+
+
 def kind_problem(kind: str, row: Mapping[str, Any]) -> str | None:
     """Why a row does not have the shape its kind promises, or None. Remnic rows are shaped by their manifest."""
     if kind == "kernel":
-        schema = row.get("schema")
-        if not isinstance(schema, str) or not schema.startswith(KERNEL_SCHEMAS):
-            return "kernel trace is not a verified trace schema"
-        return None if row.get("verified") is True or row.get("verdict") == "pass" else "kernel trace is not verified"
+        return _kernel_problem(row)
+    if kind == "inference" and row.get("schema") != INFERENCE_SCHEMA:
+        return f"inference trace must have schema {INFERENCE_SCHEMA}"
     missing = [key for key in REQUIRED.get(kind, ()) if not isinstance(row.get(key), str)]
     return f"{kind} trace has no {missing[0]}" if missing else None
 

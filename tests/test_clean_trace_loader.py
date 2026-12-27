@@ -119,8 +119,8 @@ def test_a_shared_task_id_is_contamination_even_when_the_text_differs(tmp_path, 
 
 def test_a_leak_in_a_field_the_hygiene_gate_does_not_name_is_still_a_leak(tmp_path, capsys):
     leaked = words(12, 40)
-    trace_side = ({"prompt": words(1), "response": words(2), "answer": leaked}, {"answer": leaked})
-    train_side = ({"prompt": words(3), "response": leaked}, {"prompt": words(4), "response": words(5), "answer": leaked})
+    trace_side = (inference(answer=leaked), {"answer": leaked})
+    train_side = (inference(prompt=words(3), response=leaked), {"prompt": words(4), "response": words(5), "answer": leaked})
     for trace, trained in (trace_side, train_side):
         code, report = run(tmp_path, {"inference": [trace]}, [trained], capsys)
         [hit] = report["kinds"]["inference"]["overlaps"]
@@ -179,7 +179,7 @@ def test_a_prompt_contract_few_training_rows_carry_is_reported(tmp_path, capsys)
 def test_the_same_leak_in_ten_traces_is_still_a_leak(tmp_path, capsys):
     """Ten attempts whose prompt is a training response, each padded with its own answer."""
     leaked = words(31, 40)
-    traces = [{"prompt": leaked, "response": words(50 + i, 80)} for i in range(10)]
+    traces = [inference(id=f"i-{i}", prompt=leaked, response=words(50 + i, 80)) for i in range(10)]
     code, report = run(tmp_path, {"inference": traces}, [{"prompt": "Explain", "response": leaked}], capsys)
     assert code == 1 and report["overlapping"] == 10 and report["kinds"]["inference"]["boilerplate_rows"] == 0
     assert {hit["shared"] for hit in report["kinds"]["inference"]["overlaps"]} == {28}
@@ -239,7 +239,8 @@ def test_duplicate_training_rows_do_not_hide_a_leak(tmp_path, capsys):
     """Twelve identical training rows would make every shared window look like boilerplate; a trace that
     pads the leak with its own text must still be flagged. They count once."""
     leaked = words(26, 40)
-    for trace in ({"prompt": leaked, "response": words(27, 60)}, {"prompt": "Explain", "response": f"{leaked} {words(28, 60)}"}):
+    for trace in (inference(prompt=leaked, response=words(27, 60)),
+                  inference(prompt="Explain", response=f"{leaked} {words(28, 60)}")):
         code, report = run(tmp_path, {"inference": [trace]}, [{"prompt": "Explain", "response": leaked}] * 12, capsys)
         [hit] = report["kinds"]["inference"]["overlaps"]
         assert code == 1 and hit["shared"] == 28 and report["train"]["rows"] == 12
@@ -275,9 +276,16 @@ def test_normalized_text_matches_across_case_and_whitespace(tmp_path, capsys):
 
 @pytest.mark.parametrize("kind, row, message", [
     ("kernel", kernel(verified=False), "not verified"),
-    ("kernel", {"schema": "selfforge-apple-rsi3-trace/1", "verdict": "fail", "candidate_source": "x"}, "not verified"),
+    ("kernel", {**apple_kernel(), "verdict": "fail"}, "not verified"),
+    ("kernel", kernel(verified=False, verdict="pass"), "not verified"),
+    ("kernel", {**apple_kernel(), "verdict": "fail", "verified": True}, "not verified"),
+    ("kernel", {**apple_kernel(), "schema": "selfforge-apple-rsi3-trace/2", "candidate_source": words(1)}, "schema"),
+    ("kernel", kernel(schema="selfforge-rsi3-verified-trace/"), "schema"),
     ("rsi", {"trace_id": "r-1", "source": "x"}, "rsi trace has no prompt"),
-    ("inference", {"id": "i-1", "prompt": "x"}, "inference trace has no response"),
+    ("inference", {"schema": "lxe-inference-technique-pair/1", "prompt": "x"}, "inference trace has no response"),
+    ("inference", {"prompt": words(1), "response": words(2)}, "schema"),
+    ("inference", inference(schema="selfforge-rsi3-verified-trace/6"), "schema"),
+    ("inference", inference(schema="lxe-inference-technique-pair/2"), "schema"),
 ])
 def test_a_row_without_its_kinds_shape_is_refused(tmp_path, capsys, kind, row, message):
     code, report = run(tmp_path, {kind: [row]}, [{"prompt": words(30), "response": words(31)}], capsys)

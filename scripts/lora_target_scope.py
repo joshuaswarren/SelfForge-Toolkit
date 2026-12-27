@@ -63,6 +63,10 @@ def peft_targets(model, mode: str, legacy: str) -> str:
     if hybrid and layers is None:
         raise ValueError("hybrid LoRA requires a checkpoint-declared full-attention schedule; "
                          "use --lora-mode all for the legacy scope")
+    return target_regex(projection_paths(model, layers))
+
+
+def projection_paths(model, layers):
     paths = []
     found = set()
     for name, module in model.named_modules():
@@ -75,4 +79,8 @@ def peft_targets(model, mode: str, legacy: str) -> str:
             found.add(layer)
     if not paths or (layers is not None and found != layers):
         raise ValueError(f"no supported full-attention LoRA projections for text layers {sorted((layers or set()) - found)}")
+    return paths
+
+
+def target_regex(paths):
     return r"\A(?:" + "|".join(map(re.escape, paths)) + r")\Z"

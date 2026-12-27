@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare CalibFlow, TIES, and Linear-50 on CPU using held-out layer inputs."""
+"""Compare calibrated and weight-only CalibFlow, TIES, and Linear-50 on held-out layer inputs."""
 
 from __future__ import annotations
 
@@ -89,27 +89,34 @@ def benchmark_case(
     case: MergeCase, *, repeats: int = 5, density: float = 0.35,
     lambda_gen: float | None = None, time_horizon: float = 2.5,
 ) -> dict[str, dict[str, float | None]]:
-    """Median wall-clock merge time after one warmup; excludes I/O and scoring."""
+    """Time warmed merges in alternating order and score all arms on the same held-out rows."""
     count = len(case.specialists)
     if len(case.heldout) != count:
         raise ValueError("provide one held-out input tensor per specialist")
     base = {"weight": case.base}
     experts = [{"weight": w} for w in case.specialists]
-    methods = {
-        "calibflow": lambda: calibflow_merge(case.base, case.specialists, case.activations, general=case.general,
-                                            lambda_gen=lambda_gen, time_horizon=time_horizon),
+    def flow(activations):
+        return calibflow_merge(case.base, case.specialists, activations, general=case.general,
+                               lambda_gen=lambda_gen, time_horizon=time_horizon)
+
+    methods = {"calibflow": lambda: flow(case.activations)}
+    if case.activations is not None:
+        # Keep the general anchor fixed to isolate the specialist activation metric.
+        methods["calibflow-weight-only"] = lambda: flow(None)
+    methods.update({
         "ties": lambda: merge_ties(experts, [1.0] * count, base_sd=base, density=density)[0]["weight"],
         "linear-50": lambda: merge_linear([base, *experts], [0.5] + [0.5 / count] * count)[0]["weight"],
-    }
-    results = {}
-    for name, merge in methods.items():
-        merged = merge()
-        timings = []
-        for _ in range(repeats):
+    })
+    results = {name: _metrics(merge(), case) for name, merge in methods.items()}
+    timings = {name: [] for name in methods}
+    for repeat in range(repeats):
+        for name in (reversed(methods) if repeat % 2 else methods):
             start = perf_counter()
-            merged = merge()
-            timings.append((perf_counter() - start) * 1e3)
-        results[name] = {**_metrics(merged, case), "merge_ms": statistics.median(timings)}
+            weight = methods[name]()
+            timings[name].append((perf_counter() - start) * 1e3)
+            del weight
+    for name, result in results.items():
+        result["merge_ms"] = statistics.median(timings[name])
     return results
 
 

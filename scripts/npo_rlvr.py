@@ -53,6 +53,7 @@ from typing import Any, Iterable, Iterator, Mapping
 
 import torch
 from torch import Tensor, nn
+from torch.autograd.function import once_differentiable
 import torch.nn.functional as F
 
 if __package__:
@@ -393,7 +394,7 @@ class LoRANesterovAnchor:
             for name, phi in self.anchor.items():
                 p = params[name]
                 saved[name] = p.data
-                p.data = phi.to(device=p.device, dtype=p.dtype).clone()
+                p.data = phi.to(device=p.device, dtype=p.dtype, copy=True)
         try:
             with torch.no_grad():
                 yield model
@@ -703,6 +704,217 @@ def npo_exact_distribution_loss(
     return loss, metrics
 
 
+_LOG_SOFTMAX_CHUNK_BYTES_CPU = 1 << 20
+_LOG_SOFTMAX_CHUNK_BYTES_CUDA = 8 << 20
+
+
+def _log_softmax_chunk_rows(num_rows: int, vocab: int, dtype: torch.dtype, device: torch.device) -> int:
+    """Choose row-chunk height keeping FP32/FP64 vocab workspace L2/L3-resident."""
+    elem_bytes = 8 if dtype == torch.float64 else 4
+    target = _LOG_SOFTMAX_CHUNK_BYTES_CPU if device.type == "cpu" else _LOG_SOFTMAX_CHUNK_BYTES_CUDA
+    rows = max(1, target // max(vocab * elem_bytes, 1))
+    if device.type == "cpu":
+        # Give ATen's row-parallel log_softmax at least one row per active CPU thread.
+        rows = max(rows, torch.get_num_threads())
+    return min(num_rows, rows)
+
+
+def _read_logits_chunk(
+    logits_flat: Tensor,
+    active_idx: Tensor | None,
+    start: int,
+    end: int,
+    out_buf: Tensor,
+) -> tuple[int, int] | Tensor | None:
+    """Copy a row chunk into ``out_buf`` without intermediate BF16 copies on contiguous slices."""
+    if active_idx is None:
+        out_buf.copy_(logits_flat[start:end])
+        return None
+    idx_c = active_idx[start:end]
+    if logits_flat.device.type == "cpu":
+        first = int(idx_c[0])
+        last = int(idx_c[-1])
+        if last - first == (end - start) - 1:
+            out_buf.copy_(logits_flat[first : last + 1])
+            return (first, last + 1)
+    out_buf.copy_(logits_flat.index_select(0, idx_c))
+    return idx_c
+
+
+def _chunked_gathered_log_softmax_nograd(
+    logits_flat: Tensor,
+    active_idx: Tensor | None,
+    sampled_ids: Tensor,
+    head_ids: Tensor,
+    compute_dtype: torch.dtype,
+    chunk_rows: int,
+) -> tuple[Tensor, Tensor]:
+    """Gather sampled and top-K log-softmax entries chunk-by-chunk without a full-vocab FP64 buffer."""
+    n = int(sampled_ids.shape[0])
+    k = int(head_ids.shape[1])
+    v = int(logits_flat.shape[1])
+    device = logits_flat.device
+    out_s = torch.empty((n,), device=device, dtype=compute_dtype)
+    out_h = torch.empty((n, k), device=device, dtype=compute_dtype)
+    c = min(chunk_rows, n)
+    cast_buf = torch.empty((c, v), device=device, dtype=compute_dtype)
+    for s in range(0, n, c):
+        e = min(s + c, n)
+        cb = cast_buf[: e - s]
+        _read_logits_chunk(logits_flat, active_idx, s, e, cb)
+        lp = F.log_softmax(cb, dim=-1)
+        out_s[s:e] = lp.gather(-1, sampled_ids[s:e].unsqueeze(-1)).squeeze(-1)
+        out_h[s:e] = lp.gather(-1, head_ids[s:e])
+    return out_s, out_h
+
+
+class _ChunkedGatheredLogSoftmax(torch.autograd.Function):
+    """Bit-exact chunked gathered ``log_softmax`` that retains zero FP64 full-vocab buffers.
+
+    Forward runs ATen's fused ``F.log_softmax`` on L2/L3-resident row chunks and
+    gathers only the ``K + 1`` required log-probabilities, never materializing or
+    saving ``[N_active, V]`` FP64 tensors. Backward recomputes each cache-resident
+    chunk with ``F.log_softmax`` and runs ``torch._log_softmax_backward_data``
+    using a sparsely cleared chunk gradient buffer, preserving exact bit-for-bit
+    parity with dense ``F.log_softmax`` forward and backward.
+    """
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        logits_flat: Tensor,
+        active_idx: Tensor | None,
+        sampled_ids: Tensor,
+        head_ids: Tensor,
+        compute_dtype: torch.dtype,
+        chunk_rows: int,
+    ) -> tuple[Tensor, Tensor]:
+        out_s, out_h = _chunked_gathered_log_softmax_nograd(
+            logits_flat, active_idx, sampled_ids, head_ids, compute_dtype, chunk_rows
+        )
+        ctx.compute_dtype = compute_dtype
+        ctx.chunk_rows = min(chunk_rows, int(sampled_ids.shape[0]))
+        ctx.has_active = active_idx is not None
+        if active_idx is not None:
+            ctx.save_for_backward(logits_flat, active_idx, sampled_ids, head_ids)
+        else:
+            ctx.save_for_backward(logits_flat, sampled_ids, head_ids)
+        return out_s, out_h
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx: Any, grad_s: Tensor | None, grad_h: Tensor | None):
+        if not ctx.needs_input_grad[0]:
+            return None, None, None, None, None, None
+        if ctx.has_active:
+            logits_flat, active_idx, sampled_ids, head_ids = ctx.saved_tensors
+        else:
+            logits_flat, sampled_ids, head_ids = ctx.saved_tensors
+            active_idx = None
+        n = int(sampled_ids.shape[0])
+        v = int(logits_flat.shape[1])
+        dtype = ctx.compute_dtype
+        c = ctx.chunk_rows
+        device = logits_flat.device
+        grad_out = torch.zeros_like(logits_flat) if active_idx is not None else torch.empty_like(logits_flat)
+        cast_buf = torch.empty((c, v), device=device, dtype=dtype)
+        g_buf = torch.zeros((c, v), device=device, dtype=dtype)
+        for s in range(0, n, c):
+            e = min(s + c, n)
+            m = e - s
+            cb = cast_buf[:m]
+            gb = g_buf[:m]
+            slice_or_idx = _read_logits_chunk(logits_flat, active_idx, s, e, cb)
+            lp = F.log_softmax(cb, dim=-1)
+            h_c = head_ids[s:e]
+            s_c = sampled_ids[s:e].unsqueeze(-1)
+            if grad_h is not None:
+                gb.scatter_add_(-1, h_c, grad_h[s:e])
+            if grad_s is not None:
+                gb.scatter_add_(-1, s_c, grad_s[s:e].unsqueeze(-1))
+            dx = torch._log_softmax_backward_data(gb, lp, -1, dtype)
+            if active_idx is None:
+                grad_out[s:e] = dx
+            elif isinstance(slice_or_idx, tuple):
+                grad_out[slice_or_idx[0] : slice_or_idx[1]] = dx
+            else:
+                grad_out.index_copy_(0, slice_or_idx, dx.to(logits_flat.dtype))
+            if grad_h is not None:
+                gb.scatter_(-1, h_c, 0.0)
+            if grad_s is not None:
+                gb.scatter_(-1, s_c, 0.0)
+        return grad_out, None, None, None, None, None
+
+
+def _npo_active_token_loss(
+    sampled_pol_act: Tensor,
+    sampled_anc_act: Tensor,
+    top_pol_act: Tensor,
+    top_anc_act: Tensor,
+    top_sampler_act: Tensor,
+    adv_act: Tensor,
+    *,
+    top_valid_act: Tensor | None,
+    active_flat: Tensor | None,
+    total_positions: int,
+    var_coef: float,
+    dtype: torch.dtype,
+) -> tuple[Tensor, dict[str, float]]:
+    """Compute NPO token loss on compacted active rows while preserving exact dense reduction order."""
+    moments = npo_bucket_moments(
+        top_pol_act,
+        top_anc_act,
+        top_sampler_act,
+        top_valid_mask=top_valid_act,
+        compute_dtype=dtype,
+    )
+    mean_r = moments["mean_r"]
+    var_r = moments["var_r"]
+    tail_prob = moments["tail_prob"]
+
+    pol_s = sampled_pol_act.to(dtype)
+    anc_s = sampled_anc_act.detach().to(dtype)
+    adv = adv_act.detach().to(dtype)
+    cov_est = adv * ((pol_s - anc_s) - mean_r)
+    per_token = -cov_est + 0.5 * var_coef * var_r
+
+    n_active = int(sampled_pol_act.shape[0])
+    denom = pol_s.new_full((), float(n_active))
+    if active_flat is not None:
+        # Scatter only the 5 tiny 1-D active vectors into dense zeros so the
+        # summation tree order matches dense [B, L] reductions bit-for-bit.
+        def _sum_dense(values: Tensor) -> Tensor:
+            return values.new_zeros((total_positions,)).index_copy_(0, active_flat, values).sum()
+
+        loss = _sum_dense(per_token) / denom
+        if not torch.isfinite(loss):
+            raise ValueError("non-finite NPO loss on active tokens")
+        d_val = denom.item()
+        metrics = {
+            "loss": float(loss.detach().item()),
+            "cov_mean": float(_sum_dense(cov_est.detach()).item() / d_val),
+            "var_mean": float(_sum_dense(var_r.detach()).item() / d_val),
+            "mean_log_ratio": float(_sum_dense(mean_r.detach()).item() / d_val),
+            "tail_mass_mean": float(_sum_dense(tail_prob.detach()).item() / d_val),
+            "valid_tokens": float(d_val),
+        }
+        return loss, metrics
+
+    loss = per_token.sum() / denom
+    if not torch.isfinite(loss):
+        raise ValueError("non-finite NPO loss on active tokens")
+    d_val = denom.item()
+    metrics = {
+        "loss": float(loss.detach().item()),
+        "cov_mean": float(cov_est.detach().sum().item() / d_val),
+        "var_mean": float(var_r.detach().sum().item() / d_val),
+        "mean_log_ratio": float(mean_r.detach().sum().item() / d_val),
+        "tail_mass_mean": float(tail_prob.detach().sum().item() / d_val),
+        "valid_tokens": float(d_val),
+    }
+    return loss, metrics
+
+
 def npo_token_loss(
     sampled_policy_logp: Tensor,
     sampled_anchor_logp: Tensor,
@@ -742,58 +954,67 @@ def npo_token_loss(
             f"top_policy_logp={tuple(top_policy_logp.shape)}, "
             f"top_sampler_logp={tuple(top_sampler_logp.shape)}"
         )
+    if top_anchor_logp.shape != top_policy_logp.shape:
+        raise ValueError(
+            f"top_policy_logp {tuple(top_policy_logp.shape)} must match "
+            f"top_anchor_logp {tuple(top_anchor_logp.shape)}"
+        )
+    if top_valid_mask is not None and top_valid_mask.shape != top_policy_logp.shape:
+        raise ValueError(
+            f"top_valid_mask {tuple(top_valid_mask.shape)} must match "
+            f"top_sampler_logp {tuple(top_sampler_logp.shape)}"
+        )
 
     mask = loss_mask.bool()
-    if not mask.any():
+    flat_mask = mask.reshape(-1)
+    active_flat = flat_mask.nonzero(as_tuple=True)[0]
+    n_active = int(active_flat.numel())
+    if n_active == 0:
         raise ValueError("loss_mask selects no tokens")
 
-    # Mask inactive positions before computing bucket moments so padding rows
-    # cannot inject NaN/inf sampler logprobs.
-    safe_top_sampler = torch.where(
-        mask.unsqueeze(-1),
-        top_sampler_logp,
-        top_sampler_logp.new_full((), -math.log(max(top_sampler_logp.shape[-1], 1))),
+    total = int(flat_mask.numel())
+    k = int(top_policy_logp.shape[-1])
+    if n_active != total:
+        # Compact to active rows before bucket moments so padded positions do
+        # no exp/logsumexp/log1mexp work and cannot inject NaN/inf logprobs.
+        sampled_pol_act = sampled_policy_logp.reshape(-1).index_select(0, active_flat)
+        sampled_anc_act = sampled_anchor_logp.reshape(-1).index_select(0, active_flat)
+        top_pol_act = top_policy_logp.reshape(-1, k).index_select(0, active_flat)
+        top_anc_act = top_anchor_logp.reshape(-1, k).index_select(0, active_flat)
+        top_sampler_act = top_sampler_logp.reshape(-1, k).index_select(0, active_flat)
+        adv_act = advantages.reshape(-1).index_select(0, active_flat)
+        top_valid_act = (
+            top_valid_mask.reshape(-1, k).index_select(0, active_flat).bool()
+            if top_valid_mask is not None
+            else None
+        )
+        return _npo_active_token_loss(
+            sampled_pol_act,
+            sampled_anc_act,
+            top_pol_act,
+            top_anc_act,
+            top_sampler_act,
+            adv_act,
+            top_valid_act=top_valid_act,
+            active_flat=active_flat,
+            total_positions=total,
+            var_coef=vc,
+            dtype=dtype,
+        )
+
+    return _npo_active_token_loss(
+        sampled_policy_logp.reshape(-1),
+        sampled_anchor_logp.reshape(-1),
+        top_policy_logp.reshape(-1, k),
+        top_anchor_logp.reshape(-1, k),
+        top_sampler_logp.reshape(-1, k),
+        advantages.reshape(-1),
+        top_valid_act=top_valid_mask.reshape(-1, k).bool() if top_valid_mask is not None else None,
+        active_flat=None,
+        total_positions=total,
+        var_coef=vc,
+        dtype=dtype,
     )
-    safe_top_valid = (
-        torch.where(mask.unsqueeze(-1), top_valid_mask.bool(), torch.ones_like(top_valid_mask, dtype=torch.bool))
-        if top_valid_mask is not None
-        else None
-    )
-
-    moments = npo_bucket_moments(
-        top_policy_logp,
-        top_anchor_logp,
-        safe_top_sampler,
-        top_valid_mask=safe_top_valid,
-        compute_dtype=dtype,
-    )
-    mean_r = moments["mean_r"]
-    var_r = moments["var_r"]
-    tail_prob = moments["tail_prob"]
-
-    pol_s = sampled_policy_logp.to(dtype).masked_fill(~mask, 0.0)
-    anc_s = sampled_anchor_logp.detach().to(dtype).masked_fill(~mask, 0.0)
-    adv = advantages.detach().to(dtype).masked_fill(~mask, 0.0)
-    sampled_r = pol_s - anc_s
-
-    cov_est = adv * (sampled_r - mean_r)
-    per_token = -cov_est + 0.5 * vc * var_r
-
-    w = mask.to(dtype)
-    denom = w.sum()
-    loss = (per_token.masked_fill(~mask, 0.0) * w).sum() / denom
-    if not torch.isfinite(loss):
-        raise ValueError("non-finite NPO loss on active tokens")
-
-    metrics = {
-        "loss": float(loss.detach().item()),
-        "cov_mean": float((cov_est.detach().masked_fill(~mask, 0.0) * w).sum().item() / denom.item()),
-        "var_mean": float((var_r.detach().masked_fill(~mask, 0.0) * w).sum().item() / denom.item()),
-        "mean_log_ratio": float((mean_r.detach().masked_fill(~mask, 0.0) * w).sum().item() / denom.item()),
-        "tail_mass_mean": float((tail_prob.detach().masked_fill(~mask, 0.0) * w).sum().item() / denom.item()),
-        "valid_tokens": float(denom.item()),
-    }
-    return loss, metrics
 
 
 def npo_loss_from_logits(
@@ -811,6 +1032,7 @@ def npo_loss_from_logits(
     ignore_index: int = IGNORE_INDEX,
 ) -> tuple[Tensor, dict[str, float]]:
     """Compute LoRA-NPO loss directly from ``[B, L, V]`` policy and anchor logits."""
+    _, _, _, vc = validate_npo_hyperparams(var_coef=var_coef)
     dtype = _resolve_compute_dtype(compute_dtype)
     if policy_logits.shape != anchor_logits.shape or policy_logits.ndim < 2:
         raise ValueError(
@@ -821,30 +1043,35 @@ def npo_loss_from_logits(
     lead = policy_logits.shape[:-1]
     if labels.shape != lead:
         raise ValueError(f"labels {tuple(labels.shape)} must match {tuple(lead)}")
+    if advantages.shape != lead:
+        raise ValueError(f"advantages {tuple(advantages.shape)} must match {tuple(lead)}")
+    if loss_mask.shape != lead:
+        raise ValueError(f"loss_mask {tuple(loss_mask.shape)} must match {tuple(lead)}")
     if top_token_ids.shape != top_sampler_logp.shape or top_token_ids.shape[:-1] != lead:
         raise ValueError(
             f"top_token_ids {tuple(top_token_ids.shape)} and top_sampler_logp "
             f"{tuple(top_sampler_logp.shape)} must match {tuple(lead) + ('K',)}"
         )
+    if top_valid_mask is not None and top_valid_mask.shape != top_token_ids.shape:
+        raise ValueError(
+            f"top_valid_mask {tuple(top_valid_mask.shape)} must match "
+            f"top_token_ids {tuple(top_token_ids.shape)}"
+        )
 
     eff_mask = loss_mask.bool() & (labels != ignore_index)
-    active = eff_mask.nonzero(as_tuple=True)
-    if active[0].numel() == 0:
+    flat_mask = eff_mask.reshape(-1)
+    active_flat = flat_mask.nonzero(as_tuple=True)[0]
+    n_active = int(active_flat.numel())
+    if n_active == 0:
         raise ValueError("loss_mask (after ignore_index) selects no tokens")
 
-    # Full-vocab normalization is row-local. Compact before the FP32/FP64
-    # cast, but keep the original fast path for all-active batches.
-    compact = active[0].numel() != eff_mask.numel()
-    anchor = anchor_logits.detach()
-    pol_logp = F.log_softmax((policy_logits[active] if compact else policy_logits).to(dtype), dim=-1)
-    anc_logp = F.log_softmax((anchor[active] if compact else anchor).to(dtype), dim=-1)
+    total = int(flat_mask.numel())
+    compact = n_active != total
+    k = int(top_token_ids.shape[-1])
 
     safe_labels = torch.where(eff_mask, labels.long(), torch.zeros_like(labels, dtype=torch.long))
     if ((safe_labels < 0) | (safe_labels >= vocab)).any():
         raise ValueError("labels contain out-of-range token ids on active positions")
-    sampled_ids = safe_labels[active] if compact else safe_labels
-    sampled_pol = pol_logp.gather(-1, sampled_ids.unsqueeze(-1)).squeeze(-1)
-    sampled_anc = anc_logp.gather(-1, sampled_ids.unsqueeze(-1)).squeeze(-1)
 
     if top_valid_mask is None:
         in_range = (top_token_ids >= 0) & (top_token_ids < vocab) & torch.isfinite(top_sampler_logp)
@@ -855,30 +1082,74 @@ def npo_loss_from_logits(
 
     safe_top_ids = torch.where(in_range, top_token_ids.long(), torch.zeros_like(top_token_ids, dtype=torch.long))
 
-    head_ids = safe_top_ids[active] if compact else safe_top_ids
-    # Keep the head and sampled-action gathers separate: they can target
-    # the same ID, and their gradient addition order must stay unchanged.
-    top_pol = pol_logp.gather(-1, head_ids)
-    top_anc = anc_logp.gather(-1, head_ids)
     if compact:
-        # Restore only the K+1 selected log-probs, not full-vocab rows.
-        # This preserves the original dense order of loss/metric reductions.
-        sampled_pol = sampled_pol.new_zeros(lead).index_put_(active, sampled_pol)
-        sampled_anc = sampled_anc.new_zeros(lead).index_put_(active, sampled_anc)
-        top_pol = top_pol.new_zeros(top_token_ids.shape).index_put_(active, top_pol)
-        top_anc = top_anc.new_zeros(top_token_ids.shape).index_put_(active, top_anc)
+        sampled_ids = safe_labels.reshape(-1).index_select(0, active_flat)
+        head_ids = safe_top_ids.reshape(-1, k).index_select(0, active_flat)
+        sampler_act = top_sampler_logp.reshape(-1, k).index_select(0, active_flat)
+        adv_act = advantages.reshape(-1).index_select(0, active_flat)
+        valid_act = in_range.reshape(-1, k).index_select(0, active_flat)
+    else:
+        sampled_ids = safe_labels.reshape(-1)
+        head_ids = safe_top_ids.reshape(-1, k)
+        sampler_act = top_sampler_logp.reshape(-1, k)
+        adv_act = advantages.reshape(-1)
+        valid_act = in_range.reshape(-1, k)
 
-    return npo_token_loss(
+    chunk_rows = _log_softmax_chunk_rows(n_active, vocab, dtype, policy_logits.device)
+    need_grad = torch.is_grad_enabled() and policy_logits.requires_grad
+
+    # Process full-vocab normalization in cache-sized chunks so we never
+    # materialize or retain [N_active, V] FP64 log-probability buffers.
+    active_tuple: tuple[Tensor, ...] | None = None
+    if policy_logits.is_contiguous():
+        pol_flat = policy_logits.view(-1, vocab)
+        pol_idx = active_flat if compact else None
+    elif compact:
+        active_tuple = eff_mask.nonzero(as_tuple=True)
+        pol_flat = policy_logits[active_tuple]
+        pol_idx = None
+    else:
+        pol_flat = policy_logits.reshape(-1, vocab)
+        pol_idx = None
+
+    if need_grad:
+        sampled_pol, top_pol = _ChunkedGatheredLogSoftmax.apply(
+            pol_flat, pol_idx, sampled_ids, head_ids, dtype, chunk_rows
+        )
+    else:
+        sampled_pol, top_pol = _chunked_gathered_log_softmax_nograd(
+            pol_flat, pol_idx, sampled_ids, head_ids, dtype, chunk_rows
+        )
+
+    anchor = anchor_logits.detach()
+    if anchor.is_contiguous():
+        anc_flat = anchor.view(-1, vocab)
+        anc_idx = active_flat if compact else None
+    elif compact:
+        if active_tuple is None:
+            active_tuple = eff_mask.nonzero(as_tuple=True)
+        anc_flat = anchor[active_tuple]
+        anc_idx = None
+    else:
+        anc_flat = anchor.reshape(-1, vocab)
+        anc_idx = None
+
+    sampled_anc, top_anc = _chunked_gathered_log_softmax_nograd(
+        anc_flat, anc_idx, sampled_ids, head_ids, dtype, chunk_rows
+    )
+
+    return _npo_active_token_loss(
         sampled_pol,
         sampled_anc,
         top_pol,
         top_anc,
-        top_sampler_logp,
-        advantages,
-        eff_mask,
-        top_valid_mask=in_range,
-        var_coef=var_coef,
-        compute_dtype=dtype,
+        sampler_act,
+        adv_act,
+        top_valid_act=valid_act,
+        active_flat=active_flat if compact else None,
+        total_positions=total,
+        var_coef=vc,
+        dtype=dtype,
     )
 
 

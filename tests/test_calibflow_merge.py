@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -12,7 +13,7 @@ from safetensors.torch import load_file, save_file
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
-from bench_calibflow_merge import MergeCase, benchmark_case, main as bench_main, synthetic_case
+from bench_calibflow_merge import MergeCase, _metrics, benchmark_case, main as bench_main, synthetic_case
 import calibflow_merge as cm
 from calibflow_merge import calibflow_merge, main as merge_main
 
@@ -89,6 +90,18 @@ def test_prompt_grams_give_each_prompt_equal_weight_after_even_sampling():
     torch.testing.assert_close(got, expected, rtol=1e-12, atol=1e-12)
 
 
+def test_strided_bf16_prompts_match_explicit_sampling():
+    rng = torch.Generator().manual_seed(520)
+    base = torch.zeros((2, 64), dtype=torch.float64)
+    experts = [torch.randn(base.shape, generator=rng, dtype=base.dtype) for _ in range(4)]
+    prompts = torch.randn((3, 131, 128), generator=rng, dtype=torch.bfloat16)[..., ::2]
+    prompts[0].zero_()
+    sampled = prompts[:, [i * 131 // 32 for i in range(32)]].to(base)
+    got = calibflow_merge(base, experts, [prompts] * 4, general=prompts)
+    expected = calibflow_merge(base, experts, [sampled] * 4, general=sampled)
+    torch.testing.assert_close(got, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("width", [4, 40])
 def test_two_pass_flow_matches_augmented_matrix_exponential(width):
     # Independent affine ODE solution using matrix_exp, not eigendecomposition.
@@ -125,6 +138,28 @@ def test_two_pass_flow_matches_augmented_matrix_exponential(width):
     got = calibflow_merge(torch.zeros_like(initial), list(deltas), list(rows), general=general,
                          lambda_gen=lam, time_horizon=horizon)
     torch.testing.assert_close(got, expected, rtol=1e-11, atol=1e-11)
+
+
+@pytest.mark.parametrize("lam", [0.0, 1.7])
+def test_wide_flow_matches_dense_flow_on_the_embedded_row_space(lam):
+    rng = torch.Generator().manual_seed(484)
+
+    def rand(rows):
+        return torch.randn(rows, 5, generator=rng, dtype=torch.float64)
+
+    base = rand(2)
+    experts = [base + rand(2), base, base + 3 * rand(2), base, base + 0.2 * rand(2)]
+    rows = [rand(2), rand(1), rand(0), rand(0), rand(3)]
+    general = rand(4)
+    wide = 48
+
+    def pad(x):
+        return torch.nn.functional.pad(x, (0, wide - base.shape[1]))
+
+    expected = calibflow_merge(base, experts, rows, general=general, lambda_gen=lam)
+    actual = calibflow_merge(pad(base), [pad(x) for x in experts], [pad(x) for x in rows],
+                             general=pad(general), lambda_gen=lam, time_horizon=2.5 * 5 / wide)
+    torch.testing.assert_close(actual, pad(expected), rtol=1e-11, atol=1e-11)
 
 
 @pytest.mark.parametrize("count", [3, 17])
@@ -192,6 +227,27 @@ def test_npy_merge_and_local_benchmark(tmp_path, capsys):
     assert result["linear-50"]["task_retention"] == pytest.approx(1 - (1 - 0.5 / 4) ** 2)
     assert result["linear-50"]["cosine_interference"] == pytest.approx(0)
     assert all(m["merge_ms"] > 0 for m in result.values())
+
+
+def test_weight_only_control_holds_general_anchor_and_heldout_rows_fixed():
+    case = synthetic_case(4, seed=17)
+    combined = benchmark_case(case, repeats=1, lambda_gen=1)
+    control = benchmark_case(replace(case, activations=None), repeats=1, lambda_gen=1)
+
+    assert "calibflow-weight-only" not in control
+    for metric in ("task_retention", "worst_task_retention", "general_drift", "spectral_drift"):
+        assert combined["calibflow-weight-only"][metric] == control["calibflow"][metric]
+    assert combined["calibflow"]["task_retention"] != combined["calibflow-weight-only"]["task_retention"]
+
+
+def test_heldout_scoring_distinguishes_exact_merge_from_reversed_update():
+    base = torch.zeros((1, 4))
+    experts = [row[None] for row in torch.eye(4)]
+    case = MergeCase(base, experts, None, experts, None, None)
+    merged = sum(experts[1:], experts[0])
+
+    assert _metrics(merged, case)["task_retention"] == 1
+    assert _metrics(-merged, case)["task_retention"] == -3
 
 
 @pytest.mark.parametrize("count", [4, 8, 16])

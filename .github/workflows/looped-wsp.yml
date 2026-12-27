@@ -38,3 +38,7 @@ jobs:
         run: |
           set -o pipefail
           python -m scripts.bench_looped_wsp | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Compare compiled and supervised grid rollouts
+        run: |
+          set -o pipefail
+          python -m scripts.bench_looped_wsp_algorithmic | tee -a "$GITHUB_STEP_SUMMARY"

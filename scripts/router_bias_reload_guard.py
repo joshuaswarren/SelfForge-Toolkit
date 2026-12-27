@@ -55,7 +55,9 @@ import mmap
 import re
 import struct
 import sys
+import threading
 import zipfile
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 SCHEMA = "selfforge-router-bias-reload-guard/1"
@@ -222,29 +224,63 @@ def _check_span(file: Path, name: str, dtype: str, shape, nbytes: int) -> None:
             f"{list(shape)} needs {math.prod(shape) * width}")
 
 
+_NPZ = threading.local()
+
+
+def _npz_for(file: Path):
+    """Borrow the invocation's archive, or open one that the reader owns."""
+    handles = getattr(_NPZ, "handles", None)
+    if handles is None:
+        return zipfile.ZipFile(file)
+    st = file.stat()
+    sig = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+    cached = handles.get(file)
+    if cached is not None and cached[0] == sig:
+        return nullcontext(cached[1])
+    zf = zipfile.ZipFile(file)
+    if cached is not None:
+        cached[1].close()
+    handles[file] = (sig, zf)
+    return nullcontext(zf)
+
+
+@contextmanager
+def _npz_owned():
+    """Nested calls reuse archives; independent threads never share them."""
+    if hasattr(_NPZ, "handles"):
+        yield
+        return
+    handles = _NPZ.handles = {}
+    try:
+        yield
+    finally:
+        del _NPZ.handles
+        for _, zf in handles.values():
+            zf.close()
+
+
 def _iter_tensor_bytes(tensor: TensorRef, chunk_size: int = 1 << 20):
     """Yield the tensor's little-endian bytes in chunks, never reading it all at once."""
     if tensor.format == "npz":
-        with zipfile.ZipFile(tensor.file) as zf:
-            with zf.open(tensor.zip_member) as fh:
-                skip = tensor.zip_data_offset
-                while skip > 0:
-                    chunk = fh.read(min(skip, chunk_size))
-                    if not chunk:
-                        raise CheckpointError(f"{tensor.file}: truncated npy header")
-                    skip -= len(chunk)
-                remaining = tensor.nbytes
-                while remaining > 0:
-                    want = min(remaining, chunk_size)
-                    chunk = fh.read(want)
-                    if len(chunk) != want:
-                        raise CheckpointError(f"{tensor.file}: truncated tensor {tensor.name}")
-                    remaining -= want
-                    if tensor.swap_width:
-                        items = array.array(_SWAP_CODES[tensor.swap_width], chunk)
-                        items.byteswap()
-                        chunk = items.tobytes()
-                    yield chunk
+        with _npz_for(tensor.file) as zf, zf.open(tensor.zip_member) as fh:
+            skip = tensor.zip_data_offset
+            while skip > 0:
+                chunk = fh.read(min(skip, chunk_size))
+                if not chunk:
+                    raise CheckpointError(f"{tensor.file}: truncated npy header")
+                skip -= len(chunk)
+            remaining = tensor.nbytes
+            while remaining > 0:
+                want = min(remaining, chunk_size)
+                chunk = fh.read(want)
+                if len(chunk) != want:
+                    raise CheckpointError(f"{tensor.file}: truncated tensor {tensor.name}")
+                remaining -= want
+                if tensor.swap_width:
+                    items = array.array(_SWAP_CODES[tensor.swap_width], chunk)
+                    items.byteswap()
+                    chunk = items.tobytes()
+                yield chunk
         return
     with open(tensor.file, "rb") as fh:
         fh.seek(tensor.data_offset)
@@ -364,27 +400,71 @@ def _scan_safetensors(files: list[Path]) -> tuple[list[TensorRef], int]:
     return tensors, total
 
 
-def _npy_header_info(file: Path, info: zipfile.ZipInfo
+class _BoundedMember:
+    """Raw member bytes read off the shared archive file, clamped to the
+    member's declared data region so a truncated or lying local header
+    cannot slide the npy-header read into the next member (or past EOF)."""
+
+    __slots__ = ("_fp", "_left")
+
+    def __init__(self, fp, offset, size):
+        self._fp = fp
+        fp.seek(offset)
+        self._left = size
+
+    def read(self, n=-1):
+        if self._left <= 0:
+            return b""
+        if n is None or n < 0 or n > self._left:
+            n = self._left
+        data = self._fp.read(n)
+        self._left -= len(data)
+        return data
+
+    def close(self):
+        pass
+
+
+def _npy_header_info(file: Path, zf: zipfile.ZipFile, info: zipfile.ZipInfo
                      ) -> tuple[str, tuple[int, ...], int, int, int]:
     """Return (dtype, shape, data_offset_in_member, nbytes, swap_width) for a .npy member."""
-    with zipfile.ZipFile(file) as zf:
-        with zf.open(info) as fh:
-            magic = fh.read(6)
-            if magic != b"\x93NUMPY":
-                raise CheckpointError(f"{file}:{info.filename}: not a .npy member")
-            version = fh.read(2)
-            if len(version) != 2:
-                raise CheckpointError(f"{file}:{info.filename}: truncated npy header")
-            major = version[0]
-            if major == 1:
-                hlen, = struct.unpack("<H", fh.read(2))
-                prefix = 10
-            elif major in (2, 3):
-                hlen, = struct.unpack("<I", fh.read(4))
-                prefix = 12
-            else:
-                raise CheckpointError(f"{file}:{info.filename}: unsupported npy version {major}")
-            header_raw = fh.read(hlen)
+    # Read the local file header straight off the archive: zf.open() builds a
+    # decompressor stream per member just to fetch a ~100-byte npy header.
+    fp = zf.fp
+    local = b""
+    if info.compress_type == zipfile.ZIP_STORED:
+        fp.seek(info.header_offset)
+        local = fp.read(30)
+    if len(local) == 30 and local[:4] == b"PK\x03\x04":
+        name_len, extra_len = struct.unpack_from("<HH", local, 26)
+        fh = _BoundedMember(fp, info.header_offset + 30 + name_len + extra_len,
+                            info.compress_size)
+    else:
+        fh = zf.open(info)  # compressed or exotic layout: the decompressor path still works
+    try:
+        magic = fh.read(6)
+        if magic != b"\x93NUMPY":
+            raise CheckpointError(f"{file}:{info.filename}: not a .npy member")
+        version = fh.read(2)
+        if len(version) != 2:
+            raise CheckpointError(f"{file}:{info.filename}: truncated npy header")
+        major = version[0]
+        if major == 1:
+            raw_hlen = fh.read(2)
+            prefix = 10
+        elif major in (2, 3):
+            raw_hlen = fh.read(4)
+            prefix = 12
+        else:
+            raise CheckpointError(f"{file}:{info.filename}: unsupported npy version {major}")
+        if len(raw_hlen) != (2 if major == 1 else 4):
+            raise CheckpointError(f"{file}:{info.filename}: truncated npy header")
+        hlen, = struct.unpack("<H" if major == 1 else "<I", raw_hlen)
+        header_raw = fh.read(hlen)
+        if len(header_raw) != hlen:
+            raise CheckpointError(f"{file}:{info.filename}: truncated npy header")
+    finally:
+        fh.close()
     try:
         header = ast.literal_eval(header_raw.decode("latin1"))
     except (SyntaxError, ValueError) as exc:
@@ -418,7 +498,7 @@ def _scan_npz(files: list[Path]) -> tuple[list[TensorRef], int]:
                 if not info.filename.endswith(".npy"):
                     continue
                 name = info.filename[:-4].replace("/", ".")
-                dtype, shape, data_offset, nbytes, swap_width = _npy_header_info(file, info)
+                dtype, shape, data_offset, nbytes, swap_width = _npy_header_info(file, zf, info)
                 total += 1
                 variant = classify_router_bias(name)
                 if variant is None:
@@ -631,6 +711,7 @@ def _validate_tolerances(atol: float, rtol: float) -> None:
             raise ValueError(f"{name} must be a finite non-negative number, got {value!r}")
 
 
+@_npz_owned()
 def check_checkpoint(path: Path, *, require_router_bias: bool = False,
                      baseline: Path | None = None, allow_changed: bool = False,
                      atol: float = 1e-6, rtol: float = 1e-5) -> dict:
@@ -779,6 +860,7 @@ def _compare_pair(source: TensorRef, target: TensorRef, *,
     }
 
 
+@_npz_owned()
 def diff_checkpoints(source: Path, target: Path, *, allow_changed: bool = False,
                      atol: float = 1e-6, rtol: float = 1e-5) -> dict:
     """Diff router-bias tensors between a source checkpoint and a merged /

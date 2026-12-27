@@ -33,6 +33,9 @@ export/promotion gates. CI runs ruff on `scripts/` and `tests/`, a
 byte-compare regeneration of the committed lxe corpus, and the pytest
 files Squeal selects for the diff — the full suite on pushes to `main`.
 
+See [Frontier SFT](docs/frontier-sft.md) for verified merged-PR query
+synthesis, multi-harness rollouts, and hint-isolated on-policy export.
+
 ## What you need
 
 | Piece | 24 GB RTX 3090 | 32 GB Mac |
@@ -94,6 +97,11 @@ checkpoints. Recurrent blocks, MLPs, the vision tower and MTP heads stay
 frozen in that mode. Dense checkpoints retain the previous language-model
 linear scope; `--lora-mode all` explicitly requests that legacy scope.
 Writes `adapter/` and, with `--merge`, `merged/` (BF16 safetensors).
+
+To choose a rank before training, use [`python3 -m selfforge size-lora`](docs/lora-sizer.md).
+It measures supervised dataset bits under the base model and estimates the
+smallest rank that can store 95% of them. Multi-matrix adapters require joint
+calibration runs.
 
 For exact-answer tasks, use [multi-turn online RLVR](docs/verifiable-rlvr.md#multi-turn-online-rlvr)
 to sample and update the current adapter policy rather than training on
@@ -386,6 +394,20 @@ python3 scripts/gguf_delta_graft.py fetch-patch --target models/UD-Q4_K_XL/SHARD
 python3 scripts/gguf_delta_graft.py graft --target models/UD-Q4_K_XL/SHARD1.gguf --patch blk40.gguf
 ```
 
+For an experimental oQ3e/STQ-4-style alternative to uniform 4-bit on
+40-layer `qwen4exp`, use the merged BF16 GGUF. Only routed experts go
+below eight bits (Q3_K gate/up, Q4_K down). Attention and shared expert
+projections use Q8_0, routers F32, and the BF16 fallback protects
+Engram/PLE, token embeddings and the output head. This is a policy, not
+a measured quality or speed claim.
+
+```bash
+python3 scripts/gen_ad_tensor_types.py --gguf merged.gguf \
+    --recipe configs/mixed-precision-q3e.json --out q3e.txt
+llama-quantize --tensor-type-file q3e.txt merged.gguf q3e.gguf Q8_0
+python3 scripts/verify_export.py --base merged.gguf --export q3e.gguf
+```
+
 The tensor-type generator (`gen_ad_tensor_types.py`) understands an
 optional `mtp` recipe block for draft-attached sources: tensors past the
 trunk layer count or matching draft patterns route to dedicated MTP
@@ -460,6 +482,14 @@ licenses + provenance beside each tree):
   `checkpoint_contamination_audit.py`, run with one document per `task_id`)
   adds the rate over clean tasks, and `optbench_apple_compare.py --audit`
   scores both runs on those tasks only.
+  The comparison includes a paired B-minus-A solve-rate delta on common tasks.
+  For three independent seeds per model, supply distinct receipts in matched
+  seed order (the receipts do not record the sampling seed):
+  `python3 scripts/optbench_apple_diagnostics.py three-seed c1.jsonl c2.jsonl c3.jsonl --baseline b1.jsonl b2.jsonl b3.jsonl`.
+  Per task, pass@1 is the fraction solved, Best@3 is any solve, and Worst@3
+  is all three. Rates and candidate-minus-baseline deltas have task-weighted
+  95% percentile CIs resampling whole families, not individual seeds.
+  Omit `--baseline` for candidate rates alone.
   `hodoscope-export trace.jsonl --out-dir DIR` turns `--trace-out` rows into
   [Hodoscope](https://github.com/AR-FORUM/hodoscope) trajectories for
   `hodoscope analyze DIR` (that step sends prompts and replies to the LLM and

@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import os
 import sys
-import time
-from pathlib import Path
-
 import tempfile
+import time
+from multiprocessing import Manager
+from pathlib import Path
+from threading import Barrier
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
@@ -18,17 +19,14 @@ def _pid_worker(payload):
     return {"verdict": "pass", "worker_pid": os.getpid()}
 
 
-def _sleep_worker(payload):
-    """Sandbox worker sleeping `task` seconds — a verify-cost stand-in."""
-    src, task, device, timing_iters, min_speedup, timeout_s = payload
-    time.sleep(float(task))
-    return {"verdict": "pass", "slept": task}
+def _barrier_worker(payload):
+    payload[1].wait()
+    return _pid_worker(payload)
 
 
 class FakeTask:
-    def __init__(self, task_id, verify_s=0.0):
+    def __init__(self, task_id):
         self.task_id = task_id
-        self.verify_s = verify_s
 
 
 # ---------------------------------------------------------- run_eval_ordered
@@ -58,27 +56,6 @@ def test_pooled_rows_come_back_in_input_order_even_when_work_finishes_out_of_ord
     assert emitted == [(i, i) for i in range(6)]
 
 
-def test_pooled_eval_is_at_least_2x_faster_than_serial():
-    """The >=2x claim: 8 units of 0.08s work on 8 workers must finish well
-    under half the serial time."""
-    items = list(range(8))
-
-    def work(i):
-        time.sleep(0.08)
-        return {"idx": i}
-
-    t0 = time.monotonic()
-    pool.run_eval_ordered(items, work, workers=1)
-    serial_wall = time.monotonic() - t0
-
-    t0 = time.monotonic()
-    rows = pool.run_eval_ordered(items, work, workers=8)
-    pooled_wall = time.monotonic() - t0
-
-    assert [r["idx"] for r in rows] == items
-    assert pooled_wall < serial_wall / 2
-
-
 # ---------------------------------------------------------- SandboxedVerifier
 
 def test_verify_runs_in_a_child_process_not_the_driver():
@@ -90,17 +67,11 @@ def test_verify_runs_in_a_child_process_not_the_driver():
 
 
 def test_sandboxed_verifies_run_concurrently():
-    """4 verifies x 0.12s on 4 child processes < half the serial 0.48s."""
-    with pool.SandboxedVerifier(4, worker_fn=_sleep_worker) as sv:
-        t0 = time.monotonic()
+    with Manager() as manager, pool.SandboxedVerifier(4, worker_fn=_barrier_worker) as sv:
+        ready = manager.Barrier(4, timeout=10)
         verdicts = pool.run_eval_ordered(
-            [FakeTask(f"t{i}", 0.12) for i in range(4)],
-            lambda t: sv("src", t.verify_s, device="cpu"),
-            workers=4)
-        wall = time.monotonic() - t0
-    assert [v["slept"] for v in verdicts] == [0.12] * 4
-    assert wall < 0.4
-    assert sv.completed == 4
+            [ready] * 4, lambda barrier: sv("src", barrier, device="cpu"), workers=4)
+    assert len({v["worker_pid"] for v in verdicts}) == sv.completed == 4
 
 
 def test_verify_workers_one_still_runs_in_a_child():
@@ -161,38 +132,25 @@ def test_cache_entry_files_are_one_json_per_key(tmp_path):
 
 # ------------------------------------------------- end-to-end eval pipeline
 
-def test_parallel_eval_pipeline_is_faster_and_cache_makes_reruns_near_free():
-    """The composed path: chat sleep + sandboxed verify per task; second
-    run hits the warm cache and skips every subprocess verify."""
-    tasks = [FakeTask(f"t-{i}", 0.08) for i in range(6)]
-    chat_s = 0.03
+def test_parallel_eval_pipeline_reuses_cached_sandbox_verdicts(tmp_path):
+    tasks = [FakeTask(f"t-{i}") for i in range(4)]
+    ready = Barrier(len(tasks), timeout=10)
 
-    with tempfile.TemporaryDirectory() as d:
-        with pool.SandboxedVerifier(4, worker_fn=_sleep_worker) as sv:
-            cache = pool.VerdictCache(d)
-            verify = cache.wrap(
-                lambda s, t: sv(s, t.verify_s, device="cpu"),
-                device="cpu", timing_iters=0)
+    with pool.SandboxedVerifier(4, worker_fn=_pid_worker) as sv:
+        cache = pool.VerdictCache(tmp_path)
+        verify = cache.wrap(lambda s, t: sv(s, t, device="cpu"), device="cpu")
 
-            def work(task):
-                time.sleep(chat_s)
-                row = verify("src", task)
-                row["task_id"] = task.task_id
-                return row
+        def work(task):
+            # Prove the eval workers overlap without timing process startup.
+            ready.wait()
+            return {**verify("src", task), "task_id": task.task_id}
 
-            t0 = time.monotonic()
-            rows = pool.run_eval_ordered(tasks, work, workers=4)
-            first_wall = time.monotonic() - t0
-            assert [r["task_id"] for r in rows] == [t.task_id for t in tasks]
+        rows = pool.run_eval_ordered(tasks, work, workers=4)
+        assert [r["task_id"] for r in rows] == [t.task_id for t in tasks]
+        assert all(r["verdict"] == "pass" and r["worker_pid"] != os.getpid() for r in rows)
+        assert sv.completed == len(tasks)
+        assert cache.misses == len(tasks)
 
-            serial_floor = len(tasks) * (chat_s + 0.08)
-            assert first_wall < serial_floor / 2  # >=2x pooled
-
-            completed = sv.completed
-            t0 = time.monotonic()
-            rows2 = pool.run_eval_ordered(tasks, work, workers=4)
-            cached_wall = time.monotonic() - t0
-            assert sv.completed == completed  # zero verifies ran
-            assert cache.hits == len(tasks)
-            assert [r["task_id"] for r in rows2] == [t.task_id for t in tasks]
-            assert cached_wall < first_wall / 2
+        assert pool.run_eval_ordered(tasks, work, workers=4) == rows
+        assert sv.completed == len(tasks)
+        assert cache.hits == len(tasks)

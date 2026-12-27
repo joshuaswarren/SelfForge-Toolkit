@@ -1,1 +1,1 @@
-"""SelfForge package: reusable libraries (scripts/ stays the CLI surface)."""
+"""Reusable SelfForge libraries and the ``python -m selfforge`` CLI."""

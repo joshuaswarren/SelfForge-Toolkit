@@ -1,0 +1,23 @@
+{
+  "deliverables": [
+    {
+      "repo": "joshuaswarren/omarchy-mlx",
+      "pr": 2942,
+      "source_check": "numerics spec",
+      "path": "overlay/mlx/backend/omarchy/shaders/scan_suffix_rows_ops.comp",
+      "required_checks": ["integer_scan_parity", "interleaved_scan_speedup"]
+    },
+    {
+      "repo": "ashhart/TensorFold",
+      "pr": 12109,
+      "source_check": "verify",
+      "required_checks": ["pre_xe2_coopmat_default_off", "native_coopmat_unchanged"]
+    },
+    {
+      "repo": "joshuaswarren/neuralsplice",
+      "pr": 545,
+      "source_check": "python-gates",
+      "required_checks": ["page_table_and_summary_parity", "fixed_stride_decode_speedup"]
+    }
+  ]
+}

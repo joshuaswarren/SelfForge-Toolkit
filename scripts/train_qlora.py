@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""SelfForge-9B NF4 QLoRA SFT — fits a 24 GB RTX 3090.
+"""SelfForge NF4 QLoRA SFT. For the production five-domain recipe:
+    python scripts/train_qlora.py --model SelfForge-35B --five-domain colab-a100 \\
+        --corpus train.jsonl --out run --dry-run
 
-Loads the abliterated base in 4-bit NF4 (bitsandbytes), attaches a rank-64
+Loads the base in 4-bit NF4 (bitsandbytes), attaches a rank-64 (production: 32)
 LoRA to full-attention projections in hybrid models by default (vision,
 MTP and recurrent blocks stay frozen), trains on supervised chat rows or
 a fresh multi-turn RLVR task stream, and writes a PEFT adapter.
@@ -24,7 +26,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from lora_target_scope import LORA_MODES, peft_targets  # noqa: E402
+from lora_target_scope import LORA_MODES, peft_targets, target_regex  # noqa: E402
 
 _LEGACY_LORA_TARGETS = (
     r"model\.language_model\..*\."
@@ -55,6 +57,10 @@ def load_rows(corpus: Path) -> list[dict]:
     return rows
 
 
+def _tool_context(row):
+    return {"tools": row["tools"]} if "tools" in row else {}
+
+
 def to_sft(rows: list[dict], tokenizer, delight: bool = False) -> list[dict]:
     """Render each row to one training text via the model's chat template.
 
@@ -75,11 +81,11 @@ def to_sft(rows: list[dict], tokenizer, delight: bool = False) -> list[dict]:
                 for cand, a in ((r["chosen"], 1.0), (r["rejected"], -1.0)):
                     out.append({"text": tokenizer.apply_chat_template(
                         msgs + list(cand), tokenize=False,
-                        add_generation_prompt=False), "adv": a})
+                        add_generation_prompt=False, **_tool_context(r)), "adv": a})
             else:
                 out.append({"text": tokenizer.apply_chat_template(
                     msgs + list(r.get("chosen", [])), tokenize=False,
-                    add_generation_prompt=False), "adv": 1.0})
+                    add_generation_prompt=False, **_tool_context(r)), "adv": 1.0})
         elif "prompt" in r and "response" in r:
             msgs = [{"role": "user", "content": r["prompt"]},
                     {"role": "assistant", "content": r["response"]}]
@@ -89,26 +95,90 @@ def to_sft(rows: list[dict], tokenizer, delight: bool = False) -> list[dict]:
     return out
 
 
+_GEMMA_EMPTY_THOUGHT = "<|channel>thought\n<channel|>"
+
+
 def answer_only(rows: list[dict], tokenizer, seq_len: int) -> list[dict]:
-    """Prompt/completion rows: TRL puts loss on the completion only, here the
-    final assistant turn. A row over seq_len is refused, because truncation
-    cuts the end, which is the answer."""
+    """Keep the exact generation context and supervise only the final assistant turn."""
     out = []
     for n, r in enumerate(rows):
         msgs = r["messages"]
-        if msgs[-1]["role"] != "assistant":
+        if not msgs or msgs[-1]["role"] != "assistant":
             raise SystemExit(f"row {n}: --answer-only needs a final assistant turn")
-        size = len(tokenizer(tokenizer.apply_chat_template(
-            msgs, tokenize=False, add_generation_prompt=False))["input_ids"])
-        if size > seq_len:
-            raise SystemExit(f"row {n}: {size} tokens, over --seq-len {seq_len}")
-        out.append({"prompt": msgs[:-1], "completion": msgs[-1:]})
+        tools = _tool_context(r)
+        text = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=False, **tools)
+        prompt = tokenizer.apply_chat_template(msgs[:-1], tokenize=False, add_generation_prompt=True, **tools)
+        # Gemma 4 emits this block only at generation time. Keep it masked, not in the answer.
+        prefix = prompt if text.startswith(prompt) else prompt.removesuffix(_GEMMA_EMPTY_THOUGHT)
+        if not text.startswith(prefix) or len(text) == len(prefix):
+            raise SystemExit(f"row {n}: cannot isolate --answer-only completion in chat template")
+
+        # Tokenize separately so a boundary merge cannot shorten the prompt. The template owns BOS.
+        prompt_ids = tokenizer(prompt, add_special_tokens=False)["input_ids"]
+        completion_ids = tokenizer(text[len(prefix):], add_special_tokens=False)["input_ids"]
+        input_ids = prompt_ids + completion_ids
+        if len(input_ids) > seq_len:
+            raise SystemExit(f"row {n}: {len(input_ids)} tokens, over --seq-len {seq_len}")
+        out.append({"input_ids": input_ids, "labels": [-100] * len(prompt_ids) + completion_ids})
     return out
+
+
+def load_nf4(base, *, revision=None):
+    """Use the same checkpoint placement for replay, SFT and evaluation."""
+    import torch
+    from transformers import AutoModelForImageTextToText, BitsAndBytesConfig
+    from five_domain_recipe import MODELS
+
+    device_map = {"": 0}
+    tables = []
+    if base == MODELS["SelfForge-35B"]["model"]:
+        from transformers import AutoConfig
+
+        config = AutoConfig.from_pretrained(base, revision=revision)
+        with torch.device("meta"):
+            skeleton = AutoModelForImageTextToText.from_config(config, dtype=torch.bfloat16)
+        # Qwen4 does the lookup on the table's device. Leave it unmapped (CPU):
+        # an explicit CPU offload hook would page all 38 GiB back in on forward.
+        keys = skeleton.state_dict().keys()
+        tables = [key for key in keys if key.endswith(".ple.ple_embedding.ngram_embedding.weight")]
+        if not tables:
+            raise ValueError("missing Qwen4 ngram table; refusing all-GPU load")
+        device_map = dict.fromkeys(keys - set(tables), 0)
+
+    bnb = BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_compute_dtype=torch.bfloat16,
+        bnb_4bit_use_double_quant=True,
+    )
+    model = AutoModelForImageTextToText.from_pretrained(
+        base, revision=revision, quantization_config=bnb,
+        attn_implementation="sdpa", dtype=torch.bfloat16,
+        device_map=device_map)
+    if tables:
+        for name in tables:
+            table = model.get_parameter(name)
+            if table.device.type != "cpu":
+                raise ValueError(f"expected CPU ngram table: {name}")
+            table.requires_grad_(False)
+        # Single-device maps don't install dispatch hooks. Prevent Trainer.to(cuda).
+        model.hf_device_map = device_map
+    return model
+
+
+def add_post_merge_options(parser):
+    parser.add_argument("--champion-adapter", help="prior PEFT directory in the three-class worker payload")
+    parser.add_argument("--post-merge", action=argparse.BooleanOptionalAction,
+                        help="compare merges at five-domain eval (default: on with --champion-adapter)")
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
+    ap.add_argument("--five-domain", metavar="PROFILE",
+                    help="colab-a100 or cloudrift-96gb; --model names the SelfForge family")
+    ap.add_argument("--dry-run", action="store_true", help="check five-domain corpus and print launch plan")
+    add_post_merge_options(ap)
     ap.add_argument("--corpus", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--seq-len", type=int, default=2048)
@@ -151,6 +221,22 @@ def main() -> int:
     add_delight_args(ap)
     add_opd_args(ap)
     args = ap.parse_args()
+    if not args.five_domain and (args.champion_adapter is not None or args.post_merge is not None):
+        ap.error("post-merge evaluation requires --five-domain")
+    recipe = rows = None
+    plan = {}
+    if args.five_domain is not None:
+        import five_domain_recipe as recipe
+        try:
+            rows, plan = recipe.configure(args)
+        except (ValueError, OSError) as error:
+            print(json.dumps({"refused": str(error)}))
+            return 44
+        if args.dry_run:
+            print(json.dumps(plan))
+            return 0
+    elif args.dry_run:
+        ap.error("--dry-run requires --five-domain")
     if args.opd and not args.opd_teacher_packets:
         ap.error("--opd requires --opd-teacher-packets (pre-transported .sfopd hidden states)")
     if args.answer_only and (args.opd or args.delight_gate):
@@ -169,13 +255,15 @@ def main() -> int:
             ap.error(str(error))
 
     out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
+    out.mkdir(parents=True, exist_ok=recipe is None)
     log(f"run dir {out}")
 
     import torch
     from peft import LoraConfig, get_peft_model
-    from transformers import (AutoModelForImageTextToText, AutoTokenizer,
-                              BitsAndBytesConfig)
+    from transformers import AutoTokenizer
+
+    if recipe:
+        recipe.check_device(torch.cuda.get_device_properties(0), args.five_domain)
 
     # Models whose root tokenizer config points at custom code (e.g.
     # Qwen4-35B-A3B's Qwen4Tokenizer auto_map, which needs
@@ -188,26 +276,25 @@ def main() -> int:
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
 
-    bnb = BitsAndBytesConfig(
-        load_in_4bit=True,
-        bnb_4bit_quant_type="nf4",
-        bnb_4bit_compute_dtype=torch.bfloat16,
-        bnb_4bit_use_double_quant=True,
-    )
-    model = AutoModelForImageTextToText.from_pretrained(
-        args.model, quantization_config=bnb,
-        attn_implementation="sdpa", dtype=torch.bfloat16,
-        device_map={"": 0})
+    model = load_nf4(args.model)
     model.config.use_cache = False
 
-    if args.online_rlvr:
-        torch.manual_seed(args.seed)  # initialize LoRA as well as seeding online rollouts
+    if recipe or args.online_rlvr:
+        torch.manual_seed(args.seed)  # Trainer seeds too late for LoRA initialization.
+    if recipe:
+        plan["targets"] = recipe.targets(model, plan["family"])
+        targets = target_regex(plan["targets"])
+    else:
+        targets = peft_targets(model, args.lora_mode, _LEGACY_LORA_TARGETS)
     lora = LoraConfig(
-        r=args.lora_r, lora_alpha=args.lora_alpha, lora_dropout=0.0 if args.online_rlvr else 0.05,
-        target_modules=peft_targets(model, args.lora_mode, _LEGACY_LORA_TARGETS),
+        r=args.lora_r, lora_alpha=args.lora_alpha,
+        lora_dropout=0.0 if args.online_rlvr else plan.get("lora_dropout", 0.05),
+        target_modules=targets,
         task_type="CAUSAL_LM",
     )
     model = get_peft_model(model, lora)
+    if recipe:
+        recipe.verify_trainables(model, plan["targets"])
     model.print_trainable_parameters()
     model.gradient_checkpointing_enable()
     model.enable_input_require_grads()
@@ -220,7 +307,8 @@ def main() -> int:
     from datasets import Dataset
     from trl import SFTConfig, SFTTrainer
 
-    rows = load_rows(Path(args.corpus))
+    if rows is None:
+        rows = load_rows(Path(args.corpus))
     teacher_head = None
 
     from transformers import TrainerCallback
@@ -257,10 +345,10 @@ def main() -> int:
         if replay_rows:
             for r in replay_rows[:args.probe_rows]:
                 text = tok.apply_chat_template(
-                    r["messages"], tokenize=False, add_generation_prompt=False)
+                    r["messages"], tokenize=False, add_generation_prompt=False, **_tool_context(r))
                 probe_enc.append(
                     tok(text, return_tensors="pt", truncation=True,
-                        max_length=args.seq_len))
+                        max_length=args.seq_len, add_special_tokens=False))
         else:
             log("overfit-guard: no replay rows in corpus — "
                 "replay-drift probe disabled (the check-corpus gate is "
@@ -355,6 +443,7 @@ def main() -> int:
         lr_scheduler_type="cosine",
         warmup_steps=37,
         logging_steps=10,
+        logging_nan_inf_filter=False,  # Preserve non-finite steps for the pre-export loss gate.
         save_strategy="epoch",
         bf16=True,
         max_length=args.seq_len,
@@ -413,8 +502,14 @@ def main() -> int:
     else:
         trainer = SFTTrainer(model=model, args=cfg, train_dataset=data,
                              processing_class=tok, callbacks=callbacks)
-    trainer.train()
-    return _save_outputs(args, out, model, tok)
+    result = trainer.train()
+    if recipe:
+        recipe.verify_trainables(model, plan["targets"])
+        plan.update(recipe.verify_run(trainer, result.training_loss))
+    status = _save_outputs(args, out, model, tok)
+    if plan:
+        (out / "train_receipt.json").write_text(json.dumps(plan, indent=2) + "\n")
+    return status
 
 
 def _save_outputs(args, out, model, tok):

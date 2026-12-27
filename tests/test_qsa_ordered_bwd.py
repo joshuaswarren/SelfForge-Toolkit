@@ -445,3 +445,115 @@ def test_kernel_refuses_what_the_walk_refuses():
     q, dout, p, ds, blocks, n_blocks = _backward_inputs((37, 2, 32, 6, 2), seed=10)
     with pytest.raises(ValueError, match="block_size must be a power of two"):
         qb.triton_qsa_dk_dv(q, dout, p, ds, blocks, n_blocks)
+
+
+def _scalar_walk_reference(q, dout, p, ds, blocks, n_blocks, kv_heads):
+    """Explicit 4-loop scalar walk matching the pre-vectorization reference."""
+    import math
+
+    n_tokens, heads, head_dim = q.shape
+    group = heads // kv_heads
+    block_size = -(-n_tokens // n_blocks)
+    window_rows, window_slots, counts = qb.inverse_routing(blocks, n_blocks)
+    scaled_q = q * (1.0 / math.sqrt(head_dim))
+    dk = q.new_zeros(n_tokens, kv_heads, head_dim)
+    dv = q.new_zeros(n_tokens, kv_heads, head_dim)
+    for block in range(n_blocks):
+        lo, hi = block * block_size, min((block + 1) * block_size, n_tokens)
+        if lo >= hi:
+            continue
+        for kv in range(kv_heads):
+            for j in range(int(counts[block])):
+                row, slot = int(window_rows[block, j]), int(window_slots[block, j])
+                for g in range(group):
+                    h = kv * group + g
+                    dk[lo:hi, kv] += ds[row, slot, : hi - lo, h, None] * scaled_q[row, h][None, :]
+                    dv[lo:hi, kv] += p[row, slot, : hi - lo, h, None] * dout[row, h][None, :]
+    return dk, dv
+
+
+@pytest.mark.parametrize("shape", [
+    (37, 4, 4, 16, 10, 3),   # MHA + partial trailing block
+    (61, 8, 2, 32, 8, 4),    # GQA 4x + partial trailing block
+    (26, 6, 3, 8, 8, 8),     # GQA 2x + trailing empty block (block 7 starts at 28)
+    (64, 8, 2, 16, 16, 4),   # exact block multiple with uneven counts
+])
+def test_vectorized_fixed_order_dk_dv_is_bit_identical_to_scalar_walk(shape):
+    t_len, heads, kv_heads, head_dim, n_blocks, k_blocks = shape
+    q, k, v, blocks, dout = _case(
+        t_len, heads, head_dim, n_blocks, k_blocks, seed=21, kv_heads=kv_heads)
+    if t_len == 26:
+        # Exercise non-causal selection hitting a trailing empty block.
+        g = torch.Generator().manual_seed(22)
+        blocks = qb.select_blocks(torch.randn(t_len, n_blocks, generator=g), n_blocks)
+    out, p, _, v_sel = qb.qsa_attention_forward(q, k, v, blocks, n_blocks)
+    group = heads // kv_heads
+    dout5 = dout.reshape(t_len, kv_heads, group, head_dim)
+    dp = torch.einsum("tvhd,tkrvd->tkrvh", dout5, v_sel)
+    ds = (
+        p.reshape(t_len, k_blocks, p.shape[2], kv_heads, group)
+        * (dp - (dout5 * out.reshape_as(dout5)).sum(dim=-1)[:, None, None, :, :])
+    ).reshape(t_len, k_blocks, p.shape[2], heads)
+
+    dk, dv = qb.fixed_order_dk_dv(q, dout, p, ds, blocks, n_blocks, kv_heads=kv_heads)
+    dk_ref, dv_ref = _scalar_walk_reference(q, dout, p, ds, blocks, n_blocks, kv_heads)
+    assert bool((dk.view(torch.int32) == dk_ref.view(torch.int32)).all())
+    assert bool((dv.view(torch.int32) == dv_ref.view(torch.int32)).all())
+
+
+def test_fixed_order_dk_dv_handles_all_sentinel_empty_routing():
+    q = torch.randn(16, 4, 8)
+    dout = torch.randn(16, 4, 8)
+    p = torch.randn(16, 2, 4, 4)
+    ds = torch.randn(16, 2, 4, 4)
+    blocks = torch.full((16, 2), 4, dtype=torch.uint8)
+    dk, dv = qb.fixed_order_dk_dv(q, dout, p, ds, blocks, 4, kv_heads=2)
+    assert dk.shape == (16, 2, 8) and dv.shape == (16, 2, 8)
+    assert bool((dk == 0).all()) and bool((dv == 0).all())
+
+
+def test_inverse_routing_matches_triple_sort_reference_on_permuted_and_empty_tables():
+    def ref_inverse_routing(blocks, n_blocks, max_window=qb.QSA_ROUTING_WINDOW):
+        ids = blocks.to(torch.int64)
+        n_tokens, n_slots = ids.shape
+        picked = ids != n_blocks
+        rows = torch.arange(n_tokens, dtype=torch.int64).unsqueeze(1).expand(n_tokens, n_slots)[picked]
+        slots = torch.arange(n_slots, dtype=torch.int64).expand(n_tokens, n_slots)[picked]
+        order = torch.argsort(slots, stable=True)
+        order = order[torch.argsort(rows[order], stable=True)]
+        order = order[torch.argsort(ids[picked][order], stable=True)]
+        rows, slots, tiles = rows[order], slots[order], ids[picked][order]
+        counts = torch.bincount(tiles, minlength=n_blocks).to(torch.int32)
+        width = max(int(counts.max()), 1) if counts.numel() else 1
+        first = torch.cumsum(counts, dim=0, dtype=torch.int64) - counts.to(torch.int64)
+        w_rows = torch.full((n_blocks, width), -1, dtype=torch.int32)
+        w_slots = torch.full((n_blocks, width), -1, dtype=torch.int32)
+        w_rows[tiles, torch.arange(rows.numel()) - first[tiles]] = rows.to(torch.int32)
+        w_slots[tiles, torch.arange(rows.numel()) - first[tiles]] = slots.to(torch.int32)
+        return w_rows, w_slots, counts
+
+    _, _, _, blocks, _ = _case(73, 4, 16, 12, 5, seed=33)
+    perm = torch.tensor([3, 0, 4, 1, 2])
+    for tbl, nb, mw in (
+        (blocks, 12, qb.QSA_ROUTING_WINDOW),
+        (blocks[:, perm], 12, qb.QSA_ROUTING_WINDOW),   # non-contiguous view
+        (torch.full((16, 3), 5, dtype=torch.uint8), 5, qb.QSA_ROUTING_WINDOW),
+        (torch.tensor([[0, 0, 1], [1, 0, 0]], dtype=torch.uint8), 2, None),
+    ):
+        got = qb.inverse_routing(tbl, nb, max_window=mw)
+        want = ref_inverse_routing(tbl, nb, max_window=mw)
+        for a, b in zip(got, want):
+            assert torch.equal(a, b)
+
+
+def test_backward_stays_differentiable_when_inputs_require_grad():
+    """The batched key-tile walk uses out= gathers that autograd rejects; with
+    grad tracking on, fixed_order_dk_dv must keep the differentiable path."""
+    q = torch.randn(4, 1, 2, dtype=torch.float32, requires_grad=True)
+    k = torch.randn(4, 1, 2, dtype=torch.float32, requires_grad=True)
+    v = torch.randn(4, 1, 2, dtype=torch.float32, requires_grad=True)
+    blocks = torch.zeros((4, 1), dtype=torch.int64)
+    dout = torch.ones_like(q)
+    dq, dk, dv = qb.qsa_attention_backward(q, k, v, blocks, 1, dout)
+    assert dq.requires_grad and dk.requires_grad and dv.requires_grad
+    torch.autograd.grad(dk.sum() + dv.sum(), (q, k, v))

@@ -147,6 +147,18 @@ def calibflow_merge_lora(
         raise ValueError(
             "expected 4–16 LoRA (A, B) pairs and, if provided, matching scales and activations"
         )
+    return _merge_factors(lora_a, lora_b, activations, scales, general, lambda_gen, time_horizon, out_dtype)
+
+
+@torch.no_grad()
+def calibflow_pair(champion, raw):
+    """Weight-only two-parent flow on (B, A, alpha/r) triples, not a specialist grid."""
+    b, a, scales = zip(champion, raw, strict=True)
+    return _merge_factors(a, b, None, scales, None, None, 2.5, None)
+
+
+def _merge_factors(lora_a, lora_b, activations, scales, general, lambda_gen, time_horizon, out_dtype):
+    count = len(lora_a)
     scale_vals = [1.0] * count if scales is None else [float(s) for s in scales]
     if any(not math.isfinite(s) for s in scale_vals):
         raise ValueError("scales must be finite")

@@ -238,6 +238,21 @@ def test_apply_anchor_swaps_and_restores_even_on_exception() -> None:
     assert torch.equal(anchor2.anchor["lora_A"], anchor.anchor["lora_A"])
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_apply_anchor_preserves_policy_storage_and_does_not_alias_state(dtype):
+    model = _DualBlockLoRAModel().to(dtype)
+    anchor = npo.LoRANesterovAnchor(model, state_dtype=torch.float32)
+    stored = anchor.anchor["lora_A"].clone()
+    policy = model.lora_A.detach()
+    with anchor.apply_anchor(model):
+        assert torch.equal(model.lora_A, stored.to(dtype))
+        assert model.lora_A.data_ptr() != policy.data_ptr()
+        model.lora_A.fill_(42)
+
+    assert model.lora_A.data_ptr() == policy.data_ptr()
+    assert torch.equal(anchor.anchor["lora_A"], stored)
+
+
 # ---------------------------------------------------------------------------
 # 4. Exact FP64/FP32 variance, covariance & tail-bucket conservation math
 # ---------------------------------------------------------------------------

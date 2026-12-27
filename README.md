@@ -33,6 +33,9 @@ export/promotion gates. CI runs ruff on `scripts/` and `tests/`, a
 byte-compare regeneration of the committed lxe corpus, and the pytest
 files Squeal selects for the diff — the full suite on pushes to `main`.
 
+See [Frontier SFT](docs/frontier-sft.md) for verified merged-PR query
+synthesis, multi-harness rollouts, and hint-isolated on-policy export.
+
 ## What you need
 
 | Piece | 24 GB RTX 3090 | 32 GB Mac |
@@ -94,6 +97,11 @@ checkpoints. Recurrent blocks, MLPs, the vision tower and MTP heads stay
 frozen in that mode. Dense checkpoints retain the previous language-model
 linear scope; `--lora-mode all` explicitly requests that legacy scope.
 Writes `adapter/` and, with `--merge`, `merged/` (BF16 safetensors).
+
+To choose a rank before training, use [`python3 -m selfforge size-lora`](docs/lora-sizer.md).
+It measures supervised dataset bits under the base model and estimates the
+smallest rank that can store 95% of them. Multi-matrix adapters require joint
+calibration runs.
 
 For exact-answer tasks, use [multi-turn online RLVR](docs/verifiable-rlvr.md#multi-turn-online-rlvr)
 to sample and update the current adapter policy rather than training on

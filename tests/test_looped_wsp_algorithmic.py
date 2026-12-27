@@ -1,6 +1,6 @@
 """Oracles, tied rollouts, scope and CPU receipts for the algorithmic benchmark."""
 from dataclasses import replace
-from itertools import product
+from itertools import accumulate, product
 import json
 import math
 
@@ -24,6 +24,15 @@ def test_flood_distances_walls_and_unreachable_region():
                                   [[0, -1, 6, 7], [1, -1, 5, -1], [2, 3, 4, -1], [-1, -1, -1, -1]])
 
 
+@pytest.mark.parametrize("dtype", [bool, np.uint8])
+def test_flood_distances_multiple_sources_in_strided_rectangles(dtype):
+    walls = np.array([[0, 1, 0, 0, 0], [0, 1, 0, 1, 0]], dtype=dtype)
+    sources = np.array([[1, 1, 0, 0, 0], [0, 0, 0, 0, 1]], dtype=dtype)
+    expected = np.array([[0, -1, 3, 2, 1], [1, -1, 4, -1, 0]])
+    np.testing.assert_array_equal(flood_distances(walls.T, sources.T), expected.T)
+    np.testing.assert_array_equal(flood_distances(walls, np.zeros_like(sources)), np.full_like(expected, -1))
+
+
 def test_life_blinker_and_dead_boundary():
     vertical = np.zeros((5, 5), dtype=bool)
     vertical[1:4, 2] = True
@@ -35,6 +44,17 @@ def test_life_blinker_and_dead_boundary():
     expected = np.zeros_like(edge)
     expected[:2, 2] = True
     np.testing.assert_array_equal(life_step(edge), expected)
+
+
+def test_life_on_every_strided_two_by_three_board():
+    for bits in product((False, True), repeat=6):
+        alive = np.array(bits).reshape(3, 2).T
+        expected = np.empty_like(alive)
+        for r, c in np.ndindex(alive.shape):
+            total = np.count_nonzero(alive[max(0, r - 1):r + 2, max(0, c - 1):c + 2])
+            expected[r, c] = total == 3 or (total == 4 and alive[r, c])
+        np.testing.assert_array_equal(life_step(alive), expected)
+        np.testing.assert_array_equal(alive.T.ravel(), bits)
 
 
 @pytest.mark.parametrize("name", tuple(TASKS))
@@ -99,13 +119,47 @@ def test_applicability_skips_dense_moe_and_unregistered_without_execution(monkey
     assert all(bench.applicability(name)[0] for name in TASKS)
 
 
+def test_abba_pairs_identical_boards_and_counts_exact_once(monkeypatch):
+    calls = []
+
+    def record(name, correct_boards):
+        def predict(board, loops):
+            calls.append((name, board, loops))
+            return board in correct_boards
+        return predict
+
+    a, b = bench.COMPILED, bench.TRAINED
+    predict = {a: record(a, {0, 1, 2}), b: record(b, {1})}
+    # Per-board B/A ratios: 4, 2, 1; dividing global medians would give 4/3.
+    durations = (1, 4, 4, 1, 3, 6, 6, 3, 4, 4, 4, 4)
+    starts, stops = accumulate((0, *durations)), accumulate(durations)
+    clock = (tick for pair in zip(starts, stops) for tick in pair)
+    monkeypatch.setattr(bench, "perf_counter", lambda: next(clock))
+    evaluation = bench._evaluate(predict, [0, 1, 2], [True] * 3, 5)
+    assert calls == [(a, 0, 5), (b, 0, 5)] + [
+        (name, board, 5) for board in range(3) for name in (a, b, b, a)
+    ]
+    assert evaluation["abba_mlp_over_wsp"] == 2
+    assert evaluation["results"] == {
+        a: {"exact": 3, "accuracy": 1, "median_ms": 3000, "p95_ms": 4000},
+        b: {"exact": 1, "accuracy": 1 / 3, "median_ms": 4000, "p95_ms": 6000},
+    }
+
+
+def test_abba_rejects_drift_between_identical_rollouts():
+    changing = iter((True, True, False))
+    predict = {bench.COMPILED: lambda *_: next(changing), bench.TRAINED: lambda *_: True}
+    with pytest.raises(AssertionError, match="changed within an ABBA block"):
+        bench._evaluate(predict, [0], [True], 5)
+
+
 def test_cli_json_markdown_schema_and_seed_replay(tmp_path):
     json_path, md_path = tmp_path / "receipt.json", tmp_path / "receipt.md"
     flags = [arg for k, v in vars(SMOKE).items() for arg in ("--" + k.replace("_", "-"), str(v))]
     assert bench.main([*flags, "--json", str(json_path), "--markdown", str(md_path)]) == 0
     receipt = json.loads(json_path.read_text(encoding="utf-8"))
     assert set(receipt) == {"schema_version", "config", "hardware", "method", "workloads"}
-    assert receipt["schema_version"] == 1
+    assert receipt["schema_version"] == 2
     assert receipt["config"] == vars(SMOKE)
     hw = receipt["hardware"]
     assert hw["device"] == "cpu" and hw["cpu"] and hw["numpy"] == np.__version__
@@ -127,6 +181,7 @@ def test_cli_json_markdown_schema_and_seed_replay(tmp_path):
         ]
         for row, other in zip(task["splits"], rerun["splits"], strict=True):
             assert row["samples"] == SMOKE.eval_boards
+            assert math.isfinite(row["abba_mlp_over_wsp"]) and row["abba_mlp_over_wsp"] > 0
             for name, metric in row["results"].items():
                 assert set(metric) == {"exact", "accuracy", "median_ms", "p95_ms"}
                 assert 0 <= metric["exact"] <= row["samples"]
@@ -138,6 +193,7 @@ def test_cli_json_markdown_schema_and_seed_replay(tmp_path):
     report = md_path.read_text(encoding="utf-8")
     assert report == bench.markdown(receipt)
     assert "seed=18156" in report and "joint_ood (depth cap)" in report
+    assert "ABBA MLP / WSP" in report
     assert "## dense_lm\n\nSkipped:" in report and "## moe_lm\n\nSkipped:" in report
 
 

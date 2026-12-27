@@ -46,8 +46,11 @@ def test_six_gated_launches(monkeypatch, capsys, family, gpu, seq):
     assert plan["family"] == family and plan["gpu"] == gpu
     assert plan["publish_repo"] == f"joshuaswarren/{family}"
     assert plan["lora_mode"] == "attention" and plan["answer_only"]
-    expected_lr = {"SelfForge-35B": 2e-5, "SelfForge-30B-Dense": 8e-6, "SelfForge-12B": 2e-5}
+    expected_lr = {"SelfForge-35B": 2e-5, "SelfForge-30B-Dense": 8e-6, "SelfForge-12B": 1.5e-5}
     assert plan["lr"] == expected_lr[family] and plan["seq_len"] == seq
+    assert plan["epochs"] == 2 and plan["seed"] == 10815
+    assert (plan["lora_r"], plan["lora_alpha"]) == (32, 64)
+    assert plan["lora_dropout"] == (0.0 if family == "SelfForge-30B-Dense" else 0.05)
     assert plan["token_acc_cap"] == 0.95 and plan["acc_cap_window"] == 3
     assert set(plan["domains"]) == set(corpus.DOMAINS)
 
@@ -61,12 +64,13 @@ def test_no_legacy_target_or_scope_override(monkeypatch):
     assert train_qlora.main() == 44
 
 
-@pytest.mark.parametrize("cap,window", [(0, 3), (0.95, 0), (0.99, 3), (0.95, 10)])
-def test_dense_refuses_disabled_or_weakened_guard(monkeypatch, cap, window):
+@pytest.mark.parametrize("family", FAMILIES)
+@pytest.mark.parametrize("cap,window,status", [(0, 3, 44), (0.95, 0, 44), (0.99, 3, 44), (0.95, 10, 44), (0.9, 1, 0)])
+def test_only_allows_stricter_guard_overrides(monkeypatch, family, cap, window, status):
     monkeypatch.setattr(corpus, "preflight", lambda path: ([], {}))
-    argv = cli("SelfForge-30B-Dense", "cloudrift-96gb")
+    argv = cli(family, "cloudrift-96gb")
     monkeypatch.setattr(sys, "argv", argv + ["--token-acc-cap", str(cap), "--acc-cap-window", str(window)])
-    assert train_qlora.main() == 44
+    assert train_qlora.main() == status
 
 
 def fake_model(family):
@@ -168,6 +172,68 @@ def launch(monkeypatch, tmp_path):
     return model
 
 
+@pytest.mark.parametrize("placement", ["cpu", "meta", "missing"])
+def test_35b_keeps_only_frozen_ngram_table_off_gpu(launch, placement):
+    import torch
+    import transformers
+
+    base = recipe.MODELS["SelfForge-35B"]["model"]
+    table = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight"
+    expert = "model.language_model.layers.1.mlp.experts.gate_up_proj"
+    offsets = "model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets"
+    keys = [expert, offsets] if placement == "missing" else [expert, offsets, table]
+    config = SimpleNamespace(model_type="qwen4_moe")
+    transformers.AutoConfig = SimpleNamespace(from_pretrained=Mock(return_value=config))
+    loader = transformers.AutoModelForImageTextToText
+    loader.from_config = Mock(return_value=SimpleNamespace(state_dict=lambda: dict.fromkeys(keys)))
+    weight = torch.nn.Parameter(torch.empty(4, 2, device="meta" if placement == "meta" else "cpu"))
+    launch.get_parameter = Mock(return_value=weight)
+    loader.from_pretrained = Mock(return_value=launch)
+
+    if placement != "cpu":
+        with pytest.raises(ValueError, match="ngram"):
+            train_qlora.load_nf4(base, revision="pinned")
+        if placement == "missing":
+            loader.from_pretrained.assert_not_called()
+        return
+
+    model = train_qlora.load_nf4(base, revision="pinned")
+    transformers.AutoConfig.from_pretrained.assert_called_once_with(base, revision="pinned")
+    kwargs = loader.from_pretrained.call_args.kwargs
+    assert kwargs["revision"] == "pinned"
+    assert kwargs["device_map"] == model.hf_device_map == {expert: 0, offsets: 0}
+    assert kwargs["quantization_config"] == dict(
+        load_in_4bit=True, bnb_4bit_quant_type="nf4",
+        bnb_4bit_compute_dtype=torch.bfloat16, bnb_4bit_use_double_quant=True,
+    )
+    model.get_parameter.assert_called_once_with(table)
+    assert not weight.requires_grad
+
+
+def test_dense_uses_seeded_gen7_lora_geometry(monkeypatch, launch):
+    import torch
+    import transformers
+
+    family = "SelfForge-30B-Dense"
+    sys.argv[2] = family
+    sys.argv.extend(["--seed", "42"])
+    launch.config = fake_model(family).config
+    loader = transformers.AutoModelForImageTextToText
+    loader.from_pretrained = Mock(return_value=launch)
+    seed = Mock()
+    monkeypatch.setattr(torch, "manual_seed", seed)
+
+    def attach(base, config):
+        seed.assert_called_once_with(42)
+        assert loader.from_pretrained.call_args.kwargs["device_map"] == {"": 0}
+        assert (config["r"], config["lora_alpha"], config["lora_dropout"]) == (32, 64, 0.0)
+        return SimpleNamespace(named_parameters=lambda: [])
+
+    monkeypatch.setitem(sys.modules, "peft", SimpleNamespace(LoraConfig=dict, get_peft_model=attach))
+    with pytest.raises(ValueError, match="trainable"):
+        train_qlora.main()
+
+
 def test_real_launch_path_refuses_mlp_before_optimizer(monkeypatch, tmp_path, launch):
     def faulty_adapter(base, config):
         import re
@@ -198,6 +264,9 @@ def test_nonfinite_step_blocks_export(monkeypatch, tmp_path, launch, loss):
     monkeypatch.setattr(train_qlora, "answer_only", lambda *_: [{}])
 
     def trainer(args, **kwargs):
+        assert args["learning_rate"] == 1.5e-5
+        assert args["num_train_epochs"] == 2 and args["gradient_accumulation_steps"] == 8
+        assert args["gradient_checkpointing"] and args["lr_scheduler_type"] == "cosine"
         # Transformers defaults to replacing a non-finite step with the running mean.
         mean = 1.0 if args.get("logging_nan_inf_filter", True) else (1.0 + loss) / 2
         return SimpleNamespace(

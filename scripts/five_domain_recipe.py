@@ -18,7 +18,8 @@ PROFILES = CONFIG["profiles"]
 def check_options(args):
     if any((args.merge, args.lora_mode == "all", args.online_rlvr, args.opd, args.delight_gate)):
         raise ValueError("five-domain training is unmerged, full-attention-only SFT")
-    if args.no_overfit_guard or not 0 < args.token_acc_cap <= 1 or args.acc_cap_window < 1:
+    if (args.no_overfit_guard or not 0 < args.token_acc_cap <= CONFIG["max_token_acc_cap"]
+            or not 1 <= args.acc_cap_window <= CONFIG["max_acc_cap_window"]):
         raise ValueError("five-domain training requires the overfit guard")
     if args.probe_rows < 1 or not 0 < args.replay_drift <= 1:
         raise ValueError("five-domain training requires the replay probe")
@@ -30,13 +31,11 @@ def configure(args):
         raise ValueError(f"choose one of {list(MODELS)} and {list(PROFILES)}")
     check_options(args)
     model = MODELS[family]
-    # Dense saturated at step 100/300 with 3e-5. Slow learning, never defer the stop.
-    if (args.token_acc_cap > model.get("max_token_acc_cap", 1)
-            or args.acc_cap_window > model.get("max_acc_cap_window", args.acc_cap_window)):
-        raise ValueError(f"{family} does not allow weakening the token-accuracy guard")
     settings = dict(
         model=model["model"],
         lr=model["lr"],
+        seed=args.seed,
+        lora_dropout=model["lora_dropout"],
         token_acc_cap=args.token_acc_cap,
         acc_cap_window=args.acc_cap_window,
         seq_len=PROFILES[gpu]["seq_len"],

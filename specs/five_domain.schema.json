@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SelfForge five-domain specialist task or trace",
+  "description": "One JSONL record. five_domain_corpus.py also checks the trace against the domain and index. General replay uses its existing schema and never counts toward specialist coverage.",
+  "type": "object",
+  "required": ["schema", "task_id", "domain", "index"],
+  "properties": {
+    "task_id": {"type": "string", "pattern": "^[a-z_]+/[0-9]+$"},
+    "domain": {"enum": ["inference_engineering", "rl", "sft", "pre_training", "training_post_training"]},
+    "index": {"type": "integer", "minimum": 0}
+  },
+  "oneOf": [
+    {
+      "required": ["prompt", "answer"],
+      "properties": {
+        "schema": {"const": "selfforge-domain-task/1"},
+        "prompt": {"type": "string", "minLength": 1},
+        "answer": {"type": "string", "pattern": "^-?[0-9]+$"}
+      }
+    },
+    {
+      "required": ["messages", "verified"],
+      "properties": {
+        "schema": {"const": "selfforge-domain-trace/1"},
+        "verified": {"const": true},
+        "messages": {
+          "type": "array", "minItems": 2, "maxItems": 2,
+          "prefixItems": [
+            {"properties": {"role": {"const": "user"}}},
+            {"properties": {"role": {"const": "assistant"}}}
+          ],
+          "allOf": [{"items": {
+            "type": "object", "required": ["role", "content"], "additionalProperties": false,
+            "properties": {"role": {"type": "string"}, "content": {"type": "string", "minLength": 1}}
+          }}]
+        }
+      }
+    }
+  ],
+  "unevaluatedProperties": false
+}

@@ -365,16 +365,71 @@ def live_view(result: PromoterResult) -> dict[str, Any]:
     }
 
 
-def lookup(result: PromoterResult, query: str, *, ngram: int = DEFAULT_NGRAM,
-           top: int = 3) -> list[tuple[str, float]]:
-    """Rank live facts against a query by subject/text n-gram overlap."""
-    qg = word_ngrams(query, ngram)
-    scored = [
-        (subject, _overlap(qg, v.ngrams))
-        for subject, v in result.live_facts.items()
-    ]
+def _top_scored(scored: list[tuple[str, float]], top: int) -> list[tuple[str, float]]:
     scored.sort(key=lambda t: (-t[1], t[0]))
     return [(s, round(score, 6)) for s, score in scored[:top] if score > 0]
+
+
+class FactIndex:
+    """ngram -> subjects inverted index over one fold.
+
+    A folded journal answers the same ranking question many times; scoring
+    every live fact per query costs |live_facts| set intersections. The
+    index pays one pass over the stored n-gram sets, then each lookup scores
+    only the subjects that share at least one query n-gram — every other
+    subject has overlap 0 and could never appear in the output.
+    """
+
+    __slots__ = ("_facts", "_postings", "_ngram")
+
+    def __init__(self, result: PromoterResult, *, ngram: int = DEFAULT_NGRAM) -> None:
+        if not isinstance(ngram, int) or isinstance(ngram, bool) or ngram < 1:
+            raise PromoterError("ngram must be >= 1")
+        postings: dict[tuple[str, ...], list[str]] = {}
+        for subject, version in result.live_facts.items():
+            for gram in version.ngrams:
+                postings.setdefault(gram, []).append(subject)
+        # Snapshot semantics: the index answers as of construction, so a
+        # later fold mutation can neither KeyError a removed subject nor
+        # serve a mutated ngram set against stale postings.
+        self._facts = {s: frozenset(v.ngrams)
+                       for s, v in result.live_facts.items()}
+        self._postings = postings
+        self._ngram = ngram
+
+    def lookup(self, query: str, *, ngram: int | None = None,
+               top: int = 3) -> list[tuple[str, float]]:
+        """Identical output to :func:`lookup`; only overlapping subjects are scored."""
+        if ngram is not None and ngram != self._ngram:
+            # Postings are frozen at this index's width: another width can
+            # neither be scored nor silently return an empty ranking.
+            raise PromoterError(
+                f"FactIndex was built with ngram={self._ngram}, "
+                f"got ngram={ngram}")
+        qg = word_ngrams(query, self._ngram)
+        candidates: set[str] = set()
+        for gram in qg:
+            candidates.update(self._postings.get(gram, ()))
+        # A negative `top` slices off the END of the full ranked list, where
+        # zero-overlap subjects sit. Only their count matters: keep the first
+        # len+top sorted candidates, matching the linear scan's slice.
+        limit = top if top >= 0 else max(0, len(self._facts) + top)
+        return _top_scored(
+            [(s, _overlap(qg, self._facts[s])) for s in candidates], limit)
+
+
+def lookup(result: PromoterResult | FactIndex, query: str, *, ngram: int | None = None,
+           top: int = 3) -> list[tuple[str, float]]:
+    """Rank live facts against a query by subject/text n-gram overlap.
+
+    A :class:`FactIndex` scores only overlapping subjects and uses its own
+    default n-gram width when the caller does not specify one.
+    """
+    if isinstance(result, FactIndex):
+        return result.lookup(query, ngram=ngram, top=top)
+    qg = word_ngrams(query, DEFAULT_NGRAM if ngram is None else ngram)
+    return _top_scored(
+        [(subject, _overlap(qg, v.ngrams)) for subject, v in result.live_facts.items()], top)
 
 
 def state_sha256(result: PromoterResult) -> str:

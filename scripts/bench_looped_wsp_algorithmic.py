@@ -34,7 +34,9 @@ METHOD = (
     "only labeled transitions are available. Neither result benchmarks LLM decoding. "
     "Width matches stored parameter budgets, not FLOPs. Weight bytes include stored positional Q/K tensors "
     "but exclude activations and optimizer state. Warm single-board timings include lookup planning and "
-    "readout, but not board generation or the oracle. Depth-cap rows reuse weights and stop at the ID "
+    "readout, but not board generation or the oracle. Each board runs WSP, MLP, MLP, WSP (ABBA). "
+    "The paired ratio is the median over boards of total MLP time divided by total WSP time; "
+    "exact-match counts each board once per method. Depth-cap rows reuse weights and stop at the ID "
     "horizon while keeping the OOD target."
 )
 
@@ -142,22 +144,30 @@ def _budget(arrays: tuple[np.ndarray, ...]) -> dict:
     return {"parameters": sum(a.size for a in arrays), "weight_bytes": sum(a.nbytes for a in arrays)}
 
 
+def _timed_predict(fn, board, loops: int):
+    start = perf_counter()
+    result = fn(board, loops)
+    return result, (perf_counter() - start) * 1000
+
+
 def _evaluate(predict, boards, targets, loops: int) -> dict:
-    # Warm both methods and alternate their order across identical boards.
-    names = tuple(predict)
+    names = (COMPILED, TRAINED)
     times = {name: [] for name in names}
     exact = dict.fromkeys(names, 0)
-    for fn in predict.values():
-        fn(boards[0], loops)
-    for i, (board, target) in enumerate(zip(boards, targets, strict=True)):
-        for name in names if i % 2 == 0 else names[::-1]:
-            start = perf_counter()
-            result = predict[name](board, loops)
-            times[name].append((perf_counter() - start) * 1000)
-            exact[name] += int(np.array_equal(result, target))
-    return {name: {"exact": exact[name], "accuracy": exact[name] / len(boards),
-                   "median_ms": float(np.median(times[name])), "p95_ms": float(np.percentile(times[name], 95))}
-            for name in names}
+    ratios = []
+    for name in names:
+        predict[name](boards[0], loops)
+    for board, target in zip(boards, targets, strict=True):
+        a1, b1, b2, a2 = [_timed_predict(predict[name], board, loops) for name in (*names, *names[::-1])]
+        ratios.append((b1[1] + b2[1]) / (a1[1] + a2[1]))
+        for name, (output, first_ms), (repeat, second_ms) in ((COMPILED, a1, a2), (TRAINED, b1, b2)):
+            np.testing.assert_array_equal(output, repeat, err_msg=f"{name} changed within an ABBA block")
+            times[name].extend((first_ms, second_ms))
+            exact[name] += int(np.array_equal(output, target))
+    results = {name: {"exact": exact[name], "accuracy": exact[name] / len(boards),
+                      "median_ms": float(np.median(times[name])), "p95_ms": float(np.percentile(times[name], 95))}
+               for name in names}
+    return {"results": results, "abba_mlp_over_wsp": float(np.median(ratios))}
 
 
 def _compare(task: GridTask, cfg: Config, rng: np.random.SeedSequence) -> dict:
@@ -195,7 +205,7 @@ def _compare(task: GridTask, cfg: Config, rng: np.random.SeedSequence) -> dict:
         for mode, loops in variants:
             splits.append({"split": name, "mode": mode, "grid_size": size, "target_steps": steps,
                            "executed_steps": loops, "samples": len(targets),
-                           "results": _evaluate(predict, boards[size], targets, loops)})
+                           **_evaluate(predict, boards[size], targets, loops)})
     return {"models": models, "splits": splits}
 
 
@@ -222,7 +232,7 @@ def benchmark(cfg: Config, workloads=DEFAULT_WORKLOADS) -> dict:
         if eligible:
             entry.update(_compare(TASKS[workload], cfg, seeds[workload]))
         results.append(entry)
-    return {"schema_version": 1, "config": asdict(cfg), "hardware": _hardware(),
+    return {"schema_version": 2, "config": asdict(cfg), "hardware": _hardware(),
             "method": METHOD, "workloads": results}
 
 
@@ -245,15 +255,16 @@ def markdown(receipt: dict) -> str:
                       f"{wsp_model['compile_ms']:.3f} compile |",
                       f"| Supervised MLP | {mlp_model['parameters']} | {mlp_model['weight_bytes']} | "
                       f"{mlp_model['fit_ms']:.3f} fit + {mlp_model['training_data_ms']:.3f} data |", "",
-                      "| Split | Grid | Loops / target | WSP exact | MLP exact | WSP ms p50 / p95 | MLP ms p50 / p95 |",
-                      "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"))
+                      "| Split | Grid | Loops / target | WSP exact | MLP exact | WSP ms p50 / p95 | MLP ms p50 / p95 | "
+                      "ABBA MLP / WSP |",
+                      "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"))
         for row in entry["splits"]:
             a, b = (row["results"][name] for name in (COMPILED, TRAINED))
             suffix = " (depth cap)" if row["mode"] == "depth_cap" else ""
             size, n = row["grid_size"], row["samples"]
             lines.append(f"| {row['split']}{suffix} | {size}×{size} | {row['executed_steps']}/{row['target_steps']} | "
                          f"{a['exact']}/{n} | {b['exact']}/{n} | {a['median_ms']:.3f} / {a['p95_ms']:.3f} | "
-                         f"{b['median_ms']:.3f} / {b['p95_ms']:.3f} |")
+                         f"{b['median_ms']:.3f} / {b['p95_ms']:.3f} | {row['abba_mlp_over_wsp']:.2f}× |")
     return "\n".join(lines) + "\n"
 
 

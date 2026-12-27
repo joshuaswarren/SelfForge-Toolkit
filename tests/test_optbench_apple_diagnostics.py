@@ -98,6 +98,7 @@ def test_paired_solve_delta_uses_common_tasks_and_whole_families():
     legacy = {"1": {"solved": True}, "2": {"solved": False}}
     missing = cmp.compare(legacy, legacy, "a", "b")["paired_solve_delta_b_minus_a"]
     assert missing["mean"] == 0 and missing["ci95"] is None
+    assert missing["bootstraps"] == 0 and missing["n_families"] is None
     assert delta({})["mean"] is delta({})["ci95"] is None
     b["0"]["family"] = "other"
     with pytest.raises(ValueError, match="family"):
@@ -146,6 +147,10 @@ def test_three_seed_requires_complete_matched_receipts():
         diag.three_seed_report([run, run, {"x": _row("x", "g", True)}])
     with pytest.raises(ValueError, match="family"):
         diag.three_seed_report([{"x": {"solved": True}}] * 3)
+    with pytest.raises(ValueError, match="family"):
+        diag.three_seed_report([{"x": _row("x", " ", True)}] * 3)
+    with pytest.raises(ValueError, match="unmatched"):
+        diag.three_seed_report([run, {**run, "y": _row("y", "f", False)}, run])
     with pytest.raises(ValueError, match="unmatched"):
         diag.three_seed_report([run, {}, run])
     with pytest.raises(ValueError, match="three"):

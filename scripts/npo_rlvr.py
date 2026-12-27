@@ -393,7 +393,7 @@ class LoRANesterovAnchor:
             for name, phi in self.anchor.items():
                 p = params[name]
                 saved[name] = p.data
-                p.data = phi.to(device=p.device, dtype=p.dtype).clone()
+                p.data = phi.to(device=p.device, dtype=p.dtype, copy=True)
         try:
             with torch.no_grad():
                 yield model

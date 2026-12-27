@@ -24,15 +24,12 @@ def _activation_factor(rows: torch.Tensor, weight: torch.Tensor) -> torch.Tensor
     """Return a factor X for the unit-trace activation Gram X.T @ X."""
     if rows.ndim not in (2, 3) or rows.shape[-1] != weight.shape[1]:
         raise ValueError("activations must be [rows, in_features] or [prompts, tokens, in_features]")
-    blocks = rows.to(weight)
     if rows.ndim == 2:
-        norm = torch.linalg.vector_norm(blocks)
-        if norm.item() == 0.0:
-            return weight.new_empty((0, weight.shape[1]))
-        return blocks / norm
-    if rows.shape[1] > 32:
-        positions = torch.arange(32, device=weight.device) * rows.shape[1] // 32
-        blocks = blocks.index_select(1, positions)
+        rows = rows.unsqueeze(0)
+    elif rows.shape[1] > 32:
+        positions = torch.arange(32, device=rows.device) * rows.shape[1] // 32
+        rows = rows.index_select(1, positions)
+    blocks = rows.to(weight)
     norms = torch.linalg.vector_norm(blocks, dim=(-2, -1))
     nonempty = norms > 0
     blocks = blocks[nonempty] / norms[nonempty, None, None]
@@ -89,19 +86,34 @@ def _spectral_step(hessian: torch.Tensor, gradient: torch.Tensor, time: float) -
         gamma, degree, cond_cap = (0.05, 32, 1e8) if is_f64 else (0.10, 14, 1e4)
         trace_bound = float(hessian.diagonal().sum().item())
         if math.isfinite(trace_bound) and 0.0 <= gamma * time * trace_bound <= cond_cap:
-            shifted = hessian * (gamma * time)
-            shifted.diagonal().add_(1.0)
-            factor, info = torch.linalg.cholesky_ex(shifted)
-            if int(info.item()) == 0:
-                coeffs = _cheb_phi1_coeffs(gamma, degree)
-                s_mat = torch.cholesky_inverse(factor)
-                s_mat.mul_(2.0).diagonal().sub_(1.0)
-                b1 = gradient * coeffs[-1]
-                b2 = gradient.new_zeros(gradient.shape)
-                for ck in coeffs[-2:0:-1]:
-                    b2.addmm_(b1, s_mat, beta=-1.0, alpha=2.0).add_(gradient, alpha=ck)
-                    b1, b2 = b2, b1
-                return b2.addmm_(b1, s_mat, beta=-1.0, alpha=1.0).add_(gradient, alpha=coeffs[0]).mul_(time)
+            # Cholesky reads one triangle only: symmetrise so FP32 Gram skew
+            # cannot silently select a side before the factorisation.
+            sym = hessian.add(hessian.mT).mul_(0.5)
+            # PSD certificate: the shifted factorisation below only proves
+            # I + gamma*t*H is definite (lambda_min > -1/(gamma*t)); the
+            # polynomial is fitted on x >= 0 and the Clenshaw series diverges
+            # off-interval, so a slightly indefinite H must fall back to eigh.
+            # A trace-scaled jitter admits exact-zero eigenvalues of singular
+            # Grams while bounding the residual S overshoot below ~1.02.
+            eps = (1e-12 if is_f64 else 1e-6) * max(trace_bound, 1.0)
+            cert = sym.clone()
+            cert.diagonal().add_(eps)
+            _, cert_info = torch.linalg.cholesky_ex(cert)
+            del cert
+            if int(cert_info.item()) == 0:
+                shifted = sym * (gamma * time)
+                shifted.diagonal().add_(1.0)
+                factor, info = torch.linalg.cholesky_ex(shifted)
+                if int(info.item()) == 0:
+                    coeffs = _cheb_phi1_coeffs(gamma, degree)
+                    s_mat = torch.cholesky_inverse(factor)
+                    s_mat.mul_(2.0).diagonal().sub_(1.0)
+                    b1 = gradient * coeffs[-1]
+                    b2 = gradient.new_zeros(gradient.shape)
+                    for ck in coeffs[-2:0:-1]:
+                        b2.addmm_(b1, s_mat, beta=-1.0, alpha=2.0).add_(gradient, alpha=ck)
+                        b1, b2 = b2, b1
+                    return b2.addmm_(b1, s_mat, beta=-1.0, alpha=1.0).add_(gradient, alpha=coeffs[0]).mul_(time)
 
     return _eigh_spectral_step(hessian, gradient, time)
 
@@ -113,6 +125,9 @@ def _dual_step(factors: list[torch.Tensor], residuals: list[torch.Tensor], time:
     return _spectral_step(joined @ joined.mT, projected, time) @ joined
 
 
+# Dispatch gate for the cached-Gram dense path. The count covers the resident
+# Gram stack (contributing * width^2); true peak also holds p_stack, g_stack,
+# m_stack and the delta stack, roughly 2-3x this figure before temporaries.
 _DENSE_GRAM_MAX_ELEMENTS = 16_000_000
 
 
@@ -321,15 +336,15 @@ def _dense_cached_gram_flow(
         for i in contributing:
             x, norm = rows[i], norms[i]
             if not x.numel():
-                g_i = p_stack[active_pos[i]].div_(norm)
+                g_i = p_stack[active_pos[i]] / norm
             elif not norm:
                 g_i = a_grams.pop(i)
             elif i in a_grams:
                 a = alphas[i]
-                g_i = a_grams.pop(i).mul_(a).add_(p_stack[active_pos[i]], alpha=(1.0 - a) / norm)
+                g_i = a_grams.pop(i) * a + p_stack[active_pos[i]] * ((1.0 - a) / norm)
             else:
                 a = alphas[i]
-                g_i = p_stack[active_pos[i]].mul_((1.0 - a) / norm).addmm_(x.mT, x, alpha=a)
+                g_i = torch.addmm(p_stack[active_pos[i]] * ((1.0 - a) / norm), x.mT, x, alpha=a)
             g_list.append(g_i)
         g_stack = torch.stack(g_list)
         contrib_pos = {i: idx for idx, i in enumerate(contributing)}

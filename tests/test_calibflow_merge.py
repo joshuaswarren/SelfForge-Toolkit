@@ -264,6 +264,49 @@ def test_cholesky_clenshaw_spectral_step_matches_eigh_and_handles_fallbacks():
         atol=1e-5,
     )
 
+    # The latent band: indefinite H whose shifted form I + gamma*t*H is still
+    # definite passes the shifted factorisation but evaluates the polynomial
+    # off-interval. The PSD certificate must route it to eigh instead.
+    evals, evecs = torch.linalg.eigh(h64)
+    evals[0] = -0.5  # inside (-1/(gamma*t), 0) for gamma=0.05, t=12.5
+    h_band = (evecs * evals) @ evecs.mT
+    assert torch.linalg.cholesky_ex(torch.eye(144, dtype=torch.float64) + 0.05 * 12.5 * h_band)[1].item() == 0
+    torch.testing.assert_close(
+        cm._spectral_step(h_band, g64, 12.5),
+        cm._eigh_spectral_step(h_band, g64, 12.5),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+
+
+def test_clenshaw_recurrence_matches_direct_chebyshev_sum():
+    # Worked check: the fused b2.addmm_ chain must equal the explicit
+    # sum_k c_k T_k(S) @ G (T_0 = I, T_1 = S, T_{k+1} = 2 S T_k - T_{k-1}).
+    rng = torch.Generator().manual_seed(2718)
+    for dtype, gamma, degree, n, q, time in (
+        (torch.float64, 0.05, 32, 144, 16, 12.5),
+        (torch.float64, 0.05, 32, 144, 8, 1.0),
+        (torch.float32, 0.10, 14, 128, 20, 0.3),
+        (torch.float32, 0.10, 14, 96, 12, 40.0),
+    ):
+        f = torch.randn((n, n + 24), generator=rng, dtype=dtype) * 0.1
+        h = f @ f.mT
+        g = torch.randn((q, n), generator=rng, dtype=dtype)
+        coeffs = cm._cheb_phi1_coeffs(gamma, degree)
+        s_mat = 2.0 * torch.linalg.inv(torch.eye(n, dtype=dtype) + gamma * time * h) - torch.eye(n, dtype=dtype)
+        t_prev, t_cur = torch.eye(n, dtype=dtype), s_mat.clone()
+        direct = coeffs[0] * g + coeffs[1] * (g @ t_cur)
+        for ck in coeffs[2:]:
+            t_next = 2.0 * (t_cur @ s_mat) - t_prev
+            t_prev, t_cur = t_cur, t_next
+            direct += ck * (g @ t_cur)
+        direct *= time
+        torch.testing.assert_close(
+            cm._spectral_step(h, g, time), direct,
+            rtol=1e-4 if dtype == torch.float32 else 1e-10,
+            atol=1e-4 if dtype == torch.float32 else 1e-10,
+        )
+
 
 @pytest.mark.parametrize(
     ("out_dim", "width", "act_rows", "lam", "zero_spec", "drop_act"),
@@ -279,6 +322,11 @@ def test_cholesky_clenshaw_spectral_step_matches_eigh_and_handles_fallbacks():
         (12, 16, (20, 22, 18, 20), 1.0, False, False),     # out < W, n >= W
         (20, 16, (20, 0, 24, 18), 0.5, True, False),       # out >= W, mixed n >= W & empty, zero delta
         (24, 16, (0, 0, 0, 0), 0.0, False, True),          # out > W, no activations
+        # contributing-superset-active with batched wide activations: the zero
+        # delta expert (norm==0) shares a_batch views with two same-shape wide
+        # active experts, and lam>0 with anchor rows >= width.
+        (10, 16, (18, 18, 0, 18), 1.0, True, False),
+        (10, 16, (20, 20, 0, 20), 0.7, True, False),
     ],
 )
 def test_dual_cached_dense_and_streaming_dense_agree_in_fp64(

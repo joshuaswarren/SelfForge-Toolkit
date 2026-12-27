@@ -173,7 +173,7 @@ def launch(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("placement", ["cpu", "meta", "missing"])
-def test_35b_keeps_only_frozen_ngram_table_off_gpu(launch, placement):
+def test_35b_keeps_only_frozen_ngram_table_off_gpu(launch, placement, monkeypatch):
     import torch
     import transformers
 
@@ -189,15 +189,23 @@ def test_35b_keeps_only_frozen_ngram_table_off_gpu(launch, placement):
     weight = torch.nn.Parameter(torch.empty(4, 2, device="meta" if placement == "meta" else "cpu"))
     launch.get_parameter = Mock(return_value=weight)
     loader.from_pretrained = Mock(return_value=launch)
+    launch.config = fake_model("SelfForge-35B").config
+    launch.eval = Mock(return_value=launch)
+    shared = Mock(wraps=train_qlora.load_nf4)
+    monkeypatch.setattr(train_qlora, "load_nf4", shared)
 
     if placement != "cpu":
         with pytest.raises(ValueError, match="ngram"):
-            train_qlora.load_nf4(base, revision="pinned")
+            recipe.load_for_inference("SelfForge-35B", revision="pinned")
+        launch.eval.assert_not_called()
         if placement == "missing":
             loader.from_pretrained.assert_not_called()
         return
 
-    model = train_qlora.load_nf4(base, revision="pinned")
+    model = recipe.load_for_inference("SelfForge-35B", revision="pinned")
+    shared.assert_called_once_with(base, revision="pinned")
+    launch.eval.assert_called_once_with()
+    assert model.config.use_cache is True
     transformers.AutoConfig.from_pretrained.assert_called_once_with(base, revision="pinned")
     kwargs = loader.from_pretrained.call_args.kwargs
     assert kwargs["revision"] == "pinned"
@@ -208,6 +216,14 @@ def test_35b_keeps_only_frozen_ngram_table_off_gpu(launch, placement):
     )
     model.get_parameter.assert_called_once_with(table)
     assert not weight.requires_grad
+
+
+def test_inference_rejects_wrong_checkpoint(monkeypatch):
+    model = Mock()
+    model.eval.return_value = fake_model("SelfForge-12B")
+    monkeypatch.setattr(train_qlora, "load_nf4", Mock(return_value=model))
+    with pytest.raises(ValueError, match="wrong checkpoint"):
+        recipe.load_for_inference("SelfForge-35B", revision="pinned")
 
 
 def test_dense_uses_seeded_gen7_lora_geometry(monkeypatch, launch):

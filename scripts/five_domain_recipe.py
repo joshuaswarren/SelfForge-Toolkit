@@ -70,6 +70,16 @@ def targets(model, family):
     return projection_paths(model, layers)
 
 
+def load_for_inference(family, *, revision):
+    """Load the pinned base for replay or adapter evaluation."""
+    from train_qlora import load_nf4
+
+    model = load_nf4(MODELS[family]["model"], revision=revision).eval()
+    targets(model, family)
+    model.config.use_cache = True
+    return model
+
+
 def verify_trainables(policy, paths):
     expected = {f"base_model.model.{path}.lora_{side}.default.weight" for path in paths for side in "AB"}
     actual = {name for name, p in policy.named_parameters() if p.requires_grad}

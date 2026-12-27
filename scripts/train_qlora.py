@@ -270,15 +270,16 @@ def main() -> int:
     model = load_nf4(args.model)
     model.config.use_cache = False
 
-    if args.online_rlvr:
-        torch.manual_seed(args.seed)  # initialize LoRA as well as seeding online rollouts
+    if recipe or args.online_rlvr:
+        torch.manual_seed(args.seed)  # Trainer seeds too late for LoRA initialization.
     if recipe:
         plan["targets"] = recipe.targets(model, plan["family"])
         targets = target_regex(plan["targets"])
     else:
         targets = peft_targets(model, args.lora_mode, _LEGACY_LORA_TARGETS)
     lora = LoraConfig(
-        r=args.lora_r, lora_alpha=args.lora_alpha, lora_dropout=0.0 if args.online_rlvr else 0.05,
+        r=args.lora_r, lora_alpha=args.lora_alpha,
+        lora_dropout=0.0 if args.online_rlvr else plan.get("lora_dropout", 0.05),
         target_modules=targets,
         task_type="CAUSAL_LM",
     )

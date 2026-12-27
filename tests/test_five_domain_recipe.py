@@ -46,7 +46,9 @@ def test_six_gated_launches(monkeypatch, capsys, family, gpu, seq):
     assert plan["family"] == family and plan["gpu"] == gpu
     assert plan["publish_repo"] == f"joshuaswarren/{family}"
     assert plan["lora_mode"] == "attention" and plan["answer_only"]
-    assert plan["lr"] <= 3e-5 and plan["seq_len"] == seq
+    expected_lr = {"SelfForge-35B": 2e-5, "SelfForge-30B-Dense": 8e-6, "SelfForge-12B": 2e-5}
+    assert plan["lr"] == expected_lr[family] and plan["seq_len"] == seq
+    assert plan["token_acc_cap"] == 0.95 and plan["acc_cap_window"] == 3
     assert set(plan["domains"]) == set(corpus.DOMAINS)
 
 
@@ -56,6 +58,14 @@ def test_no_legacy_target_or_scope_override(monkeypatch):
         monkeypatch.setattr(sys, "argv", cli("SelfForge-35B", "colab-a100") + extra)
         assert train_qlora.main() == 44
     monkeypatch.setattr(sys, "argv", cli("SelfForge-9B", "colab-a100"))
+    assert train_qlora.main() == 44
+
+
+@pytest.mark.parametrize("cap,window", [(0, 3), (0.95, 0), (0.99, 3), (0.95, 10)])
+def test_dense_refuses_disabled_or_weakened_guard(monkeypatch, cap, window):
+    monkeypatch.setattr(corpus, "preflight", lambda path: ([], {}))
+    argv = cli("SelfForge-30B-Dense", "cloudrift-96gb")
+    monkeypatch.setattr(sys, "argv", argv + ["--token-acc-cap", str(cap), "--acc-cap-window", str(window)])
     assert train_qlora.main() == 44
 
 
@@ -119,6 +129,16 @@ def test_device_and_completion_gates():
         trainer.state.global_step = steps
         with pytest.raises(ValueError, match="failed run"):
             recipe.verify_run(trainer, loss)
+
+
+@pytest.mark.parametrize("step", [100, 209, 210, 220, 300])
+def test_cloudrift_export_floor(step):
+    trainer = SimpleNamespace(state=SimpleNamespace(max_steps=300, global_step=step))
+    if step < 210:
+        with pytest.raises(ValueError, match=f"{step}/300 steps"):
+            recipe.verify_run(trainer, 0.7412)
+    else:
+        assert recipe.verify_run(trainer, 0.7412)["steps_completed"] == step
 
 
 @pytest.fixture

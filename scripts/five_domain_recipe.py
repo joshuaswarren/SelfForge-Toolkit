@@ -30,9 +30,15 @@ def configure(args):
         raise ValueError(f"choose one of {list(MODELS)} and {list(PROFILES)}")
     check_options(args)
     model = MODELS[family]
+    # Dense saturated at step 100/300 with 3e-5. Slow learning, never defer the stop.
+    if (args.token_acc_cap > model.get("max_token_acc_cap", 1)
+            or args.acc_cap_window > model.get("max_acc_cap_window", args.acc_cap_window)):
+        raise ValueError(f"{family} does not allow weakening the token-accuracy guard")
     settings = dict(
         model=model["model"],
         lr=model["lr"],
+        token_acc_cap=args.token_acc_cap,
+        acc_cap_window=args.acc_cap_window,
         seq_len=PROFILES[gpu]["seq_len"],
         epochs=2,
         lora_mode="attention",

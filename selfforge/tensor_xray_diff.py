@@ -1,13 +1,15 @@
 """Pure-NumPy HTTP byte-range tensor diffing, spectral surgery forensics, and thin-QR LoRA SVD.
 
 Builds on ``selfforge.tensor_xray``'s strict HTTP 206 Range contract (zero
-fallback to full GETs; untouched weight payloads are never read) and adds:
+fallback to full GETs) and adds:
 
 1. Pure-NumPy Safetensors dtype decoding (``F64``, ``F32``, ``F16``, ``BF16``,
    ``F8_E4M3`` with optional float or UE8M0 block scales, ``F8_E5M2``, and
    integer/bool types) with zero PyTorch or C-extension dependency.
 2. Coalesced byte-range fetching for selected anchor tensors (or bounded row
-   slices) across remote Hugging Face revisions (single-file or sharded via
+   slices): spans within 64 KiB of each other are merged into one request, so
+   bytes between two nearby selected tensors may also be fetched. Works across
+   remote Hugging Face revisions (single-file or sharded via
    ``model.safetensors.index.json``) and local ``.safetensors`` files via
    ``seek()``.
 3. Exact smaller-dimension Gram SVD spectrum analysis, Baik-Ben Arous-Peche
@@ -375,7 +377,7 @@ def fetch_tensors_decoded(
     coalesce_gap: int = DEFAULT_COALESCE_GAP,
     out_dtype: np.dtype | type = np.float32,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, int]]:
-    """Fetch only the exact byte ranges of ``tensor_names`` and decode in pure NumPy."""
+    """Fetch the byte ranges of ``tensor_names`` (spans within ``coalesce_gap`` are merged) and decode in pure NumPy."""
     by_name = {t["name"]: t for t in source.header["tensors"]}
     payload_start = int(source.header["payload_start"])
 
@@ -992,8 +994,12 @@ def _resolve_local_checkpoint(
     index_path = p / "model.safetensors.index.json"
     if index_path.is_file():
         doc = json.loads(index_path.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict):
+            raise tx.FormatError(f"{index_path}: not a JSON object")
         wmap = doc.get("weight_map")
-        if not isinstance(wmap, dict) or not wmap:
+        if not isinstance(wmap, dict) or not wmap or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in wmap.items()
+        ):
             raise tx.FormatError(f"{index_path}: missing weight_map")
         return {"mode": "local", "label": str(p), "single_file": None, "root": p, "weight_map": wmap}
     for cand in ("model.safetensors", "adapter_model.safetensors"):
@@ -1053,8 +1059,12 @@ def _resolve_remote_checkpoint(
             doc = json.loads(raw)
         except json.JSONDecodeError as exc:
             raise tx.FormatError(f"{label}: model.safetensors.index.json invalid JSON: {exc}") from None
+        if not isinstance(doc, dict):
+            raise tx.FormatError(f"{label}: model.safetensors.index.json is not a JSON object")
         wmap = doc.get("weight_map")
-        if not isinstance(wmap, dict) or not wmap:
+        if not isinstance(wmap, dict) or not wmap or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in wmap.items()
+        ):
             raise tx.FormatError(f"{label}: model.safetensors.index.json missing weight_map")
         return {
             "mode": "remote", "label": label, "repo": repo, "rev": rev, "tree": tree,
@@ -1082,10 +1092,16 @@ def _open_shard(
     max_header: int,
 ) -> LocalSafetensorsFile | RemoteSafetensorsFile:
     if resolved["mode"] == "local":
-        full = shard_path if isinstance(shard_path, Path) else resolved["root"] / shard_path
+        full = shard_path if isinstance(shard_path, Path) else resolved["root"] / str(shard_path)
+        if resolved["root"].resolve() not in full.resolve().parents:
+            raise tx.FormatError(f"{resolved['label']}: shard path escapes root: {shard_path}")
         return LocalSafetensorsFile(full, max_header=max_header)
     assert client is not None
-    sp = str(shard_path)
+    if not isinstance(shard_path, str):
+        raise tx.FormatError(f"{resolved['label']}: shard name is not a string: {shard_path!r}")
+    if shard_path not in resolved["tree"]:
+        raise tx.HubError(f"{resolved['label']}: shard not in repo tree: {shard_path}")
+    sp = shard_path
     return RemoteSafetensorsFile(
         client, resolved["repo"], resolved["rev"], sp,
         tree_entry=resolved["tree"].get(sp), max_header=max_header,
@@ -1334,6 +1350,8 @@ def cmd_lora_svd(
             label = str(p)
         if cfg_path.is_file():
             config = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if not isinstance(config, dict):
+                raise tx.FormatError(f"{cfg_path}: not a JSON object")
         source: LocalSafetensorsFile | RemoteSafetensorsFile = LocalSafetensorsFile(
             weights_path, max_header=max_header
         )
@@ -1353,6 +1371,8 @@ def cmd_lora_svd(
                 config = json.loads(raw_cfg)
             except json.JSONDecodeError as exc:
                 raise tx.FormatError(f"{label}: adapter_config.json invalid JSON: {exc}") from None
+            if not isinstance(config, dict):
+                raise tx.FormatError(f"{label}: adapter_config.json is not a JSON object")
         source = RemoteSafetensorsFile(
             client, repo, rev, weights_name,
             tree_entry=tree.get(weights_name), max_header=max_header,

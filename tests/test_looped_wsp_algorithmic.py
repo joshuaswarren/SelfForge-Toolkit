@@ -1,6 +1,6 @@
 """Oracles, tied rollouts, scope and CPU receipts for the algorithmic benchmark."""
 from dataclasses import replace
-from itertools import product
+from itertools import accumulate, product
 import json
 import math
 
@@ -108,13 +108,47 @@ def test_applicability_skips_dense_moe_and_unregistered_without_execution(monkey
     assert all(bench.applicability(name)[0] for name in TASKS)
 
 
+def test_abba_pairs_identical_boards_and_counts_exact_once(monkeypatch):
+    calls = []
+
+    def record(name, correct_boards):
+        def predict(board, loops):
+            calls.append((name, board, loops))
+            return board in correct_boards
+        return predict
+
+    a, b = bench.COMPILED, bench.TRAINED
+    predict = {a: record(a, {0, 1, 2}), b: record(b, {1})}
+    # Per-board B/A ratios: 4, 2, 1; dividing global medians would give 4/3.
+    durations = (1, 4, 4, 1, 3, 6, 6, 3, 4, 4, 4, 4)
+    starts, stops = accumulate((0, *durations)), accumulate(durations)
+    clock = (tick for pair in zip(starts, stops) for tick in pair)
+    monkeypatch.setattr(bench, "perf_counter", lambda: next(clock))
+    evaluation = bench._evaluate(predict, [0, 1, 2], [True] * 3, 5)
+    assert calls == [(a, 0, 5), (b, 0, 5)] + [
+        (name, board, 5) for board in range(3) for name in (a, b, b, a)
+    ]
+    assert evaluation["abba_mlp_over_wsp"] == 2
+    assert evaluation["results"] == {
+        a: {"exact": 3, "accuracy": 1, "median_ms": 3000, "p95_ms": 4000},
+        b: {"exact": 1, "accuracy": 1 / 3, "median_ms": 4000, "p95_ms": 6000},
+    }
+
+
+def test_abba_rejects_drift_between_identical_rollouts():
+    changing = iter((True, True, False))
+    predict = {bench.COMPILED: lambda *_: next(changing), bench.TRAINED: lambda *_: True}
+    with pytest.raises(AssertionError, match="changed within an ABBA block"):
+        bench._evaluate(predict, [0], [True], 5)
+
+
 def test_cli_json_markdown_schema_and_seed_replay(tmp_path):
     json_path, md_path = tmp_path / "receipt.json", tmp_path / "receipt.md"
     flags = [arg for k, v in vars(SMOKE).items() for arg in ("--" + k.replace("_", "-"), str(v))]
     assert bench.main([*flags, "--json", str(json_path), "--markdown", str(md_path)]) == 0
     receipt = json.loads(json_path.read_text(encoding="utf-8"))
     assert set(receipt) == {"schema_version", "config", "hardware", "method", "workloads"}
-    assert receipt["schema_version"] == 1
+    assert receipt["schema_version"] == 2
     assert receipt["config"] == vars(SMOKE)
     hw = receipt["hardware"]
     assert hw["device"] == "cpu" and hw["cpu"] and hw["numpy"] == np.__version__
@@ -136,6 +170,7 @@ def test_cli_json_markdown_schema_and_seed_replay(tmp_path):
         ]
         for row, other in zip(task["splits"], rerun["splits"], strict=True):
             assert row["samples"] == SMOKE.eval_boards
+            assert math.isfinite(row["abba_mlp_over_wsp"]) and row["abba_mlp_over_wsp"] > 0
             for name, metric in row["results"].items():
                 assert set(metric) == {"exact", "accuracy", "median_ms", "p95_ms"}
                 assert 0 <= metric["exact"] <= row["samples"]
@@ -147,6 +182,7 @@ def test_cli_json_markdown_schema_and_seed_replay(tmp_path):
     report = md_path.read_text(encoding="utf-8")
     assert report == bench.markdown(receipt)
     assert "seed=18156" in report and "joint_ood (depth cap)" in report
+    assert "ABBA MLP / WSP" in report
     assert "## dense_lm\n\nSkipped:" in report and "## moe_lm\n\nSkipped:" in report
 
 

@@ -42,6 +42,16 @@ def text_layer_schedule(config: Any) -> tuple[bool, set[int] | None]:
     kinds = _field(text, "layer_types") or _field(text, "layers_block_type")
     depth = _field(text, "num_hidden_layers")
     indices = _field(text, "attn_layer_indices")
+    if kinds is not None and (
+        not isinstance(kinds, (list, tuple))
+        or not all(isinstance(k, str) for k in kinds)
+    ):
+        raise ValueError("layer_types/layers_block_type must be a list of strings")
+    if indices is not None and (
+        not isinstance(indices, (list, tuple))
+        or not all(isinstance(i, int) and not isinstance(i, bool) for i in indices)
+    ):
+        raise ValueError("attn_layer_indices must be a list of ints")
     families = (str(_field(text, "model_type", "")), str(_field(config, "model_type", "")))
     hybrid = (
         bool(kinds and _RECURRENT.intersection(kinds))

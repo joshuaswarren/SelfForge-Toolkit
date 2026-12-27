@@ -168,6 +168,44 @@ def launch(monkeypatch, tmp_path):
     return model
 
 
+@pytest.mark.parametrize("placement", ["cpu", "meta", "missing"])
+def test_35b_keeps_only_frozen_ngram_table_off_gpu(launch, placement):
+    import torch
+    import transformers
+
+    base = recipe.MODELS["SelfForge-35B"]["model"]
+    table = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight"
+    expert = "model.language_model.layers.1.mlp.experts.gate_up_proj"
+    offsets = "model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets"
+    keys = [expert, offsets] if placement == "missing" else [expert, offsets, table]
+    config = SimpleNamespace(model_type="qwen4_moe")
+    transformers.AutoConfig = SimpleNamespace(from_pretrained=Mock(return_value=config))
+    loader = transformers.AutoModelForImageTextToText
+    loader.from_config = Mock(return_value=SimpleNamespace(state_dict=lambda: dict.fromkeys(keys)))
+    weight = torch.nn.Parameter(torch.empty(4, 2, device="meta" if placement == "meta" else "cpu"))
+    launch.get_parameter = Mock(return_value=weight)
+    loader.from_pretrained = Mock(return_value=launch)
+
+    if placement != "cpu":
+        with pytest.raises(ValueError, match="ngram"):
+            train_qlora.load_nf4(base, revision="pinned")
+        if placement == "missing":
+            loader.from_pretrained.assert_not_called()
+        return
+
+    model = train_qlora.load_nf4(base, revision="pinned")
+    transformers.AutoConfig.from_pretrained.assert_called_once_with(base, revision="pinned")
+    kwargs = loader.from_pretrained.call_args.kwargs
+    assert kwargs["revision"] == "pinned"
+    assert kwargs["device_map"] == model.hf_device_map == {expert: 0, offsets: 0}
+    assert kwargs["quantization_config"] == dict(
+        load_in_4bit=True, bnb_4bit_quant_type="nf4",
+        bnb_4bit_compute_dtype=torch.bfloat16, bnb_4bit_use_double_quant=True,
+    )
+    model.get_parameter.assert_called_once_with(table)
+    assert not weight.requires_grad
+
+
 def test_real_launch_path_refuses_mlp_before_optimizer(monkeypatch, tmp_path, launch):
     def faulty_adapter(base, config):
         import re

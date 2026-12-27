@@ -123,6 +123,49 @@ def answer_only(rows: list[dict], tokenizer, seq_len: int) -> list[dict]:
     return out
 
 
+def load_nf4(base, *, revision=None):
+    """Use the same checkpoint placement for replay, SFT and evaluation."""
+    import torch
+    from transformers import AutoModelForImageTextToText, BitsAndBytesConfig
+    from five_domain_recipe import MODELS
+
+    device_map = {"": 0}
+    tables = []
+    if base == MODELS["SelfForge-35B"]["model"]:
+        from transformers import AutoConfig
+
+        config = AutoConfig.from_pretrained(base, revision=revision)
+        with torch.device("meta"):
+            skeleton = AutoModelForImageTextToText.from_config(config, dtype=torch.bfloat16)
+        # Qwen4 does the lookup on the table's device. Leave it unmapped (CPU):
+        # an explicit CPU offload hook would page all 38 GiB back in on forward.
+        keys = skeleton.state_dict().keys()
+        tables = [key for key in keys if key.endswith(".ple.ple_embedding.ngram_embedding.weight")]
+        if not tables:
+            raise ValueError("missing Qwen4 ngram table; refusing all-GPU load")
+        device_map = dict.fromkeys(keys - set(tables), 0)
+
+    bnb = BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_compute_dtype=torch.bfloat16,
+        bnb_4bit_use_double_quant=True,
+    )
+    model = AutoModelForImageTextToText.from_pretrained(
+        base, revision=revision, quantization_config=bnb,
+        attn_implementation="sdpa", dtype=torch.bfloat16,
+        device_map=device_map)
+    if tables:
+        for name in tables:
+            table = model.get_parameter(name)
+            if table.device.type != "cpu":
+                raise ValueError(f"expected CPU ngram table: {name}")
+            table.requires_grad_(False)
+        # Single-device maps don't install dispatch hooks. Prevent Trainer.to(cuda).
+        model.hf_device_map = device_map
+    return model
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
@@ -208,8 +251,7 @@ def main() -> int:
 
     import torch
     from peft import LoraConfig, get_peft_model
-    from transformers import (AutoModelForImageTextToText, AutoTokenizer,
-                              BitsAndBytesConfig)
+    from transformers import AutoTokenizer
 
     if recipe:
         recipe.check_device(torch.cuda.get_device_properties(0), args.five_domain)
@@ -225,16 +267,7 @@ def main() -> int:
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
 
-    bnb = BitsAndBytesConfig(
-        load_in_4bit=True,
-        bnb_4bit_quant_type="nf4",
-        bnb_4bit_compute_dtype=torch.bfloat16,
-        bnb_4bit_use_double_quant=True,
-    )
-    model = AutoModelForImageTextToText.from_pretrained(
-        args.model, quantization_config=bnb,
-        attn_implementation="sdpa", dtype=torch.bfloat16,
-        device_map={"": 0})
+    model = load_nf4(args.model)
     model.config.use_cache = False
 
     if args.online_rlvr:

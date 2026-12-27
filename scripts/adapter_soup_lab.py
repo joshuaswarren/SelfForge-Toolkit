@@ -535,7 +535,6 @@ def concat_lora_soup(
         As = [sd[ka] for sd in parents]
         Bs = [sd[kb] for sd in parents]
         r_out = sum(int(A.shape[0]) for A in As)
-        wide = torch.promote_types(Bs[0].dtype, torch.float32)
         if not _in_layer_scope(prefix, layer_indices):
             # Outside the scoped modules the full SFT delta is retained, not
             # the w_sft blend. It is expressed in the concatenated rank
@@ -554,7 +553,8 @@ def concat_lora_soup(
         blocks = []
         for B, w, ratio in zip(Bs, weights, ratios):
             factor = w * (1.0 if ratio is None else ratio / s_out)
-            blocks.append((B.to(wide) * factor).to(B.dtype))
+            # PyTorch scalar mul uses FP32 opmath for FP16/BF16 without materializing a wide B.
+            blocks.append(B * factor)
         out[kb] = torch.cat(blocks, dim=1).contiguous()
     return out
 

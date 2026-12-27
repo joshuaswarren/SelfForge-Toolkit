@@ -162,13 +162,27 @@ def attempts(n, start=100, task="task"):
     return [rsi(task_id=f"{task}-{i}", trace_id=f"t-{i}", prompt=CONTRACT, source=words(start + i, 40)) for i in range(n)]
 
 
-def test_a_prompt_contract_every_trace_repeats_is_boilerplate(tmp_path, capsys):
-    traces = attempts(12)
-    for trained in ([rsi(task_id="seen", prompt=CONTRACT, source=words(300, 40))],
-                    attempts(12, start=400, task="old")):
-        code, report = run(tmp_path, {"rsi": traces}, trained, capsys)
-        assert code == 0 and report["ok"] is True
-        assert report["kinds"]["rsi"]["boilerplate_rows"] == 12
+def test_a_prompt_contract_many_training_attempts_carry_is_boilerplate(tmp_path, capsys):
+    code, report = run(tmp_path, {"rsi": attempts(12)}, attempts(12, start=400, task="old"), capsys)
+    assert code == 0 and report["ok"] is True
+    assert report["kinds"]["rsi"]["boilerplate_rows"] == 12
+
+
+def test_a_prompt_contract_few_training_rows_carry_is_reported(tmp_path, capsys):
+    """From the hashes alone a contract one training row carries is the same shape as an answer that ten
+    traces repeat, so it is reported rather than excused."""
+    code, report = run(tmp_path, {"rsi": attempts(12)}, [rsi(task_id="seen", prompt=CONTRACT, source=words(300, 40))], capsys)
+    assert code == 1 and report["overlapping"] == 12 and report["kinds"]["rsi"]["boilerplate_rows"] == 0
+    assert {hit["shared"] for hit in report["kinds"]["rsi"]["overlaps"]} == {6}  # the contract's six windows
+
+
+def test_the_same_leak_in_ten_traces_is_still_a_leak(tmp_path, capsys):
+    """Ten attempts whose prompt is a training response, each padded with its own answer."""
+    leaked = words(31, 40)
+    traces = [{"prompt": leaked, "response": words(50 + i, 80)} for i in range(10)]
+    code, report = run(tmp_path, {"inference": traces}, [{"prompt": "Explain", "response": leaked}], capsys)
+    assert code == 1 and report["overlapping"] == 10 and report["kinds"]["inference"]["boilerplate_rows"] == 0
+    assert {hit["shared"] for hit in report["kinds"]["inference"]["overlaps"]} == {28}
 
 
 def test_a_shared_task_id_is_never_boilerplate(tmp_path, capsys):
@@ -180,7 +194,7 @@ def test_a_shared_task_id_is_never_boilerplate(tmp_path, capsys):
 
 def test_boilerplate_does_not_hide_a_leaked_answer(tmp_path, capsys):
     traces = attempts(12)
-    trained = [rsi(task_id="seen", prompt=CONTRACT, source=traces[5]["source"])]
+    trained = attempts(9, start=400, task="old") + [rsi(task_id="seen", prompt=CONTRACT, source=traces[5]["source"])]
     code, report = run(tmp_path, {"rsi": traces}, trained, capsys)
     assert code == 1 and report["kinds"]["rsi"]["boilerplate_rows"] == 11
     [hit] = report["kinds"]["rsi"]["overlaps"]
@@ -222,13 +236,13 @@ def test_a_trace_with_no_window_is_reported_unscreened(tmp_path, capsys):
 
 
 def test_duplicate_training_rows_do_not_hide_a_leak(tmp_path, capsys):
-    """Nine identical training rows make every shared window look like boilerplate on the training side;
-    a trace that pads the leak with its own text must still be flagged."""
+    """Twelve identical training rows would make every shared window look like boilerplate; a trace that
+    pads the leak with its own text must still be flagged. They count once."""
     leaked = words(26, 40)
     for trace in ({"prompt": leaked, "response": words(27, 60)}, {"prompt": "Explain", "response": f"{leaked} {words(28, 60)}"}):
-        code, report = run(tmp_path, {"inference": [trace]}, [{"prompt": "Explain", "response": leaked}] * 9, capsys)
+        code, report = run(tmp_path, {"inference": [trace]}, [{"prompt": "Explain", "response": leaked}] * 12, capsys)
         [hit] = report["kinds"]["inference"]["overlaps"]
-        assert code == 1 and hit["shared"] == 28
+        assert code == 1 and hit["shared"] == 28 and report["train"]["rows"] == 12
 
 
 def test_an_id_only_trace_with_no_window_is_flagged_not_a_crash(tmp_path, capsys):

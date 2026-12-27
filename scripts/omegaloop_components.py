@@ -126,8 +126,8 @@ def omegaloop_mtp_loss(
     loss = (per_pos * weights).sum() / (weights.sum() * b)
     stats = {
         "loss": float(loss.detach()),
-        "ce_mean": float(ce.mean().detach()),
-        "l1_mean": float(l1.mean().detach()),
+        "ce_mean": float((ce * weights).sum().detach() / (weights.sum() * b)),
+        "l1_mean": float((l1 * weights).sum().detach() / (weights.sum() * b)),
         "weight_sum": float(weights.sum()),
     }
     return loss, stats
@@ -1271,7 +1271,7 @@ def autoregressive_decode(
     next_tok = out.logits[:, -1:, :].argmax(dim=-1)
     generated = [next_tok]
     pos = prompt_ids.shape[1]
-    core_passes = 0
+    core_passes = target_depth
 
     for _ in range(max_new_tokens - 1):
         out = backbone.forward_with_cache(
@@ -1344,8 +1344,8 @@ def aggressive_speculative_decode(
 
     rounds = 0
     total_blocks = 0
-    target_core_passes = 0
-    naive_verify_passes = 0
+    target_core_passes = target_depth
+    naive_verify_passes = target_depth
     drafter_passes = 0
     total_committed_in_rounds = 0
 
@@ -1360,7 +1360,7 @@ def aggressive_speculative_decode(
         for b_idx in range(max_draft_blocks):
             blocks_this_round += 1
             drafter_passes += 1
-            first_pass_kv = cache.first_pass_view(drafter.options.kv_context_pass)
+            first_pass_kv = cache.first_pass_view(drafter.options.kv_context_pass).slice_prefix(cur_pos)
             draft_logits = drafter.forward_block(cur_anchor, first_pass_kv, anchor_pos=cur_pos)
             draft_ids = draft_logits[0].argmax(dim=-1)  # [M]
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import sys
+from os.path import commonprefix
 from pathlib import Path
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[1])
@@ -75,4 +76,23 @@ def projection_paths(model, layers):
 
 
 def target_regex(paths):
-    return r"\A(?:" + "|".join(map(re.escape, paths)) + r")\Z"
+    # Match the shared text path once, then reject each attention parent only once.
+    grouped: dict[str, list[str]] = {}
+    atoms = []
+    for path in paths:
+        parent, sep, name = path.rpartition(".")
+        if sep:
+            grouped.setdefault(parent, []).append(name)
+        else:
+            atoms.append(path)
+    alts = [re.escape(a) for a in atoms]
+    if grouped:
+        # commonprefix is a character-level prefix (layers.1 vs layers.10 split
+        # mid-segment); correct only because escaped prefix + escaped remainder
+        # reconstitute each parent exactly under the \A..\Z anchoring below.
+        prefix = commonprefix(list(grouped))
+        groups = "|".join(
+            re.escape(parent[len(prefix):]) + r"\.(?:" + "|".join(map(re.escape, names)) + ")"
+            for parent, names in grouped.items())
+        alts.append(re.escape(prefix) + "(?:" + groups + ")")
+    return r"\A(?:" + "|".join(alts) + r")\Z"

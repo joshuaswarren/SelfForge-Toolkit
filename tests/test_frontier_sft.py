@@ -55,6 +55,36 @@ def test_reverse_queries_uses_seeds_and_verified_artifacts_without_exporting_the
     assert stats == {"queries": 2, "median_words": len(QUERY.split())}
 
 
+def test_bundled_manifest_accepts_cancelled_rerun_after_success():
+    manifest = json.loads((ROOT / "configs/frontier-sft-deliverables.json").read_text())
+    specs = manifest["deliverables"]
+
+    def fetch(args):
+        if args[:2] == ["pr", "view"]:
+            spec = next(s for s in specs if str(s["pr"]) == args[2])
+            checks = [{"name": spec["source_check"], "conclusion": "SUCCESS"}]
+            if spec["pr"] == 12109:
+                checks.append({"name": "verify", "conclusion": "CANCELLED"})
+            return json.dumps(json.loads(github(args)) | {
+                "statusCheckRollup": checks, "files": [{"path": spec.get("path")}]})
+        if args[0] == "api" and "/contents/" in args[1]:
+            return "verified source"
+        return github(args)
+
+    rows, _ = reverse_queries(manifest, SEEDS, lambda _: {"query": QUERY}, fetch)
+    assert [row["source"]["pr"] for row in rows] == [2942, 12109, 545]
+
+
+@pytest.mark.parametrize("conclusions", [["CANCELLED"], ["SUCCESS", "FAILURE"], ["SUCCESS", None]])
+def test_reruns_cannot_hide_missing_or_failed_checks(conclusions):
+    def fetch(args):
+        checks = [{"name": "parity", "conclusion": c} for c in conclusions]
+        return json.dumps(json.loads(github(args)) | {"statusCheckRollup": checks})
+
+    with pytest.raises(ValueError, match="verified"):
+        reverse_queries([MANIFEST], SEEDS, pytest.fail, fetch)
+
+
 @pytest.mark.parametrize("change", [{"state": "OPEN"}, {"mergeCommit": None},
                                     {"statusCheckRollup": []},
                                     {"statusCheckRollup": [{"name": "parity", "conclusion": "SKIPPED"}]}])
@@ -157,22 +187,27 @@ def test_reject_keeps_only_exact_verified_rollouts_and_preserves_tools():
                     for job, turns in seen.values()]
 
 
-def test_qlora_renders_each_rollout_with_its_own_tools():
+@pytest.mark.parametrize("round_trip", [False, True])
+def test_qlora_renders_each_rollout_with_its_own_tools(round_trip):
     class Tokenizer:
         def __call__(self, text):
             return {"input_ids": list(text)}
 
         def apply_chat_template(self, messages, *, tokenize, add_generation_prompt, **options):
-            assert not tokenize and not add_generation_prompt
-            return json.dumps({"messages": messages} | options)
+            assert not tokenize
+            return json.dumps(options) + "".join(map(json.dumps, messages))
 
     rows, _ = export([TASK], "student@v1", 1, lambda j, _: rollout_response(j, tool_turns(j)),
                      lambda *_: PASSED)
-    rows.append({"messages": [ANSWER]})
-    assert [json.loads(row["text"]) for row in to_sft(rows, Tokenizer())] == rows
-    assert [row.get("tools") for row in answer_only(rows, Tokenizer(), 10000)] == [
-        row.get("tools") for row in rows
-    ]
+    rows.insert(0, {"messages": [ANSWER]})
+    expected = [json.dumps({k: v for k, v in row.items() if k != "messages"})
+                + "".join(map(json.dumps, row["messages"])) for row in rows]
+    assert [row["text"] for row in to_sft(rows, Tokenizer())] == expected
+    data = answer_only(rows, Tokenizer(), 10000)
+    if round_trip:
+        data = pytest.importorskip("datasets").Dataset.from_list(data)
+    assert [row["prompt"] + row["completion"] for row in data] == expected
+    assert all(row["completion"] == json.dumps(ANSWER) for row in data)
 
 
 @pytest.mark.parametrize("grade", [{}, {"correctness": True}, {"correctness": True, "performance": 1},

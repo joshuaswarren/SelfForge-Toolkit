@@ -36,10 +36,11 @@ def _verified_commit(metadata, check):
     if not isinstance(metadata, dict) or metadata.get("state") != "MERGED":
         raise ValueError("deliverable is not a verified merged PR")
     rollup = metadata.get("statusCheckRollup") or []
-    results = [c.get("conclusion") for c in rollup if c.get("name") == check]
+    results = {c.get("conclusion") for c in rollup if c.get("name") == check}
+    results.discard("CANCELLED")
     merge = metadata.get("mergeCommit") or {}
     oid = merge.get("oid", "")
-    if results != ["SUCCESS"] or not COMMIT.fullmatch(oid):
+    if results != {"SUCCESS"} or not COMMIT.fullmatch(oid):
         raise ValueError("deliverable lacks a verified merge commit and successful source check")
     return oid
 
@@ -91,6 +92,8 @@ def reverse_queries(manifest, seed_prompts, generate, github):
     """Return task rows and measured word-count stats; never export the oracle or seeds."""
     if not isinstance(seed_prompts, list) or not seed_prompts or not all(map(text, seed_prompts)):
         raise ValueError("supply permissioned real user queries as a nonempty JSON string array")
+    if isinstance(manifest, dict):
+        manifest = manifest.get("deliverables")
     if not isinstance(manifest, list) or not manifest:
         raise ValueError("deliverable manifest must be a nonempty JSON array")
     seeds = {_normalized_query(prompt) for prompt in seed_prompts}

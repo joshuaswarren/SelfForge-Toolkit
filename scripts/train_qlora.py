@@ -97,17 +97,26 @@ def answer_only(rows: list[dict], tokenizer, seq_len: int) -> list[dict]:
     """Prompt/completion rows: TRL puts loss on the completion only, here the
     final assistant turn. A row over seq_len is refused, because truncation
     cuts the end, which is the answer."""
+    # Arrow unifies nested tool schemas and call arguments across rows. Keep
+    # the whole batch in TRL's string prompt/completion format if any use tools.
+    render = any("tools" in row for row in rows)
     out = []
     for n, r in enumerate(rows):
         msgs = r["messages"]
         if msgs[-1]["role"] != "assistant":
             raise SystemExit(f"row {n}: --answer-only needs a final assistant turn")
         tools = _tool_context(r)
-        size = len(tokenizer(tokenizer.apply_chat_template(
-            msgs, tokenize=False, add_generation_prompt=False, **tools))["input_ids"])
+        text = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=False, **tools)
+        size = len(tokenizer(text)["input_ids"])
         if size > seq_len:
             raise SystemExit(f"row {n}: {size} tokens, over --seq-len {seq_len}")
-        out.append({"prompt": msgs[:-1], "completion": msgs[-1:], **tools})
+        if render:
+            prompt = tokenizer.apply_chat_template(msgs[:-1], tokenize=False, add_generation_prompt=True, **tools)
+            if not text.startswith(prompt) or len(prompt) == len(text):
+                raise SystemExit(f"row {n}: cannot isolate --answer-only completion in chat template")
+            out.append({"prompt": prompt, "completion": text[len(prompt):]})
+        else:
+            out.append({"prompt": msgs[:-1], "completion": msgs[-1:]})
     return out
 
 

@@ -406,7 +406,6 @@ def _run_lowered_gemm(plan: _LoweredPlan, x: np.ndarray, loops: int) -> np.ndarr
     np_matmul = np.matmul
     np_add = np.add
     np_max = np.maximum
-    np_min = np.minimum
     np_sub = np.subtract
 
     for _ in range(loops):
@@ -474,7 +473,6 @@ def _run_lowered_stencil(plan: _LoweredPlan, x: np.ndarray, loops: int) -> np.nd
     np_mul = np.multiply
     np_neg = np.negative
     np_max = np.maximum
-    np_min = np.minimum
 
     for _ in range(loops):
         written: set[int] = set()

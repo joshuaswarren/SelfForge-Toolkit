@@ -134,6 +134,7 @@ def assign(tensors, recipe):
     default = recipe["target"]["default_type"]
     layers = recipe["target"]["layers"]
     keep_names = set(recipe["target"]["keep_integer_tensors"])
+    keep_names.update(name for name, qt, _ in tensors if qt in {"I8", "I16", "I32", "I64"})
     rules = recipe["fixed_rules"]
     bands = {k: [(int(b["layers"][0]), int(b["layers"][1]), b["type"])
                  for b in v]
@@ -210,7 +211,7 @@ def assign(tensors, recipe):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--gguf", required=True, help="source (merged BF16) GGUF")
-    ap.add_argument("--recipe", required=True, help="atomic-dynamic2 recipe json")
+    ap.add_argument("--recipe", required=True, help="tensor-type recipe JSON")
     ap.add_argument("--out", help="tensor_types.txt for --tensor-type-file")
     ap.add_argument("--dump-types", action="store_true",
                     help="print the source's type histogram (correct names) and exit")

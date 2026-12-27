@@ -1,0 +1,25 @@
+{
+  "$comment": "Experimental oQ3e / STQ-4 style protection, not a donor allocation. Keep Engram/PLE, embeddings, lm_head and unrecognized matrices at BF16. Only routed experts go below Q8_0.",
+  "target": {
+    "arch": "qwen4exp",
+    "layers": 40,
+    "default_type": "BF16",
+    "keep_integer_tensors": []
+  },
+  "fixed_rules": [
+    {"match": "ffn_gate_inp", "type": "F32"},
+    {"match": "ffn_gate_inp_shexp", "type": "F32"},
+    {"match": "ffn_gate_shexp", "type": "Q8_0"},
+    {"match": "ffn_up_shexp", "type": "Q8_0"},
+    {"match": "ffn_down_shexp", "type": "Q8_0"},
+    {"match": "attn_q.weight", "type": "Q8_0"},
+    {"match": "attn_k.weight", "type": "Q8_0"},
+    {"match": "attn_v.weight", "type": "Q8_0"},
+    {"match": "attn_output.weight", "type": "Q8_0"}
+  ],
+  "expert_bands": {
+    "ffn_gate_exps": [{"layers": [0, 39], "type": "Q3_K"}],
+    "ffn_up_exps": [{"layers": [0, 39], "type": "Q3_K"}],
+    "ffn_down_exps": [{"layers": [0, 39], "type": "Q4_K"}]
+  }
+}

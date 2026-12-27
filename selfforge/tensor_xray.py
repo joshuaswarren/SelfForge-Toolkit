@@ -50,6 +50,7 @@ import argparse
 import difflib
 import http.client
 import json
+import math
 import os
 import re
 import struct
@@ -57,6 +58,8 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+
+from selfforge.lora_scope import audit_lora_surgical_scope
 
 SCHEMA = "selfforge/tensor-xray/v1"
 DEFAULT_API = "https://huggingface.co"
@@ -67,6 +70,7 @@ MAX_REDIRECTS = 5
 MAX_RANGE_BYTES = 32 << 20
 MAX_SFT_HEADER = 32 << 20
 MAX_SIDECAR = 2 << 20
+MAX_INDEX_SIDECAR = 16 << 20
 MAX_API_JSON = 8 << 20
 MAX_TREE_ENTRIES = 50_000
 MAX_GGUF_STRING = 1 << 20
@@ -81,6 +85,8 @@ FULL_GET_SIDECARS = frozenset({
     "adapter_config.json",
     "chat_template.jinja",
     "chat_template.json",
+    "config.json",
+    "model.safetensors.index.json",
     "tokenizer_config.json",
 })
 
@@ -89,6 +95,7 @@ WEIGHT_SUFFIXES = (".safetensors", ".gguf", ".bin", ".pt", ".pth", ".ckpt")
 _GGUF_VOCAB_KEYS = {"tokenizer.ggml.tokens", "tokenizer.ggml.merges",
                     "tokenizer.ggml.token_type", "tokenizer.ggml.scores"}
 _GGUF_HEADER_LIMIT = 64 << 20
+_GGUF_PREFETCH_CAP = 4 << 20
 
 GGUF_MAGIC = b"GGUF"
 GGUF_VERSIONS = (2, 3)
@@ -97,6 +104,14 @@ GGUF_SCALAR = {  # type id -> (struct format, byte size); bool is 1 byte
     4: ("<I", 4), 5: ("<i", 4), 6: ("<f", 4), 7: ("<B", 1),
     10: ("<Q", 8), 11: ("<q", 8), 12: ("<d", 8),
 }
+_GGUF_SCALAR_STRUCT = {k: (struct.Struct(fmt), sz) for k, (fmt, sz) in GGUF_SCALAR.items()}
+_GGUF_DIMS_STRUCT = {d: struct.Struct(f"<{d}Q") for d in range(1, MAX_GGUF_DIMS + 1)}
+_U32 = struct.Struct("<I")
+_U64 = struct.Struct("<Q")
+_GGUF_HEAD = struct.Struct("<4sIQQ")
+_GGUF_ARR_HEAD = struct.Struct("<IQ")
+_GGUF_TENSOR_TAIL = struct.Struct("<IQ")
+
 GGUF_TYPE_NAMES = {
     0: "u8", 1: "i8", 2: "u16", 3: "i16", 4: "u32", 5: "i32",
     6: "f32", 7: "bool", 8: "string", 9: "array",
@@ -114,6 +129,7 @@ DTYPE_SIZES = {
     "U64": 8, "U32": 4, "U16": 2, "U8": 1,
     "BOOL": 1, "F8_E4M3": 1, "F8_E5M2": 1,
 }
+_LORA_FLOAT_DTYPES = frozenset({"F64", "F32", "F16", "BF16", "F8_E4M3", "F8_E5M2"})
 
 ST_TENSOR_KEY = re.compile(
     r"^(?P<module>.+)\.lora_(?P<side>embedding_A|embedding_B|A|B)(?:\..+)?$")
@@ -462,7 +478,7 @@ def fetch_safetensors(client, repo, rev, path, tree_entry=None,
 # ---------------------------------------------------------------------------
 
 class _RangeReader:
-    """GGUF cursor with read-ahead bounded by the format's minimum field sizes."""
+    """GGUF cursor with compacting buffer and guaranteed-header read-ahead."""
 
     def __init__(self, fetch, size=None):
         self._fetch = fetch      # (start, stop_excl) -> (body, total)
@@ -475,13 +491,24 @@ class _RangeReader:
         self._start = 0
         self._buffer = bytearray()
 
+    def _compact(self):
+        consumed = self.pos - self._start
+        if consumed <= 0:
+            return
+        if consumed >= len(self._buffer):
+            self._start = self.pos
+            self._buffer.clear()
+        elif consumed >= 65536:
+            del self._buffer[:consumed]
+            self._start = self.pos
+
     def prefetch(self, n):
         end = self.pos + n
         if end > _GGUF_HEADER_LIMIT or (self.size is not None and end > self.size):
             raise FormatError(f"GGUF header read through byte {end} exceeds file or header limit")
-        if self.pos > self._start + len(self._buffer):
-            self._start = self.pos
-            self._buffer.clear()
+        if end <= self._start + len(self._buffer) and self.pos >= self._start:
+            return
+        self._compact()
         start = self._start + len(self._buffer)
         while start < end:
             stop = min(end, start + MAX_RANGE_BYTES)
@@ -493,18 +520,120 @@ class _RangeReader:
             self._buffer.extend(body)
             self.requests += 1
             self.fetched += len(body)
-            self.max_end = stop
+            self.max_end = max(self.max_end, stop)
             start = stop
+
+    def ensure(self, need, hint_bytes=0):
+        avail = self._start + len(self._buffer) - self.pos
+        if avail >= need and self.pos >= self._start:
+            return
+        want = need
+        if hint_bytes > want:
+            cap = min(hint_bytes, _GGUF_PREFETCH_CAP, _GGUF_HEADER_LIMIT - self.pos)
+            if self.size is not None:
+                cap = min(cap, self.size - self.pos)
+            if cap > want:
+                want = cap
+        self.prefetch(want)
 
     def hint(self, n):
         if self._start + len(self._buffer) - self.pos < min(4096, n // 2):
-            self.prefetch(min(n, 256 << 10))
+            self.prefetch(min(n, _GGUF_PREFETCH_CAP))
 
-    def read(self, n):
-        self.prefetch(n)
+    def read(self, n, hint_bytes=0):
+        self.ensure(n, hint_bytes)
         start = self.pos - self._start
         self.pos += n
         return self._buffer[start:start + n]
+
+    def read_offset(self, n, hint_bytes=0):
+        """Ensure ``n`` bytes, advance cursor, and return ``(buffer, offset)``."""
+        self.ensure(n, hint_bytes)
+        offset = self.pos - self._start
+        self.pos += n
+        return self._buffer, offset
+
+    def read_u32(self, hint_bytes=0):
+        buf, off = self.read_offset(4, hint_bytes)
+        return _U32.unpack_from(buf, off)[0]
+
+    def read_string(self, hint_bytes=0, after_hint=0):
+        buf, off = self.read_offset(8, hint_bytes)
+        (n,) = _U64.unpack_from(buf, off)
+        if n > MAX_GGUF_STRING:
+            raise FormatError(f"GGUF string of {n} bytes exceeds cap")
+        buf, off = self.read_offset(n, n + after_hint)
+        return buf[off:off + n].decode("utf-8", "replace")
+
+    def skip_string(self, hint_bytes=0):
+        buf, off = self.read_offset(8, hint_bytes)
+        (n,) = _U64.unpack_from(buf, off)
+        if n > MAX_GGUF_STRING:
+            raise FormatError(f"GGUF string of {n} bytes exceeds cap")
+        self.skip(n)
+
+    def skip_string_array(self, count, tail_min=0):
+        """Zero-copy tight loop over immutable bytes u64 length prefixes."""
+        unpack_u64 = _U64.unpack_from
+        max_str = MAX_GGUF_STRING
+        left = count
+        while left > 0:
+            self.ensure(8, left * 8 + tail_min)
+            buf_start = self._start
+            start_idx = self.pos - buf_start
+            raw = bytes(self._buffer[start_idx:]) if start_idx else bytes(self._buffer)
+            limit = len(raw) - 8
+            idx = 0
+            done = 0
+            for done in range(1, left + 1):
+                if idx > limit:
+                    done -= 1
+                    break
+                slen = unpack_u64(raw, idx)[0]
+                if slen > max_str:
+                    self.pos = buf_start + start_idx + idx + 8
+                    self.skipped += idx - 8 * (done - 1)
+                    raise FormatError(f"GGUF string of {slen} bytes exceeds cap")
+                idx += 8 + slen
+            end_pos = buf_start + start_idx + idx
+            if self.size is not None and end_pos > self.size:
+                raise FormatError(f"GGUF skip to {end_pos} runs past the {self.size}-byte file")
+            self.pos = end_pos
+            self.skipped += idx - 8 * done
+            left -= done
+
+    def read_string_array(self, count, tail_min=0):
+        """Tight loop decoding a kept GGUF string array from immutable bytes."""
+        unpack_u64 = _U64.unpack_from
+        max_str = MAX_GGUF_STRING
+        values = []
+        left = count
+        while left > 0:
+            self.ensure(8, left * 8 + tail_min)
+            buf_start = self._start
+            start_idx = self.pos - buf_start
+            raw = bytes(self._buffer[start_idx:]) if start_idx else bytes(self._buffer)
+            raw_len = len(raw)
+            limit = raw_len - 8
+            idx = 0
+            while left > 0 and idx <= limit:
+                slen = unpack_u64(raw, idx)[0]
+                if slen > max_str:
+                    self.pos = buf_start + start_idx + idx + 8
+                    raise FormatError(f"GGUF string of {slen} bytes exceeds cap")
+                end_idx = idx + 8 + slen
+                if end_idx > raw_len:
+                    self.pos = buf_start + start_idx + idx + 8
+                    buf2, off2 = self.read_offset(slen, slen + (left - 1) * 8 + tail_min)
+                    values.append(buf2[off2:off2 + slen].decode("utf-8", "replace"))
+                    left -= 1
+                    break
+                values.append(raw[idx + 8:end_idx].decode("utf-8", "replace"))
+                idx = end_idx
+                left -= 1
+            else:
+                self.pos = buf_start + start_idx + idx
+        return values
 
     def skip(self, n):
         if n < 0:
@@ -518,104 +647,123 @@ class _RangeReader:
 
 
 def _gguf_string(reader):
-    (n,) = struct.unpack("<Q", reader.read(8))
-    if n > MAX_GGUF_STRING:
-        raise FormatError(f"GGUF string of {n} bytes exceeds cap")
-    return reader.read(n).decode("utf-8", "replace")
+    return reader.read_string()
 
 
 def _gguf_skip_string(reader):
-    (n,) = struct.unpack("<Q", reader.read(8))
-    if n > MAX_GGUF_STRING:
-        raise FormatError(f"GGUF string of {n} bytes exceeds cap")
-    reader.skip(n)
+    reader.skip_string()
 
 
-def _gguf_value(reader, vtype):
+def _gguf_scalar_array(reader, etype, count, tail_min):
+    fmt, width = GGUF_SCALAR[etype]
+    total_bytes = count * width
+    buf, off = reader.read_offset(total_bytes, total_bytes + tail_min)
+    if etype == 7:
+        return [bool(v) for v in buf[off:off + total_bytes]]
+    return list(struct.unpack_from(f"<{count}{fmt[1]}", buf, off))
+
+
+def _gguf_value(reader, vtype, tail_min=0):
     """Read a kept primitive, string, or flat array."""
-    if vtype in GGUF_SCALAR:
-        fmt, size = GGUF_SCALAR[vtype]
-        value, = struct.unpack(fmt, reader.read(size))
+    if vtype in _GGUF_SCALAR_STRUCT:
+        packer, size = _GGUF_SCALAR_STRUCT[vtype]
+        buf, off = reader.read_offset(size, size + tail_min)
+        (value,) = packer.unpack_from(buf, off)
         return bool(value) if vtype == 7 else value
     if vtype == 8:
-        return _gguf_string(reader)
+        return reader.read_string(hint_bytes=8 + tail_min, after_hint=tail_min)
     if vtype == 9:
-        etype, count = struct.unpack("<IQ", reader.read(12))
+        buf, off = reader.read_offset(12, 12 + tail_min)
+        etype, count = _GGUF_ARR_HEAD.unpack_from(buf, off)
         if count > MAX_GGUF_ARRAY:
             raise FormatError(f"GGUF array of {count} items exceeds cap")
         if etype in GGUF_SCALAR:
-            fmt, width = GGUF_SCALAR[etype]
-            return [bool(v) if etype == 7 else v for (v,) in struct.iter_unpack(fmt, reader.read(count * width))]
+            return _gguf_scalar_array(reader, etype, count, tail_min)
         if etype == 8:
-            values = []
-            for left in range(count, 0, -1):
-                reader.hint(left * 8)
-                values.append(_gguf_string(reader))
-            return values
+            return reader.read_string_array(count, tail_min=tail_min)
         raise FormatError(f"unknown GGUF array element type {etype}")
     raise FormatError(f"unknown GGUF value type {vtype}")
 
 
-def _gguf_skip_value(reader, vtype):
+def _gguf_skip_value(reader, vtype, tail_min=0):
     """Advance past an unkept value; fetch only the bytes that reveal lengths."""
     if vtype in GGUF_SCALAR:
         reader.skip(GGUF_SCALAR[vtype][1])
         return
     if vtype == 8:
-        _gguf_skip_string(reader)
+        reader.skip_string(hint_bytes=8 + tail_min)
         return
     if vtype == 9:
-        etype, count = struct.unpack("<IQ", reader.read(12))
+        buf, off = reader.read_offset(12, 12 + tail_min)
+        etype, count = _GGUF_ARR_HEAD.unpack_from(buf, off)
         if etype in GGUF_SCALAR:
             reader.skip(count * GGUF_SCALAR[etype][1])
         elif etype == 8:
-            for left in range(count, 0, -1):
-                reader.hint(left * 8)
-                _gguf_skip_string(reader)
+            reader.skip_string_array(count, tail_min=tail_min)
         else:
             raise FormatError(f"unknown GGUF array element type {etype}")
         return
     raise FormatError(f"unknown GGUF value type {vtype}")
 
 
-def parse_gguf(reader, keep):
-    """Parse GGUF v2/v3 metadata + tensor directory; return ids and layout."""
-    magic = reader.read(4)
+def _parse_gguf_header(reader):
+    if reader.size is not None and reader.size < 24:
+        magic = reader.read(min(4, reader.size))
+        if magic != GGUF_MAGIC:
+            raise FormatError(f"bad GGUF magic {magic!r}")
+        raise FormatError(f"GGUF file of {reader.size} bytes is smaller than the 24-byte header")
+    buf, off = reader.read_offset(24)
+    magic, version, n_tensors, n_kv = _GGUF_HEAD.unpack_from(buf, off)
     if magic != GGUF_MAGIC:
         raise FormatError(f"bad GGUF magic {magic!r}")
-    (version,) = struct.unpack("<I", reader.read(4))
     if version not in GGUF_VERSIONS:
         raise FormatError(f"unsupported GGUF version {version} "
                           f"(supported: {list(GGUF_VERSIONS)})")
-    n_tensors, n_kv = struct.unpack("<QQ", reader.read(16))
     if n_kv > MAX_GGUF_KV or n_tensors > MAX_GGUF_TENSORS:
         raise FormatError(f"GGUF counts n_tensors={n_tensors} n_kv={n_kv} "
                           "are implausible")
-    metadata = {}
-    kept = skipped = 0
-    for left in range(n_kv, 0, -1):
-        reader.hint(left * 13 + n_tensors * 24)
-        key = _gguf_string(reader)
-        (vtype,) = struct.unpack("<I", reader.read(4))
-        if keep(key):
-            metadata[key] = _gguf_value(reader, vtype)
-            kept += 1
-        else:
-            _gguf_skip_value(reader, vtype)
-            skipped += 1
+    return version, n_tensors, n_kv
+
+
+def _parse_gguf_tensors(reader, n_tensors):
     tensors = []
+    type_names = GGUF_TENSOR_TYPE_NAMES.get
+    dims_structs = _GGUF_DIMS_STRUCT
+    tail_unpack = _GGUF_TENSOR_TAIL.unpack_from
+    # Every valid GGUF tensor has >= 32 bytes: 8B name len + 4B n_dims
+    # + >=8B dims (n_dims >= 1) + 4B ttype + 8B offset.
     for left in range(n_tensors, 0, -1):
-        reader.hint(left * 24)
-        name = _gguf_string(reader)
-        (n_dims,) = struct.unpack("<I", reader.read(4))
+        after_tensor = (left - 1) * 32
+        name = reader.read_string(hint_bytes=left * 32, after_hint=24 + after_tensor)
+        n_dims = reader.read_u32(hint_bytes=20 + after_tensor)
         if not 1 <= n_dims <= MAX_GGUF_DIMS:
             raise FormatError(f"tensor {name!r}: implausible n_dims {n_dims}")
-        dims = list(struct.unpack(f"<{n_dims}Q", reader.read(8 * n_dims)))
-        (ttype,) = struct.unpack("<I", reader.read(4))
-        (offset,) = struct.unpack("<Q", reader.read(8))
+        span = 8 * n_dims + 12
+        buf, off = reader.read_offset(span, span + after_tensor)
+        dims = list(dims_structs[n_dims].unpack_from(buf, off))
+        ttype, offset = tail_unpack(buf, off + 8 * n_dims)
         tensors.append({"name": name, "dims": dims, "type": ttype,
-                        "type_name": GGUF_TENSOR_TYPE_NAMES.get(ttype),
-                        "offset": offset})
+                        "type_name": type_names(ttype), "offset": offset})
+    return tensors
+
+
+def parse_gguf(reader, keep):
+    """Parse GGUF v2/v3 metadata + tensor directory; return ids and layout."""
+    version, n_tensors, n_kv = _parse_gguf_header(reader)
+    metadata = {}
+    kept = skipped = 0
+    tensor_min = n_tensors * 32
+    for left in range(n_kv, 0, -1):
+        after_kv = (left - 1) * 13 + tensor_min
+        key = reader.read_string(hint_bytes=13 + after_kv, after_hint=5 + after_kv)
+        vtype = reader.read_u32(hint_bytes=5 + after_kv)
+        if keep(key):
+            metadata[key] = _gguf_value(reader, vtype, tail_min=after_kv)
+            kept += 1
+        else:
+            _gguf_skip_value(reader, vtype, tail_min=after_kv)
+            skipped += 1
+    tensors = _parse_gguf_tensors(reader, n_tensors)
     align = metadata.get("general.alignment", 32)
     if not isinstance(align, int) or align <= 0 or align & (align - 1):
         raise FormatError(f"general.alignment must be a positive power of "
@@ -650,7 +798,7 @@ def fetch_gguf(client, repo, rev, path, tree_entry=None):
 # ---------------------------------------------------------------------------
 
 def lora_pairs(tensors):
-    """module -> {rank, ranks:{A,B}, consistent} from ``.lora_A/B`` shapes."""
+    """module -> {rank, ranks, shapes, dtypes, in/out_features, consistent}."""
     modules = {}
     for t in tensors:
         match = ST_TENSOR_KEY.fullmatch(t["name"])
@@ -665,13 +813,21 @@ def lora_pairs(tensors):
         elif key == "B" and len(shape) >= 2:
             rank = shape[-1]
         entry = modules.setdefault(match.group("module"), {})
-        entry[key] = rank
+        entry[key] = (rank, list(shape), t.get("dtype"))
     out = {}
-    for module, ranks in modules.items():
-        a, b = ranks.get("A"), ranks.get("B")
-        consistent = a is not None and b is not None and a == b
-        out[module] = {"rank": a if a is not None else b,
-                       "ranks": {"A": a, "B": b}, "consistent": consistent}
+    for module, sides in modules.items():
+        a_rank, a_shape, a_dtype = sides.get("A", (None, None, None))
+        b_rank, b_shape, b_dtype = sides.get("B", (None, None, None))
+        consistent = a_rank is not None and b_rank is not None and a_rank == b_rank
+        out[module] = {
+            "rank": a_rank if a_rank is not None else b_rank,
+            "ranks": {"A": a_rank, "B": b_rank},
+            "shapes": {"A": a_shape, "B": b_shape},
+            "dtypes": {"A": a_dtype, "B": b_dtype},
+            "in_features": a_shape[1] if a_shape and len(a_shape) == 2 else None,
+            "out_features": b_shape[0] if b_shape and len(b_shape) == 2 else None,
+            "consistent": consistent,
+        }
     return dict(sorted(out.items()))
 
 
@@ -685,7 +841,34 @@ def _pattern_rank(module, pattern_map, base):
     return base, None
 
 
-def lora_check(config, pairs):
+def _match_lora_targets(targets, pairs):
+    if isinstance(targets, list):
+        matched = {
+            m for m in pairs
+            if any(m == t or m.endswith("." + str(t)) for t in targets)
+        }
+        unmatched_config = [
+            t for t in targets
+            if not any(m == t or m.endswith("." + str(t)) for m in pairs)
+        ]
+        return matched, unmatched_config
+    if targets in (None, "all-linear"):
+        return set(pairs), []
+    rx = re.compile(targets)
+    return {m for m in pairs if rx.fullmatch(m)}, []
+
+
+def _lora_effective_scale(config):
+    r = config.get("r")
+    alpha = config.get("lora_alpha")
+    if (isinstance(r, bool) or isinstance(alpha, bool)
+            or not isinstance(r, (int, float)) or not isinstance(alpha, (int, float))
+            or r <= 0 or not math.isfinite(r) or not math.isfinite(alpha)):
+        return None
+    return float(alpha) / math.sqrt(float(r)) if config.get("use_rslora") else float(alpha) / float(r)
+
+
+def lora_check(config, pairs, base_config=None):
     """Cross-check header-derived rank/target pairs against adapter_config."""
     r = config.get("r")
     rank_pattern = config.get("rank_pattern") or {}
@@ -697,22 +880,10 @@ def lora_check(config, pairs):
                      "expected": expected, "pattern": pattern,
                      "consistent_ranks": info["consistent"],
                      "ok": info["consistent"] and info["rank"] == expected})
-    if isinstance(targets, list):
-        matched = {row["module"] for row in rows
-                   if any(row["module"] == t or row["module"].endswith("." + str(t))
-                          for t in targets)}
-        unmatched_config = [t for t in targets
-                            if not any(m == t or m.endswith("." + str(t))
-                                       for m in pairs)]
-    else:
-        if targets in (None, "all-linear"):
-            matched = set(pairs)
-        else:
-            rx = re.compile(targets)
-            matched = {module for module in pairs if rx.fullmatch(module)}
-        unmatched_config = []
+    matched, unmatched_config = _match_lora_targets(targets, pairs)
     return {
         "r": r, "lora_alpha": config.get("lora_alpha"),
+        "effective_scale": _lora_effective_scale(config),
         "lora_dropout": config.get("lora_dropout"),
         "target_modules": targets,
         "rank_pattern": rank_pattern or None,
@@ -725,10 +896,134 @@ def lora_check(config, pairs):
         "matched_targets": sorted(matched),
         "unmatched_modules": sorted(set(pairs) - matched),
         "unmatched_config_targets": unmatched_config,
+        "surgical_scope": audit_lora_surgical_scope(pairs.keys(), base_config=base_config),
     }
 
 
-def fetch_lora(client, repo, rev, tree, file=None, max_header=MAX_SFT_HEADER):
+def _valid_positive_number(value):
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(value)
+        and value > 0
+    )
+
+
+def _pair_is_valid_concat(pair):
+    return (
+        pair["consistent"]
+        and pair["in_features"] is not None
+        and pair["out_features"] is not None
+        and pair["dtypes"]["A"] in _LORA_FLOAT_DTYPES
+        and pair["dtypes"]["B"] in _LORA_FLOAT_DTYPES
+    )
+
+
+def _uniform_parent_rank(pairs):
+    ranks = sorted({
+        p["rank"] for p in pairs.values()
+        if p["consistent"] and isinstance(p["rank"], int) and p["rank"] > 0
+    })
+    return (ranks[0] if len(ranks) == 1 else None), ranks
+
+
+def _validate_concat_parent(label, header, config):
+    errors = []
+    aux = [t["name"] for t in header["tensors"] if not ST_TENSOR_KEY.fullmatch(t["name"])]
+    if aux:
+        errors.append(f"{label}: auxiliary/non-LoRA tensors unsupported by rank-concat: {aux[:4]}")
+    peft_type = config.get("peft_type")
+    if peft_type is not None and str(peft_type).upper() != "LORA":
+        errors.append(f"{label}: peft_type {peft_type!r} is not plain LoRA")
+    for pattern in ("rank_pattern", "alpha_pattern", "layer_replication"):
+        if config.get(pattern):
+            errors.append(f"{label}: {pattern} is unsupported by rank-concat")
+    if config.get("use_dora"):
+        errors.append(f"{label}: DoRA adapters cannot use exact rank-concat")
+    if config.get("use_rslora"):
+        errors.append(f"{label}: RS-LoRA scaling is unsupported by linear rank-concat")
+    pairs = lora_pairs(header["tensors"])
+    if not pairs:
+        errors.append(f"{label}: no LoRA A/B pairs found")
+    bad_pairs = [m for m, p in pairs.items() if not _pair_is_valid_concat(p)]
+    if bad_pairs:
+        errors.append(f"{label}: invalid/non-2D/orphan/non-float LoRA pairs: {bad_pairs[:4]}")
+    rank, ranks = _uniform_parent_rank(pairs)
+    if pairs and rank is None:
+        errors.append(f"{label}: exact rank-concat requires uniform parent rank, got {ranks[:6]}")
+    alpha = config.get("lora_alpha")
+    if not _valid_positive_number(alpha):
+        errors.append(f"{label}: lora_alpha must be positive and finite, got {alpha!r}")
+        alpha = None
+    return pairs, rank, float(alpha) if alpha is not None else None, errors
+
+
+def _compare_concat_modules(pairs_a, pairs_b, r_out):
+    errors = []
+    if set(pairs_a) != set(pairs_b):
+        missing = sorted(set(pairs_a) - set(pairs_b))[:4]
+        extra = sorted(set(pairs_b) - set(pairs_a))[:4]
+        errors.append(f"target modules differ (only-in-a={missing}, only-in-b={extra})")
+        return errors, None
+    est_bytes = 0
+    for module in sorted(pairs_a):
+        pa, pb = pairs_a[module], pairs_b[module]
+        if pa["in_features"] != pb["in_features"] or pa["out_features"] != pb["out_features"]:
+            errors.append(f"{module}: base shape mismatch {(pa['out_features'], pa['in_features'])} vs {(pb['out_features'], pb['in_features'])}")
+            continue
+        if pa["dtypes"] != pb["dtypes"]:
+            errors.append(f"{module}: dtype mismatch {pa['dtypes']} vs {pb['dtypes']}")
+            continue
+        if r_out is not None and pa["in_features"] is not None and pa["out_features"] is not None:
+            dt_a = DTYPE_SIZES.get(pa["dtypes"]["A"], 0)
+            dt_b = DTYPE_SIZES.get(pa["dtypes"]["B"], 0)
+            est_bytes += (pa["in_features"] * dt_a + pa["out_features"] * dt_b) * r_out
+    return errors, est_bytes
+
+
+def lora_rank_concat_compat(header_a, config_a, header_b, config_b):
+    """Zero-download Zero-SVD Rank-Concat preflight from safetensors headers + configs."""
+    pairs_a, r_a, alpha_a, err_a = _validate_concat_parent("a", header_a, config_a)
+    pairs_b, r_b, alpha_b, err_b = _validate_concat_parent("b", header_b, config_b)
+    r_out = (r_a + r_b) if (r_a is not None and r_b is not None) else None
+    mod_errors, est_bytes = _compare_concat_modules(pairs_a, pairs_b, r_out)
+    errors = err_a + err_b + mod_errors
+    compatible = not errors and r_out is not None and alpha_a is not None
+    alpha_out = (alpha_a / r_a) * r_out if compatible else None
+    return {
+        "compatible": compatible,
+        "reasons": errors,
+        "parent_ranks": [r_a, r_b],
+        "parent_alphas": [alpha_a, alpha_b],
+        "output_r": r_out if compatible else None,
+        "output_lora_alpha": alpha_out,
+        "estimated_payload_bytes": est_bytes if compatible else None,
+        "module_count": len(pairs_a) if compatible else None,
+    }
+
+
+def _fetch_json_sidecar(client, repo, rev, path, cap=MAX_SIDECAR):
+    raw = client.fetch_sidecar(repo, rev, path, cap=cap)
+    try:
+        doc = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise FormatError(f"{path}: JSON does not parse: {exc}") from None
+    if not isinstance(doc, dict):
+        raise FormatError(f"{path}: expected a JSON object")
+    return doc
+
+
+def _resolve_base_config(client, repo, rev, tree, base_repo=None):
+    if base_repo:
+        b_repo, b_rev = parse_spec(base_repo)
+        return _fetch_json_sidecar(client, b_repo, b_rev or "main", "config.json")
+    if "config.json" in tree:
+        return _fetch_json_sidecar(client, repo, rev, "config.json")
+    return None
+
+
+def fetch_lora(client, repo, rev, tree, file=None, max_header=MAX_SFT_HEADER,
+               base_config=None):
     """adapter_config.json sidecar + rank/target pairs from the adapter header."""
     if file and file.endswith(".safetensors"):
         weights_path, cfg_path = file, "adapter_config.json"
@@ -742,17 +1037,102 @@ def fetch_lora(client, repo, rev, tree, file=None, max_header=MAX_SFT_HEADER):
         candidates = sorted(p for p in tree if p.endswith(".safetensors"))
         raise HubError(f"{repo}@{rev}: no {weights_path} in the tree "
                        f"(safetensors present: {candidates[:8]})")
-    raw = client.fetch_sidecar(repo, rev, cfg_path)
-    try:
-        config = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise FormatError(f"{cfg_path}: JSON does not parse: {exc}") from None
+    config = _fetch_json_sidecar(client, repo, rev, cfg_path)
     header = fetch_safetensors(client, repo, rev, weights_path,
                                tree.get(weights_path), max_header)
     pairs = lora_pairs(header["tensors"])
     return {"config_path": cfg_path, "config": config,
             "weights_path": weights_path, "header": header,
-            "pairs": pairs, "check": lora_check(config, pairs)}
+            "pairs": pairs, "check": lora_check(config, pairs, base_config=base_config)}
+
+
+# ---------------------------------------------------------------------------
+# sharded safetensors: model.safetensors.index.json + OID-skipping shard diff
+# ---------------------------------------------------------------------------
+
+def fetch_safetensors_index(client, repo, rev, tree,
+                            index_path="model.safetensors.index.json"):
+    """Read ``model.safetensors.index.json`` and summarize shard layout."""
+    doc = _fetch_json_sidecar(client, repo, rev, index_path, cap=MAX_INDEX_SIDECAR)
+    weight_map = doc.get("weight_map")
+    if not isinstance(weight_map, dict) or not weight_map:
+        raise FormatError(f"{index_path}: missing or empty weight_map object")
+    counts = {}
+    for tensor_name, shard in weight_map.items():
+        if not isinstance(tensor_name, str) or not isinstance(shard, str) or not shard:
+            raise FormatError(f"{index_path}: invalid weight_map entry {tensor_name!r}: {shard!r}")
+        counts[shard] = counts.get(shard, 0) + 1
+    anomalies = []
+    shards = []
+    for shard in sorted(counts):
+        entry = tree.get(shard)
+        if entry is None:
+            anomalies.append(f"indexed shard missing from tree: {shard}")
+        shards.append({
+            "path": shard, "tensor_count": counts[shard],
+            "in_tree": entry is not None,
+            "size": (entry or {}).get("size"),
+            "oid": (entry or {}).get("oid"),
+            "oid_kind": (entry or {}).get("oid_kind"),
+        })
+    unindexed = sorted(p for p in tree if p.endswith(".safetensors") and p not in counts)
+    for extra in unindexed:
+        anomalies.append(f"unindexed safetensors shard in tree: {extra}")
+    metadata = doc.get("metadata")
+    return {
+        "index_path": index_path,
+        "metadata": metadata if isinstance(metadata, dict) else None,
+        "shard_count": len(shards),
+        "tensor_count": len(weight_map),
+        "shards": shards,
+        "weight_map": weight_map,
+        "anomalies": anomalies,
+    }
+
+
+def _diff_sharded_safetensors(client, repo_a, rev_a, tree_a,
+                              repo_b, rev_b, tree_b, max_header):
+    """Diff two sharded safetensors repos, reading headers ONLY for changed shards."""
+    idx_a = fetch_safetensors_index(client, repo_a, rev_a, tree_a)
+    idx_b = fetch_safetensors_index(client, repo_b, rev_b, tree_b)
+    wm_a, wm_b = idx_a["weight_map"], idx_b["weight_map"]
+    moved = [
+        {"name": name, "shard": [wm_a[name], wm_b[name]]}
+        for name in sorted(set(wm_a) & set(wm_b))
+        if wm_a[name] != wm_b[name]
+    ]
+    all_shards = sorted({s["path"] for s in idx_a["shards"]} | {s["path"] for s in idx_b["shards"]})
+    id_rows = weight_identity(tree_a, tree_b, all_shards)
+    skipped = [row["path"] for row in id_rows if row["status"] == "same"]
+    to_inspect = [
+        row["path"] for row in id_rows
+        if row["status"] in ("different", "unknown") and row["path"] in tree_a and row["path"] in tree_b
+    ]
+    shard_diffs = {}
+    for shard in to_inspect:
+        ha = fetch_safetensors(client, repo_a, rev_a, shard, tree_a.get(shard), max_header)
+        hb = fetch_safetensors(client, repo_b, rev_b, shard, tree_b.get(shard), max_header)
+        shard_diffs[shard] = {
+            "header_diff": _diff_st_headers(ha, hb),
+            "tensor_count": [ha["tensor_count"], hb["tensor_count"]],
+            "metadata_diff": _leaf_diffs(ha["metadata"] or {}, hb["metadata"] or {}),
+        }
+    return {
+        "index_path": "model.safetensors.index.json",
+        "shard_count": [idx_a["shard_count"], idx_b["shard_count"]],
+        "tensor_count": [idx_a["tensor_count"], idx_b["tensor_count"]],
+        "metadata_diff": _leaf_diffs(idx_a["metadata"] or {}, idx_b["metadata"] or {}),
+        "weight_map_diff": {
+            "added": sorted(set(wm_b) - set(wm_a)),
+            "removed": sorted(set(wm_a) - set(wm_b)),
+            "moved": moved,
+        },
+        "shards_skipped_unchanged": skipped,
+        "shards_inspected": to_inspect,
+        "shards_added": [row["path"] for row in id_rows if row["status"] == "only-in-b"],
+        "shards_removed": [row["path"] for row in id_rows if row["status"] == "only-in-a"],
+        "shard_header_diffs": shard_diffs,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -931,12 +1311,15 @@ def _pick_weight_file(tree, file, kind):
             raise HubError(f"{file}: expected a .safetensors or .gguf file matching --kind")
         return file, suffix
     ggufs = sorted(p for p in tree if p.endswith(".gguf"))
-    if kind == "gguf" or (kind is None and ggufs and "model.safetensors" not in tree):
+    if kind == "gguf" or (kind is None and ggufs and "model.safetensors" not in tree
+                          and "model.safetensors.index.json" not in tree):
         if len(ggufs) == 1:
             return ggufs[0], "gguf"
         raise HubError(f"several GGUF files {ggufs[:8]}; pass --file")
     if "model.safetensors" in tree:
         return "model.safetensors", "safetensors"
+    if "model.safetensors.index.json" in tree:
+        return "model.safetensors.index.json", "safetensors_sharded"
     shards = sorted(p for p in tree if p.endswith(".safetensors"))
     if len(shards) == 1:
         return shards[0], "safetensors"
@@ -946,8 +1329,23 @@ def _pick_weight_file(tree, file, kind):
     raise HubError("no weight artifact in the tree; pass --file or --kind template")
 
 
+def _inspect_sharded(client, repo, rev, tree, index_path, max_header, all_shards):
+    sharded = fetch_safetensors_index(client, repo, rev, tree, index_path=index_path)
+    sharded.pop("weight_map", None)
+    if all_shards:
+        headers = {}
+        for shard in sharded["shards"]:
+            if shard["in_tree"]:
+                h = fetch_safetensors(client, repo, rev, shard["path"],
+                                      tree.get(shard["path"]), max_header)
+                h["tree_entry"] = None
+                headers[shard["path"]] = h
+        sharded["shard_headers"] = headers
+    return sharded
+
+
 def cmd_inspect(client, repo, rev, kind=None, file=None, template="auto",
-                max_header=MAX_SFT_HEADER):
+                max_header=MAX_SFT_HEADER, base_repo=None, all_shards=False):
     tree = client.tree(repo, rev)
     report = {"schema": SCHEMA, "command": "inspect", "repo": repo, "rev": rev,
               "tree": _tree_summary(tree), "notes": []}
@@ -956,26 +1354,56 @@ def cmd_inspect(client, repo, rev, kind=None, file=None, template="auto",
         report["http"] = client.receipt()
         return report
     adapter = kind == "lora" or (kind is None and file is None and "adapter_config.json" in tree)
-    if not adapter:
+    if adapter:
+        base_config = _resolve_base_config(client, repo, rev, tree, base_repo=base_repo)
+        report["lora"] = fetch_lora(client, repo, rev, tree, file=file,
+                                    max_header=max_header, base_config=base_config)
+    else:
         path, resolved_kind = _pick_weight_file(tree, file, kind)
+        report["artifact"] = {"kind": resolved_kind, "path": path}
         if resolved_kind == "gguf":
-            report["artifact"] = {"kind": "gguf", "path": path}
             report["gguf"] = fetch_gguf(client, repo, rev, path, tree.get(path))
+        elif resolved_kind == "safetensors_sharded":
+            report["sharded_safetensors"] = _inspect_sharded(
+                client, repo, rev, tree, path, max_header, all_shards)
         else:
-            report["artifact"] = {"kind": "safetensors", "path": path}
             header = fetch_safetensors(client, repo, rev, path,
                                        tree.get(path), max_header)
             header["tree_entry"] = None  # receipt lean; the oid lives in tree
             report["safetensors"] = header
-    if adapter:
-        report["lora"] = fetch_lora(client, repo, rev, tree, file=file, max_header=max_header)
     report["chat_template"] = fetch_templates(client, repo, rev, tree, template)
     report["http"] = client.receipt()
     return report
 
 
+def _diff_single_file(client, repo_a, rev_a, tree_a, repo_b, rev_b, tree_b,
+                      file, max_header):
+    if file not in tree_a or file not in tree_b:
+        raise HubError(f"{file} must exist on both sides to be diffed")
+    if file.endswith(".gguf"):
+        ga = fetch_gguf(client, repo_a, rev_a, file, tree_a.get(file))
+        gb = fetch_gguf(client, repo_b, rev_b, file, tree_b.get(file))
+        return "gguf", {
+            "metadata_diff": _leaf_diffs(ga["metadata"], gb["metadata"]),
+            "kept_a": ga["kept"], "kept_b": gb["kept"],
+            "tensor_dir": _diff_tensor_dirs(ga["tensors"], gb["tensors"]),
+            "data_start": [ga["data_start"], gb["data_start"]],
+        }
+    if file.endswith(".safetensors"):
+        ha = fetch_safetensors(client, repo_a, rev_a, file, tree_a.get(file), max_header)
+        hb = fetch_safetensors(client, repo_b, rev_b, file, tree_b.get(file), max_header)
+        return "safetensors", {
+            "header_diff": _diff_st_headers(ha, hb),
+            "tensor_count": [ha["tensor_count"], hb["tensor_count"]],
+            "metadata_diff": _leaf_diffs(ha["metadata"] or {}, hb["metadata"] or {}),
+        }
+    raise HubError(f"--file {file}: diff supports .safetensors/.gguf "
+                   "(templates diff automatically)")
+
+
 def cmd_diff(client, repo_a, rev_a, repo_b, rev_b, kind=None, file=None,
-             template="auto", context=3, max_header=MAX_SFT_HEADER):
+             template="auto", context=3, max_header=MAX_SFT_HEADER,
+             base_repo=None):
     tree_a = client.tree(repo_a, rev_a)
     tree_b = client.tree(repo_b, rev_b)
     label_a, label_b = f"{repo_a}@{rev_a}", f"{repo_b}@{rev_b}"
@@ -983,40 +1411,30 @@ def cmd_diff(client, repo_a, rev_a, repo_b, rev_b, kind=None, file=None,
               "a": {"repo": repo_a, "rev": rev_a},
               "b": {"repo": repo_b, "rev": rev_b},
               "notes": []}
-    if kind in ("safetensors", "gguf") and not file:
-        raise HubError(f"diff --kind {kind} needs --file "
+    both_sharded = ("model.safetensors.index.json" in tree_a
+                    and "model.safetensors.index.json" in tree_b)
+    if kind == "gguf" and not file:
+        raise HubError("diff --kind gguf needs --file "
+                       "(weight identity needs the path on both sides)")
+    if kind == "safetensors" and not file and not both_sharded:
+        raise HubError("diff --kind safetensors needs --file "
                        "(weight identity needs the path on both sides)")
     if kind != "template":
         paths = [file] if file else None
         report["payload_identity"] = weight_identity(tree_a, tree_b, paths)
         report["sidecar_identity"] = compare_tree_sizes(tree_a, tree_b)
     if file:
-        if file not in tree_a or file not in tree_b:
-            raise HubError(f"{file} must exist on both sides to be diffed")
-        if file.endswith(".gguf"):
-            ga = fetch_gguf(client, repo_a, rev_a, file, tree_a.get(file))
-            gb = fetch_gguf(client, repo_b, rev_b, file, tree_b.get(file))
-            report["gguf"] = {
-                "metadata_diff": _leaf_diffs(ga["metadata"], gb["metadata"]),
-                "kept_a": ga["kept"], "kept_b": gb["kept"],
-                "tensor_dir": _diff_tensor_dirs(ga["tensors"], gb["tensors"]),
-                "data_start": [ga["data_start"], gb["data_start"]],
-            }
-        elif file.endswith(".safetensors"):
-            ha = fetch_safetensors(client, repo_a, rev_a, file, tree_a.get(file), max_header)
-            hb = fetch_safetensors(client, repo_b, rev_b, file, tree_b.get(file), max_header)
-            report["safetensors"] = {
-                "header_diff": _diff_st_headers(ha, hb),
-                "tensor_count": [ha["tensor_count"], hb["tensor_count"]],
-                "metadata_diff": _leaf_diffs(ha["metadata"] or {}, hb["metadata"] or {}),
-            }
-        else:
-            raise HubError(f"--file {file}: diff supports .safetensors/.gguf "
-                           "(templates diff automatically)")
+        section, payload = _diff_single_file(
+            client, repo_a, rev_a, tree_a, repo_b, rev_b, tree_b, file, max_header)
+        report[section] = payload
     elif kind in (None, "lora") and ("adapter_config.json" in tree_a
                                      or "adapter_config.json" in tree_b):
         report["lora"] = _diff_lora(client, repo_a, rev_a, tree_a,
-                                    repo_b, rev_b, tree_b, max_header)
+                                    repo_b, rev_b, tree_b, max_header,
+                                    base_repo=base_repo)
+    elif kind in (None, "safetensors") and both_sharded:
+        report["sharded_safetensors"] = _diff_sharded_safetensors(
+            client, repo_a, rev_a, tree_a, repo_b, rev_b, tree_b, max_header)
     if kind in (None, "template", "safetensors", "gguf"):
         ta = fetch_templates(client, repo_a, rev_a, tree_a, template)
         tb = fetch_templates(client, repo_b, rev_b, tree_b, template)
@@ -1054,41 +1472,49 @@ def _diff_tensor_dirs(a, b):
             "changed": changed}
 
 
-def _diff_lora(client, repo_a, rev_a, tree_a, repo_b, rev_b, tree_b, max_header):
+def _diff_lora_modules(pairs_a, pairs_b):
+    names_a, names_b = set(pairs_a), set(pairs_b)
+    rank_changes = [
+        {"module": module, "rank": [pairs_a[module]["rank"], pairs_b[module]["rank"]]}
+        for module in sorted(names_a & names_b)
+        if pairs_a[module]["rank"] != pairs_b[module]["rank"]
+    ]
+    return {"added": sorted(names_b - names_a),
+            "removed": sorted(names_a - names_b),
+            "rank_changed": rank_changes}
+
+
+def _diff_lora(client, repo_a, rev_a, tree_a, repo_b, rev_b, tree_b, max_header,
+               base_repo=None):
     out = {}
-    configs = {}
-    for side, repo, rev, tree in (("a", repo_a, rev_a, tree_a),
-                                  ("b", repo_b, rev_b, tree_b)):
-        if "adapter_config.json" not in tree:
+    configs, headers, pairs = {}, {}, {}
+    sides = (("a", repo_a, rev_a, tree_a), ("b", repo_b, rev_b, tree_b))
+    for side, repo, rev, tree in sides:
+        if "adapter_config.json" in tree:
+            configs[side] = _fetch_json_sidecar(client, repo, rev, "adapter_config.json")
+        else:
             configs[side] = None
             out[f"config_{side}"] = None
-            continue
-        raw = client.fetch_sidecar(repo, rev, "adapter_config.json")
-        try:
-            configs[side] = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise FormatError(f"adapter_config.json@{side}: does not parse: {exc}") from None
+        if "adapter_model.safetensors" in tree:
+            headers[side] = fetch_safetensors(
+                client, repo, rev, "adapter_model.safetensors",
+                tree.get("adapter_model.safetensors"), max_header)
+            pairs[side] = lora_pairs(headers[side]["tensors"])
     if configs["a"] is not None and configs["b"] is not None:
         out["config_diff"] = _leaf_diffs(configs["a"], configs["b"])
-    pairs = {}
-    for side, repo, rev, tree in (("a", repo_a, rev_a, tree_a),
-                                  ("b", repo_b, rev_b, tree_b)):
-        path = "adapter_model.safetensors"
-        if path not in tree:
-            continue
-        header = fetch_safetensors(client, repo, rev, path, tree.get(path), max_header)
-        pairs[side] = lora_pairs(header["tensors"])
     if "a" in pairs and "b" in pairs:
-        names_a, names_b = set(pairs["a"]), set(pairs["b"])
-        rank_changes = []
-        for module in sorted(names_a & names_b):
-            if pairs["a"][module]["rank"] != pairs["b"][module]["rank"]:
-                rank_changes.append({"module": module,
-                                     "rank": [pairs["a"][module]["rank"],
-                                              pairs["b"][module]["rank"]]})
-        out["modules"] = {"added": sorted(names_b - names_a),
-                          "removed": sorted(names_a - names_b),
-                          "rank_changed": rank_changes}
+        out["modules"] = _diff_lora_modules(pairs["a"], pairs["b"])
+        if configs["a"] is not None and configs["b"] is not None:
+            out["rank_concat_compat"] = lora_rank_concat_compat(
+                headers["a"], configs["a"], headers["b"], configs["b"])
+    shared_base = _resolve_base_config(client, repo_a, rev_a, tree_a, base_repo=base_repo) if base_repo else None
+    surgical = {}
+    for side, repo, rev, tree in sides:
+        if side in pairs:
+            cfg = shared_base if shared_base is not None else _resolve_base_config(client, repo, rev, tree)
+            surgical[side] = audit_lora_surgical_scope(pairs[side].keys(), base_config=cfg)
+    if surgical:
+        out["surgical_scope"] = surgical
     return out
 
 
@@ -1119,72 +1545,167 @@ def _render_identity(rows, limit=100):
     return lines
 
 
+def _render_safetensors_inspect(header):
+    lines = [
+        f"  safetensors {header['path']} ({_fmt_bytes(header['file_size'])}, header {_fmt_bytes(header['header_len'])})",
+        f"    tensors: {header['tensor_count']}; fetched only {_fmt_bytes(header['header_len'] + 8)} "
+        f"(payload bytes read: 0, window {header['read_window']})",
+    ]
+    for t in header["tensors"][:12]:
+        lines.append(f"      {t['name']} {t['dtype']} {t['shape']} bytes {t['begin']}..{t['end']}")
+    if header["tensor_count"] > 12:
+        lines.append(f"      … {header['tensor_count'] - 12} more")
+    for note in header["anomalies"][:8]:
+        lines.append(f"    anomaly: {note}")
+    return lines
+
+
+def _render_sharded_inspect(sharded):
+    lines = [
+        f"  sharded safetensors {sharded['index_path']}: "
+        f"{sharded['shard_count']} shards, {sharded['tensor_count']} tensors (payload bytes read: 0)",
+    ]
+    for shard in sharded["shards"][:12]:
+        lines.append(f"      {shard['path']}  {shard['tensor_count']} tensors  {_fmt_bytes(shard['size'])}")
+    if sharded["shard_count"] > 12:
+        lines.append(f"      … {sharded['shard_count'] - 12} more")
+    for note in sharded["anomalies"][:8]:
+        lines.append(f"    anomaly: {note}")
+    return lines
+
+
+def _render_gguf_inspect(gguf):
+    lines = [
+        f"  gguf v{gguf['version']} {gguf['path']} ({_fmt_bytes(gguf['file_size'])})",
+        f"    metadata: {gguf['kept']} kept, {gguf['skipped']} omitted; tensors: {gguf['tensor_count']}",
+        f"    header reads: {gguf['http']['range_requests']} requests, "
+        f"{_fmt_bytes(gguf['http']['bytes_fetched'])}, data starts at {gguf['data_start']} (payload bytes read: 0)",
+    ]
+    for key, value in list(gguf["metadata"].items())[:10]:
+        shown = value if not isinstance(value, list) else f"[{len(value)} items]"
+        lines.append(f"      {key} = {shown}")
+    for t in gguf["tensors"][:12]:
+        lines.append(f"      {t['name']} {t['type_name'] or t['type']} {t['dims']} @+{t['offset']}")
+    if gguf["tensor_count"] > 12:
+        lines.append(f"      … {gguf['tensor_count'] - 12} more")
+    return lines
+
+
+def _render_lora_inspect(lora):
+    check = lora["check"]
+    lines = [
+        f"  lora {lora['weights_path']} (config {lora['config_path']})",
+        f"    r={check['r']} alpha={check['lora_alpha']} targets={check['target_modules']} modules={check['module_count']}",
+    ]
+    scope = check.get("surgical_scope") or {}
+    if scope.get("config_checked"):
+        status = "compliant" if scope.get("surgical_compliant") else "NON-COMPLIANT"
+        lines.append(f"    #18040 surgical scope: {status} (hybrid={scope.get('hybrid')}, "
+                     f"layers={len(scope.get('covered_full_attention_layers') or [])}/"
+                     f"{len(scope.get('declared_full_attention_layers') or [])}, "
+                     f"leaks={len(scope.get('out_of_scope_modules') or [])})")
+    for row in check["rank_mismatches"][:8]:
+        lines.append(f"    rank mismatch: {row['module']} header {row['rank']} vs config {row['expected']}")
+    if check["unmatched_modules"]:
+        lines.append(f"    modules outside target_modules: {check['unmatched_modules'][:8]}")
+    return lines
+
+
 def _render_inspect(report):
     lines = [f"tensor-xray {report['command']} {report['repo']}@{report['rev']}",
              f"  tree: {report['tree']['entries']} entries, "
              f"{report['tree']['weight_count']} weight files, "
              f"{_fmt_bytes(report['tree']['weight_bytes'])} of weights"]
-    header = report.get("safetensors")
-    if header:
-        lines.append(f"  safetensors {header['path']} "
-                     f"({_fmt_bytes(header['file_size'])}, header "
-                     f"{_fmt_bytes(header['header_len'])})")
-        lines.append(f"    tensors: {header['tensor_count']}; fetched only "
-                     f"{_fmt_bytes(header['header_len'] + 8)} (payload bytes "
-                     f"read: 0, window {header['read_window']})")
-        for t in header["tensors"][:12]:
-            lines.append(f"      {t['name']} {t['dtype']} {t['shape']} "
-                         f"bytes {t['begin']}..{t['end']}")
-        if header["tensor_count"] > 12:
-            lines.append(f"      … {header['tensor_count'] - 12} more")
-        for note in header["anomalies"][:8]:
-            lines.append(f"    anomaly: {note}")
-    gguf = report.get("gguf")
-    if gguf:
-        lines.append(f"  gguf v{gguf['version']} {gguf['path']} "
-                     f"({_fmt_bytes(gguf['file_size'])})")
-        lines.append(f"    metadata: {gguf['kept']} kept, {gguf['skipped']} omitted; "
-                     f"tensors: {gguf['tensor_count']}")
-        lines.append(f"    header reads: {gguf['http']['range_requests']} "
-                     f"requests, {_fmt_bytes(gguf['http']['bytes_fetched'])}, "
-                     f"data starts at {gguf['data_start']} (payload bytes read: 0)")
-        for key, value in list(gguf["metadata"].items())[:10]:
-            shown = value if not isinstance(value, list) else f"[{len(value)} items]"
-            lines.append(f"      {key} = {shown}")
-        for t in gguf["tensors"][:12]:
-            lines.append(f"      {t['name']} {t['type_name'] or t['type']} "
-                         f"{t['dims']} @+{t['offset']}")
-        if gguf["tensor_count"] > 12:
-            lines.append(f"      … {gguf['tensor_count'] - 12} more")
-    lora = report.get("lora")
-    if lora:
-        check = lora["check"]
-        lines.append(f"  lora {lora['weights_path']} (config {lora['config_path']})")
-        lines.append(f"    r={check['r']} alpha={check['lora_alpha']} "
-                     f"targets={check['target_modules']} "
-                     f"modules={check['module_count']}")
-        for row in check["rank_mismatches"][:8]:
-            lines.append(f"    rank mismatch: {row['module']} header "
-                         f"{row['rank']} vs config {row['expected']}")
-        if check["unmatched_modules"]:
-            lines.append(f"    modules outside target_modules: "
-                         f"{check['unmatched_modules'][:8]}")
+    if report.get("safetensors"):
+        lines += _render_safetensors_inspect(report["safetensors"])
+    if report.get("sharded_safetensors"):
+        lines += _render_sharded_inspect(report["sharded_safetensors"])
+    if report.get("gguf"):
+        lines += _render_gguf_inspect(report["gguf"])
+    if report.get("lora"):
+        lines += _render_lora_inspect(report["lora"])
     template = report.get("chat_template") or {}
     for kind in ("standalone", "inline"):
-        templates = template.get(kind)
-        if templates:
-            for name, text in templates.items():
-                lines.append(f"  template[{kind}] {name}: "
-                             f"{len(text.splitlines())} lines")
+        for name, text in (template.get(kind) or {}).items():
+            lines.append(f"  template[{kind}] {name}: {len(text.splitlines())} lines")
     for note in report.get("notes", []):
         lines.append(f"  note: {note}")
     http = report["http"]
-    lines.append(f"  http: {http['requests']} requests, "
-                 f"{http['range_requests']} ranged "
+    max_byte = http["max_range_end_exclusive"] - 1 if http["range_requests"] else "-"
+    lines.append(f"  http: {http['requests']} requests, {http['range_requests']} ranged "
                  f"({_fmt_bytes(http['bytes_fetched'])}), full GETs: "
-                 f"{http['full_gets'] or 'none'}, max byte fetched: "
-                 f"{http['max_range_end_exclusive'] - 1 if http['range_requests'] else '-'}")
+                 f"{http['full_gets'] or 'none'}, max byte fetched: {max_byte}")
     return "\n".join(lines)
+
+
+def _render_sharded_diff(sharded):
+    wm = sharded["weight_map_diff"]
+    lines = [
+        f"  sharded safetensors: shards {sharded['shard_count'][0]} -> {sharded['shard_count'][1]}, "
+        f"tensors {sharded['tensor_count'][0]} -> {sharded['tensor_count'][1]} "
+        f"(+{len(wm['added'])} -{len(wm['removed'])} moved {len(wm['moved'])})",
+        f"    shards inspected: {len(sharded['shards_inspected'])}, "
+        f"skipped unchanged (identical OID): {len(sharded['shards_skipped_unchanged'])}",
+    ]
+    for shard, diff in list(sharded["shard_header_diffs"].items())[:8]:
+        hd = diff["header_diff"]
+        lines.append(f"    {shard}: +{len(hd['added'])} -{len(hd['removed'])} changed {len(hd['changed'])}")
+    return lines
+
+
+def _render_lora_diff(lora):
+    lines = []
+    if lora.get("config_diff") is not None:
+        lines.append(f"  adapter_config diffs: {len(lora['config_diff'])}")
+        for row in lora["config_diff"][:10]:
+            lines.append(f"    {row['path']}: {row['a']!r} -> {row['b']!r}")
+    modules = lora.get("modules") or {}
+    if modules:
+        lines.append(f"  lora modules: added {len(modules['added'])}, "
+                     f"removed {len(modules['removed'])}, rank changed {len(modules['rank_changed'])}")
+        for row in modules["rank_changed"][:10]:
+            lines.append(f"    {row['module']}: rank {row['rank'][0]} -> {row['rank'][1]}")
+    compat = lora.get("rank_concat_compat")
+    if compat:
+        if compat["compatible"]:
+            lines.append(f"  zero-SVD rank-concat: compatible -> r={compat['output_r']}, "
+                         f"alpha={compat['output_lora_alpha']}, est {_fmt_bytes(compat['estimated_payload_bytes'])}")
+        else:
+            lines.append(f"  zero-SVD rank-concat: INCOMPATIBLE ({'; '.join(compat['reasons'][:3])})")
+    return lines
+
+
+def _render_file_diff(report):
+    lines = []
+    st = report.get("safetensors")
+    if st:
+        d = st["header_diff"]
+        lines.append(f"  safetensors --file: tensors {st['tensor_count'][0]} -> "
+                     f"{st['tensor_count'][1]}, added {len(d['added'])}, "
+                     f"removed {len(d['removed'])}, changed {len(d['changed'])}")
+        for row in d["changed"][:10]:
+            lines.append(f"    {row['name']}: {row['fields']}")
+        for row in (st.get("metadata_diff") or [])[:10]:
+            lines.append(f"    metadata {row['path']}: {row['a']!r} -> {row['b']!r}")
+    gguf = report.get("gguf")
+    if gguf:
+        td = gguf["tensor_dir"]
+        lines.append(f"  gguf --file: metadata diffs {len(gguf['metadata_diff'])}, "
+                     f"tensor dir added {len(td['added'])}, removed "
+                     f"{len(td['removed'])}, changed {len(td['changed'])}")
+        for row in gguf["metadata_diff"][:10]:
+            lines.append(f"    {row['path']}: {row['a']!r} -> {row['b']!r}")
+    return lines
+
+
+def _render_template_diff(template):
+    lines = []
+    for kind in ("standalone", "inline"):
+        for name, row in ((template.get(kind) or {}).get("templates") or {}).items():
+            if row["diff"]:
+                lines.append(f"  --- template[{kind}] {name} (a={row['present_a']} b={row['present_b']})")
+                lines.extend(f"  {line}" for line in row["diff"].splitlines())
+    return lines
 
 
 def _render_diff(report):
@@ -1198,55 +1719,17 @@ def _render_diff(report):
         lines += _render_identity(identity)
     for row in report.get("sidecar_identity") or []:
         lines.append(f"  {row['path']}: {row['status']}")
-    st = report.get("safetensors")
-    if st:
-        d = st["header_diff"]
-        lines.append(f"  safetensors --file: tensors {st['tensor_count'][0]} -> "
-                     f"{st['tensor_count'][1]}, added {len(d['added'])}, "
-                     f"removed {len(d['removed'])}, changed {len(d['changed'])}")
-        for row in d["changed"][:10]:
-            lines.append(f"    {row['name']}: {row['fields']}")
-        if st.get("metadata_diff"):
-            lines.append(f"    metadata diffs: {len(st['metadata_diff'])}")
-            for row in st["metadata_diff"][:10]:
-                lines.append(f"      {row['path']}: {row['a']!r} -> {row['b']!r}")
-    gguf = report.get("gguf")
-    if gguf:
-        td = gguf["tensor_dir"]
-        lines.append(f"  gguf --file: metadata diffs {len(gguf['metadata_diff'])}, "
-                     f"tensor dir added {len(td['added'])}, removed "
-                     f"{len(td['removed'])}, changed {len(td['changed'])}")
-        for row in gguf["metadata_diff"][:10]:
-            lines.append(f"    {row['path']}: {row['a']!r} -> {row['b']!r}")
-    lora = report.get("lora")
-    if lora:
-        if lora.get("config_diff") is not None:
-            lines.append(f"  adapter_config diffs: {len(lora['config_diff'])}")
-            for row in lora["config_diff"][:10]:
-                lines.append(f"    {row['path']}: {row['a']!r} -> {row['b']!r}")
-        modules = lora.get("modules") or {}
-        if modules:
-            lines.append(f"  lora modules: added {len(modules['added'])}, "
-                         f"removed {len(modules['removed'])}, rank changed "
-                         f"{len(modules['rank_changed'])}")
-            for row in modules["rank_changed"][:10]:
-                lines.append(f"    {row['module']}: rank {row['rank'][0]} -> "
-                             f"{row['rank'][1]}")
-    template = report.get("chat_template") or {}
-    for kind in ("standalone", "inline"):
-        section = template.get(kind) or {}
-        for name, row in (section.get("templates") or {}).items():
-            if row["diff"]:
-                lines.append(f"  --- template[{kind}] {name} "
-                             f"(a={row['present_a']} b={row['present_b']})")
-                lines.extend(f"  {line}" for line in row["diff"].splitlines())
+    lines += _render_file_diff(report)
+    if report.get("sharded_safetensors"):
+        lines += _render_sharded_diff(report["sharded_safetensors"])
+    if report.get("lora"):
+        lines += _render_lora_diff(report["lora"])
+    lines += _render_template_diff(report.get("chat_template") or {})
     for note in report.get("notes", []):
         lines.append(f"  note: {note}")
     http = report["http"]
-    lines.append(f"  http: {http['requests']} requests, "
-                 f"{http['range_requests']} ranged "
-                 f"({_fmt_bytes(http['bytes_fetched'])}), full GETs: "
-                 f"{http['full_gets'] or 'none'}")
+    lines.append(f"  http: {http['requests']} requests, {http['range_requests']} ranged "
+                 f"({_fmt_bytes(http['bytes_fetched'])}), full GETs: {http['full_gets'] or 'none'}")
     return "\n".join(lines)
 
 
@@ -1280,19 +1763,23 @@ def _common_args(parser):
                              "adapter_config.json for LoRA)")
     parser.add_argument("--template", choices=("auto", "standalone", "inline"),
                         default="auto")
+    parser.add_argument("--base-repo", default=None,
+                        help="optional OWNER/NAME[@rev] base model repo whose "
+                             "config.json is fetched for #18040 surgical LoRA audit")
 
 
 def _build_parser():
     parser = argparse.ArgumentParser(
         prog="selfforge.tensor_xray",
         description="Inspect/diff HF repo revisions over strict HTTP Range "
-                    "reads: safetensors headers, GGUF v2/v3 metadata+tensor "
-                    "directory, PEFT LoRA pairs, chat templates. Weight "
-                    "payloads are never fetched; weight identity comes from "
-                    "tree ids only.",
+                    "reads: safetensors headers, sharded indexes, GGUF v2/v3 "
+                    "metadata+tensor directory, PEFT LoRA pairs (#18040 "
+                    "surgical scope & Zero-SVD rank-concat preflight), chat "
+                    "templates. Weight payloads are never fetched; weight "
+                    "identity comes from tree ids only.",
         epilog="examples:\n"
                "  python -m selfforge.tensor_xray inspect OWNER/REPO --file model-00001-of-00002.safetensors\n"
-               "  python -m selfforge.tensor_xray inspect OWNER/REPO --kind lora\n"
+               "  python -m selfforge.tensor_xray inspect OWNER/REPO --kind lora --base-repo OWNER/BASE\n"
                "  python -m selfforge.tensor_xray diff OWNER/REPO@v1 OWNER/REPO@v2\n",
         formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1300,6 +1787,9 @@ def _build_parser():
     p_inspect = sub.add_parser("inspect", help="inspect one repo@rev")
     p_inspect.add_argument("repo", help="OWNER/NAME[@rev]")
     _common_args(p_inspect)
+    p_inspect.add_argument("--all-shards", action="store_true",
+                           help="fetch every shard's safetensors header via Range "
+                                "for sharded checkpoints")
 
     p_diff = sub.add_parser("diff", help="diff two repo@rev snapshots")
     p_diff.add_argument("spec_a", help="OWNER/NAME[@rev]")
@@ -1321,14 +1811,16 @@ def main(argv=None):
         if args.command == "inspect":
             repo, rev = parse_spec(args.repo)
             report = cmd_inspect(client, repo, rev or "main", kind=args.kind,
-                                 file=args.file, template=args.template)
+                                 file=args.file, template=args.template,
+                                 base_repo=args.base_repo,
+                                 all_shards=args.all_shards)
         else:
             repo_a, rev_a = parse_spec(args.spec_a)
             repo_b, rev_b = parse_spec(args.spec_b)
             report = cmd_diff(client, repo_a, rev_a or "main",
                               repo_b, rev_b or "main", kind=args.kind,
                               file=args.file, template=args.template,
-                              context=args.context)
+                              context=args.context, base_repo=args.base_repo)
     except (TensorXrayError, http.client.HTTPException, OSError, ValueError) as exc:
         print(f"tensor-xray: {exc}", file=sys.stderr)
         return 1

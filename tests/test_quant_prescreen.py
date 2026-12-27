@@ -182,13 +182,13 @@ def test_gguf_bf16_matches_exact_float32_fingerprint(tmp_path, byte_order):
 
 
 def test_safetensors_reader_matches_gguf_math(tmp_path):
-    st = pytest.importorskip("safetensors")
+    st = pytest.importorskip("safetensors.numpy")
     import numpy as np
 
     path = tmp_path / "toy.safetensors"
     tensors = {"a.q_proj.weight": np.full((32,), 0.5, np.float32),
                "b.ffn_down.weight": np.linspace(-1, 1, 32).astype(np.float32)}
-    st.numpy.save_file(tensors, str(path))
+    st.save_file(tensors, str(path))
     fps = qp.fingerprint_model(path, "safetensors")
     assert {fp.name for fp in fps} == set(tensors)
     ranked = qp.sweep_fast(fps, [{k: 4 for k in tensors}])

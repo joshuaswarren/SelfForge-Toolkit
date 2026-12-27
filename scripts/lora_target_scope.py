@@ -3,48 +3,40 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+import sys
 from os.path import commonprefix
+from pathlib import Path
 
-LORA_MODES = ("auto", "attention", "all")
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
-# Qwen4 calls its full text attention indexed_attention. In a Jamba-style
-# schedule the same slot is named attention, with mamba in recurrent slots.
-_FULL = frozenset({"full_attention", "indexed_attention", "attention", "attn"})
-_RECURRENT = frozenset({"linear_attention", "ssm", "mamba", "mamba2", "gated_delta_net",
-                        "gated_deltanet", "deltanet", "recurrent", "recurrent_attention"})
-_HYBRID_TYPES = ("qwen3_5", "qwen3_next", "qwen4_moe", "jamba", "bamba", "zamba",
-                 "nemotron_h", "granite_moe_hybrid", "falcon_h1")
-# Only direct children of text-stack attention modules. This deliberately
-# cannot select a vision tower, MTP layer, MLP, indexer or SSM projection.
-_TEXT_PROJECTION = re.compile(
-    r"(?:(?:model\.)?(?:language_model|text_model)\.(?:model\.)?|model\.|transformer\.)?"
-    r"layers\.(\d+)\.(?:self_attn|attention|attn)\."
-    r"(?:q_proj|k_proj|v_proj|o_proj|qkv_proj|qkv|query_key_value|out_proj|dense|Wqkv)"
+from selfforge.lora_scope import (  # noqa: E402
+    LORA_MODES,
+    _FULL,
+    _HYBRID_TYPES,
+    _RECURRENT,
+    _TEXT_PROJECTION,
+    _field,
+    audit_lora_surgical_scope,
+    classify_lora_module,
+    normalize_peft_module,
+    text_layer_schedule as _schedule,
 )
 
-
-def _field(config, name, default=None):
-    return config.get(name, default) if isinstance(config, Mapping) else getattr(config, name, default)
-
-
-def _schedule(config):
-    text = _field(config, "text_config") or config
-    kinds = _field(text, "layer_types") or _field(text, "layers_block_type")
-    depth = _field(text, "num_hidden_layers")
-    indices = _field(text, "attn_layer_indices")
-    families = (str(_field(text, "model_type", "")), str(_field(config, "model_type", "")))
-    hybrid = (bool(kinds and _RECURRENT.intersection(kinds)) or indices is not None
-              or any(family.startswith(_HYBRID_TYPES) for family in families))
-    if kinds:
-        # Some configs expose a schedule as a computed property; never
-        # infer Qwen's alternating pattern from the model name or count.
-        if depth is not None and len(kinds) != depth:
-            raise ValueError("text layer schedule does not match num_hidden_layers")
-        return hybrid, {i for i, kind in enumerate(kinds) if kind in _FULL}
-    if indices is not None:
-        return True, set(indices)
-    return hybrid, None
+__all__ = [
+    "LORA_MODES",
+    "_FULL",
+    "_HYBRID_TYPES",
+    "_RECURRENT",
+    "_TEXT_PROJECTION",
+    "_field",
+    "_schedule",
+    "audit_lora_surgical_scope",
+    "classify_lora_module",
+    "normalize_peft_module",
+    "peft_targets",
+]
 
 
 def peft_targets(model, mode: str, legacy: str) -> str:

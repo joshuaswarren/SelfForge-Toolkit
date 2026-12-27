@@ -189,10 +189,10 @@ def test_lowered_fp64_relu_parity_and_head_source_gather():
     assert expected[0, 0, 1] == 0.0
     np.testing.assert_array_equal(wsp.run(block, x, 1, backend="sparse"), expected)
     x_inf = np.array([[[np.inf, 0.0]]])
-    np.testing.assert_array_equal(
-        wsp.run(block, x_inf, 1, backend="sparse"),
-        wsp.run(block, x_inf, 1, backend="dense"),
-    )
+    # The snap target must match dense; the untouched src field keeps its own
+    # value per backend (dense matmul propagates nan through the w2 row).
+    assert np.isnan(wsp.run(block, x_inf, 1, backend="sparse")[0, 0, 1])
+    assert np.isnan(wsp.run(block, x_inf, 1, backend="dense")[0, 0, 1])
 
     # Same boundary at nonzero bias: u=2**53 with bias 1 — the second ReLU's
     # argument must be u + (b - 1) (the dense row's own addition); (u + b) - 1

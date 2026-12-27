@@ -154,6 +154,21 @@ scripts/train_mac.sh /path/to/base-heretic data/run/mlx runs/selfforge-9b-gen1
 Converts the HF checkpoint to MLX 4-bit on first run, then `mlx_lm.lora`
 (16 layers, iters 800, lr 1e-5) and fuses to `fused/`.
 
+**Hardware FP8 experiment — M6 Metal 4.1 or Blackwell:**
+
+```bash
+python3 scripts/fp8_training_recipe.py plan m6  # or blackwell
+python3 scripts/fp8_training_recipe.py gate m6 fp16.json fp8.json
+```
+
+The [recipe](scripts/fp8_training_recipe.py) plans a matched FP16 control
+and FP8 candidate; it does not launch a GPU kernel or change the trainers
+above. Use `DynamicBlockScaler` per operand to refresh scales before each
+cast. Record the same starting checkpoint, ordered batches, seed and held-out
+split in both receipts. The gate requires every scheduled validation loss
+to satisfy `FP8 − FP16 ≤ 0.03` nats, including the final step. See `--help`
+for the receipt fields.
+
 ### 4. Score, export, publish
 
 ```bash

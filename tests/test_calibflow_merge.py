@@ -14,6 +14,7 @@ from safetensors.torch import load_file, save_file
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from bench_calibflow_merge import MergeCase, _metrics, benchmark_case, main as bench_main, synthetic_case
+import calibflow_merge as cm
 from calibflow_merge import calibflow_merge, main as merge_main
 
 
@@ -258,3 +259,186 @@ def test_head_to_head_with_overlapping_calibrated_tasks(count):
     assert flow["task_retention"] > max(ties["task_retention"], linear["task_retention"])
     assert flow["cosine_interference"] < min(ties["cosine_interference"], linear["cosine_interference"])
     assert linear["spectral_drift"] < flow["spectral_drift"]
+
+
+def test_cholesky_clenshaw_spectral_step_matches_eigh_and_handles_fallbacks():
+    # Verify uniform scalar approximation accuracy on [0, 1e8] for both presets.
+    xs = np.concatenate(([0.0], np.geomspace(1e-8, 1e8, 4096)))
+    xs_pos = np.where(xs > 0.0, xs, 1.0)
+    exact = np.where(xs > 0.0, -np.expm1(-xs_pos) / xs_pos, 1.0)
+    for gamma, degree, tol in ((0.10, 14, 5e-8), (0.05, 32, 5e-15)):
+        coeffs = cm._cheb_phi1_coeffs(gamma, degree)
+        s = 2.0 / (1.0 + gamma * xs) - 1.0
+        b1 = np.zeros_like(s)
+        b2 = np.zeros_like(s)
+        for ck in coeffs[:0:-1]:
+            b0 = 2.0 * s * b1 - b2 + ck
+            b2, b1 = b1, b0
+        approx = s * b1 - b2 + coeffs[0]
+        assert float(np.max(np.abs(approx - exact))) < tol
+
+    rng = torch.Generator().manual_seed(314)
+    # FP64 Cholesky-Clenshaw path (n=144, q=16 -> q/n <= 0.15)
+    f64 = torch.randn((144, 180), generator=rng, dtype=torch.float64) / 14.0
+    h64 = f64 @ f64.mT
+    g64 = torch.randn((16, 144), generator=rng, dtype=torch.float64)
+    got64 = cm._spectral_step(h64, g64, 12.5)
+    ref64 = cm._eigh_spectral_step(h64, g64, 12.5)
+    torch.testing.assert_close(got64, ref64, rtol=1e-12, atol=1e-12)
+
+    # Rank-1 singular PSD Hessian with large time (zero + spike eigenvalues)
+    v = torch.randn((144, 1), generator=rng, dtype=torch.float64)
+    v = v / v.norm()
+    h_rank1 = v @ v.mT
+    torch.testing.assert_close(
+        cm._spectral_step(h_rank1, g64, 500.0),
+        cm._eigh_spectral_step(h_rank1, g64, 500.0),
+        rtol=1e-11,
+        atol=1e-11,
+    )
+
+    # FP32 Cholesky-Clenshaw path (n=128, q=48) matches FP64 reference at FP32 accuracy
+    h32, g32 = h64[:128, :128].float(), g64[:, :128].float()
+    ref32_from_64 = cm._eigh_spectral_step(h32.double(), g32.double(), 12.5).float()
+    got32 = cm._spectral_step(h32, g32, 12.5)
+    torch.testing.assert_close(got32, ref32_from_64, rtol=1e-5, atol=1e-5)
+
+    # Zero time, huge-trace conditioning guard, and non-SPD Cholesky fallback
+    assert torch.equal(cm._spectral_step(h32, g32, 0.0), torch.zeros_like(g32))
+    torch.testing.assert_close(
+        cm._spectral_step(h32, g32, 1e6),
+        cm._eigh_spectral_step(h32, g32, 1e6),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    h_indef = h32.clone()
+    h_indef[0, 0] = -100.0
+    torch.testing.assert_close(
+        cm._spectral_step(h_indef, g32, 1.0),
+        cm._eigh_spectral_step(h_indef, g32, 1.0),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+    # The latent band: indefinite H whose shifted form I + gamma*t*H is still
+    # definite passes the shifted factorisation but evaluates the polynomial
+    # off-interval. The PSD certificate must route it to eigh instead.
+    evals, evecs = torch.linalg.eigh(h64)
+    evals[0] = -0.5  # inside (-1/(gamma*t), 0) for gamma=0.05, t=12.5
+    h_band = (evecs * evals) @ evecs.mT
+    assert torch.linalg.cholesky_ex(torch.eye(144, dtype=torch.float64) + 0.05 * 12.5 * h_band)[1].item() == 0
+    torch.testing.assert_close(
+        cm._spectral_step(h_band, g64, 12.5),
+        cm._eigh_spectral_step(h_band, g64, 12.5),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+
+
+def test_clenshaw_recurrence_matches_direct_chebyshev_sum():
+    # Worked check: the fused b2.addmm_ chain must equal the explicit
+    # sum_k c_k T_k(S) @ G (T_0 = I, T_1 = S, T_{k+1} = 2 S T_k - T_{k-1}).
+    rng = torch.Generator().manual_seed(2718)
+    for dtype, gamma, degree, n, q, time in (
+        (torch.float64, 0.05, 32, 144, 16, 12.5),
+        (torch.float64, 0.05, 32, 144, 8, 1.0),
+        (torch.float32, 0.10, 14, 128, 20, 0.3),
+        (torch.float32, 0.10, 14, 96, 12, 40.0),
+    ):
+        f = torch.randn((n, n + 24), generator=rng, dtype=dtype) * 0.1
+        h = f @ f.mT
+        g = torch.randn((q, n), generator=rng, dtype=dtype)
+        coeffs = cm._cheb_phi1_coeffs(gamma, degree)
+        s_mat = 2.0 * torch.linalg.inv(torch.eye(n, dtype=dtype) + gamma * time * h) - torch.eye(n, dtype=dtype)
+        t_prev, t_cur = torch.eye(n, dtype=dtype), s_mat.clone()
+        direct = coeffs[0] * g + coeffs[1] * (g @ t_cur)
+        for ck in coeffs[2:]:
+            t_next = 2.0 * (t_cur @ s_mat) - t_prev
+            t_prev, t_cur = t_cur, t_next
+            direct += ck * (g @ t_cur)
+        direct *= time
+        torch.testing.assert_close(
+            cm._spectral_step(h, g, time), direct,
+            rtol=1e-4 if dtype == torch.float32 else 1e-10,
+            atol=1e-4 if dtype == torch.float32 else 1e-10,
+        )
+
+
+@pytest.mark.parametrize(
+    ("out_dim", "width", "act_rows", "lam", "zero_spec", "drop_act"),
+    [
+        # Dual path (factor_count < width), lam=1 fast pass-1 and lam=1.7 scaled pass-1
+        (6, 96, (4, 6, 4, 5), 1.0, False, False),
+        (6, 96, (4, 0, 5, 4), 1.7, True, False),
+        (6, 96, (0, 0, 0, 0), 0.0, False, True),
+        # Dense paths across all four (out_dim vs width) x (act_rows vs width) regimes
+        (10, 24, (8, 10, 6, 12), 1.0, False, False),       # out < W, n < W (mixed n_i)
+        (10, 24, (8, 8, 8, 8), 1.4, True, False),          # out < W, n < W, zero delta + equal n
+        (28, 24, (6, 6, 6, 6), 0.8, False, False),         # out > W, n < W (tall)
+        (12, 16, (20, 22, 18, 20), 1.0, False, False),     # out < W, n >= W
+        (20, 16, (20, 0, 24, 18), 0.5, True, False),       # out >= W, mixed n >= W & empty, zero delta
+        (24, 16, (0, 0, 0, 0), 0.0, False, True),          # out > W, no activations
+        # contributing-superset-active with batched wide activations: the zero
+        # delta expert (norm==0) shares a_batch views with two same-shape wide
+        # active experts, and lam>0 with anchor rows >= width.
+        (10, 16, (18, 18, 0, 18), 1.0, True, False),
+        (10, 16, (20, 20, 0, 20), 0.7, True, False),
+    ],
+)
+def test_dual_cached_dense_and_streaming_dense_agree_in_fp64(
+    monkeypatch, out_dim, width, act_rows, lam, zero_spec, drop_act
+):
+    rng = torch.Generator().manual_seed(out_dim * 1000 + width * 10 + int(lam * 10) + int(zero_spec))
+    base = torch.randn((out_dim, width), generator=rng, dtype=torch.float64)
+    experts = [base + (0.1 + 0.05 * i) * torch.randn((out_dim, width), generator=rng, dtype=torch.float64)
+               for i in range(4)]
+    if zero_spec:
+        experts[3] = base.clone()
+    if drop_act:
+        acts = None
+        general = None
+    else:
+        acts = [torch.randn((n, width), generator=rng, dtype=torch.float64) for n in act_rows]
+        general = torch.randn((max(4, act_rows[0]), width), generator=rng, dtype=torch.float64) if lam else None
+
+    got_default = calibflow_merge(base, experts, acts, general=general, lambda_gen=lam, time_horizon=1.8)
+
+    # Compare against streaming dense fallback (cache budget = 0) and explicit reference ODE.
+    monkeypatch.setattr(cm, "_DENSE_GRAM_MAX_ELEMENTS", 0)
+    got_stream = calibflow_merge(base, experts, acts, general=general, lambda_gen=lam, time_horizon=1.8)
+    torch.testing.assert_close(got_default, got_stream, rtol=1e-12, atol=1e-12)
+
+    # Also verify cached-Gram dense path directly against streaming path when factor_count >= width,
+    # and verify dual path matches cached-Gram dense path when forced dense.
+    deltas_stack = torch.stack(experts).sub_(base)
+    norms = deltas_stack.square().sum(dim=(-2, -1)).tolist()
+    rows_f = [cm._activation_factor(x, base) for x in acts] if acts is not None else [base.new_empty((0, width))] * 4
+    anc_f = cm._activation_factor(general, base) if lam and general is not None else rows_f[0][:0]
+    eff_lam = lam if anc_f.numel() else 0.0
+    contrib = [i for i, (n, x) in enumerate(zip(norms, rows_f)) if n or x.numel()]
+    active = [i for i in contrib if norms[i]]
+    initial = deltas_stack.sum(dim=0)
+    t_val = 1.8 * width / (len(contrib) + eff_lam)
+
+    cached_delta = cm._dense_cached_gram_flow(
+        base, deltas_stack, norms, rows_f, anc_f, eff_lam, initial, contrib, active, t_val
+    )
+    stream_delta = cm._dense_streaming_flow(
+        base, deltas_stack, norms, rows_f, anc_f, eff_lam, initial, contrib, active, t_val
+    )
+    torch.testing.assert_close(base + cached_delta, got_default, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(base + stream_delta, got_default, rtol=1e-12, atol=1e-12)
+
+
+def test_bf16_dual_and_dense_preserve_dtype_and_match_fp32():
+    rng = torch.Generator().manual_seed(909)
+    for out_dim, width, act_rows in ((16, 192, 8), (32, 64, 16)):
+        base = torch.randn((out_dim, width), generator=rng, dtype=torch.bfloat16)
+        experts = [base + 0.1 * torch.randn((out_dim, width), generator=rng, dtype=torch.bfloat16) for _ in range(4)]
+        acts = [torch.randn((act_rows, width), generator=rng, dtype=torch.bfloat16) for _ in range(4)]
+        gen = torch.randn((act_rows, width), generator=rng, dtype=torch.bfloat16)
+        got = calibflow_merge(base, experts, acts, general=gen)
+        assert got.dtype == torch.bfloat16
+        assert torch.isfinite(got).all()
+        ref = calibflow_merge(base.float(), [e.float() for e in experts], [x.float() for x in acts], general=gen.float())
+        torch.testing.assert_close(got.float(), ref.to(torch.bfloat16).float(), rtol=1e-2, atol=1e-2)

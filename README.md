@@ -394,6 +394,20 @@ python3 scripts/gguf_delta_graft.py fetch-patch --target models/UD-Q4_K_XL/SHARD
 python3 scripts/gguf_delta_graft.py graft --target models/UD-Q4_K_XL/SHARD1.gguf --patch blk40.gguf
 ```
 
+For an experimental oQ3e/STQ-4-style alternative to uniform 4-bit on
+40-layer `qwen4exp`, use the merged BF16 GGUF. Only routed experts go
+below eight bits (Q3_K gate/up, Q4_K down). Attention and shared expert
+projections use Q8_0, routers F32, and the BF16 fallback protects
+Engram/PLE, token embeddings and the output head. This is a policy, not
+a measured quality or speed claim.
+
+```bash
+python3 scripts/gen_ad_tensor_types.py --gguf merged.gguf \
+    --recipe configs/mixed-precision-q3e.json --out q3e.txt
+llama-quantize --tensor-type-file q3e.txt merged.gguf q3e.gguf Q8_0
+python3 scripts/verify_export.py --base merged.gguf --export q3e.gguf
+```
+
 The tensor-type generator (`gen_ad_tensor_types.py`) understands an
 optional `mtp` recipe block for draft-attached sources: tensors past the
 trunk layer count or matching draft patterns route to dedicated MTP

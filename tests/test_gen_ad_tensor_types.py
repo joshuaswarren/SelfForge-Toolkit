@@ -113,6 +113,33 @@ def as_dict(assignments):
     return {name: qt for name, qt, _ in assignments}
 
 
+def test_mixed_precision_only_compresses_routed_experts_below_eight_bits(tmp_path):
+    recipe = json.loads((ROOT / "configs/mixed-precision-q3e.json").read_text())
+    tensors = src_tensors(layers=40, with_ple=False) + [
+        (name, "BF16", (256, 256)) for name in (
+            "per_layer_token_embd.weight", "blk.0.engram.weight", "lm_head.weight",
+            "blk.0.unknown.weight", "blk.40.ffn_up_exps.weight",
+        )]
+    got = as_dict(run_assign(tmp_path, tensors, recipe))
+    expected = {
+        f"blk.{i}.ffn_{proj}_exps.weight": qt
+        for i in range(40)
+        for proj, qt in (("gate", "Q3_K"), ("up", "Q3_K"), ("down", "Q4_K"))
+    }
+    assert got.keys() == {name for name, _, _ in tensors}
+    assert {n: t for n, t in got.items() if t not in {"BF16", "F32", "Q8_0"}} == expected
+    for gate in ("ffn_gate_inp", "ffn_gate_inp_shexp"):
+        assert got[f"blk.0.{gate}.weight"] == "F32"
+    for name in ("token_embd", "output", "per_layer_token_embd", "ple_key", "ple_value",
+                 "blk.0.engram", "lm_head"):
+        assert got[f"{name}.weight"] == "BF16"
+
+
+def test_native_integer_hash_buffers_never_get_quantizer_overrides(tmp_path):
+    ts = src_tensors() + [("ple.hash_primes", "I64", (8,))]
+    assert "ple.hash_primes" not in as_dict(run_assign(tmp_path, ts))
+
+
 def test_protections_win_over_default(tmp_path):
     got = as_dict(run_assign(tmp_path, src_tensors()))
     assert got["blk.0.ffn_gate_inp.weight"] == "F32"

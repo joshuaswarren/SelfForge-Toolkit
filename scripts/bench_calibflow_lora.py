@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import platform
+import runpy
 import statistics
 import sys
 import time
@@ -79,10 +80,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--blocks", type=int, default=5, help="ABBA blocks per workload")
     parser.add_argument("--threads", type=int, default=1, help="PyTorch CPU threads")
     parser.add_argument("--seed", type=int, default=18208)
+    parser.add_argument("--baseline-lora", type=Path,
+                        help="pre-change calibflow_lora.py instead of timing dense CalibFlow")
     args = parser.parse_args(argv)
     if min(args.blocks, args.threads) < 1:
         parser.error("--blocks and --threads must be positive")
 
+    previous = None
+    if args.baseline_lora:
+        name = f"{__package__}._baseline" if __package__ else "_baseline"
+        previous = runpy.run_path(str(args.baseline_lora), run_name=name)["calibflow_merge_lora"]
     torch.set_num_threads(args.threads)
     workloads = [
         ("48x768 K=4 r=8 n=24 (wide)", 48, 768, 4, 8, 24),
@@ -95,7 +102,8 @@ def main(argv: list[str] | None = None) -> int:
           f"{args.threads} CPU thread(s), {args.blocks} ABBA blocks, seed {args.seed}.")
     print("Timings compare only CalibFlow on prepared in-memory inputs; speedups are medians of paired ratios.\n"
           "Untimed zero-SVD rank-concat is checked against its own uniform mean delta, not CalibFlow.\n")
-    print("| Workload | Dense CPU ms | LoRA CPU ms | Paired CPU speedup | Paired wall speedup | "
+    baseline_label = "Prior LoRA" if previous is not None else "Dense"
+    print(f"| Workload | {baseline_label} CPU ms | LoRA CPU ms | Paired CPU speedup | Paired wall speedup | "
           "CalibFlow FP32 err | CalibFlow FP64 err | Concat rank | Concat mean err |")
     print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
 
@@ -108,8 +116,16 @@ def main(argv: list[str] | None = None) -> int:
         def factor():
             return calibflow_merge_lora(lora_a, lora_b, acts, scales=scales, general=general)
 
+        def baseline():
+            if previous is not None:
+                return previous(lora_a, lora_b, acts, scales=scales, general=general)
+            return dense()
+
         # Check FP32 on all shapes, and FP64 on the smaller cases.
         ma_32, mb_32 = factor()
+        if previous is not None:
+            prior_a, prior_b = baseline()
+            torch.testing.assert_close(prior_b @ prior_a, mb_32 @ ma_32, rtol=5e-5, atol=2e-8)
         diff_32 = _verified_error(mb_32 @ ma_32, dense() - base, atol=1e-7, label="CalibFlow FP32")
         concat_rank, concat_err = _verify_rank_concat(lora_a, lora_b, scales)
 
@@ -131,7 +147,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             err_64_str = "n/a"
 
-        dense_ms, factor_ms, cpu, wall = _abba(dense, factor, args.blocks)
+        dense_ms, factor_ms, cpu, wall = _abba(baseline, factor, args.blocks)
         print(f"| {name} | {dense_ms:.2f} | {factor_ms:.2f} | {cpu:.2f}x | {wall:.2f}x | "
               f"{diff_32:.2e} | {err_64_str} | {concat_rank} | {concat_err:.2e} |", flush=True)
     return 0

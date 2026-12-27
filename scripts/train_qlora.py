@@ -55,6 +55,10 @@ def load_rows(corpus: Path) -> list[dict]:
     return rows
 
 
+def _tool_context(row):
+    return {"tools": row["tools"]} if "tools" in row else {}
+
+
 def to_sft(rows: list[dict], tokenizer, delight: bool = False) -> list[dict]:
     """Render each row to one training text via the model's chat template.
 
@@ -75,11 +79,11 @@ def to_sft(rows: list[dict], tokenizer, delight: bool = False) -> list[dict]:
                 for cand, a in ((r["chosen"], 1.0), (r["rejected"], -1.0)):
                     out.append({"text": tokenizer.apply_chat_template(
                         msgs + list(cand), tokenize=False,
-                        add_generation_prompt=False), "adv": a})
+                        add_generation_prompt=False, **_tool_context(r)), "adv": a})
             else:
                 out.append({"text": tokenizer.apply_chat_template(
                     msgs + list(r.get("chosen", [])), tokenize=False,
-                    add_generation_prompt=False), "adv": 1.0})
+                    add_generation_prompt=False, **_tool_context(r)), "adv": 1.0})
         elif "prompt" in r and "response" in r:
             msgs = [{"role": "user", "content": r["prompt"]},
                     {"role": "assistant", "content": r["response"]}]
@@ -98,11 +102,12 @@ def answer_only(rows: list[dict], tokenizer, seq_len: int) -> list[dict]:
         msgs = r["messages"]
         if msgs[-1]["role"] != "assistant":
             raise SystemExit(f"row {n}: --answer-only needs a final assistant turn")
+        tools = _tool_context(r)
         size = len(tokenizer(tokenizer.apply_chat_template(
-            msgs, tokenize=False, add_generation_prompt=False))["input_ids"])
+            msgs, tokenize=False, add_generation_prompt=False, **tools))["input_ids"])
         if size > seq_len:
             raise SystemExit(f"row {n}: {size} tokens, over --seq-len {seq_len}")
-        out.append({"prompt": msgs[:-1], "completion": msgs[-1:]})
+        out.append({"prompt": msgs[:-1], "completion": msgs[-1:], **tools})
     return out
 
 
@@ -257,7 +262,7 @@ def main() -> int:
         if replay_rows:
             for r in replay_rows[:args.probe_rows]:
                 text = tok.apply_chat_template(
-                    r["messages"], tokenize=False, add_generation_prompt=False)
+                    r["messages"], tokenize=False, add_generation_prompt=False, **_tool_context(r))
                 probe_enc.append(
                     tok(text, return_tensors="pt", truncation=True,
                         max_length=args.seq_len))

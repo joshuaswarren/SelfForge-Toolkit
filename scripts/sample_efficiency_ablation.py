@@ -52,6 +52,7 @@ from typing import Any, Protocol
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import gen8_dataset_hygiene as hygiene  # noqa: E402
 import winners_curse as wc  # noqa: E402
 
 SCHEMA = "selfforge-causal-sample-efficiency/3"
@@ -122,17 +123,11 @@ def heldout_tasks() -> dict[str, str]:
     return {task.task_id: benchmark for benchmark, task in _heldout()}
 
 
-def _flat(text: str) -> str:
-    return " ".join(text.split())
-
-
-def _trace(row: Mapping[str, Any], heldout_texts: set[str]) -> Trace:
+def _trace(row: Mapping[str, Any]) -> Trace:
     task_id = str(row["task_id"])
     messages = row["trace"]["prompt_messages"]
     turns = row["trace"]["turns_detail"]
-    text = _flat(" ".join([m["content"] for m in messages] + [t["response"] for t in turns]))
-    # The text match catches a held-out task that was given another ID.
-    if task_id.startswith(HELD_OUT_PREFIXES) or any(t in text for t in heldout_texts):
+    if task_id.startswith(HELD_OUT_PREFIXES) or hygiene.contamination_hits(row, hygiene.heldout_benches()):
         raise ValueError(f"{task_id}: held-out or private task in the training pool")
     if len(messages) != 2 * len(turns) - 1:
         raise ValueError(f"{task_id}: {len(messages)} messages do not fit {len(turns)} attempts")
@@ -193,13 +188,12 @@ def _rsi_episodes(log: Sequence[Mapping[str, Any]]) -> list[dict[str, Any] | Non
 
 def load_pool(path: str | Path) -> list[Trace]:
     """Distinct training traces from an RSI-3 attempt log or ``--trace-out`` JSONL."""
-    heldout_texts = {_flat(text) for _, t in _heldout() for text in (t.spec, t.ref_impl)}
     pool: dict[str, Trace] = {}
     try:
         rows = [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines() if line.strip()]
         if rows and "turn" in rows[0]:
             rows = _rsi_episodes(rows)
-        usable = [_trace(row, heldout_texts) for row in rows if row is not None]
+        usable = [_trace(row) for row in rows if row is not None]
     except (KeyError, TypeError) as exc:
         raise ValueError(f"{path}: neither an RSI-3 attempt log nor --trace-out rows with a trace ({exc!r})") from exc
     for trace in usable:

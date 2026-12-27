@@ -127,6 +127,33 @@ Exit codes: `optbench_apple_heldout` returns 0 when both floors are met, 1 other
 2 on an input or endpoint error (never a traceback, never a partial receipt).
 `gen8_promotion_gate` returns 0 when promoted, 1 otherwise, 2 on bad input.
 
+## Screen a Gen-8.2 training mix
+
+The hygiene CLI always checks OptBench-v5h and OptBench-Apple, including the Apple knowledge questions.
+`--bench-v5` adds the public registry. The shard packager and the ablation pool check both holdouts too.
+
+```sh
+python3 scripts/gen8_dataset_hygiene.py --traces harvest.jsonl retries.jsonl \
+    --fp8-parity m6.jsonl blackwell.jsonl --out-dir hygiene/gen82
+```
+
+Use only `clean.jsonl` for training. The first copy wins across files. `quarantine.jsonl` records each
+duplicate or leak. `report.json` lists the matches. Exit 1 means the gate found contamination.
+`--no-near-dedup` skips renamed and near-duplicate removal but keeps all holdout checks.
+
+The gate checks IDs, split tags, text and nested replies. It parses Python without executing it.
+It normalizes local names and compares token sequences after removing layout and comments.
+Shader comparisons use tokens. A reference matches on an exact fingerprint or a Jaccard score
+of at least 0.85 over sets of five consecutive tokens. This does not establish semantic equivalence.
+
+Omit `--fp8-parity` when there are no paired captures. Otherwise supply one JSONL file per device.
+Each row needs a unique `task_id`, `device` (`m6` or `blackwell`), the lowercase `input_sha256`,
+`format`, `shape`, `codes_hex` (E4M3FN bytes) and `scales_hex`. Use the `quant_bilateral_codecs`
+layout: `mxfp8` has one UE8M0 scale per 32 values; `block_fp8` has one little-endian FP32
+scale per 32 by 32 tile. Both files must cover the same tasks. Input hashes, formats, shapes,
+codes and scales must agree exactly. Invalid pairs stop the command with exit 2 before it writes
+the mix. The gate also protects the paired task IDs and any supplied prompts or reference code.
+
 ## Tests
 
 ```sh

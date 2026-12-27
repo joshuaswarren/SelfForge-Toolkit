@@ -22,9 +22,11 @@ answer) are labels that unrelated rows share. A row id (``task_id``, ``task``, `
 as it is. Nothing is redacted or dropped. A trace is contamination on any of these:
 
 - a shared id, never excused: an id that many rows share is a task with many attempts, not boilerplate;
-- a shared window that is rare, carried by fewer than BOILERPLATE_ROWS (10) rows across both sides
-  together. A window that many rows carry is boilerplate, a prompt contract that every attempt
-  repeats; a row that shares only such windows is counted apart (``boilerplate_rows``) and passes;
+- a shared window that is rare, carried by fewer than BOILERPLATE_ROWS (10) trace rows. A window
+  that many traces repeat among themselves is boilerplate, a prompt contract that every attempt
+  repeats; a row that shares only such windows is counted apart (``boilerplate_rows``) and passes.
+  The training set's copies do not count: duplicate training rows are routine, and nine copies of
+  an answer must not hide the answer;
 - containment: MIN_CONTAINMENT (0.5) or more of the trace's windows are in the training set.
   Carrier count alone cannot tell a contract from a family of near-identical kernels, whose common
   windows many rows carry; the share of the trace can. On this repository's data, every kernel
@@ -65,7 +67,7 @@ from selfforge import upgrade_pack as up  # noqa: E402
 
 SCHEMA = "selfforge-clean-trace-loader/1"
 KERNEL_SCHEMAS = ("selfforge-rsi3-verified-trace/", "selfforge-apple-rsi3-trace/")
-BOILERPLATE_ROWS = 10  # a window this many rows carry on both sides together is boilerplate, not a leak
+BOILERPLATE_ROWS = 10  # a window this many trace rows repeat among themselves is boilerplate, not a leak
 MIN_CONTAINMENT = 0.5  # this share of a trace's windows in the training set is contamination, common or not
 HELP = {
     "kernel": "JSONL of verified kernel traces: verified true, or verdict pass",
@@ -103,7 +105,7 @@ def doc_hashes(text: str) -> set[bytes]:
 
 class Training(NamedTuple):
     """What a training set leaves for the check."""
-    carried: Counter[bytes]  # how many training rows carry each text hash
+    windows: frozenset[bytes]  # every window of every training row, once however many rows carry it
     ids: frozenset[str]      # every id of every training row
     receipt: dict[str, Any]
 
@@ -205,16 +207,15 @@ def shared_hashes(rows: Iterable[tuple[int, Mapping[str, Any]]], where: str, kin
         windows = row_hashes(row)
         if not windows:
             unscreened += 1
-        common = windows & train.carried.keys()
+        common = windows & train.windows
         if ids or common:
             found.append((line, ids, common, len(windows)))
     return read, unscreened, found
 
 
 def train_hashes(paths: Sequence[str]) -> Training:
-    """The training set's ids and per-hash row counts, and its receipt. No text would pass every trace,
-    so it refuses."""
-    carried: Counter[bytes] = Counter()
+    """The training set's ids and windows, and its receipt. No text would pass every trace, so it refuses."""
+    windows: set[bytes] = set()
     ids: set[str] = set()
     files, rows = {}, 0
     for path in _files(paths):
@@ -222,12 +223,12 @@ def train_hashes(paths: Sequence[str]) -> Training:
         files[str(path)] = hashlib.sha256(data).hexdigest()
         for _, row in jsonl_rows(data, str(path)):
             rows += 1
-            carried.update(row_hashes(row))
+            windows |= row_hashes(row)
             ids |= hygiene.row_ids(row)
-    if not carried:
+    if not windows:
         raise Refused(f"the training set {sorted(files)} holds no text: it would pass every trace")
-    return Training(carried, frozenset(ids),
-                    {"files": files, "rows": rows, "hashes": len(carried), "sha256": set_sha256(carried)})
+    return Training(frozenset(windows), frozenset(ids),
+                    {"files": files, "rows": rows, "hashes": len(windows), "sha256": set_sha256(windows)})
 
 
 def load(inputs: Mapping[str, Sequence[str]], train_paths: Sequence[str]) -> dict[str, Any]:
@@ -252,8 +253,8 @@ def load(inputs: Mapping[str, Sequence[str]], train_paths: Sequence[str]) -> dic
     # The verdict waits for every trace: how many trace rows carry a window is known only at the end.
     carriers: Counter[bytes] = Counter(h for *_, common, _ in shared for h in common)
     for kind, file, line, ids, common, windows in shared:
-        rare = {h for h in common if train.carried[h] + carriers[h] < BOILERPLATE_ROWS}
-        containment = len(common) / windows
+        rare = {h for h in common if carriers[h] < BOILERPLATE_ROWS}
+        containment = len(common) / windows if windows else 0.0
         if ids or rare or containment >= MIN_CONTAINMENT:
             kinds[kind]["overlaps"].append({"file": file, "line": line, "ids": ids, "shared": len(rare),
                                             "containment": round(containment, 4),

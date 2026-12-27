@@ -221,6 +221,26 @@ def test_a_trace_with_no_window_is_reported_unscreened(tmp_path, capsys):
     assert code == 2 and "nothing to check" in report["refused"]
 
 
+def test_duplicate_training_rows_do_not_hide_a_leak(tmp_path, capsys):
+    """Nine identical training rows make every shared window look like boilerplate on the training side;
+    a trace that pads the leak with its own text must still be flagged."""
+    leaked = words(26, 40)
+    for trace in ({"prompt": leaked, "response": words(27, 60)}, {"prompt": "Explain", "response": f"{leaked} {words(28, 60)}"}):
+        code, report = run(tmp_path, {"inference": [trace]}, [{"prompt": "Explain", "response": leaked}] * 9, capsys)
+        [hit] = report["kinds"]["inference"]["overlaps"]
+        assert code == 1 and hit["shared"] == 28
+
+
+def test_an_id_only_trace_with_no_window_is_flagged_not_a_crash(tmp_path, capsys):
+    trained = [{"task_id": "x", "prompt": "short", "source": "short"}, rsi(task_id="y", prompt=words(45, 40), source=words(46, 40))]
+    code, report = run(tmp_path, {"rsi": [{"task_id": "x", "prompt": "short", "source": "short"}]}, trained, capsys)
+    assert code == 1
+    [hit] = report["kinds"]["rsi"]["overlaps"]
+    assert hit == {"file": str(tmp_path / "rsi.jsonl"), "line": 1, "ids": ["x"], "shared": 0,
+                   "containment": 0.0, "sample": None}
+    assert report["kinds"]["rsi"]["unscreened"] == 1
+
+
 def test_an_overlap_names_its_file(tmp_path, capsys):
     leaked = words(24, 40)
     other = jsonl(tmp_path / "other.jsonl", [inference(id="i-0", response=words(25, 40))])

@@ -95,6 +95,9 @@ def target_regex(paths):
             atoms.append(path)
     alts = [re.escape(a) for a in atoms]
     if grouped:
+        # commonprefix is a character-level prefix (layers.1 vs layers.10 split
+        # mid-segment); correct only because escaped prefix + escaped remainder
+        # reconstitute each parent exactly under the \A..\Z anchoring below.
         prefix = commonprefix(list(grouped))
         groups = "|".join(
             re.escape(parent[len(prefix):]) + r"\.(?:" + "|".join(map(re.escape, names)) + ")"

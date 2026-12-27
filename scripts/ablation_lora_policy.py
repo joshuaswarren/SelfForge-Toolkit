@@ -118,22 +118,28 @@ class LoraPolicy:
         logits = self.model(input_ids=tokens[:, :-1], logits_to_keep=len(ids) - start).logits[0].float()
         return logits.log_softmax(-1).gather(-1, tokens[0, start:, None])[:, 0]
 
-    def train(self, steps: Sequence[Step], credit: Sequence[float]) -> None:
+    def train(self, steps: Sequence[Step], credit: Sequence[float], *, sft: bool = False) -> None:
+        """Gen-8.2 uses weighted action NLL, not a clipped policy update."""
         examples: list[Any] = []
         for step, advantage in zip(steps, credit, strict=True):
             if advantage:
                 ids, start = self.tokens(step)
                 with torch.no_grad():
-                    examples.append((ids, start, self.logp(ids, start), advantage))
+                    reference = None if sft else self.logp(ids, start)
+                    examples.append((ids, start, reference, advantage))
             else:
                 examples.append(None)  # keeps the update schedule the same for every arm
         optimizer = torch.optim.AdamW(
             [p for p in self.model.parameters() if p.requires_grad], lr=self.lr, weight_decay=0.0)
         for i in range(0, len(examples), self.batch):
             for ids, start, reference, advantage in filter(None, examples[i: i + self.batch]):
-                ratio = (self.logp(ids, start) - reference).exp()
-                clipped = ratio.clamp(1 - self.clip, 1 + self.clip)
-                loss = -torch.minimum(advantage * ratio, advantage * clipped).mean()
+                logp = self.logp(ids, start)
+                if reference is None:
+                    loss = -advantage * logp.mean()
+                else:
+                    ratio = (logp - reference).exp()
+                    clipped = ratio.clamp(1 - self.clip, 1 + self.clip)
+                    loss = -torch.minimum(advantage * ratio, advantage * clipped).mean()
                 (loss / self.batch).backward()
             optimizer.step()
             optimizer.zero_grad()

@@ -4,6 +4,7 @@ import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -120,7 +121,8 @@ def test_device_and_completion_gates():
             recipe.verify_run(trainer, loss)
 
 
-def test_real_launch_path_refuses_mlp_before_optimizer(monkeypatch, tmp_path):
+@pytest.fixture
+def launch(monkeypatch, tmp_path):
     import torch
 
     model = fake_model("SelfForge-12B")
@@ -135,9 +137,18 @@ def test_real_launch_path_refuses_mlp_before_optimizer(monkeypatch, tmp_path):
             AutoModelForImageTextToText=SimpleNamespace(from_pretrained=lambda *a, **kw: model),
             AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a: SimpleNamespace(pad_token="pad")),
             BitsAndBytesConfig=dict,
+            TrainerCallback=object,
         ),
     )
 
+    argv = cli("SelfForge-12B", "colab-a100")
+    argv.remove("--dry-run")
+    argv[-1] = str(tmp_path / "run")
+    monkeypatch.setattr(sys, "argv", argv)
+    return model
+
+
+def test_real_launch_path_refuses_mlp_before_optimizer(monkeypatch, tmp_path, launch):
     def faulty_adapter(base, config):
         import re
 
@@ -148,10 +159,33 @@ def test_real_launch_path_refuses_mlp_before_optimizer(monkeypatch, tmp_path):
         )
 
     monkeypatch.setitem(sys.modules, "peft", SimpleNamespace(LoraConfig=dict, get_peft_model=faulty_adapter))
-    argv = cli("SelfForge-12B", "colab-a100")
-    argv.remove("--dry-run")
-    argv[-1] = str(tmp_path / "run")
-    monkeypatch.setattr(sys, "argv", argv)
     with pytest.raises(ValueError, match="trainable"):
+        train_qlora.main()
+    assert not (tmp_path / "run/train_receipt.json").exists()
+
+
+@pytest.mark.parametrize("loss", [float("nan"), float("inf")])
+def test_nonfinite_step_blocks_export(monkeypatch, tmp_path, launch, loss):
+    policy = Mock()
+    policy.save_pretrained.side_effect = AssertionError("non-finite loss reached adapter export")
+    policy.named_parameters.return_value = [
+        (f"base_model.model.{path}.lora_{side}.default.weight", SimpleNamespace(requires_grad=True))
+        for path in recipe.targets(launch, "SelfForge-12B")
+        for side in "AB"
+    ]
+    monkeypatch.setitem(sys.modules, "peft", SimpleNamespace(LoraConfig=dict, get_peft_model=lambda *_: policy))
+    monkeypatch.setitem(sys.modules, "datasets", SimpleNamespace(Dataset=SimpleNamespace(from_list=list)))
+    monkeypatch.setattr(train_qlora, "answer_only", lambda *_: [{}])
+
+    def trainer(args, **kwargs):
+        # Transformers defaults to replacing a non-finite step with the running mean.
+        mean = 1.0 if args.get("logging_nan_inf_filter", True) else (1.0 + loss) / 2
+        return SimpleNamespace(
+            state=SimpleNamespace(global_step=2, max_steps=2),
+            train=lambda: SimpleNamespace(training_loss=mean),
+        )
+
+    monkeypatch.setitem(sys.modules, "trl", SimpleNamespace(SFTConfig=dict, SFTTrainer=trainer))
+    with pytest.raises(ValueError, match=f"failed run: loss {loss}"):
         train_qlora.main()
     assert not (tmp_path / "run/train_receipt.json").exists()

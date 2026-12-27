@@ -385,6 +385,7 @@ def main() -> int:
         lr_scheduler_type="cosine",
         warmup_steps=37,
         logging_steps=10,
+        logging_nan_inf_filter=False,  # Preserve non-finite steps for the pre-export loss gate.
         save_strategy="epoch",
         bf16=True,
         max_length=args.seq_len,

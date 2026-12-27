@@ -81,8 +81,12 @@ class Trace:
     task_id: str
     solved: bool
     steps: tuple[Step, ...]
+    forward_verifier_score: float | None = None
 
     def __post_init__(self) -> None:
+        score = self.forward_verifier_score
+        if score is not None and type(score) is not int and not (type(score) is float and math.isfinite(score)):
+            raise ValueError(f"{self.trace_id}: expected a finite forward_verifier_score")
         if not self.steps or (self.steps[-1].ok is True) != self.solved:
             raise ValueError(f"{self.trace_id}: solved must match the last step's verdict")
         if not self.solved and all(step.ok is not False for step in self.steps):
@@ -143,6 +147,7 @@ def _trace(row: Mapping[str, Any], heldout_texts: set[str]) -> Trace:
         trace_id=hashlib.sha256(json.dumps([task_id, [t["response"] for t in turns]]).encode()).hexdigest()[:16],
         task_id=task_id,
         solved=row["trace"]["solved"],
+        forward_verifier_score=row.get("forward_verifier_score"),
         steps=tuple(
             Step(messages[: 2 * i + 1], turn["response"], turn["verdict"] == "pass")
             for i, turn in enumerate(turns)
@@ -170,6 +175,7 @@ def _rsi_episode(attempts: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None
         ]
     return {
         "task_id": attempts[0]["task_id"],
+        "forward_verifier_score": attempts[-1].get("forward_verifier_score"),
         "trace": {
             "prompt_messages": messages[:-2],
             "turns_detail": [{"response": a["source"], "verdict": a["verdict"]} for a in attempts],
@@ -203,7 +209,9 @@ def load_pool(path: str | Path) -> list[Trace]:
     except (KeyError, TypeError) as exc:
         raise ValueError(f"{path}: neither an RSI-3 attempt log nor --trace-out rows with a trace ({exc!r})") from exc
     for trace in usable:
-        pool.setdefault(trace.trace_id, trace)
+        previous = pool.setdefault(trace.trace_id, trace)
+        if previous != trace and (previous.forward_verifier_score is not None or trace.forward_verifier_score is not None):
+            raise ValueError(f"{trace.trace_id}: conflicting copies of a scored trace")
     print(
         f"{path}: kept {len(pool)} of {len(rows)} traces "
         f"({len(usable) - len(pool)} duplicate, {len(rows) - len(usable)} unusable)",

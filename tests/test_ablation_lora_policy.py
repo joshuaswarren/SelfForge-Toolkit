@@ -109,6 +109,20 @@ def test_zero_credit_teaches_nothing():
     assert _logp(policy, step) == before
 
 
+def test_sft_masks_zero_weights_and_does_not_clip_likelihood():
+    # With clip=0 PPO stops rewarding an action after the first update.
+    step = _step("task", "answer")
+    policy = _policy(clip=0.0)
+    before = _logp(policy, step)
+    policy.train([step] * 4, [0.0] * 4, sft=True)
+    assert _logp(policy, step) == before
+    policy.train([step] * 8, [1.0] * 8, sft=True)
+    after = _logp(policy, step)
+    control = _policy(clip=0.0)
+    control.train([step] * 8, [1.0] * 8)
+    assert after > _logp(control, step) > before
+
+
 def test_clipping_puts_a_floor_under_a_blamed_action():
     step = _step("task", "return x")
 

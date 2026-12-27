@@ -355,9 +355,12 @@ def test_asd_is_token_exact_lossless_and_obeys_eq8(
     )
     assert torch.equal(asd.generated, ar.generated)
     assert torch.equal(asd.tokens, ar.tokens)
-    # Paper Eq. (8): total target core passes = blocks*d + rounds*(k* - d)
+    # Paper Eq. (8): total target core passes = blocks*d + rounds*(k* - d),
+    # plus the initial full-depth prompt pass counted since 2a4ef01.
     assert asd.target_core_passes == (
-        asd.total_blocks_drafted * shallow_depth + asd.rounds * (target_depth - shallow_depth)
+        target_depth
+        + asd.total_blocks_drafted * shallow_depth
+        + asd.rounds * (target_depth - shallow_depth)
     )
     if accept_threshold == 0 and max_draft_blocks > 1:
         assert asd.total_blocks_drafted > asd.rounds

@@ -1030,13 +1030,18 @@ def _diff_st_headers(a, b):
     tb = {t["name"]: t for t in b["tensors"]}
     fields = ("dtype", "shape", "begin", "end")
     changed = []
-    for name in sorted(set(ta) & set(tb)):
-        deltas = {f: [ta[name][f], tb[name][f]] for f in fields if ta[name][f] != tb[name][f]}
+    for name, left in ta.items():
+        right = tb.get(name)
+        if right is None or left == right:
+            continue
+        deltas = {f: [left[f], right[f]] for f in fields if left[f] != right[f]}
         if deltas:
             changed.append({"name": name, "fields": deltas})
-    return {"added": sorted(set(tb) - set(ta)), "removed": sorted(set(ta) - set(tb)),
-            "changed": changed, "headers_equal": not changed
-            and set(ta) == set(tb)}
+    changed.sort(key=lambda row: row["name"])
+    added = sorted(tb.keys() - ta.keys())
+    removed = sorted(ta.keys() - tb.keys())
+    return {"added": added, "removed": removed, "changed": changed,
+            "headers_equal": not (added or removed or changed)}
 
 
 def _diff_tensor_dirs(a, b):

@@ -25,9 +25,10 @@ as it is. Nothing is redacted or dropped. A trace is contamination on any of the
 - a shared window that is rare, carried by fewer than BOILERPLATE_ROWS (10) distinct training rows.
   A window that the training set repeats across many distinct rows is boilerplate, a prompt
   contract that every attempt carries; a row that shares only such windows is counted apart
-  (``boilerplate_rows``) and passes. Exact copies of a training row count once, so duplicates
-  cannot hide an answer. A contract that fewer than ten distinct training rows carry is reported:
-  from the hashes alone it is the same shape as an answer that ten traces repeat;
+  (``boilerplate_rows``) and passes. Training rows with the same windows count once, so exact
+  copies cannot hide an answer (``distinct_texts`` in the receipt). A contract that fewer than ten
+  such training rows carry is reported: from the hashes alone it is the same shape as an answer
+  that ten traces repeat;
 - containment: MIN_CONTAINMENT (0.5) or more of the trace's windows are in the training set.
   Carrier count alone cannot tell a contract from a family of near-identical kernels, whose common
   windows many rows carry; the share of the trace can. On this repository's data, every kernel
@@ -106,7 +107,7 @@ def doc_hashes(text: str) -> set[bytes]:
 
 class Training(NamedTuple):
     """What a training set leaves for the check."""
-    carried: Counter[bytes]  # how many distinct training rows carry each window; an exact copy counts once
+    carried: Counter[bytes]  # how many training rows of distinct text carry each window; an exact copy counts once
     ids: frozenset[str]      # every id of every training row
     receipt: dict[str, Any]
 
@@ -225,8 +226,8 @@ def check(rows: Iterable[tuple[int, Mapping[str, Any]]], where: str, kind: str, 
 
 
 def train_hashes(paths: Sequence[str]) -> Training:
-    """The training set's ids and per-window counts over its distinct rows, and its receipt. No text would
-    pass every trace, so it refuses."""
+    """The training set's ids and per-window counts over its rows of distinct text, and its receipt. No text
+    would pass every trace, so it refuses."""
     carried: Counter[bytes] = Counter()
     seen: set[str] = set()  # the digest of each row counted so far
     ids: set[str] = set()
@@ -239,13 +240,13 @@ def train_hashes(paths: Sequence[str]) -> Training:
             ids |= hygiene.row_ids(row)
             windows = row_hashes(row)
             digest = set_sha256(windows)
-            if digest not in seen:  # an exact copy of a row already counted
+            if digest not in seen:  # the same windows as a row already counted
                 seen.add(digest)
                 carried.update(windows)
     if not carried:
         raise Refused(f"the training set {sorted(files)} holds no text: it would pass every trace")
     return Training(carried, frozenset(ids),
-                    {"files": files, "rows": rows, "distinct_rows": len(seen),
+                    {"files": files, "rows": rows, "distinct_texts": len(seen),
                      "hashes": len(carried), "sha256": set_sha256(carried)})
 
 

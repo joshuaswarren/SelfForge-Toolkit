@@ -117,6 +117,43 @@ def test_a_shared_task_id_is_contamination_even_when_the_text_differs(tmp_path, 
     assert hit["shared"] == 1 and hit["ids"] == ["r-1"]
 
 
+def test_a_leak_in_a_field_the_hygiene_gate_does_not_name_is_still_a_leak(tmp_path, capsys):
+    leaked = words(12, 40)
+    trace_side = ({"prompt": words(1), "response": words(2), "answer": leaked}, {"answer": leaked})
+    train_side = ({"prompt": words(3), "response": leaked}, {"prompt": words(4), "response": words(5), "answer": leaked})
+    for trace, trained in (trace_side, train_side):
+        code, report = run(tmp_path, {"inference": [trace]}, [trained], capsys)
+        [hit] = report["kinds"]["inference"]["overlaps"]
+        assert code == 1 and hit["shared"] == 29
+
+
+def test_short_unlisted_values_are_labels_not_text(tmp_path, capsys):
+    meta = {"verdict": "pass", "split": "train", "proposer_quant": "Q4_K_M", "turn": 1, "family": "scale_add"}
+    trained = rsi(task_id="other", prompt=words(40), source=words(41), **meta)
+    code, report = run(tmp_path, {"rsi": [rsi(**meta)]}, [trained], capsys)
+    assert code == 0 and report["ok"] is True
+
+
+def test_a_fullwidth_copy_of_the_training_text_is_the_same_text(tmp_path, capsys):
+    leaked = words(13, 40)
+    fullwidth = leaked.translate(str.maketrans("abcdefghij", "ａｂｃｄｅｆｇｈｉｊ"))
+    assert fullwidth != leaked
+    code, _ = run(tmp_path, {"inference": [inference(response=fullwidth)]}, [{"response": leaked}], capsys)
+    assert code == 1
+
+
+def test_training_directories_are_read_recursively(tmp_path, capsys):
+    corpus = tmp_path / "corpus"
+    (corpus / "sub").mkdir(parents=True)
+    leaked = words(14, 40)
+    jsonl(corpus / "top.jsonl", [{"prompt": words(15), "response": words(16)}])
+    jsonl(corpus / "sub" / "leak.jsonl", [{"text": leaked}])
+    code = loader.main(["--inference", str(jsonl(tmp_path / "inference.jsonl", [inference(response=leaked)])),
+                        "--train", str(corpus)])
+    report = json.loads(capsys.readouterr().out)
+    assert code == 1 and len(report["train"]["files"]) == 2
+
+
 def test_normalized_text_matches_across_case_and_whitespace(tmp_path, capsys):
     text = words(22)
     code, _ = run(tmp_path, {"inference": [inference(response=text.upper().replace(" ", "\n   "))]},
@@ -135,12 +172,27 @@ def test_a_row_without_its_kinds_shape_is_refused(tmp_path, capsys, kind, row, m
     assert code == 2 and message in report["refused"] and report["ok"] is False
 
 
+def test_a_kernel_row_of_another_schema_is_refused(tmp_path, capsys):
+    code, report = run(tmp_path, {"kernel": [{"schema": "selfforge-rsi3-baseline-grade/1", "task_id": "k-9", "verified": True}]},
+                       [{"prompt": words(17), "response": words(18)}], capsys)
+    assert code == 2 and "not a verified trace schema" in report["refused"]
+
+
 def test_a_line_that_is_not_json_is_refused(tmp_path, capsys):
     (tmp_path / "inference.jsonl").write_text("{not json}\n")
     code = loader.main(["--inference", str(tmp_path / "inference.jsonl"),
                         "--train", str(jsonl(tmp_path / "train.jsonl", [inference()]))])
     report = json.loads(capsys.readouterr().out)
     assert code == 2 and "inference.jsonl:1" in report["refused"]
+
+
+def test_a_json_string_may_hold_a_raw_line_separator(tmp_path, capsys):
+    row = inference(prompt="first\u2028second")
+    path = tmp_path / "inference.jsonl"
+    path.write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+    code = loader.main(["--inference", str(path), "--train", str(jsonl(tmp_path / "train.jsonl", [row]))])
+    report = json.loads(capsys.readouterr().out)
+    assert code == 1 and report["kinds"]["inference"]["rows"] == 1
 
 
 def test_a_file_that_is_not_utf8_is_refused(tmp_path, capsys):

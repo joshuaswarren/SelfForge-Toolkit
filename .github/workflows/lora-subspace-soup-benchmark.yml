@@ -1,0 +1,57 @@
+name: LoRA subspace soup & dual SWUDI benchmark
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/lora-subspace-soup-benchmark.yml'
+      - 'scripts/adapter_soup_lab.py'
+      - 'scripts/bench_lora_subspace_soup.py'
+      - 'tests/test_adapter_soup_lab.py'
+      - 'tests/test_swudi_rank_and_filter.py'
+      - 'tests/test_swudi_spectral_merge.py'
+
+permissions:
+  contents: read
+
+jobs:
+  lora-subspace-soup-abba:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install CPU torch + verification dependencies
+        run: |
+          python -m pip install --only-binary=:all: --index-url https://download.pytorch.org/whl/cpu "torch>=2.6"
+          python -m pip install --only-binary=:all: pytest numpy safetensors
+      - name: Verify exact LoRA subspace & SWUDI parity tests
+        env:
+          OMP_NUM_THREADS: '2'
+          OPENBLAS_NUM_THREADS: '2'
+        run: |
+          python -m pytest -q tests/test_adapter_soup_lab.py tests/test_swudi_rank_and_filter.py tests/test_swudi_spectral_merge.py
+      - name: Compare with the exact PR base
+        shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          OMP_NUM_THREADS: '2'
+          OPENBLAS_NUM_THREADS: '2'
+        run: |
+          git show "$PR_BASE_SHA:scripts/adapter_soup_lab.py" > "$RUNNER_TEMP/adapter_soup_lab_before.py"
+          python scripts/bench_lora_subspace_soup.py --baseline "$RUNNER_TEMP/adapter_soup_lab_before.py" --rounds 5 --threads 2 | tee lora-subspace-soup-abba.json
+          {
+            printf '### QR-core LoRA subspace souping & dual SWUDI, matched CPU ABBA\n\n'
+            printf 'Base: `%s` · Tested tree: `%s`\n' "$PR_BASE_SHA" "$(git rev-parse HEAD)"
+            printf '\n```json\n'
+            cat lora-subspace-soup-abba.json
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lora-subspace-soup-abba
+          path: lora-subspace-soup-abba.json

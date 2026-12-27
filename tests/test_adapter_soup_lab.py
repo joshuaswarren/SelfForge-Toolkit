@@ -990,3 +990,145 @@ def test_exact_soup_grid_shape_and_defaults():
     assert lab.concat_lora_output_config([4, 6], [8.0, 9.0]) == (10, 20.0)
     with pytest.raises(ValueError, match="parent alphas"):
         lab.concat_lora_output_config([4, 4], [8.0, 0.0])
+
+
+def test_lora_subspace_soup_matches_dense_deltas_and_bounds_svd_size(monkeypatch):
+    """QR-core LoRA path matches dense expand -> merge -> dense SVD across
+    linear, SLERP, non-TIES layer-typed, and Curvature-DWM (diag + dense H),
+    while keeping every SVD inside the R x R factor core."""
+    g = torch.Generator().manual_seed(2026)
+
+    def _make(rank: int) -> dict[str, torch.Tensor]:
+        sd = {}
+        for layer in (2, 3):
+            for proj in ("q_proj", "k_proj"):
+                prefix = f"base_model.model.model.layers.{layer}.self_attn.{proj}"
+                sd[f"{prefix}.lora_A.weight"] = torch.randn(rank, 64, generator=g, dtype=torch.float64) * 0.05
+                sd[f"{prefix}.lora_B.weight"] = torch.randn(48, rank, generator=g, dtype=torch.float64) * 0.05
+        return sd
+
+    sft = _make(4)
+    rl = _make(6)
+    extra = _make(3)
+    d_sft, meta = lab.lora_to_effective_deltas(sft, lora_alpha=64.0)
+    d_rl, _ = lab.lora_to_effective_deltas(rl, lora_alpha=32.0)
+    d_extra, _ = lab.lora_to_effective_deltas(extra, lora_alpha=16.0)
+
+    prefixes = list(d_sft.keys())
+    hess_diag = {k: torch.rand(64, generator=g, dtype=torch.float64) + 0.1 for k in prefixes}
+    h_mat = torch.randn(64, 64, generator=g, dtype=torch.float64)
+    hess_dense = {k: (h_mat.T @ h_mat) / 64.0 + 0.2 * torch.eye(64, dtype=torch.float64) for k in prefixes}
+
+    orig_svd = torch.linalg.svd
+    max_svd_dim = 0
+
+    def _tracked_svd(mat, *args, **kwargs):
+        nonlocal max_svd_dim
+        max_svd_dim = max(max_svd_dim, max(mat.shape))
+        return orig_svd(mat, *args, **kwargs)
+
+    cases = [
+        (
+            lab.SoupSpec("lin3", "linear", {"w_sft": 0.6, "layer_indices": [3]}),
+            lambda: lab.merge_linear([d_sft, d_rl, d_extra], [0.6, 0.2, 0.2], layer_indices=frozenset({3})),
+            None, [extra], 13,
+        ),
+        (
+            lab.SoupSpec("slerp", "slerp", {"t": 0.3}),
+            lambda: lab.merge_slerp(d_sft, d_rl, t=0.3),
+            None, None, 10,
+        ),
+        (
+            lab.SoupSpec("lt", "layer_typed", {
+                "rl_weights_by_type": {"full_attn_q": 0.35, "full_attn_k": 0.0},
+                "layer_alpha_overrides": {2: 0.15},
+            }),
+            lambda: lab.merge_layer_typed(
+                d_sft, d_rl,
+                rl_weights_by_type={"full_attn_q": 0.35, "full_attn_k": 0.0},
+                layer_alpha_overrides={2: 0.15},
+            ),
+            None, None, 10,
+        ),
+        (
+            lab.SoupSpec("cdiag", "curvature_dwm", {"alpha": 0.3, "rho": 5.0}),
+            lambda: lab.merge_curvature_dwm_soup(d_sft, d_rl, hessians=hess_diag, alpha=0.3, rho=5.0),
+            hess_diag, None, 10,
+        ),
+        (
+            lab.SoupSpec("cdense", "curvature_dwm", {"alpha": 0.3, "rho": 5.0}),
+            lambda: lab.merge_curvature_dwm_soup(d_sft, d_rl, hessians=hess_dense, alpha=0.3, rho=5.0),
+            hess_dense, None, 10,
+        ),
+    ]
+
+    for spec, ref_fn, hess, extras, max_core in cases:
+        ref_merged, ref_info = ref_fn()
+        ref_lora, ref_err = lab.effective_deltas_to_lora(ref_merged, meta, target_rank=4, lora_alpha=64.0)
+        ref_deltas, _ = lab.lora_to_effective_deltas(ref_lora, lora_alpha=64.0)
+
+        max_svd_dim = 0
+        monkeypatch.setattr(torch.linalg, "svd", _tracked_svd)
+        got_lora, got_info = lab.build_soup_candidate(
+            spec, sft, rl,
+            lora_alpha=64.0, target_rank=4,
+            hessians=hess, extra_rl_sds=extras,
+            rl_lora_alpha=32.0,
+            extra_lora_alphas=[16.0] if extras else None,
+        )
+        monkeypatch.setattr(torch.linalg, "svd", orig_svd)
+
+        assert max_svd_dim <= max_core
+        got_deltas, _ = lab.lora_to_effective_deltas(got_lora, lora_alpha=64.0)
+        for k in ref_deltas:
+            assert torch.allclose(got_deltas[k], ref_deltas[k], atol=1e-11, rtol=1e-11)
+        for k, v in ref_info.items():
+            assert got_info[k] == v
+        assert got_info["svd_max_fro_error_pct"] == max(ref_err.values())
+        assert got_info["svd_mean_fro_error_pct"] == round(sum(ref_err.values()) / len(ref_err), 5)
+
+
+def test_lora_subspace_soup_edge_cases_and_refusals():
+    p = "base_model.model.layers.3.self_attn.q_proj"
+    ka, kb = f"{p}.lora_A.weight", f"{p}.lora_B.weight"
+    zero = {ka: torch.zeros(3, 12, dtype=torch.float64), kb: torch.zeros(8, 3, dtype=torch.float64)}
+    g = torch.Generator().manual_seed(9)
+    nz = {ka: torch.randn(3, 12, generator=g, dtype=torch.float64), kb: torch.randn(8, 3, generator=g, dtype=torch.float64)}
+
+    # All-zero, one-zero, and cancelling B@A == 0 factors
+    B_cancel = torch.tensor([[1.0, 1.0], [0.0, 0.0], [0.0, 0.0]], dtype=torch.float64)
+    A_cancel = torch.tensor([[1.0, 0.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0]], dtype=torch.float64)
+    cancel = {ka: A_cancel, kb: B_cancel}
+    for method in ("linear", "slerp", "layer_typed", "swudi", "aswudi", "curvature_dwm"):
+        spec = lab.SoupSpec(method, method, {})
+        out_z, info_z = lab.build_soup_candidate(spec, zero, zero, lora_alpha=16.0, target_rank=3)
+        assert torch.count_nonzero(out_z[ka]) == 0 and torch.count_nonzero(out_z[kb]) == 0
+        assert info_z["svd_max_fro_error_pct"] == 0.0
+
+        out_c, _ = lab.build_soup_candidate(spec, cancel, cancel, lora_alpha=16.0, target_rank=2)
+        d_c, _ = lab.lora_to_effective_deltas(out_c, lora_alpha=16.0)
+        assert torch.allclose(d_c[p], torch.zeros_like(d_c[p]), atol=1e-14)
+
+    # Over-rank tiny matrix (R > min(d_out, d_in) and target_rank > min(d_out, d_in))
+    tiny_a = {ka: torch.randn(3, 2, generator=g, dtype=torch.float64), kb: torch.randn(2, 3, generator=g, dtype=torch.float64)}
+    tiny_b = {ka: torch.randn(3, 2, generator=g, dtype=torch.float64), kb: torch.randn(2, 3, generator=g, dtype=torch.float64)}
+    out_tiny, info_tiny = lab.build_soup_candidate(
+        lab.SoupSpec("tiny", "linear", {"w_sft": 0.5}), tiny_a, tiny_b, lora_alpha=16.0, target_rank=5
+    )
+    assert out_tiny[ka].shape == (5, 2) and out_tiny[kb].shape == (2, 5)
+    assert info_tiny["svd_max_fro_error_pct"] == 0.0
+
+    # Refusals match dense contract
+    bad_nan = {ka: nz[ka].clone(), kb: nz[kb].clone()}
+    bad_nan[ka][0, 0] = float("nan")
+    with pytest.raises(ValueError, match="non-finite"):
+        lab.build_soup_candidate(lab.SoupSpec("nan", "swudi", {}), nz, bad_nan, lora_alpha=64.0)
+    with pytest.raises(ValueError, match="target_rank"):
+        lab.build_soup_candidate(lab.SoupSpec("r", "linear", {}), nz, nz, lora_alpha=64.0, target_rank=-1)
+    with pytest.raises(ValueError, match="lora_alpha"):
+        lab.build_soup_candidate(lab.SoupSpec("a", "linear", {}), nz, nz, lora_alpha=0.0)
+    with pytest.raises(ValueError, match="Hessian shape"):
+        lab.build_soup_candidate(
+            lab.SoupSpec("h", "curvature_dwm", {}), nz, nz,
+            lora_alpha=64.0, hessians={p: torch.ones(5)},
+        )

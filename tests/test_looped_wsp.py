@@ -111,3 +111,111 @@ def test_sparse_allows_grid_above_dense_reference_cap():
     with pytest.raises(ValueError, match="dense reference"):
         wsp.run(block, x, 1, backend="dense")
     np.testing.assert_array_equal(wsp.run(block, x, 1), x)
+
+
+def test_lowered_edge_cases_match_dense_across_stencil_gemm_and_fallback():
+    rng = np.random.default_rng(17)
+
+    # 1. Multi-rule (>2 exprs -> GEMM path) with non-unit scales, non-pow2 coeffs,
+    #    constant-bias rule, out-of-bounds offset, clear-only field, and mixed clear/accum.
+    block_gemm = wsp.compile_block(
+        ("a", "b", "c", "gone"),
+        (
+            wsp.Lookup("far", (3, 0), ("a",)),
+            wsp.Lookup("east", (0, 1), ("a", "b")),
+            wsp.Lookup("south", (1, 0), ("b",)),
+        ),
+        (
+            wsp.Snap("a", {"east.a": 0.3, "south.b": -1.7, "a": 2.0}, -0.25, scale=0.5),
+            wsp.Snap("b", {"east.b": 2.0, "far.a": 2.0}, -0.5, scale=-1.5),
+            wsp.Snap("c", {}, 1.25, scale=2.0),  # constant-bias rule (zero terms)
+            wsp.Snap("a", {"b": -1.0, "c": 1.0}, 0.1, scale=0.75),
+        ),
+        clear=("b", "gone"),
+    )
+    x_small = rng.normal(0.0, 0.8, size=(2, 3, 4))
+    np.testing.assert_allclose(
+        wsp.run(block_gemm, x_small, 3, backend="sparse"),
+        wsp.run(block_gemm, x_small, 3, backend="dense"),
+        atol=1e-12,
+    )
+
+    # 2. Stencil path (<=2 exprs) with out-of-bounds offset and constant-bias rule.
+    block_stencil = wsp.compile_block(
+        ("a", "b"),
+        (wsp.Lookup("far", (0, -5), ("a",)),),
+        (
+            wsp.Snap("a", {"far.a": 2.0}, -0.5, scale=1.0),
+            wsp.Snap("b", {}, 0.75, scale=-2.0),
+        ),
+        clear=("a",),
+    )
+    x_tiny = rng.normal(0.0, 1.0, size=(2, 2, 2))
+    np.testing.assert_allclose(
+        wsp.run(block_stencil, x_tiny, 2, backend="sparse"),
+        wsp.run(block_stencil, x_tiny, 2, backend="dense"),
+        atol=1e-12,
+    )
+
+    # 3. Hand-constructed non-compiled Block (odd hidden width -> general 2D-slice fallback).
+    base = wsp.compile_block(("x", "y"), (wsp.Lookup("e", (0, 1), ("x",)),), (), clear=())
+    w1_odd = rng.normal(0.0, 0.2, size=(3, 5))
+    b1_odd = rng.normal(0.0, 0.1, size=(5,))
+    w2_odd = rng.normal(0.0, 0.2, size=(5, 3))
+    custom = wsp.Block(base.fields, base.heads, w1_odd, b1_odd, w2_odd)
+    x_custom = rng.normal(0.0, 1.0, size=(3, 4, 2))
+    np.testing.assert_allclose(
+        wsp.run(custom, x_custom, 4, backend="sparse"),
+        wsp.run(custom, x_custom, 4, backend="dense"),
+        atol=1e-12,
+    )
+
+    # 4. In-place mutation of block.b1 invalidates the cached lowered plan.
+    mut = wsp.compile_block(("x",), (), (wsp.Snap("x", {"x": 2.0}, -0.5),), clear=("x",))
+    xm = np.array([[[1.0]]])
+    assert wsp.run(mut, xm, 1, backend="sparse")[0, 0, 0] == 1.0
+    mut.b1[:] = [-10.0, -11.0, 0.0, 0.0]
+    assert wsp.run(mut, xm, 1, backend="sparse")[0, 0, 0] == 0.0
+
+
+def test_lowered_fp64_relu_parity_and_head_source_gather():
+    # codex/fable findings: lowered paths must keep the two-ReLU FP64 form so
+    # |u| > 2**53 (and non-finite) inputs round exactly like main.
+    block = wsp.compile_block(("src", "dst"), (), (
+        wsp.Snap("dst", {"src": 2.0 ** 54}, 0.0),
+    ))
+    x = np.array([[[1.0, 0.0]]])
+    expected = wsp.run(block, x, 1, backend="dense")
+    assert expected[0, 0, 1] == 0.0
+    np.testing.assert_array_equal(wsp.run(block, x, 1, backend="sparse"), expected)
+    x_inf = np.array([[[np.inf, 0.0]]])
+    # The snap target must match dense; the untouched src field keeps its own
+    # value per backend (dense matmul propagates nan through the w2 row).
+    assert np.isnan(wsp.run(block, x_inf, 1, backend="sparse")[0, 0, 1])
+    assert np.isnan(wsp.run(block, x_inf, 1, backend="dense")[0, 0, 1])
+
+    # Same boundary at nonzero bias: u=2**53 with bias 1 — the second ReLU's
+    # argument must be u + (b - 1) (the dense row's own addition); (u + b) - 1
+    # yields 1.0 where the dense pair cancels to 0.0.
+    block_b1 = wsp.compile_block(("src", "dst"), (), (
+        wsp.Snap("dst", {"src": 1.0}, 1.0),
+    ))
+    x53 = np.array([[[2.0 ** 53, 0.0]]])
+    np.testing.assert_array_equal(
+        wsp.run(block_b1, x53, 1, backend="sparse"),
+        wsp.run(block_b1, x53, 1, backend="dense"),
+    )
+
+    # A hand-built head whose source names its own earlier buffer slot must
+    # gather all sources before writing (main's order), and a list source must
+    # not TypeError on the lowered-plan cache key.
+    ref = wsp.compile_block(("a", "b", "c"), (wsp.Lookup("x", (0, 0), ("a", "b")),), ())
+    head = wsp.Head((0, 0), ref.heads[0].query, ref.heads[0].key, [0, 1], 1)
+    custom = wsp.Block(("a",), (head,), np.array([[0.0], [0.0], [1.0]]),
+                       np.array([0.0]), np.array([[1.0, 0.0, 0.0]]))
+    x = np.array([[[1.0]]])
+    assert wsp.run(custom, x, 1, backend="dense")[0, 0, 0] == 1.0
+    np.testing.assert_array_equal(
+        wsp.run(custom, x, 1, backend="sparse"),
+        wsp.run(custom, x, 1, backend="dense"),
+    )

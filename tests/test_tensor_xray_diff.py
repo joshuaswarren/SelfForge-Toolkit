@@ -334,6 +334,52 @@ def test_sharded_index_remote_diff_only_opens_needed_shards(client, hub):
     assert not any("model-00002-of-00002.safetensors" in r["url"] for r in hub.requests)
 
 
+@pytest.mark.parametrize("wmap", [
+    {"a.weight": "../../../victim/private/resolve/main/model.safetensors"},
+    {"a.weight": "not-in-tree.safetensors"},
+    {"a.weight": ["model.safetensors"]},
+])
+def test_remote_index_shard_must_be_a_string_in_the_tree(client, hub, wmap):
+    index = json.dumps({"weight_map": wmap}).encode("utf-8")
+    hub.add_repo("acme/evil", "v1", {
+        "model.safetensors.index.json": index,
+        "model.safetensors": _st_from_arrays({"a.weight": ("F32", np.ones((2, 2), np.float32))})[0],
+    })
+    hub.add_repo("acme/evil", "v2", {
+        "model.safetensors.index.json": index,
+        "model.safetensors": _st_from_arrays({"a.weight": ("F32", np.ones((2, 2), np.float32))})[0],
+    })
+    with pytest.raises((tx.FormatError, tx.HubError)):
+        txd.cmd_diff_weights(client, "acme/evil@v1", "acme/evil@v2")
+    # No shard payload was ever requested
+    assert not any(r["url"].endswith(".safetensors") for r in hub.requests
+                   if "index.json" not in r["url"])
+
+
+def test_remote_index_must_be_a_json_object(client, hub):
+    hub.add_repo("acme/listidx", "v1", {
+        "model.safetensors.index.json": b"[1,2,3]",
+    })
+    hub.add_repo("acme/listidx", "v2", {
+        "model.safetensors.index.json": b"[1,2,3]",
+    })
+    with pytest.raises(tx.FormatError):
+        txd.cmd_diff_weights(client, "acme/listidx@v1", "acme/listidx@v2")
+
+
+def test_local_index_shard_must_resolve_inside_root(tmp_path):
+    outside = tmp_path / "outside.safetensors"
+    outside.write_bytes(
+        _st_from_arrays({"a.weight": ("F32", np.ones((2, 2), np.float32))})[0]
+    )
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    (ckpt / "model.safetensors.index.json").write_text(json.dumps(
+        {"weight_map": {"a.weight": "../outside.safetensors"}}))
+    with pytest.raises(tx.FormatError, match="escapes root"):
+        txd.cmd_diff_weights(None, str(ckpt), str(ckpt))
+
+
 # ---------------------------------------------------------------------------
 # 3. Spectral SVD, BBP spike detection, surgery alpha/R2, & 5-class provenance
 # ---------------------------------------------------------------------------

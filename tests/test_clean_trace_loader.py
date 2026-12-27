@@ -83,19 +83,19 @@ def test_every_kind_loads_clean_against_the_training_set(tmp_path, capsys):
     assert len(report["train"]["sha256"]) == 64
 
 
-@pytest.mark.parametrize("kind, leak, ids", [
-    ("kernel", lambda text: [kernel(optimized_code=text)], ["k-1"]),
-    ("inference", lambda text: [inference(response=text)], ["i-1"]),
-    ("rsi", lambda text: [rsi(source=text)], ["r-1"]),
-    ("remnic", lambda text: {"facts/a.md": text}, ["facts/a.md"]),
+@pytest.mark.parametrize("kind, leak", [
+    ("kernel", lambda text: [kernel(optimized_code=text)]),
+    ("inference", lambda text: [inference(response=text)]),
+    ("rsi", lambda text: [rsi(source=text)]),
+    ("remnic", lambda text: {"facts/a.md": text}),
 ])
-def test_training_text_inside_any_kind_is_contamination(tmp_path, capsys, kind, leak, ids):
+def test_training_text_inside_any_kind_is_contamination(tmp_path, capsys, kind, leak):
     leaked = words(9, 40)
     code, report = run(tmp_path, {kind: leak(leaked)}, [{"prompt": "Explain", "response": leaked}], capsys)
     assert code == 1 and report["ok"] is False and report["overlapping"] == 1
     [hit] = report["kinds"][kind]["overlaps"]
-    assert hit["line"] == 1 and hit["ids"] == ids
-    assert hit["shared"] == 29  # the whole document and its 28 thirteen-word windows
+    assert hit["line"] == 1 and hit["ids"] == [] and hit["file"].endswith(f"{kind}.jsonl" if kind != "remnic" else "memory")
+    assert hit["shared"] == 28  # the 28 thirteen-word windows; nothing else of the trace is in training
 
 
 def test_a_shared_window_is_thirteen_words(tmp_path, capsys):
@@ -114,7 +114,7 @@ def test_a_shared_task_id_is_contamination_even_when_the_text_differs(tmp_path, 
                        [{"task_id": "R-1", "prompt": words(20), "response": words(21)}], capsys)
     assert code == 1
     [hit] = report["kinds"]["rsi"]["overlaps"]
-    assert hit["shared"] == 1 and hit["ids"] == ["r-1"]
+    assert hit["shared"] == 0 and hit["ids"] == ["r-1"]
 
 
 def test_a_leak_in_a_field_the_hygiene_gate_does_not_name_is_still_a_leak(tmp_path, capsys):
@@ -124,7 +124,7 @@ def test_a_leak_in_a_field_the_hygiene_gate_does_not_name_is_still_a_leak(tmp_pa
     for trace, trained in (trace_side, train_side):
         code, report = run(tmp_path, {"inference": [trace]}, [trained], capsys)
         [hit] = report["kinds"]["inference"]["overlaps"]
-        assert code == 1 and hit["shared"] == 29
+        assert code == 1 and hit["shared"] == 28
 
 
 def test_short_unlisted_values_are_labels_not_text(tmp_path, capsys):
@@ -152,6 +152,84 @@ def test_training_directories_are_read_recursively(tmp_path, capsys):
                         "--train", str(corpus)])
     report = json.loads(capsys.readouterr().out)
     assert code == 1 and len(report["train"]["files"]) == 2
+
+
+CONTRACT = "You write PyTorch kernels. Write a function def forward(x) without any fused op. Reply with only the code."
+
+
+def attempts(n, start=100, task="task"):
+    """n RSI attempts that share one prompt contract and have distinct answers and task ids."""
+    return [rsi(task_id=f"{task}-{i}", trace_id=f"t-{i}", prompt=CONTRACT, source=words(start + i, 40)) for i in range(n)]
+
+
+def test_a_prompt_contract_every_trace_repeats_is_boilerplate(tmp_path, capsys):
+    traces = attempts(12)
+    for trained in ([rsi(task_id="seen", prompt=CONTRACT, source=words(300, 40))],
+                    attempts(12, start=400, task="old")):
+        code, report = run(tmp_path, {"rsi": traces}, trained, capsys)
+        assert code == 0 and report["ok"] is True
+        assert report["kinds"]["rsi"]["boilerplate_rows"] == 12
+
+
+def test_a_shared_task_id_is_never_boilerplate(tmp_path, capsys):
+    code, report = run(tmp_path, {"rsi": attempts(12)}, attempts(12, start=400), capsys)
+    assert code == 1 and report["overlapping"] == 12
+    assert [hit["ids"] for hit in report["kinds"]["rsi"]["overlaps"]] == [[f"task-{i}"] for i in range(12)]
+    assert {hit["shared"] for hit in report["kinds"]["rsi"]["overlaps"]} == {0}
+
+
+def test_boilerplate_does_not_hide_a_leaked_answer(tmp_path, capsys):
+    traces = attempts(12)
+    trained = [rsi(task_id="seen", prompt=CONTRACT, source=traces[5]["source"])]
+    code, report = run(tmp_path, {"rsi": traces}, trained, capsys)
+    assert code == 1 and report["kinds"]["rsi"]["boilerplate_rows"] == 11
+    [hit] = report["kinds"]["rsi"]["overlaps"]
+    assert hit["line"] == 6 and hit["shared"] == 28
+
+
+def test_a_trace_made_of_windows_a_trained_family_shares_is_a_near_duplicate(tmp_path, capsys):
+    """Twelve kernel variants share one code body and differ in a trailing comment; twelve other variants
+    are in training. Every shared window is carried by 24 rows, so none is rare, yet 77% of each trace is
+    in the training set."""
+    body = words(500, 60)
+
+    def variant(i):
+        return kernel(task_id=f"k-{i}", trace_id=f"k-{i}", optimized_code=f"{body}\n# {words(600 + i, 14)}")
+
+    trained = [variant(100 + i) for i in range(12)]
+    code, report = run(tmp_path, {"kernel": [variant(i) for i in range(12)]}, trained, capsys)
+    assert code == 1 and report["overlapping"] == 12 and report["kinds"]["kernel"]["boilerplate_rows"] == 0
+    assert {hit["shared"] for hit in report["kinds"]["kernel"]["overlaps"]} == {0}
+    assert min(hit["containment"] for hit in report["kinds"]["kernel"]["overlaps"]) >= 0.5
+    code, report = run(tmp_path, {"kernel": [kernel(optimized_code=words(900, 60))]}, trained, capsys)
+    assert code == 0 and report["ok"] is True
+
+
+def test_a_short_shared_field_is_a_label_not_a_leak(tmp_path, capsys):
+    """ref_impl is the same three words on every verified trace; it must not flag even a batch of one."""
+    label = {"ref_impl": "torch.compile(mode='default')"}
+    code, report = run(tmp_path, {"kernel": [kernel(optimized_code=words(43, 40), **label)]},
+                       [kernel(task_id="k-9", trace_id="k-9", optimized_code=words(42, 40), **label)], capsys)
+    assert code == 0 and report["ok"] is True and report["kinds"]["kernel"]["unscreened"] == 0
+
+
+def test_a_trace_with_no_window_is_reported_unscreened(tmp_path, capsys):
+    short = inference(id="i-9", prompt="What is 2 + 2?", response="4")
+    code, report = run(tmp_path, {"inference": [short, inference()]}, [inference()], capsys)
+    assert code == 1 and report["kinds"]["inference"]["unscreened"] == 1
+    code, report = run(tmp_path, {"inference": [short]}, [inference()], capsys)
+    assert code == 2 and "nothing to check" in report["refused"]
+
+
+def test_an_overlap_names_its_file(tmp_path, capsys):
+    leaked = words(24, 40)
+    other = jsonl(tmp_path / "other.jsonl", [inference(id="i-0", response=words(25, 40))])
+    argv = ["--inference", str(other), str(jsonl(tmp_path / "inference.jsonl", [inference(response=leaked)])),
+            "--train", str(jsonl(tmp_path / "train.jsonl", [{"response": leaked}]))]
+    code = loader.main(argv)
+    report = json.loads(capsys.readouterr().out)
+    [hit] = report["kinds"]["inference"]["overlaps"]
+    assert code == 1 and hit["file"] == str(tmp_path / "inference.jsonl") and hit["line"] == 1
 
 
 def test_normalized_text_matches_across_case_and_whitespace(tmp_path, capsys):

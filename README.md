@@ -577,9 +577,8 @@ licenses + provenance beside each tree):
   see `docs/repo-curriculum.md`
 - `scripts/general_replay_log.py`: picks general prompts from OASST2 and records
   the base model's own answers, as input for the replay curator
-- `scripts/clean_trace_loader.py`: zero-contamination trace loader (Inkling 2
-  Small): loads verified kernel, inference, RSI and Remnic traces and fails
-  when any document, 13-word window or id also appears in the training set
+- `scripts/clean_trace_loader.py`: zero-contamination trace loader (Inkling 2 Small): loads verified kernel, inference, RSI and Remnic traces and fails
+  a trace that shares an id, a rare 13-word window, or half of its windows with the training set
 - `scripts/export_gguf.sh` — merged → Q4_K_M GGUF (gates included)
 - `tests/` — pytest suite covering DPG, GSQ-RCO quantization, whole-program
   speedup-coverage grading, ArtRL + RSI-Audit, DPG A/B eval, and GGUF

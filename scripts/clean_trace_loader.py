@@ -14,12 +14,22 @@ the shape its kind promises:
 
 The check. The training set (``--train``, JSONL files or directories, read recursively) and every
 trace are hashed the same way. Each text of a row is normalized (Unicode NFKC, lowercase,
-whitespace collapsed) and hashed whole and in every 13-word window, the hygiene gate's n-gram; a
-row id (``task_id``, ``task``, ``id``) is hashed too. The texts are the fields
-``gen8_dataset_hygiene.row_docs`` names (messages, the named text fields) and any other string
-value of 13 words or more, so a leak in a field the hygiene gate does not name is still a leak. A
-hash on both sides is overlap: the same document, a shared window of 13 words or more, or a shared
-id. Nothing is redacted or dropped; the run fails.
+whitespace collapsed) and hashed in every 13-word window, the hygiene gate's n-gram. The texts are
+the fields ``gen8_dataset_hygiene.row_docs`` names (messages, the named text fields) and any other
+string value of 13 words or more, so a leak in a field the hygiene gate does not name is still a
+leak. A text under 13 words has no window and is not hashed: such values (``ref_impl``, a one-word
+answer) are labels that unrelated rows share. A row id (``task_id``, ``task``, ``id``) is compared
+as it is. Nothing is redacted or dropped. A trace is contamination on any of these:
+
+- a shared id, never excused: an id that many rows share is a task with many attempts, not boilerplate;
+- a shared window that is rare, carried by fewer than BOILERPLATE_ROWS (10) rows across both sides
+  together. A window that many rows carry is boilerplate, a prompt contract that every attempt
+  repeats; a row that shares only such windows is counted apart (``boilerplate_rows``) and passes;
+- containment: MIN_CONTAINMENT (0.5) or more of the trace's windows are in the training set.
+  Carrier count alone cannot tell a contract from a family of near-identical kernels, whose common
+  windows many rows carry; the share of the trace can. On this repository's data, every kernel
+  trace whose code is embedded in a training row shows 1.00 against that corpus, and the traces of
+  a family the corpus leaves out show 0.00.
 
     python3 scripts/clean_trace_loader.py --kernel wins.jsonl --inference pairs.jsonl \\
         --rsi attempts.jsonl --remnic memory/ --train corpus/
@@ -28,11 +38,12 @@ Exit 0 when every trace is clean, 1 when some overlap the training set, 2 on bad
 object on stdout. Stdlib only.
 
 Limits
-- Punctuation is significant, and a paraphrase is a different text. ``gen8_dataset_hygiene.py`` has
-  the near-duplicate search for those.
-- A document shorter than 13 words is matched only whole, so those few words inside a longer trace
-  are not seen, and an unlisted value that short is not hashed at all: it is a label, shared by
-  unrelated rows.
+- Punctuation is significant, and a paraphrase is a different text. Folding punctuation was
+  measured and rejected: on the 894-row inference corpus it raises the rows that share a window
+  with an unrelated row from 29 to 256, because prompt templates collapse onto each other.
+- A text under 13 words is not hashed. A trace made only of such texts is counted under
+  ``unscreened``, and nothing about its text is asserted. ``gen8_dataset_hygiene.py`` has the
+  near-duplicate search for finer matching.
 """
 from __future__ import annotations
 
@@ -41,9 +52,10 @@ import hashlib
 import json
 import sys
 import unicodedata
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections import Counter
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -53,6 +65,8 @@ from selfforge import upgrade_pack as up  # noqa: E402
 
 SCHEMA = "selfforge-clean-trace-loader/1"
 KERNEL_SCHEMAS = ("selfforge-rsi3-verified-trace/", "selfforge-apple-rsi3-trace/")
+BOILERPLATE_ROWS = 10  # a window this many rows carry on both sides together is boilerplate, not a leak
+MIN_CONTAINMENT = 0.5  # this share of a trace's windows in the training set is contamination, common or not
 HELP = {
     "kernel": "JSONL of verified kernel traces: verified true, or verdict pass",
     "inference": "JSONL of inference pairs: prompt and response",
@@ -74,19 +88,30 @@ def _sha(text: str) -> bytes:
     return hashlib.sha256(text.encode("utf-8")).digest()
 
 
+def normalize(text: str) -> str:
+    """NFKC, then the hygiene gate's normalization, so a fullwidth or ligature copy of a text hashes as the text."""
+    return pc.norm_text(unicodedata.normalize("NFKC", text))
+
+
 def doc_hashes(text: str) -> set[bytes]:
-    """The normalized document whole, and each of its 13-word windows (a shorter one is a single window).
-    NFKC first, so a fullwidth or ligature copy of a text hashes as the text."""
-    norm = pc.norm_text(unicodedata.normalize("NFKC", text))
-    if not norm:
-        return set()
-    return {_sha(norm), *(_sha(" ".join(window)) for window in pc.word_ngrams(norm, hygiene.DEFAULT_NGRAM))}
+    """Each 13-word window of the normalized text. ``word_ngrams`` yields a shorter text as one window;
+    that is left out."""
+    norm = normalize(text)
+    return {_sha(" ".join(window)) for window in pc.word_ngrams(norm, hygiene.DEFAULT_NGRAM)
+            if len(window) == hygiene.DEFAULT_NGRAM}
+
+
+class Training(NamedTuple):
+    """What a training set leaves for the check."""
+    carried: Counter[bytes]  # how many training rows carry each text hash
+    ids: frozenset[str]      # every id of every training row
+    receipt: dict[str, Any]
 
 
 def row_hashes(row: Mapping[str, Any]) -> set[bytes]:
-    """Ids, the named text fields, and every other string value long enough to hold a window. A shorter
+    """The named text fields, and every other string value long enough to hold a window. A shorter
     unlisted value is a label, shared by unrelated rows, and is not hashed."""
-    hashes = {_sha(i) for i in hygiene.row_ids(row)}
+    hashes: set[bytes] = set()
     docs = hygiene.row_docs(row)
     listed = set(docs)
     docs += [leaf for leaf in hygiene._leaves(row)
@@ -96,7 +121,7 @@ def row_hashes(row: Mapping[str, Any]) -> set[bytes]:
     return hashes
 
 
-def set_sha256(hashes: set[bytes]) -> str:
+def set_sha256(hashes: Collection[bytes]) -> str:
     return hashlib.sha256(b"".join(sorted(hashes))).hexdigest()
 
 
@@ -165,53 +190,78 @@ def kind_problem(kind: str, row: Mapping[str, Any]) -> str | None:
 # ---- the gate -----------------------------------------------------------------------
 
 
-def check(rows: Iterable[tuple[int, Mapping[str, Any]]], where: str, kind: str,
-          train: set[bytes]) -> tuple[int, list[dict[str, Any]]]:
-    """(rows read, overlaps) of one input against the training hashes."""
-    read, overlaps = 0, []
+def shared_hashes(rows: Iterable[tuple[int, Mapping[str, Any]]], where: str, kind: str,
+                  train: Training
+                  ) -> tuple[int, int, list[tuple[int, list[str], set[bytes], int]]]:
+    """(rows read, rows with no window, (line, ids the training set also has, windows the training set also
+    carries, windows on the row)) of one input. A row without its kind's shape refuses the input."""
+    read, unscreened, found = 0, 0, []
     for line, row in rows:
         problem = kind_problem(kind, row)
         if problem:
             raise Refused(f"{where}:{line}: {problem}")
         read += 1
-        shared = row_hashes(row) & train
-        if shared:
-            overlaps.append({"line": line, "ids": sorted(hygiene.row_ids(row)),
-                             "shared": len(shared), "sample": shared.pop().hex()})
-    return read, overlaps
+        ids = sorted(hygiene.row_ids(row) & train.ids)
+        windows = row_hashes(row)
+        if not windows:
+            unscreened += 1
+        common = windows & train.carried.keys()
+        if ids or common:
+            found.append((line, ids, common, len(windows)))
+    return read, unscreened, found
 
 
-def train_hashes(paths: Sequence[str]) -> tuple[set[bytes], dict[str, Any]]:
-    """The hashes of a training set and its receipt. An empty set would pass every trace, so it refuses."""
-    hashes: set[bytes] = set()
+def train_hashes(paths: Sequence[str]) -> Training:
+    """The training set's ids and per-hash row counts, and its receipt. No text would pass every trace,
+    so it refuses."""
+    carried: Counter[bytes] = Counter()
+    ids: set[str] = set()
     files, rows = {}, 0
     for path in _files(paths):
         data = path.read_bytes()
         files[str(path)] = hashlib.sha256(data).hexdigest()
         for _, row in jsonl_rows(data, str(path)):
             rows += 1
-            hashes |= row_hashes(row)
-    if not hashes:
+            carried.update(row_hashes(row))
+            ids |= hygiene.row_ids(row)
+    if not carried:
         raise Refused(f"the training set {sorted(files)} holds no text: it would pass every trace")
-    return hashes, {"files": files, "rows": rows, "hashes": len(hashes), "sha256": set_sha256(hashes)}
+    return Training(carried, frozenset(ids),
+                    {"files": files, "rows": rows, "hashes": len(carried), "sha256": set_sha256(carried)})
 
 
 def load(inputs: Mapping[str, Sequence[str]], train_paths: Sequence[str]) -> dict[str, Any]:
     """The receipt of one run. ``inputs`` maps each kind to the paths given for it."""
-    train, receipt = train_hashes(train_paths)
+    train = train_hashes(train_paths)
     kinds: dict[str, Any] = {}
+    shared: list[tuple[str, str, int, list[str], set[bytes], int]] = []  # kind, file, line, ids, shared, windows
     for kind, paths in inputs.items():
-        files, read, overlaps = {}, 0, []
+        files, read, unscreened, sharing = {}, 0, 0, 0
         for path in _files(paths, remnic=kind == "remnic"):
             data, rows = source(path, kind)
             files[str(path)] = hashlib.sha256(data).hexdigest()
-            n, hits = check(rows, str(path), kind, train)
-            read, overlaps = read + n, overlaps + hits
+            n, blank, found = shared_hashes(rows, str(path), kind, train)
+            read, unscreened, sharing = read + n, unscreened + blank, sharing + len(found)
+            shared += [(kind, str(path), *item) for item in found]
         if not read:
             raise Refused(f"no {kind} traces in {sorted(files)}")
-        kinds[kind] = {"files": files, "rows": read, "overlaps": overlaps}
+        kinds[kind] = {"files": files, "rows": read, "unscreened": unscreened,
+                       "overlaps": [], "boilerplate_rows": sharing}
+    if not shared and all(k["rows"] == k["unscreened"] for k in kinds.values()):
+        raise Refused("no trace has a text of 13 words or more: there is nothing to check")
+    # The verdict waits for every trace: how many trace rows carry a window is known only at the end.
+    carriers: Counter[bytes] = Counter(h for *_, common, _ in shared for h in common)
+    for kind, file, line, ids, common, windows in shared:
+        rare = {h for h in common if train.carried[h] + carriers[h] < BOILERPLATE_ROWS}
+        containment = len(common) / windows
+        if ids or rare or containment >= MIN_CONTAINMENT:
+            kinds[kind]["overlaps"].append({"file": file, "line": line, "ids": ids, "shared": len(rare),
+                                            "containment": round(containment, 4),
+                                            "sample": min(rare).hex() if rare else None})
+            kinds[kind]["boilerplate_rows"] -= 1
     overlapping = sum(len(k["overlaps"]) for k in kinds.values())
-    return {"schema": SCHEMA, "ok": not overlapping, "train": receipt, "kinds": kinds,
+    return {"schema": SCHEMA, "ok": not overlapping, "boilerplate_min_rows": BOILERPLATE_ROWS,
+            "min_containment": MIN_CONTAINMENT, "train": train.receipt, "kinds": kinds,
             "read": sum(k["rows"] for k in kinds.values()), "overlapping": overlapping}
 
 

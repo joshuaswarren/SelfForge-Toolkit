@@ -166,12 +166,19 @@ def load_nf4(base, *, revision=None):
     return model
 
 
+def add_post_merge_options(parser):
+    parser.add_argument("--champion-adapter", help="prior PEFT directory in the three-class worker payload")
+    parser.add_argument("--post-merge", action=argparse.BooleanOptionalAction,
+                        help="compare merges at five-domain eval (default: on with --champion-adapter)")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
     ap.add_argument("--five-domain", metavar="PROFILE",
                     help="colab-a100 or cloudrift-96gb; --model names the SelfForge family")
     ap.add_argument("--dry-run", action="store_true", help="check five-domain corpus and print launch plan")
+    add_post_merge_options(ap)
     ap.add_argument("--corpus", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--seq-len", type=int, default=2048)
@@ -214,6 +221,8 @@ def main() -> int:
     add_delight_args(ap)
     add_opd_args(ap)
     args = ap.parse_args()
+    if not args.five_domain and (args.champion_adapter is not None or args.post_merge is not None):
+        ap.error("post-merge evaluation requires --five-domain")
     recipe = rows = None
     plan = {}
     if args.five_domain is not None:

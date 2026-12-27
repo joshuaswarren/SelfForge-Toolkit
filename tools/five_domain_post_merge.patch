@@ -1,0 +1,9 @@
+--- a/worker.py
++++ b/worker.py
+@@ -80,3 +80,6 @@
+     import torch
+     from transformers import AutoTokenizer
++    if sys.argv[1] == 'eval':
++        from run_five_domain import dispatch
++        dispatch(sys.argv[1:])
+     mode,family=sys.argv[1:]; root=Path('out')/family;root.mkdir(exist_ok=True,parents=True);base=recipe.MODELS[family]['model'];revision=json.loads(Path('revisions.json').read_text())[base]

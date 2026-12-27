@@ -25,11 +25,24 @@ def check_options(args):
         raise ValueError("five-domain training requires the replay probe")
 
 
+def evaluation_plan(args, receipt):
+    champion = args.champion_adapter or receipt.get("champion_adapter")
+    enabled = args.post_merge
+    if enabled is None:
+        enabled = bool(args.champion_adapter) or receipt.get("post_merge", bool(champion))
+    if enabled and not champion:
+        raise ValueError("--post-merge requires --champion-adapter")
+    return {"post_merge": enabled, "champion_adapter": champion}
+
+
 def configure(args):
     family, gpu = args.model, args.five_domain
     if family not in MODELS or gpu not in PROFILES:
         raise ValueError(f"choose one of {list(MODELS)} and {list(PROFILES)}")
     check_options(args)
+    evaluation = evaluation_plan(args, {})
+    if evaluation["post_merge"] and gpu != "cloudrift-96gb":
+        raise ValueError("post-merge evaluation requires the CloudRift three-class worker")
     model = MODELS[family]
     settings = dict(
         model=model["model"],
@@ -47,7 +60,7 @@ def configure(args):
     )
     rows, report = corpus.preflight(Path(args.corpus))
     vars(args).update(settings)
-    return rows, {**report, **settings, "family": family, "gpu": gpu, "publish_repo": f"joshuaswarren/{family}"}
+    return rows, {**report, **settings, **evaluation, "family": family, "gpu": gpu, "publish_repo": f"joshuaswarren/{family}"}
 
 
 def check_device(device, gpu):
@@ -90,11 +103,10 @@ def verify_trainables(policy, paths):
 
 
 def verify_run(trainer, loss):
-    state = trainer.state
-    if (
-        not math.isfinite(loss)
-        or state.max_steps < 1
-        or not MIN_STEPS_DONE <= state.global_step / state.max_steps <= 1
-    ):
-        raise ValueError(f"failed run: loss {loss}, {state.global_step}/{state.max_steps} steps")
-    return {"steps_completed": state.global_step, "steps_target": state.max_steps, "loss": loss}
+    return verify_progress(trainer.state.global_step, trainer.state.max_steps, loss)
+
+
+def verify_progress(completed, target, loss):
+    if not math.isfinite(loss) or target < 1 or not MIN_STEPS_DONE <= completed / target <= 1:
+        raise ValueError(f"failed run: loss {loss}, {completed}/{target} steps")
+    return {"steps_completed": completed, "steps_target": target, "loss": loss}

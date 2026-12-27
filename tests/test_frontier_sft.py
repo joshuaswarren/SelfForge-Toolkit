@@ -190,7 +190,7 @@ def test_reject_keeps_only_exact_verified_rollouts_and_preserves_tools():
 @pytest.mark.parametrize("round_trip", [False, True])
 def test_qlora_renders_each_rollout_with_its_own_tools(round_trip):
     class Tokenizer:
-        def __call__(self, text):
+        def __call__(self, text, add_special_tokens=False):
             return {"input_ids": list(text)}
 
         def apply_chat_template(self, messages, *, tokenize, add_generation_prompt, **options):
@@ -206,8 +206,12 @@ def test_qlora_renders_each_rollout_with_its_own_tools(round_trip):
     data = answer_only(rows, Tokenizer(), 10000)
     if round_trip:
         data = pytest.importorskip("datasets").Dataset.from_list(data)
-    assert [row["prompt"] + row["completion"] for row in data] == expected
-    assert all(row["completion"] == json.dumps(ANSWER) for row in data)
+    assert ["".join(row["input_ids"]) for row in data] == expected
+    assert all(
+        "".join(token for token, label in zip(row["input_ids"], row["labels"], strict=True) if label != -100)
+        == json.dumps(ANSWER)
+        for row in data
+    )
 
 
 @pytest.mark.parametrize("grade", [{}, {"correctness": True}, {"correctness": True, "performance": 1},

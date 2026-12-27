@@ -1,0 +1,170 @@
+"""Training-only Fireworks Serverless client (optional fireworks-ai[training-sdk]>=1.2.49).
+
+Set FIREWORKS_FREE_API_KEY to a dedicated Fireworks key. Fireworks keys do
+not encode a tier: the immutable tier of each run determines its price.
+Never fall back to FIREWORKS_API_KEY or expose the underlying SDK clients.
+
+    with FireworksFreeClient() as client:
+        output = client.forward_backward(batch, "cross_entropy").result()
+        client.optim_step(params).result()
+
+See https://docs.fireworks.ai/fine-tuning/training-api/free-training
+"""
+
+from __future__ import annotations
+
+from http.client import HTTPSConnection
+import json
+import os
+import re
+from typing import NoReturn
+
+_HOST = "api.fireworks.ai"
+_FREE_MODELS = (
+    "accounts/fireworks/models/glm-5p3-flash",
+    "accounts/fireworks/models/inkling-2-small",
+)
+
+
+class FreeTierError(RuntimeError):
+    """The requested operation cannot be verified as free."""
+
+
+def _connect(key: str):
+    # Lazy import: local training and tests do not need the Fireworks SDK.
+    from fireworks.training.sdk import FiretitanServiceClient
+
+    return FiretitanServiceClient(
+        api_key=key, base_url=f"https://{_HOST}/training/v1/serverless"
+    )
+
+
+def _read_resource(name: str, key: str) -> dict:
+    # The SDK's high-level accessors discard the HTTP headers. Use the fixed
+    # control-plane host directly, without redirects, retries or a billing probe.
+    connection = HTTPSConnection(_HOST, timeout=10)
+    try:
+        connection.request(
+            "GET", f"/v1/{name}", headers={"Authorization": f"Bearer {key}"}
+        )
+        with connection.getresponse() as response:
+            if response.status != 200:
+                raise FreeTierError(
+                    f"Fireworks validation failed (HTTP {response.status})"
+                )
+            # Optional gateway signals can veto, never authorize. getheader
+            # coalesces duplicate values, which also fail these strict checks.
+            for header, expected in (
+                ("Fireworks-Training-Tier", "free"),
+                ("X-Fireworks-Training-Tier", "free"),
+                ("X-Fireworks-Session-Status", "active"),
+            ):
+                value = response.getheader(header)
+                if value is not None and value.lower() != expected:
+                    raise FreeTierError(f"Conflicting Fireworks header: {header}")
+            cost = response.getheader("X-Fireworks-Cost-USD")
+            if cost is not None and not re.fullmatch(r"0+(?:\.0+)?", cost):
+                raise FreeTierError("Expected a zero USD cost")
+            resource = json.load(response)
+    finally:
+        connection.close()
+    if not isinstance(resource, dict) or resource.get("name") != name:
+        raise FreeTierError("Mismatched Fireworks resource")
+    return resource
+
+
+class FireworksFreeClient:
+    """Own a fresh session with exactly one explicitly free LoRA run."""
+
+    def __init__(self, base_model: str = _FREE_MODELS[0], *, rank: int = 32):
+        key = os.environ.get("FIREWORKS_FREE_API_KEY", "")
+        if not re.fullmatch(r"fw_[!-~]+", key):
+            raise FreeTierError(
+                "Set FIREWORKS_FREE_API_KEY to a dedicated Fireworks key"
+            )
+        # The SDK can refresh even an explicitly supplied key from a file.
+        if os.getenv("FIREWORKS_API_KEY_FILE") or os.getenv("FIREWORKS_CREDENTIAL_CMD"):
+            raise FreeTierError("Disable alternate Fireworks credential sources")
+        if os.environ.get("FIREWORKS_TRAINING_TIER", "free") != "free":
+            raise FreeTierError("FIREWORKS_TRAINING_TIER must be free")
+        if base_model not in _FREE_MODELS:
+            raise FreeTierError("Model not approved for free serverless training")
+
+        self._key = key
+        self._model = base_model
+        self._closed = False
+        self._service = _connect(key)
+        try:
+            self._training = self._service.create_lora_training_client(
+                base_model=base_model, rank=rank, training_tier="free"
+            )
+            self._session = self._service.training_session_name
+            self._run = self._training.run_name
+            self.validate_session()
+        except BaseException:
+            self.close()
+            raise
+
+    def validate_session(self) -> None:
+        """Require a live session and a $0 run, not just a valid account key.
+
+        GetTrainingRun.trainingTier=free is the documented zero-price
+        contract, not a measurement of the account's accrued spend. An empty
+        tier means paid. A READY session alone can also contain paid runs.
+        """
+        if self._closed:
+            raise FreeTierError("Fireworks session is closed")
+        if (
+            self._service.training_session_name != self._session
+            or self._training.run_name != self._run
+        ):
+            raise FreeTierError("Fireworks session or run changed")
+        match = re.fullmatch(
+            r"accounts/([a-z0-9-]+)/trainingSessions/(ts-[a-z0-9-]+)",
+            self._session or "",
+        )
+        if not match or not re.fullmatch(
+            rf"accounts/{match[1]}/trainingRuns/run-[a-z0-9-]+", self._run or ""
+        ):
+            raise FreeTierError("Missing or invalid Fireworks session/run identity")
+        session = _read_resource(self._session, self._key)
+        if session.get("state") != "READY" or session.get("baseModel") != self._model:
+            raise FreeTierError("Fireworks session not active for the requested model")
+        run = _read_resource(self._run, self._key)
+        if (
+            run.get("state") != "READY"
+            or run.get("trainingTier") != "free"
+            or run.get("sourceTrainingSessionId") != match[2]
+            or run.get("baseModel") != self._model
+        ):
+            raise FreeTierError("No active, zero-cost run bound to this session")
+
+    def forward_backward(self, data, loss_fn, loss_fn_config=None):
+        self.validate_session()
+        return self._training.forward_backward(data, loss_fn, loss_fn_config)
+
+    def optim_step(self, optim_params):
+        self.validate_session()
+        return self._training.optim_step(optim_params)
+
+    def sample(self, *args, **kwargs) -> NoReturn:
+        # Even a saved free-run checkpoint becomes paid after expiry. A
+        # preflight check cannot enforce the tier atomically at dispatch.
+        raise FreeTierError("Sampling disabled: Fireworks may bill sampler requests")
+
+    create_sampling_client = sample
+    save_weights_and_get_sampling_client = sample
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            try:
+                self._service.delete_training_session()
+            finally:
+                self._service.close()
+
+    def __enter__(self) -> FireworksFreeClient:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()

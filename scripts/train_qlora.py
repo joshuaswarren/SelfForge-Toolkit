@@ -95,30 +95,31 @@ def to_sft(rows: list[dict], tokenizer, delight: bool = False) -> list[dict]:
     return out
 
 
+_GEMMA_EMPTY_THOUGHT = "<|channel>thought\n<channel|>"
+
+
 def answer_only(rows: list[dict], tokenizer, seq_len: int) -> list[dict]:
-    """Prompt/completion rows: TRL puts loss on the completion only, here the
-    final assistant turn. A row over seq_len is refused, because truncation
-    cuts the end, which is the answer."""
-    # Arrow unifies nested tool schemas and call arguments across rows. Keep
-    # the whole batch in TRL's string prompt/completion format if any use tools.
-    render = any("tools" in row for row in rows)
+    """Keep the exact generation context and supervise only the final assistant turn."""
     out = []
     for n, r in enumerate(rows):
         msgs = r["messages"]
-        if msgs[-1]["role"] != "assistant":
+        if not msgs or msgs[-1]["role"] != "assistant":
             raise SystemExit(f"row {n}: --answer-only needs a final assistant turn")
         tools = _tool_context(r)
         text = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=False, **tools)
-        size = len(tokenizer(text)["input_ids"])
-        if size > seq_len:
-            raise SystemExit(f"row {n}: {size} tokens, over --seq-len {seq_len}")
-        if render:
-            prompt = tokenizer.apply_chat_template(msgs[:-1], tokenize=False, add_generation_prompt=True, **tools)
-            if not text.startswith(prompt) or len(prompt) == len(text):
-                raise SystemExit(f"row {n}: cannot isolate --answer-only completion in chat template")
-            out.append({"prompt": prompt, "completion": text[len(prompt):]})
-        else:
-            out.append({"prompt": msgs[:-1], "completion": msgs[-1:]})
+        prompt = tokenizer.apply_chat_template(msgs[:-1], tokenize=False, add_generation_prompt=True, **tools)
+        # Gemma 4 emits this block only at generation time. Keep it masked, not in the answer.
+        prefix = prompt if text.startswith(prompt) else prompt.removesuffix(_GEMMA_EMPTY_THOUGHT)
+        if not text.startswith(prefix) or len(text) == len(prefix):
+            raise SystemExit(f"row {n}: cannot isolate --answer-only completion in chat template")
+
+        # Tokenize separately so a boundary merge cannot shorten the prompt. The template owns BOS.
+        prompt_ids = tokenizer(prompt, add_special_tokens=False)["input_ids"]
+        completion_ids = tokenizer(text[len(prefix):], add_special_tokens=False)["input_ids"]
+        input_ids = prompt_ids + completion_ids
+        if len(input_ids) > seq_len:
+            raise SystemExit(f"row {n}: {len(input_ids)} tokens, over --seq-len {seq_len}")
+        out.append({"input_ids": input_ids, "labels": [-100] * len(prompt_ids) + completion_ids})
     return out
 
 
@@ -304,7 +305,7 @@ def main() -> int:
                     r["messages"], tokenize=False, add_generation_prompt=False, **_tool_context(r))
                 probe_enc.append(
                     tok(text, return_tensors="pt", truncation=True,
-                        max_length=args.seq_len))
+                        max_length=args.seq_len, add_special_tokens=False))
         else:
             log("overfit-guard: no replay rows in corpus — "
                 "replay-drift probe disabled (the check-corpus gate is "

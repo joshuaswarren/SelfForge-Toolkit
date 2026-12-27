@@ -457,6 +457,38 @@ def test_equal_headers_with_different_oids_never_claimed_equal(client, hub):
     assert "[different]" in text
 
 
+def test_header_diff_reports_only_changed_fields_in_name_order(client, hub):
+    path = "model.safetensors"
+    old = {"z": ("F16", [2]), "a": ("F16", [2]), "keep": ("F16", [1]), "old": ("F16", [1])}
+    new = {"z": ("BF16", [2]), "a": ("F16", [1, 2]), "keep": ("F16", [1]), "new": ("F16", [1])}
+    for rev, tensors in (("v1", old), ("v2", new)):
+        hub.add_repo("acme/rel", rev, {path: st_bytes(tensors)})
+    report = tx.cmd_diff(client, "acme/rel", "v1", "acme/rel", "v2", file=path)
+    assert report["safetensors"]["header_diff"] == {
+        "added": ["new"], "removed": ["old"], "headers_equal": False,
+        "changed": [
+            {"name": "a", "fields": {"shape": [[2], [1, 2]]}},
+            {"name": "z", "fields": {"dtype": ["F16", "BF16"]}},
+        ],
+    }
+    assert report["http"]["range_requests"] == 4
+
+
+@pytest.mark.parametrize("delta", ["added", "removed", "changed"])
+def test_single_header_delta_marks_headers_unequal(client, hub, delta):
+    path = "model.safetensors"
+    old, new = {"keep": ("F16", [2])}, {"keep": ("F16", [2])}
+    if delta == "changed":
+        new["keep"] = ("BF16", [2])
+    else:
+        (new if delta == "added" else old)["extra"] = ("F16", [1])
+    for rev, tensors in (("v1", old), ("v2", new)):
+        hub.add_repo("acme/rel", rev, {path: st_bytes(tensors)})
+    report = tx.cmd_diff(client, "acme/rel", "v1", "acme/rel", "v2", file=path)
+    diff = report["safetensors"]["header_diff"]
+    assert diff[delta] and diff["headers_equal"] is False
+
+
 # ---------------------------------------------------------------------------
 # sidecars and redirects
 # ---------------------------------------------------------------------------

@@ -202,8 +202,9 @@ class Checked(NamedTuple):
     boilerplate: int
 
 
-def check(rows: Iterable[tuple[int, Mapping[str, Any]]], where: str, kind: str, train: Training) -> Checked:
-    """One input against the training set. A row without its kind's shape refuses the input."""
+def check(rows: Iterable[tuple[int, Mapping[str, Any]]], where: str, kind: str, train: Training,
+          *, clean: list[Mapping[str, Any]] | None = None) -> Checked:
+    """Optionally retain screened, non-overlapping rows from the exact bytes audited."""
     read, unscreened, overlaps, boilerplate = 0, 0, [], 0
     for line, row in rows:
         problem = kind_problem(kind, row)
@@ -220,8 +221,11 @@ def check(rows: Iterable[tuple[int, Mapping[str, Any]]], where: str, kind: str, 
         if ids or rare or containment >= MIN_CONTAINMENT:
             overlaps.append({"file": where, "line": line, "ids": ids, "shared": len(rare),
                              "containment": round(containment, 4), "sample": min(rare).hex() if rare else None})
-        elif common:
+            continue
+        if common:
             boilerplate += 1
+        if windows and clean is not None:
+            clean.append(row)
     return Checked(read, unscreened, overlaps, boilerplate)
 
 
@@ -252,14 +256,19 @@ def train_hashes(paths: Sequence[str]) -> Training:
 
 def load(inputs: Mapping[str, Sequence[str]], train_paths: Sequence[str]) -> dict[str, Any]:
     """The receipt of one run. ``inputs`` maps each kind to the paths given for it."""
-    train = train_hashes(train_paths)
+    return screen(inputs, train_hashes(train_paths))
+
+
+def screen(inputs: Mapping[str, Sequence[str]], train: Training, *,
+           clean: list[Mapping[str, Any]] | None = None) -> dict[str, Any]:
+    """Audit against one training snapshot. Only use the collected rows after the full scan succeeds."""
     kinds: dict[str, Any] = {}
     for kind, paths in inputs.items():
         files, total = {}, Checked(0, 0, [], 0)
         for path in _files(paths, remnic=kind == "remnic"):
             data, rows = source(path, kind)
             files[str(path)] = hashlib.sha256(data).hexdigest()
-            found = check(rows, str(path), kind, train)
+            found = check(rows, str(path), kind, train, clean=clean)
             total = Checked(total.rows + found.rows, total.unscreened + found.unscreened,
                             total.overlaps + found.overlaps, total.boilerplate + found.boilerplate)
         if not total.rows:

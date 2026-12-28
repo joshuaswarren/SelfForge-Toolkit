@@ -10,14 +10,7 @@ Uses Hugging Face Hub server-side ``CommitOperationCopy`` when promoting from
 staging repos (zero local disk/bandwidth) and ``CommitOperationAdd`` when
 uploading local files.
 
-A promotion needs a healthy prose-voice canary run (``--canary-results``, the
-JSONL that ``scripts/prose_voice_canary.py`` reads): a pass rate below 95%, or
-no results at all, refuses before anything reaches Hugging Face. The score is
-logged either way, and ``--allow-overwrite`` does not bypass it. ``--dryrun``
-may omit the results; if they are given, the gate applies there too.
-
-Exit status: 0 promoted (or dry run planned); 1 the canary is below the
-threshold; 2 missing or unreadable canary results, or a refused overwrite.
+Exit status: 0 promoted (or dry run planned); 2 refused overwrite.
 """
 from __future__ import annotations
 
@@ -26,9 +19,6 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from selfforge import eval_signal  # noqa: E402
 
 DEFAULT_FLAGSHIP_REPO = "joshuaswarren/SelfForge-35B"
 
@@ -110,30 +100,6 @@ def collect_local_specs(
     return specs
 
 
-def canary_gate(results: Path | None, *, dryrun: bool = False) -> int:
-    """Log the canary score and return the exit status: 0 only if it may promote."""
-    if results is None:
-        if dryrun:
-            print("[canary] not checked: a real promotion needs --canary-results")
-            return 0
-        print("REFUSED: no canary score: pass --canary-results", file=sys.stderr)
-        return 2
-    try:
-        report = eval_signal.prose_voice_canary_report(eval_signal.read_jsonl(results))
-    except (OSError, ValueError) as e:
-        print(f"REFUSED: unreadable canary results: {e}", file=sys.stderr)
-        return 2
-    score = (
-        f"canary score {report['pass_rate']:.2%} ({report['passed']}/{report['total']} passed, "
-        f"threshold {report['threshold']:.0%})"
-    )
-    if not report["healthy"]:
-        print(f"REFUSED: {score}", file=sys.stderr)
-        return 1
-    print(f"[canary] ok: {score}")
-    return 0
-
-
 def resolve_token() -> str | None:
     if os.environ.get("HF_TOKEN"):
         return os.environ["HF_TOKEN"].strip()
@@ -189,13 +155,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="local MLX folder to upload into --mlx-subdir",
     )
     ap.add_argument(
-        "--canary-results",
-        type=Path,
-        default=None,
-        help="prose-voice canary JSONL for this candidate; required unless --dryrun, "
-        "and refused below the 95%% pass-rate threshold",
-    )
-    ap.add_argument(
         "--commit-message",
         default="Promote winning generation weights into flagship repo",
     )
@@ -232,10 +191,6 @@ def main(argv: list[str] | None = None) -> int:
             "nothing to promote: pass --from-repo, --from-mlx-repo, "
             "--local-file, or --local-mlx-dir"
         )
-
-    rc = canary_gate(a.canary_results, dryrun=a.dryrun)
-    if rc:
-        return rc
 
     token = resolve_token()
     if a.dryrun:

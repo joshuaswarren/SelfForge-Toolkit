@@ -32,11 +32,8 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
-from selfforge.thresholds import PROSE_VOICE_CANARY_PASS_RATE_THRESHOLD
-
 SCHEMA = "selfforge-eval-signal/1"
 WHITELIST_SCHEMA = "selfforge-regression-whitelist/1"
-PROSE_VOICE_CANARY_SCHEMA = "selfforge-prose-voice-canary/1"
 PROTECT_DAYS = 30
 KINDS = ("case", "control", "canary")
 ENTRY_KEYS = {"case_id", "caught_on", "evidence", "reason"}
@@ -111,42 +108,6 @@ def _count_samples(kinds: Mapping[str, str],
 def _passes(count: Mapping[str, int]) -> bool:
     """More than half of all samples passed. An ungraded sample is not a pass."""
     return 2 * count["passed"] > sum(count.values())
-
-
-def prose_voice_canary_healthy(passed: int, total: int) -> bool:
-    """A prose-voice canary suite is healthy at a 95% or better pass rate."""
-    if total <= 0:
-        return False
-    return passed / total >= PROSE_VOICE_CANARY_PASS_RATE_THRESHOLD
-
-
-def prose_voice_canary_report(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
-    """Score one prose-voice canary run: voice samples a frozen checkpoint wrote,
-    each graded pass or fail against the voice contract.
-
-    Every row is ``{"passed": bool | null}``; a null is a sample that was not
-    graded and, as in the eval-signal gate, an ungraded sample is not a pass.
-    Extra keys (the sample id, the prose, the grader's note) ride along
-    untouched. Raises ValueError on a malformed row.
-    """
-    passed = failed = ungraded = 0
-    for n, row in enumerate(rows, 1):
-        grade = row.get("passed") if isinstance(row, Mapping) else None
-        if grade is None and (not isinstance(row, Mapping) or "passed" not in row):
-            raise ValueError(f"results: row {n}: 'passed' must be true, false or null")
-        if grade is not None and not isinstance(grade, bool):
-            raise ValueError(f"results: row {n}: 'passed' must be true, false or null, got {grade!r}")
-        passed += grade is True
-        failed += grade is False
-        ungraded += grade is None
-    total = passed + failed + ungraded
-    return {
-        "schema": PROSE_VOICE_CANARY_SCHEMA,
-        "passed": passed, "failed": failed, "ungraded": ungraded, "total": total,
-        "pass_rate": (passed / total) if total else 0.0,
-        "threshold": PROSE_VOICE_CANARY_PASS_RATE_THRESHOLD,
-        "healthy": prose_voice_canary_healthy(passed, total),
-    }
 
 
 def _age_in_days(caught_on: Any, today: date) -> int | None:

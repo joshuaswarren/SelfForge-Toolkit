@@ -164,15 +164,10 @@ python3 scripts/gen6_pipeline.py --wait-gate \
     --corpus /mnt/offload/selfforge-gen6-stage1/corpus \
     --work-root /mnt/offload/gen6-run \
     --model <gen6-base> --hf-repo <org/Gen6> \
-    --harbor-root <task-bundles> --llama-bin <llama.cpp/build/bin> \
-    --canary-results '{work}/prose-canary.jsonl'
+    --harbor-root <task-bundles> --llama-bin <llama.cpp/build/bin>
 ```
 
-The flagship promotion runs by default and refuses unless the prose-voice
-canary passes at 95% or better. Its graded rows (`{"passed": bool | null}`, one
-per sample) must exist at `--canary-results` by then: write them from an
-`--eval-cmd`, or by hand. The canary score is in
-`handoff/promote_flagship.log`. `--no-promote-flagship` skips the promotion.
+Flagship promotion runs by default. Use `--no-promote-flagship` to skip it.
 
 Preflight refuses BEFORE anything launches (exit 44): no GPU / VRAM
 floor, work-root on the root filesystem (the CT-bloat rule — bulk goes

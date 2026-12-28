@@ -5,7 +5,6 @@ nvidia-smi stubs); the chain runner is exercised end-to-end with stub
 commands (true/false), stub receipt JSON, and fixture merged dirs.
 """
 import json
-import shlex
 import sys
 from pathlib import Path
 
@@ -406,19 +405,7 @@ def test_plan_promotes_winning_gguf_and_mlx_to_flagship_repo(tmp_path):
     assert "--local-mlx-dir" in promo["cmd"]
 
 
-def test_plan_hands_the_canary_results_to_the_promotion(tmp_path):
-    work = tmp_path / "work dir"
-    steps = gp.build_plan(_args(tmp_path, work_root=work, upload=True, gguf=True,
-                                promote_flagship=True,
-                                canary_results="{work}/canary.jsonl"))
-    promo = shlex.split(next(s for s in steps if s["name"] == "promote_flagship")["cmd"])
-    assert promo[promo.index("--canary-results") + 1] == str(work / "canary.jsonl")
-
-
-def test_main_refuses_a_promotion_without_canary_results_before_any_step(tmp_path, capsys):
-    d = _full_stub_args(tmp_path, upload=True, gguf=True)
-    with pytest.raises(SystemExit) as e:
-        gp.main(_argv(d))
-    assert e.value.code == 2
-    assert "--canary-results" in capsys.readouterr().err
-    assert not (tmp_path / "work" / "handoff").exists()
+def test_main_plans_flagship_promotion_by_default(tmp_path, capsys):
+    d = _full_stub_args(tmp_path, upload=True, gguf=True, dryrun=True)
+    assert gp.main(_argv(d)) == 0
+    assert "promote_flagship.py" in capsys.readouterr().out

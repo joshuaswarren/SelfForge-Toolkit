@@ -79,6 +79,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import path_credit  # noqa: E402
 from catalyst_cache import CatalystCache  # noqa: E402
 from catalyst_merge import REFUSE, Refused, simulate_dir  # noqa: E402
+from direct_reply import direct_reply_prefix  # noqa: E402
 from lora_target_scope import LORA_MODES, peft_targets  # noqa: E402
 
 SCHEMA = "selfforge-gen81-trainer/1"
@@ -268,6 +269,7 @@ def encode_rows(tokenizer, rows: Sequence[Mapping], seq_len: int) -> list[dict]:
                                                         add_generation_prompt=True)
             full_text = tokenizer.apply_chat_template(list(row["messages"]), tokenize=False,
                                                       add_generation_prompt=False)
+            prompt_text = direct_reply_prefix(prompt_text, full_text=full_text)
             if not full_text.startswith(prompt_text):
                 raise Refused(f"{where}: the chat template does not render the prompt as a "
                               "prefix of the full text; unroll the rows first")

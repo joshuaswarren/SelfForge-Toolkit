@@ -403,3 +403,9 @@ def test_plan_promotes_winning_gguf_and_mlx_to_flagship_repo(tmp_path):
     assert "joshuaswarren/SelfForge-35B" in promo["cmd"]
     assert "--local-file" in promo["cmd"]
     assert "--local-mlx-dir" in promo["cmd"]
+
+
+def test_main_plans_flagship_promotion_by_default(tmp_path, capsys):
+    d = _full_stub_args(tmp_path, upload=True, gguf=True, dryrun=True)
+    assert gp.main(_argv(d)) == 0
+    assert "promote_flagship.py" in capsys.readouterr().out

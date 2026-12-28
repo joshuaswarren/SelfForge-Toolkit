@@ -28,9 +28,11 @@ single billable request.
    dispatches without per-request validation.
 
 The default `--model` is Inkling 2 Small
-(`accounts/fireworks/models/inkling-2-small`), the 594B-parameter MoE
-Fireworks serves free alongside GLM 5.3 Flash; only models in
-`fireworks_free._FREE_MODELS` can be requested.
+(`accounts/fireworks/models/inkling-2-small`) — 594,050,672,720 parameters
+by its Hugging Face safetensors metadata (`thinkingmachines/Inkling-2-Small`)
+— which Fireworks serves free alongside GLM 5.3 Flash; only models in
+`fireworks_free._FREE_MODELS` can be requested. The tokenizer id is the same
+HF repo: `--tokenizer auto:thinkingmachines/Inkling-2-Small`.
 
 ## Run it
 
@@ -40,8 +42,8 @@ export FIREWORKS_FREE_API_KEY=fw_...   # a dedicated key; FIREWORKS_API_KEY is i
 
 python3 scripts/fireworks_rollout_smoke.py \
     --tasks data/lxe_inference_techniques_pairs.jsonl \
-    --train corpus/train.jsonl \
-    --tokenizer auto:<inkling-2-small tokenizer id or path> \
+    --train data/kernelbench_cuda_corpus.jsonl \
+    --tokenizer auto:thinkingmachines/Inkling-2-Small \
     --count 10 \
     --out receipts/fireworks-rollout-smoke.json
 ```

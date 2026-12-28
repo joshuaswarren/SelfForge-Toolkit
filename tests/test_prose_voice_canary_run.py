@@ -72,6 +72,20 @@ def test_allowed_forms_pass(text):
     assert canary.grade(PROMPT, text, "stop")["failures"] == {}
 
 
+def test_the_gen81_receipt_matches_its_stored_samples():
+    receipt = ROOT / "data" / "receipts" / "prose_voice_canary_gen8.1"
+    report = json.loads((receipt / "report.json").read_text(encoding="utf-8"))
+    rows = canary.eval_signal.read_jsonl(receipt / "results.jsonl")
+    prompts = canary.load_prompts(canary.PROMPTS)
+    assert canary.sha256(canary.PROMPTS) == report["metadata"]["prompts_sha256"]
+    assert [r["id"] for r in rows] == [p["id"] for p in prompts]
+    for prompt, row in zip(prompts, rows, strict=True):
+        regraded = canary.grade(prompt, row["text"], row["finish_reason"])
+        assert (regraded["passed"], regraded["failures"]) == (row["passed"], row["failures"]), row["id"]
+    assert canary.build_report(rows, report["metadata"]) == report
+    assert report["metadata"]["checkpoint"]["commit"] == "9eb9c32426bda6dd1ac9534d368f7e18b93a7149"
+
+
 @pytest.fixture
 def server():
     """A stand-in for llama-server that answers GOOD, and fails the request for prompt "boom"."""

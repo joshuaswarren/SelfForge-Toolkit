@@ -146,7 +146,8 @@ paired OptBench-v5h baseline in `DIR/baseline-v5h.jsonl` and the selected arm
 in `DIR/harness/`, `DIR/rewrite/` or `DIR/training/`. For a rewrite, include
 the accepted `patch.gguf` (under 100 KB). The selected arm needs one
 `<leg>.jsonl` per leg named above. Use only `task_id` and boolean `solved`
-on each row, including the baseline. The standard four-leg gate checks for a
+on each row, including the baseline. Use `canary-01` through `canary-50`
+for the rsi3-print-50 suite. The standard four-leg gate checks for a
 significant paired OptBench-v5h win and applies all three guardrail floors.
 A rejection ends the run; do not use holdout
 results to select another tier. Exit 1 means rejection or exhausted tiers;

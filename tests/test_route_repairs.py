@@ -24,7 +24,7 @@ def arm(root, tier):
     folder = root / tier
     folder.mkdir()
     ids = {gate.LEG_V5H: [task.task_id for task in optbench_v5h.load_tasks_v5h()],
-           gate.LEG_CANARY: [f"case-{i}" for i in range(50)],
+           gate.LEG_CANARY: [f"canary-{i:02d}" for i in range(1, 51)],
            gate.LEG_GENERAL: gate.GENERAL_IDS,
            gate.LEG_APPLE: [t.task_id for t in apple.load_tasks_apple()] + apple.knowledge_ids()}
     for leg, tasks in ids.items():
@@ -58,6 +58,14 @@ def test_practice_cannot_contain_holdout_or_duplicate_ids(tmp_path):
         path.write_text(text)
         with pytest.raises(ValueError):
             router.route(path)
+
+
+def test_fifty_unrelated_ids_cannot_replace_the_canary_suite(tmp_path):
+    folder = arm(tmp_path, "harness")
+    path = folder / f"{gate.LEG_CANARY}.jsonl"
+    path.write_text(path.read_text().replace("canary-", "case-"))
+    with pytest.raises(ValueError, match="coding_canary_50"):
+        router._leg(path, gate.LEG_CANARY)
 
 
 @pytest.mark.parametrize("tier", router.TIERS)

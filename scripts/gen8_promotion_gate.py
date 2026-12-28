@@ -167,18 +167,21 @@ def load_leg(leg: str, path: str | Path, *, paired_rows: bool = False) -> dict[s
         return {"items": items, "aggregate": None, "expected": expected,
                 "coverage": _coverage(expected, items), "meta": {}}
     if leg == LEG_CANARY:
+        expected = [f"canary-{i:02d}" for i in range(1, LEG_SIZES[leg] + 1)]
         if isinstance(data, Mapping) and "canary_pass" in data:
             n, passed = int(data.get("canary_n") or 0), int(data.get("canary_pass") or 0)
             if n != LEG_SIZES[LEG_CANARY]:
                 raise ValueError(f"{path}: canary_n={n} != {LEG_SIZES[LEG_CANARY]}")
-            return {"items": [], "aggregate": (passed, n), "expected": [f"canary-{i:02d}" for i in range(1, n + 1)],
+            return {"items": [], "aggregate": (passed, n), "expected": expected,
                     "coverage": {"ok": True, "answered": n, "expected": n, "missing": [], "unknown": [], "duplicates": 0},
                     "meta": {"canary_suite": data.get("canary_suite")}}
         items = _row_items(data, ("id", "canary_id", "task_id"), ("pass", "passed", "solved", "score"))
         if len(items) != LEG_SIZES[LEG_CANARY]:
             raise ValueError(f"{path}: expected {LEG_SIZES[LEG_CANARY]} canary rows, got {len(items)}")
-        return {"items": items, "aggregate": None, "expected": [rid for rid, _ in items],
-                "coverage": _coverage([rid for rid, _ in items], items), "meta": {}}
+        if not paired_rows:
+            expected = [rid for rid, _ in items]
+        return {"items": items, "aggregate": None, "expected": expected,
+                "coverage": _coverage(expected, items), "meta": {}}
     if leg == LEG_GENERAL:
         try:
             import bench_gen7_dense_vs_moe as h2h

@@ -169,11 +169,12 @@ class LoraPolicy:
         return out
 
     @torch.no_grad()
-    def reply(self, messages: Messages, max_tokens: int) -> str:
+    def reply(self, messages: Messages, max_tokens: int, *, sample: bool = False) -> str:
+        """Sample training proposals only when requested; held-out replies stay greedy."""
         prompt = torch.tensor([self._prompt(messages)], device=self.model.device)
         out = self.model.generate(
             input_ids=prompt, attention_mask=torch.ones_like(prompt), max_new_tokens=max_tokens,
-            do_sample=False, pad_token_id=self.tokenizer.eos_token_id)
+            do_sample=sample, pad_token_id=self.tokenizer.eos_token_id)
         return self.tokenizer.decode(out[0, prompt.shape[1]:].tolist(), skip_special_tokens=True)
 
 

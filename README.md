@@ -498,6 +498,9 @@ licenses + provenance beside each tree):
 - `scripts/speedup_coverage_reward.py` — whole-program ABBA wall-clock
   speedup-coverage reward (Dragstrip) with strict bit-exact / 0-ULP gate
   and process-group isolation
+- `scripts/kernel_spec_prover.py` — SMT-LIB/z3 kernel specification proof
+  runner with training/verification splits and a machine-checkable receipt;
+  see `docs/kernel-spec-proofs.md`
 - `scripts/artrl_rewriter.py` — ArtRL trace-guided task rewriter for
   zero-variance OptBench groups + decoupled blind RSI-Audit verifier +
   frozen held-out isolation

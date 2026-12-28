@@ -1,0 +1,13 @@
+{
+  "checked_utc": "2026-12-28T05:32:49Z",
+  "findings": [],
+  "manifest_path": "specs/kernel/manifest.json",
+  "receipt_path": "data/receipts/kernel_spec_proofs_receipt.json",
+  "receipt_sha256": "4d8fde793fd462684df3c43da408cc5bae1af08f0ae4996c2b86a9c1931c79ae",
+  "schema": "kernel-spec-proof-check/1",
+  "solver": {
+    "name": "z3",
+    "version": "5.5.0"
+  },
+  "verdict": "PASS"
+}

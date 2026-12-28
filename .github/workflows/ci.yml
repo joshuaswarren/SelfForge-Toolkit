@@ -100,7 +100,7 @@ jobs:
             # Exercise real tiny Qwen4 and Muse adapters without CUDA wheels or pretrained weights.
             .venv/bin/pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.6" torchvision
             # SciPy exercises the optional size-lora empirical calibration path.
-            .venv/bin/pip install numpy scipy pytest pyarrow pyyaml ruff==0.14.10 "transformers>=5.27.1" "peft>=0.22" gguf
+            .venv/bin/pip install numpy scipy pytest pyarrow pyyaml ruff==0.14.10 "transformers>=5.27.1" "peft>=0.22" gguf "z3-solver==5.5.0.0"
             # Left unpinned on purpose: tests/test_det_reduce.py runs the
             # kernel through TRITON_INTERPRET=1 on CPU, and tracking the
             # latest Triton is what catches compiler-semantics breaks like
@@ -171,6 +171,15 @@ jobs:
       - name: pytest (full suite)
         if: github.event_name != 'pull_request' || steps.squeal_gate.outputs.fallback == 'true'
         run: python -m pytest -q
+
+      # The proof gate always runs, including when squeal selected only a
+      # subset of pytest: the verification split is the release-facing SMT
+      # contract and the committed receipt must recompute from the checkout.
+      - name: kernel spec proof verification
+        run: |
+          python scripts/kernel_spec_prover.py verify --split verification --out /tmp/kernel-spec-proof-receipt.json
+          python scripts/kernel_spec_prover.py check --receipt /tmp/kernel-spec-proof-receipt.json
+          python scripts/kernel_spec_prover.py check --receipt data/receipts/kernel_spec_proofs_receipt.json
 
       # Squeal's python selection never sees .sh changes.
       - name: CloudRift launcher checks (stub rift, no GPU)

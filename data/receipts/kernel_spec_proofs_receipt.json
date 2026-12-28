@@ -1,0 +1,117 @@
+{
+  "created_utc": "2026-12-28T05:32:49Z",
+  "manifest_path": "specs/kernel/manifest.json",
+  "manifest_sha256": "f509dfd78c05d7d5fe3d6a8ea62d1fdbc9636c306415ddabe8b211acbc37a7ba",
+  "n_failed": 0,
+  "n_passed": 6,
+  "n_specs": 6,
+  "payload_sha256": "2f7cead0fdd67535524889b4d3f68d251aab39148435b51ff40f008220d558c1",
+  "schema": "kernel-spec-proof-verify/1",
+  "solver": {
+    "name": "z3",
+    "version": "5.5.0"
+  },
+  "specs": [
+    {
+      "bytes": 300,
+      "detail": "",
+      "elapsed_ms": 18.488,
+      "expected": "unsat",
+      "id": "relu-zero-preserving",
+      "pass": true,
+      "path": "relu_zero_preserving.smt2",
+      "property": "The signed 32-bit ReLU kernel maps zero to zero.",
+      "sha256": "400acc56592d4828d738d80717a4b29729f969a2a346e444d406412204f07675",
+      "split": "training",
+      "status": "unsat",
+      "timeout_ms": 10000
+    },
+    {
+      "bytes": 413,
+      "detail": "",
+      "elapsed_ms": 2.69,
+      "expected": "unsat",
+      "id": "bitwise-mux-zero-mask",
+      "pass": true,
+      "path": "bitwise_mux_zero_mask.smt2",
+      "property": "A bitwise mux with an all-zero mask selects its false-path operand.",
+      "sha256": "8c3299bf0d72b163826b1108baf6e5e720a664d9a43044848aa18be8a1fb569f",
+      "split": "training",
+      "status": "unsat",
+      "timeout_ms": 10000
+    },
+    {
+      "bytes": 401,
+      "detail": "",
+      "elapsed_ms": 2.278,
+      "expected": "unsat",
+      "id": "relu-nonnegative",
+      "pass": true,
+      "path": "relu_nonnegative.smt2",
+      "property": "The signed 32-bit ReLU kernel never returns a negative value.",
+      "sha256": "95b404e071df227b2500f036407897c986f984f1cfc6a60de977d8615b8458f8",
+      "split": "verification",
+      "status": "unsat",
+      "timeout_ms": 10000
+    },
+    {
+      "bytes": 517,
+      "detail": "",
+      "elapsed_ms": 11.983,
+      "expected": "unsat",
+      "id": "clamp-s32-bounds",
+      "pass": true,
+      "path": "clamp_s32_bounds.smt2",
+      "property": "Signed clamp to [-5, 7] never returns outside that interval.",
+      "sha256": "6d178345b731019c085ff69b80a41ac357955cb5d3cb6923e1766e6dabd856e8",
+      "split": "verification",
+      "status": "unsat",
+      "timeout_ms": 10000
+    },
+    {
+      "bytes": 767,
+      "detail": "",
+      "elapsed_ms": 31.667,
+      "expected": "unsat",
+      "id": "uavg-exact-no-overflow",
+      "pass": true,
+      "path": "uavg_exact_no_overflow.smt2",
+      "property": "The overflow-safe unsigned 32-bit average equals the widened exact average.",
+      "sha256": "b4d9300ab454254613c9c99ba5ea258415b8612a5210329cc1d01f5eacad75cc",
+      "split": "verification",
+      "status": "unsat",
+      "timeout_ms": 10000
+    },
+    {
+      "bytes": 728,
+      "detail": "",
+      "elapsed_ms": 13.001,
+      "expected": "unsat",
+      "id": "bitwise-mux-select",
+      "pass": true,
+      "path": "bitwise_mux_select.smt2",
+      "property": "For all-zero/all-one masks, the bitwise mux selects the false/true operand.",
+      "sha256": "847d3f118985a831e9086a0fb12594418d92a86431dfbec1eb7a01f387235a24",
+      "split": "verification",
+      "status": "unsat",
+      "timeout_ms": 10000
+    }
+  ],
+  "split_filter": null,
+  "splits": {
+    "training": {
+      "passed": 2,
+      "specs": 2
+    },
+    "verification": {
+      "passed": 4,
+      "specs": 4
+    }
+  },
+  "track": "selfforge-kernel-spec-proofs",
+  "verdict": "PASS",
+  "verifier": {
+    "path": "scripts/kernel_spec_prover.py",
+    "sha256": "1a6407ed83a2deb6248b179a55587717c5c5806168ddcf3a21fbdc4712d2717d"
+  }
+}

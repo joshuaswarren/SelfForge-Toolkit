@@ -310,7 +310,8 @@ def test_provider_transport_error_retries_then_completes(tmp_path, monkeypatch):
 
     rc, out = _run_eval_with_chat(tmp_path, monkeypatch, chat)
     assert rc == 0
-    assert calls["n"] == 4  # one retried request plus the three task requests
+    # Task 1: one failed attempt plus one retry; then one request per remaining task.
+    assert calls["n"] == 1 + 1 + 2
     assert "aborted" not in json.loads(out.with_suffix(".summary.json").read_text())
 
 
@@ -343,12 +344,16 @@ def test_provider_transport_error_exhausts_retries_and_aborts(tmp_path, monkeypa
 
     def chat(endpoint, model, messages, max_tokens, api_key=""):
         calls["n"] += 1
-        raise urllib.error.URLError("connection reset by peer")
+        raise ConnectionResetError("connection reset mid-reply")
 
+    previous = tmp_path / "receipt.jsonl"
+    previous.write_text('{"task_id": "earlier-run"}\n')
     rc, out = _run_eval_with_chat(tmp_path, monkeypatch, chat)
     assert rc == 1
     assert calls["n"] == ev.PROVIDER_ATTEMPTS
-    assert not out.exists()
+    # The abort never published, so the earlier receipt survives untouched.
+    assert previous.read_text() == '{"task_id": "earlier-run"}\n'
+    assert not out.with_suffix(".summary.json").exists()
 
 
 def test_compare_scores_both_runs_on_the_same_clean_tasks(tmp_path, capsys):

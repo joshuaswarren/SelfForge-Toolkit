@@ -243,7 +243,9 @@ def _retryable_transport_error(exc: Exception) -> bool:
         return True
     if isinstance(exc, urllib.error.HTTPError):
         return exc.code == 429 or exc.code >= 500
-    return isinstance(exc, urllib.error.URLError)
+    # URLError, and raw socket/OSError failures that urlopen does not wrap
+    # (connection reset mid-reply, RemoteDisconnected during the body read).
+    return isinstance(exc, (urllib.error.URLError, OSError))
 
 
 def chat_with_usage(
@@ -573,15 +575,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         for attempt in range(PROVIDER_ATTEMPTS):
             if attempt:
                 time.sleep(attempt)
-                print("[eval] retrying the provider after a transport error",
-                      flush=True)
             try:
                 return chat_with_usage(args.endpoint, args.model, messages,
                                        max_tokens, api_key=args.api_key)
-            except (ChatReplyError, urllib.error.URLError, TimeoutError) as exc:
+            except (ChatReplyError, urllib.error.URLError, TimeoutError, OSError) as exc:
                 if isinstance(exc, ChatReplyError) or not _retryable_transport_error(exc):
                     raise ProviderAbort(str(exc)) from exc
                 last_exc = exc
+                print(f"[eval] retrying the provider after a transport error: {exc}",
+                      flush=True)
         raise ProviderAbort(
             f"provider unreachable after {PROVIDER_ATTEMPTS} attempts: {last_exc}"
         ) from last_exc

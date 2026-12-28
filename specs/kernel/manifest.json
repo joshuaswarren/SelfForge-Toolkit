@@ -1,0 +1,54 @@
+{
+  "schema": "kernel-spec-proof-manifest/1",
+  "track": "selfforge-kernel-spec-proofs",
+  "proofs": [
+    {
+      "id": "relu-zero-preserving",
+      "path": "relu_zero_preserving.smt2",
+      "expected": "unsat",
+      "split": "training",
+      "timeout_ms": 10000,
+      "property": "The signed 32-bit ReLU kernel maps zero to zero."
+    },
+    {
+      "id": "bitwise-mux-zero-mask",
+      "path": "bitwise_mux_zero_mask.smt2",
+      "expected": "unsat",
+      "split": "training",
+      "timeout_ms": 10000,
+      "property": "A bitwise mux with an all-zero mask selects its false-path operand."
+    },
+    {
+      "id": "relu-nonnegative",
+      "path": "relu_nonnegative.smt2",
+      "expected": "unsat",
+      "split": "verification",
+      "timeout_ms": 10000,
+      "property": "The signed 32-bit ReLU kernel never returns a negative value."
+    },
+    {
+      "id": "clamp-s32-bounds",
+      "path": "clamp_s32_bounds.smt2",
+      "expected": "unsat",
+      "split": "verification",
+      "timeout_ms": 10000,
+      "property": "Signed clamp to [-5, 7] never returns outside that interval."
+    },
+    {
+      "id": "uavg-exact-no-overflow",
+      "path": "uavg_exact_no_overflow.smt2",
+      "expected": "unsat",
+      "split": "verification",
+      "timeout_ms": 10000,
+      "property": "The overflow-safe unsigned 32-bit average equals the widened exact average."
+    },
+    {
+      "id": "bitwise-mux-select",
+      "path": "bitwise_mux_select.smt2",
+      "expected": "unsat",
+      "split": "verification",
+      "timeout_ms": 10000,
+      "property": "For all-zero/all-one masks, the bitwise mux selects the false/true operand."
+    }
+  ]
+}

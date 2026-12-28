@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import direct_reply as dr  # noqa: E402
 import gen81_train as gt  # noqa: E402
 import path_credit as pc  # noqa: E402
 
@@ -72,6 +73,47 @@ class StubTokenizer:
     def __call__(self, text, add_special_tokens=True, **_kw):
         ids = [ord(c) % 16 for c in text]
         return {"input_ids": ids or [1]}
+
+
+def test_render_direct_reply():
+    messages = [{"role": "user", "content": "compute"}]
+
+    class Muse:
+        def apply_chat_template(self, turns, *, tokenize, add_generation_prompt, enable_thinking):
+            assert turns == messages and add_generation_prompt
+            assert not tokenize and not enable_thinking
+            return "compute<|eot|><|start|>assistant"
+
+    assert dr.render_direct_reply(Muse(), messages) == "compute<|eot|><|start|>assistant to=user<|message|>"
+    assert dr.render_direct_reply(StubTokenizer(), messages) == "<u>compute</u><|asst|>"
+
+
+def test_direct_reply_prefix_only_prefills_a_bare_muse_header():
+    bare = "previous to=user<|message|>text<|eot|><|start|>assistant"
+    direct = bare + " to=user<|message|>"
+    assert dr.direct_reply_prefix(bare) == direct
+    for prompt in (direct, bare + " to=self<|message|>", "<|im_start|>assistant\n", "assistant"):
+        assert dr.direct_reply_prefix(prompt) == prompt
+
+
+@pytest.mark.parametrize("recipient", ["user", "self", "commentary", "function"])
+def test_muse_recipient_mask_matches_direct_generation(recipient):
+    bare = "<|start|>user<|message|>compute<|eot|><|start|>assistant"
+    header = f" to={recipient}<|message|>"
+    body = "391 to=user"
+
+    class Muse(StubTokenizer):
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False):
+            return bare if add_generation_prompt else bare + header + messages[-1]["content"]
+
+    tok = Muse()
+    row = {"messages": [{"role": "user", "content": "compute"},
+                        {"role": "assistant", "content": body}]}
+    example, = gt.encode_rows(tok, [row], seq_len=256)
+    prompt = dr.direct_reply_prefix(bare) if recipient == "user" else bare
+    answer = body if recipient == "user" else header + body
+    assert example["prompt_ids"] == tok(prompt)["input_ids"]
+    assert example["completion_ids"] == tok(answer)["input_ids"] + [tok.eos_token_id]
 
 
 def encoded(examples, device="cpu"):

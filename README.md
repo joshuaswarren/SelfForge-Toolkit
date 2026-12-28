@@ -256,6 +256,24 @@ the expected result. The gate also refuses an entry that is older than 30 days
 or has no reason. The file formats are at the top of the script. No SelfForge
 suite runs this gate yet.
 
+**RSI-2 promotion gate.** A pull request that adds or changes a skill in
+`rsi2/skills/<name>/` or a harness in `rsi2/harnesses/<name>/` must carry the
+outcomes of its live PAWL holdout: tasks that ran with it and tasks it was
+withheld from. CI recomputes the score, the smoothed success rate with it minus
+the rate without it, and fails when the score is below the threshold in
+`configs/rsi2-holdout-gate.json`. It also fails when an arm has too few
+outcomes, when they are too old, or when they are for a different version of the
+files. The job log and summary show the score of every promotion.
+
+```bash
+python3 scripts/rsi2_holdout_gate.py request --kind skill --name <name> --outcomes outcomes.jsonl
+python3 scripts/rsi2_holdout_gate.py check --base origin/main   # after committing
+```
+
+The outcomes format is at the top of the script. The request file is public, so
+use task IDs that reveal nothing. No skill or harness has been promoted through
+this gate yet.
+
 **Gen-8.1 preflight.** `scripts/gen81_preflight.py` refuses a Gen-8.1 run that
 breaks a standing rule, before anything is allocated on a GPU. It reads only the
 config and the rows file and imports no torch:

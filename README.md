@@ -465,6 +465,9 @@ licenses + provenance beside each tree):
   NVIDIA); see `docs/gguf-training.md`
 - `scripts/train_mac.sh` — mlx-lm LoRA (Apple Silicon)
 - `scripts/prepare_corpus.py` — corpus → train files + provenance
+- `scripts/distill_export.py` — verified 594B teacher-rollout traces →
+  SFT-ready JSONL in the SelfForge-12B / SelfForge-35B chat token formats
+  (G21); see `docs/distill-export.md`
 - `scripts/verify_model.py` — generation + 0/10 refusal gate
 - `scripts/eval_heldout.py` — frozen held-out + safety/format probes
 - `scripts/merge_adapter.py` — CPU adapter merge (no GPU needed); casts

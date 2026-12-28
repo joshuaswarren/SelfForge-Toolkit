@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sys
+import urllib.error
 from pathlib import Path
 
 import pytest
@@ -264,6 +265,95 @@ def test_eval_refuses_an_incomplete_audit_before_calling_the_model(tmp_path, mon
         _run_eval(tmp_path, monkeypatch, "--audit", str(audit))
     assert exc.value.code == 2
     assert not (tmp_path / "receipt.jsonl").exists()
+
+
+def _run_eval_with_chat(tmp_path, monkeypatch, chat_impl, out_name="receipt.jsonl"):
+    tasks = v5.load_tasks_apple()[:3]
+    export = tmp_path / "public_benchmark.jsonl"
+    export.write_text("".join(json.dumps(t.to_public_row()) + "\n" for t in tasks))
+    monkeypatch.setattr(ev, "chat_with_usage", chat_impl)
+    monkeypatch.setattr(ev.v5, "verify_apple_pair",
+                        lambda src, task, **kw: _fake_verify(src, task))
+    monkeypatch.setattr(ev.time, "sleep", lambda _s: None)
+    out = tmp_path / out_name
+    rc = ev.main(["--source", str(export), "--endpoint", "http://x/v1",
+                  "--model", "m", "--out", str(out)])
+    return rc, out
+
+
+def test_provider_abort_publishes_the_completed_rows(tmp_path, monkeypatch):
+    calls = {"n": 0}
+
+    def chat(endpoint, model, messages, max_tokens, api_key=""):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise ev.ChatReplyError("chat reply is not valid JSON")
+        return _chat(messages, max_tokens)
+
+    rc, out = _run_eval_with_chat(tmp_path, monkeypatch, chat)
+    assert rc == 1
+    rows = [json.loads(line) for line in out.read_text().splitlines()]
+    assert [r["task_id"] for r in rows] == [t.task_id for t in v5.load_tasks_apple()[:1]]
+    summary = json.loads(out.with_suffix(".summary.json").read_text())
+    assert summary["aborted"].startswith("stopped after 1 completed of 3 tasks")
+    assert summary["tasks"] == 1
+
+
+def test_provider_transport_error_retries_then_completes(tmp_path, monkeypatch):
+    calls = {"n": 0}
+
+    def chat(endpoint, model, messages, max_tokens, api_key=""):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise urllib.error.URLError("connection reset by peer")
+        return _chat(messages, max_tokens)
+
+    rc, out = _run_eval_with_chat(tmp_path, monkeypatch, chat)
+    assert rc == 0
+    # Task 1: one failed attempt plus one retry; then one request per remaining task.
+    assert calls["n"] == 1 + 1 + 2
+    assert "aborted" not in json.loads(out.with_suffix(".summary.json").read_text())
+
+
+def test_provider_http_429_is_retryable_and_http_404_is_not(tmp_path, monkeypatch):
+    calls = {"n": 0}
+
+    def chat(endpoint, model, messages, max_tokens, api_key=""):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise urllib.error.HTTPError("http://x/v1/chat/completions", 429,
+                                         "too many requests", None, None)
+        return _chat(messages, max_tokens)
+
+    rc, out = _run_eval_with_chat(tmp_path, monkeypatch, chat)
+    assert rc == 0
+    assert calls["n"] == 4
+    assert "aborted" not in json.loads(out.with_suffix(".summary.json").read_text())
+
+    def chat_404(endpoint, model, messages, max_tokens, api_key=""):
+        raise urllib.error.HTTPError("http://x/v1/chat/completions", 404,
+                                     "not found", None, None)
+
+    rc, out = _run_eval_with_chat(tmp_path, monkeypatch, chat_404, out_name="receipt-404.jsonl")
+    assert rc == 1
+    assert not out.exists()
+
+
+def test_provider_transport_error_exhausts_retries_and_aborts(tmp_path, monkeypatch):
+    calls = {"n": 0}
+
+    def chat(endpoint, model, messages, max_tokens, api_key=""):
+        calls["n"] += 1
+        raise ConnectionResetError("connection reset mid-reply")
+
+    previous = tmp_path / "receipt.jsonl"
+    previous.write_text('{"task_id": "earlier-run"}\n')
+    rc, out = _run_eval_with_chat(tmp_path, monkeypatch, chat)
+    assert rc == 1
+    assert calls["n"] == ev.PROVIDER_ATTEMPTS
+    # The abort never published, so the earlier receipt survives untouched.
+    assert previous.read_text() == '{"task_id": "earlier-run"}\n'
+    assert not out.with_suffix(".summary.json").exists()
 
 
 def test_compare_scores_both_runs_on_the_same_clean_tasks(tmp_path, capsys):

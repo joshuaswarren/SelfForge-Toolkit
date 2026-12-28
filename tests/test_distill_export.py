@@ -146,6 +146,25 @@ def test_export_produces_answer_only_rows_for_both_families():
     assert thirty_five["completion"].startswith(f"</think>\n\n{RESPONSE}<|im_end|>\n")
 
 
+@pytest.mark.parametrize("response", [RESPONSE, GEMMA_EMPTY_THOUGHT + RESPONSE])
+def test_gemma_export_matches_answer_only_inputs_and_labels(response):
+    import train_qlora
+    from test_answer_only_training import Gemma4Tokenizer
+
+    trace = valid_trace(response=response)
+    receipt = export_batch([trace], ["SelfForge-12B"])
+    [row] = receipt["families"]["SelfForge-12B"]["rows"]
+    messages = [*trace["messages"], {"role": "assistant", "content": response}]
+    tokenizer = Gemma4Tokenizer()
+    [training] = train_qlora.answer_only([{"messages": messages}], tokenizer, seq_len=1024)
+
+    assert row["prompt"] == tokenizer.apply_chat_template(
+        trace["messages"], tokenize=False, add_generation_prompt=True)
+    assert row["completion"] == f"{RESPONSE}<turn|>\n"
+    assert list(row["text"].encode()) == training["input_ids"]
+    assert [-100] * len(row["prompt"].encode()) + list(row["completion"].encode()) == training["labels"]
+
+
 def test_qwen_reasoning_lands_in_the_completion():
     receipt = export_batch([valid_trace(reasoning="capacity first")], ["SelfForge-35B"])
     [row] = receipt["families"]["SelfForge-35B"]["rows"]

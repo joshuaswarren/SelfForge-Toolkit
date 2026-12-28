@@ -26,8 +26,9 @@ CPU-only; no GPU, network service, or teacher checkpoint.
 * **SelfForge-12B** (`google/gemma-4-12B-it`, `gemma4_unified`): `<bos>` plus
   one `<|turn>{role}\n{content}<turn|>\n` block per message, assistant
   rendered as `model`. The generation context ends with the
-  `<|channel>thought\n<channel|>` empty-thought block, which stays **out** of
-  the supervised completion — the same splice as `train_qlora.answer_only`.
+  `<|channel>thought\n<channel|>` empty-thought block. Both `prompt` and
+  `text` retain it exactly once at the answer boundary, even if the teacher
+  already included it. It is masked, never part of `completion`.
   `system`/`tool` prompts are not renderable in this contract and count as
   per-family `unrenderable` in the receipt.
 * **SelfForge-35B** (`Qwen/Qwen4-35B-A3B`, `qwen4_moe`): Qwen3.5/4 ChatML with
@@ -37,10 +38,11 @@ CPU-only; no GPU, network service, or teacher checkpoint.
   the empty `<think>\n</think>` scaffold; `reasoning` lands in the final
   turn's think block; the completion closes it and ends at `<|im_end|>`.
 
-Each exported row carries `text` (full render), `prompt` (generation context),
-and `completion` (supervised span, `text == prompt + completion` enforced) —
-the answer-only split the QLoRA recipes train on. Model ids and `model_type`
-come from `configs/five-domain.json`, never from a local copy.
+Each row stores the training sequence as `text == prompt + completion`.
+To match `train_qlora.answer_only`, tokenize `prompt` and `completion`
+separately without extra special tokens, concatenate their token IDs and
+mask all prompt labels with `-100`. Model ids and `model_type` come from
+`configs/five-domain.json`, never from a local copy.
 
 ## Run
 
@@ -58,7 +60,7 @@ trace) lives in `data/distill_export_sample/` with its receipt and digests.
 
 ## Tests
 
-`tests/test_distill_export.py` — 20 CPU-only unit tests: both pinned token
-formats, gen8-hygiene byte-parity, Gemma empty-thought masking, corrupted and
+`tests/test_distill_export.py` — CPU-only tests cover both pinned token
+formats, gen8-hygiene byte-parity, Gemma input and label parity, corrupted and
 resealed-malformed trace filtering, payload refusals, duplicate ids, CLI exit
 codes and byte-determinism.

@@ -19,8 +19,7 @@ token format of the requested SelfForge configuration:
 
 Exported rows are answer-only SFT examples: ``prompt`` is the generation
 context the student conditions on, ``completion`` is the supervised teacher
-span, and ``text`` is the full render (``text.startswith(prompt)`` always
-holds; the exporter refuses to emit a row when it does not).
+span, and ``text`` is the training sequence (``prompt + completion``).
 
 Trace payload fields (sealed by the trace's ``trace_sha256`` receipt, because
 the canonical digest covers every key except ``trace_sha256``):
@@ -244,10 +243,9 @@ def export_row(trace: dict[str, Any], family: str, config: dict[str, str]) -> di
     except DistillExportError as exc:
         raise DistillExportError(f"trace {trace.get('trace_id')!r}: {exc}") from exc
 
-    # Gemma4 emits the empty-thought block only at generation time; when the
-    # producer already put it in the response the full render starts with the
-    # prompt as-is, otherwise it is masked out of the supervised span (same
-    # splice rule as train_qlora.answer_only).
+    # As in train_qlora.answer_only, use the shorter prefix only to locate
+    # the answer when Gemma's full render omits the generation-only block.
+    # The student always conditions on the complete generation prompt.
     prefix = prompt if text.startswith(prompt) else prompt.removesuffix(GEMMA_EMPTY_THOUGHT)
     if not text.startswith(prefix) or len(text) == len(prefix):
         raise DistillExportError(
@@ -264,8 +262,8 @@ def export_row(trace: dict[str, Any], family: str, config: dict[str, str]) -> di
         "teacher": trace.get("teacher", {}).get("model"),
         "target": target,
         "trace_sha256": trace.get("trace_sha256"),
-        "text": text,
-        "prompt": prefix,
+        "text": prompt + completion,
+        "prompt": prompt,
         "completion": completion,
     }
 

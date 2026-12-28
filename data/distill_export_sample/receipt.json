@@ -13,7 +13,7 @@
     "SelfForge-12B": {
       "out": "data/distill_export_sample/distill-sft-12b.jsonl",
       "rows": 3,
-      "sha256": "28cd11f10f0c8ce18b41dfb80261fc4c827e7645d6c8a0ba13ee9e7aaadd9a73"
+      "sha256": "0db1d79c33fb33846c44a8b460eb5dfb3b6e62f11a2b9dff24ab3ee93e3cf1ab"
     },
     "SelfForge-35B": {
       "out": "data/distill_export_sample/distill-sft-35b.jsonl",

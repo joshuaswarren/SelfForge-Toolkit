@@ -35,12 +35,15 @@ Steps (default commands; --<step>-cmd overrides any exec step):
   mlx          optional MLX 4-bit leg (--mlx / --mlx-cmd)
   eval         serve merged (vllm) -> endpoint evals (--eval-cmd rows)
   upload       hf upload of artifacts + every handoff receipt
+  promote_flagship  promote_flagship.py; refuses unless the prose-voice
+               canary (--canary-results) passes at 95% or better
 
 Usage:
     python3 gen6_pipeline.py --dryrun \
         --ttsp-gate gate.json --corpus /offload/gen6-corpus \
         --work-root /offload/gen6-run --model <gen6-base> \
-        --hf-repo org/Gen6 --llama-bin /opt/llama.cpp/build/bin
+        --hf-repo org/Gen6 --llama-bin /opt/llama.cpp/build/bin \
+        --canary-results '{work}/prose-canary.jsonl'
 """
 from __future__ import annotations
 
@@ -325,6 +328,10 @@ def build_plan(a) -> list[dict]:
             if a.mlx:
                 promo += (f" --local-mlx-dir {shlex.quote(str(ctx['run']))}/mlx-4bit "
                           f"--mlx-subdir {shlex.quote(run_name)}-MLX-4bit")
+            canary = getattr(a, "canary_results", "")
+            if canary:  # without it promote_flagship.py refuses
+                canary = canary.format(**{k: str(v) for k, v in ctx.items()})
+                promo += f" --canary-results {shlex.quote(canary)}"
             steps.append({"name": "promote_flagship", "kind": "exec",
                           "cmd": promo})
     return steps
@@ -446,6 +453,10 @@ def main(argv=None) -> int:
                     default=True,
                     help="promote winning GGUF/MLX artifacts into --flagship-repo "
                          "after eval + upload")
+    ap.add_argument("--canary-results", default="",
+                    help="prose-voice canary JSONL that gates the flagship "
+                         "promotion (an --eval-cmd can write it); {run} "
+                         "{work} fields expand")
     # step overrides
     ap.add_argument("--stage1-cmd", default="")
     ap.add_argument("--stage2-cmd", default="")
@@ -469,6 +480,10 @@ def main(argv=None) -> int:
 
     if a.upload and not (a.hf_repo or a.upload_cmd):
         ap.error("--upload needs --hf-repo or --upload-cmd")
+    if (a.upload and a.promote_flagship and (a.gguf or a.mlx)
+            and not a.canary_results):
+        ap.error("--promote-flagship needs --canary-results "
+                 "(or pass --no-promote-flagship)")
 
     # ---------------- preflight (always real checks) ----------------
     checks = run_preflight(a)

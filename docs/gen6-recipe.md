@@ -155,7 +155,8 @@ python3 scripts/gen6_recipe.py --corpus-gate gen6_corpus.jsonl
 `scripts/gen6_pipeline.py` chains the whole run behind one fail-closed
 command — Stage-0 gate wait -> corpus gate -> Stage-1 -> Stage-2 ->
 merged-weights check -> GGUF (+ optional MLX) quant -> endpoint evals ->
-HF upload — with a per-step receipt in `<work-root>/handoff/`:
+HF upload -> flagship promotion — with a per-step receipt in
+`<work-root>/handoff/`:
 
 ```sh
 python3 scripts/gen6_pipeline.py --wait-gate \
@@ -163,8 +164,15 @@ python3 scripts/gen6_pipeline.py --wait-gate \
     --corpus /mnt/offload/selfforge-gen6-stage1/corpus \
     --work-root /mnt/offload/gen6-run \
     --model <gen6-base> --hf-repo <org/Gen6> \
-    --harbor-root <task-bundles> --llama-bin <llama.cpp/build/bin>
+    --harbor-root <task-bundles> --llama-bin <llama.cpp/build/bin> \
+    --canary-results '{work}/prose-canary.jsonl'
 ```
+
+The flagship promotion runs by default and refuses unless the prose-voice
+canary passes at 95% or better. Its graded rows (`{"passed": bool | null}`, one
+per sample) must exist at `--canary-results` by then: write them from an
+`--eval-cmd`, or by hand. The canary score is in
+`handoff/promote_flagship.log`. `--no-promote-flagship` skips the promotion.
 
 Preflight refuses BEFORE anything launches (exit 44): no GPU / VRAM
 floor, work-root on the root filesystem (the CT-bloat rule — bulk goes

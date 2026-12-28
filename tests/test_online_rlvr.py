@@ -1,6 +1,7 @@
 """Behavior and numerical parity of online exact-answer RLVR."""
 
 import copy
+import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,9 +12,11 @@ from torch import nn
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import online_rlvr as rl  # noqa: E402
+import train_qlora
 
 
 class Tokenizer:
+    pad_token = "<pad>"
     eos_token_id = 0
     pad_token_id = 0
 
@@ -63,6 +66,81 @@ class Policy(nn.Module):
 
 def _turn(ids, n):
     return rl.Turn(torch.tensor([ids]), n)
+
+
+def test_screened_sampler_logs_320_rollouts_without_training_traces(tmp_path, monkeypatch, capsys):
+    train = tmp_path / "train.jsonl"
+    leaked = "the exact sequence of words seen in the prior training corpus must stay out"
+    train.write_text(json.dumps({"id": "seen", "text": leaked}))
+    prompts = {"Give the exact answer to six times seven as a number without an explanation.",
+               "What number is the answer to the ultimate question of life, the universe and everything?"}
+    rows = [{"id": "seen", "prompt": "already trained", "response": "42"},
+            {"prompt": "text copy", "response": leaked.upper()},
+            {"prompt": "too short", "response": "42"},
+            *({"prompt": prompt, "response": "42"} for prompt in sorted(prompts))]
+    corpus = tmp_path / "pairs.jsonl"
+    corpus.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    out = tmp_path / "run"
+    monkeypatch.setattr(sys, "argv", ["train_qlora.py", "--online-rlvr", "--model", "local",
+                                      "--corpus", str(corpus), "--rlvr-train", str(train), "--out", str(out),
+                                      "--rlvr-steps", "80", "--rlvr-group-size", "4", "--rlvr-turns", "1"])
+    tok, model = Tokenizer(), Policy([[4, 0]] * 320)
+    monkeypatch.setattr(model, "config", SimpleNamespace(), raising=False)
+    for method in ("print_trainable_parameters", "gradient_checkpointing_enable", "enable_input_require_grads"):
+        monkeypatch.setattr(model, method, lambda: None, raising=False)
+    monkeypatch.setattr(train_qlora, "load_nf4", lambda _: model)
+    monkeypatch.setattr(train_qlora, "peft_targets", lambda *_: "unused")
+    monkeypatch.setattr(train_qlora, "_save_outputs", lambda *_: 0)
+    monkeypatch.setitem(sys.modules, "peft", SimpleNamespace(
+        LoraConfig=lambda **kw: kw, get_peft_model=lambda model, _: model))
+    monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(
+        AutoTokenizer=SimpleNamespace(from_pretrained=lambda _: tok), GenerationConfig=SimpleNamespace))
+
+    assert train_qlora.main() == 0
+    assert len(model.generated) == len(tok.prompts) == 320
+    assert {messages[0]["content"] for messages in tok.prompts} == prompts
+    report = json.loads((out / "rlvr_receipt.json").read_text())
+    audit = report["trace_audit"]
+    assert audit["read"] == 5 and audit["eligible"] == 2 and audit["overlapping"] == 2
+    assert audit["unscreened"] == 2  # also includes the id-only match
+    assert audit["rollouts"] == 320 and audit["contamination_violations"] == 0
+    assert all(all(group["verified"]) for group in report["groups"])
+    assert json.dumps(audit) in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("change, message", [
+    ({"id": "seen"}, "rollout group 1: contamination_violations=1"),
+    ({"prompt": "too short"}, "rollout group 1: contamination_violations=1"),
+    ({"prompt": "too short", "id": "seen"}, "rollout group 1: contamination_violations=1"),
+    ({"prompt": None}, "rollout:1: inference trace has no prompt"),
+])
+def test_bad_draw_after_screening_stops_before_generation(tmp_path, change, message):
+    corpus = tmp_path / "pairs.jsonl"
+    train = tmp_path / "train.jsonl"
+    pair = {"prompt": " ".join(map(str, range(20))), "response": "42"}
+    corpus.write_text(json.dumps(pair))
+    train.write_text(json.dumps({"id": "seen", "text": " ".join(map(str, range(30, 50)))}))
+    pool = rl.TracePool(str(corpus), [str(train)])
+    # Simulate a bad row reaching the sampling boundary despite preflight.
+    pool.rows[0] = {**pair, **change}
+    model = Policy()
+    with pytest.raises(ValueError, match=message):
+        rl.train_online(model, Tokenizer(), pool, rl.OnlineRLVRConfig(steps=1))
+    assert not model.generated and model.training
+
+
+@pytest.mark.parametrize("extra, message", [({"id": "seen"}, "no clean"), ({"response": " "}, "nonempty")])
+def test_no_screened_tasks_refuses_before_model_load(tmp_path, monkeypatch, capsys, extra, message):
+    corpus = tmp_path / "pairs.jsonl"
+    train = tmp_path / "train.jsonl"
+    corpus.write_text(json.dumps({"prompt": " ".join(map(str, range(20))), "response": "42", **extra}))
+    train.write_text(json.dumps({"id": "seen", "text": " ".join(map(str, range(30, 50)))}))
+    monkeypatch.setattr(sys, "argv", ["train_qlora.py", "--online-rlvr", "--model", "local",
+                                      "--corpus", str(corpus), "--rlvr-train", str(train), "--out", str(tmp_path / "run")])
+    with pytest.raises(SystemExit) as exc:
+        train_qlora.main()
+    assert exc.value.code == 2 and message in capsys.readouterr().err
+    assert not (tmp_path / "run").exists()
 
 
 def test_live_multiturn_retries_verify_exact_answer_and_use_latest_policy():

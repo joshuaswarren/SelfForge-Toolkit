@@ -14,6 +14,11 @@ from dataclasses import dataclass
 import torch
 from torch.nn import functional as F
 
+if __package__:
+    from . import clean_trace_loader as traces
+else:
+    import clean_trace_loader as traces
+
 RETRY_FEEDBACK = "Incorrect. Try again."
 
 
@@ -51,6 +56,31 @@ def parse_tasks(rows) -> list[Task]:
     if not tasks:
         raise ValueError("RLVR corpus contains no tasks")
     return tasks
+
+
+class TracePool:
+    """Only screened inference pairs can become rollout tasks; responses stay verifier-side."""
+
+    def __init__(self, corpus: str, train_paths: list[str]):
+        self.train = traces.train_hashes(train_paths)
+        self.rows = []
+        report = traces.screen({"inference": [corpus]}, self.train, clean=self.rows)
+        if not self.rows:
+            raise traces.Refused("no clean, screened traces available for rollouts")
+        if any(not row["prompt"].strip() or not row["response"].strip() for row in self.rows):
+            raise traces.Refused("rollouts require nonempty prompts and responses")
+        source = report["kinds"]["inference"]
+        self.audit = {"read": report["read"], "eligible": len(self.rows), "overlapping": report["overlapping"],
+                      "unscreened": source["unscreened"], "files": source["files"], "train": report["train"]}
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+    def draw(self, index: int) -> tuple[Task, bool]:
+        """Recheck the actual draw, including its id and metadata, before any sibling sees it."""
+        row = self.rows[index]
+        checked = traces.check([(index + 1, row)], "rollout", "inference", self.train)
+        return Task(row["prompt"], row["response"].strip()), bool(checked.overlaps or checked.unscreened)
 
 
 @dataclass(frozen=True)
@@ -196,7 +226,8 @@ def _sampling_config(model, tokenizer):
                             bos_token_id=current.bos_token_id)
 
 
-def train_online(model, tokenizer, tasks: list[Task], config: OnlineRLVRConfig) -> dict:
+def train_online(model, tokenizer, tasks: list[Task] | TracePool, config: OnlineRLVRConfig) -> dict:
+    violations = 0
     optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=config.lr, weight_decay=0)
     sampler = random.Random(config.seed)
     torch.manual_seed(config.seed)
@@ -220,7 +251,14 @@ def train_online(model, tokenizer, tasks: list[Task], config: OnlineRLVRConfig) 
             base.generation_config = policy
         for step in range(config.steps):
             task_index = sampler.randrange(len(tasks))
-            episodes = [rollout(model, tokenizer, tasks[task_index], config, policy, device)
+            if isinstance(tasks, TracePool):
+                task, rejected = tasks.draw(task_index)
+                violations += rejected
+                if violations:
+                    raise traces.Refused(f"rollout group {step + 1}: contamination_violations={violations}")
+            else:
+                task = tasks[task_index]
+            episodes = [rollout(model, tokenizer, task, config, policy, device)
                         for _ in range(config.group_size)]
             loss = update_group(model, optimizer, episodes, logits_to_keep=short_logits, replay_config=config)
             history.append({"step": step + 1, "task_index": task_index, "loss": loss,
@@ -232,5 +270,9 @@ def train_online(model, tokenizer, tasks: list[Task], config: OnlineRLVRConfig) 
         if overrides_base:
             base.generation_config = base_config
         model.train(was_training)
-    return {"schema": "online-rlvr/1", "optimizer_steps": sum(h["loss"] is not None for h in history),
-            "groups": history}
+    report = {"schema": "online-rlvr/1", "optimizer_steps": sum(h["loss"] is not None for h in history),
+              "groups": history}
+    if isinstance(tasks, TracePool):
+        report["trace_audit"] = {**tasks.audit, "rollouts": sum(len(h["verified"]) for h in history),
+                                 "contamination_violations": violations}
+    return report

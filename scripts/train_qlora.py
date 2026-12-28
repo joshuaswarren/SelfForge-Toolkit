@@ -190,6 +190,8 @@ def main() -> int:
                     help="auto scopes hybrid models to full attention; all selects the legacy policy")
     ap.add_argument("--online-rlvr", action="store_true",
                     help="train on live, verified retries; corpus rows need prompt and answer")
+    ap.add_argument("--rlvr-train", nargs="+", metavar="PATH",
+                    help="screen --corpus inference pairs (prompt/response) against these training shards before sampling")
     ap.add_argument("--rlvr-steps", type=int, default=32, help="number of fresh rollout groups")
     ap.add_argument("--rlvr-group-size", type=int, default=4, help="episodes per prompt and update")
     ap.add_argument("--rlvr-turns", type=int, default=3, help="maximum assistant turns per episode")
@@ -221,6 +223,8 @@ def main() -> int:
     add_delight_args(ap)
     add_opd_args(ap)
     args = ap.parse_args()
+    if args.rlvr_train and not args.online_rlvr:
+        ap.error("--rlvr-train requires --online-rlvr")
     if not args.five_domain and (args.champion_adapter is not None or args.post_merge is not None):
         ap.error("post-merge evaluation requires --five-domain")
     recipe = rows = None
@@ -244,13 +248,14 @@ def main() -> int:
     if args.online_rlvr:
         if args.answer_only or args.opd or args.delight_gate:
             ap.error("--online-rlvr is a separate training objective from SFT, OPD and DELIGHT")
-        from online_rlvr import OnlineRLVRConfig, parse_tasks, train_online
+        from online_rlvr import OnlineRLVRConfig, TracePool, parse_tasks, train_online
         try:
             online_cfg = OnlineRLVRConfig(
                 steps=args.rlvr_steps, group_size=args.rlvr_group_size, max_turns=args.rlvr_turns,
                 max_new_tokens=args.rlvr_turn_tokens, max_seq_len=args.seq_len, lr=args.lr, seed=args.seed,
             )
-            tasks = parse_tasks(load_rows(Path(args.corpus)))
+            tasks = (TracePool(args.corpus, args.rlvr_train) if args.rlvr_train
+                     else parse_tasks(load_rows(Path(args.corpus))))
         except (OSError, ValueError) as error:
             ap.error(str(error))
 
@@ -301,6 +306,8 @@ def main() -> int:
 
     if args.online_rlvr:
         report = train_online(model, tok, tasks, online_cfg)
+        if "trace_audit" in report:
+            log(json.dumps(report["trace_audit"]))
         (out / "rlvr_receipt.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
         return _save_outputs(args, out, model, tok)
 

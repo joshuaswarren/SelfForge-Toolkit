@@ -69,6 +69,22 @@ def run(tmp_path: Path, kinds: dict, train_rows: list, capsys) -> tuple[int, dic
     return code, json.loads(capsys.readouterr().out)
 
 
+def test_screen_retains_only_checked_rows_without_weakening_the_audit(tmp_path):
+    train = loader.train_hashes([str(jsonl(tmp_path / "train.jsonl", [{"text": words(9)}]))])
+    win = kernel(optimized_code=words(5))
+    inputs = {
+        "kernel": [str(jsonl(tmp_path / "wins.jsonl", [win, apple_kernel()]))],
+        "inference": [str(jsonl(tmp_path / "pairs.jsonl", [inference(response=words(9)), inference()]))],
+        "rsi": [str(jsonl(tmp_path / "attempts.jsonl", [rsi()]))],
+        "remnic": [str(remnic(tmp_path / "memory", {"facts/a.md": words(4)}))],
+    }
+    clean = []
+    receipt = loader.screen(inputs, train, clean=clean)
+    assert not receipt["ok"] and receipt["read"] == 6 and receipt["overlapping"] == 1
+    assert receipt["kinds"]["kernel"]["unscreened"] == 1
+    assert clean == [win, inference(), rsi(), {"id": "facts/a.md", "text": words(4)}]
+
+
 def test_every_kind_loads_clean_against_the_training_set(tmp_path, capsys):
     train_rows = [{"messages": [{"role": "user", "content": words(5)}, {"role": "assistant", "content": words(6)}]},
                   {"prompt": words(7), "response": words(8), "task_id": "train-task"}]

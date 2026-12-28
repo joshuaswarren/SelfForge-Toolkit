@@ -1,0 +1,40 @@
+{
+  "count": 10,
+  "mode": "screen-only",
+  "model": "accounts/fireworks/models/inkling-2-small",
+  "ok": true,
+  "schema": "selfforge-fireworks-rollout-smoke/1",
+  "seed": 210121,
+  "tasks": {
+    "eligible_screened": 893,
+    "files": {
+      "data/lxe_inference_techniques_pairs.jsonl": "f825beb45f84d2ec6615d937aa4cbca76bd78a0e13a25a2f95621eba79aead08"
+    },
+    "overlapping": 1,
+    "picked_ids": [
+      "moe/pad-aware-moe-reduce-under-ep",
+      "kv-cache/fp8-e4m3-kv-cache",
+      "speculative/constant-b-adaptive-two-branch-tree-recurrent-replay",
+      "attention-kernels/device-dependent-attention-tile-shapes",
+      "methodology/exhaustive-search-minimal-decoder",
+      "serving-system/lazy-prompt-decode",
+      "gemm-gemv/per-format-kernel-specialization",
+      "speculative/wide-m32-cuda-graphed-suffix-burst-edit-ze",
+      "methodology/cross-publisher-eval-scale-normalization",
+      "serving-system/record-stream-host-lead-oom-thrashing"
+    ],
+    "read": 894,
+    "unscreened": 0,
+    "usable": 893
+  },
+  "tokenizer": "byte",
+  "train": {
+    "distinct_texts": 28,
+    "files": {
+      "data/kernelbench_cuda_corpus.jsonl": "f095de7ff3d1f4966c32719b4f655198fc4599ba5d4f75b61d4bdf5945452643"
+    },
+    "hashes": 126058,
+    "rows": 28,
+    "sha256": "230d5ac9e496c529e38765ffe203d54c9c400fa19b897c3d39fe2e59f2a906f3"
+  }
+}

@@ -621,6 +621,11 @@ licenses + provenance beside each tree):
   a trace that shares an id, a rare 13-word window, or half of its windows with the training set.
   RSI rows and Remnic exports clear `scripts/trace_verifier.py` first, so a mutated trace refuses
   the load before the contamination check ever runs
+- `scripts/fireworks_rollout_smoke.py`: end-to-end free-tier rollout smoke (G21): screens candidate
+  pairs with the zero-contamination loader, then samples 10 rollouts from Inkling 2 Small (the 594B
+  free-tier MoE) on Fireworks — one request per rollout from the active free run's own checkpoint,
+  every request bracketed by a READY + `trainingTier=free` control-plane re-read, every reply
+  rechecked against the same training snapshot. `--screen-only` runs the loader leg offline
 - `scripts/export_gguf.sh` — merged → Q4_K_M GGUF (gates included)
 - `tests/` — pytest suite covering DPG, GSQ-RCO quantization, whole-program
   speedup-coverage grading, ArtRL + RSI-Audit, DPG A/B eval, and GGUF

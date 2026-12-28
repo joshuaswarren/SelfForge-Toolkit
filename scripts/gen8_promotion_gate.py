@@ -141,7 +141,7 @@ def _coverage(expected: Sequence[str], items: Sequence[tuple[str, bool]]) -> dic
             "duplicates": dupes}
 
 
-def load_leg(leg: str, path: str | Path) -> dict[str, Any]:
+def load_leg(leg: str, path: str | Path, *, paired_rows: bool = False) -> dict[str, Any]:
     """Normalize one leg receipt into ``{items, aggregate, meta, coverage}``.
 
     ``items`` are (id, pass) pairs when the receipt carries per-item outcomes;
@@ -150,6 +150,14 @@ def load_leg(leg: str, path: str | Path) -> dict[str, Any]:
     if leg not in LEGS:
         raise ValueError(f"unknown leg {leg!r}; known: {', '.join(LEGS)}")
     data = _load_any(path)
+    if paired_rows:
+        if not isinstance(data, list) or len(data) != LEG_SIZES[leg]:
+            raise ValueError(f"{path}: need {LEG_SIZES[leg]} paired outcomes for {leg}")
+        for row in data:
+            if (not isinstance(row, dict) or set(row) != {"task_id", "solved"}
+                    or not isinstance(row["task_id"], str) or not row["task_id"].strip()
+                    or not isinstance(row["solved"], bool)):
+                raise ValueError(f"{path}: expected task_id and boolean solved only")
     if leg == LEG_V5H:
         import optbench_v5h as v5h
         expected = [t.task_id for t in v5h.load_tasks_v5h()]

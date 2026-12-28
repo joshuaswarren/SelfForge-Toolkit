@@ -43,6 +43,7 @@ import os
 import re
 import sys
 import time
+import urllib.error
 import urllib.request
 from collections.abc import Iterable, Mapping, Sequence
 from itertools import combinations
@@ -225,6 +226,24 @@ def load_public_tasks(source: str | Path) -> list[v5.TaskApple]:
 
 class ChatReplyError(ValueError):
     """The provider did not return a usable completion envelope."""
+
+
+class ProviderAbort(RuntimeError):
+    """The provider stopped returning usable replies; the run cannot continue."""
+
+
+# First try plus two retries for transient endpoint transport failures
+# (timeouts, refused connections, HTTP 429/5xx); a deterministic failure
+# (malformed reply, HTTP 4xx) aborts on the first attempt instead.
+PROVIDER_ATTEMPTS = 3
+
+
+def _retryable_transport_error(exc: Exception) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code == 429 or exc.code >= 500
+    return isinstance(exc, urllib.error.URLError)
 
 
 def chat_with_usage(
@@ -543,12 +562,29 @@ def main(argv: Sequence[str] | None = None) -> int:
             ap.error(str(e))
 
     def chat_fn(messages, max_tokens):
-        try:
-            return chat_with_usage(args.endpoint, args.model, messages,
-                                   max_tokens, api_key=args.api_key)
-        except ChatReplyError as exc:
-            # A malformed provider reply is not a failed solve and must not be scored.
-            ap.error(str(exc))
+        """Retry transient transport failures; an unusable reply aborts the run.
+
+        A malformed provider reply is not a failed solve and must not be
+        scored, so it raises ProviderAbort: the caller stops the run and
+        publishes the rows completed so far instead of destroying the staged
+        receipt inside the atomic publication context.
+        """
+        last_exc: Exception | None = None
+        for attempt in range(PROVIDER_ATTEMPTS):
+            if attempt:
+                time.sleep(attempt)
+                print("[eval] retrying the provider after a transport error",
+                      flush=True)
+            try:
+                return chat_with_usage(args.endpoint, args.model, messages,
+                                       max_tokens, api_key=args.api_key)
+            except (ChatReplyError, urllib.error.URLError, TimeoutError) as exc:
+                if isinstance(exc, ChatReplyError) or not _retryable_transport_error(exc):
+                    raise ProviderAbort(str(exc)) from exc
+                last_exc = exc
+        raise ProviderAbort(
+            f"provider unreachable after {PROVIDER_ATTEMPTS} attempts: {last_exc}"
+        ) from last_exc
 
     def verify_fn(src, task):
         return v5.verify_apple_pair(
@@ -567,42 +603,61 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     rows: list[dict[str, Any]] = []
     outputs = [args.out, args.trace_out, summary_path] if args.trace_out else [args.out, summary_path]
-    with atomic_texts(*outputs) as streams:
-        out, summary_out = streams[0], streams[-1]
-        trace_fh = streams[1] if args.trace_out else None
-        for i, task in enumerate(tasks):
-            row = run_task_eval(
-                task, chat_fn, verify_fn,
-                turns=args.turns, max_tokens=base,
-                completion_cap=cap,
-                include_trace=bool(trace_fh))
-            rows.append({k: v for k, v in row.items() if k != "trace"})
-            out.write(json.dumps(rows[-1]) + "\n")
-            if trace_fh:
-                trace_fh.write(json.dumps(row) + "\n")
-            solved = sum(1 for r in rows if r["solved"])
-            print(f"[{i + 1}/{len(tasks)}] {task.task_id} "
-                  f"{row['verdict']} solved={solved} "
-                  f"tok={row['total_tokens']} "
-                  f"wall_s={row['wall_s']}", flush=True)
+    abort_reason: str | None = None
+    try:
+        with atomic_texts(*outputs) as streams:
+            out, summary_out = streams[0], streams[-1]
+            trace_fh = streams[1] if args.trace_out else None
+            for i, task in enumerate(tasks):
+                try:
+                    row = run_task_eval(
+                        task, chat_fn, verify_fn,
+                        turns=args.turns, max_tokens=base,
+                        completion_cap=cap,
+                        include_trace=bool(trace_fh))
+                except ProviderAbort as exc:
+                    abort_reason = (f"stopped after {len(rows)} completed "
+                                    f"of {len(tasks)} tasks: {exc}")
+                    break
+                rows.append({k: v for k, v in row.items() if k != "trace"})
+                out.write(json.dumps(rows[-1]) + "\n")
+                if trace_fh:
+                    trace_fh.write(json.dumps(row) + "\n")
+                solved = sum(1 for r in rows if r["solved"])
+                print(f"[{i + 1}/{len(tasks)}] {task.task_id} "
+                      f"{row['verdict']} solved={solved} "
+                      f"tok={row['total_tokens']} "
+                      f"wall_s={row['wall_s']}", flush=True)
 
-        summary = v5.summarize_apple_run(rows)
-        summary.update({
-            "eval_schema": SCHEMA,
-            "dataset": DATASET_ID,
-            "license": LICENSE_ID,
-            "endpoint": args.endpoint,
-            "model": args.model,
-            "device": args.device,
-            "turns": args.turns,
-            "max_tokens": budget,
-            "completion_cap": cap,
-            "timing_iters": args.timing_iters,
-            "diagnostics": diag.diagnose(rows, audit),
-        })
-        summary_out.write(json.dumps(summary, indent=2) + "\n")
+            if abort_reason and not rows:
+                # Nothing completed: an empty receipt would clobber the
+                # previous one, so discard the staged files by raising.
+                raise ProviderAbort(f"provider failed before any task completed: {abort_reason}")
+            summary = v5.summarize_apple_run(rows)
+            summary.update({
+                "eval_schema": SCHEMA,
+                "dataset": DATASET_ID,
+                "license": LICENSE_ID,
+                "endpoint": args.endpoint,
+                "model": args.model,
+                "device": args.device,
+                "turns": args.turns,
+                "max_tokens": budget,
+                "completion_cap": cap,
+                "timing_iters": args.timing_iters,
+                "diagnostics": diag.diagnose(rows, audit),
+            })
+            if abort_reason:
+                summary["aborted"] = abort_reason
+            summary_out.write(json.dumps(summary, indent=2) + "\n")
+    except ProviderAbort as exc:
+        print(f"[eval] ABORTED: {exc}", flush=True)
+        return 1
+    if abort_reason:
+        print(f"[eval] ABORTED: {abort_reason}; published the completed rows",
+              flush=True)
     print(json.dumps(summary, indent=2))
-    return 0
+    return 1 if abort_reason else 0
 
 
 if __name__ == "__main__":

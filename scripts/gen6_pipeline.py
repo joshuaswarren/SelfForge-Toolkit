@@ -35,7 +35,7 @@ Steps (default commands; --<step>-cmd overrides any exec step):
   mlx          optional MLX 4-bit leg (--mlx / --mlx-cmd)
   eval         serve merged (vllm) -> endpoint evals (--eval-cmd rows)
   upload       hf upload of artifacts + every handoff receipt
-  promote_flagship  promote_flagship.py
+  promote_flagship  promote winning GGUF/MLX artifacts after upload
 
 Usage:
     python3 gen6_pipeline.py --dryrun \

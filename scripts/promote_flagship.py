@@ -10,7 +10,7 @@ Uses Hugging Face Hub server-side ``CommitOperationCopy`` when promoting from
 staging repos (zero local disk/bandwidth) and ``CommitOperationAdd`` when
 uploading local files.
 
-Exit status: 0 promoted (or dry run planned); 2 refused overwrite.
+Exit status: 0 promoted (or dry run planned); 2 refused overwrite or invalid arguments.
 """
 from __future__ import annotations
 

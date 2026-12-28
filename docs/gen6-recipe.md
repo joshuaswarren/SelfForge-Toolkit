@@ -167,7 +167,8 @@ python3 scripts/gen6_pipeline.py --wait-gate \
     --harbor-root <task-bundles> --llama-bin <llama.cpp/build/bin>
 ```
 
-Flagship promotion runs by default. Use `--no-promote-flagship` to skip it.
+Flagship promotion runs by default after upload. Use `--no-promote-flagship`
+to skip it.
 
 Preflight refuses BEFORE anything launches (exit 44): no GPU / VRAM
 floor, work-root on the root filesystem (the CT-bloat rule — bulk goes

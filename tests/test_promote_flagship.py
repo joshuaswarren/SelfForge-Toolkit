@@ -65,6 +65,9 @@ def test_dryrun_prints_flagship_plan(capsys, tmp_path):
     assert "SelfForge-35B-Gen7-Q4_K_M.gguf" in out
 
 
+PROMOTE = ["--from-repo", "o/staging=new.gguf"]
+
+
 @pytest.fixture
 def commits(monkeypatch):
     """Stand in for huggingface_hub; collects every commit a promotion makes."""
@@ -89,12 +92,15 @@ def commits(monkeypatch):
     return made
 
 
-def test_promotion_copies_new_artifact(commits):
-    assert pf.main(["--from-repo", "o/staging=new.gguf"]) == 0
+def test_promotes_new_artifact(commits):
+    assert pf.main(PROMOTE) == 0
     assert len(commits) == 1
     assert commits[0]["operations"][0]["path_in_repo"] == "new.gguf"
 
 
-def test_promotion_refuses_existing_artifact(commits):
-    assert pf.main(["--from-repo", "o/staging=old.gguf"]) == 2
+def test_existing_artifact_still_requires_explicit_overwrite(commits):
+    args = ["--from-repo", "o/staging=old.gguf"]
+    assert pf.main(args) == 2
     assert commits == []
+    assert pf.main([*args, "--allow-overwrite"]) == 0
+    assert len(commits) == 1

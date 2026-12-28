@@ -8,9 +8,13 @@ the shape its kind promises:
   --kernel      verified kernel traces, JSONL: schema selfforge-rsi3-verified-trace/* with
                 ``verified`` true, or selfforge-apple-rsi3-trace/* with ``verdict`` pass
   --inference   inference pairs, JSONL: ``prompt`` and ``response`` (lxe-inference-technique-pair/1)
-  --rsi         RSI-3 attempts, JSONL: ``prompt`` and ``source``
+  --rsi         RSI-3 attempts, JSONL: every row must clear the local trace verifier
+                (``trace_verifier.rsi_findings``): non-empty ``prompt``/``source``, a verdict the
+                loop writes, and a pass that finished with ``finish_reason: stop`` — a mutated row
+                refuses the load
   --remnic      a Remnic ``export --format json`` directory (manifest.json + bundle.json); every
                 record must match the SHA-256 and size its manifest lists, or the export is refused
+                (verified through ``trace_verifier.verify_remnic_export``)
 
 The check. The training set (``--train``, JSONL files or directories, read recursively) and every
 trace are hashed the same way. Each text of a row is normalized (Unicode NFKC, lowercase,
@@ -65,7 +69,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import gen8_dataset_hygiene as hygiene  # noqa: E402
 import prepare_corpus as pc  # noqa: E402
-from selfforge import upgrade_pack as up  # noqa: E402
+import trace_verifier as tv  # noqa: E402
 
 SCHEMA = "selfforge-clean-trace-loader/1"
 KERNEL_SCHEMAS = ("selfforge-rsi3-verified-trace/", "selfforge-apple-rsi3-trace/")
@@ -78,7 +82,7 @@ HELP = {
     "remnic": "a Remnic `export --format json` directory: manifest.json and bundle.json",
 }
 KINDS = tuple(HELP)
-REQUIRED = {"inference": ("prompt", "response"), "rsi": ("prompt", "source")}
+REQUIRED = {"inference": ("prompt", "response")}
 
 
 class Refused(ValueError):
@@ -148,13 +152,15 @@ def jsonl_rows(data: bytes, where: str) -> Iterator[tuple[int, Mapping[str, Any]
 
 
 def remnic_rows(root: Path, bundle: bytes) -> Iterator[tuple[int, dict[str, str]]]:
-    """(record, {id: path, text: content}) of a Remnic json export, once upgrade_pack has checked every
-    record against the manifest."""
+    """(record, {id: path, text: content}) of a Remnic json export, once the local verifier has checked
+    every record against the manifest's SHA-256 and size."""
     try:
-        up._parse_remnic((root / "manifest.json").read_bytes(), bundle, f"{root}/")
-    except up.PackError as error:
+        records, findings = tv.verify_remnic_export(root, bundle=bundle)
+    except tv.Refused as error:
         raise Refused(str(error)) from None
-    for i, record in enumerate(json.loads(bundle)["records"], 1):
+    if findings:
+        raise Refused(f"{root}/: {findings[0]['code']}: {findings[0]['detail']}")
+    for i, record in enumerate(records, 1):
         yield i, {"id": record["path"], "text": record["content"]}
 
 
@@ -180,13 +186,17 @@ def _files(paths: Sequence[str], *, remnic: bool = False) -> list[Path]:
     return out
 
 
-def kind_problem(kind: str, row: Mapping[str, Any]) -> str | None:
+def kind_problem(kind: str, row: Mapping[str, Any], where: str = "") -> str | None:
     """Why a row does not have the shape its kind promises, or None. Remnic rows are shaped by their manifest."""
     if kind == "kernel":
         schema = row.get("schema")
         if not isinstance(schema, str) or not schema.startswith(KERNEL_SCHEMAS):
             return "kernel trace is not a verified trace schema"
         return None if row.get("verified") is True or row.get("verdict") == "pass" else "kernel trace is not verified"
+    if kind == "rsi":
+        findings = tv.rsi_findings(row, where)
+        return f"rsi trace fails the local verifier: {findings[0]['code']}: {findings[0]['detail']}" \
+            if findings else None
     missing = [key for key in REQUIRED.get(kind, ()) if not isinstance(row.get(key), str)]
     return f"{kind} trace has no {missing[0]}" if missing else None
 
@@ -206,7 +216,7 @@ def check(rows: Iterable[tuple[int, Mapping[str, Any]]], where: str, kind: str, 
     """One input against the training set. A row without its kind's shape refuses the input."""
     read, unscreened, overlaps, boilerplate = 0, 0, [], 0
     for line, row in rows:
-        problem = kind_problem(kind, row)
+        problem = kind_problem(kind, row, f"{where}:{line}")
         if problem:
             raise Refused(f"{where}:{line}: {problem}")
         read += 1

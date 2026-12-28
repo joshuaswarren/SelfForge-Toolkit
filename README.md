@@ -610,8 +610,15 @@ licenses + provenance beside each tree):
   see `docs/repo-curriculum.md`
 - `scripts/general_replay_log.py`: picks general prompts from OASST2 and records
   the base model's own answers, as input for the replay curator
+- `scripts/trace_verifier.py`: local integrity verifier for RSI and Remnic traces: an RSI-3 row
+  verifies only with non-empty `prompt`/`source`, a verdict the loop writes, and a `pass` that
+  finished with `finish_reason: stop`; a Remnic `export --format json` verifies only when every
+  record matches the SHA-256 and size its manifest lists, with no wiped or empty record. Exit 0
+  verifies, 1 a mutated trace, 2 refused input
 - `scripts/clean_trace_loader.py`: zero-contamination trace loader (Inkling 2 Small): loads verified kernel, inference, RSI and Remnic traces and fails
-  a trace that shares an id, a rare 13-word window, or half of its windows with the training set
+  a trace that shares an id, a rare 13-word window, or half of its windows with the training set.
+  RSI rows and Remnic exports clear `scripts/trace_verifier.py` first, so a mutated trace refuses
+  the load before the contamination check ever runs
 - `scripts/export_gguf.sh` — merged → Q4_K_M GGUF (gates included)
 - `tests/` — pytest suite covering DPG, GSQ-RCO quantization, whole-program
   speedup-coverage grading, ArtRL + RSI-Audit, DPG A/B eval, and GGUF

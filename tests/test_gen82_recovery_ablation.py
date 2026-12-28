@@ -90,16 +90,34 @@ def test_repair_cannot_be_reattributed_to_another_prompt():
         runner.training_batches([first, replace(repair, steps=(wrong, guided))])
 
 
-def test_heldout_content_in_generated_actions_refused():
+@pytest.mark.parametrize("leak", ["first", "feedback", "repair"])
+def test_heldout_content_never_reaches_verifier_or_retry(leak):
+    def sample(messages):
+        if len(messages) > 1:
+            assert leak == "repair", "contaminated context reached the sampler"
+        return "apl-hld-001" if leak == "first" or len(messages) > 1 else "broken"
+
+    def verify(task, action):
+        assert action == "broken", "contaminated action reached the verifier"
+        return {"verdict": "fail", "reason": "apl-hld-001" if leak == "feedback" else "wrong"}
+
     with pytest.raises(ValueError, match="held-out"):
-        runner.collect(
-            {"public": "solve"},
-            lambda _: "apl-hld-001",
-            lambda *_: {"verdict": "pass"},
-            holdout=HOLDOUT,
-            count=1,
-            seed=0,
+        runner.collect({"public": "solve"}, sample, verify, holdout=HOLDOUT, count=1, seed=0)
+
+
+def test_task_order_is_seeded_by_pass_not_by_repair_outcomes():
+    prompts = {f"public-{i}": f"solve {i}" for i in range(7)}
+
+    def order(verdict, count):
+        traces = runner.collect(
+            prompts, lambda _: "draw", lambda *_: {"verdict": verdict},
+            holdout=HOLDOUT, count=count, seed=7,
         )
+        return [t.task_id for t in traces]
+
+    tasks = order("fail", 14)
+    assert set(tasks[:7]) == set(tasks[7:]) == set(prompts)
+    assert order("pass", 10) == tasks[:10]
 
 
 def test_preflight_all_cells_before_training():

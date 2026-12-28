@@ -73,6 +73,11 @@ def collect(
         steps = []
         for attempt in range(2):
             action = sample(messages)
+            # Screen each draw before the verifier can execute it, not just
+            # the final trace after a failure has already prompted a retry.
+            row = {"task_id": task, "messages": messages, "completion": action}
+            if hygiene.contamination_hits(row, benches):
+                raise ValueError(f"{task}: held-out content in sampled trace")
             verdict = verify(task, action)
             if not isinstance(verdict, Mapping) or verdict.get("verdict") not in ("pass", "fail"):
                 raise ValueError(f"{task}: missing pass/fail verification")
@@ -91,9 +96,8 @@ def collect(
                 {"role": "assistant", "content": action},
                 {"role": "user", "content": f"{HINT_MARKER}\n{reason}"},
             ]
-        row = {"task_id": task, "messages": messages, "completion": action}
-        if hygiene.contamination_hits(row, benches):
-            raise ValueError(f"{task}: held-out content in sampled trace")
+            if hygiene.contamination_hits({"task_id": task, "messages": messages}, benches):
+                raise ValueError(f"{task}: held-out content in repair prompt")
         digest = hashlib.sha256(json.dumps([index, row, ok]).encode()).hexdigest()[:16]
         traces.append(Trace(digest, task, ok, tuple(steps)))
     return traces

@@ -39,7 +39,7 @@ def inference(**changes):
 
 def rsi(**changes):
     return {"trace_id": "r-1", "task_id": "r-1", "prompt": words(3), "source": "def forward(x):\n    return x\n",
-            "proposer_model": "M", "verdict": "pass", **changes}
+            "proposer_model": "M", "verdict": "pass", "meta": {"finish_reason": "stop"}, **changes}
 
 
 def jsonl(path: Path, rows) -> Path:
@@ -276,7 +276,7 @@ def test_normalized_text_matches_across_case_and_whitespace(tmp_path, capsys):
 @pytest.mark.parametrize("kind, row, message", [
     ("kernel", kernel(verified=False), "not verified"),
     ("kernel", {"schema": "selfforge-apple-rsi3-trace/1", "verdict": "fail", "candidate_source": "x"}, "not verified"),
-    ("rsi", {"trace_id": "r-1", "source": "x"}, "rsi trace has no prompt"),
+    ("rsi", {"trace_id": "r-1", "source": "x"}, "prompt must be a non-empty string"),
     ("inference", {"id": "i-1", "prompt": "x"}, "inference trace has no response"),
 ])
 def test_a_row_without_its_kinds_shape_is_refused(tmp_path, capsys, kind, row, message):

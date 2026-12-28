@@ -85,7 +85,7 @@ def arm_weights(traces: Sequence[Trace]) -> dict[str, list[float]]:
 
 def _compare(budget: int, wins: dict[str, set[str]], alpha: float) -> list[dict[str, Any]]:
     comparisons = []
-    for other, arm in combinations(ARMS, 2):
+    for other, arm in combinations(wins, 2):
         b = len(wins[arm] - wins[other])
         c = len(wins[other] - wins[arm])
         p = wc.mcnemar_exact_two_sided(b, c)
@@ -180,14 +180,15 @@ def run_ablation(
     )
 
 
-def _lora(model: str) -> TrainEval:
+def _lora(model: str, *, loaded: tuple[Any, Any] | None = None) -> TrainEval:
     from ablation_lora_policy import LoraPolicy, load_model, solve_heldout
 
     # Load once per run, only after every budget and signal has passed preflight.
     load = cache(load_model)
 
     def train_eval(seed: int, steps: Sequence[Step], weights: Sequence[float]) -> dict[str, bool]:
-        policy = LoraPolicy(*load(model, "cuda"), seed)
+        base, tokenizer = loaded if loaded is not None else load(model, "cuda")
+        policy = LoraPolicy(base, tokenizer, seed)
         try:
             policy.train(steps, weights, sft=True)
             return solve_heldout(policy.reply, max_tokens=1024)

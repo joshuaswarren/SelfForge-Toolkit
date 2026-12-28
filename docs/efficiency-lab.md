@@ -163,11 +163,43 @@ traces, including failures. Each arm uses the same order, initializations
 The report gives per-seed rates and all three pairwise exact two-sided McNemar
 tests per budget, with Bonferroni alpha across all comparisons (0.05/9 by default).
 
+## Gen-8.2: what to learn from a verified repair (Joshua #16167)
+
+```sh
+python scripts/gen82_recovery_ablation.py --dry-run --output toy.json
+python scripts/gen82_recovery_ablation.py --model Qwen/Qwen3-4B --output recovery.json
+```
+
+The dry run uses a binary-choice toy, not OptBench. The CUDA run samples
+from the **frozen starting checkpoint**, not an offline teacher log. Run it
+on an isolated machine: the graders execute generated code. `--seed` fixes
+the sampling seed and shuffles the public OptBench-v5 tasks once per pass.
+One trace is one clean draw plus, on failure, one retry with redacted
+verifier feedback. Failures and repeated draws count. Each arm gets the
+same first 100, 500, and 2,000 traces, without looking ahead or refilling.
+Use `--budgets 100` for a smaller run.
+
+| Arm | Supervised target | Context |
+| --- | --- | --- |
+| `causal_localization` | Only individually passing attempts | As sampled, including feedback for repairs |
+| `hint_stripped_distillation` | Same passing attempts | Original prompt only, no failed turn or hint; known hint echoes abort the run |
+| `on_policy_self_rejection` | Only passing **first** draws | Original prompt only |
+
+Each budget needs both first-try successes and successful repairs. The
+runner preserves masked attempt slots, normalizes weights to mean one,
+and reports verified attempts and accepted targets separately. It fits
+a fresh adapter per arm, budget and training seed (default three).
+Grading is greedy and unassisted. Solve rates use one majority vote per
+task; paired exact McNemar tests run separately on OptBench-v5h and
+OptBench-Apple held out, with Bonferroni correction across all pairs,
+budgets and benchmarks. No held-out score selects training examples.
+
 ## Tests
 
 ```sh
 pytest tests/test_efficiency_lab.py tests/test_sample_efficiency_ablation.py \
-    tests/test_ablation_lora_policy.py tests/test_gen82_ablation.py -q
+    tests/test_ablation_lora_policy.py tests/test_gen82_ablation.py \
+    tests/test_gen82_recovery_ablation.py -q
 ruff check scripts tests selfforge
 ```
 

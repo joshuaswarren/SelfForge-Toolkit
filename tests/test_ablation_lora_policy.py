@@ -163,3 +163,19 @@ def test_only_the_action_is_scored_and_replies_are_greedy():
     message = [{"role": "user", "content": "prompt"}]
     first = policy.reply(message, 5)
     assert first == policy.reply(message, 5) and 1 <= len(first.split()) <= 5
+
+
+def test_sampling_proposals_does_not_change_greedy_eval(monkeypatch):
+    policy = _policy()
+    generate = policy.model.generate
+    modes = []
+
+    def record(**kwargs):
+        modes.append(kwargs["do_sample"])
+        return generate(**kwargs)
+
+    monkeypatch.setattr(policy.model, "generate", record)
+    message = [{"role": "user", "content": "prompt"}]
+    policy.reply(message, 5, sample=True)
+    policy.reply(message, 5)
+    assert modes == [True, False]

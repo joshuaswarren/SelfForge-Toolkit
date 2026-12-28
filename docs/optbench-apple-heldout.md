@@ -127,6 +127,32 @@ Exit codes: `optbench_apple_heldout` returns 0 when both floors are met, 1 other
 2 on an input or endpoint error (never a traceback, never a partial receipt).
 `gen8_promotion_gate` returns 0 when promoted, 1 otherwise, 2 on bad input.
 
+## Choose a repair before opening the holdout
+
+Run `python3 scripts/route_repairs.py census.jsonl` on **one cluster of failed public
+OptBench-v5 tasks**. Start with one row per failure and an empty `repairs` object.
+After each practice replay, record the boolean outcome on every row, for example:
+
+```json
+{"task_id":"v5-pub-001","solved":false,"repairs":{"harness":false,"rewrite":true}}
+```
+
+Try a harness or prompt change first, then a training-free rewrite, then training.
+The first arm to solve every failure goes to verification. Three failures stop the
+cluster. The router never launches training or edits weights.
+
+Freeze that arm before using `--verify DIR`. As in the example above, put the
+paired OptBench-v5h baseline in `DIR/baseline-v5h.jsonl` and the selected arm
+in `DIR/harness/`, `DIR/rewrite/` or `DIR/training/`. For a rewrite, include
+the accepted `patch.gguf` (under 100 KB). The selected arm needs one
+`<leg>.jsonl` per leg named above. Use only `task_id` and boolean `solved`
+on each row, including the baseline. Use `canary-01` through `canary-50`
+for the rsi3-print-50 suite. The standard four-leg gate checks for a
+significant paired OptBench-v5h win and applies all three guardrail floors.
+A rejection ends the run; do not use holdout
+results to select another tier. Exit 1 means rejection or exhausted tiers;
+exit 2 means invalid evidence. A practice result alone never promotes a repair.
+
 ## Screen a Gen-8.2 training mix
 
 The hygiene CLI always checks OptBench-v5h and OptBench-Apple, including the Apple knowledge questions.

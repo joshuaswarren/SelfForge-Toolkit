@@ -96,6 +96,25 @@ def test_direct_reply_prefix_only_prefills_a_bare_muse_header():
         assert dr.direct_reply_prefix(prompt) == prompt
 
 
+@pytest.mark.parametrize("opening,reasoning", [("<think>", ""), ("<think>\n", "\n"), ("<think>", "17*23")])
+def test_qwen_masks_only_empty_thinking(opening, reasoning):
+    prompt = "<|im_start|>assistant\n" + opening
+    completion = reasoning + "</think>391"
+
+    class Qwen(StubTokenizer):
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False):
+            return prompt if add_generation_prompt else prompt + completion
+
+    tok = Qwen()
+    row = {"messages": [{"role": "user", "content": "compute"},
+                        {"role": "assistant", "content": "391", "reasoning_content": reasoning}]}
+    example, = gt.encode_rows(tok, [row], seq_len=256)
+    answer = completion if reasoning.strip() else "391"
+    assert example["completion_ids"] == tok(answer)["input_ids"] + [tok.eos_token_id]
+    assert example["prompt_ids"] + example["completion_ids"][:-1] == tok(prompt + completion)["input_ids"]
+    assert dr.direct_reply_prefix(prompt) == prompt
+
+
 @pytest.mark.parametrize("recipient", ["user", "self", "commentary", "function"])
 def test_muse_recipient_mask_matches_direct_generation(recipient):
     bare = "<|start|>user<|message|>compute<|eot|><|start|>assistant"

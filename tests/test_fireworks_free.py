@@ -112,6 +112,58 @@ def test_free_promo_active_is_the_clock_half_of_free_training_available(api):
 )
 def test_free_promo_active_takes_an_explicit_date(api, today, active):
     assert fw.free_promo_active(today) is active
+
+
+def test_free_training_request_plan_is_the_exact_client_invocation(api):
+    plan = fw.plan_free_training_request(MODEL, rank=16, today=date(2027, 1, 6))
+    assert plan == {
+        "api_client": "fireworks.training.sdk.FiretitanServiceClient",
+        "base_url": "https://api.fireworks.ai/training/v1/serverless",
+        "method": "create_lora_training_client",
+        "kwargs": {"base_model": MODEL, "rank": 16, "training_tier": "free"},
+        "training_calls": ["forward_backward", "optim_step"],
+    }
+    api.sdk.FiretitanServiceClient.assert_not_called()
+    api.https.assert_not_called()
+    with pytest.raises(fw.FreeTierError, match="promo expired"):
+        fw.plan_free_training_request(MODEL, today=date(2027, 1, 7))
+    api.sdk.FiretitanServiceClient.assert_not_called()
+    api.https.assert_not_called()
+
+
+def test_issue_plan_invocation_dispatches_the_planned_calls(api):
+    class Trainer:
+        def forward_backward(self):
+            raise AssertionError("dry run must not execute training")
+
+        def optim_step(self):
+            raise AssertionError("dry run must not execute training")
+
+    class Service:
+        def __init__(self):
+            self.kwargs = None
+            self.trainer = Trainer()
+
+        def create_lora_training_client(self, **kwargs):
+            self.kwargs = kwargs
+            return self.trainer
+
+    plan = fw.plan_free_training_request(MODEL, rank=8, today=date(2027, 1, 6))
+    service = Service()
+    trainer, calls = fw.issue_plan_invocation(plan, service)
+    assert service.kwargs == plan["kwargs"] == {
+        "base_model": MODEL, "rank": 8, "training_tier": "free"
+    }
+    assert trainer is service.trainer
+    assert calls == ["forward_backward", "optim_step"]
+    api.sdk.FiretitanServiceClient.assert_not_called()
+    api.https.assert_not_called()
+    with pytest.raises(ValueError, match="unknown api_client"):
+        fw.issue_plan_invocation(plan | {"api_client": "other"}, service)
+    with pytest.raises(ValueError, match="does not offer"):
+        fw.issue_plan_invocation(plan | {"training_calls": ["sample"]}, service)
+
+
 def test_only_explicit_free_run_and_dedicated_key(api):
     api.conn.getresponse.side_effect = [
         response(SESSION, "X-Fireworks-Session-Status: ACTIVE"),

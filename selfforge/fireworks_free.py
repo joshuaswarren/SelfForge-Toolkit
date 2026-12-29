@@ -52,13 +52,62 @@ def is_zero_paid_fallback(value: object) -> bool:
     return type(value) is int and value == 0
 
 
-def free_training_available(base_model: str) -> bool:
-    return base_model in _FREE_MODELS and free_promo_active()
+def free_training_available(base_model: str, today: date | None = None) -> bool:
+    return base_model in _FREE_MODELS and free_promo_active(today)
 
 
-def _require_free_training(base_model: str) -> None:
-    if not free_training_available(base_model):
+def _require_free_training(base_model: str, today: date | None = None) -> None:
+    if not free_training_available(base_model, today):
         raise FreeTierError("Model ineligible or free training promo expired")
+
+
+def training_client_kwargs(base_model: str, rank: int) -> dict[str, object]:
+    """Exact keyword arguments for the SDK's free LoRA training client factory."""
+    return {"base_model": base_model, "rank": rank, "training_tier": "free"}
+
+
+def plan_free_training_request(
+    base_model: str = _FREE_MODELS[0], *, rank: int = 32, today: date | None = None
+) -> dict[str, object]:
+    """Offline invocation plan for one free training run, or a pre-connect refusal.
+
+    The scheduled-trigger dry run uses this to prove which Fireworks API client
+    call would be made without opening a network connection. It applies the same
+    model and promo-expiry gate as ``FireworksFreeClient`` before returning the
+    exact factory arguments the real client uses.
+    """
+    _require_free_training(base_model, today)
+    return {
+        "api_client": "fireworks.training.sdk.FiretitanServiceClient",
+        "base_url": f"https://{_HOST}/training/v1/serverless",
+        "method": "create_lora_training_client",
+        "kwargs": training_client_kwargs(base_model, rank),
+        "training_calls": ["forward_backward", "optim_step"],
+    }
+
+
+def issue_plan_invocation(plan: dict[str, object], service) -> tuple[object, list[str]]:
+    """Dispatch a dry-run plan against an already-connected service.
+
+    The scheduled-trigger dry run hands this an offline fake or mock; the real
+    client dispatches the identical ``create_lora_training_client`` call inside
+    ``FireworksFreeClient``. Returns the trainer and the names of its bound
+    training methods, so the dry run proves the invocation wiring without
+    opening a network connection or passing bogus training payloads.
+    """
+    if plan.get("api_client") != "fireworks.training.sdk.FiretitanServiceClient":
+        raise ValueError("unknown api_client in the invocation plan")
+    if plan.get("method") != "create_lora_training_client":
+        raise ValueError("unknown method in the invocation plan")
+    if not callable(getattr(service, "create_lora_training_client", None)):
+        raise ValueError("service does not offer create_lora_training_client")
+    trainer = service.create_lora_training_client(**plan["kwargs"])
+    calls = []
+    for name in plan["training_calls"]:
+        if not callable(getattr(trainer, name, None)):
+            raise ValueError(f"trainer does not offer {name}")
+        calls.append(name)
+    return trainer, calls
 
 
 def _connect(key: str):
@@ -127,7 +176,7 @@ class FireworksFreeClient:
         try:
             _require_free_training(base_model)
             self._training = self._service.create_lora_training_client(
-                base_model=base_model, rank=rank, training_tier="free"
+                **training_client_kwargs(base_model, rank)
             )
             self._session = self._service.training_session_name
             self._run = self._training.run_name

@@ -281,6 +281,23 @@ The date is the UTC clock; there is no flag for it. A refusal logs a
 $0 releases and logs that it did. `gen6_pipeline.py` passes the declaration
 through to its promote step with the same flag.
 
+The scheduled training-trigger rehearsal is wired but offline: the daily
+`G43 training trigger dry-run` workflow (or the same local command below)
+invokes `scripts/colab_g4_notebook.py`, the notebook driver for the
+`colab-g4` backend, and that driver rehearses `gen6_pipeline.py` without
+training or publishing. The runner also plans the exact
+`FiretitanServiceClient.create_lora_training_client` free-tier invocation,
+without opening a network connection, and asserts both sides of the cutoff:
+before it Fireworks is first and Colab G4 is the fallback; on or after
+2027-01-07 the free request is blocked, routing falls back to Colab G4, and
+the release dry run succeeds only through the declared exact-$0 fallback.
+It writes `g43-training-trigger-dryrun.json` and `.log` artifacts:
+
+```bash
+python3 scripts/g43_training_trigger_dryrun.py \
+    --artifact-dir data/run/g43-training-trigger
+```
+
 **RSI-2 promotion gate.** A pull request that adds or changes a skill in
 `rsi2/skills/<name>/` or a harness in `rsi2/harnesses/<name>/` must carry the
 outcomes of its live PAWL holdout: tasks that ran with it and tasks it was
@@ -513,6 +530,7 @@ licenses + provenance beside each tree):
   rollback), its download by byte range, and the cache check before a retrain; see
   `docs/wb338-gguf-delta-graft.md`
 - `scripts/promote_flagship.py` — promotes winning generation GGUF, LoRA GGUF, and MLX-4bit weights directly into flagship `joshuaswarren/SelfForge-35B` via server-side `CommitOperationCopy` (refuses to overwrite prior generations by default; from the 2027-01-07 UTC cutoff on, refuses a release unless `--paid-fallback-usd 0` declares a $0 paid fallback - the same check `selfforge.rsi gate` applies)
+- `scripts/g43_training_trigger_dryrun.py` — offline scheduled-trigger rehearsal for the Colab G4 notebook driver and Fireworks training client; writes JSON/text artifacts proving the 2027-01-07 UTC promo cutoff and exact-$0 fallback logic
 - `scripts/delight.py` — Delightful Policy Gradient gate, GRPO
   `group_advantages`, `pg_loss`, diagnostics, and trainer
 - `scripts/pedagogical_rl.py` — Pedagogical RL trajectory format, reward (`R * G_jump * G_leak`)

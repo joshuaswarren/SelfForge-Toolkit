@@ -1,0 +1,109 @@
+name: Swap live replay
+
+# Runs the Llama-3-8B weights on the frozen workflow evals (G07). swap-replay.yml checks the pack
+# offline and never runs the model; this one does, on the runner's CPU, so it only starts when the
+# measurement itself changes, or by hand.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'scripts/swap_live_replay.py'
+      - '.github/workflows/swap-live-replay.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: swap-live-replay-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  LLAMA_CPP: b13806
+  LLAMA_CPP_SHA256: 284cf63e51ecf187b53662d83f95478803eac79069d29b5d096141b1c444a529
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: base
+            model: meta-llama/Meta-Llama-3-8B
+            url: https://huggingface.co/QuantFactory/Meta-Llama-3-8B-GGUF/resolve/1ca85c857dce892b673b988ad0aa83f2cb1bbd19/Meta-Llama-3-8B.Q4_K_M.gguf
+            sha256: 2a19e7532fb544cfd164c65a1b045bb415e14924890a8abee0ec84644f66f61f
+          - name: instruct
+            model: meta-llama/Meta-Llama-3-8B-Instruct
+            url: https://huggingface.co/bartowski/Meta-Llama-3-8B-Instruct-GGUF/resolve/4ebc4aa83d60a5d6f9e1e1e9272a4d6306d770c1/Meta-Llama-3-8B-Instruct-Q4_K_M.gguf
+            sha256: 8ba9baf3a7345f705a11878397500fb25174034f0fd784e83aa4a96aaa47735f
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Fetch the pinned server and weights
+        env:
+          URL: ${{ matrix.url }}
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o llama.tar.gz \
+            "https://github.com/ggml-org/llama.cpp/releases/download/$LLAMA_CPP/llama-$LLAMA_CPP-bin-ubuntu-x64.tar.gz"
+          echo "$LLAMA_CPP_SHA256  llama.tar.gz" | sha256sum -c
+          mkdir llama && tar -xzf llama.tar.gz -C llama
+          curl -fsSL --retry 3 -o model.gguf "$URL"
+          echo "$SHA256  model.gguf" | sha256sum -c
+      - name: Serve the model
+        run: |
+          server=$(find "$RUNNER_TEMP/llama" -name llama-server -type f | head -1)
+          # Both files get the same Llama 3 template: the base weights do not reliably carry one.
+          nohup "$server" -m "$RUNNER_TEMP/model.gguf" --host 127.0.0.1 --port 8080 \
+            --chat-template llama3 --ctx-size 4096 --parallel 1 --threads "$(nproc)" --seed 0 \
+            > "$RUNNER_TEMP/server.log" 2>&1 &
+          for _ in $(seq 120); do
+            curl -fs http://127.0.0.1:8080/health && exit 0
+            sleep 5
+          done
+          tail -50 "$RUNNER_TEMP/server.log"
+          exit 1
+      - name: Ask the model all frozen cases
+        env:
+          MODEL: ${{ matrix.model }}
+        run: |
+          mkdir -p out
+          python3 scripts/preexec_safety_eval.py --arm model \
+            --fixtures data/swap-replay/suite/cases.jsonl \
+            --base-url http://127.0.0.1:8080/v1 --model "$MODEL" --timeout-s 300 \
+            --receipt out/answers.json
+      - name: Grade the answers and write the receipt
+        env:
+          MODEL: ${{ matrix.model }}
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          python3 scripts/swap_live_replay.py out/answers.json --model-id "$MODEL" --revision "$SHA256" \
+            --runtime "llama.cpp $LLAMA_CPP, Q4_K_M, CPU, llama3 chat template, temperature 0" \
+            --pack out/pack.tar --out out/receipt.json
+          jq . out/receipt.json
+      - name: Re-derive the frozen answers with the offline replay
+        if: matrix.name == 'base'
+        run: |
+          python3 -m pip install 'tokenizers==0.23.3'
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/llama3.json" \
+            https://huggingface.co/NousResearch/Meta-Llama-3-8B/resolve/315b20096dc791d381d514deb5f8bd9c8d6d3061/tokenizer.json
+          echo "e134af98b985517b4f068e3755ae90d4e9cd2d45d328325dc503f1c6b2d06cc7  $RUNNER_TEMP/llama3.json" | sha256sum -c
+          python3 -m selfforge.swap_replay out/pack.tar --swap meta-llama/Meta-Llama-3-8B \
+            --tokenizer "meta-llama/Meta-Llama-3-8B=$RUNNER_TEMP/llama3.json" \
+            --probes data/swap-replay/recall-probes.jsonl --run-graders > out/parity.json
+          jq '{parity, pass, evals}' out/parity.json
+      - name: Keep the server log
+        if: always()
+        run: mkdir -p out && cp "$RUNNER_TEMP/server.log" out/ || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: swap-live-replay-${{ matrix.name }}
+          path: out/
+          if-no-files-found: error

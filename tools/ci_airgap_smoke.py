@@ -10,7 +10,7 @@ was for, and the raw trace line. A clean run appends nothing.
 
 --receipt writes one JSON document for the run, clean or not: the offline flags
 that were set, the number of egress calls, and each call as --log records it.
-`egress_calls` is null, never 0, when the calls could not be counted.
+`outbound_cloud_calls` is null, never 0, when the calls could not be counted.
 
 Trace from process startup through all threads and children, including native
 libraries. Inject failure *before* connect or a datagram send can reach the
@@ -67,7 +67,7 @@ def write_receipt(path: Path, command: list[str], status: int, exit_code: int | 
         "schema": "selfforge-airgap-receipt/1",
         "verdict": "FAIL" if status else "PASS",
         "offline_flags": OFFLINE_FLAGS,
-        "egress_calls": None if blocked is None else len(blocked),
+        "outbound_cloud_calls": None if blocked is None else len(blocked),
         "calls": [blocked_call(line) for line in blocked or ()],
         "command": command,
         "command_exit_code": exit_code,

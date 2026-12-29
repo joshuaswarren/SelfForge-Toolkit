@@ -1,4 +1,5 @@
 import json
+import re
 from datetime import UTC, datetime
 from unittest.mock import Mock
 
@@ -152,3 +153,49 @@ def test_pin_must_be_finite(receipt, score):
     with pytest.raises(SystemExit) as exc:
         gate(receipt, score=score)
     assert exc.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "model,architecture",
+    [("30B-Dense", "Dense"), ("35B", "Mixture of experts"), ("12B-Dense", "Dense")],
+)
+def test_card_lint_only_specs_measurements_and_usage(
+    receipt, capsys, model, architecture
+):
+    receipt.write_text(
+        json.dumps(
+            RECEIPT
+            | {
+                "model": model,
+                "notes": "Sorry, not intended for production. See PR #123.",
+                "candidate_score": 82.25,
+                "coding_canary": 50,
+                "prefix_leaks": 2,
+            }
+        )
+    )
+    args = ["card", "--model", model, "--receipt", str(receipt)]
+    assert rsi.main(args) == 0
+    text = capsys.readouterr().out
+    assert rsi.main(args) == 0
+    assert capsys.readouterr().out == text
+    assert re.findall(r"^#+ .+$", text, re.M) == [
+        f"# SelfForge-{model}",
+        "## Specifications",
+        "## Measured benchmarks",
+        "## Usage",
+    ]
+    assert f"Architecture: {architecture}" in text
+    assert f"Parameters: {model.split('-')[0]}" in text
+    assert "| Candidate score | 82.25 |" in text
+    assert "| Coding canary | 50/50 |" in text
+    assert "| Prefix leaks | 2 |" in text
+    assert "AutoPeftModelForCausalLM.from_pretrained" in text
+    assert "mlx_lm.generate --model" in text
+    assert "llama-cli -m" in text
+    assert not re.search(
+        r"(?i)\b(sorry|apolog\w*|unfortunately|disclaimer|caveat|limitations?|however|"
+        r"experimental|only|not|no guarantees?|use at your own risk)\b|"
+        r"#\s*\d+|(?:pull request|\bPR)\s*[-:]?\s*\d+|/pull/\d+",
+        text,
+    )

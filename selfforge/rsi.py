@@ -70,6 +70,47 @@ def _promote(data: dict, incumbent: Decimal) -> bool:
     )
 
 
+def _card(data: dict) -> str:
+    model = data["model"]
+    architecture = "Mixture of experts" if model == "35B" else "Dense"
+    return f"""# SelfForge-{model}
+
+## Specifications
+
+- Parameters: {model.split("-")[0]}
+- Architecture: {architecture}
+
+## Measured benchmarks
+
+| Metric | Result |
+| --- | ---: |
+| Candidate score | {data["candidate_score"]} |
+| Coding canary | {data["coding_canary"]}/50 |
+| Prefix leaks | {data["prefix_leaks"]} |
+
+## Usage
+
+PEFT
+
+```python
+from peft import AutoPeftModelForCausalLM
+
+model = AutoPeftModelForCausalLM.from_pretrained("./adapter")
+```
+
+MLX-LM
+
+```sh
+mlx_lm.generate --model ./mlx --prompt "Write a Python factorial function."
+```
+
+GGUF
+
+```sh
+llama-cli -m ./model.gguf -p "Write a Python factorial function."
+```"""
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(required=True, dest="command")
@@ -88,20 +129,27 @@ def main(argv: list[str] | None = None) -> int:
         allow_abbrev=False,
         help="exit 0 to promote, 1 to hold, 2 on invalid evidence",
     )
-    gate.add_argument("--model", choices=MODELS, required=True)
-    gate.add_argument(
-        "--receipt",
-        type=Path,
-        required=True,
-        help="JSON: model, candidate_score, coding_canary (passes out of 50), prefix_leaks",
-    )
     gate.add_argument("--incumbent-score", type=_number, required=True)
+    card = commands.add_parser(
+        "card", allow_abbrev=False, help="write a Hugging Face card to stdout"
+    )
+    for command in (gate, card):
+        command.add_argument("--model", choices=MODELS, required=True)
+        command.add_argument(
+            "--receipt",
+            type=Path,
+            required=True,
+            help="JSON: model, candidate_score, coding_canary (passes out of 50), prefix_leaks",
+        )
     args = parser.parse_args(argv)
     try:
         if args.command == "route":
             print(json.dumps(_route(args)))
             return 0
         data = _receipt(args.receipt, args.model)
+        if args.command == "card":
+            print(_card(data))
+            return 0
         promote = _promote(data, args.incumbent_score)
         print(json.dumps({"model": args.model, "promote": promote}))
         return 0 if promote else 1

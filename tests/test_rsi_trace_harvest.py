@@ -320,6 +320,52 @@ def test_a_good_reply_resets_the_failure_count(tmp_path):
     assert report["ok"] and report["models"]["30B-Dense"] == {**report["models"]["30B-Dense"], "rows": 9, "asked_now": 5}
 
 
+@pytest.mark.parametrize("reply, reason", [
+    ({"model": "selfforge-35b", "choices": []}, "IndexError"),
+    ({"model": "selfforge-35b", "choices": {}}, "TypeError"),
+    ({"model": "selfforge-35b", "choices": [{}]}, "KeyError"),
+    ({"model": "selfforge-35b"}, "KeyError"),
+    ([], "TypeError"),
+    (None, "TypeError"),
+])
+def test_a_reply_without_the_shape_of_a_completion_is_counted_not_written(tmp_path, reply, reason):
+    servers = Servers()
+    out = tmp_path / "t.jsonl"
+    with pytest.raises(h.Refused, match="5 requests in a row failed"):
+        h.collect(targets("35B"), h.PROMPTS, out, sampling=SAMPLING, timeout=1,
+                  asker=lambda url, body, timeout: reply, lister=servers.lister)
+    assert out.read_bytes() == b"" and tv.verify_rsi_jsonl(out)[:2] == (0, [])
+
+
+def test_a_malformed_reply_between_good_ones_only_costs_its_own_request(tmp_path):
+    servers = Servers()
+    calls = []
+
+    def asker(url, body, timeout):
+        calls.append(url)
+        return {"model": "selfforge-35b", "choices": []} if len(calls) == 2 else servers.asker(url, body, timeout)
+
+    report = h.collect(targets("35B"), h.PROMPTS, tmp_path / "t.jsonl", sampling=SAMPLING, timeout=1,
+                       asker=asker, lister=servers.lister)
+    assert report["ok"] and report["models"]["35B"]["rows"] == 5 and report["errors"] == {
+        "IndexError: list index out of range": 1}
+    assert [row["task_id"] for row in rows(tmp_path / "t.jsonl")] == [p["id"] for p in h.PROMPTS if p["id"] != "coding-2"]
+
+
+def test_main_refuses_any_bad_shape_with_44(tmp_path, capsys):
+    def broken(url, timeout):
+        raise IndexError("models: no data")
+
+    real_list = h.list_models
+    h.list_models = broken
+    try:
+        assert h.main(["collect", "--out", str(tmp_path / "t.jsonl"), "--serve", f"35B={endpoint('35B')}",
+                       "--models", "35B"]) == 44
+    finally:
+        h.list_models = real_list
+    assert json.loads(capsys.readouterr().out)["refused"] == "models: no data"
+
+
 def test_a_pair_is_never_asked_twice_in_one_run(tmp_path):
     servers = Servers()
     report = h.collect(targets("35B", "35B"), [{"id": "p", "prompt": words(1)}] * 2, tmp_path / "t.jsonl",
@@ -361,6 +407,15 @@ def test_a_second_run_only_asks_the_unanswered_pairs(tmp_path):
 def test_rows_of_one_model_from_another_server_are_not_mixed(tmp_path):
     collect(tmp_path, Servers())
     with pytest.raises(h.Refused, match="already holds 35B rows answered by 'selfforge-35b', not 'selfforge-35b-gen6'"):
+        collect(tmp_path, Servers(ids={"35B": "selfforge-35b-gen6"}), "35B")
+
+
+def test_a_file_holding_one_pair_under_two_servers_is_refused(tmp_path):
+    _report, out = collect(tmp_path, Servers(), "35B")
+    other = json.loads(json.dumps(rows(out)[0]))  # a file a hand or an older run could leave behind
+    other["meta"]["served_model"] = "selfforge-35b-gen6"
+    out.write_text(out.read_text() + json.dumps(other) + "\n")
+    with pytest.raises(h.Refused, match=r"35B 'coding-1' is answered by 'selfforge-35b' and by 'selfforge-35b-gen6'"):
         collect(tmp_path, Servers(ids={"35B": "selfforge-35b-gen6"}), "35B")
 
 
@@ -461,6 +516,13 @@ def test_cli_verify_exit_codes(tmp_path, capsys):
     report = json.loads(capsys.readouterr().out)
     assert report["missing"] == ["30B-Dense", "12B-Dense"] and report["ok"] is False
     assert h.main(["verify", str(tmp_path / "traces.jsonl"), "--models", "35B"]) == 0
+
+
+def test_cli_refuses_a_model_served_twice(tmp_path, capsys):
+    args = ["collect", "--out", str(tmp_path / "t.jsonl"), "--models", "35B",
+            "--serve", f"35B={endpoint('35B')}", "--serve", f"35B={endpoint('12B-Dense')}"]
+    assert h.main(args) == 44
+    assert "--serve 35B is given twice" in json.loads(capsys.readouterr().out)["refused"]
 
 
 def test_cli_refuses_a_model_without_an_endpoint_and_serve_typos(tmp_path, capsys):

@@ -28,6 +28,9 @@ that holds rows of one model from another server is refused rather than mixed. `
 verifier over the files and counts rows per model; it passes only when no row has a finding and every model in
 ``--models`` (default: all three) has more than zero rows.
 
+A failed request, or a reply without the shape of a chat completion, is counted under ``errors`` and never
+written; five in a row refuse the run.
+
 Exit 0 done, 1 incomplete (a model without a row, or a finding), 44 refused (bad arguments, another model
 answered, a damaged file). One JSON object on stdout. Stdlib only.
 
@@ -83,6 +86,9 @@ PROMPTS: tuple[dict[str, str], ...] = (
 )
 Asker = Callable[[str, Mapping[str, Any]], dict[str, Any]]
 Lister = Callable[[str], Sequence[str]]
+# What a request can raise without the server being wrong about which model it is: the transport, a reply
+# that is not JSON, and a reply without the shape of a chat completion.
+REQUEST_ERRORS = (OSError, ValueError, LookupError, TypeError, AttributeError, http.client.HTTPException)
 
 
 class Refused(ValueError):
@@ -242,7 +248,12 @@ def answered(out: Path) -> dict[tuple[str, str], str | None]:
         served = meta.get("served_model")
         if row.get("schema") != SCHEMA or meta.get("model_slug") not in MODELS or not isinstance(row.get("task_id"), str):
             raise Refused(f"{out}:{line}: not a row this tool wrote; give a new --out")
-        done[(meta["model_slug"], row["task_id"])] = served if isinstance(served, str) else None
+        key = (meta["model_slug"], row["task_id"])
+        served = served if isinstance(served, str) else None
+        if key in done and done[key] != served:
+            raise Refused(f"{out}:{line}: {key[0]} {key[1]!r} is answered by {done[key]!r} and by {served!r};"
+                          f" give a new --out")
+        done[key] = served
     return done
 
 
@@ -316,12 +327,14 @@ def read_config(path: Path) -> dict[str, Target]:
 
 
 def parse_serve(items: Sequence[str]) -> dict[str, Target]:
-    """``SLUG=ENDPOINT`` arguments, keyed by model."""
+    """``SLUG=ENDPOINT`` arguments, keyed by model. A model given twice is refused, not silently replaced."""
     targets: dict[str, Target] = {}
     for item in items:
         slug, sep, endpoint = item.partition("=")
         if not sep or slug not in MODELS or not endpoint.strip():
             raise Refused(f"--serve {item!r} must look like {MODELS[0]}=http://127.0.0.1:8000/v1")
+        if slug in targets:
+            raise Refused(f"--serve {slug} is given twice; keep one endpoint per model")
         targets[slug] = Target(slug, endpoint.strip())
     return targets
 
@@ -364,19 +377,23 @@ def collect(targets: Sequence[Target], prompts: Sequence[Mapping[str, str]], out
                 asked[target.slug] += 1
                 try:
                     reply = asker(target.endpoint, body, timeout)
-                    failed = 0
-                except (OSError, ValueError, LookupError, TypeError, AttributeError, http.client.HTTPException) as error:
+                    if not isinstance(reply, Mapping):
+                        raise TypeError(f"the reply is {type(reply).__name__}, not an object")
+                    if reply.get("model") != ident:
+                        raise Refused(f"asked {ident} for {target.slug}, but {reply.get('model')!r} answered"
+                                      f" {prompt['id']}")
+                    row = trace_row(target, prompt, reply, sampling=sampling, seed=seed, started=started,
+                                    elapsed=time.time() - started)
+                except Refused:
+                    raise
+                except REQUEST_ERRORS as error:  # the transport, or a reply without choices/message: not written
                     errors[f"{type(error).__name__}: {error}"] += 1
                     failed += 1
                     if failed == MAX_ERRORS:
                         raise Refused(f"{MAX_ERRORS} requests in a row failed, the last with"
                                        f" {type(error).__name__}: {error}") from None
                     continue
-                if reply.get("model") != ident:
-                    raise Refused(f"asked {ident} for {target.slug}, but {reply.get('model')!r} answered"
-                                  f" {prompt['id']}")
-                row = trace_row(target, prompt, reply, sampling=sampling, seed=seed, started=started,
-                                elapsed=time.time() - started)
+                failed = 0
                 problem = row_problem(row)
                 if problem:
                     dropped[problem] += 1
@@ -467,7 +484,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                              read_prompts(args.prompts, args.limit), args.out,
                              sampling={"max_tokens": args.max_tokens, "temperature": args.temperature, "top_p": args.top_p},
                              timeout=args.timeout, asker=ask, lister=list_models)
-    except (OSError, ValueError, KeyError, TypeError) as error:
+    except REQUEST_ERRORS as error:  # Refused is a ValueError; a bad shape anywhere is a refusal, never a traceback
         print(json.dumps({"schema": SCHEMA, "command": args.command, "ok": False, "refused": str(error)}))
         return REFUSE
     print(json.dumps(result, indent=2, ensure_ascii=False))

@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""List every call site in the repo that can open an outbound connection.
+
+    python3 tools/airgap_audit.py            # counts per mechanism
+    python3 tools/airgap_audit.py --sites    # one line per call site
+
+The scan only finds sites; docs/airgap-audit.md says what happens to each
+mechanism in air-gapped mode, and tests/test_airgap_audit.py proves it by
+running every mechanism found here under tools/ci_airgap_smoke.py.
+
+Python is resolved through the AST, so aliased and function-local imports count
+and docstrings do not. A URL is not a site; the call that would open it is.
+Tests and CI workflows are left out: they are not local operations.
+"""
+
+import argparse
+import ast
+import re
+import subprocess
+import sys
+from collections import Counter
+from pathlib import Path
+from typing import NamedTuple
+
+ROOT = Path(__file__).resolve().parents[1]
+
+# Dotted-name prefix -> mechanism. Longest prefix wins; None means "imports a
+# network package but this name opens nothing".
+PYTHON_SINKS = {
+    "urllib.request": "urllib",
+    "urllib.request.Request": None,
+    "urllib.request.HTTPRedirectHandler": None,
+    "urllib.request.ProxyHandler": None,
+    "http.client.HTTPConnection": "http.client",
+    "http.client.HTTPSConnection": "http.client",
+    "socket.create_connection": "socket",
+    "socket.getaddrinfo": "socket",
+    "socket.gethostbyname": "socket",
+    "socket.socket": "socket",
+    "asyncio.open_connection": "socket",
+    "requests": "requests",
+    "httpx": "httpx",
+    "httpx.Timeout": None,
+    "httpx.Limits": None,
+    "httpx.Response": None,
+    "httpx.Request": None,
+    "httpx.MockTransport": None,
+    "httpx.HTTPStatusError": None,
+    "httpx2": "httpx",
+    "aiohttp": "aiohttp",
+    "websockets": "websockets",
+    "openai": "openai",
+    "huggingface_hub": "hf-hub",
+    "huggingface_hub.CommitOperationAdd": None,
+    "huggingface_hub.CommitOperationCopy": None,
+    "datasets.load_dataset": "hf-datasets",
+    "fireworks": "vendor-sdk",
+    "anthropic": "vendor-sdk",
+    "boto3": "vendor-sdk",
+    "wandb": "vendor-sdk",
+    "vllm.LLM": "hf-from_pretrained",
+    "torch.hub": "vendor-sdk",
+    "torch.distributed.init_process_group": "torch-distributed",
+}
+# Model loaders take a local path or a Hub repo id; only the caller knows which.
+LOADER_METHODS = {"from_pretrained", "from_config_pretrained"}
+
+NET_PROGRAMS = {
+    "aws", "curl", "docker", "gcloud", "gh", "gsutil", "harbor", "hf",
+    "huggingface-cli", "llama-server", "mlx_lm.server", "npm", "npx", "pip",
+    "pip3", "podman", "rift", "rsync", "scp", "sftp", "ssh", "uv", "uvx",
+    "vllm", "wget",
+}
+NET_GIT = {"clone", "fetch", "ls-remote", "pull", "push", "submodule"}
+SHELL_CMD = re.compile(
+    r"(?:^|[;&|(`]|\$\(|\b(?:then|do|else|if|while|until|timeout\s+\S+|sudo|exec)\s)\s*!?\s*"
+    r"(?:\w+=\S*\s+)*(?:"
+    r"git\s+(?:-C\s+\S+\s+)?(?P<git>" + "|".join(sorted(NET_GIT)) + r")\b"
+    r"|\"?(?:[^\s\"]*/)?(?P<prog>" + "|".join(sorted(NET_PROGRAMS, key=len, reverse=True)) + r")\"?\s+[^=\s]"
+    # "$RIFT" list, "$HF" upload: a program named by a variable
+    r"|\"?\$\{?(?P<var>RIFT|HF)\}?\"?\s+[a-z]"
+    r"|\S*python3?\"?\s+-m\s+(?P<mod>pip|vllm|mlx_lm)\b)",
+    re.M,
+)
+JS_SINK = re.compile(r"\b(fetch|XMLHttpRequest|EventSource|WebSocket|sendBeacon)\s*\(")
+# A page we ship or generate that loads something from another host.
+REMOTE_ASSET = re.compile(
+    r"(?:<(?:script|link|img|iframe)\b[^>]*?(?:src|href)=|@import\s+(?:url\()?)[\"']?https?://([\w.-]+)")
+
+
+class Site(NamedTuple):
+    path: str
+    line: int
+    mechanism: str
+    call: str
+
+
+def _sink(name: str) -> str | None:
+    parts = name.split(".")
+    for end in range(len(parts), 0, -1):
+        prefix = ".".join(parts[:end])
+        if prefix in PYTHON_SINKS:
+            return PYTHON_SINKS[prefix]
+    return None
+
+
+class _Python(ast.NodeVisitor):
+    def __init__(self, path: str):
+        self.path = path
+        self.names: dict[str, str] = {}
+        self.sites: list[Site] = []
+
+    def add(self, node: ast.AST, mechanism: str, call: str) -> None:
+        self.sites.append(Site(self.path, node.lineno, mechanism, call))
+
+    def collect_imports(self, tree: ast.AST) -> None:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    self.names[a.asname or a.name.split(".")[0]] = (
+                        a.name if a.asname else a.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                for a in node.names:
+                    self.names[a.asname or a.name] = f"{node.module}.{a.name}"
+
+    def dotted(self, node: ast.AST) -> str | None:
+        parts = []
+        while isinstance(node, ast.Attribute):
+            parts.append(node.attr)
+            node = node.value
+        if not isinstance(node, ast.Name) or node.id not in self.names:
+            return None
+        return ".".join([self.names[node.id], *reversed(parts)])
+
+    def visit_Call(self, node: ast.Call) -> None:
+        name = self.dotted(node.func)
+        mechanism = _sink(name) if name else None
+        if mechanism:
+            self.add(node, mechanism, name)
+        elif isinstance(node.func, ast.Attribute) and node.func.attr in LOADER_METHODS:
+            local = any(
+                k.arg == "local_files_only" and isinstance(k.value, ast.Constant) and k.value.value is True
+                for k in node.keywords)
+            self.add(node, "hf-from_pretrained",
+                     ast.unparse(node.func) + (" [local_files_only]" if local else ""))
+        self.generic_visit(node)
+
+    def _text(self, node: ast.AST, text: str) -> None:
+        # Command lines are often built far from where they run, so every string
+        # counts. Error and help text that quotes a command is listed as well.
+        for m in SHELL_CMD.finditer(text):
+            self.add(node, "spawn", "command text: " + _program(m))
+        for m in REMOTE_ASSET.finditer(text):
+            self.add(node, "browser", "remote asset: " + m[1])
+
+    def visit_Constant(self, node: ast.Constant) -> None:
+        if isinstance(node.value, str):
+            self._text(node, node.value)
+
+    def visit_JoinedStr(self, node: ast.JoinedStr) -> None:
+        self._text(node, "".join(v.value if isinstance(v, ast.Constant) else "X" for v in node.values))
+        for v in node.values:
+            if isinstance(v, ast.FormattedValue):
+                self.visit(v)
+
+    def visit_Expr(self, node: ast.Expr) -> None:
+        if not isinstance(node.value, ast.Constant):  # a bare string is a docstring
+            self.generic_visit(node)
+
+    def _argv(self, node: ast.List | ast.Tuple) -> None:
+        words = [e.value if isinstance(e, ast.Constant) and isinstance(e.value, str) else None
+                 for e in node.elts]
+        if len(words) > 1 and words[0]:
+            head = words[0].rsplit("/", 1)[-1]
+            sub = next((w for w in words[1:] if w in NET_GIT), None)
+            # ("curl", "wget", ...) is a list of programs, not a command line.
+            if head in NET_PROGRAMS and words[1] not in NET_PROGRAMS:
+                self.add(node, "spawn", " ".join(w or "…" for w in words[:3]))
+            elif head == "git" and sub:
+                self.add(node, "spawn", f"git {sub}")
+        self.generic_visit(node)
+
+    visit_List = visit_Tuple = _argv
+
+
+def _program(match: re.Match) -> str:
+    if match["git"]:
+        return f"git {match['git']}"
+    if match["mod"]:
+        return f"python -m {match['mod']}"
+    return match["prog"] or match["var"].lower()
+
+
+def scan_python(path: str, source: str) -> list[Site]:
+    tree = ast.parse(source, path)
+    visitor = _Python(path)
+    visitor.collect_imports(tree)
+    visitor.visit(tree)
+    return visitor.sites
+
+
+def scan_shell(path: str, source: str) -> list[Site]:
+    sites = []
+    for number, line in enumerate(source.splitlines(), 1):
+        if not line.lstrip().startswith("#"):
+            sites += [Site(path, number, "spawn", _program(m)) for m in SHELL_CMD.finditer(line)]
+    return sites
+
+
+def scan_javascript(path: str, source: str) -> list[Site]:
+    sites = []
+    for number, line in enumerate(source.splitlines(), 1):
+        if not line.lstrip().startswith(("//", "*")):
+            sites += [Site(path, number, "browser", m[1]) for m in JS_SINK.finditer(line)]
+            sites += [Site(path, number, "browser", "remote asset: " + m[1])
+                      for m in REMOTE_ASSET.finditer(line)]
+    return sites
+
+
+SCANNERS = {".py": scan_python, ".sh": scan_shell, ".js": scan_javascript,
+            ".html": scan_javascript, ".css": scan_javascript}
+
+
+def scan(root: Path = ROOT) -> list[Site]:
+    files = subprocess.run(["git", "ls-files", "-z"], cwd=root, check=True,
+                           capture_output=True, text=True).stdout.split("\0")
+    sites = []
+    for name in files:
+        path = Path(name)
+        if path.suffix in SCANNERS and path.parts[0] != "tests" and not path.name.startswith("test_"):
+            sites += SCANNERS[path.suffix](name, (root / path).read_text(encoding="utf-8"))
+    return sorted(set(sites))
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--sites", action="store_true", help="print every site, not just counts")
+    args = parser.parse_args()
+    sites = scan()
+    if args.sites:
+        for s in sites:
+            print(f"{s.path}:{s.line}\t{s.mechanism}\t{s.call}")
+    for mechanism, count in sorted(Counter(s.mechanism for s in sites).items()):
+        files = len({s.path for s in sites if s.mechanism == mechanism})
+        print(f"{mechanism:20} {count:4} sites in {files:3} files", file=sys.stderr)
+    print(f"{'total':20} {len(sites):4} sites in {len({s.path for s in sites}):3} files", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

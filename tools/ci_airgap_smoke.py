@@ -31,7 +31,14 @@ def main(command: list[str]) -> int:
 
     calls = ",".join(CALLS)
     # Fail hub lookups up front; the counter still catches anything that tries.
-    env = {**os.environ, "HF_HUB_OFFLINE": "1", "HF_HUB_DISABLE_TELEMETRY": "1"}
+    # SELFFORGE_AIRGAPPED covers what the counter can't see: a generated HTML
+    # report that would load CDN assets later, in the user's browser.
+    env = {
+        **os.environ,
+        "HF_HUB_OFFLINE": "1",
+        "HF_HUB_DISABLE_TELEMETRY": "1",
+        "SELFFORGE_AIRGAPPED": "1",
+    }
     with tempfile.TemporaryDirectory() as tmp:
         trace = Path(tmp) / "network.trace"
         try:

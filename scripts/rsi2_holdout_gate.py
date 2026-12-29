@@ -61,7 +61,7 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from fractions import Fraction
@@ -136,6 +136,11 @@ def load_settings(repo: Path, base: str) -> Settings:
         return parse_settings((repo / CONFIG).read_text(encoding="utf-8"), CONFIG)
     except OSError as e:
         raise GateError(str(e)) from e
+
+
+def effective_settings(base: Settings, own: Settings) -> Settings:
+    # A raise applies immediately, but a change cannot lower its own bar.
+    return replace(base, threshold=max(base.threshold, own.threshold))
 
 
 def artifacts(paths: str) -> tuple[list[tuple[str, str]], list[str]]:
@@ -222,6 +227,13 @@ def parse_request(raw: Mapping[str, Any], kind: str, name: str) -> Evidence:
     return Evidence(raw["artifact_sha256"], passed, total, min(times), max(times))
 
 
+def sample_shortfall(evidence: Evidence, settings: Settings) -> str | None:
+    for arm in ARMS:
+        if evidence.total[arm] < settings.min_samples_per_arm:
+            return f"{evidence.total[arm]} of {settings.min_samples_per_arm} required {arm} outcomes"
+    return None
+
+
 def holdout_score(evidence: Evidence) -> Fraction:
     treatment, control = (Fraction(evidence.passed[arm] + 1, evidence.total[arm] + 2) for arm in ARMS)
     return treatment - control
@@ -236,20 +248,33 @@ def ledger_at(repo: Path, commit: str, path: str, name: str) -> Evidence:
     return parse_request(raw, "skill", name)
 
 
-def promoted_skill(repo: Path, ref: str, kind: str, name: str, settings: Settings) -> Evidence | None:
+def ledger_history(repo: Path, ref: str, path: str) -> Iterator[tuple[str, Settings]]:
+    """Ledger changes since the last removal, with the settings in force when each landed."""
+    for line in git(repo, "log", "--first-parent", "--format=%H %P", ref, "--", path).splitlines():
+        commit, *parents = line.split()
+        if not git(repo, "ls-tree", "--name-only", commit, "--", path):
+            return
+        own = load_settings(repo, commit)
+        base = load_settings(repo, parents[0]) if parents else own
+        yield commit, effective_settings(base, own)
+
+
+def promoted_skill(repo: Path, ref: str, kind: str, name: str) -> Evidence | None:
     """The evidence that promoted the skill version active at ref."""
     if kind != "skill":
         return None
     path = request_path(repo, kind, name).relative_to(repo).as_posix()
+    return last_pass(repo, path, name, ledger_history(repo, ref, path))
+
+
+def last_pass(repo: Path, path: str, name: str, history: Iterator[tuple[str, Settings]]) -> Evidence | None:
     active = None
     # Past the latest entry, so that a regression that landed unrecorded can still be retired.
-    for commit in git(repo, "log", "--first-parent", "--format=%H", ref, "--", path).split():
-        if not git(repo, "ls-tree", "--name-only", commit, "--", path):
-            return None
+    for commit, settings in history:
         evidence = ledger_at(repo, commit, path, name)
         active = active or evidence.artifact_sha256
         if (evidence.artifact_sha256 == active
-                and min(evidence.total.values()) >= settings.min_samples_per_arm
+                and not sample_shortfall(evidence, settings)
                 and holdout_score(evidence) >= settings.threshold):
             return evidence
     return None
@@ -270,10 +295,8 @@ def evaluate(evidence: Evidence, previous: Evidence | None, settings: Settings, 
         return {**row, "reason": f"an outcome is dated in the future: {evidence.newest.isoformat()}"}
     for arm in ARMS:
         row[arm] = {"passed": evidence.passed[arm], "total": evidence.total[arm]}
-    for arm in ARMS:
-        if evidence.total[arm] < settings.min_samples_per_arm:
-            return {**row, "action": "hold", "reason":
-                    f"{evidence.total[arm]} of {settings.min_samples_per_arm} required {arm} outcomes"}
+    if shortfall := sample_shortfall(evidence, settings):
+        return {**row, "action": "hold", "reason": shortfall}
     score = holdout_score(evidence)
     row["eval_score"] = round(float(score), 6)
     if evidence.oldest < now - timedelta(days=settings.max_age_days):
@@ -283,18 +306,21 @@ def evaluate(evidence: Evidence, previous: Evidence | None, settings: Settings, 
     if score >= settings.threshold:
         return {**row, "action": "promote", "reason": "holdout score meets the threshold"}
     if previously_passed(previous, evidence):
-        # Use the evaluation time, not the time of a CI retry.
-        return {**row, "action": "retire", "eval_score": float(score),
-                "timestamp": evidence.newest.astimezone(timezone.utc).isoformat(),
-                "reason": "promoted skill regressed below the holdout threshold"}
+        receipt = retirement_record(evidence, score, settings)
+        return {**row, "action": "retire", "retirement": receipt, "eval_score": receipt["eval_score"],
+                "timestamp": receipt["timestamp"], "reason": "promoted skill regressed below the holdout threshold"}
     return {**row, "reason": "holdout score is below the threshold"}
 
 
-def retirement_record(row: Mapping[str, Any]) -> dict[str, Any]:
-    if row["action"] != "retire":
-        return {}
-    return {"status": "retired", "eval_score": row["eval_score"],
-            "timestamp": row["timestamp"], "threshold": row["threshold"]}
+def retirement_record(evidence: Evidence, score: Fraction, settings: Settings) -> dict[str, Any]:
+    # Use the evaluation time, not the time of a CI retry.
+    return {"status": "retired", "eval_score": float(score), "threshold": float(settings.threshold),
+            "timestamp": evidence.newest.astimezone(timezone.utc).isoformat()}
+
+
+def same_record(record: Mapping[str, Any], expected: Mapping[str, Any]) -> bool:
+    # Plain dict equality would accept false as a score of 0.0.
+    return json.dumps(record, sort_keys=True) == json.dumps(expected, sort_keys=True)
 
 
 def reject_row(kind: str | None, name: str, settings: Settings, now: datetime) -> dict[str, Any]:
@@ -315,15 +341,34 @@ def read_ledger(repo: Path, kind: str, name: str) -> tuple[dict[str, Any], Evide
     return record, evidence
 
 
+def valid_retirement(repo: Path, name: str, record: Mapping[str, Any], evidence: Evidence) -> bool:
+    path = request_path(repo, "skill", name).relative_to(repo).as_posix()
+    history = ledger_history(repo, "HEAD", path)
+    latest = next(history, None)
+    if latest is None:
+        return False
+    _, settings = latest
+    score = holdout_score(evidence)
+    return (not sample_shortfall(evidence, settings) and score < settings.threshold
+            and same_record(record, retirement_record(evidence, score, settings))
+            and previously_passed(last_pass(repo, path, name, history), evidence))
+
+
 def audit(repo: Path, name: str, settings: Settings, now: datetime) -> dict[str, Any] | None:
     """The row that blocks a skill this change does not touch, or None if it may stay as it is."""
     row = reject_row("skill", name, settings, now)
     try:
         record, evidence = read_ledger(repo, "skill", name)
+        if record:
+            if valid_retirement(repo, name, record, evidence):
+                return None
+            return {**row, "reason": "invalid retirement receipt for this skill"}
     except (OSError, ValueError) as e:
         return {**row, "reason": f"active skill: {e}"}
+    if shortfall := sample_shortfall(evidence, settings):
+        return {**row, "action": "hold", "reason": shortfall}
     score = holdout_score(evidence)
-    if record.get("status") == "retired" or score >= settings.threshold:
+    if score >= settings.threshold:
         return None
     return {**row, "eval_score": round(float(score), 6), "reason":
             "active skill is below the holdout threshold with no retirement recorded; "
@@ -333,16 +378,13 @@ def audit(repo: Path, name: str, settings: Settings, now: datetime) -> dict[str,
 def decide(repo: Path, base: str, kind: str, name: str, settings: Settings, now: datetime) -> dict[str, Any]:
     row = reject_row(kind, name, settings, now)
     try:
-        previous = promoted_skill(repo, base, kind, name, settings)
+        previous = promoted_skill(repo, base, kind, name)
         if not artifact_files(repo, kind, name) and not request_path(repo, kind, name).exists():
             return {**row, "action": "remove", "reason": "artifact removed; nothing to promote"}
         record, evidence = read_ledger(repo, kind, name)
         result = evaluate(evidence, previous, settings, now)
-        retirement = retirement_record(result)
-        if retirement:
-            result = {**result, "retirement": retirement}
-        # Plain dict equality would accept false as a score of 0.0.
-        if json.dumps(record, sort_keys=True) != json.dumps(retirement, sort_keys=True):
+        retirement = result.get("retirement", {})
+        if not same_record(record, retirement):
             if retirement:
                 # The regression stands whether or not the record carries it. The change stays
                 # blocked until it does; the row still logs the retirement CI computed.
@@ -356,10 +398,8 @@ def decide(repo: Path, base: str, kind: str, name: str, settings: Settings, now:
 
 
 def check(repo: Path, base: str, now: datetime) -> list[dict[str, Any]]:
-    settings = load_settings(repo, base)
-    # A raised threshold applies at once, or the next unrelated change would be the one to fail.
     own = parse_settings((repo / CONFIG).read_text(encoding="utf-8"), CONFIG)
-    settings = replace(settings, threshold=max(settings.threshold, own.threshold))
+    settings = effective_settings(load_settings(repo, base), own)
     targets, strays = artifacts(git(
         repo, "diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD", "--", ROOT))
     rows = [decide(repo, base, kind, name, settings, now) for kind, name in targets]
@@ -397,13 +437,13 @@ def run_request(repo: Path, kind: str, name: str, outcomes: Path) -> int:
     if not NAME.fullmatch(name):
         raise ValueError(f"name must match {NAME.pattern}, got {name!r}")
     settings = load_settings(repo, "HEAD")
-    previous = promoted_skill(repo, "HEAD", kind, name, settings)
+    previous = promoted_skill(repo, "HEAD", kind, name)
     request = {"schema": SCHEMA, "kind": kind, "name": name,
                "artifact_sha256": artifact_sha256(repo, kind, name), "outcomes": read_jsonl(outcomes)}
     evidence = parse_request(request, kind, name)
     if previous:
         result = evaluate(evidence, previous, settings, datetime.now(timezone.utc))
-        request.update(retirement_record(result))
+        request.update(result.get("retirement", {}))
     path = request_path(repo, kind, name)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(request, indent=2) + "\n", encoding="utf-8")

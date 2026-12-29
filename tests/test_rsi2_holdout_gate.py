@@ -287,7 +287,9 @@ def test_retirement_preserves_a_score_that_rounds_above_the_threshold(repo, caps
     assert record["eval_score"] == row["eval_score"] == 2 / 3 < record["threshold"]
 
 
-@pytest.mark.parametrize("change", [{"eval_score": 0.9}, {"eval_score": False}, {"timestamp": "2020-01-01T00:00:00Z"}])
+@pytest.mark.parametrize("change", [
+    {"eval_score": 0.9}, {"eval_score": False}, {"timestamp": "2020-01-01T00:00:00Z"}, {"threshold": 0.3},
+])
 def test_ci_recomputes_the_retirement_record(repo, capsys, change):
     promote(repo, outcomes((8, 8), (2, 8), age_days=1))
     git(repo, "tag", "promoted")
@@ -302,6 +304,11 @@ def test_ci_recomputes_the_retirement_record(repo, capsys, change):
     assert row["retirement"] == {"status": "retired", "eval_score": 0.0, "threshold": 0.05,
                                  "timestamp": rows[0]["at"]}
     assert "does not record this retirement" in row["reason"]
+
+    # A forged receipt that reached main must also fail the untouched-skill audit.
+    code, [row] = run(repo, capsys, base="HEAD")
+    assert (code, row["action"]) == (1, "reject")
+    assert "retirement" in row["reason"]
 
 
 def test_a_retirement_cannot_be_claimed_for_a_skill_that_still_passes(repo, capsys):
@@ -473,6 +480,78 @@ def test_raising_the_threshold_rejudges_active_skills(repo, capsys, threshold, c
     got, rows = run(repo, capsys, base="promoted")
     assert (got, [(r["skill_id"], r["eval_score"], r["threshold"]) for r in rows]) == (
         code, [("triage", 0.1, 0.2)] if code else [])
+
+
+def test_a_skill_can_retire_after_the_threshold_is_raised(repo, capsys):
+    promote(repo, outcomes((11, 18), (9, 18), age_days=1))
+    assert run(repo, capsys)[0] == 0
+    git(repo, "tag", "promoted")
+    write(repo, gate.CONFIG, json.dumps({**SETTINGS, "threshold": 0.2}))
+    commit(repo)
+    git(repo, "tag", "raised")
+
+    fresh = outcomes((11, 18), (9, 18))  # still +0.1, now below the bar
+    promote(repo, fresh)
+    for base in ("raised", "promoted"):
+        code, [row] = run(repo, capsys, base=base)
+        assert (code, row["action"]) == (0, "retire")
+        assert row["retirement"] == {"status": "retired", "eval_score": 0.1, "threshold": 0.2,
+                                     "timestamp": fresh[0]["at"]}
+
+    # A later threshold change does not invalidate a genuine receipt.
+    write(repo, gate.CONFIG, json.dumps(SETTINGS))
+    commit(repo)
+    assert run(repo, capsys, base="HEAD") == (0, [])
+
+
+def test_lowering_the_threshold_does_not_turn_a_rejection_into_a_promotion(repo, capsys):
+    write(repo, gate.CONFIG, json.dumps({**SETTINGS, "threshold": 0.2}))
+    commit(repo)
+    write(repo, gate.CONFIG, json.dumps(SETTINGS))
+    promote(repo, outcomes((11, 18), (9, 18), age_days=1))
+    assert run(repo, capsys, base="HEAD^")[0] == 1
+    promote(repo, outcomes((3, 8), (7, 8)))
+    code, [row] = run(repo, capsys, base="HEAD^")
+    assert (code, row["action"]) == (1, "reject")
+    assert "retirement" not in row
+
+
+@pytest.mark.parametrize("treatment,control", [((1, 1), (0, 1)), ((7, 7), (0, 8)), ((8, 8), (0, 7))])
+def test_an_untouched_skill_needs_enough_samples_in_each_arm(repo, capsys, treatment, control):
+    promote(repo, outcomes(treatment, control))
+    code, [row] = run(repo, capsys, base="HEAD")
+    assert (code, row["action"], row["eval_score"]) == (1, "hold", None)
+    assert "8 required" in row["reason"]
+
+
+@pytest.mark.parametrize("prior_pass,passed,score", [
+    (True, 2, None),    # status only
+    (False, 2, -0.4),   # matching fields, but never promoted
+    (True, 11, 0.05),   # matching fields, but still passes
+])
+def test_an_untouched_retirement_requires_a_real_regression_and_receipt(
+        repo, capsys, prior_pass, passed, score):
+    promote(repo, outcomes((8 if prior_pass else 1, 8), (2, 8), age_days=1))
+    path = gate.request_path(repo, "skill", "triage")
+    rows = outcomes((passed, 18), (10, 18))
+    ledger = {**json.loads(path.read_text()), "outcomes": rows, "status": "retired"}
+    if score is not None:
+        ledger.update(eval_score=score, threshold=0.05, timestamp=rows[0]["at"])
+    path.write_text(json.dumps(ledger))
+    commit(repo)
+    code, [row] = run(repo, capsys, base="HEAD")
+    assert (code, row["action"]) == (1, "reject")
+    assert "retirement" in row["reason"]
+
+
+def test_a_local_receipt_cannot_retire_a_skill_with_no_committed_ledger(repo, capsys):
+    promote(repo, outcomes((8, 8), (2, 8), age_days=1))
+    promote(repo, outcomes((3, 8), (7, 8)))
+    git(repo, "rm", "--cached", "rsi2/promotions/skills/triage.json")
+    git(repo, "commit", "-qm", "leave the receipt only in the working tree")
+    code, [row] = run(repo, capsys, base="HEAD")
+    assert (code, row["action"]) == (1, "reject")
+    assert "retirement" in row["reason"]
 
 
 @pytest.mark.parametrize("lose", ["rsi2/promotions/skills/triage.json", "rsi2/skills/triage/BODY.md"])

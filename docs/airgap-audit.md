@@ -134,10 +134,10 @@ and its list stays there.
 
 | Project | Commit | Egress points | Blocked | Outside the gate |
 |---|---|---:|---:|---:|
-| SelfForge | `9ba62cd` | 190 | 185 | 5 |
-| Remnic | `c1fddab` | 212 | 202 | 10 |
-| Coreglass | `0cbc928` | 14 | 14 | 0 |
-| NeuralSplice | `5bf99d3` | 275 | 272 | 3 |
+| SelfForge | with this tool added | 194 | 189 | 5 |
+| Remnic | `c1fddab` | 227 | 217 | 10 |
+| Coreglass | `0cbc928` | 16 | 16 | 0 |
+| NeuralSplice | `07e81b9` | 289 | 286 | 3 |
 
 What to know before relying on it:
 
@@ -149,8 +149,10 @@ What to know before relying on it:
   Fonts.
 - **Go, Zig, C and Qt share one probe**, a direct `connect` system call. No Go or
   Zig program was run.
-- JavaScript, Go, Zig, C, QML, Swift and Kotlin are matched by pattern. A
-  command whose name is held in a variable is not listed.
+- **The list can miss a site.** Python clients come from a table of known
+  libraries, and JavaScript, Go, Zig, C, QML, Swift and Kotlin are matched by
+  pattern. A command whose name is held in a variable is not listed. A site the
+  list misses is still blocked when it runs under the gate.
 
 To list what one run tried to reach, use
 `tools/ci_airgap_smoke.py --log blocked.jsonl COMMAND`. It appends each blocked

@@ -41,6 +41,14 @@ PYTHON_SINKS = {
     "socket.gethostbyname": "socket",
     "socket.socket": "socket",
     "asyncio.open_connection": "socket",
+    "ftplib.FTP": "socket",
+    "ftplib.FTP_TLS": "socket",
+    "imaplib.IMAP4": "socket",
+    "imaplib.IMAP4.error": None,
+    "imaplib.IMAP4_SSL": "socket",
+    "smtplib.SMTP": "socket",
+    "smtplib.SMTP_SSL": "socket",
+    "zeroconf.Zeroconf": "socket",
     "requests": "requests",
     "httpx": "httpx",
     "httpx.Timeout": None,
@@ -63,11 +71,18 @@ PYTHON_SINKS = {
     "boto3": "vendor-sdk",
     "wandb": "vendor-sdk",
     "vllm.LLM": "hf-from_pretrained",
+    "vllm.model_executor.model_loader.get_model": "hf-from_pretrained",
+    "mlx_lm.load": "hf-from_pretrained",
+    "mlx_lm.utils.load": "hf-from_pretrained",
+    "sentence_transformers.SentenceTransformer": "hf-from_pretrained",
     "torch.hub": "vendor-sdk",
     "torch.distributed.init_process_group": "torch-distributed",
 }
 # Model loaders take a local path or a Hub repo id; only the caller knows which.
 LOADER_METHODS = {"from_pretrained", "from_config_pretrained"}
+# Named plainly enough to count whatever they are called on: an event loop, or a
+# socket module kept in an attribute.
+SOCKET_METHODS = {"create_connection", "create_datagram_endpoint", "open_connection"}
 
 NET_PROGRAMS = {
     "aws", "curl", "docker", "gcloud", "gh", "gsutil", "harbor", "hf",
@@ -76,6 +91,9 @@ NET_PROGRAMS = {
     "vllm", "wget",
 }
 NET_GIT = {"clone", "fetch", "ls-remote", "pull", "push", "submodule"}
+# Too common as words to look for in text; counted where Python starts them.
+STARTED_PROGRAMS = {"claude", "codex", "omp", "pnpm", "qmd", "tailscale"}
+STARTERS = {"Popen", "call", "check_call", "check_output", "create_subprocess_exec", "run"}
 SHELL_CMD = re.compile(
     r"(?:^|[;&|(`]|\$\(|\b(?:then|do|else|if|while|until|timeout\s+\S+|sudo|exec)\s)\s*!?\s*"
     r"(?:\w+=\S*\s+)*(?:"
@@ -105,13 +123,15 @@ NODE_SINKS = [
         r"(?![^()]*\)\s*(?::[^=;]*)?\{)")),
     # The global handed over as a default: `opts.fetchImpl ?? fetch`.
     ("node-fetch", re.compile(r"(?:\?\?|\|\||[^=!<>]=)\s*\(?((?:globalThis\.)?fetch)\b(?!\s*[(\w.:=])")),
-    ("node-fetch", re.compile(r"\bnew\s+(OpenAI|Anthropic|WebSocket|EventSource)\s*\(")),
+    ("node-fetch", re.compile(
+        r"\bnew\s+(OpenAI|Anthropic|Honcho|WebSocket|EventSource|StreamableHTTPClientTransport|SSEClientTransport)\s*\(")),
+    ("node-http", re.compile(r"(?<![\w$.])(axios(?:\.(?:get|post|put|patch|delete|head|request))?)\s*\(")),
     ("node-http", re.compile(r"\b(https?\.(?:request|get)|https?Request)\s*\(")),
     ("node-socket", re.compile(
         r"\b((?:net|tls)\.(?:connect|createConnection)|dgram\.createSocket|dns\.(?:lookup|resolve\w*))\s*\(")),
 ]
-# In a file that imports node:http(s): the bare import, or a transport picked by URL scheme.
-NODE_HTTP_IMPORT = re.compile(r"[\"']node:https?[\"']")
+# In a file that imports one of these: the bare import, or a transport picked by URL scheme.
+NODE_HTTP_IMPORT = re.compile(r"[\"'](?:(?:node:)?https?|undici)[\"']")
 NODE_REQUEST = ("node-http", re.compile(r"(?<![\w$.])((?:transport\.)?request)\s*\("))
 NATIVE_SINKS = {
     ".go": [("native", re.compile(
@@ -121,14 +141,15 @@ NATIVE_SINKS = {
     # Qt's connect() wires signals; the socket call always passes an address.
     ".c": [("native", re.compile(
                r"(?<![\w.>])((?:::)?connect(?=\s*\([^;]*addr)|getaddrinfo|curl_easy_perform)\s*\(")),
-           ("native", re.compile(r"\b(QNetworkAccessManager|QTcpSocket|QUdpSocket|QWebSocket)\b(?!\s*[>:])"))],
+           ("native", re.compile(r"\b(QNetworkAccessManager|QTcpSocket|QUdpSocket|QWebSocket)\b(?!\s*[>:])")),
+           ("native", re.compile(r"(?:\.|->)(connectToHost|(?:get|post|put)(?=\((?:QNetworkRequest|request)\b))\s*\("))],
     ".qml": [("native", re.compile(r"\bnew\s+(XMLHttpRequest)\b")),
              ("native", re.compile(r"^\s*(WebSocket|WebEngineView)\s*\{", re.M)),
              ("browser", re.compile(r"\b(openUrlExternally)\s*\("))],
     # Phone and macOS apps. The gate is Linux only, so these stay outside it.
     ".swift": [("device", re.compile(
         r"\b((?:\w*[sS]ession|shared)\.(?:data|bytes|upload|download|\w+Task)|NWConnection)\s*\("))],
-    ".kt": [("device", re.compile(r"(?:\.|\b)(newCall|newWebSocket|openConnection|Socket)\s*\("))],
+    ".kt": [("device", re.compile(r"(?:\.|\b)(newCall|newWebSocket|openConnection|Socket|loadUrl(?!\(\"about:))\s*\("))],
 }
 NATIVE_SINKS |= dict.fromkeys((".cc", ".cpp", ".h", ".hpp", ".m", ".mm"), NATIVE_SINKS[".c"])
 # JavaScript under one of these is loaded by a page, not by Node.
@@ -194,7 +215,22 @@ class _Python(ast.NodeVisitor):
                 for k in node.keywords)
             self.add(node, "hf-from_pretrained",
                      ast.unparse(node.func) + (" [local_files_only]" if local else ""))
+        elif isinstance(node.func, ast.Attribute) and node.func.attr in SOCKET_METHODS:
+            self.add(node, "socket", ast.unparse(node.func))
+        self._started(node)
         self.generic_visit(node)
+
+    def _started(self, node: ast.Call) -> None:
+        function = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", None)
+        if function not in STARTERS or not node.args:
+            return
+        first = node.args[0]
+        if isinstance(first, (ast.List, ast.Tuple)) and first.elts:
+            first = first.elts[0]
+        if isinstance(first, ast.Constant) and isinstance(first.value, str):
+            program = first.value.rsplit("/", 1)[-1]
+            if program in STARTED_PROGRAMS:
+                self.add(node, "spawn", program)
 
     def _text(self, node: ast.AST, text: str) -> None:
         # Command lines are often built far from where they run, so every string

@@ -60,6 +60,45 @@ jobs:
           tar -xzf /tmp/lxe-upstream.tar.gz -C /tmp/lxe-upstream --strip-components=1
           python3 scripts/build_lxe_pairs.py --src /tmp/lxe-upstream --check
 
+  # The Lean 4 kernel-proof benchmark Coreglass runs, from a pinned Coreglass
+  # commit and with the same pinned Lean archive as its lean-proof-bench.yml.
+  # When bumping the ref, update REQUIRED in scripts/lean_kernel_proof_gate.py.
+  lean4-kernel-proofs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: joshuaswarren/coreglass
+          ref: 999d932ceb96cd61b7bad2afd5888afb57a6728f
+          path: coreglass
+          persist-credentials: false
+      - name: install pinned Lean 4
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/lean4"
+          mkdir -p "$work"
+          if ! command -v zstd >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y zstd
+          fi
+          archive="$work/lean.tar.zst"
+          curl -fL --retry 2 -o "$archive" \
+            https://github.com/leanprover/lean4/releases/download/v4.5.0/lean-4.5.0-linux.tar.zst
+          echo "54d43593431452809096b24d3588b222feb20c1f77367fb69a7ed3a34569affb  $archive" | sha256sum -c -
+          tar --zstd -xf "$archive" -C "$work"
+          echo "$work/lean-4.5.0-linux/bin" >> "$GITHUB_PATH"
+      - name: run the Coreglass Lean 4 kernel-proof benchmark
+        run: python3 coreglass/tools/lean_proof_bench.py --out coreglass/out/lean-proof-evidence.json
+      - name: report pass/fail per kernel spec
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          python3 scripts/lean_kernel_proof_gate.py coreglass/out/lean-proof-evidence.json | tee -a "$GITHUB_STEP_SUMMARY"
+
   python:
     runs-on: ubuntu-latest
     timeout-minutes: 30

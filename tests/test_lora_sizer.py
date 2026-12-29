@@ -8,10 +8,12 @@ import pytest
 from selfforge.__main__ import main
 from selfforge.lora_sizer import (
     CapacityPoint,
+    TargetModule,
     capacity_curve,
     fisher_wilks_curve,
     fit_log_logistic,
     read_calibration_jsonl,
+    recommend_layout,
     recommend_rank,
     score_live_jsonl,
     score_offline_jsonl,
@@ -264,6 +266,110 @@ def test_sizing_boundary_zero_data_and_under_vs_over_capacity():
         recommend_rank(100, curve, target=1.1)
 
 
+def test_layout_chooses_fewest_weights_not_lowest_rank():
+    q = TargetModule("q_proj", 8, 8, 2)
+    v = TargetModule("v_proj", 4, 8, 2)
+    # 95 / 0.5 = 190 weights. Joint rank 4 costs 224; q-only rank 6 costs 192.
+    plan = recommend_layout(100, [(q, v), (q,)], capacity_bits_per_param=0.5, weight_bits=8)
+    assert (plan.minimum_parameters, plan.minimum_parameter_bits) == (190, 1520)
+    best = plan.recommended_layout
+    assert best.target_modules == (q,)
+    assert (best.rank, best.trainable_parameters, best.parameter_bits) == (6, 192, 1536)
+    assert best.capacity_bits == 96 and plan.status == "meets_target"
+
+    # A rank cap changes the choice. Assessing rank 1 must not change it again.
+    capped = recommend_layout(100, [(q, v), (q,)], capacity_bits_per_param=0.5, max_rank=4, check_rank=1)
+    assert capped.recommended_layout.target_modules == (q, v)
+    assert capped.recommended_layout.rank == 4
+    assert capped.recommended_layout.parameter_bits == 224 * 16
+    assert (capped.assessed_layout.parameter_bits, capped.assessed_layout.capacity_bits) == (56 * 16, 28)
+    assert capped.status == "under_capacity" and "67 bits" in capped.warnings[0]
+
+
+def test_layout_exact_decimal_ceiling_and_large_integer_cost():
+    # Binary float division gives 4.2 / 0.7 = 6.000000000000001.
+    modules = [(TargetModule("k_proj", 2, 4),)]
+    exact = recommend_layout(4.2, modules, capacity_bits_per_param=0.7, target=1)
+    assert exact.minimum_parameters == 6 and exact.recommended_layout.rank == 1
+    assert exact.status == "meets_target"
+    above = recommend_layout(math.nextafter(4.2, math.inf), modules, capacity_bits_per_param=0.7, target=1)
+    assert above.minimum_parameters == 7 and above.recommended_layout.rank == 2
+
+    # This target is slightly above 0.2, even though it rounds to 0.2 as a float.
+    short = recommend_layout(0.6666666666666667, [(TargetModule("v", 1, 1),)],
+                             capacity_bits_per_param=0.1, target=0.3)
+    assert short.minimum_parameters == 3 and short.recommended_layout is None
+    assert short.status == "under_capacity"
+
+    count = 2**53 + 1
+    large = recommend_layout(1, [(TargetModule("v", 1, 2, count),)], capacity_bits_per_param=1)
+    assert large.recommended_layout.parameter_bits == 3 * count * 16
+    assert large.status == "over_capacity" and "held-out" in large.warnings[0]
+
+
+def test_layout_zero_unreachable_and_ties():
+    wide = (TargetModule("q", 2, 6),)
+    narrow = (TargetModule("v", 2, 2),)
+    tied = recommend_layout(8, [narrow, wide], target=1, capacity_bits_per_param=1)
+    assert tied.recommended_layout.target_modules == wide and tied.recommended_layout.rank == 1
+    zero = recommend_layout(0, [wide], capacity_bits_per_param=1, check_rank=1)
+    assert zero.recommended_layout.rank == zero.recommended_layout.parameter_bits == 0
+    assert zero.status == "over_capacity"
+    short = recommend_layout(20, [narrow, wide], capacity_bits_per_param=1, max_rank=8)
+    assert short.recommended_layout is None and short.status == "under_capacity"
+    assert short.assessed_layout.target_modules == wide
+    assert short.assessed_layout.rank == 2 and short.assessed_layout.capacity_bits == 16
+
+
+@pytest.mark.parametrize("option, value", [
+    ("capacity_bits_per_param", 0), ("capacity_bits_per_param", math.nan),
+    ("weight_bits", True), ("weight_bits", 1.5), ("max_rank", 0), ("check_rank", 3),
+    ("target", 1.1), ("overcapacity_ratio", 0.5),
+])
+def test_layout_invalid_options(option, value):
+    options = {"capacity_bits_per_param": 1, option: value}
+    with pytest.raises(ValueError):
+        recommend_layout(10, [(TargetModule("q", 2, 6),)], **options)
+
+
+def test_layout_rejects_empty_or_ambiguous_targets():
+    q = TargetModule("q", 2, 2)
+    for layouts in ([], [()], [(q, q)]):
+        with pytest.raises(ValueError, match="layout"):
+            recommend_layout(8, layouts, capacity_bits_per_param=1)
+    with pytest.raises(ValueError, match="count"):
+        TargetModule("k", 8, 4, -1)
+
+
+def test_cli_trace_selects_named_layout(tmp_path, capsys):
+    path = jsonl(tmp_path, [{"nlls": [math.log(2), math.log(4)]}, {"nlls": [math.log(2)]}])
+    args = ["size-lora", "--offline", str(path), "--layout", "q=4x4:2", "--layout", "q=4x4,v=2x2",
+            "--capacity-bits-per-param", "0.125", "--target", "1", "--weight-bits", "8"]
+    assert main(args) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["dataset"] == {"bits": 4, "supervised_tokens": 3, "bits_per_token": 4 / 3}
+    assert result["recommended_rank"] == 2 and result["status"] == "meets_target"
+    assert result["recommended_layout"]["target_modules"] == [{"name": "q", "rows": 4, "columns": 4, "count": 2}]
+    assert result["recommended_layout"]["parameter_bits"] == result["minimum_parameter_bits"] == 256
+    assert result["assessed_capacity_bits"] == 4
+
+
+@pytest.mark.parametrize("args, message", [
+    (["--layout", "q=4x4"], "--capacity-bits-per-param"),
+    (["--layout", "q=4x4,q=4x4", "--capacity-bits-per-param", "1"], "duplicate"),
+    (["--layout", "q=4x0"], "ROWSxCOLS"),
+    (["--layout", "4x8"], "NAME="),
+    (["--matrix", "4x4", "--capacity-bits-per-param", "1"], "--layout"),
+    (["--matrix", "4x4", "--weight-bits", "0"], "weight_bits"),
+    (["--layout", "q=4x4", "--calibration", "unused", "--capacity-bits-per-param", "1"], "--calibration"),
+])
+def test_cli_layout_errors(tmp_path, capsys, args, message):
+    path = jsonl(tmp_path, [{"nlls": [1]}])
+    with pytest.raises(SystemExit, match="2"):
+        main(["size-lora", "--offline", str(path), *args])
+    assert message in capsys.readouterr().err
+
+
 def test_cli_offline_entry_point_and_unreachable_rank(tmp_path):
     path = jsonl(tmp_path, [{"loss": 20, "num_tokens": 5}])
     command = [sys.executable, "-m", "selfforge", "size-lora", "--offline", str(path),
@@ -273,6 +379,7 @@ def test_cli_offline_entry_point_and_unreachable_rank(tmp_path):
     assert result["dataset"] == {"bits": 100, "supervised_tokens": 5, "bits_per_token": 20}
     assert result["recommended_rank"] is None and result["status"] == "under_capacity"
     assert result["capacity_curve"][-1]["rank"] == 2
+    assert result["capacity_curve"][-1]["parameter_bits"] == 2 * (8 + 12) * 16
 
 
 def test_cli_empirical_and_invalid_combinations(tmp_path, capsys):
@@ -285,6 +392,7 @@ def test_cli_empirical_and_invalid_combinations(tmp_path, capsys):
     result = json.loads(capsys.readouterr().out)
     assert result["recommended_rank"] == 2 and result["capacity_method"] == "joint_empirical"
     assert result["capacity_curve"][-1]["joint_to_additive_ratio"] > 1
+    assert result["capacity_curve"][-1]["trainable_parameters"] == 2 * 2 * (8 + 10)
     with pytest.raises(SystemExit, match="2"):
         main([*args, "--model", "unexpected"])
     assert "require --dataset" in capsys.readouterr().err
@@ -301,3 +409,9 @@ def test_cli_live_uses_local_model(tmp_path, tiny_hf_model, capsys):
     assert result["dataset"]["supervised_tokens"] == 2
     assert result["dataset"]["bits"] == pytest.approx(score_live_jsonl(dataset, model, tokenizer).bits)
     assert result["recommended_rank"] == 1
+
+    assert main(["size-lora", "--dataset", str(dataset), "--model", str(model_dir),
+                 "--layout", "attn.c_attn=8x24", "--capacity-bits-per-param", "0.25"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["dataset"] == result["dataset"]
+    assert plan["recommended_layout"]["parameter_bits"] == 32 * 16

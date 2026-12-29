@@ -79,6 +79,47 @@ python3 -m selfforge size-lora --dataset sft.jsonl --model /path/to/base \
 
 ## 2. Choose the capacity model
 
+### Compare target layouts with a known bits-per-parameter estimate
+
+Use `--layout` once per candidate. Within one layout, separate targets with
+commas. `NAME=ROWSxCOLS:COUNT` describes `COUNT` independent copies of that
+linear map. The count defaults to one. Use the actual dimensions, including
+smaller key and value projections. Count each adapted weight once. The tool
+does not inspect the checkpoint to resolve module names.
+
+```sh
+printf '%s\n' '{"loss":2,"num_tokens":50}' > base-losses.jsonl
+python3 -m selfforge size-lora --offline base-losses.jsonl --loss-unit bits \
+  --layout q_proj=8x8:2 --layout q_proj=8x8:2,v_proj=4x8:2 \
+  --capacity-bits-per-param 0.5 --weight-bits 16 --max-rank 4
+```
+
+- **Storage is exact.** For each matrix, the two LoRA factors have
+  `rank × (rows + columns)` trainable parameters. Sum across copies and
+  targets. Multiply by `--weight-bits` (default 16) for `parameter_bits`.
+  This counts the A and B weights only, not biases, optimizer state, file
+  headers or the frozen model. `--matrix` reports these costs per rank too.
+- **Capacity is an assumption.** Estimate `--capacity-bits-per-param` from
+  the reduction in supervised code length per trainable parameter on comparable
+  probe runs. The example rate is illustrative. This model assumes the same
+  rate across ranks and layouts. It does not treat weight precision as the
+  amount the adapter can learn. Use joint calibration below when rates vary.
+- The minimum parameter count is `ceil(target_bits / capacity_bits_per_param)`.
+  `minimum_parameter_bits` is its storage cost before rank rounding. Each
+  layout rounds up to a whole rank, subject to `--max-rank` and its smallest
+  dimension. The tool selects the qualifying layout with the fewest weights.
+  Ties favor lower rank, then input order. `--check-rank` assesses that same
+  layout without changing the recommendation.
+
+The example targets 95 of 100 bits. It needs at least 190 parameters (3,040
+storage bits). The first layout needs rank 6, above the cap. The second
+needs rank 4: `4 × (2 × 16 + 2 × 12) = 224` parameters, or 3,584 storage
+bits. Its estimated capacity is 112 bits. If no layout fits,
+`recommended_layout` is `null` and `assessed_layout` shows the highest
+available capacity unless you specify `--check-rank`. If even rank 1 has
+excess capacity, try fewer targets. No budget guarantees against memorization.
+Check held-out performance before you commit to a training run.
+
 ### One target matrix: Fisher/Wilks
 
 Under a local quadratic likelihood approximation, with a Kronecker-factored

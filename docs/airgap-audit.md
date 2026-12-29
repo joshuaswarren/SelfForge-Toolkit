@@ -183,3 +183,39 @@ for any command:
 - `verdict`: `PASS` only if there were no calls and the command succeeded
 
 The receipt covers what those commands ran, not every script in the repository.
+
+## The five projects together
+
+`tools/airgap_stack_smoke.py` runs SelfForge, NeuralSplice, Remnic, Darkhorse
+and Coreglass in one network namespace whose only interface is loopback:
+
+1. SelfForge makes a tiny model and serves it.
+2. NeuralSplice puts its native door in front of that model.
+3. Remnic's built server stores a memory and recalls it.
+4. Darkhorse recalls from Remnic, asks the model through the door, and sends the
+   turn back to Remnic. The step passes only if the recalled memory reached the
+   SelfForge model.
+5. Coreglass scans the model's weights and times the door against the model.
+
+```bash
+python3 tools/airgap_stack_smoke.py --receipt receipt.json \
+  --repo remnic=../remnic --repo darkhorse=../darkhorse \
+  --repo coreglass=../coreglass --repo neuralsplice=../neuralsplice
+```
+
+Remnic's server and NeuralSplice's `splice-engine-door` must be built first. The
+receipt has one `verdict`, one `outbound_cloud_calls`, and the commit, verdict
+and calls of each project. The count is `null`, and the run fails, if attempts
+could not be counted.
+
+Darkhorse is private, so the run of all five is in its own CI. The
+`airgap-stack-smoke` workflow here runs the other four, and its receipt says
+`INCOMPLETE`, not `PASS`.
+
+What it does not show:
+
+- The model is random and tiny. This tests the wiring, not the answers.
+- It drives Darkhorse's Remnic client and NeuralSplice backend, not the desktop
+  daemon.
+- A UDP socket that connects and never sends is not counted, nor is a Unix
+  socket to a daemon on the host.

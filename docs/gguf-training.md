@@ -82,18 +82,19 @@ Things to watch in the log:
 | Setting | Value | Why |
 |---|---|---|
 | Load | `gguf_packed=True`, `offload_layers="auto"` | packed blocks, no 16-bit copy; VRAM first, then system RAM, then SSD |
-| LoRA targets | `q_proj k_proj v_proj o_proj in_proj_qkv in_proj_z out_proj` | attention + Gated DeltaNet; routed experts, vision tower and engram table stay frozen |
-| LoRA | r 16, alpha 16, dropout 0 | Unsloth Qwen4 recipe (`--lora-r`, `--lora-alpha` override) |
+| LoRA targets | `q_proj k_proj v_proj o_proj` in checkpoint-declared full-attention layers | Gated DeltaNet, routed experts, vision tower and engram table stay frozen |
+| LoRA | r 32, alpha 64, dropout 0 | default WB #125 recipe; `--lora-mode all` restores r 16 / alpha 16 and the legacy attention + Gated DeltaNet scope |
 | Batch | 1, gradient accumulation 4, `--seq-len 1024` | Unsloth's recommended first run |
 | Optimizer | `adamw_8bit`, lr 2e-4, warmup 5, weight decay 0.001 | Unsloth Qwen4 recipe |
 | Export | `save_method="lora"`, `q8_0` | adapter only; the base GGUF is never rewritten |
 
 ## Going on in Gen-7
 
-`--lora-mode attention` trains the recipe of the Gen-7 `qwen4_lora` preset:
+The default `--lora-mode attention` matches the Gen-7 `qwen4_lora` preset:
 rank 32, alpha 64, on the full-attention projections. `gen7_qwen4.load`
-takes `OUT/adapter` of such a run as the policy to go on from. It refuses an
-adapter of the default mode, which has another rank and other layers.
+takes `OUT/adapter` of such a run as the policy to go on from. It refuses
+an adapter trained with legacy `--lora-mode all`, which has another rank
+and targets other layers.
 `tests/test_wb330_338_cross_module.py` checks this on a tiny Qwen4 with
 Unsloth replaced by a stand-in. On the real model the module names that
 Unsloth saves have not been compared; `load` refuses names it does not

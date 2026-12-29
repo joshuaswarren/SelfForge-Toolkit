@@ -5,6 +5,7 @@ Run: python3 -m pytest tests/test_checkpoint_contamination_audit.py
 from __future__ import annotations
 
 import json
+import random
 import subprocess
 import sys
 from pathlib import Path
@@ -120,6 +121,31 @@ def test_document_shorter_than_n_words_is_matched_whole_on_word_boundaries():
     assert (miss["verdict"], miss["overlap"]) == ("clean", 0.0)
 
 
+@pytest.mark.parametrize("n", [1, 2, 3, 4, 5, 6, 13])
+def test_overlap_equals_a_full_ngram_comparison(n):
+    rng = random.Random(n)
+
+    def text(low, high):
+        return " ".join(rng.choice("abcde") for _ in range(rng.randint(low, high)))
+
+    for _ in range(200):
+        docs = {f"d{i}": text(n, 40) for i in range(3)}
+        copied = rng.choice(list(docs.values())).split()[rng.randint(0, 5):]
+        train = [("t0", text(0, 60)), ("t1", text(0, 60)), ("leak", f"{text(0, 20)} {' '.join(copied)} {text(0, 20)}")]
+        rows = {source: cca.pc.word_ngrams(t, n) for source, t in train}
+        got = cca.overlaps(docs, train, n)
+        for doc, body in docs.items():
+            grams = cca.pc.word_ngrams(body, n)
+            shared = {source: len(grams & seen) for source, seen in rows.items()}
+            assert got[doc]["overlap"] == len(grams & frozenset().union(*rows.values())) / len(grams)
+            assert got[doc]["best_source"] == (max(shared, key=shared.get) if any(shared.values()) else None)
+
+
+def test_norm_text_collapses_every_kind_of_whitespace():
+    for space in filter(str.isspace, map(chr, range(sys.maxunicode + 1))):
+        assert cca.pc.norm_text(f"{space}The{space} {space}CAT{space}") == "the cat"
+
+
 def test_small_category_is_unscreened_never_clean():
     losses, cats, texts = _setup({"x": [4.0, 3.0, 0.5], "y": [4.0, 3.0, 2.7]})
     cats["x"] = cats["y"] = "rare"
@@ -142,6 +168,7 @@ def _row(doc="d", category="c", checkpoint=1, loss=2.0):
     ([_row(loss=float("nan"))], "finite"),
     ([_row(loss=0.0)], "finite and > 0"),
     ([_row(loss=True)], "finite"),
+    ([_row(loss=10 ** 400)], "finite and > 0"),
     ([_row(checkpoint="10")], "integer step"),
     ([_row(doc="")], "doc_id"),
 ])
@@ -212,3 +239,38 @@ def test_cli_bad_input_exits_2(tmp_path):
                   "--train", _write(tmp_path / "t.jsonl", []), "--out-dir", str(tmp_path / "out")])
     assert e.value.code == 2
     assert not (tmp_path / "out").exists()
+
+
+def test_extreme_loss_change_is_refused_by_name_not_crashed():
+    # both rows pass load_losses (finite, > 0), but the interval ratio leaves
+    # the float range: log would crash on the underflow and silently go inf on
+    # the overflow
+    losses = {d: dict(zip(STEPS, c, strict=True)) for d, c in
+              ({"a": (1e300, 5e-324, 1.0), "b": (1.0, 1e308, 1.0)} |
+               {f"p{i}": (4.0, 3.0, 2.7) for i in range(5)}).items()}
+    cats = dict.fromkeys(losses, "code")
+    with pytest.raises(ValueError, match="overflows the float range"):
+        cca.loss_drops(losses, cats)
+
+
+def test_cross_interval_exp_overflow_clamps_to_a_finite_drop():
+    # doc "up" rises 1e308x while the peers fall as far as a finite ratio
+    # allows: the exp of the change gap overflows, the verdict must stay
+    # "not flagged" and the report must stay JSON-serializable
+    losses = {"up": dict(zip(STEPS, (1.0, 1e308, 1e308), strict=True))}
+    losses |= {f"p{i}": dict(zip(STEPS, (1e8, 1e-300, 1e-300), strict=True)) for i in range(5)}
+    cats = dict.fromkeys(losses, "code")
+    texts = {d: " ".join(f"{d}-{i}" for i in range(40)) for d in losses}
+    report = cca.audit(losses, cats, texts, [])
+    assert report["documents"]["up"]["verdict"] == "clean"
+    json.dumps(report)  # no Infinity literals in the receipt
+    import math
+    assert all(math.isfinite(i["drop"]) and math.isfinite(d["max_drop"])
+               for d in report["documents"].values() for i in d["flagged_intervals"]
+               if d["max_drop"] is not None)
+
+
+def test_falling_document_still_flagged_after_the_guards():
+    losses, cats, texts = _setup({"x": (4.0, 1.0, 0.9)})
+    report = cca.audit(losses, cats, texts, [])
+    assert report["documents"]["x"]["verdict"] == "loss_only"

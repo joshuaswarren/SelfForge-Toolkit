@@ -158,6 +158,62 @@ class GgufSide(unittest.TestCase):
             "qwen4exp.ple.head_vocab_sizes": 256})
         self.assertEqual(ve.audit_gguf(gg), [])
 
+    def _write_gguf_array(self, arch: str, fields: dict, sub_type) -> Path:
+        from gguf import GGUFWriter, GGUFValueType
+        out = Path(self.tmp.name) / "model.gguf"
+        w = GGUFWriter(str(out), arch)
+        w.add_string("general.architecture", arch)
+        for k, v in fields.items():
+            w.add_key_value(k, list(v), GGUFValueType.ARRAY,
+                            sub_type=sub_type)
+        w.write_header_to_file()
+        w.write_kv_data_to_file()
+        w.write_tensors_to_file()
+        w.close()
+        return out
+
+    def test_audit_refuses_a_float_typed_ple_field(self):
+        # A PLE field stored through a float dtype is exactly the corruption
+        # family this audit hunts — and the old size-1-int filter read zero
+        # values from it, then printed "PASS (no bf16-grid corruption)".
+        from gguf import GGUFValueType
+        gg = self._write_gguf_array("qwen4exp", {
+            "qwen4exp.ple.head_vocab_sizes": [10027008.0, 10027008.0]},
+            GGUFValueType.FLOAT64)
+        errs = ve.audit_gguf(gg)
+        self.assertEqual(len(errs), 1)
+        self.assertIn("PLE-UNREADABLE qwen4exp.ple.head_vocab_sizes", errs[0])
+
+    def test_audit_refuses_a_ple_field_with_no_large_constants(self):
+        # Every value <= 256: nothing the bf16-grid signature can judge was
+        # readable, so the audit must not claim a clean pass.
+        from gguf import GGUFValueType
+        gg = self._write_gguf_array("qwen4exp", {
+            "qwen4exp.ple.head_offsets": [0, 16, 32]},
+            GGUFValueType.UINT64)
+        errs = ve.audit_gguf(gg)
+        self.assertEqual(len(errs), 1)
+        self.assertIn("PLE-UNREADABLE qwen4exp.ple.head_offsets", errs[0])
+
+    def test_audit_passes_a_clean_uint64_ple_field(self):
+        # True constants are odd primes — off the bf16 grid, integer-typed.
+        from gguf import GGUFValueType
+        gg = self._write_gguf_array("qwen4exp", {
+            "qwen4exp.ple.head_vocab_sizes": [10000019, 10000079],
+            "qwen4exp.ple.layer_multipliers": [23703573157769]},
+            GGUFValueType.UINT64)
+        self.assertEqual(ve.audit_gguf(gg), [])
+
+    def test_audit_catches_ongrid_uint64_ple_array(self):
+        from gguf import GGUFValueType
+        gg = self._write_gguf_array("qwen4exp", {
+            "qwen4exp.ple.head_vocab_sizes": [
+                ve.bf16_round_i64(10000019), ve.bf16_round_i64(10000079)]},
+            GGUFValueType.UINT64)
+        errs = ve.audit_gguf(gg)
+        self.assertEqual(len(errs), 1)
+        self.assertIn("BF16-GRID qwen4exp.ple.head_vocab_sizes", errs[0])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -273,6 +273,98 @@ class TestManifest:
         t._write_manifest(mpath, t.build_index(["traces"]).manifest())
         assert t.verify_manifest(mpath)["ok"] is True
 
+    def test_verify_parallel_matches_serial_byte_for_byte(self, tmp_path):
+        d = tmp_path / "traces"
+        write_jsonl(d / "a.jsonl", ROWS)
+        write_jsonl(d / "b.jsonl", [ROWS[2], {"id": 9, "task": "x", "text": "y"}])
+        write_jsonl(d / "c.jsonl", [{"id": i, "task": "t", "text": "z"} for i in range(5)])
+        mpath = tmp_path / "manifest.json"
+        t._write_manifest(mpath, t.build_index([d]).manifest())
+        serial = t.verify_manifest(mpath, workers=1)
+        parallel = t.verify_manifest(mpath, workers=4)
+        assert serial["ok"] is True and parallel["ok"] is True
+        assert serial == parallel  # reports + failures in manifest order either way
+
+    def test_verify_parallel_flags_the_same_failures(self, tmp_path):
+        d = tmp_path / "traces"
+        write_jsonl(d / "a.jsonl", ROWS)
+        s = write_jsonl(d / "b.jsonl", ROWS[:2])
+        write_jsonl(d / "c.jsonl", ROWS)
+        mpath = tmp_path / "manifest.json"
+        t._write_manifest(mpath, t.build_index([d]).manifest())
+        write_jsonl(s, ROWS[:2] + [{"id": 7, "task": "t", "text": "delta"}])
+        serial = t.verify_manifest(mpath, workers=1)
+        parallel = t.verify_manifest(mpath, workers=4)
+        assert serial == parallel
+        assert parallel["ok"] is False
+        assert any("sha256 mismatch" in f for f in parallel["failures"])
+
+    def test_blank_line_scan_parity(self, tmp_path):
+        # _is_blank now strips a C-side slice; pin span parity against a
+        # reference per-byte whitespace check over crafted lines
+        d = tmp_path / "traces"
+        content = (
+            b'{"a": 1}\n'
+            b'   \t \r\n'          # blank: spaces + tab + CR
+            b'\t\r\n'              # blank: tab + CR only
+            b'{"b": 2}\n'
+            b' \t {"c": 3} \t \n'  # non-blank with ws edges
+            b'\r'                  # trailing CR-only line, no newline
+        )
+        s = write_jsonl(d / "mixed.jsonl", [])
+        s.write_bytes(content)
+        expected = []
+        pos = 0
+        raw = content
+        while pos < len(raw):
+            nl = raw.find(b"\n", pos)
+            end = len(raw) if nl == -1 else nl
+            line_end = end - 1 if end > pos and raw[end - 1] == 0x0D else end
+            if raw[pos:line_end].strip(b" \t\r"):
+                expected.append((pos, line_end - pos))
+            if nl == -1:
+                break
+            pos = nl + 1
+        assert list(t.iter_jsonl_locators(s)) == expected
+        assert t.count_shard_rows(s) == len(expected)
+
+    def test_fused_hash_and_row_count_parity(self, tmp_path):
+        # file_sha256_and_jsonl_rows counts non-blank rows in the same pass
+        # as the digest; pin its count against iter_jsonl_locators and its
+        # digest/size against file_sha256 over the awkward inputs
+        d = tmp_path / "traces"
+        payloads = {
+            "basic.jsonl": b'{"a":1}\n{"b":2}\n',
+            "blanks.jsonl": b'{"a":1}\n\n   \n\t\n \r\n{"b":2}\n',
+            "run.jsonl": b'{"a":1}\n\n\n\n{"b":2}\n',
+            "leading.jsonl": b'\n{"a":1}\n',
+            "no-trail.jsonl": b'{"a":1}\n{"b":2}',
+            "single.jsonl": b'{"a":1}',
+            "empty.jsonl": b'',
+            "ws.jsonl": b' \t\r\n\r\n',
+            "crlf.jsonl": b'{"a":1}\r\n{"b":2}\r\n',
+            "ws-tail.jsonl": b'{"a":1}\n   ',
+            "cr-tail.jsonl": b'{"a":1}\r',
+            "indented.jsonl": b'{"a":1}\n  {"b":2}\n',
+        }
+        for name, content in payloads.items():
+            s = write_jsonl(d / name, [])
+            s.write_bytes(content)
+            want_rows = sum(1 for _ in t.iter_jsonl_locators(s))
+            want_digest, want_size = t.file_sha256(s)
+            digest, size, rows = t.file_sha256_and_jsonl_rows(s)
+            assert (digest, size) == (want_digest, want_size), name
+            assert rows == want_rows, (name, rows, want_rows)
+        # chunk-boundary cases: lines and blank runs straddling HASH_CHUNK
+        s = write_jsonl(d / "spans.jsonl", [])
+        s.write_bytes(b'x\n' + b' ' * (t.HASH_CHUNK - 3) + b'\r\n' + b'y\n')
+        want_rows = sum(1 for _ in t.iter_jsonl_locators(s))
+        assert t.file_sha256_and_jsonl_rows(s)[2] == want_rows == 2
+        s2 = write_jsonl(d / "many.jsonl", [])
+        s2.write_bytes((b'x' * 500 + b'\n\n\n') * 4000 + b'z\n')
+        want_rows = sum(1 for _ in t.iter_jsonl_locators(s2))
+        assert t.file_sha256_and_jsonl_rows(s2)[2] == want_rows
+
 
 # ---------------------------------------------------------------------------
 # Kept refs + dedup output + CLI

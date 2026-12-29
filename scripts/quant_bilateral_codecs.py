@@ -46,13 +46,6 @@ def _input(x: np.ndarray, block: int) -> np.ndarray:
     return out
 
 
-def _nearest(values: np.ndarray, grid: np.ndarray) -> np.ndarray:
-    right = np.clip(np.searchsorted(grid, np.abs(values)), 1, len(grid) - 1)
-    left = right - 1
-    dlo, dhi = np.abs(values) - grid[left], grid[right] - np.abs(values)
-    return np.where((dhi < dlo) | ((dhi == dlo) & (right % 2 == 0)), right, left).astype(np.uint8)
-
-
 def _signed_grid(grid: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     sign = len(grid) if len(grid) == 8 else 128
     return np.r_[-grid[:0:-1], grid], np.r_[np.arange(len(grid)-1, 0, -1) | sign, np.arange(len(grid))]
@@ -78,10 +71,28 @@ def _read_mx(blocks: Blocks, *, fp4: bool) -> tuple[np.ndarray, np.ndarray]:
     return codes, np.exp2(scales.astype(np.float64) - 127)[:, None]
 
 
-def _magnitude_encode(x: np.ndarray, scale: np.ndarray, grid: np.ndarray, sign: int) -> np.ndarray:
+def _e4m3_encode(x: np.ndarray, scale: np.ndarray) -> np.ndarray:
+    """Round scaled FP64 magnitudes directly to E4M3FN, ties to even."""
     with np.errstate(over="ignore"):
-        scaled = np.clip(x / scale, -grid[-1], grid[-1])
-    return _nearest(scaled, grid) | (np.signbit(x).astype(np.uint8) * sign)
+        mag = x / scale
+    np.abs(mag, out=mag)
+    np.minimum(mag, E4M3_MAX, out=mag)
+
+    # Subnormals use a fixed step of 2**-9, including the round up to code 8.
+    tiny = mag < 2.0**-6
+    subnormal = np.rint(mag[tiny] * 512).astype(np.uint8)
+
+    # For normals, round away the 49 excess fraction bits, then rebase the
+    # exponent. Half minus one plus the retained low bit breaks ties to even.
+    shift = 52 - 3
+    words = mag.view(np.uint64)
+    words += (words >> shift) & 1
+    words += (1 << (shift - 1)) - 1
+    words >>= shift
+    words -= (1023 - 7) << 3
+    codes = words.astype(np.uint8)
+    codes[tiny] = subnormal
+    return codes | (np.signbit(x).astype(np.uint8) << 7)
 
 
 def mxfp8_encode(x: np.ndarray, *, original: Blocks | None = None) -> Blocks:
@@ -95,7 +106,7 @@ def mxfp8_encode(x: np.ndarray, *, original: Blocks | None = None) -> Blocks:
             raise CodecError("shape changed during MXFP8 re-encode")
     else:
         scale = np.exp2(scales.astype(np.float64) - 127)[:, None]
-    codes = _magnitude_encode(groups, scale, _E4M3, 128)
+    codes = _e4m3_encode(groups, scale)
     if old is not None:
         old_x = _decode_codes(old, _E4M3, 128) * scale
         new_x = _decode_codes(codes, _E4M3, 128) * scale
@@ -145,7 +156,7 @@ def block_fp8_encode(x: np.ndarray, *, original: Blocks | None = None) -> Blocks
         if original.shape != arr.shape:
             raise CodecError("shape changed during FP8 re-encode")
         scales = original.scales
-    codes = _magnitude_encode(tiles, np.where(scale == 0, 1, scale), _E4M3, 128)
+    codes = _e4m3_encode(tiles, np.where(scale == 0, 1, scale))
     if original is not None:
         old = _tiles(original.codes)
         old_err = np.abs(_decode_codes(old, _E4M3, 128) * scale - tiles)
@@ -169,7 +180,13 @@ def mxfp4_encode(x: np.ndarray) -> Blocks:
     groups = arr.reshape(-1, BLOCK)
     scales = _mx_scales(groups, 2)
     scale = np.exp2(scales.astype(np.float64) - 127)[:, None]
-    codes = _magnitude_encode(groups, scale, E2M1_VALUES, 8)
+    with np.errstate(over="ignore"):
+        mag = np.minimum(np.abs(groups / scale), E2M1_VALUES[-1])
+    right = np.clip(np.searchsorted(E2M1_VALUES, mag), 1, len(E2M1_VALUES) - 1)
+    left = right - 1
+    dlo, dhi = mag - E2M1_VALUES[left], E2M1_VALUES[right] - mag
+    codes = np.where((dhi < dlo) | ((dhi == dlo) & (right % 2 == 0)), right, left).astype(np.uint8)
+    codes |= np.signbit(groups).astype(np.uint8) * 8
     return Blocks(arr.shape, _pack_fp4(codes), scales)
 
 
@@ -225,6 +242,109 @@ def q4_k_decode(data: bytes) -> np.ndarray:
     return (scale * codes + offset).reshape(-1)
 
 
+def _coordinate_batches(n_rows, n_cols, use_u, use_v):
+    if not use_v:  # Only columns share state: all columns of a row can go together.
+        for i in range(n_rows):
+            yield slice(i, i + 1), slice(None)
+    elif not use_u:  # Only rows share state.
+        for j in range(n_cols):
+            yield slice(None), slice(j, j + 1)
+    else:
+        for level in range(n_rows + n_cols - 1):
+            first = max(0, level - n_cols + 1)
+            stop = min(n_rows, level + 1)
+            last_col = level - stop + 1
+            yield slice(first, stop), slice(level - first, last_col - 1 if last_col else None, -1)
+
+
+def _row_dot(a, b):
+    # Batch independent vector dots, keeping each vector's original stride
+    # and matmul's dot reduction instead of replacing it with an einsum/sum.
+    return (a[:, None, :] @ b[:, :, None])[:, 0, 0]
+
+
+def _scalar_flips(err, delta, immutable, u, v, penalty):
+    """Keep the original sparse traversal for tiny or mostly fixed edits."""
+    ru = u.T @ err if u is not None else None
+    rv = err @ v if v is not None else None
+    switched = np.zeros(err.shape, dtype=bool)
+    coordinates = np.where(~immutable)
+    for _ in range(3):
+        improved = False
+        for i, j in zip(*coordinates):
+            d = delta[i, j] * (-1 if switched[i, j] else 1)
+            gain = d * (2 * err[i, j] + d)
+            if ru is not None:
+                col = u[i]
+                gain += penalty * d * (2 * (ru[:, j] @ col) + d * (col @ col))
+            if rv is not None:
+                row = v[j]
+                gain += penalty * d * (2 * (rv[i] @ row) + d * (row @ row))
+            if gain < 0:
+                improved = True
+                switched[i, j] = not switched[i, j]
+                err[i, j] += d
+                if ru is not None:
+                    ru[:, j] += d * u[i]
+                if rv is not None:
+                    rv[i] += d * v[j]
+        if not improved:
+            break
+    return switched
+
+
+def _wavefront_flips(err, delta, immutable, u, v, penalty):
+    """Coordinate descent with the same per-row and per-column update order."""
+    ru = u.T @ err if u is not None else None
+    rv = err @ v if v is not None else None
+    u2 = _row_dot(u, u) if u is not None else None
+    v2 = _row_dot(v, v) if v is not None else None
+    switched = np.zeros(err.shape, dtype=bool)
+    rows, cols = (np.arange(size) for size in err.shape)
+    batches = list(_coordinate_batches(*err.shape, u is not None, v is not None))
+
+    # A coordinate only reads/writes its row residual RV and column
+    # residual UᵀR. Anti-diagonals have no repeated rows or columns, and
+    # still visit every row left-to-right and every column top-to-bottom.
+    for _ in range(3):
+        improved = False
+        for rs, cs in batches:
+            i, j = np.broadcast_arrays(rows[rs], cols[cs])
+            active = ~immutable[i, j]
+            if not active.any():
+                continue
+            d = delta[i, j] * np.where(switched[i, j], -1, 1)
+            gain = d * (2 * err[i, j] + d)
+            if ru is not None:
+                gain += penalty * d * (2 * _row_dot(ru[:, cs].T, u[rs]) + d * u2[rs])
+            if rv is not None:
+                gain += penalty * d * (2 * _row_dot(rv[rs], v[cs]) + d * v2[cs])
+            flip = active & (gain < 0)
+            if not flip.any():
+                continue
+            improved = True
+            i, j, d = i[flip], j[flip], d[flip]
+            switched[i, j] = ~switched[i, j]
+            err[i, j] += d
+            if ru is not None:
+                ru[:, j] += d * u[i].T
+            if rv is not None:
+                rv[i] += d[:, None] * v[j]
+        if not improved:
+            break
+    return switched
+
+
+def _coordinate_flips(err, delta, immutable, u, v, penalty):
+    n_rows, n_cols = err.shape
+    n_batches = n_rows if v is None else n_cols if u is None else n_rows + n_cols - 1
+    movable = err.size - np.count_nonzero(immutable)
+    # Below an average of eight movable cells per batch, gathering sparse
+    # coordinates costs less than staging a full set of batched dot products.
+    solve = _scalar_flips if movable <= 8 * n_batches else _wavefront_flips
+    return solve(err, delta, immutable, u, v, penalty)
+
+
 def _bilateral(target, old, scale, offset, lattice, codebook, u, v, penalty):
     """Adjacent bracketing codes; accept a flip only if the joint objective strictly drops."""
     x = np.atleast_2d(target)
@@ -255,34 +375,11 @@ def _bilateral(target, old, scale, offset, lattice, codebook, u, v, penalty):
     preserve = (scale == 0) | (x == scale * old_values[old] + offset)
     immutable = preserve | (z == lattice[near])
     first = np.where(preserve, old, first)
-    if (u is None and v is None) or penalty == 0:
+    if (u is None and v is None) or penalty == 0 or immutable.all():
         return first.reshape(target.shape)
     err = scale * old_values[first] + offset - x
-    ru = u.T @ err if u is not None else None
-    rv = err @ v if v is not None else None
     delta = scale * (lattice[other] - lattice[near])
-    switched = np.zeros(x.shape, dtype=bool)
-    for _ in range(3):
-        improved = False
-        for i, j in zip(*np.where(~immutable)):
-            d = delta[i, j] * (-1 if switched[i, j] else 1)
-            gain = d * (2 * err[i, j] + d)
-            if ru is not None:
-                col = u[i]
-                gain += penalty * d * (2 * (ru[:, j] @ col) + d * (col @ col))
-            if rv is not None:
-                row = v[j]
-                gain += penalty * d * (2 * (rv[i] @ row) + d * (row @ row))
-            if gain < 0:
-                improved = True
-                switched[i, j] = not switched[i, j]
-                err[i, j] += d
-                if ru is not None:
-                    ru[:, j] += d * u[i]
-                if rv is not None:
-                    rv[i] += d * v[j]
-        if not improved:
-            break
+    switched = _coordinate_flips(err, delta, immutable, u, v, penalty)
     return np.where(switched, second, first).reshape(target.shape)
 
 

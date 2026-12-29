@@ -185,8 +185,13 @@ def _first_metric(metrics: Mapping[str, Any], aliases: Sequence[str]) -> float |
             val = src.get(key) if isinstance(src, Mapping) else None
             if isinstance(val, bool) or val is None:
                 continue
-            if isinstance(val, (int, float)) and math.isfinite(float(val)):
-                return float(val)
+            if isinstance(val, (int, float)):
+                try:
+                    fval = float(val)
+                except OverflowError:
+                    continue  # a whole number past the float range: try the next alias
+                if math.isfinite(fval):
+                    return fval
     return None
 
 
@@ -198,7 +203,8 @@ def _tokens_summary(metrics: Mapping[str, Any]) -> dict[str, Any] | None:
         raw = src.get("total_tokens_to_solve")
         if isinstance(raw, Mapping):
             return dict(raw)
-        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) \
+                and (isinstance(raw, int) or math.isfinite(raw)):
             return {"tasks": 1, "solved": 0, "total_tokens": int(raw)}
     return None
 
@@ -209,9 +215,17 @@ def _tokens_summary(metrics: Mapping[str, Any]) -> dict[str, Any] | None:
 
 def _finite(metrics: Mapping[str, Any], key: str, label: str) -> float:
     val = metrics.get(key)
-    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ValueError(f"{label} metric {key!r} is not a finite number: {val!r}")
-    return float(val)
+    try:
+        fval = float(val)
+    except OverflowError:
+        # a whole number past the float range overflows float(); the gate
+        # refuses it with the same named error as any other non-finite value
+        raise ValueError(f"{label} metric {key!r} is not a finite number: {val!r}") from None
+    if not math.isfinite(fval):
+        raise ValueError(f"{label} metric {key!r} is not a finite number: {val!r}")
+    return fval
 
 
 def zero_regression_gate(
@@ -335,9 +349,13 @@ def evaluate_adapter(
 
 
 def _pos_finite(v: Any) -> float | None:
-    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0:
-        return float(v)
-    return None
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    try:
+        fval = float(v)
+    except OverflowError:
+        return None  # a whole number past the float range is not a usable ratio
+    return fval if math.isfinite(fval) and fval > 0 else None
 
 
 def tco_multiplier(metrics: Mapping[str, Any],

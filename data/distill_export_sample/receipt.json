@@ -1,0 +1,31 @@
+{
+  "answer_only": true,
+  "batch": {
+    "rejected_verifier": 1,
+    "rejection_codes": {
+      "logits_sha256_mismatch": 1,
+      "trace_sha256_mismatch": 1
+    },
+    "traces": 5,
+    "verified": 4
+  },
+  "families": {
+    "SelfForge-12B": {
+      "out": "data/distill_export_sample/distill-sft-12b.jsonl",
+      "rows": 3,
+      "sha256": "0db1d79c33fb33846c44a8b460eb5dfb3b6e62f11a2b9dff24ab3ee93e3cf1ab"
+    },
+    "SelfForge-35B": {
+      "out": "data/distill_export_sample/distill-sft-35b.jsonl",
+      "rows": 4,
+      "sha256": "8c9a99803ecdfa7b4d86c778dd934bf4d4e9a9539a507e649a8059ed8ce2c2f3"
+    }
+  },
+  "ok": true,
+  "schema": "selfforge-distill-export/1",
+  "unrenderable": {
+    "SelfForge-12B": {
+      "gemma4_unsupported_role": 1
+    }
+  }
+}

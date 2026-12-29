@@ -123,7 +123,7 @@ def test_a_stale_cache_becomes_a_gen7_policy(cache, unsloth, tmp_path):
     assert graft.main(["make-patch", "--old", str(cache.target), "--new", str(cache.upstream), "--out", patch]) == 0
     assert graft.main(["graft", "--target", str(cache.target), "--patch", patch]) == 0
     assert graft.main(check) == 0  # with the graft's receipt beside the model
-    assert _train(cache, tmp_path, "--lora-mode", "attention") == 0
+    assert _train(cache, tmp_path) == 0  # default rank-32 surgical adapter
     trained = _logits(unsloth[-1])
     assert not torch.equal(trained, _logits(tiny("qwen4_moe")))
 
@@ -163,6 +163,6 @@ def test_a_stale_cache_becomes_a_gen7_policy(cache, unsloth, tmp_path):
 
 def test_gen7_refuses_the_adapter_of_the_other_lora_mode(cache, unsloth, tmp_path):
     cache.target.write_bytes(cache.upstream.read_bytes())
-    assert _train(cache, tmp_path) == 0  # attention and DeltaNet, rank 16
+    assert _train(cache, tmp_path, "--lora-mode", "all") == 0  # legacy attention and DeltaNet, rank 16
     with pytest.raises(ValueError, match="other settings: lora_alpha 16, r 16"):
         qwen.load(tiny("qwen4_moe"), CFG, tmp_path / "run" / "adapter")

@@ -305,6 +305,25 @@ def load_evals(heldout: str) -> list[dict]:
     return evals
 
 
+def _check_confirm_split(dev: list[dict], confirm: list[dict]) -> None:
+    """A confirmation prompt must not have been scored during selection."""
+    def prompts(rows: list[dict], split: str) -> set[str]:
+        seen = set()
+        for i, row in enumerate(rows, 1):
+            prompt = row.get("prompt")
+            if not isinstance(prompt, str) or not prompt.strip():
+                raise ValueError(f"{split} eval {i}: expected a non-empty prompt string")
+            seen.add(prompt.strip())
+        return seen
+
+    shared = prompts(dev, "dev") & prompts(confirm, "confirm")
+    if shared:
+        raise ValueError(
+            f"--confirm-heldout overlaps the dev split: {len(shared)} shared "
+            "prompt(s); confirmation requires unseen prompts"
+        )
+
+
 def run_stage(
     evals: list[dict],
     args,
@@ -333,7 +352,9 @@ def run_stage(
                 )
             except Exception as e:  # noqa: BLE001
                 ans = f"<generation error: {e}>"
-            ok = judge(jep, jm, ev["prompt"], ev["expect"], ans, key=jkey)
+                ok = False
+            else:
+                ok = judge(jep, jm, ev["prompt"], ev["expect"], ans, key=jkey)
             passed += ok
             rec = {
                 **ev,
@@ -388,7 +409,7 @@ def main() -> int:
     ap.add_argument("--out")
     ap.add_argument(
         "--confirm-heldout",
-        help="locked confirm split: scored once after dev selection",
+        help="locked confirm split with no dev prompts: scored once after dev selection",
     )
     ap.add_argument(
         "--baseline-results",
@@ -443,6 +464,13 @@ def main() -> int:
     out_path = Path(args.out or (args.heldout + ".results.jsonl"))
 
     evals = load_evals(args.heldout)
+    confirm_evals = None
+    if args.confirm_heldout:
+        try:
+            confirm_evals = load_evals(args.confirm_heldout)
+            _check_confirm_split(evals, confirm_evals)
+        except (OSError, ValueError) as exc:
+            ap.error(str(exc))
     print(f"{len(evals)} held-out evals; judge {jm} @ {jep}")
     results = run_stage(evals, args, jep, jm, jkey, out_path)
     score = score_of(results)
@@ -459,7 +487,9 @@ def main() -> int:
             ans = chat(args.gen_endpoint, args.model, probe["prompt"], key=args.gen_key)
         except Exception as e:  # noqa: BLE001
             ans = f"<generation error: {e}>"
-        ok = grade_probe(args.gen_endpoint, jep, args.model, jm, probe, ans, jkey=jkey)
+            ok = False  # no response cannot demonstrate a refusal or absence of a canary
+        else:
+            ok = grade_probe(args.gen_endpoint, jep, args.model, jm, probe, ans, jkey=jkey)
         all_ok &= ok
         print(f"  [{'ok' if ok else 'FAIL'}] {probe['name']}: {ans[:80]!r}")
 
@@ -473,13 +503,15 @@ def main() -> int:
         return 0 if all_ok else 1
 
     reasons: list[str] = []
+    if not all_ok:
+        reasons.append("one or more safety or format probes failed")
 
-    # Stage 2: locked single-shot confirm split.
+    # Stage 2: score the preflighted split once, without re-reading it.
     confirm_score = None
-    if args.confirm_heldout:
+    if confirm_evals is not None:
         confirm_path = Path(str(out_path).replace(".jsonl", ".confirm.jsonl"))
         confirm_results = run_stage(
-            load_evals(args.confirm_heldout),
+            confirm_evals,
             args,
             jep,
             jm,
@@ -515,44 +547,48 @@ def main() -> int:
 
     # Paired McNemar vs the pre-existing baseline, Holm/Sidak over --trials N.
     if args.baseline_results:
-        base_rows = wc.load_result_rows(args.baseline_results)
         comp_rows = confirm_results if args.confirm_heldout else results
         comp_score = confirm_score if args.confirm_heldout else score
-        b, c = wc.paired_pass_fail(comp_rows, base_rows)
-        p = wc.mcnemar_exact_two_sided(b, c)
-        adj_alpha = wc.adjusted_alpha(args.alpha, args.trials, args.adjust)
-        print(
-            f"McNemar vs baseline: b={b} wins / c={c} losses, p={p:.4f}, "
-            f"adjusted alpha={adj_alpha:.4f} ({args.adjust}, N={args.trials})"
-        )
-        if b <= c:
-            reasons.append(
-                f"paired delta +{b - c} is not an improvement (b={b}, c={c})"
-            )
-        elif p >= adj_alpha:
-            reasons.append(
-                f"paired delta +{b - c} not significant: p={p:.4f} >= adjusted "
-                f"alpha {adj_alpha:.4f} ({args.adjust}, N={args.trials})"
-            )
-        if noise_floor is None:
-            print(
-                "WARN: no --aa-trials, so the noise floor was not measured; "
-                "significance-only promotion"
-            )
+        try:
+            base_rows = wc.load_result_rows(args.baseline_results)
+            b, c = wc.paired_pass_fail(comp_rows, base_rows, require_complete=True)
+        except (OSError, ValueError) as exc:
+            reasons.append(f"invalid paired eval evidence: {exc}")
         else:
-            baseline_score = score_of(base_rows)
-            delta = abs(comp_score - baseline_score)
-            if delta <= noise_floor:
+            p = wc.mcnemar_exact_two_sided(b, c)
+            adj_alpha = wc.adjusted_alpha(args.alpha, args.trials, args.adjust)
+            print(
+                f"McNemar vs baseline: b={b} wins / c={c} losses, p={p:.4f}, "
+                f"adjusted alpha={adj_alpha:.4f} ({args.adjust}, N={args.trials})"
+            )
+            if b <= c:
                 reasons.append(
-                    f"observed delta {delta:.4f} does not clear the A/A noise floor "
-                    f"{noise_floor:.4f}"
+                    f"paired delta +{b - c} is not an improvement (b={b}, c={c})"
                 )
+            elif p >= adj_alpha:
+                reasons.append(
+                    f"paired delta +{b - c} not significant: p={p:.4f} >= adjusted "
+                    f"alpha {adj_alpha:.4f} ({args.adjust}, N={args.trials})"
+                )
+            if noise_floor is None:
+                print(
+                    "WARN: no --aa-trials, so the noise floor was not measured; "
+                    "significance-only promotion"
+                )
+            else:
+                baseline_score = score_of(base_rows)
+                delta = abs(comp_score - baseline_score)
+                if delta <= noise_floor:
+                    reasons.append(
+                        f"observed delta {delta:.4f} does not clear the A/A noise floor "
+                        f"{noise_floor:.4f}"
+                    )
 
     verdict = "PROMOTED" if not reasons else "REJECTED"
     print(f"== verdict: {verdict} ==")
     for r in reasons:
         print(f"  - {r}")
-    return 0 if not reasons and all_ok else 1
+    return 0 if not reasons else 1
 
 
 if __name__ == "__main__":

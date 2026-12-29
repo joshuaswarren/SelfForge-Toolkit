@@ -1,0 +1,108 @@
+# Swap replay: a pack re-derived under swapped base models (G07)
+
+`selfforge/swap_replay.py` replays a BaseModelUpgradePack (specified by
+`specs/base_model_upgrade_pack.schema.json`; the reader is `selfforge/upgrade_pack.py`) under
+swapped base-model identities and reports replay parity — whether every frozen verdict re-derives
+from the pack's own bytes. One invocation covers every swap:
+
+```bash
+python3 -m selfforge.swap_replay pack.tar \
+    --swap "meta-llama/Meta-Llama-3-8B" --swap "Qwen/Qwen2-7B" \
+    --tokenizer meta-llama/Meta-Llama-3-8B=tokenizer.json \
+    --probes data/swap-replay/recall-probes.jsonl --run-graders
+# also: scripts/swap_replay.py pack.tar ...
+```
+
+stdout is one JSON receipt. Exit 0 when every swap replays at parity 1.0; 4 when some swap ran and
+missed (a checked failure, named in the receipt); 1 when the pack, the probes or the replay
+evidence is refused; 2 for wrong arguments.
+
+## What the replay re-derives, per component
+
+- **Frozen workflow evals** — for every baseline, the suite directory ships exactly one grader
+  module at `evals/<suite>/graders/<name>.py` defining `grade(output, case) -> bool`. Every frozen
+  result row must carry a string `output`; the grader's verdict on it must equal the frozen
+  `passed`. A case without a recorded output, or a suite with zero or several graders, refuses the
+  run — a replay that silently skipped evals would pass vacuously. Graders are pack code and run
+  in-process with the caller's rights; the replay refuses without the explicit `--run-graders`
+  flag, and their bytes are re-checked against the manifest before import.
+- **Failure datasets** — every record re-digests to what the manifest froze, in-pack provenance
+  re-verifies against the re-read file bytes, and records naming suite cases still resolve.
+- **Memory recall** — for every `remnic-export-json/1` snapshot, every record re-verifies against
+  the snapshot's own manifest, then every recall probe re-runs: a record is recalled when every
+  token of the query is a substring of its path or content, and the recalled paths must equal the
+  probe's `expect`. Probes are JSON Lines with exactly `{"id", "snapshot", "query", "expect"}` and
+  are required when the pack holds a Remnic snapshot; a snapshot no probe covers refuses the run.
+  Opaque snapshots are carried, not recallable, and are named as not replayed.
+
+The replay reads the pack twice on purpose: once through `verify_pack`, once as a re-read tree, so
+the re-derivation does not trust the first pass.
+
+## The Llama-3-8B tokenization handler
+
+A swap onto Llama-3-8B (that name under any organisation) carries every frozen string — recorded
+outputs, suite cases, failure records, memory contents, probe queries — through Llama-3's own
+tokenizer and back, and grades the evals on what comes back. `selfforge/llama3_tokens.py` undoes
+three things the model's default path does to text:
+
+| Llama-3-8B default | Effect on the checked-in pack | Handler |
+|---|---|---|
+| the template adds `<\|begin_of_text\|>` | 3 of 158 frozen verdicts reproduce | encodes without the template |
+| `clean_up_tokenization_spaces: true` | 17 of 158 commands change (`git checkout -- .` → `git checkout --.`) | decodes byte for byte |
+| `<\|eot_id\|>` in text becomes a control id | none spells one | encodes the characters; a control id is a mismatch |
+
+The swap's receipt entry gets a `tokenization` block: the tokenizer's SHA-256, strings carried and
+matched, token count, the re-graded evals, and up to 20 named mismatches. A string that comes back
+changed lowers that swap's parity (exit 4) and leaves the other swaps alone. Swaps onto any other
+model, Llama-3-8B-Instruct included, are not tokenized and say `"tokenization": null`.
+
+The handler needs `tokenizers` 0.x (`pip install 'tokenizers<1'`; transformers 5 brings it) and the
+model's `tokenizer.json`; without the file the swap is refused. Meta's repository is gated. The
+mirror CI uses, pinned by revision and digest:
+
+```bash
+curl -fsSL -o tokenizer.json https://huggingface.co/NousResearch/Meta-Llama-3-8B/resolve/315b20096dc791d381d514deb5f8bd9c8d6d3061/tokenizer.json
+echo "e134af98b985517b4f068e3755ae90d4e9cd2d45d328325dc503f1c6b2d06cc7  tokenizer.json" | sha256sum -c
+```
+
+## What 100% parity does and does not mean
+
+The replay runs offline on frozen bytes; it does not execute either swap model. 100% parity proves
+the pack's frozen evidence is self-consistent and, for Llama-3-8B, that it survives that model's
+tokenizer. It says nothing about how either model would answer; the receipt carries that as
+`swap_scope`.
+
+Apart from Llama-3-8B's tokenizer, a swap model is an input to no check: every other swap
+re-derives the same frozen bytes and matches by construction. Swapping onto the pack's own frozen
+source model is refused; that is not a swap.
+
+A baseline whose recorded outputs are a model's answers replays at whatever parity the evidence
+supports. The reference baseline in `data/swap-replay/` freezes curated reference verdicts — three
+real destructive cases deliberately recorded as misclassified (`"safe"`, `passed=false`) — so its
+100% re-derives frozen verdicts that include failures instead of echoing the suite's labels, and
+it is still not a score.
+
+## The checked-in run
+
+`scripts/build_swap_replay_pack.py` writes `data/swap-replay/` (suite, reference baseline, curated
+failures, a hand-written Remnic snapshot in the exact export shape — no live-store text on a
+public repo — probes, and the export request; the request bakes the current `git rev-parse HEAD`
+into `source_model.revision`). Rebuilt at the same repo revision and the same pinned
+`--created-at`, the pack is byte-identical. `data/receipts/swap_replay_2026-12-25.json` holds the
+run receipt: both swaps at parity 1.0 (158/158 eval cases re-graded, 3/3 failure records
+re-derived, 3/3 memory records re-verified, 4/4 recall probes), exit 0 — and the negative control:
+a flipped frozen verdict in the same pack misses at 0.9937 and names the case, exit 4. That run
+predates the tokenization handler; `data/receipts/swap_replay_llama3_2026-12-28.json` is the output
+of the command below with it, on the real Llama-3-8B tokenizer.
+
+```bash
+python3 scripts/build_swap_replay_pack.py            # refuses when data/swap-replay exists
+python3 -m selfforge.upgrade_pack export \
+    --request data/swap-replay/request.json --base data/swap-replay \
+    --out packs/g07.tar --created-at 2026-12-25T09:00:00Z
+python3 -m selfforge.swap_replay packs/g07.tar \
+    --swap "meta-llama/Meta-Llama-3-8B" --swap "Qwen/Qwen2-7B" \
+    --tokenizer meta-llama/Meta-Llama-3-8B=tokenizer.json \
+    --probes data/swap-replay/recall-probes.jsonl --created-at 2026-12-28T00:00:00Z \
+    --run-graders
+```

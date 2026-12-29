@@ -208,3 +208,99 @@ def test_cli_tau_refuses_missing_acceptance_list(tmp_path):
     empty = tmp_path / "empty.json"
     empty.write_text(json.dumps({"note": "no runs were reported"}))
     assert floor_gate.main(["tau", "--acceptance", str(empty)]) == floor_gate.REFUSE
+
+
+@pytest.mark.parametrize(
+    "base,candidate",
+    [
+        (85.61, float("inf")),
+        (85.61, float("nan")),
+        (float("inf"), 85.61),
+        (float("nan"), 85.61),
+        (10**400, 85.61),
+        (85.61, 10**400),
+    ],
+)
+def test_nonfinite_and_huge_scores_are_refused_never_silent_pass(base, candidate):
+    with pytest.raises(ValueError, match="finite"):
+        floor_gate.retained({"name": "gpqa_diamond", "base": base, "candidate": candidate})
+
+
+def test_overflowing_retention_ratio_is_refused(tmp_path):
+    with pytest.raises(ValueError, match="not finite"):
+        floor_gate.retained({"name": "gpqa_diamond", "base": 1e-308, "candidate": 1e308})
+    inf_file = tmp_path / "inf_candidate.json"
+    inf_file.write_text(
+        '{"benchmarks": ['
+        '{"name": "gpqa_diamond", "base": 85.61, "candidate": Infinity},'
+        '{"name": "livecodebench", "base": 37.9, "candidate": 37.9}]}'
+    )
+    assert floor_gate.main(["gate", "--results", str(inf_file)]) == floor_gate.REFUSE
+
+
+@pytest.mark.parametrize(
+    "bad_floor",
+    [0, 0.0, -0.5, float("nan"), float("inf"), float("-inf"), True, False, "0.97", None, 10**400],
+)
+def test_invalid_or_vacuous_floors_are_refused(bad_floor):
+    floors = {"gpqa_diamond": bad_floor, "*": 0.95}
+    with pytest.raises(ValueError, match="finite number > 0"):
+        floor_gate.floor_for("gpqa_diamond", floors)
+
+
+def test_cli_gate_refuses_malformed_floors_file(tmp_path):
+    good = tmp_path / "good.json"
+    good.write_text(
+        json.dumps(
+            {
+                "benchmarks": [
+                    {"name": "gpqa_diamond", "base": 85.61, "candidate": 0.0},
+                    {"name": "livecodebench", "base": 37.90, "candidate": 37.90},
+                ]
+            }
+        )
+    )
+    bad_floors = tmp_path / "floors.json"
+    bad_floors.write_text('{"gpqa_diamond": -1.0, "*": 0.95}')
+    assert floor_gate.main(["gate", "--results", str(good), "--floors", str(bad_floors)]) == floor_gate.REFUSE
+
+
+@pytest.mark.parametrize(
+    "tau,depth,draft_cost",
+    [
+        (float("nan"), 8, 0.05),
+        (float("inf"), 8, 0.05),
+        (True, 8, 0.05),
+        (3.0, True, 0.05),
+        (3.0, 1.5, 0.05),
+        (3.0, 10**400, 0.05),
+        (3.0, 8, float("nan")),
+        (3.0, 8, float("inf")),
+        (3.0, 10**200, 1e200),
+    ],
+)
+def test_speedup_refuses_nonfinite_bool_and_overflow_inputs(tau, depth, draft_cost):
+    with pytest.raises(ValueError):
+        floor_gate.estimated_speedup(tau, depth, draft_cost)
+
+
+def test_cli_tau_refuses_nonfinite_draft_cost_and_non_object_rows(tmp_path):
+    valid = tmp_path / "valid.json"
+    valid.write_text(json.dumps({"acceptance": [{"regime": "live", "accepted": 3.0}]}))
+    assert floor_gate.main(["tau", "--acceptance", str(valid), "--draft-cost", "nan"]) == floor_gate.REFUSE
+    assert floor_gate.main(["tau", "--acceptance", str(valid), "--draft-cost", "inf"]) == floor_gate.REFUSE
+
+    bad_rows = tmp_path / "bad_rows.json"
+    bad_rows.write_text(json.dumps({"acceptance": [None]}))
+    assert floor_gate.main(["tau", "--acceptance", str(bad_rows)]) == floor_gate.REFUSE
+
+
+def test_tau_by_regime_mean_does_not_overflow_and_guards_ratio():
+    report = floor_gate.tau_by_regime(
+        [{"regime": "live", "accepted": 1e308}, {"regime": "live", "accepted": 1e308}]
+    )
+    assert report["regimes"]["live"]["mean_tau"] == 1e308
+    with pytest.raises(ValueError, match="structured_over_live"):
+        floor_gate.tau_by_regime(
+            [{"regime": "structured", "accepted": 1e308}, {"regime": "live", "accepted": 1e-308}]
+        )

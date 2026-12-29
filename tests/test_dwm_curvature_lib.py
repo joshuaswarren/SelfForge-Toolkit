@@ -97,6 +97,14 @@ def test_alpha_zero_bit_identity():
     assert st["alpha_eff"] == 0.0 and st["benign_energy_ratio"] == 1.0
 
 
+def test_dense_tensor_helper_leaves_null_projection_unchanged():
+    W = torch.tensor([[0., 0.], [0., 0.], [1., 2.]], dtype=torch.float64)
+    Q = np.eye(3)[:, :2]
+    result, stats = dwm.apply_curvature_dwm_matrix(W, Q, torch.eye(2), device="cpu")
+    assert torch.equal(result, W)
+    assert stats["uncapped_fro_pct"] == stats["deployed_fro_pct"] == 0
+
+
 def test_isotropic_limit_matches_euclidean_dwm():
     torch.manual_seed(0)
     rng = np.random.default_rng(0)

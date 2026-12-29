@@ -1,0 +1,22 @@
+{
+  "schema": "selfforge-ling33-flash/1",
+  "target": {"repo": "inclusionAI/Ling-3.3-flash", "revision": "dc830a57e4d00d675978946b7a48f33115a6af6c"},
+  "draft": {"repo": "inclusionAI/Ling-3.3-flash-dspark", "revision": "209b980dcb8f20f130dabf04f279fdb4ecfe6f0c"},
+  "lora_npo": {
+    "rank": 16,
+    "alpha": 32,
+    "beta": 0.1,
+    "retain_weight": 1.0,
+    "lr": 5e-7,
+    "max_tokens": 2048,
+    "grad_accum": 8,
+    "seed": 387
+  },
+  "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+  "references": {
+    "npo": "https://arxiv.org/abs/2404.05868",
+    "sglang": "https://docs.sglang.io/cookbook/autoregressive/InclusionAI/Ling-3.3-flash",
+    "vllm": "https://recipes.vllm.ai/inclusionAI/Ling-3.3-flash",
+    "repac_measurement": "https://x.com/AntLingAGI/status/2136548707214725137"
+  }
+}

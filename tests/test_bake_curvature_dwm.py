@@ -143,6 +143,61 @@ def test_npz_numpy_uses_full_hessian_and_keeps_protected_layer(tmp_path, model):
             np.testing.assert_allclose(baked[TARGET], expected, rtol=1e-14, atol=1e-14)
 
 
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+@pytest.mark.parametrize("dense", [False, True], ids=["diagonal", "dense"])
+@pytest.mark.parametrize("epsilon", [0.0, 1e-10], ids=["dependent", "nearly-dependent"])
+def test_bake_solves_on_projected_input_span(tmp_path, backend, dense, epsilon):
+    if backend == "torch":
+        pytest.importorskip("torch")
+    # Q itself has full rank. Its projections onto the input space are
+    # identical when epsilon=0, and resolvable in FP64 (but not in U's
+    # normal equations) when epsilon is small but nonzero.
+    weight = np.array([[1.0, 1.0, 0.0], [1 + epsilon, 1 - epsilon, 0.0], [0.0, 2.0, 3.0]])
+    q = np.eye(3)[:, :2]
+    h = np.array([[8.0, 1.0, 2.0], [1.0, 2.0, 0.5], [2.0, 0.5, 3.0]])
+    if not dense:
+        h = np.diag(np.diag(h))
+    source = tmp_path / "model.npz"
+    output = tmp_path / "output"
+    np.savez(source, **{TARGET: weight})
+    _calibrate(tmp_path, {TARGET: q.tolist()}, {TARGET: (h if dense else np.diag(h)).tolist()})
+
+    alpha, rho = 0.5, 0.75
+    report = dwm.abliterate_checkpoint(source, output, backend=backend, alpha=alpha, rho=rho, cap_pct=0)
+    with np.load(output / source.name, allow_pickle=False) as baked:
+        result = baked[TARGET]
+
+    # The input span is known from the fixture, independently of the SVD.
+    # The minimum-curvature objective has solution Z.T left-multiplied by
+    # the factor that matches the prescribed change on that span.
+    p = np.eye(3)[:, :2] if epsilon else np.array([[1.0], [1.0], [0.0]]) / np.sqrt(2)
+    metric = h + rho * np.diag(h).mean() * np.eye(3)
+    z = np.linalg.solve(metric, p)
+    expected = weight[:2] - alpha * (weight[:2] @ p) @ np.linalg.solve(p.T @ z, z.T)
+    np.testing.assert_allclose(result[:2], expected, atol=1e-12, rtol=1e-12)
+    np.testing.assert_allclose(result[:2] @ p, (1 - alpha) * weight[:2] @ p, atol=1e-12, rtol=1e-12)
+    np.testing.assert_array_equal(result[2], weight[2])
+    assert report["changed_tensors"] == 1
+    assert report["tensors"][TARGET]["deployed_fro_pct"] == pytest.approx(_pct(weight, result))
+
+
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+def test_bake_with_zero_projected_span_is_unchanged(tmp_path, backend):
+    if backend == "torch":
+        pytest.importorskip("torch")
+    weight = np.zeros((3, 3))
+    weight[2] = [2.0, 4.0, 1.0]
+    source = tmp_path / "model.npz"
+    output = tmp_path / "output"
+    np.savez(source, **{TARGET: weight})
+    _calibrate(tmp_path, {TARGET: np.eye(3)[:, :2].tolist()})
+    report = dwm.abliterate_checkpoint(source, output, backend=backend, cap_pct=0)
+    with np.load(output / source.name, allow_pickle=False) as baked:
+        assert baked[TARGET].tobytes() == weight.tobytes()
+    assert report["changed_tensors"] == 0
+    assert report["tensors"][TARGET]["deployed_fro_pct"] == 0
+
+
 def test_bf16_cap_is_checked_after_row_restore_and_cast(model, tmp_path):
     torch = pytest.importorskip("torch")
     from safetensors.torch import load_file as load_pt, save_file as save_pt

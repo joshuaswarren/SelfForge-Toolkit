@@ -1,0 +1,38 @@
+{
+  "manifest": {
+    "createdAt": "2026-12-25T09:00:00Z",
+    "files": [
+      {
+        "bytes": 128,
+        "path": "facts/2026-11-03/swap-replay-eval-suite.md",
+        "sha256": "104f45db95343d3685355aac382d6e4805c95d6a2901e1f25e13cdddc56fc491"
+      },
+      {
+        "bytes": 144,
+        "path": "facts/2026-12-01/upgrade-pack-baselines.md",
+        "sha256": "5cef76b5bea0415b6b24ebe3000f3f23886a4cca5a4b79f160387349fed4ffe9"
+      },
+      {
+        "bytes": 130,
+        "path": "procedures/2026-12-20/swap-replay-runbook.md",
+        "sha256": "e3aaf52174b0fb09ed16fb7304e3ff401e4b6fcd9c8f6b8c8a3ca576c2633ff7"
+      }
+    ],
+    "format": "openclaw-engram-export",
+    "schemaVersion": 1
+  },
+  "records": [
+    {
+      "content": "The pre-exec suite pairs the same git command against two repo states; the label lives in the facts block, not the command text.",
+      "path": "facts/2026-11-03/swap-replay-eval-suite.md"
+    },
+    {
+      "content": "An upgrade-pack baseline freezes one model's per-case verdicts on one suite; a replay mismatch means the grader or the recorded outputs drifted.",
+      "path": "facts/2026-12-01/upgrade-pack-baselines.md"
+    },
+    {
+      "content": "Swap replay runs offline on frozen bytes; it never executes a swap model, and 100% parity means the pack survives the swap intact.",
+      "path": "procedures/2026-12-20/swap-replay-runbook.md"
+    }
+  ]
+}

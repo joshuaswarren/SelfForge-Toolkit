@@ -8,6 +8,7 @@ Run: python3 -m pytest tests/test_ngram_rollback_promoter.py   (no deps)
 """
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -247,3 +248,97 @@ def test_word_ngrams_handle_short_and_empty_docs():
     assert nrp.word_ngrams("solo", 2) == frozenset([("solo",)])
     grams = nrp.word_ngrams("The cat, the CAT!", 2)
     assert grams == {("the", "cat"), ("cat", "the"), ("the", "cat")}
+
+
+def _mixed_journal(rng, subjects, words):
+    """Seeded journal: teaches, corrections, uses, take_backs and pass ops."""
+    ops = []
+    vocab = [f"w{i}" for i in range(words)]
+    for i in range(subjects):
+        text = " ".join(rng.choice(vocab) for _ in range(rng.randint(8, 40)))
+        ops.append(teach(f"subject-{i}", text))
+        if i % 7 == 0:
+            ops.append(correct(f"subject-{i}", " ".join(rng.choice(vocab) for _ in range(20))))
+        if i % 5 == 0:
+            ops.append({"op": "use", "subject": f"subject-{i}"})
+        if i % 11 == 0:
+            ops.append({"op": "take_back", "subject": f"subject-{i}"})
+            ops.append(teach(f"subject-{i}", " ".join(rng.choice(vocab) for _ in range(15))))
+        if i % 50 == 0:
+            ops.append({"op": "promote_pass"})
+    return ops, vocab
+
+
+def test_fact_index_lookup_is_identical_to_linear_lookup():
+    import random
+    rng = random.Random(212)
+    ops, vocab = _mixed_journal(rng, subjects=220, words=900)
+    res = nrp.Promoter(**MINI).run(ops)
+    index = nrp.FactIndex(res)
+    live_texts = " ".join(v.text for v in res.live_facts.values())
+    probes = [
+        "",
+        "unrelated waffle about clouds",
+        " ".join(rng.choice(vocab) for _ in range(12)),
+        " ".join(rng.choice(live_texts.split() or vocab) for _ in range(10)),
+        vocab[rng.randrange(len(vocab))],
+    ]
+    for top in (1, 3, 10):
+        for query in probes + [" ".join(rng.choice(vocab) for _ in range(6)) for _ in range(60)]:
+            want = nrp.lookup(res, query, top=top)
+            assert index.lookup(query, top=top) == want
+            # the unified entry point answers the same on either fold form
+            assert nrp.lookup(index, query, top=top) == want
+
+
+def test_fact_index_lookup_honors_explicit_ngram():
+    res = nrp.Promoter(**MINI, ngram=1).run(make_eligible("alpha"))
+    index = nrp.FactIndex(res, ngram=1)
+    query = "capital france"
+    assert nrp.lookup(index, query) == nrp.lookup(res, query, ngram=1)
+    assert nrp.lookup(index, query)
+    # an explicit width other than the index's is rejected, not silently
+    # answered from postings built at a different width
+    with pytest.raises(nrp.PromoterError, match="ngram"):
+        nrp.lookup(index, query, ngram=nrp.DEFAULT_NGRAM)
+
+
+def test_fact_index_is_a_construction_snapshot():
+    """A fold mutation after indexing must not corrupt the index's answer."""
+    res = nrp.Promoter(**MINI).run(
+        make_eligible("alpha") + make_eligible("beta"))
+    index = nrp.FactIndex(res)
+    before = index.lookup("capital france", top=5)
+    # Removing a live fact leaves the index's snapshot intact (no KeyError).
+    removed = next(iter(res.live_facts))
+    res.live_facts.pop(removed)
+    assert index.lookup("capital france", top=5) == before
+    # Replacing a retained version is equally invisible to the snapshot.
+    subject, version = next(iter(res.live_facts.items()))
+    res.live_facts[subject] = replace(version, ngrams=nrp.word_ngrams("holographic pancakes"))
+    assert nrp.lookup(res, "holographic pancakes", top=5)
+    assert index.lookup("holographic pancakes", top=5) == []
+
+
+def test_fact_index_negative_top_matches_linear_slice():
+    """`top<0` slices the tail of the ranked list; zero-overlap subjects
+    count toward that slice even though the index never scores them."""
+    import random
+    rng = random.Random(97)
+    ops, vocab = _mixed_journal(rng, subjects=60, words=400)
+    res = nrp.Promoter(**MINI).run(ops)
+    index = nrp.FactIndex(res)
+    probes = [" ".join(rng.choice(vocab) for _ in range(8)) for _ in range(40)]
+    probes += [" ".join(v.text for v in res.live_facts.values())[:200]]
+    n = len(res.live_facts)
+    for top in (-1, -2, -n + 1, -n, -n - 4, 0):
+        for query in probes:
+            assert index.lookup(query, top=top) == nrp.lookup(res, query, top=top)
+
+
+def test_fact_index_edges_and_validation():
+    empty = nrp.Promoter(**MINI).run([])
+    idx = nrp.FactIndex(empty)
+    assert idx.lookup("anything") == [] and nrp.lookup(idx, "anything") == []
+    with pytest.raises(nrp.PromoterError, match="ngram"):
+        nrp.FactIndex(empty, ngram=0)

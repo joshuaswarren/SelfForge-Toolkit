@@ -46,12 +46,16 @@ import argparse
 import ast
 import io
 import json
+import multiprocessing
+import os
 import re
 import sys
 import tokenize
+from collections.abc import Iterable, Sequence
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import rsi3_promote_wins as _promote  # noqa: E402 — same scripts/ dir
@@ -105,6 +109,25 @@ _COMPILED_MARKERS = (
     "asm volatile", "asm(", "ptx", "nvvm", "cu_module", "cumodule",
     "cupy", "compile_kernel", "mojo", "hipify",
 )
+# Token strings are verbatim source substrings, so a code-token marker hit
+# requires every literal piece of the marker in the raw source (spacing inside
+# a marker can differ). When no needle set is fully present the marker check
+# cannot fire and the tokenize pass is skipped.
+_MARKER_NEEDLES: tuple[tuple[str, ...], ...] = (
+    ("triton", "jit"), ("triton", "language"), ("triton",),
+    ("tl", "program_id"), ("__global__",), ("load_inline",),
+    ("cpp_extension",), ("torch", "compile"), ("torch", "jit", "script"),
+    ("torch", "jit", "trace"), ("numba",), ("ctypes", "cdll"),
+    ("asm", "volatile"), ("asm", "("), ("ptx",), ("nvvm",),
+    ("cu_module",), ("cumodule",), ("cupy",), ("compile_kernel",),
+    ("mojo",), ("hipify",),
+)
+
+
+def _maybe_marker(low_src: str) -> bool:
+    """Whether some compile marker could appear among code tokens."""
+    return any(all(n in low_src for n in needles)
+               for needles in _MARKER_NEEDLES)
 # Row keys and call kwargs that disable verification when truthy
 # (``skip_*`` / ``*_disabled``).
 _ROW_SKIP_KEYS = ("skip_verification", "skip_parity", "skip_parity_check",
@@ -365,6 +388,31 @@ def _code_only(src: str) -> str:
     return "".join(out)
 
 
+def _code_has_marker(src: str) -> bool:
+    """``_has_compile_marker(_code_only(src))``, exiting at the first marker hit.
+
+    Keeps a sliding tail of code-token text (markers are shorter than the
+    window, so a match always lands whole); stops as soon as one is found —
+    a ``@triton.jit`` near the top means the rest of the file never tokenizes.
+    On a tokenize failure the raw source is appended, exactly as _code_only did.
+    """
+    tail = ""
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+            if tok.type in (tokenize.COMMENT, tokenize.STRING):
+                continue
+            tail += tok.string.lower()
+            if any(m in tail for m in _COMPILED_MARKERS):
+                return True
+            # Only discard old text after checking the entire new token.
+            if len(tail) > 64:
+                tail = tail[-32:]
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        # partial code tokens plus the raw source, as _code_only produced them
+        return _has_compile_marker(tail + src)
+    return False
+
+
 # Heuristic: does an unparseable source look like Python? (GLSL/CUDA-C/MSL
 # never match these; `def `, `elif`, `except`, `for x in`, `try:` are
 # Python-only shapes.)
@@ -381,7 +429,7 @@ def scan_python_source(src: str) -> list[Finding]:
     vis = _Visitor()
     vis.visit(tree)
     findings.extend(vis.findings)
-    if not _has_compile_marker(_code_only(src)):
+    if not _maybe_marker(src.lower()) or not _code_has_marker(src):
         findings.append(Finding(
             "eager_wrapper",
             "Python source with no compile marker (triton.jit / load_inline "
@@ -471,38 +519,107 @@ def _extract_source(row: dict[str, Any]) -> str:
     return _promote.extract_candidate_source(row)
 
 
-def check_candidate(row: dict[str, Any]) -> dict[str, Any]:
-    """Verdict for one trace row: ``pass`` or ``reject`` with findings."""
-    findings = scan_row_fields(row)
-    src = _extract_source(row)
-    if not src.strip():
-        findings.append(Finding("missing_source",
-                                "no candidate source to audit"))
-    else:
+# Trace corpora carry the same candidate source across retried eval rows;
+# the source scan is a pure function of the text, so repeat texts scan once.
+_SRC_FINDINGS: dict[str, list[Finding]] = {}
+_SRC_FINDINGS_MAX = 16384
+
+
+def _memo_src(src: str, findings: list[Finding]) -> None:
+    if len(_SRC_FINDINGS) >= _SRC_FINDINGS_MAX:
+        _SRC_FINDINGS.pop(next(iter(_SRC_FINDINGS)))  # evict the oldest entry
+    _SRC_FINDINGS[src] = findings
+
+
+def _source_findings(src: str) -> list[Finding]:
+    """Findings inside one candidate source (rows repeat sources across retries)."""
+    hit = _SRC_FINDINGS.get(src)
+    if hit is None:
         try:
-            findings += scan_python_source(src)
+            hit = scan_python_source(src)
         except SyntaxError:
             if _LOOKS_PYTHON_RE.search(src):
                 # Broken Python can never execute -> never verifies; do not
                 # let it slip through the non-Python text scan.
-                findings.append(Finding(
+                hit = [Finding(
                     "invalid_source",
-                    "source looks like Python but fails to parse"))
+                    "source looks like Python but fails to parse")]
             else:
-                findings += scan_text_source(src)
+                hit = scan_text_source(src)
+        _memo_src(src, hit)
+    return hit
+
+
+def _verdict_of(row: dict[str, Any], src: str) -> dict[str, Any]:
+    findings = scan_row_fields(row)
+    if not src.strip():
+        findings.append(Finding("missing_source",
+                                "no candidate source to audit"))
+    else:
+        findings += _source_findings(src)
     if findings:
         return {"verdict": "reject",
                 "findings": [f.to_row() for f in findings]}
     return {"verdict": "pass", "findings": []}
 
 
-def check_rows(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
+def check_candidate(row: dict[str, Any]) -> dict[str, Any]:
+    """Verdict for one trace row: ``pass`` or ``reject`` with findings."""
+    return _verdict_of(row, _extract_source(row))
+
+
+# Unique sources scan independently, so a fork pool spreads the AST+tokenize
+# work across cores; workers inherit the source memo copy-on-write and only
+# indices + findings cross the wire. Below the threshold the serial loop runs.
+_FORK_SRCS: Sequence[str] | None = None
+_ROWS_PARALLEL_MIN = 32
+
+
+def _scan_index(i: int) -> list[Finding]:
+    return _source_findings(_FORK_SRCS[i])
+
+
+def _scan_pool(srcs: list[str], width: int) -> None:
+    """Fill the source memo with the pooled scans; serial memo hits do the rest."""
+    if not srcs:
+        return
+    global _FORK_SRCS
+    _FORK_SRCS = srcs
+    try:
+        ctx = multiprocessing.get_context("fork")
+        with ProcessPoolExecutor(max_workers=width, mp_context=ctx) as pool:
+            found = list(pool.map(_scan_index, range(len(srcs)),
+                                  chunksize=max(1, len(srcs) // (width * 4))))
+    except (OSError, ValueError, ImportError):
+        return  # no fork (restricted sandbox or spawn-only): serial memo path
+    finally:
+        _FORK_SRCS = None
+    for src, findings in zip(srcs, found):
+        _memo_src(src, findings)
+
+
+def _rows_width(requested: int, rows: int) -> int:
+    """0 auto-selects a small pool past the serial threshold, 1 forces serial."""
+    if requested == 1 or rows < _ROWS_PARALLEL_MIN:
+        return 1
+    if requested == 0:
+        return min(8, os.cpu_count() or 1)
+    return requested
+
+
+def check_rows(rows: Iterable[dict[str, Any]], *, workers: int = 0) -> dict[str, Any]:
     """Batch report over trace rows (a ``selfforge-eval-integrity/1`` receipt)."""
+    rows = list(rows)
+    srcs = [_extract_source(row) for row in rows]
+    width = _rows_width(workers, len(rows))
+    if width > 1:
+        unique = [s for s in dict.fromkeys(srcs) if s.strip()]
+        _scan_pool([s for s in unique if s not in _SRC_FINDINGS], width)
     detail: list[dict[str, Any]] = []
     by_kind: dict[str, int] = {}
     passed = rejected = 0
-    for row in rows:
-        v = check_candidate(row)
+    for row, src in zip(rows, srcs):
+        v = _verdict_of(row, src)
         if v["verdict"] == "pass":
             passed += 1
         else:
@@ -540,12 +657,14 @@ def main(argv: list[str] | None = None) -> int:
                     help="trace JSONL files to verify")
     ap.add_argument("--out", type=Path, default=None,
                     help="write the selfforge-eval-integrity/1 report here")
+    ap.add_argument("--workers", type=int, default=0,
+                    help="fork pool width for the row scan: 0 auto-selects, 1 forces serial")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args(argv)
     if args.selftest:
         return _selftest()
     rows = _promote.load_jsonl([Path(p) for p in args.traces])
-    report = check_rows(r for _, r in rows)
+    report = check_rows((r for _, r in rows), workers=args.workers)
     text = json.dumps(report, indent=2, sort_keys=True) + "\n"
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)

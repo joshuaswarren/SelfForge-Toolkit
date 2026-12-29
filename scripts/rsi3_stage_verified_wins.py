@@ -91,8 +91,13 @@ def _row_sha256(row: dict[str, Any]) -> str:
 
 def _safe_stem(row: dict[str, Any]) -> str:
     op = _promote.normalize_family(row) or str(row.get("op") or "kernel")
-    trace = str(row.get("trace_id") or "unknown")[:12]
-    return re.sub(r"[^A-Za-z0-9_.-]+", "-", f"{op}-{trace}").strip("-")
+    trace = str(row.get("trace_id") or "unknown")
+    # The whole id: loops open it with the task name, so a prefix is shared by
+    # every win of a kernel. An id the file name cannot carry verbatim gets a digest.
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "-", trace)
+    if safe != trace or len(safe) > 120:
+        safe = f"{safe[:120]}-{_sha256(trace)[:12]}"
+    return re.sub(r"[^A-Za-z0-9_.-]+", "-", f"{op}-{safe}").strip("-")
 
 
 def extract_baseline_source(row: dict[str, Any]) -> str:

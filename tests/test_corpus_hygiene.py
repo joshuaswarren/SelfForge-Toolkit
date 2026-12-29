@@ -69,6 +69,13 @@ def test_dedup_off_by_default_preserves_everything(tmp_path):
 
 # --- MinHash-LSH near-dedup -------------------------------------------------
 
+def test_word_ngrams_keeps_short_documents_and_deduplicates_windows():
+    assert pc.word_ngrams("", 5) == frozenset()
+    assert pc.word_ngrams("one\t two\n", 5) == frozenset({("one", "two")})
+    assert pc.word_ngrams("a b a b", 2) == frozenset({("a", "b"), ("b", "a")})
+    assert pc.word_ngrams("a b", 0) == frozenset({()})
+
+
 def test_minhash_signature_is_deterministic():
     shingles = pc.word_ngrams(_words_doc("a", 20), 5)
     assert pc.minhash_sig(shingles) == pc.minhash_sig(shingles)
@@ -108,6 +115,20 @@ def test_near_dedup_transitive_cluster_keeps_earliest(tmp_path):
     sc = sb | frozenset({("c0",)})
     drop, verified = pc.near_dup_drop([sa, sb, sc], 0.85)
     assert verified >= 2 and drop == {1, 2}
+
+
+def test_near_dedup_repeated_bands_count_each_passing_pair_once():
+    sets = [
+        frozenset(range(10)),
+        frozenset(range(7)),
+        frozenset(),
+        frozenset(range(8)),
+        frozenset(range(10, 18)),
+    ]
+    sigs = [[0] * pc._MH_PERMS] * len(sets)
+    assert pc.near_dup_drop(sets, 0.8, sigs=sigs) == ({1, 3}, 2)
+    assert pc.near_dup_drop(sets, 0.81, sigs=sigs) == ({3}, 1)
+    assert pc.near_dup_drop(sets, 0.0, sigs=sigs) == ({1, 3}, 3)
 
 
 def test_near_dedup_empty_documents_do_not_crash(tmp_path):

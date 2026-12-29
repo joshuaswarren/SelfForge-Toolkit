@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sys
+import urllib.error
 from pathlib import Path
 
 import pytest
@@ -82,6 +83,83 @@ def test_solve_rate_ci_resamples_whole_families():
     assert got["ci95"] == [0.0, 1.0]
     assert got["n_families"] == 2
     assert got == diag.solve_rate(rows[::-1])
+
+
+def test_paired_solve_delta_uses_common_tasks_and_whole_families():
+    a = {str(i): _row(str(i), "a" if i < 20 else "b", i < 20) for i in range(60)}
+    b = {t: _row(t, r["family"], not r["solved"]) for t, r in reversed(a.items())}
+    a["extra"] = _row("extra", "c", False)
+
+    def delta(candidate):
+        return cmp.compare(a, candidate, "base", "new")["paired_solve_delta_b_minus_a"]
+
+    assert delta(b)["mean"] == 0.3333
+    assert delta(b)["ci95"] == [-1, 1]
+    assert delta(a)["ci95"] == [0, 0]
+    legacy = {"1": {"solved": True}, "2": {"solved": False}}
+    missing = cmp.compare(legacy, legacy, "a", "b")["paired_solve_delta_b_minus_a"]
+    assert missing["mean"] == 0 and missing["ci95"] is None
+    assert missing["bootstraps"] == 0 and missing["n_families"] is None
+    assert delta({})["mean"] is delta({})["ci95"] is None
+    b["0"]["family"] = "other"
+    with pytest.raises(ValueError, match="family"):
+        delta(b)
+
+
+def test_three_seed_cli_scores_each_task_before_resampling(tmp_path, capsys):
+    def receipts(name, outcomes):
+        paths = []
+        for i, bits in enumerate(outcomes):
+            path = tmp_path / f"{name}{i}.jsonl"
+            rows = [_row(t, t, bit == "1") for t, bit in zip("abc", bits)]
+            path.write_text("".join(json.dumps(r) + "\n" for r in (rows if i else rows[::-1])))
+            paths.append(str(path))
+        return paths
+
+    new = receipts("new", ["100", "110", "100"])
+    base = receipts("base", ["000", "100", "100"])
+    assert diag.main(["three-seed", *new, "--baseline", *base]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["candidate"]["pass@1"]["mean"] == 0.4444
+    assert report["candidate"]["Best@3"]["mean"] == 0.6667
+    assert report["candidate"]["Worst@3"]["mean"] == 0.3333
+    assert report["baseline"]["pass@1"]["mean"] == 0.2222
+    delta = report["paired_delta"]
+    assert delta["pass@1"]["mean"] == 0.2222
+    assert delta["pass@1"]["ci95"] == [0, 0.3333]
+    assert delta["Best@3"]["mean"] == delta["Worst@3"]["mean"] == 0.3333
+    assert diag.main(["three-seed", *new]) == 0
+    assert json.loads(capsys.readouterr().out) == {"candidate": report["candidate"]}
+
+    with pytest.raises(SystemExit):
+        diag.main(["three-seed", *([new[0]] * 3)])
+    Path(base[0]).write_text("")
+    with pytest.raises(SystemExit):
+        diag.main(["three-seed", *new, "--baseline", *base])
+
+
+def test_three_seed_requires_complete_matched_receipts():
+    run = {"x": _row("x", "f", True)}
+    with pytest.raises(ValueError, match="three"):
+        diag.three_seed_report([run, run])
+    with pytest.raises(ValueError, match="empty"):
+        diag.three_seed_report([{}, {}, {}])
+    with pytest.raises(ValueError, match="family"):
+        diag.three_seed_report([run, run, {"x": _row("x", "g", True)}])
+    with pytest.raises(ValueError, match="family"):
+        diag.three_seed_report([{"x": {"solved": True}}] * 3)
+    with pytest.raises(ValueError, match="family"):
+        diag.three_seed_report([{"x": _row("x", " ", True)}] * 3)
+    with pytest.raises(ValueError, match="unmatched"):
+        diag.three_seed_report([run, {**run, "y": _row("y", "f", False)}, run])
+    with pytest.raises(ValueError, match="unmatched"):
+        diag.three_seed_report([run, {}, run])
+    with pytest.raises(ValueError, match="three"):
+        diag.three_seed_report([run] * 3, [])
+    got = diag.three_seed_report([run] * 3, [run] * 3)
+    for metric in ("pass@1", "Best@3", "Worst@3"):
+        assert got["candidate"][metric]["ci95"] == [1, 1]
+        assert got["paired_delta"][metric]["ci95"] == [0, 0]
 
 
 def test_audit_excludes_every_document_that_is_not_clean(tmp_path):
@@ -187,6 +265,95 @@ def test_eval_refuses_an_incomplete_audit_before_calling_the_model(tmp_path, mon
         _run_eval(tmp_path, monkeypatch, "--audit", str(audit))
     assert exc.value.code == 2
     assert not (tmp_path / "receipt.jsonl").exists()
+
+
+def _run_eval_with_chat(tmp_path, monkeypatch, chat_impl, out_name="receipt.jsonl"):
+    tasks = v5.load_tasks_apple()[:3]
+    export = tmp_path / "public_benchmark.jsonl"
+    export.write_text("".join(json.dumps(t.to_public_row()) + "\n" for t in tasks))
+    monkeypatch.setattr(ev, "chat_with_usage", chat_impl)
+    monkeypatch.setattr(ev.v5, "verify_apple_pair",
+                        lambda src, task, **kw: _fake_verify(src, task))
+    monkeypatch.setattr(ev.time, "sleep", lambda _s: None)
+    out = tmp_path / out_name
+    rc = ev.main(["--source", str(export), "--endpoint", "http://x/v1",
+                  "--model", "m", "--out", str(out)])
+    return rc, out
+
+
+def test_provider_abort_publishes_the_completed_rows(tmp_path, monkeypatch):
+    calls = {"n": 0}
+
+    def chat(endpoint, model, messages, max_tokens, api_key=""):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise ev.ChatReplyError("chat reply is not valid JSON")
+        return _chat(messages, max_tokens)
+
+    rc, out = _run_eval_with_chat(tmp_path, monkeypatch, chat)
+    assert rc == 1
+    rows = [json.loads(line) for line in out.read_text().splitlines()]
+    assert [r["task_id"] for r in rows] == [t.task_id for t in v5.load_tasks_apple()[:1]]
+    summary = json.loads(out.with_suffix(".summary.json").read_text())
+    assert summary["aborted"].startswith("stopped after 1 completed of 3 tasks")
+    assert summary["tasks"] == 1
+
+
+def test_provider_transport_error_retries_then_completes(tmp_path, monkeypatch):
+    calls = {"n": 0}
+
+    def chat(endpoint, model, messages, max_tokens, api_key=""):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise urllib.error.URLError("connection reset by peer")
+        return _chat(messages, max_tokens)
+
+    rc, out = _run_eval_with_chat(tmp_path, monkeypatch, chat)
+    assert rc == 0
+    # Task 1: one failed attempt plus one retry; then one request per remaining task.
+    assert calls["n"] == 1 + 1 + 2
+    assert "aborted" not in json.loads(out.with_suffix(".summary.json").read_text())
+
+
+def test_provider_http_429_is_retryable_and_http_404_is_not(tmp_path, monkeypatch):
+    calls = {"n": 0}
+
+    def chat(endpoint, model, messages, max_tokens, api_key=""):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise urllib.error.HTTPError("http://x/v1/chat/completions", 429,
+                                         "too many requests", None, None)
+        return _chat(messages, max_tokens)
+
+    rc, out = _run_eval_with_chat(tmp_path, monkeypatch, chat)
+    assert rc == 0
+    assert calls["n"] == 4
+    assert "aborted" not in json.loads(out.with_suffix(".summary.json").read_text())
+
+    def chat_404(endpoint, model, messages, max_tokens, api_key=""):
+        raise urllib.error.HTTPError("http://x/v1/chat/completions", 404,
+                                     "not found", None, None)
+
+    rc, out = _run_eval_with_chat(tmp_path, monkeypatch, chat_404, out_name="receipt-404.jsonl")
+    assert rc == 1
+    assert not out.exists()
+
+
+def test_provider_transport_error_exhausts_retries_and_aborts(tmp_path, monkeypatch):
+    calls = {"n": 0}
+
+    def chat(endpoint, model, messages, max_tokens, api_key=""):
+        calls["n"] += 1
+        raise ConnectionResetError("connection reset mid-reply")
+
+    previous = tmp_path / "receipt.jsonl"
+    previous.write_text('{"task_id": "earlier-run"}\n')
+    rc, out = _run_eval_with_chat(tmp_path, monkeypatch, chat)
+    assert rc == 1
+    assert calls["n"] == ev.PROVIDER_ATTEMPTS
+    # The abort never published, so the earlier receipt survives untouched.
+    assert previous.read_text() == '{"task_id": "earlier-run"}\n'
+    assert not out.with_suffix(".summary.json").exists()
 
 
 def test_compare_scores_both_runs_on_the_same_clean_tasks(tmp_path, capsys):

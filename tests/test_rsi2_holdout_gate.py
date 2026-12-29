@@ -1,0 +1,366 @@
+"""G09: CI refuses an RSI-2 promotion whose PAWL holdout score is below the
+configured threshold, and logs the score of one that passes."""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+import rsi2_holdout_gate as gate  # noqa: E402
+
+SETTINGS = {"threshold": 0.05, "min_samples_per_arm": 8, "max_age_days": 14}
+
+
+def git(repo, *args):
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com",
+                    "-c", "commit.gpgsign=false", *args], check=True, capture_output=True)
+
+
+def commit(repo):
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "change")
+
+
+def write(repo, rel, text):
+    path = repo / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return path
+
+
+@pytest.fixture
+def repo(tmp_path, monkeypatch):
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    write(repo, gate.CONFIG, json.dumps(SETTINGS))
+    commit(repo)
+    git(repo, "tag", "base")
+    return repo
+
+
+def outcomes(treatment, control, age_days=0.0):
+    """(passed, total) per arm, all dated age_days ago."""
+    at = (datetime.now(timezone.utc) - timedelta(days=age_days)).isoformat()
+    return [{"task_id": f"{arm}-{i}", "arm": arm, "passed": i < passed, "at": at}
+            for arm, (passed, total) in (("treatment", treatment), ("control", control))
+            for i in range(total)]
+
+
+def request(repo, kind="skill", name="triage"):
+    return gate.main(["--repo", str(repo), "request", "--kind", kind, "--name", name,
+                      "--outcomes", str(repo.parent / "outcomes.jsonl")])
+
+
+def promote(repo, rows, kind="skill", name="triage", body="do the thing\n"):
+    write(repo, f"rsi2/{gate.DIRS[kind]}/{name}/BODY.md", body)
+    write(repo.parent, "outcomes.jsonl", "".join(json.dumps(r) + "\n" for r in rows))
+    assert request(repo, kind, name) == 0
+    commit(repo)
+
+
+def run(repo, capsys, base="base"):
+    capsys.readouterr()
+    code = gate.main(["--repo", str(repo), "check", "--base", base])
+    return code, [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+
+
+@pytest.mark.parametrize("kind", ["skill", "harness"])
+def test_a_score_below_the_threshold_is_rejected(repo, capsys, kind):
+    promote(repo, outcomes((10, 20), (10, 20)), kind)
+    code, [row] = run(repo, capsys)
+    assert code == 1
+    assert (row["action"], row["kind"], row["eval_score"], row["threshold"]) == ("reject", kind, 0.0, 0.05)
+
+
+@pytest.mark.parametrize("kind", ["skill", "harness"])
+def test_a_passing_promotion_proceeds_and_logs_its_score(repo, capsys, monkeypatch, tmp_path, kind):
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary.md"))
+    promote(repo, outcomes((18, 20), (4, 8)), kind)
+    code, [row] = run(repo, capsys)
+    assert code == 0
+    assert (row["action"], row["skill_id"], row["kind"]) == ("promote", "triage", kind)
+    assert row["eval_score"] == pytest.approx(19 / 22 - 5 / 10, abs=1e-6)
+    assert row["treatment"] == {"passed": 18, "total": 20}
+    assert f"| {kind} | triage | +0.3636 | +0.0500 | promote |" in (tmp_path / "summary.md").read_text()
+
+
+def test_regression_retires_the_promoted_skill_across_cycles(repo, capsys):
+    promote(repo, outcomes((11, 18), (10, 18), age_days=1))  # exactly at threshold
+    assert run(repo, capsys)[0] == 0
+    git(repo, "tag", "promoted")
+
+    failed = outcomes((3, 8), (7, 8))
+    promote(repo, failed)
+    code, [row] = run(repo, capsys, base="promoted")
+    assert (code, row["action"], row["eval_score"]) == (0, "retire", -0.4)
+    assert run(repo, capsys, base="promoted") == (code, [row])
+
+    # A fresh checkout has only the committed promotion ledger, not the CI log.
+    cycle = repo.parent / "next"
+    git(repo, "clone", "-q", str(repo), str(cycle))
+    git(cycle, "tag", "retired")
+    path = cycle / "rsi2/promotions/skills/triage.json"
+    record = json.loads(path.read_text())
+    assert record["status"] == "retired"
+    assert record["eval_score"] == -0.4
+    assert record["timestamp"] == row["timestamp"] == failed[0]["at"]
+    assert record["threshold"] == 0.05
+
+    promote(cycle, outcomes((8, 8), (2, 8)), name="other")
+    promote(cycle, outcomes((8, 8), (2, 8)), kind="harness")
+    assert request(cycle) == 2
+    assert "retired" in capsys.readouterr().err
+    assert json.loads(path.read_text()) == record
+    code, rows = run(cycle, capsys, base="retired")
+    assert code == 0
+    assert [(r["kind"], r["skill_id"], r["action"]) for r in rows] == [
+        ("harness", "triage", "promote"), ("skill", "other", "promote")]
+
+    # Restoring passing evidence by hand must not bypass candidate exclusion.
+    git(cycle, "checkout", "promoted", "--", "rsi2/promotions/skills/triage.json")
+    commit(cycle)
+    code, rows = run(cycle, capsys, base="retired")
+    assert code == 1
+    assert rows[-1]["action"] == "reject" and "retired" in rows[-1]["reason"]
+
+
+@pytest.mark.parametrize("kind,body,score,age,action", [
+    ("skill", "new revision", (3, 8), 0, "reject"),
+    ("harness", "original", (3, 8), 0, "reject"),
+    ("skill", "original", (3, 7), 0, "hold"),
+    ("skill", "original", (3, 8), 20, "hold"),
+    ("skill", "original", (3, 8), -1, "reject"),
+    ("skill", "original", (3, 8), 2, "reject"),
+    ("skill", "original", (11, 18), 0, "promote"),
+])
+def test_only_a_new_valid_failure_of_the_promoted_skill_retires(repo, capsys, kind, body, score, age, action):
+    promote(repo, outcomes((8, 8), (2, 8), age_days=1), kind, body="original")
+    git(repo, "tag", "promoted")
+    promote(repo, outcomes(score, (10, 18), age_days=age), kind, body=body)
+    _, [row] = run(repo, capsys, base="promoted")
+    assert row["action"] == action
+    assert "status" not in json.loads(gate.request_path(repo, kind, "triage").read_text())
+
+
+def test_the_promotion_window_cannot_be_relabelled_as_a_regression(repo, capsys):
+    rows = outcomes((8, 8), (2, 8))
+    promote(repo, rows)
+    git(repo, "tag", "promoted")
+    for row in rows:
+        row["passed"] = False
+    promote(repo, rows)
+    code, [row] = run(repo, capsys, base="promoted")
+    assert (code, row["action"]) == (1, "reject")
+
+
+def test_regression_at_the_freshness_and_clock_skew_limits(repo):
+    promote(repo, outcomes((8, 8), (2, 8), age_days=30))
+    git(repo, "tag", "promoted")
+    now = datetime.now(timezone.utc)
+    rows = outcomes((3, 8), (7, 8))
+    rows[0]["at"] = now.isoformat()
+    rows[-1]["at"] = (now + timedelta(minutes=5)).isoformat()
+    promote(repo, rows)
+    for checked_at in (now, now + timedelta(days=14)):
+        [row] = gate.check(repo, "promoted", checked_at)
+        assert row["action"] == "retire"
+
+
+@pytest.mark.parametrize("treatment", [(1, 8), (7, 7)])
+def test_a_rejected_or_held_request_does_not_establish_a_promotion(repo, capsys, treatment):
+    promote(repo, outcomes(treatment, (2, 8), age_days=1))
+    assert run(repo, capsys)[0] == 1
+    git(repo, "tag", "attempt")
+    promote(repo, outcomes((3, 8), (7, 8)))
+    code, [row] = run(repo, capsys, base="attempt")
+    assert (code, row["action"]) == (1, "reject")
+
+
+@pytest.mark.parametrize("bad", [None, {"extra": 1}, {"schema": "unknown"}, {"artifact_sha256": None}, {"outcomes": []}])
+def test_a_corrupt_ledger_is_not_overwritten(repo, capsys, bad):
+    promote(repo, outcomes((8, 8), (2, 8)))
+    path = repo / "rsi2/promotions/skills/triage.json"
+    record = None if bad is None else {**json.loads(path.read_text()), **bad}
+    path.write_text(json.dumps(record))
+    commit(repo)
+    assert request(repo) == 2
+    assert "error:" in capsys.readouterr().err
+    assert json.loads(path.read_text()) == record
+
+
+def test_retirement_preserves_a_score_that_rounds_above_the_threshold(repo, capsys):
+    write(repo, gate.CONFIG, json.dumps({**SETTINGS, "threshold": 0.6666669}))
+    promote(repo, outcomes((8, 8), (0, 8), age_days=1))
+    git(repo, "tag", "promoted")
+    promote(repo, outcomes((9, 10), (1, 10)))
+    _, [row] = run(repo, capsys, base="promoted")
+    record = json.loads((repo / "rsi2/promotions/skills/triage.json").read_text())
+    assert row["action"] == "retire"
+    assert record["eval_score"] == row["eval_score"] == 2 / 3 < record["threshold"]
+
+
+@pytest.mark.parametrize("change", [{"eval_score": 0.9}, {"eval_score": False}, {"timestamp": "2020-01-01T00:00:00Z"}])
+def test_ci_recomputes_the_retirement_record(repo, capsys, change):
+    promote(repo, outcomes((8, 8), (2, 8), age_days=1))
+    git(repo, "tag", "promoted")
+    promote(repo, outcomes((7, 8), (7, 8)))
+    path = repo / "rsi2/promotions/skills/triage.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), **change}))
+    commit(repo)
+    code, [row] = run(repo, capsys, base="promoted")
+    assert (code, row["action"]) == (1, "reject")
+
+
+@pytest.mark.parametrize("passed,action", [(11, "promote"), (10, "reject")])
+def test_a_score_equal_to_the_threshold_passes(repo, capsys, passed, action):
+    # 12/20 - 11/20 is exactly 0.05, but 0.6 - 0.55 < 0.05 in floats.
+    promote(repo, outcomes((passed, 18), (10, 18)))
+    _, [row] = run(repo, capsys)
+    assert row["action"] == action
+
+
+@pytest.mark.parametrize("treatment,control,arm", [((7, 7), (0, 8), "treatment"), ((8, 8), (0, 7), "control")])
+def test_too_few_outcomes_in_either_arm_hold(repo, capsys, treatment, control, arm):
+    promote(repo, outcomes(treatment, control))
+    code, [row] = run(repo, capsys)
+    assert (code, row["action"], row["eval_score"]) == (1, "hold", None)
+    assert arm in row["reason"]
+
+
+def test_old_outcomes_hold(repo, capsys):
+    promote(repo, outcomes((18, 20), (4, 8), age_days=14.1))
+    code, [row] = run(repo, capsys)
+    assert (code, row["action"]) == (1, "hold")
+
+
+def test_a_future_outcome_is_rejected(repo, capsys):
+    promote(repo, outcomes((18, 20), (4, 8), age_days=-1))
+    code, [row] = run(repo, capsys)
+    assert (code, row["action"]) == (1, "reject")
+    assert "future" in row["reason"]
+
+
+def test_an_artifact_without_evidence_is_rejected(repo, capsys):
+    write(repo, "rsi2/skills/triage/BODY.md", "x")
+    commit(repo)
+    code, [row] = run(repo, capsys)
+    assert (code, row["action"]) == (1, "reject")
+    assert "no holdout evidence" in row["reason"]
+
+
+@pytest.mark.parametrize("rel", ["rsi2/skills/triage/BODY.md", "rsi2/skills/triage/extra.md"])
+def test_evidence_does_not_carry_over_to_an_edited_artifact(repo, capsys, rel):
+    promote(repo, outcomes((18, 20), (4, 8)))
+    git(repo, "tag", "promoted")
+    write(repo, rel, "something else\n")
+    commit(repo)
+    code, [row] = run(repo, capsys, base="promoted")
+    assert (code, row["action"]) == (1, "reject")
+    assert "different version" in row["reason"]
+
+
+def test_a_pull_request_cannot_lower_its_own_threshold(repo, capsys):
+    write(repo, gate.CONFIG, json.dumps({**SETTINGS, "threshold": 0.0}))
+    promote(repo, outcomes((10, 20), (10, 20)))
+    code, [row] = run(repo, capsys)
+    assert (code, row["action"], row["threshold"]) == (1, "reject", 0.05)
+
+
+def test_the_threshold_comes_from_the_config(repo, capsys):
+    write(repo, gate.CONFIG, json.dumps({**SETTINGS, "threshold": 0.5}))
+    commit(repo)
+    git(repo, "tag", "stricter")
+    promote(repo, outcomes((18, 20), (4, 8)))
+    code, [row] = run(repo, capsys, base="stricter")
+    assert (code, row["action"], row["threshold"]) == (1, "reject", 0.5)
+
+
+def test_one_bad_promotion_fails_the_check_and_both_are_logged(repo, capsys):
+    promote(repo, outcomes((18, 20), (4, 8)), name="good")
+    promote(repo, outcomes((10, 20), (10, 20)), name="bad")
+    code, rows = run(repo, capsys)
+    assert code == 1
+    assert {r["skill_id"]: r["action"] for r in rows} == {"good": "promote", "bad": "reject"}
+
+
+def test_an_untouched_promotion_is_not_judged_again(repo, capsys):
+    promote(repo, outcomes((18, 20), (4, 8), age_days=30))
+    git(repo, "tag", "later")
+    write(repo, "README.md", "x")
+    commit(repo)
+    assert run(repo, capsys, base="later") == (0, [])
+
+
+def test_removing_an_artifact_and_its_evidence_passes(repo, capsys):
+    promote(repo, outcomes((18, 20), (4, 8)))
+    git(repo, "tag", "promoted")
+    git(repo, "rm", "-rq", "rsi2")
+    commit(repo)
+    code, [row] = run(repo, capsys, base="promoted")
+    assert (code, row["action"]) == (0, "remove")
+
+
+@pytest.mark.parametrize("rel", ["rsi2/loose.md", "rsi2/skills/loose.md", "rsi2/tools/x/BODY.md",
+                                 "rsi2/skills/Bad Name/BODY.md", "rsi2/promotions/skills/triage.txt"])
+def test_a_path_outside_the_layout_is_rejected(repo, capsys, rel):
+    write(repo, rel, "x")
+    commit(repo)
+    code, [row] = run(repo, capsys)
+    assert (code, row["action"], row["skill_id"]) == (1, "reject", rel)
+
+
+def test_a_symlink_in_an_artifact_is_rejected(repo, capsys):
+    promote(repo, outcomes((18, 20), (4, 8)))
+    (repo / "rsi2/skills/triage/link").symlink_to("/etc/hostname")
+    commit(repo)
+    code, [row] = run(repo, capsys)
+    assert (code, row["action"]) == (1, "reject")
+    assert "regular files" in row["reason"]
+
+
+@pytest.mark.parametrize("change", [
+    {"passed": None}, {"passed": 1}, {"arm": "withheld"}, {"task_id": "treatment-1"}, {"task_id": " "},
+    {"at": "2026-12-27T10:00:00"}, {"at": None}, {"prompt": "private text"},
+])
+def test_a_malformed_outcome_is_rejected(repo, capsys, change):
+    promote(repo, outcomes((18, 20), (4, 8)))
+    path = repo / "rsi2/promotions/skills/triage.json"
+    request = json.loads(path.read_text())
+    request["outcomes"][0].update(change)
+    path.write_text(json.dumps(request))
+    commit(repo)
+    code, [row] = run(repo, capsys)
+    assert (code, row["action"]) == (1, "reject")
+    assert "outcome " in row["reason"]
+
+
+def test_a_request_cannot_state_its_own_score(repo, capsys):
+    promote(repo, outcomes((10, 20), (10, 20)))
+    path = repo / "rsi2/promotions/skills/triage.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "eval_score": 0.9}))
+    commit(repo)
+    code, [row] = run(repo, capsys)
+    assert (code, row["action"], row["eval_score"]) == (1, "reject", None)
+
+
+def test_an_unknown_base_stops_the_gate(repo, capsys):
+    assert run(repo, capsys, base="0" * 40) == (2, [])
+
+
+@pytest.mark.parametrize("change", [{"threshold": float("nan")}, {"threshold": True}, {"threshold": -0.1},
+                                    {"min_samples_per_arm": 0}, {"max_age_days": "14"}, {"extra": 1}])
+def test_bad_settings_stop_the_gate(change):
+    with pytest.raises(gate.GateError):
+        gate.parse_settings(json.dumps({**SETTINGS, **change}), "config")
+
+
+def test_the_shipped_settings_are_valid():
+    gate.parse_settings((ROOT / gate.CONFIG).read_text(), gate.CONFIG)

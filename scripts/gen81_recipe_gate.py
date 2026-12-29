@@ -74,8 +74,12 @@ def row_problem(row: dict[str, Any], group: str) -> str | None:
 
 
 def read_rows(path: Path) -> list[dict[str, Any]]:
+    return parse_rows(path, path.read_text())
+
+
+def parse_rows(path: Path, text: str) -> list[dict[str, Any]]:
     rows = []
-    for number, line in enumerate(path.read_text().splitlines(), 1):
+    for number, line in enumerate(text.splitlines(), 1):
         if line.strip():
             try:
                 row = json.loads(line)
@@ -91,6 +95,18 @@ def _jsonl(rows: Iterable[Mapping[str, Any]]) -> str:
     return "".join(json.dumps(row) + "\n" for row in rows)
 
 
+def check_hygiene(rows):
+    """Run the shared dedup, held-out and banned-op gates on one in-memory snapshot."""
+    benches = {"optbench-v5": hygiene.bench_v5(), "optbench-v5h": hygiene.bench_v5h(),
+               "optbench-apple-heldout": hygiene.bench_apple_heldout()}
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "rows.jsonl"
+        path.write_text(_jsonl(rows))
+        checked = hygiene.run_hygiene([path], benches)
+        path.write_text(_jsonl(checked["clean"]))
+        return checked, guard.check_corpus(path, 0.0, MAX_BANNED_FRAC, strict=True)
+
+
 def audit(rows: Sequence[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """The usable rows, and a report whose ``problems`` say why they are not a Gen-8.1 corpus."""
     dropped: Counter[str] = Counter()
@@ -101,16 +117,9 @@ def audit(rows: Sequence[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[st
             dropped[f"{row[TAG]}: {problem}"] += 1
         else:
             kept.append(row)
-    benches = {"optbench-v5": hygiene.bench_v5(), "optbench-v5h": hygiene.bench_v5h(),
-               "optbench-apple-heldout": hygiene.bench_apple_heldout()}
-    with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / "rows.jsonl"
-        path.write_text(_jsonl(kept))
-        checked = hygiene.run_hygiene([path], benches)
-        clean = checked["clean"]
-        dropped.update(f"{q['row'][TAG]}: {q['reason']}" for q in checked["quarantine"])
-        path.write_text(_jsonl(clean))
-        banned = guard.check_corpus(path, 0.0, MAX_BANNED_FRAC, strict=True)
+    checked, banned = check_hygiene(kept)
+    clean = checked["clean"]
+    dropped.update(f"{q['row'][TAG]}: {q['reason']}" for q in checked["quarantine"])
     groups = {}
     for group in GROUPS:
         members = [row for row in clean if row[TAG] == group]

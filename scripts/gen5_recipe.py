@@ -118,7 +118,7 @@ class PolicyRollout:
     harness: str = "policy"
     response: str = ""
     logits: torch.Tensor | None = None      # [T, V] rollout-engine logits
-    labels: torch.Tensor | None = None      # [T] next-token labels
+    labels: torch.Tensor | None = None      # [T] aligned with the ids, -100 = masked; the losses shift
     train_logits: torch.Tensor | None = None  # [T, V] trainer-recomputed
     hidden: torch.Tensor | None = None      # [T, d] student backbone out
     teacher_hidden: torch.Tensor | None = None
@@ -271,18 +271,27 @@ def _invariant_audit(rollouts: list[PolicyRollout]) -> dict:
     return rpg.audit((_rollout_logp(r), _train_logp(r)) for r in rollouts)
 
 
+def _mean_sampled_logp(logp: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+    """Mean of ``invariant_logp`` output over the labeled tokens, as ``delight.per_example_logp``.
+
+    ``logp`` is 0 at a masked position. A plain mean counts those zeros, so a longer prompt or
+    more padding would shrink both the update and the surprisal that sets the delight gate.
+    """
+    return logp.sum() / (labels.reshape(-1)[1:] != -100).sum().clamp(min=1)
+
+
 def _pg_loss(rollouts: list[PolicyRollout], advantages: torch.Tensor):
-    """Delightful-PG on per-rollout mean student logp, differentiated through
-    ``train_logits`` (the trainer forward) whenever it exists. Zero-variance
-    groups carry advantage 0 from group_advantages, so their gradient is
-    already exactly zero — no separate mask needed."""
+    """Delightful-PG on per-rollout mean student logp over the sampled tokens,
+    differentiated through ``train_logits`` (the trainer forward) whenever it
+    exists. Zero-variance groups carry advantage 0 from group_advantages, so
+    their gradient is already exactly zero — no separate mask needed."""
     logps = []
     keep = []
     for i, r in enumerate(rollouts):
         lp = _pg_logp(r)
         if lp is None:
             continue
-        logps.append(lp.mean())
+        logps.append(_mean_sampled_logp(lp, r.labels))
         keep.append(i)
     if not logps:
         return None, {"rollouts_with_logits": 0}

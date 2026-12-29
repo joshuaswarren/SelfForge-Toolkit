@@ -1,0 +1,49 @@
+name: Full-vocab OPD single-pass benchmark
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/full-vocab-opd-benchmark.yml'
+      - 'scripts/full_vocab_opd.py'
+      - 'scripts/bench_full_vocab_opd.py'
+      - 'tests/test_full_vocab_opd.py'
+
+permissions:
+  contents: read
+
+jobs:
+  full-vocab-opd-abba:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install CPU verification dependencies
+        run: |
+          python -m pip install --only-binary=:all: pytest numpy
+          python -m pip install --only-binary=:all: --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple 'torch==2.7.1+cpu'
+      - name: Verify exact full-vocab OPD parity and gradcheck
+        run: python -m pytest -q tests/test_full_vocab_opd.py
+      - name: Compare with the exact PR base
+        shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git show "$PR_BASE_SHA:scripts/full_vocab_opd.py" > "$RUNNER_TEMP/full_vocab_opd_before.py"
+          python scripts/bench_full_vocab_opd.py --baseline "$RUNNER_TEMP/full_vocab_opd_before.py" | tee full-vocab-opd-abba.json
+          {
+            printf '### Full-vocab OPD single-pass online KL, matched CPU ABBA\n\n'
+            printf 'Base: `%s` · Tested tree: `%s`\n' "$PR_BASE_SHA" "$(git rev-parse HEAD)"
+            printf '\n```json\n'
+            cat full-vocab-opd-abba.json
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: full-vocab-opd-abba
+          path: full-vocab-opd-abba.json

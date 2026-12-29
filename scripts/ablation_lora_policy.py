@@ -118,22 +118,28 @@ class LoraPolicy:
         logits = self.model(input_ids=tokens[:, :-1], logits_to_keep=len(ids) - start).logits[0].float()
         return logits.log_softmax(-1).gather(-1, tokens[0, start:, None])[:, 0]
 
-    def train(self, steps: Sequence[Step], credit: Sequence[float]) -> None:
+    def train(self, steps: Sequence[Step], credit: Sequence[float], *, sft: bool = False) -> None:
+        """Gen-8.2 uses weighted action NLL, not a clipped policy update."""
         examples: list[Any] = []
         for step, advantage in zip(steps, credit, strict=True):
             if advantage:
                 ids, start = self.tokens(step)
                 with torch.no_grad():
-                    examples.append((ids, start, self.logp(ids, start), advantage))
+                    reference = None if sft else self.logp(ids, start)
+                    examples.append((ids, start, reference, advantage))
             else:
                 examples.append(None)  # keeps the update schedule the same for every arm
         optimizer = torch.optim.AdamW(
             [p for p in self.model.parameters() if p.requires_grad], lr=self.lr, weight_decay=0.0)
         for i in range(0, len(examples), self.batch):
             for ids, start, reference, advantage in filter(None, examples[i: i + self.batch]):
-                ratio = (self.logp(ids, start) - reference).exp()
-                clipped = ratio.clamp(1 - self.clip, 1 + self.clip)
-                loss = -torch.minimum(advantage * ratio, advantage * clipped).mean()
+                logp = self.logp(ids, start)
+                if reference is None:
+                    loss = -advantage * logp.mean()
+                else:
+                    ratio = (logp - reference).exp()
+                    clipped = ratio.clamp(1 - self.clip, 1 + self.clip)
+                    loss = -torch.minimum(advantage * ratio, advantage * clipped).mean()
                 (loss / self.batch).backward()
             optimizer.step()
             optimizer.zero_grad()
@@ -163,12 +169,21 @@ class LoraPolicy:
         return out
 
     @torch.no_grad()
-    def reply(self, messages: Messages, max_tokens: int) -> str:
+    def reply(self, messages: Messages, max_tokens: int, *, sample: bool = False) -> str:
+        """Sample training proposals only when requested; held-out replies stay greedy."""
         prompt = torch.tensor([self._prompt(messages)], device=self.model.device)
         out = self.model.generate(
             input_ids=prompt, attention_mask=torch.ones_like(prompt), max_new_tokens=max_tokens,
-            do_sample=False, pad_token_id=self.tokenizer.eos_token_id)
+            do_sample=sample, pad_token_id=self.tokenizer.eos_token_id)
         return self.tokenizer.decode(out[0, prompt.shape[1]:].tolist(), skip_special_tokens=True)
+
+
+def load_model(model: str, device: str) -> tuple[Any, Any]:
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(model)
+    base = AutoModelForCausalLM.from_pretrained(model, dtype=torch.bfloat16, device_map=device).eval()
+    return base, tokenizer
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -182,11 +197,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-
     pool = load_pool(args.pool)  # refuse a bad pool before loading a model
-    tokenizer = AutoTokenizer.from_pretrained(args.model)
-    base = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.bfloat16).to(args.device).eval()
+    base, tokenizer = load_model(args.model, args.device)
 
     def evaluate(policy: LoraPolicy) -> dict[str, bool]:
         solved = solve_heldout(policy.reply, args.max_tokens)

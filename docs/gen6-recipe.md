@@ -155,7 +155,8 @@ python3 scripts/gen6_recipe.py --corpus-gate gen6_corpus.jsonl
 `scripts/gen6_pipeline.py` chains the whole run behind one fail-closed
 command — Stage-0 gate wait -> corpus gate -> Stage-1 -> Stage-2 ->
 merged-weights check -> GGUF (+ optional MLX) quant -> endpoint evals ->
-HF upload — with a per-step receipt in `<work-root>/handoff/`:
+HF upload -> flagship promotion — with a per-step receipt in
+`<work-root>/handoff/`:
 
 ```sh
 python3 scripts/gen6_pipeline.py --wait-gate \
@@ -165,6 +166,9 @@ python3 scripts/gen6_pipeline.py --wait-gate \
     --model <gen6-base> --hf-repo <org/Gen6> \
     --harbor-root <task-bundles> --llama-bin <llama.cpp/build/bin>
 ```
+
+Flagship promotion runs by default after upload. Use `--no-promote-flagship`
+to skip it.
 
 Preflight refuses BEFORE anything launches (exit 44): no GPU / VRAM
 floor, work-root on the root filesystem (the CT-bloat rule — bulk goes

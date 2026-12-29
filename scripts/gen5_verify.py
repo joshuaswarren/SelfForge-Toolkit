@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -77,7 +78,14 @@ def grade_task(task: dict, response: str, verify=None):
         raise ValueError(
             f"task {task['task_id']!r} verifier {sorted(v)} needs an "
             "external grader; pass verify=")
-    return float(verify(task, response))
+    reward = float(verify(task, response))
+    # A grader outside [0, 1] is broken, not a pass: inf or 2.0 cleared the
+    # reward >= 1.0 bar and counted as a solved task.
+    if not math.isfinite(reward) or not 0.0 <= reward <= 1.0:
+        raise ValueError(
+            f"task {task['task_id']!r}: grader reward must be finite in "
+            f"[0, 1], got {reward!r}")
+    return reward
 
 
 def run_heldout(tasks: list[dict], generate, verify=None,
@@ -99,6 +107,12 @@ def run_heldout(tasks: list[dict], generate, verify=None,
     tasks = heldout_tasks(tasks)
     if not tasks:
         raise ValueError("run_heldout got no split=='heldout' tasks")
+    # The pass bar: score >= min_score is vacuous at <= 0 (every run passes)
+    # and unreachable above 1 (every run fails). Refuse before spending a
+    # single generation.
+    if not isinstance(min_score, (int, float)) or isinstance(min_score, bool) \
+            or not math.isfinite(min_score) or not 0.0 < min_score <= 1.0:
+        raise ValueError(f"min_score must be finite in (0, 1], got {min_score!r}")
 
     per_task, passed, graded = [], 0, 0
     for t in sorted(tasks, key=lambda x: x["task_id"]):

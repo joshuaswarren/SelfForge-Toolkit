@@ -94,6 +94,29 @@ def test_judge_requires_criteria():
         v.AgenticJudge(lambda p: {}, [])
 
 
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"),
+                                 -0.5, "2", True, None])
+def test_criterion_refuses_a_non_finite_or_negative_weight(bad):
+    # A NaN weight makes den NaN - truthy - so num/den returns an
+    # ok=True verdict whose aggregate is NaN; a negative weight lets the
+    # aggregate leave [0, 1] (weights 2/-1 give up to 2*s1 - s2), and
+    # uniform-negative weights silently reproduce the all-positive mean.
+    with pytest.raises(ValueError, match="weight"):
+        v.Criterion("c", "d", weight=bad)
+
+
+def test_criterion_accepts_zero_and_int_weights():
+    assert v.Criterion("c", "d", weight=0).weight == 0
+    assert v.Criterion("c", "d", weight=2).weight == 2
+
+
+def test_parse_verdict_all_zero_weights_scores_zero():
+    criteria = [v.Criterion("a", "x", weight=0.0),
+                v.Criterion("b", "y", weight=0.0)]
+    vd = v.parse_verdict({"scores": {"a": 1.0, "b": 1.0}}, criteria)
+    assert vd.ok and vd.aggregate == 0.0
+
+
 def test_judge_max_turns_truncates_trajectory():
     seen = {}
 

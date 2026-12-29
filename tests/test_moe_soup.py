@@ -174,3 +174,18 @@ def test_check_weight_refuses_whole_numbers_past_the_float_range():
     with pytest.raises(ValueError, match=r"finite number in \[0, 1\]"):
         ms._check_weight(10 ** 400)
     assert ms._check_weight(0.8) == 0.8
+
+
+def test_beats_all_reports_a_whole_number_past_the_float_range():
+    # the docstring promises non-finite pairs are listed; a 10**400 BPB
+    # must land in nonfinite/failing, not overflow float() with a traceback
+    rep = ms.beats_all(_bpb(0.70, code=10 ** 400),
+                       {"hq": _bpb(0.75), "broad": _bpb(0.80)})
+    assert rep["ok"] is False
+    assert ("candidate", "code") in rep["nonfinite"]
+    assert ("hq", "code") in rep["failing"]
+    rep2 = ms.beats_all(_bpb(0.70),
+                        {"hq": _bpb(0.75, news=10 ** 400), "broad": _bpb(0.80)})
+    assert rep2["ok"] is False
+    assert ("hq", "news") in rep2["nonfinite"]
+    assert ("hq", "news") in rep2["failing"]

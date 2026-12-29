@@ -523,11 +523,24 @@ def aggregate_seeds(per_seed: list[dict], arm: str) -> dict:
     if "gate" in per_seed[0][arm]["opt"]:
         gkeys = ("w_mean", "w_pos_mean", "w_neg_mean",
                  "pos_grad_mass_share", "neg_grad_mass_share", "ess_ratio")
-        out["gate"] = {
-            gk: statistics.mean(s[arm]["opt"]["gate"][gk] for s in per_seed
-                                if s[arm]["opt"]["gate"][gk] is not None)
-            for gk in gkeys
-        }
+        gate: dict[str, float | None] = {}
+        for gk in gkeys:
+            # w_pos_mean/w_neg_mean are None for a seed whose gate never saw
+            # a positive/negative advantage; an all-None metric used to mean
+            # statistics.mean([]) — a StatisticsError crash after every seed
+            # had trained. Missing-in-every-seed aggregates to None.
+            vals = [(i, s[arm]["opt"]["gate"][gk]) for i, s in enumerate(per_seed)
+                    if s[arm]["opt"]["gate"][gk] is not None]
+            bad = [(i, v) for i, v in vals
+                   if isinstance(v, (int, float)) and not isinstance(v, bool)
+                   and not math.isfinite(v)]
+            if bad:
+                i, v = bad[0]
+                raise ValueError(
+                    f"seed {i}: {arm}.opt.gate.{gk} is not finite ({v!r}); "
+                    "the seed's run blew up and its metrics are not evidence")
+            gate[gk] = statistics.mean(v for _, v in vals) if vals else None
+        out["gate"] = gate
     return out
 
 

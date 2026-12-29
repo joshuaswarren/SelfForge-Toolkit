@@ -15,6 +15,9 @@ datasets>=3.0
 accelerate>=1.4
 safetensors>=0.5
 gguf>=0.19
+# SMT-LIB kernel specification proof verification (pinned so committed
+# proof receipts reproduce the same solver provenance)
+z3-solver==5.5.0.0
 # Qwen BPE tokenizer backend (slow->fast conversion needs one of these)
 sentencepiece>=0.2
 tiktoken>=0.7

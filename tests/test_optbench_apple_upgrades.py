@@ -99,6 +99,17 @@ def test_completion_cap_never_raises_budget():
     assert seen == [128]
 
 
+def test_nonfinite_speedup_on_a_pass_fails_not_solved():
+    # nan/inf slip the `< min_speedup` recheck (nan < x is False) and a
+    # non-number raised TypeError — a pass with an unmeasurable speedup is
+    # a fail, not a solve.
+    for bad in (float("nan"), float("inf"), float("-inf"), "2.0x", True):
+        row = ev.run_task_eval(TASK, _chat([WIN_BODY], []),
+                               lambda s, t, v=bad: {**PASS, "speedup": v})
+        assert row["verdict"] == "fail" and row["solved"] is False, bad
+        assert "non-finite" in row["reason"]
+
+
 def test_a_parity_pass_below_the_speed_floor_retries_and_keeps_the_trace():
     verdicts = iter([{**PASS, "speedup": TASK.min_speedup / 2}, PASS])
     row = ev.run_task_eval(

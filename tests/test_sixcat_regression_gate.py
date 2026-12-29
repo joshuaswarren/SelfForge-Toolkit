@@ -209,3 +209,24 @@ def test_warnings_never_flip_exit(tmp_path, capsys):
     assert g.main(["--candidate", str(cand), "--base", str(base), "--json"]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["decision"] == "accept" and out["warnings"]
+
+
+def test_non_finite_metrics_are_missing_data_not_a_pass():
+    # json.load accepts NaN/Infinity literals: a non-finite rtok_p50 or
+    # mean_kld used to compare False against every threshold and the gate
+    # printed ACCEPT; a non-finite required_tool.passed crashed int(nan)
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        v = g.check_candidate(flat(rtok=bad), flat(rtok=100.0))
+        assert any("rtok_p50" in x for x in v), bad
+        v = g.check_candidate(flat(kld=bad), flat())
+        assert any("mean_kld" in x for x in v), bad
+        v = g.check_candidate(flat(passed=bad), flat())
+        assert any("required-tool" in x for x in v), bad
+    # and on the base side a non-finite rtok_p50 cannot anchor the drop check
+    v = g.check_candidate(flat(), flat(rtok=float("nan")))
+    assert any("rtok_p50" in x for x in v)
+
+
+def test_a_whole_number_past_the_float_range_is_missing_data():
+    v = g.check_candidate(flat(rtok=10 ** 400), flat(rtok=100.0))
+    assert any("rtok_p50" in x for x in v)

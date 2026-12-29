@@ -104,21 +104,41 @@ def paired_pass_fail(
     cand_rows: Sequence[Mapping[str, Any]],
     base_rows: Sequence[Mapping[str, Any]],
     key: str = "eval_id",
+    *,
+    require_complete: bool = False,
 ) -> tuple[int, int]:
     """(b, c) over rows pairable by `key`: b = cand pass & base fail, c = the reverse.
 
-    Rows without the key, or present on only one side, are skipped (unpaired).
+    Exploratory comparisons may skip unpaired rows. Promotion gates require
+    nonempty, identical cohorts with unique IDs and actual boolean outcomes.
     """
 
-    def okmap(rows: Sequence[Mapping[str, Any]]) -> dict[Any, bool]:
+    def okmap(rows: Sequence[Mapping[str, Any]], side: str) -> dict[Any, bool]:
         out: dict[Any, bool] = {}
-        for r in rows:
-            k = r.get(key)
+        for n, row in enumerate(rows, 1):
+            if require_complete and not isinstance(row, Mapping):
+                raise ValueError(f"{side} row {n}: expected an object")
+            k, passed = row.get(key), row.get("pass")
+            if require_complete:
+                if not (type(k) is int or isinstance(k, str) and k.strip()):
+                    raise ValueError(f"{side} row {n}: expected a nonempty {key}")
+                if k in out:
+                    raise ValueError(f"{side} row {n}: duplicate {key} {k!r}")
+                if type(passed) is not bool:
+                    raise ValueError(f"{side} row {n}: pass must be a boolean")
             if k is not None:
-                out[k] = bool(r.get("pass"))
+                out[k] = bool(passed)
+        if require_complete and not out:
+            raise ValueError(f"{side} has no eval results")
         return out
 
-    cand, base = okmap(cand_rows), okmap(base_rows)
+    cand, base = okmap(cand_rows, "candidate"), okmap(base_rows, "baseline")
+    if require_complete and cand.keys() != base.keys():
+        raise ValueError(
+            "candidate and baseline must cover the same eval IDs "
+            f"({len(cand.keys() - base.keys())} candidate-only, "
+            f"{len(base.keys() - cand.keys())} baseline-only)"
+        )
     shared = cand.keys() & base.keys()
     b = sum(1 for k in shared if cand[k] and not base[k])
     c = sum(1 for k in shared if base[k] and not cand[k])

@@ -1,0 +1,24 @@
+{
+  "schema": "selfforge-g08-verified-win-harvest/1",
+  "generated_from": "scripts/rsi3_stage_verified_wins.py over the RSI-3 trace pool, snapshot 2026-12-29",
+  "min_speedup": 1.02,
+  "runs_executed": 0,
+  "inputs": [
+    {"file": "apple-silicon-verified-traces.jsonl", "rows": 458, "sha256": "706e3eb5160b7092699a401f4d37af66f03faf3da58d3337935dae752d89670d", "staged": 458, "unique_candidates": 433, "abba_rounds": 4, "speedup": {"min": 1.0207, "median": 1.2529, "max": 4.5293}},
+    {"file": "colab-l4-sm89-triton-verified-traces-r3-vs-compile.jsonl", "rows": 31, "sha256": "2fa0af2d3050a956e747e2d11afbb4cf95815f8f0d886070e9ab4285b645fd2d", "staged": 30, "unique_candidates": 13, "abba_rounds": 1, "speedup": {"min": 1.383, "median": 2.8437, "max": 29.0632}},
+    {"file": "data/receipts/gen7_r6_triton_verified_traces_all.jsonl", "rows": 56, "staged": 54, "unique_candidates": 15, "abba_rounds": 1, "speedup": {"min": 1.4141, "median": 5.3822, "max": 40.666}},
+    {"file": "colab-l4-sm89-triton-verified-traces-v2.jsonl", "rows": 32, "sha256": "f13d1e9bc3a26c0fe431308ed53e678a32060b40bfc8d09db030546acb9b6454", "staged": 0},
+    {"file": "colab-l4-sm89-triton-verified-traces.jsonl", "rows": 29, "sha256": "7f2cd4261e5ca1ba91d84d88ab59ccf22b34852b8442942fb38828faadd363c7", "staged": 0},
+    {"file": "verified-traces-tc.jsonl", "rows": 85, "sha256": "aef34427e4874d010bb480ae715dab3be3a55a32d3a46deeb9cf22718137737e", "staged": 0},
+    {"file": "verified-traces.jsonl", "rows": 2716, "sha256": "09d335a74c7cee6288a9c235ecc522921af8239ad378cfb011607a3de478f952", "staged": 0}
+  ],
+  "verified_wins": {"staged": 542, "unique_candidates": 461, "skipped": 2865},
+  "skipped_reasons": {"grade=reject": 2758, "missing_matched_abba_medians": 104, "grade=tie": 3},
+  "before_fix": {"apple-silicon-verified-traces.jsonl": {"staged": 9, "duplicate_stem": 449}},
+  "patch_check": {"applied_to_baseline_and_equal_to_candidate": 542, "of": 542},
+  "rd_trajectories": {
+    "schema": "selfforge-rd-trajectory/1",
+    "emitted": 0,
+    "reason": "no row records hypothesis, commit_sha, coreglass_profile or hardware_id"
+  }
+}

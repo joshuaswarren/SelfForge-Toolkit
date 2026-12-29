@@ -212,15 +212,21 @@ def solve_damped_cholesky(H_f64: torch.Tensor, rho: float = 10.0) -> torch.Tenso
 def _torch_curvature_factors(W, Q, H, rho):
     """Unscaled factors for the dense update; the bake also accepts diagonal H."""
     U = W.T @ Q
+    if not torch.any(U):
+        return U, torch.zeros_like(U.T)
+
+    # As in the NumPy bake, make the Gram matrix in an orthonormal basis
+    # of col(U), not in U itself. For U = P S V.T, require F @ P = V @ S.
+    P, S, Vt = torch.linalg.svd(U, full_matrices=False)
+    keep = S > torch.finfo(S.dtype).eps * max(U.shape) * S[0]
+    P, SVt = P[:, keep], S[keep, None] * Vt[keep]
     if H.ndim == 1:
         damp = max(float(rho) * float(H.mean().item()), 1e-8)
-        Z = U / (H + damp)[:, None]
+        Z = P / (H + damp)[:, None]
     else:
-        Z = torch.cholesky_solve(U, solve_damped_cholesky(H, rho=rho))
+        Z = torch.cholesky_solve(P, solve_damped_cholesky(H, rho=rho))
 
-    # Minimum benign-curvature update with <dU, U> = -alpha * U^T U.
-    UtU, UtZ = U.T @ U, U.T @ Z
-    M = torch.linalg.solve(UtZ.T, UtU.T).T
+    M = torch.linalg.solve((P.T @ Z).T, SVt).T
     return U, M @ Z.T
 
 
@@ -365,7 +371,8 @@ def routed_diagonal_curvature_update(
         raise ValueError("expected floating W[out,in], Q[out,rank], and H diagonal[in]")
     if not all(np.isfinite(a).all() for a in (w, q, h)) or np.any(h < 0):
         raise ValueError("non-finite input or negative curvature")
-    if not np.allclose(q.T @ q, np.eye(q.shape[1]), rtol=0, atol=1e-6):
+    q_gram = q.T @ q
+    if not np.allclose(q_gram, np.eye(q.shape[1]), rtol=0, atol=1e-6):
         raise ValueError("Q must have orthonormal columns")
     if type(n_tokens) is not int or n_tokens < 0 or type(min_tokens) is not int or min_tokens < 1:
         raise ValueError("expected n_tokens >= 0 and min_tokens >= 1")
@@ -381,30 +388,45 @@ def routed_diagonal_curvature_update(
     else:
         h = shrink * h + (1 - shrink) * h_bar
     damp = max(rho * float(h.mean()), 1e-12)
-    if alpha == 0 or cap_rel_fro == 0 or not np.any(w.T @ q):
+    if alpha == 0 or cap_rel_fro == 0 or not np.any(u := w.T @ q):
         return src.copy(), dict(
             n_tokens=n_tokens, empirical_weight=shrink, lambda_used=damp,
             alpha_eff=0.0, rel_fro=0.0, capped=bool(alpha and cap_rel_fro == 0),
         )
 
-    u = w.T @ q
     z = u / (h + damp)[:, None]
     gram = u.T @ z
     # A zero or dependent projected direction is harmless. Solve on the
     # supported subspace rather than inventing curvature for the nullspace.
     correction = np.linalg.lstsq(gram.T, (u.T @ u).T, rcond=None)[0].T
-    step = q @ (correction @ z.T)
+    factor = correction @ z.T
+    # ||Q F||_F² = tr((Q.T Q) (F F.T)). Use the measured Gram because Q
+    # is accepted with a tolerance, not assumed to be exactly orthonormal.
+    step_sq = np.einsum("ij,ij->", q_gram, factor @ factor.T)
     wfro = max(float(np.linalg.norm(w)), 1e-30)
-    uncapped = alpha * float(np.linalg.norm(step)) / wfro
+    uncapped = alpha * float(np.sqrt(step_sq)) / wfro
     capped = cap_rel_fro is not None and uncapped > cap_rel_fro
     effective = alpha * cap_rel_fro / uncapped if capped else alpha
+
+    # Bound the FP64 update workspace and measure the post-cast delta while
+    # the weights and the corresponding output rows are still cache-local.
+    out = np.empty(src.shape, dtype=src.dtype)
+    rows = max(1, (64 * 1024) // w.shape[1])
+    deployed_sq = 0.0
     with np.errstate(over="ignore", invalid="ignore"):
-        out = (w - effective * step).astype(src.dtype)
-    if not np.isfinite(out).all():
-        raise ValueError("routed curvature update is not representable in the source dtype")
+        for start in range(0, len(w), rows):
+            block = slice(start, start + rows)
+            tile = q[block] @ factor
+            tile *= effective
+            np.subtract(w[block], tile, out=tile)
+            out[block] = tile
+            if not np.isfinite(out[block]).all():
+                raise ValueError("routed curvature update is not representable in the source dtype")
+            np.subtract(out[block], w[block], out=tile)
+            deployed_sq += float(np.einsum("ij,ij->", tile, tile))
     return out, dict(
         n_tokens=n_tokens, empirical_weight=shrink, lambda_used=damp,
-        alpha_eff=effective, rel_fro=float(np.linalg.norm(out - w)) / wfro, capped=capped,
+        alpha_eff=effective, rel_fro=float(np.sqrt(deployed_sq)) / wfro, capped=capped,
     )
 
 
@@ -426,7 +448,9 @@ def abliterate_checkpoint(
     Calibrations are keyed by full tensor name. Directions are a vector or
     column basis, and Hessians are a diagonal vector or dense matrix. If
     omitted, look for ``directions.json`` and ``hessian.json`` next to the
-    weights. Both are required for a nonzero alpha.
+    weights. Both are required for a nonzero alpha. Direction columns must
+    be independent, but the update only uses the span they project to
+    through the target weight.
     """
     if __package__:
         from .dwm_checkpoint import bake_checkpoint

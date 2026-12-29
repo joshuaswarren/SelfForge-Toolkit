@@ -209,3 +209,34 @@ def test_main_cli_end_to_end(tmp_path, capsys):
     assert manifest["counts"]["staged"] == 1
     assert manifest["inputs"][0]["path"] == str(traces)
     assert "staged 1 win(s)" in capsys.readouterr().out
+
+
+# ---- distinct wins that share a trace_id prefix ------------------------------
+
+
+def test_wins_sharing_a_trace_id_prefix_are_all_staged(tmp_path):
+    """The Apple loop's ids open with the task name, so the first 12 characters
+    are the same for every win of a kernel."""
+    rows = [vk_win_row(trace_id=f"apple-vk-gemv-f32-4096x4096-c{n}-t1-{n:012x}") for n in range(300)]
+    out = tmp_path / "staged"
+    manifest = stg.stage_wins([_write_jsonl(tmp_path / "t.jsonl", rows)], out)
+    assert manifest["counts"] == {"staged": 300, "skipped": 0, "pruned": 0}
+    assert len({e["patch"] for e in manifest["staged"]}) == 300
+    for entry in manifest["staged"]:
+        assert json.loads((out / entry["receipt"]).read_text())["trace_id"] == entry["trace_id"]
+
+
+def test_a_repeated_trace_id_is_still_staged_once(tmp_path):
+    row = vk_win_row(trace_id="apple-vk-gemv-f32-4096x4096-c1-t1-abc")
+    manifest = stg.stage_wins([_write_jsonl(tmp_path / "t.jsonl", [row, row])], tmp_path / "staged")
+    assert manifest["counts"]["staged"] == 1
+    assert [s["reason"] for s in manifest["skipped"]] == ["duplicate_stem"]
+
+
+def test_ids_that_need_sanitizing_or_shortening_stay_distinct(tmp_path):
+    ids = ["run/1", "run:1", "run-1", "x" * 400 + "a", "x" * 400 + "b"]
+    out = tmp_path / "staged"
+    manifest = stg.stage_wins(
+        [_write_jsonl(tmp_path / "t.jsonl", [vk_win_row(trace_id=i) for i in ids])], out)
+    assert {e["trace_id"] for e in manifest["staged"]} == set(ids)
+    assert all((out / e["receipt"]).is_file() for e in manifest["staged"])

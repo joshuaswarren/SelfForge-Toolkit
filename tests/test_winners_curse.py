@@ -115,10 +115,11 @@ def canned(monkeypatch):
     """chat returns an answer derived from the prompt id; judge PASSes when the
     id is in the allowlist — the whole pipeline runs without a socket."""
 
-    def fake_chat(
-        endpoint, model, prompt, system="", max_tokens=512, key="", no_think=False
+    def fake_chat_with_usage(
+        endpoint, model, prompt, system="", max_tokens=512, key="", no_think=False,
+        seed=0,
     ):
-        return prompt  # echo
+        return prompt, eh.ta.TokenSample(1, 1, 0, 2, estimated=False), 0.001
 
     def make_judge(pass_ids):
         def fake_judge(jep, jm, prompt, expect, answer, key=""):
@@ -126,7 +127,7 @@ def canned(monkeypatch):
 
         return fake_judge
 
-    monkeypatch.setattr(eh, "chat", fake_chat)
+    monkeypatch.setattr(eh, "chat_with_usage", fake_chat_with_usage)
     return make_judge
 
 

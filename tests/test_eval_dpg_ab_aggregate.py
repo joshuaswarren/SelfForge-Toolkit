@@ -75,3 +75,38 @@ def test_finite_paired_records_still_score():
     rec = ab.paired_record(per, "delight_pg", "standard_pg", "eval", "win_at_1", True)
     assert rec == {"wins": 2, "ties": 0, "losses": 0,
                    "mean_delta": pytest.approx(0.15)}
+
+
+def _gate(**over):
+    return {"w_mean": 0.5, "w_pos_mean": 0.4, "w_neg_mean": 0.3,
+            "pos_grad_mass_share": 0.6, "neg_grad_mass_share": 0.4,
+            "ess_ratio": 0.8, **over}
+
+
+def test_a_gate_metric_missing_in_every_seed_aggregates_to_none():
+    # w_pos_mean is None for a seed whose gate saw no positive advantage;
+    # every seed that way used to mean statistics.mean([]) - a crash after
+    # all the training had already run
+    per = [{"delight_pg": _arm(), "standard_pg": _arm()} for _ in range(2)]
+    for s in per:
+        s["delight_pg"]["opt"]["gate"] = _gate(w_pos_mean=None)
+    agg = ab.aggregate_seeds(per, "delight_pg")
+    assert agg["gate"]["w_pos_mean"] is None
+    assert agg["gate"]["w_mean"] == pytest.approx(0.5)
+
+
+def test_a_gate_metric_missing_in_some_seeds_means_the_rest():
+    per = [{"delight_pg": _arm(), "standard_pg": _arm()} for _ in range(2)]
+    per[0]["delight_pg"]["opt"]["gate"] = _gate(w_pos_mean=None)
+    per[1]["delight_pg"]["opt"]["gate"] = _gate(w_pos_mean=0.8)
+    agg = ab.aggregate_seeds(per, "delight_pg")
+    assert agg["gate"]["w_pos_mean"] == pytest.approx(0.8)
+
+
+def test_a_non_finite_gate_metric_is_refused_not_averaged():
+    per = [{"delight_pg": _arm(), "standard_pg": _arm()} for _ in range(2)]
+    for s in per:
+        s["delight_pg"]["opt"]["gate"] = _gate()
+    per[1]["delight_pg"]["opt"]["gate"]["ess_ratio"] = float("nan")
+    with pytest.raises(ValueError, match=r"seed 1: delight_pg\.opt\.gate\.ess_ratio is not finite"):
+        ab.aggregate_seeds(per, "delight_pg")

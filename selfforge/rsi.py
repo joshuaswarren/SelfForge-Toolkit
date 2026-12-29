@@ -1,6 +1,7 @@
 """Offline decisions for automated SelfForge runs. No training or publishing side effects."""
 
 import argparse
+from datetime import date
 import json
 import sys
 from decimal import Decimal, InvalidOperation
@@ -28,21 +29,30 @@ def _number(text: str) -> Decimal:
     return value
 
 
-def _route(args: argparse.Namespace) -> dict:
+def route(
+    base_model: str,
+    operation: str = "train",
+    paid_budget_usd: Decimal | None = None,
+    *,
+    today: date | None = None,
+) -> dict:
     """Ordered dispatch targets. The paid runner must enforce the returned USD limit."""
-    budget = args.paid_budget_usd
-    if budget is not None and budget <= 0:
+    if paid_budget_usd is not None and paid_budget_usd <= 0:
         raise ValueError("paid budget must be positive")
     fallback = ["colab-g4", "local"]
     # Free checkpoints cannot be verified atomically at sampler dispatch.
-    if args.operation == "train" and free_training_available(args.base_model):
+    if operation == "train" and free_training_available(base_model, today=today):
         return {"backends": ["fireworks-free", *fallback]}
-    if budget is not None:
+    if paid_budget_usd is not None:
         return {
             "backends": ["fireworks-paid", *fallback],
-            "paid_budget_usd": str(budget),
+            "paid_budget_usd": str(paid_budget_usd),
         }
     return {"backends": fallback}
+
+
+def _route(args: argparse.Namespace) -> dict:
+    return route(args.base_model, args.operation, args.paid_budget_usd)
 
 
 def _receipt(path: Path, model: str) -> dict:

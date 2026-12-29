@@ -1,0 +1,66 @@
+name: G43 training trigger dry-run
+
+# Daily scheduler rehearsal: no cloud job is launched and no provider credential
+# is used. The artifact proves the Colab G4 notebook wiring, the exact Fireworks
+# API-client request, and the exclusive 2027-01-07 UTC promo-expiry gate.
+on:
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/g43-training-trigger-dryrun.yml"
+      - "scripts/g43_training_trigger_dryrun.py"
+      - "scripts/colab_g4_notebook.py"
+      - "scripts/gen6_pipeline.py"
+      - "scripts/promote_flagship.py"
+      - "selfforge/fireworks_free.py"
+      - "selfforge/rsi.py"
+      - "tests/test_g43_training_trigger_dryrun.py"
+  pull_request:
+    paths:
+      - ".github/workflows/g43-training-trigger-dryrun.yml"
+      - "scripts/g43_training_trigger_dryrun.py"
+      - "scripts/colab_g4_notebook.py"
+      - "scripts/gen6_pipeline.py"
+      - "scripts/promote_flagship.py"
+      - "selfforge/fireworks_free.py"
+      - "selfforge/rsi.py"
+      - "tests/test_g43_training_trigger_dryrun.py"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: g43-training-trigger-dryrun-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  dry-run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Execute the offline training-trigger dry run
+        run: python3 scripts/g43_training_trigger_dryrun.py --artifact-dir g43-artifacts
+      - name: Add the gate log to the run summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            printf '### G43 training-trigger dry-run log\n\n```text\n'
+            cat g43-artifacts/g43-training-trigger-dryrun.log 2>/dev/null || true
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: g43-training-trigger-dryrun
+          path: g43-artifacts/
+          if-no-files-found: error

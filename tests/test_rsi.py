@@ -45,6 +45,16 @@ def test_no_free_claim_for_students_or_sampler(clock, capsys, args):
     assert json.loads(capsys.readouterr().out) == {"backends": ["colab-g4", "local"]}
 
 
+def test_route_accepts_an_explicit_date_without_moving_the_clock(clock):
+    assert rsi.route(TEACHER, today=date(2027, 1, 6))["backends"] == [
+        "fireworks-free", "colab-g4", "local"
+    ]
+    assert rsi.route(TEACHER, today=date(2027, 1, 7))["backends"] == [
+        "colab-g4", "local"
+    ]
+    clock.now.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "flag",
     [

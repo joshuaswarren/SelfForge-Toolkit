@@ -1,6 +1,6 @@
 import json
 import re
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from unittest.mock import Mock
 
 import pytest
@@ -73,13 +73,15 @@ RECEIPT = {
 
 
 @pytest.fixture
-def receipt(tmp_path):
+def receipt(tmp_path, clock):
+    # clock pins 2027-01-06 23:59:59 UTC, inside the Fireworks promo, so the
+    # gate tests below stay about scores and evidence once the promo is over.
     path = tmp_path / "eval.json"
     path.write_text(json.dumps(RECEIPT))
     return path
 
 
-def gate(receipt, model="35B", score="81"):
+def gate(receipt, model="35B", score="81", *extra):
     return rsi.main(
         [
             "gate",
@@ -89,8 +91,76 @@ def gate(receipt, model="35B", score="81"):
             str(receipt),
             "--incumbent-score",
             score,
+            *extra,
         ]
     )
+
+
+# G43: the Fireworks promo expiry check. ``clock`` is the simulated Fireworks
+# date; free_promo_active() reads it through fireworks_free.datetime.
+AFTER_PROMO = datetime(2027, 1, 8, tzinfo=UTC)
+ENDED = "Fireworks free-training promo ended at the 2027-01-07 00:00 UTC cutoff"
+
+
+def test_gate_refuses_the_release_after_the_fireworks_promo_and_logs_the_zero_fallback(
+    clock, receipt, capsys
+):
+    """A Fireworks date after 2027-01-07: the promotion gate refuses the release
+    (promote False, exit 1) and logs the $0 paid fallback requirement."""
+    assert fireworks_free.FIREWORKS_FREE_PROMO_END == date(2027, 1, 7)
+    assert gate(receipt) == 0  # 2027-01-06 23:59:59 UTC: still inside the promo
+    assert capsys.readouterr().err == ""
+    clock.now.return_value = AFTER_PROMO
+    assert gate(receipt) == 1
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {"model": "35B", "promote": False}
+    assert captured.err.startswith(f"REFUSED: {ENDED}: ")
+    assert "the release needs a $0 paid fallback" in captured.err
+    assert "--paid-fallback-usd 0" in captured.err
+
+
+def test_gate_promo_check_binds_at_the_exclusive_utc_cutoff(clock, receipt, capsys):
+    # The cutoff matches free_training_available: 2027-01-07 itself is out.
+    clock.now.return_value = datetime(2027, 1, 7, tzinfo=UTC)
+    assert gate(receipt) == 1
+    assert "the release needs a $0 paid fallback" in capsys.readouterr().err
+
+
+def test_gate_promo_check_only_applies_to_a_release_that_would_otherwise_go_out(
+    clock, receipt, capsys
+):
+    clock.now.return_value = AFTER_PROMO
+    receipt.write_text(json.dumps(RECEIPT | {"coding_canary": 47}))
+    assert gate(receipt) == 1
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {"model": "35B", "promote": False}
+    assert captured.err == ""
+
+
+def test_declared_zero_paid_fallback_releases_after_the_promo(clock, receipt, capsys):
+    clock.now.return_value = AFTER_PROMO
+    assert gate(receipt, "35B", "81", "--paid-fallback-usd", "0") == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {"model": "35B", "promote": True}
+    assert captured.err == f"[gate] {ENDED}: paid fallback declared at $0\n"
+
+
+@pytest.mark.parametrize("cost", ["0.01", "12.50", "1e-999", "-1", "-0", "0." + "0" * 323 + "1"])
+def test_non_zero_paid_fallback_still_refuses(clock, receipt, capsys, cost):
+    clock.now.return_value = AFTER_PROMO
+    assert gate(receipt, "35B", "81", "--paid-fallback-usd", cost) == 1
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {"model": "35B", "promote": False}
+    assert "paid fallback is" in captured.err
+    assert "the release needs a $0 paid fallback" in captured.err
+
+
+@pytest.mark.parametrize("cost", ["nan", "inf", "1_0", "bad"])
+def test_malformed_paid_fallback_is_invalid_evidence(clock, receipt, cost):
+    clock.now.return_value = AFTER_PROMO
+    with pytest.raises(SystemExit) as exc:
+        gate(receipt, "35B", "81", "--paid-fallback-usd", cost)
+    assert exc.value.code == 2
 
 
 @pytest.mark.parametrize("model", ["30B-Dense", "35B", "12B-Dense"])

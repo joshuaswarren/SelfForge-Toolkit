@@ -256,6 +256,31 @@ the expected result. The gate also refuses an entry that is older than 30 days
 or has no reason. The file formats are at the top of the script. No SelfForge
 suite runs this gate yet.
 
+**Fireworks promo expiry in the promotion gates (G43).** Fireworks' free
+serverless training promotion - free trainer tokens and free rollout sampling
+from an active run - stops at the 2027-01-07 00:00 UTC cutoff
+(`selfforge.fireworks_free.FIREWORKS_FREE_PROMO_END`, exclusive, the one
+`free_training_available()` already applies); from then on every Fireworks
+path bills at paid rates. Both gates that can let a release out consult the
+same clock and requirement text (`fireworks_free.PAID_FALLBACK_REQUIREMENT`):
+
+- `python -m selfforge.rsi gate` holds a candidate that would otherwise
+  promote (`promote: false`, exit 1) until it declares its paid fallback with
+  `--paid-fallback-usd 0`; anything else (`0.50`, `1e-999`, unstated) refuses.
+- `scripts/promote_flagship.py`, the step that releases into the flagship
+  repo, refuses the same way (exit 2, dry runs included, before any HF
+  access):
+
+```bash
+python3 scripts/promote_flagship.py --from-repo o/staging=new.gguf \
+    --paid-fallback-usd 0
+```
+
+The date is the UTC clock; there is no flag for it. A refusal logs a
+`REFUSED:` line stating that the release needs a $0 paid fallback; a declared
+$0 releases and logs that it did. `gen6_pipeline.py` passes the declaration
+through to its promote step with the same flag.
+
 **RSI-2 promotion gate.** A pull request that adds or changes a skill in
 `rsi2/skills/<name>/` or a harness in `rsi2/harnesses/<name>/` must carry the
 outcomes of its live PAWL holdout: tasks that ran with it and tasks it was
@@ -480,7 +505,7 @@ licenses + provenance beside each tree):
   (temporary file, flush, SHA-256 against the published file, one rename,
   rollback), its download by byte range, and the cache check before a retrain; see
   `docs/wb338-gguf-delta-graft.md`
-- `scripts/promote_flagship.py` — promotes winning generation GGUF, LoRA GGUF, and MLX-4bit weights directly into flagship `joshuaswarren/SelfForge-35B` via server-side `CommitOperationCopy` (refuses to overwrite prior generations by default)
+- `scripts/promote_flagship.py` — promotes winning generation GGUF, LoRA GGUF, and MLX-4bit weights directly into flagship `joshuaswarren/SelfForge-35B` via server-side `CommitOperationCopy` (refuses to overwrite prior generations by default; from the 2027-01-07 UTC cutoff on, refuses a release unless `--paid-fallback-usd 0` declares a $0 paid fallback - the same check `selfforge.rsi gate` applies)
 - `scripts/delight.py` — Delightful Policy Gradient gate, GRPO
   `group_advantages`, `pg_loss`, diagnostics, and trainer
 - `scripts/pedagogical_rl.py` — Pedagogical RL trajectory format, reward (`R * G_jump * G_leak`)

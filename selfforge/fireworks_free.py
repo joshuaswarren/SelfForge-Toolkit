@@ -14,6 +14,7 @@ See https://docs.fireworks.ai/fine-tuning/training-api/free-training
 from __future__ import annotations
 
 from datetime import UTC, date, datetime
+from decimal import Decimal
 from http.client import HTTPSConnection
 import json
 import os
@@ -22,6 +23,9 @@ from typing import NoReturn
 
 # Exclusive UTC cutoff, conservative relative to the advertised "through January 7".
 FIREWORKS_FREE_PROMO_END = date(2027, 1, 7)
+# From the cutoff on, Fireworks bills at paid rates. A release that leaned on the
+# free tier must then say what its paid fallback costs, and it must be $0.
+PAID_FALLBACK_REQUIREMENT = "the release needs a $0 paid fallback"
 
 _HOST = "api.fireworks.ai"
 _FREE_MODELS = (
@@ -34,8 +38,22 @@ class FreeTierError(RuntimeError):
     """The requested operation cannot be verified as free."""
 
 
+def free_promo_active(today: date | None = None) -> bool:
+    """Whether the free-training promo is still on; ``today`` defaults to the UTC clock."""
+    if today is None:
+        today = datetime.now(UTC).date()
+    return today < FIREWORKS_FREE_PROMO_END
+
+
+def is_zero_paid_fallback(value: object) -> bool:
+    """Require unsigned exact zero; a float may have lost positive digits."""
+    if isinstance(value, Decimal):
+        return value.is_zero() and not value.is_signed()
+    return type(value) is int and value == 0
+
+
 def free_training_available(base_model: str) -> bool:
-    return base_model in _FREE_MODELS and datetime.now(UTC).date() < FIREWORKS_FREE_PROMO_END
+    return base_model in _FREE_MODELS and free_promo_active()
 
 
 def _require_free_training(base_model: str) -> None:

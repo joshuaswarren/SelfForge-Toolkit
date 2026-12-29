@@ -1,6 +1,6 @@
 """Exercise the free-only boundary without installing the SDK or calling Fireworks."""
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from http.client import HTTPResponse
 from io import BytesIO
 import json
@@ -90,6 +90,28 @@ def test_expiry_during_network_checks_stops_dispatch(api):
         api.trainer.forward_backward.assert_not_called()
 
 
+
+# ---------------------------------------------------------------------------
+# G43: free_promo_active() is the clock half of free_training_available() and
+# the check the promotion gates (selfforge.rsi gate, promote_flagship.py)
+# consult; an explicit date overrides the clock for them.
+# ---------------------------------------------------------------------------
+
+def test_free_promo_active_is_the_clock_half_of_free_training_available(api):
+    assert fw.FIREWORKS_FREE_PROMO_END == date(2027, 1, 7)
+    assert fw.free_promo_active() is True  # the fixture clock: 2027-01-06 UTC
+    api.clock.now.return_value = datetime(2027, 1, 7, tzinfo=UTC)
+    assert fw.free_promo_active() is False
+    assert fw.free_training_available(MODEL) is False
+
+
+@pytest.mark.parametrize(
+    "today, active",
+    [(date(2026, 12, 31), True), (date(2027, 1, 6), True),
+     (date(2027, 1, 7), False), (date(2027, 1, 8), False)],
+)
+def test_free_promo_active_takes_an_explicit_date(api, today, active):
+    assert fw.free_promo_active(today) is active
 def test_only_explicit_free_run_and_dedicated_key(api):
     api.conn.getresponse.side_effect = [
         response(SESSION, "X-Fireworks-Session-Status: ACTIVE"),

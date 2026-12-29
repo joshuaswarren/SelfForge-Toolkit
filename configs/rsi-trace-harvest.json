@@ -1,0 +1,20 @@
+{
+  "30B-Dense": {
+    "endpoint": "http://127.0.0.1:8231/v1",
+    "served_as": "selfforge-30b-dense-gen7",
+    "proposer_model": "SelfForge-30B-Dense-gen7",
+    "proposer_quant": "Q4_K_M"
+  },
+  "35B": {
+    "endpoint": "http://127.0.0.1:8235/v1",
+    "served_as": "selfforge-35b-gen6",
+    "proposer_model": "SelfForge-35B-Gen6",
+    "proposer_quant": "Q2_K"
+  },
+  "12B-Dense": {
+    "endpoint": "http://127.0.0.1:8232/v1",
+    "served_as": "selfforge-12b-dense-gen8.2",
+    "proposer_model": "SelfForge-12B-Dense-Gen8.2",
+    "proposer_quant": "Q8_0 base + F16 LoRA"
+  }
+}

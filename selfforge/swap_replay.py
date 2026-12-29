@@ -7,7 +7,7 @@ re-derivation matches what was frozen — once per swap model, in a single invoc
 
     python3 -m selfforge.swap_replay pack.tar \
         --swap "meta-llama/Meta-Llama-3-8B" --swap "Qwen/Qwen2-7B" --probes recall-probes.jsonl \
-        --tokenizer meta-llama/Meta-Llama-3-8B=tokenizer.json --run-graders
+        --tokenizer meta-llama/Meta-Llama-3-8B=llama3.json --tokenizer Qwen/Qwen2-7B=qwen2.json --run-graders
 
 Exit 0: 100% parity on every swap. 1: refused (the pack, the probes or the replay evidence cannot
 be read; the reason is on stderr, stdout stays empty). 2: wrong arguments. 4: the replay ran and
@@ -35,9 +35,9 @@ What the replay re-derives, per component kind:
   every token of the query is a substring of its path or content; the recalled paths must equal
   the probe's `expect`. A snapshot without probes is a vacuous pass, so it is refused.
 
-Tokenization: a swap onto Llama-3-8B carries every frozen string through that model's tokenizer
-(selfforge/llama3_tokens.py) and grades what comes back, so its entry can miss where the others
-pass. It needs `--tokenizer MODEL=tokenizer.json` and is refused without one. Any other swap model
+Tokenization: a swap onto Llama-3-8B or Qwen2-7B carries every frozen string through that model's
+tokenizer (selfforge/swap_tokens.py) and grades what comes back, so its entry can miss where the
+others pass. It needs `--tokenizer MODEL=tokenizer.json` and is refused without one. Any other swap model
 is an input to no check: it re-derives the same frozen bytes, and its entry says
 `"tokenization": null`. Swapping onto the pack's own frozen source model is refused; that is not a
 swap.
@@ -59,7 +59,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable
 
-from . import llama3_tokens
+from . import swap_tokens
 from . import upgrade_pack as up
 
 SCHEMA = "selfforge/swap-replay/v1"
@@ -133,7 +133,7 @@ def _grader_bytes(tree: dict[str, bytes], extra: dict[str, bytes], files: dict[s
 
 
 def replay_evals(report: up.Report, tree: dict[str, bytes], extra: dict[str, bytes],
-                 run_graders: bool, tokens: llama3_tokens.Llama3Tokens | None = None) -> dict[str, Any]:
+                 run_graders: bool, tokens: swap_tokens.SwapTokens | None = None) -> dict[str, Any]:
     """Re-grade every frozen recorded output and compare with the frozen verdict, per baseline.
     With `tokens`, the grader sees the output and the case as that tokenizer returns them."""
     if not run_graders:
@@ -293,7 +293,7 @@ def replay_memory(report: up.Report, tree: dict[str, bytes], probes: list[dict[s
 
 
 def replay_tokens(report: up.Report, tree: dict[str, bytes], extra: dict[str, bytes],
-                  probes: list[dict[str, Any]] | None, tokens: llama3_tokens.Llama3Tokens) -> dict[str, Any]:
+                  probes: list[dict[str, Any]] | None, tokens: swap_tokens.SwapTokens) -> dict[str, Any]:
     """Carry the pack's frozen text through the swap model's tokenizer and re-grade the evals on it."""
     evals = replay_evals(report, tree, extra, True, tokens) if report.manifest["baselines"] else None
     for dataset in report.manifest["failure_datasets"]:
@@ -315,15 +315,15 @@ def replay_pack(pack: Path | str, swaps: list[str], probes_path: Path | str | No
     """The replay receipt for the verified pack at `pack`, one entry per swap model."""
     tokenizers = tokenizers or {}
     for model in tokenizers:
-        if model not in swaps or not llama3_tokens.handles(model):
-            raise SwapError(f"--tokenizer {model!r}: must name a --swap that is {llama3_tokens.MODEL}")
+        if model not in swaps or swap_tokens.canonical(model) not in swap_tokens.MODELS:
+            raise SwapError(f"--tokenizer {model!r}: must name a --swap that is one of {', '.join(swap_tokens.MODELS)}")
     for model in swaps:
-        if llama3_tokens.handles(model) and model not in tokenizers:
+        if swap_tokens.canonical(model) in swap_tokens.MODELS and model not in tokenizers:
             raise SwapError(f"a swap onto {model!r} needs --tokenizer {model}=tokenizer.json (that model's own); "
                             "without it the replay would pass without tokenizing anything")
     report = up.verify_pack(pack)
     source = report.manifest["source_model"]["id"]
-    if any(model == source or (llama3_tokens.handles(model) and llama3_tokens.handles(source)) for model in swaps):
+    if swap_tokens.canonical(source) in map(swap_tokens.canonical, swaps):
         raise SwapError(f"{report.manifest['source_model']['id']!r} is the pack's frozen source model; "
                         "replaying onto it is not a swap")
     _, tree = up._read_pack(Path(pack))
@@ -341,7 +341,7 @@ def replay_pack(pack: Path | str, swaps: list[str], probes_path: Path | str | No
     def swap(model: str) -> dict[str, Any]:
         tokenization, swap_evals = None, evals
         if model in tokenizers:
-            tokenization = replay_tokens(report, tree, extra, probes, llama3_tokens.Llama3Tokens(tokenizers[model]))
+            tokenization = replay_tokens(report, tree, extra, probes, swap_tokens.SwapTokens(model, tokenizers[model]))
             swap_evals = tokenization["evals"] or evals
         parity = min(part["parity"] for part in (swap_evals, failures, memory, tokenization)
                      if part is not None and part["parity"] is not None)
@@ -372,8 +372,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--swap", action="append", required=True, dest="swaps",
                         help="the base-model identity this replay runs as; repeat for several swaps")
     parser.add_argument("--tokenizer", action="append", default=[], dest="tokenizers", metavar="MODEL=PATH",
-                        help=f"the tokenizer.json of a --swap model; required for {llama3_tokens.MODEL}, "
-                             "the one model whose tokenization the replay checks")
+                        help=f"the tokenizer.json of a --swap model; required for {' and '.join(swap_tokens.MODELS)}, "
+                             "the models whose tokenization the replay checks")
     parser.add_argument("--probes", help="JSONL recall probes; required when the pack holds a Remnic snapshot")
     parser.add_argument("--created-at", help="UTC, as 2026-12-24T20:00:00Z; pins the receipt (default: now)")
     parser.add_argument("--run-graders", action="store_true", dest="run_graders",
@@ -386,7 +386,7 @@ def main(argv: list[str] | None = None) -> int:
         for model in arguments.swaps:
             if not model.strip():
                 raise SwapError("--swap: empty model id")
-            if model in swaps or (llama3_tokens.handles(model) and any(map(llama3_tokens.handles, swaps))):
+            if swap_tokens.canonical(model) in map(swap_tokens.canonical, swaps):
                 raise SwapError(f"--swap {model!r} is given twice")
             swaps.append(model)
         tokenizers: dict[str, str] = {}

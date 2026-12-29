@@ -57,7 +57,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from promote_flagship import usd_arg  # noqa: E402 - the G43 promo gate's USD parser
+from promote_flagship import usd_arg, usd_text  # noqa: E402 - the G43 promo gate's USD parser
 
 DEFAULT_FLAGSHIP_REPO = "joshuaswarren/SelfForge-35B"
 REFUSE = 44
@@ -326,7 +326,7 @@ def build_plan(a) -> list[dict]:
             # promo ends unless the paid fallback is declared at $0.
             paid_fallback = getattr(a, "paid_fallback_usd", None)
             if paid_fallback is not None:
-                promo += f" --paid-fallback-usd {paid_fallback}"
+                promo += f" --paid-fallback-usd {usd_text(paid_fallback)}"
             run_name = Path(ctx["run"]).name
             if a.gguf:
                 promo += (f" --local-file "

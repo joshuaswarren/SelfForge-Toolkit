@@ -4,6 +4,8 @@ Preflight checks are tested as pure functions (injected mounts / env /
 nvidia-smi stubs); the chain runner is exercised end-to-end with stub
 commands (true/false), stub receipt JSON, and fixture merged dirs.
 """
+from datetime import date
+from decimal import Decimal
 import json
 import sys
 from pathlib import Path
@@ -12,6 +14,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
 import gen6_pipeline as gp
+import promote_flagship as pf  # the G43 promo gate its promote step runs
 
 MOUNTS = """\
 proc /proc proc rw 0 0
@@ -412,9 +415,21 @@ def test_plan_passes_the_paid_fallback_to_the_promo_gate(tmp_path):
     promo = next(s for s in gp.build_plan(_args(tmp_path, **promoting))
                  if s["name"] == "promote_flagship")
     assert "--paid-fallback-usd" not in promo["cmd"]
-    a = _args(tmp_path, **promoting, paid_fallback_usd=0.0)
+    a = _args(tmp_path, **promoting, paid_fallback_usd=Decimal("0"))
     promo = next(s for s in gp.build_plan(a) if s["name"] == "promote_flagship")
-    assert "--paid-fallback-usd 0.0" in promo["cmd"]
+    assert "--paid-fallback-usd 0" in promo["cmd"]
+
+
+def test_plan_forwards_the_paid_fallback_exactly_as_parsed(tmp_path):
+    """gen6 shares promote_flagship's parser, so an amount that float() would
+    round to $0 reaches the gate with every digit intact and is refused there."""
+    underflow = "0." + "0" * 323 + "1"
+    promoting = dict(upload=True, gguf=True, mlx=True, promote_flagship=True)
+    a = _args(tmp_path, **promoting, paid_fallback_usd=gp.usd_arg(underflow))
+    promo = next(s for s in gp.build_plan(a) if s["name"] == "promote_flagship")
+    forwarded = promo["cmd"].split("--paid-fallback-usd ", 1)[1].split(" ", 1)[0]
+    assert forwarded == underflow
+    assert pf.check_fireworks_promo(date(2027, 1, 8), pf.usd_arg(forwarded))[0] is False
 
 
 def test_main_plans_flagship_promotion_by_default(tmp_path, capsys):

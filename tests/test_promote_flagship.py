@@ -1,5 +1,6 @@
 """Tests for scripts/promote_flagship.py."""
 from datetime import date
+from decimal import Decimal
 import sys
 import types
 from pathlib import Path
@@ -169,7 +170,7 @@ def test_non_zero_paid_fallback_still_refuses(cost, commits, capsys):
     assert pf.main([*PROMOTE, "--paid-fallback-usd", cost], today=AFTER_PROMO) == 2
     assert commits == []
     err = capsys.readouterr().err
-    assert f"paid fallback is {float(cost)!r} USD" in err
+    assert f"paid fallback is {cost} USD" in err
     assert "the release needs a $0 paid fallback" in err
 
 
@@ -182,10 +183,36 @@ def test_malformed_paid_fallback_is_an_invalid_argument(raw):
     assert e.value.code == 2
 
 
-@pytest.mark.parametrize("raw, value", [("0", 0.0), ("0.00", 0.0), (" 0 ", 0.0),
-                                        ("12.50", 12.5), ("10000000", 1e7)])
-def test_usd_arg_accepts_plain_non_negative_decimals(raw, value):
-    assert pf.usd_arg(raw) == value
+@pytest.mark.parametrize("raw, value", [("0", "0"), ("0.00", "0.00"), (" 0 ", "0"),
+                                        ("12.50", "12.50"), ("10000000", "10000000")])
+def test_usd_arg_keeps_plain_decimals_exact(raw, value):
+    parsed = pf.usd_arg(raw)
+    assert isinstance(parsed, Decimal) and str(parsed) == value
+
+
+# A positive plain decimal with more than 323 zeros before its first digit:
+# float() rounds it to 0.0, so a float-based parser would pass it off as $0.
+UNDERFLOW = "0." + "0" * 323 + "1"
+
+
+def test_underflowing_positive_decimal_cannot_declare_a_zero_fallback(commits, capsys):
+    """Regression for the codex-rev-sf529 finding: the amount stays an exact
+    Decimal through parsing and the zero check, so it refuses after the cutoff."""
+    assert pf.usd_arg(UNDERFLOW) != 0 and pf.usd_arg(UNDERFLOW) > 0
+    assert pf.main([*PROMOTE, "--paid-fallback-usd", UNDERFLOW], today=AFTER_PROMO) == 2
+    assert commits == []
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert (f"REFUSED: {ENDED}: paid fallback is {UNDERFLOW} USD, "
+            "but the release needs a $0 paid fallback\n") == captured.err
+
+
+def test_underflowing_decimal_is_still_refused_on_a_dry_run(capsys):
+    assert pf.main(["--dryrun", *PROMOTE, "--paid-fallback-usd", UNDERFLOW],
+                   today=AFTER_PROMO) == 2
+    captured = capsys.readouterr()
+    assert "paid fallback declared at $0" not in captured.out + captured.err
+    assert "the release needs a $0 paid fallback" in captured.err
 
 
 def test_no_flag_moves_the_clock():
@@ -205,7 +232,14 @@ def test_check_fireworks_promo_boundary(today, ok):
     assert ("$0 paid fallback" in message) is not ok
 
 
-@pytest.mark.parametrize("cost", [False, float("nan"), float("inf"), "0", 0j])
+@pytest.mark.parametrize("cost", [False, float("nan"), float("inf"), 0.0, "0", 0j])
 def test_check_fireworks_promo_refuses_any_cost_that_is_not_exactly_zero(cost):
-    # bool, NaN, inf, text and complex are not $0 even when they look like it.
+    # bool, NaN, inf, a float zero, text and complex are not $0 even when they
+    # look like it: a float has already lost the digits that prove it.
     assert pf.check_fireworks_promo(AFTER_PROMO, cost)[0] is False
+
+
+@pytest.mark.parametrize("cost", [Decimal("0"), Decimal("0.00"), 0])
+def test_check_fireworks_promo_accepts_an_exact_zero(cost):
+    ok, message = pf.check_fireworks_promo(AFTER_PROMO, cost)
+    assert ok and message == f"{ENDED}: paid fallback declared at $0"

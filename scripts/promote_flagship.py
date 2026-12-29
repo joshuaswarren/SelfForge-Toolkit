@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import date
-import math
+from decimal import Decimal
 import os
 import re
 import sys
@@ -132,26 +132,46 @@ def resolve_token() -> str | None:
 _USD = re.compile(r"\d+(?:\.\d+)?\Z")
 
 
-def usd_arg(raw: str) -> float:
-    """argparse ``type`` for ``--paid-fallback-usd``: a plain non-negative decimal.
+def usd_arg(raw: str) -> Decimal:
+    """argparse ``type`` for ``--paid-fallback-usd``: an exact plain non-negative decimal.
 
-    Signs, exponents, NaN and infinity are refused, so ``1e-999`` cannot
-    underflow to $0 the way the strict cost-header check in fireworks_free
-    refuses it.
+    Signs, exponents, NaN, infinity and underscores are refused, and the value
+    stays a Decimal: float() would round "0." + "0" * 323 + "1" down to 0.0 and
+    pass a positive cost off as $0. The same Decimal is what gen6_pipeline.py
+    forwards.
     """
     if not _USD.fullmatch(raw.strip()):
         raise argparse.ArgumentTypeError(f"expected a USD amount such as 0 or 12.50, got {raw!r}")
-    return float(raw)
+    return Decimal(raw)
+
+
+def _is_exact_zero(value: object) -> bool:
+    """A Decimal or int zero. A float has already lost the digits that prove it."""
+    if isinstance(value, bool) or not isinstance(value, (Decimal, int)):
+        return False
+    return value == 0
+
+
+def usd_text(value: object) -> str:
+    """The amount as plain decimal text, every digit kept.
+
+    str(Decimal("0." + "0" * 323 + "1")) is "1E-324", which the parser above
+    refuses as an exponent; fixed-point formatting keeps what was typed, so
+    gen6_pipeline.py forwards exactly what it parsed and the log shows the
+    number the operator wrote.
+    """
+    return format(value, "f") if isinstance(value, Decimal) else str(value)
 
 
 def check_fireworks_promo(
-    today: date | None, paid_fallback_usd: float | None
+    today: date | None, paid_fallback_usd: Decimal | int | None
 ) -> tuple[bool, str]:
     """(ok, message) for the Fireworks promo on a release dated ``today``.
 
     ``today`` defaults to the UTC clock. Before the cutoff nothing is required
     and the message is empty; from the cutoff on, the release must declare its
-    paid fallback and that must be exactly $0.
+    paid fallback and that must be exactly $0 - compared as given, never
+    through float.
     """
     if fireworks_free.free_promo_active(today):
         return True, ""
@@ -160,11 +180,8 @@ def check_fireworks_promo(
     if paid_fallback_usd is None:
         return False, (f"{ended}: {fireworks_free.PAID_FALLBACK_REQUIREMENT} "
                        "-- declare it with --paid-fallback-usd 0")
-    zero = (isinstance(paid_fallback_usd, (int, float))
-            and not isinstance(paid_fallback_usd, bool)
-            and math.isfinite(paid_fallback_usd) and paid_fallback_usd == 0)
-    if not zero:
-        return False, (f"{ended}: paid fallback is {paid_fallback_usd!r} USD, "
+    if not _is_exact_zero(paid_fallback_usd):
+        return False, (f"{ended}: paid fallback is {usd_text(paid_fallback_usd)} USD, "
                        f"but {fireworks_free.PAID_FALLBACK_REQUIREMENT}")
     return True, f"{ended}: paid fallback declared at $0"
 

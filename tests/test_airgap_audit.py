@@ -57,6 +57,13 @@ def test_mechanism_connects_normally_but_not_in_airgapped_mode(
 
 
 @requires_strace
+@pytest.mark.parametrize("kind", ["SOCK_STREAM", "SOCK_DGRAM"])
+def test_a_local_socket_pair_is_not_a_cloud_call(kind, tmp_path):
+    code = f"py:import socket; a, b = socket.socketpair(socket.AF_UNIX, socket.{kind}); a.send(b'x')"
+    assert "[airgap] FAIL: 0 cloud calls" in run(code, 0, tmp_path, airgap=True).stdout  # blocked, so it raises
+
+
+@requires_strace
 def test_cached_hub_repo_loads_from_disk_in_airgapped_mode(listener, tmp_path):
     pytest.importorskip("transformers")
     port, hits = listener
@@ -121,6 +128,7 @@ def scan_python(source):
     ("run(['ssh', *OPTS, host])", [("spawn", "ssh … …")]),
     ("run(['git', '-C', d, 'fetch'])", [("spawn", "git fetch")]),
     ("run(['git', 'status'])", []),
+    ("run(['cargo', 'install', x])\nrun(['cargo', 'test'])", [("spawn", "cargo install")]),
     ("BANNED = {'a': ('curl', 'wget', 'ssh')}", []),
     ("steps = {'up': f'hf upload {repo} .'}", [("spawn", "command text: hf")]),
     ("import aiohttp\naiohttp.request('GET', u)\naiohttp.ClientTimeout(1)", [("aiohttp", "aiohttp.request")]),
@@ -147,6 +155,9 @@ def test_python_scan(source, expected):
     ("git clone --quiet URL && git fetch origin", ["git clone", "git fetch"]),
     ("# curl http://x", []),
     ("git checkout main", []),
+    ("sudo apt-get install -y jq", ["apt-get"]),
+    ("apt-get update -qq", ["apt-get"]),
+    ("cargo test && brew list", []),
 ])
 def test_shell_scan(line, expected):
     assert [s.call for s in airgap_audit.scan_shell("x.sh", line)] == expected

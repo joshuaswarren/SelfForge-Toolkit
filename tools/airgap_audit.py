@@ -91,6 +91,8 @@ NET_PROGRAMS = {
     "vllm", "wget",
 }
 NET_GIT = {"clone", "fetch", "ls-remote", "pull", "push", "submodule"}
+PACKAGE_MANAGERS = r"apt-get|apt|brew|cargo|dnf|pacman"
+PACKAGE_FETCH = r"install|update|upgrade|-S\w*"
 # Too common as words to look for in text; counted where Python starts them.
 STARTED_PROGRAMS = {"claude", "codex", "omp", "pnpm", "qmd", "tailscale"}
 STARTERS = {"Popen", "call", "check_call", "check_output", "create_subprocess_exec", "run"}
@@ -101,6 +103,7 @@ SHELL_CMD = re.compile(
     r"|\"?(?:[^\s\"]*/)?(?P<prog>" + "|".join(sorted(NET_PROGRAMS, key=len, reverse=True)) + r")\"?\s+[^=\s]"
     # "$RIFT" list, "$HF" upload: a program named by a variable
     r"|\"?\$\{?(?P<var>RIFT|HF)\}?\"?\s+[a-z]"
+    r"|(?P<pkg>" + PACKAGE_MANAGERS + r")\s+(?:" + PACKAGE_FETCH + r")(?![\w-])"
     r"|\S*python3?\"?\s+-m\s+(?P<mod>pip|vllm|mlx_lm)\b)",
     re.M,
 )
@@ -265,6 +268,8 @@ class _Python(ast.NodeVisitor):
                 self.add(node, "spawn", " ".join(w or "…" for w in words[:3]))
             elif head == "git" and sub:
                 self.add(node, "spawn", f"git {sub}")
+            elif re.fullmatch(PACKAGE_MANAGERS, head) and re.fullmatch(PACKAGE_FETCH, words[1] or ""):
+                self.add(node, "spawn", f"{head} {words[1]}")
         self.generic_visit(node)
 
     visit_List = visit_Tuple = _argv
@@ -275,7 +280,7 @@ def _program(match: re.Match) -> str:
         return f"git {match['git']}"
     if match["mod"]:
         return f"python -m {match['mod']}"
-    return match["prog"] or match["var"].lower()
+    return match["prog"] or match["pkg"] or match["var"].lower()
 
 
 def scan_python(path: str, source: str) -> list[Site]:

@@ -205,7 +205,7 @@ def prove_all(mechanisms):
                 try:
                     proof = prove(mechanism, command, port, hits, Path(tmp))
                     evidence = evidence or proof  # every probe must pass; the first one is quoted
-                except (AssertionError, subprocess.TimeoutExpired) as exc:
+                except (AssertionError, OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
                     state, evidence = "unproven", str(exc)
                     break
             results[mechanism] = (state, evidence)

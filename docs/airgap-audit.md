@@ -73,7 +73,7 @@ caller supplies.
 
 ### Sites that ignore `HF_HUB_OFFLINE`
 
-These use `urllib` rather than the Hub client. Each was run with
+These use `urllib` or `http.client` rather than the Hub client. Each was run with
 `HF_HUB_OFFLINE=1` and still tried to connect; the gate stopped it.
 
 - `commontraces_watch.fetch_bytes`
@@ -101,8 +101,8 @@ nothing. The gated run must not. A mechanism the scan finds without a probe
 fails the suite.
 
 A probe is skipped when its package is missing. The `ci` workflow has no
-`datasets`, so `load_dataset` is tested in the `airgap-egress-log` workflow,
-which installs it and does not skip.
+`datasets`, so `load_dataset` is probed in the `airgap-egress-log` workflow,
+which installs it and fails if a probe cannot run.
 
 The proof is per mechanism, not per site: the gate acts on the syscall, so it
 does not matter which line made the call.
@@ -134,10 +134,10 @@ and its list stays there.
 
 | Project | Commit | Egress points | Blocked | Outside the gate |
 |---|---|---:|---:|---:|
-| SelfForge | with this tool added | 194 | 189 | 5 |
+| SelfForge | with this tool added | 196 | 191 | 5 |
 | Remnic | `c1fddab` | 227 | 217 | 10 |
 | Coreglass | `0cbc928` | 16 | 16 | 0 |
-| NeuralSplice | `07e81b9` | 289 | 286 | 3 |
+| NeuralSplice | `07e81b9` | 296 | 293 | 3 |
 
 What to know before relying on it:
 

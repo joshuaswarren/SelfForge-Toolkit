@@ -26,7 +26,8 @@ from pathlib import Path
 
 CALLS = ("connect", "sendto", "sendmsg", "sendmmsg")
 ENTRY = re.compile(r"\b(" + "|".join(CALLS) + r")\(")
-LOCAL = re.compile(r"sa_family=AF_(UNIX|NETLINK)\b|<(UNIX-|NETLINK:)")
+# strace writes <UNIX-STREAM:[…]> for some Unix sockets and <UNIX:[…]> for others.
+LOCAL = re.compile(r"sa_family=AF_(UNIX|NETLINK)\b|<(UNIX[-:]|NETLINK:)")
 
 
 ADDRESS = re.compile(r'inet_(?:addr|pton)\((?:AF_INET6, )?"([^"]+)"')

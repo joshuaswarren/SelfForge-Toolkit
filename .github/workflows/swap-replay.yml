@@ -10,6 +10,7 @@ on:
       - 'selfforge/swap_replay.py'
       - 'selfforge/swap_tokens.py'
       - 'selfforge/upgrade_pack.py'
+      - 'tests/test_swap_replay.py'
       - 'scripts/replay_upgrade_pack.py'
       - '.github/workflows/swap-replay.yml'
 
@@ -76,6 +77,10 @@ jobs:
           summary=$(jq -ce '.aggregate | [.passed, .cases, .pass_rate]' "$RUNNER_TEMP/rate.json")
           echo "summary=$summary" >> "$GITHUB_OUTPUT"
           cat "$RUNNER_TEMP/rate.json"
+      - name: Check frozen prompts keep the real Llama-3-8B token ids
+        run: |
+          python3 -m pip install pytest
+          LLAMA3_TOKENIZER="$RUNNER_TEMP/llama3.json" python3 -m pytest -q tests/test_swap_replay.py -k real_llama3_token_ids
 
   # Graders execute PR code. Never check out the PR in the write-capable job.
   comment:

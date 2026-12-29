@@ -55,6 +55,9 @@ Qwen2-7B has no template and no clean-up; its control tokens (`<|im_end|>`) are 
 the same way. Its tokenizer normalizes to NFC, so decomposed text (`e` + U+0301) reaches the model
 composed. That is not undone: it counts as a mismatch. The checked-in pack holds no such text.
 
+`tests/test_swap_replay.py` checks that all 158 frozen prompts get the base model's token ids from the
+handler, and again after the round trip. Set `LLAMA3_TOKENIZER=llama3.json` to run it on the real file, as CI does.
+
 The swap's receipt entry gets a `tokenization` block: the tokenizer's SHA-256, strings carried and
 matched, token count, the re-graded evals, and up to 20 named mismatches. A string that comes back
 changed lowers that swap's parity (exit 4) and leaves the other swaps alone. Swaps onto any other

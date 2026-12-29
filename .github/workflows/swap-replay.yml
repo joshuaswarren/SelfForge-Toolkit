@@ -8,6 +8,7 @@ on:
       - 'data/swap-replay/**'
       - 'specs/base_model_upgrade_pack.schema.json'
       - 'selfforge/swap_replay.py'
+      - 'selfforge/llama3_tokens.py'
       - 'selfforge/upgrade_pack.py'
       - 'scripts/replay_upgrade_pack.py'
       - '.github/workflows/swap-replay.yml'
@@ -39,12 +40,19 @@ jobs:
           python3 -m selfforge.upgrade_pack export --base data/swap-replay \
             --request data/swap-replay/request.json --out "$RUNNER_TEMP/g07.tar" \
             --created-at 2026-12-25T09:00:00Z
+      - name: Fetch the Llama-3-8B tokenizer (public mirror, pinned)
+        run: |
+          python3 -m pip install 'tokenizers==0.23.3'
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/llama3.json" \
+            https://huggingface.co/NousResearch/Meta-Llama-3-8B/resolve/315b20096dc791d381d514deb5f8bd9c8d6d3061/tokenizer.json
+          echo "e134af98b985517b4f068e3755ae90d4e9cd2d45d328325dc503f1c6b2d06cc7  $RUNNER_TEMP/llama3.json" | sha256sum -c
       - name: Check parity under both reference swaps
         id: parity
         run: |
           rc=0
           python3 -m selfforge.swap_replay "$RUNNER_TEMP/g07.tar" \
             --swap meta-llama/Meta-Llama-3-8B --swap Qwen/Qwen2-7B \
+            --tokenizer "meta-llama/Meta-Llama-3-8B=$RUNNER_TEMP/llama3.json" \
             --probes data/swap-replay/recall-probes.jsonl --run-graders \
             > "$RUNNER_TEMP/parity.json" || rc=$?
           # Exit 4 still carries a useful receipt. Never mask the gate failure.

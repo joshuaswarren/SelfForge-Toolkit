@@ -32,7 +32,14 @@ The manifest's `deliverables` key holds an array (bare arrays still work). The n
 
 The bundled manifest points to real merged [omarchy-mlx #2942](https://github.com/joshuaswarren/omarchy-mlx/pull/2942), [TensorFold #12109](https://github.com/ashhart/TensorFold/pull/12109), and [NeuralSplice #545](https://github.com/joshuaswarren/neuralsplice/pull/545) deliverables. An entry names `repo`, `pr`, the `source_check` that must have passed on the PR, and a nonempty `required_checks` list for evaluating new rollouts. These are different checks: a green source PR is not a grade for a new rollout. Omit `path` to use the merged PR diff; specify a changed `path` to use one kernel/config/file at the merge commit. The runner checks out the merge commit's first parent. Curate merge/squash PRs or single-commit rebase PRs; a multi-commit rebase can put part of the solution in that parent.
 
-#### Local kernel patches and config diffs
+For whole PRs, synthesis compares the pinned first parent with the merge commit and validates the unified diff.
+Use `test_oracles` as in the bundled manifest: map **each** `required_checks` name to one line describing the
+observable behavior its test expects. For example, `"partial_blocks": "A short final block must sum only the valid elements."`
+These are trusted descriptions, not executable tests, hidden fixtures or proof of a pass. The writer gets only the
+descriptions in check order. The task retains the check names for grading, not the descriptions.
+Omitting `test_oracles` preserves the original artifact-only adapter request.
+
+#### Local kernel, systems and config diffs
 
 Use a trusted check that records the SHA-256 of the exact UTF-8 diff it tested, including the final newline.
 Keep the check result in a JSON file with these fields:
@@ -51,7 +58,7 @@ jq -n --rawfile diff change.patch --slurpfile checks verification.json \
                     required_checks: ["parity", "partial_blocks"]}]}' > changes.json
 ```
 
-Use `config_diff` for config changes. Set `required_checks` to the tests for the new rollout.
+Use `systems_patch` for systems code and `config_diff` for config changes. Set `required_checks` to the tests for the new rollout.
 The CLI compares the digest and parses the diff with `git apply --numstat` without applying it.
 It rejects broken hunks, binary changes and added conflict markers.
 It trusts the check result. It does not authenticate the issuer, rerun the check or test applicability to the base.
@@ -75,7 +82,12 @@ python3 -m selfforge.frontier_sft synthesize changes.json \
 ```
 
 `--candidates` sets a maximum per deliverable (default: one). The writer rotates examples between calls.
-The toolkit rejects common boilerplate, copied examples, literal solution excerpts and multiline replies.
+The toolkit screens inputs and outputs against the same held-out benchmarks and reserved IDs as trajectory collection.
+It rejects duplicate changes within a run even when paths and hunk offsets differ. Candidates must contain at least
+three distinct words. The writer rejects boilerplate, multiline replies, check names and normalized five-word
+overlaps with the artifact, oracle descriptions, **all** seeds or previously selected prompts in this run.
+A rejected copy can be retried within the candidate budget; exhausting it aborts the batch without partial JSONL.
+These lexical checks do not catch every paraphrase.
 The limits are 40 words and 320 characters. The closest valid request to 26 words wins, with the first winning ties.
 An exact match ends sampling early. The toolkit never pads or truncates requests.
 The reported median counts each selected prompt once, before harness expansion.
@@ -108,7 +120,7 @@ An adapter is a trusted executable, potentially a wrapper around an existing mod
 
 | Operation | Request | Response |
 |---|---|---|
-| `query` | `instruction`, `deliverable`, `seed_prompts` | `{"query":"…"}` |
+| `query` | `instruction`, `deliverable`, `seed_prompts`, optional `test_oracles` (array of behavior descriptions) | `{"query":"…"}` |
 | `rollout` | `rollout_id`, `checkpoint`, `checkout` (`repo`, `commit`), `messages`, `tools` | `{"rollout_id":"…","checkpoint":"…","turns":[…]}` |
 | `verify` | `task` (query, source, required checks), `rollout` (its request), `turns` | e.g. `{"correctness":true,"performance":false}` |
 | `hint` | `instruction`, `task`, failed `turns`, `failed_checks` | `{"hint":"…"}` |

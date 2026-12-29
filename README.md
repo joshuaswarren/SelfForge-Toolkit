@@ -326,6 +326,12 @@ a promotion. Once merged, that skill ID is excluded from future requests, even
 if someone restores older passing evidence. A failing new version is rejected
 instead.
 
+Every pull request also fails while any skill in `rsi2/skills/`, touched or not,
+is active below the threshold without a recorded retirement. To clear it, run
+`request` with outcomes from the last 14 days and commit the retirement, or
+remove the skill. Raising the threshold judges the active skills in the same
+pull request.
+
 **Gen-8.1 preflight.** `scripts/gen81_preflight.py` refuses a Gen-8.1 run that
 breaks a standing rule, before anything is allocated on a GPU. It reads only the
 config and the rows file and imports no torch:

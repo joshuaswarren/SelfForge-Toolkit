@@ -105,6 +105,9 @@ the handler covered Llama-3-8B alone, so its Qwen2-7B entry is not tokenized.
 `data/receipts/swap_replay_qwen2_2026-12-29.json` was also recorded before Qwen2-7B tokenizer
 support. It replayed Qwen2-7B alone without tokenization (`tokenization: null`): 158/158 evals,
 3/3 failure records, 4/4 probes, parity 1.0, exit 0.
+`data/receipts/swap_replay_qwen2_ci_2026-12-29.json` is CI's own output with both tokenizers, copied
+from the log of [run 52513576505](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52513576505).
+Qwen2-7B: 158/158 evals, 3/3 failure records, 4/4 probes, 1697/1697 strings, parity 1.0.
 
 Parity is not the pass rate. `data/receipts/swap_replay_pass_rate_2026-12-29.json`, written by the
 last command below, records the frozen pass rate of the same pack: 155/158 (98.10%), with the three

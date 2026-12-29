@@ -3,8 +3,12 @@
 import argparse
 import json
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 
+from .distill_export import _no_duplicate_keys
 from .fireworks_free import free_training_available
+
+MODELS = ("30B-Dense", "35B", "12B-Dense")
 
 
 def _number(text: str) -> Decimal:
@@ -34,6 +38,38 @@ def _route(args: argparse.Namespace) -> dict:
     return {"backends": fallback}
 
 
+def _receipt(path: Path, model: str) -> dict:
+    data = json.loads(
+        path.read_text(encoding="utf-8"),
+        parse_float=_number,
+        parse_constant=_number,
+        object_pairs_hook=_no_duplicate_keys,
+    )
+    if not isinstance(data, dict) or data.get("model") != model:
+        raise ValueError("receipt must match the selected model")
+    if type(data.get("candidate_score")) not in (int, Decimal):
+        raise ValueError("expected numeric candidate_score")
+    canary = data.get("coding_canary")
+    if (
+        type(canary) is not int
+        or not 0 <= canary <= 50
+        or data.get("canary_n", 50) != 50
+    ):
+        raise ValueError("coding_canary must be a pass count out of 50")
+    leaks = data.get("prefix_leaks")
+    if type(leaks) is not int or leaks < 0:
+        raise ValueError("expected nonnegative integer prefix_leaks")
+    return data
+
+
+def _promote(data: dict, incumbent: Decimal) -> bool:
+    return (
+        data["candidate_score"] > incumbent
+        and data["coding_canary"] >= 48
+        and data["prefix_leaks"] == 0
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(required=True, dest="command")
@@ -47,11 +83,29 @@ def main(argv: list[str] | None = None) -> int:
     route.add_argument(
         "--paid-budget-usd", type=_number, help="authorize a capped paid runner"
     )
+    gate = commands.add_parser(
+        "gate",
+        allow_abbrev=False,
+        help="exit 0 to promote, 1 to hold, 2 on invalid evidence",
+    )
+    gate.add_argument("--model", choices=MODELS, required=True)
+    gate.add_argument(
+        "--receipt",
+        type=Path,
+        required=True,
+        help="JSON: model, candidate_score, coding_canary (passes out of 50), prefix_leaks",
+    )
+    gate.add_argument("--incumbent-score", type=_number, required=True)
     args = parser.parse_args(argv)
     try:
-        print(json.dumps(_route(args)))
-        return 0
-    except ValueError as exc:
+        if args.command == "route":
+            print(json.dumps(_route(args)))
+            return 0
+        data = _receipt(args.receipt, args.model)
+        promote = _promote(data, args.incumbent_score)
+        print(json.dumps({"model": args.model, "promote": promote}))
+        return 0 if promote else 1
+    except (OSError, ValueError) as exc:
         parser.error(str(exc))
 
 

@@ -60,3 +60,95 @@ def test_require_explicit_positive_budget(flag, capsys):
         rsi.main([*ROUTE, flag])
     assert exc.value.code == 2
     assert not capsys.readouterr().out
+
+
+RECEIPT = {
+    "model": "35B",
+    "candidate_score": 81.5,
+    "coding_canary": 48,
+    "prefix_leaks": 0,
+}
+
+
+@pytest.fixture
+def receipt(tmp_path):
+    path = tmp_path / "eval.json"
+    path.write_text(json.dumps(RECEIPT))
+    return path
+
+
+def gate(receipt, model="35B", score="81"):
+    return rsi.main(
+        [
+            "gate",
+            "--model",
+            model,
+            "--receipt",
+            str(receipt),
+            "--incumbent-score",
+            score,
+        ]
+    )
+
+
+@pytest.mark.parametrize("model", ["30B-Dense", "35B", "12B-Dense"])
+def test_gate_promotes_each_model_at_canary_threshold(receipt, capsys, model):
+    receipt.write_text(json.dumps(RECEIPT | {"model": model}))
+    assert gate(receipt, model) == 0
+    assert json.loads(capsys.readouterr().out) == {"model": model, "promote": True}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"candidate_score": 81},
+        {"candidate_score": 80},
+        {"coding_canary": 47},
+        {"prefix_leaks": 1},
+    ],
+)
+def test_gate_requires_all_three_checks(receipt, capsys, change):
+    receipt.write_text(json.dumps(RECEIPT | change))
+    assert gate(receipt) == 1
+    assert json.loads(capsys.readouterr().out) == {"model": "35B", "promote": False}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"model": "12B-Dense"},
+        {"candidate_score": True},
+        {"candidate_score": "90"},
+        {"candidate_score": float("inf")},
+        {"candidate_score": float("nan")},
+        {"coding_canary": 51},
+        {"coding_canary": 48.5},
+        {"coding_canary": -1},
+        {"canary_n": 49},
+        {"prefix_leaks": False},
+        {"prefix_leaks": -1},
+    ],
+)
+def test_gate_refuses_bad_or_mismatched_evidence(receipt, capsys, change):
+    receipt.write_text(json.dumps(RECEIPT | change))
+    with pytest.raises(SystemExit) as exc:
+        gate(receipt)
+    assert exc.value.code == 2
+    assert not capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "payload", ["{", "[]", "{}", '{"prefix_leaks":1,' + json.dumps(RECEIPT)[1:]]
+)
+def test_gate_refuses_invalid_missing_or_duplicate_fields(receipt, payload):
+    receipt.write_text(payload)
+    with pytest.raises(SystemExit) as exc:
+        gate(receipt)
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("score", ["NaN", "-Infinity", "invalid"])
+def test_pin_must_be_finite(receipt, score):
+    with pytest.raises(SystemExit) as exc:
+        gate(receipt, score=score)
+    assert exc.value.code == 2

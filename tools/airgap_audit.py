@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""List every call site in a repo that can open an outbound connection.
+"""List the call sites in a repo that can open an outbound connection.
 
     python3 tools/airgap_audit.py                 # counts per mechanism
     python3 tools/airgap_audit.py --sites         # one line per call site
@@ -11,6 +11,7 @@ running every mechanism found here under tools/ci_airgap_smoke.py.
 
 Python is resolved through the AST, so aliased and function-local imports count
 and docstrings do not. A URL is not a site; the call that would open it is.
+A client object is listed once, where it is made; the requests it sends are not.
 Tests and CI workflows are left out: they are not local operations. Other
 languages are matched by pattern, comment lines removed, so an unusual spelling
 can be missed there; the gate blocks it all the same.

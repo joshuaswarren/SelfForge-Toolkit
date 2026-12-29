@@ -149,6 +149,8 @@ What to know before relying on it:
   Fonts.
 - **Go, Zig, C and Qt share one probe**, a direct `connect` system call. No Go or
   Zig program was run.
+- **A client is one site, where it is made.** The requests it sends later are
+  not listed, so the counts are ways out, not numbers of requests.
 - **The list can miss a site.** Python clients come from a table of known
   libraries, and JavaScript, Go, Zig, C, QML, Swift and Kotlin are matched by
   pattern. A command whose name is held in a variable is not listed. A site the

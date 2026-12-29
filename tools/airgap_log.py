@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write the egress log: every outbound call site, and what air-gapped mode does to it.
+"""Write the egress log: the outbound call sites, and what air-gapped mode does to each.
 
     python3 tools/airgap_log.py --repo selfforge=. --repo remnic=../remnic --out egress.jsonl
 
@@ -16,6 +16,7 @@ One JSON line per call site. `state` is
   unproven  no probe ran for its mechanism here
 
 The proof is per mechanism, not per call site: the sites themselves are not run.
+A client object is one site, where it is made, however many requests it sends.
 
 Exit codes: 0 every site is blocked or outside; 1 a site is unproven or a
 mechanism got through; 2 bad arguments.

@@ -104,15 +104,27 @@ def test_dashboard_requests_stay_on_its_own_origin():
 @requires_strace
 def test_comparison_report_has_no_remote_assets_in_airgapped_mode(tmp_path):
     vendor = ROOT / "vendor" / "tool-eval-bench"
-    code = (f"py:import sys; sys.path.insert(0, {str(vendor)!r});"
-            "from tool_eval_bench.compare_reports._html import html_head; print(html_head())")
-    remote = [s for s in airgap_audit.scan() if s.call.startswith("remote asset")]
-    assert {s.path for s in remote} == {
+    # Saved through the real writer: the head is only one part of the page.
+    code = (f"py:import sys, types; sys.path.insert(0, {str(vendor)!r});"
+            "from tool_eval_bench.compare_reports._html import write_comparison_document as write;"
+            "pair = types.SimpleNamespace(wdn='a', ver='1', date_str='today');"
+            "write('report.html', pair, page_title='t', subtitle='s', footer_label='f',"
+            " sections=['<p>the results</p>'], confirm_prefix='')")
+    pages = {}
+    for airgap in (False, True):
+        result = run(code, 0, tmp_path, airgap=airgap)
+        assert result.returncode == 0, result.stderr[-800:]
+        pages[airgap] = (tmp_path / "report.html").read_text(encoding="utf-8")
+    assert "https://cdn.tailwindcss.com" in pages[False]
+    assert airgap_audit.REMOTE_ASSET.search(pages[True]) is None
+    assert "</style>" in pages[True] and "<p>the results</p>" in pages[True]
+
+
+def test_every_page_that_makes_requests_is_covered_by_a_test_here():
+    web = "vendor/tool-eval-bench/tool_eval_bench/web/static/"
+    assert {s.path for s in airgap_audit.scan() if s.mechanism == BROWSER} == {
+        web + "live.js", web + "state.js",  # test_dashboard_requests_stay_on_its_own_origin
         "vendor/tool-eval-bench/tool_eval_bench/compare_reports/_html.py"}
-    assert "https://" in run(code, 0, tmp_path, airgap=False).stdout
-    gated = run(code, 0, tmp_path, airgap=True).stdout
-    assert "https://" not in gated
-    assert "</style>" in gated and "[airgap] PASS: 0 cloud calls" in gated
 
 
 def scan_python(source):
@@ -123,6 +135,9 @@ def scan_python(source):
     ("import urllib.request as u\nu.urlopen('x')", [("urllib", "urllib.request.urlopen")]),
     ("def f():\n    from httpx import AsyncClient as C\n    C()", [("httpx", "httpx.AsyncClient")]),
     ("import urllib.request\nurllib.request.Request('http://x')", []),
+    # A client is listed once, where it is made, however many requests it sends.
+    ("import http.client\nc = http.client.HTTPSConnection(h)\nc.request('GET', '/a')\nc.request('GET', '/b')",
+     [("http.client", "http.client.HTTPSConnection")]),
     ("M.from_pretrained(p, local_files_only=True)",
      [("hf-from_pretrained", "M.from_pretrained [local_files_only]")]),
     ("run(['ssh', *OPTS, host])", [("spawn", "ssh … …")]),

@@ -418,17 +418,21 @@ def _finite_float(text):
     return value
 
 
+def parse_object(line, *, parse_float=_finite_float):
+    row = json.loads(line, object_pairs_hook=_strict_object, parse_float=parse_float,
+                     parse_constant=_finite_float)
+    if not isinstance(row, dict):
+        raise ValueError("expected a JSON object")
+    # Refuse strings that cannot round trip as UTF-8, including escaped lone surrogates.
+    json.dumps(row, ensure_ascii=False).encode()
+    return row
+
+
 def _parse_row(path, line_no, line):
     try:
-        row = json.loads(line, object_pairs_hook=_strict_object, parse_float=_finite_float,
-                         parse_constant=_finite_float)
-        if not isinstance(row, dict):
-            raise ValueError("expected a JSON object")
-        # Refuse strings that cannot round trip as UTF-8, including escaped lone surrogates.
-        json.dumps(row, ensure_ascii=False).encode()
+        return parse_object(line)
     except (ValueError, RecursionError) as exc:
         raise ValueError(f"{path}:{line_no}: {exc}") from exc
-    return row
 
 
 def _rows(path):

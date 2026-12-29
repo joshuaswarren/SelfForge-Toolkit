@@ -121,6 +121,7 @@ def test_quality_and_strict_json_before_dedup(tmp_path, capsys):
     [dict(AGENT, messages=[{"content": "missing role"}, *AGENT["messages"]])],
     [dict(AGENT, messages=[*AGENT["messages"][:-1], {"role": "assistant", "content": "<think>draft</think>"}])],
     [dict(KERNEL, answer=r'{"nested":"test\u0040example.invalid"}')],
+    [dict(KERNEL, answer=r'{"test\u0040example.invalid":true}')],
     [dict(AGENT, messages=AGENT["messages"][:-1])],
     [dict(AGENT, messages=AGENT["messages"][:3] + AGENT["messages"][4:])],
     [dict(AGENT, messages=AGENT["messages"][:2] + AGENT["messages"][3:])],
@@ -191,7 +192,7 @@ def test_no_mixed_answer_shapes_or_missing_finish(tmp_path, capsys):
 def test_no_overwrite_or_partial_publication_on_io_failure(tmp_path, capsys):
     oracle = write_rows(tmp_path / "oracle", SYSTEMS)
     trace = write_rows(tmp_path / "log", attempt(SYSTEMS))
-    out = tmp_path / "nested" / "out"
+    out = tmp_path / "nested" / "more" / "out"
     marker = "CANARY-PRIVATE"
     args = ["--out", str(out), "--oracle", oracle, "--traces", trace]
     assert gate.main([*args, str(tmp_path / marker)]) == 44
@@ -218,6 +219,24 @@ def test_valid_json_arguments_and_key_order(tmp_path, capsys):
     trial = [dict(reversed(m.items())) for m in messages]
     report = run(tmp_path, capsys, [reference], [attempt(reference, messages=trial)])
     assert report["kept"]["agentic"] == 1
+
+
+@pytest.mark.parametrize("missing", ["--oracle", "--traces", "--out"])
+def test_required_cli_inputs(missing, capsys):
+    with pytest.raises(SystemExit) as exc:
+        gate.main([part for flag in ("--oracle", "--traces", "--out") if flag != missing for part in (flag, "file")])
+    assert exc.value.code == 2
+    assert missing in capsys.readouterr().err
+
+
+def test_distinct_tool_arguments_cannot_round_to_the_same_float(tmp_path, capsys):
+    messages = json.loads(json.dumps(AGENT["messages"]))
+    messages[2]["tool_calls"][0]["function"]["arguments"] = {"threshold": 0.1}
+    reference = dict(AGENT, messages=messages)
+    good = attempt(reference)
+    lossy = json.dumps(good).replace("0.1", "0.10000000000000001").encode()
+    report = run(tmp_path, capsys, [reference], [lossy, good])
+    assert report["dropped"] == {"malformed": 1}
 
 
 def test_cli_empty_input_publishes_nothing(tmp_path, capsys, monkeypatch):

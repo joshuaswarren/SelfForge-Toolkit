@@ -24,13 +24,13 @@ import sys
 import tempfile
 import unicodedata
 from collections import Counter
+from decimal import Decimal, InvalidOperation
 from functools import cache
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import commontraces_watch as privacy  # noqa: E402
 import dataset_rlvr_hygiene_gate as strict  # noqa: E402
-import gen8_code_similarity as code  # noqa: E402
 import gen8_data_template_hygiene as template  # noqa: E402
 import gen8_dataset_hygiene as hygiene  # noqa: E402
 import replay_curator as replay  # noqa: E402
@@ -43,15 +43,23 @@ CONTACT = re.compile(r"\b\d{3}-\d{2}-\d{4}\b|(?<!\d)\(?\d{3}\)?[ .-]?\d{3}[ .-]?
 def _private(row):
     text = "\n".join(hygiene._leaves(row))
     if "\\" in text:
-        # Tool outputs and fenced JSON can carry a second layer of escapes.
-        text += "\n" + "\n".join(code.strings(row))
+        # Scan escaped JSON keys as well as values in tool results and fenced text.
+        text += "\n" + re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m[1], 16)), text.replace(r"\/", "/"))
     text = unicodedata.normalize("NFKC", text)
     return bool(privacy.scan_text(text) or CONTACT.search(text))
 
 
+def _exact_float(text):
+    # Reject distinct decimal inputs that would collapse to the same JSON number.
+    value = strict._finite_float(text)
+    if Decimal(text) != Decimal(str(value)):
+        raise ValueError
+    return value
+
+
 def _canonical(value) -> str:
     # Python container equality would accept true for 1 in tool arguments.
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
 
 def _key(row):
@@ -73,7 +81,7 @@ def _check_call(call):
     if fn.keys() != {"name", "arguments"}:
         raise ValueError
     if isinstance(fn["arguments"], str):
-        strict._parse_row("arguments", 1, fn["arguments"])
+        strict.parse_object(fn["arguments"], parse_float=_exact_float)
 
 
 def _check_calls(message):
@@ -123,7 +131,9 @@ def _reference(row):
 
 def load_oracle(path: Path) -> dict:
     cases = {}
-    for _, row in strict._rows(path):
+    for row in _rows([path]):
+        if row is None:
+            raise ValueError
         key = _key(row)
         if not key or key in cases or _private(row):
             raise ValueError
@@ -186,11 +196,11 @@ def verify(row, oracle):
 def _rows(paths):
     for path in paths:
         with path.open("rb") as stream:
-            for number, line in enumerate(stream, 1):
+            for line in stream:
                 if line.strip():
                     try:
-                        yield strict._parse_row(path, number, line.decode())
-                    except ValueError:
+                        yield strict.parse_object(line.decode(), parse_float=_exact_float)
+                    except (ValueError, InvalidOperation, RecursionError):
                         yield None
 
 
@@ -224,7 +234,7 @@ def build(traces, oracle_path, out):
         return {"refused": "output_exists"}
     try:
         oracle = load_oracle(oracle_path)
-    except (ValueError, RecursionError):
+    except (ValueError, InvalidOperation, RecursionError):
         return {"refused": "invalid_oracle"}
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent) as temp:

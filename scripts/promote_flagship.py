@@ -10,15 +10,29 @@ Uses Hugging Face Hub server-side ``CommitOperationCopy`` when promoting from
 staging repos (zero local disk/bandwidth) and ``CommitOperationAdd`` when
 uploading local files.
 
-Exit status: 0 promoted (or dry run planned); 2 refused overwrite or invalid arguments.
+Promotion gate (G43): the same Fireworks promo expiry check ``selfforge.rsi
+gate`` applies. From ``fireworks_free.FIREWORKS_FREE_PROMO_END`` (the
+2027-01-07 00:00 UTC cutoff) on, every Fireworks path bills at paid rates, so
+the gate refuses a release unless it declares its paid fallback with
+``--paid-fallback-usd`` and that fallback is exactly $0. The clock is the UTC
+date; no flag moves it, so the check cannot be dodged from the command line.
+
+Exit status: 0 promoted (or dry run planned); 2 refused overwrite, refused a
+release after the Fireworks promo without a $0 paid fallback, or invalid arguments.
 """
 from __future__ import annotations
 
 import argparse
+from datetime import date
+import math
 import os
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from selfforge import fireworks_free  # noqa: E402
 
 DEFAULT_FLAGSHIP_REPO = "joshuaswarren/SelfForge-35B"
 
@@ -115,6 +129,46 @@ def resolve_token() -> str | None:
     return None
 
 
+_USD = re.compile(r"\d+(?:\.\d+)?\Z")
+
+
+def usd_arg(raw: str) -> float:
+    """argparse ``type`` for ``--paid-fallback-usd``: a plain non-negative decimal.
+
+    Signs, exponents, NaN and infinity are refused, so ``1e-999`` cannot
+    underflow to $0 the way the strict cost-header check in fireworks_free
+    refuses it.
+    """
+    if not _USD.fullmatch(raw.strip()):
+        raise argparse.ArgumentTypeError(f"expected a USD amount such as 0 or 12.50, got {raw!r}")
+    return float(raw)
+
+
+def check_fireworks_promo(
+    today: date | None, paid_fallback_usd: float | None
+) -> tuple[bool, str]:
+    """(ok, message) for the Fireworks promo on a release dated ``today``.
+
+    ``today`` defaults to the UTC clock. Before the cutoff nothing is required
+    and the message is empty; from the cutoff on, the release must declare its
+    paid fallback and that must be exactly $0.
+    """
+    if fireworks_free.free_promo_active(today):
+        return True, ""
+    ended = (f"Fireworks free-training promo ended at the "
+             f"{fireworks_free.FIREWORKS_FREE_PROMO_END} 00:00 UTC cutoff")
+    if paid_fallback_usd is None:
+        return False, (f"{ended}: {fireworks_free.PAID_FALLBACK_REQUIREMENT} "
+                       "-- declare it with --paid-fallback-usd 0")
+    zero = (isinstance(paid_fallback_usd, (int, float))
+            and not isinstance(paid_fallback_usd, bool)
+            and math.isfinite(paid_fallback_usd) and paid_fallback_usd == 0)
+    if not zero:
+        return False, (f"{ended}: paid fallback is {paid_fallback_usd!r} USD, "
+                       f"but {fireworks_free.PAID_FALLBACK_REQUIREMENT}")
+    return True, f"{ended}: paid fallback declared at $0"
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description="Promote winning SelfForge artifacts into the flagship HF repo."
@@ -164,6 +218,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="permit overwriting existing files in flagship repo (default: refuse)",
     )
     ap.add_argument(
+        "--paid-fallback-usd",
+        type=usd_arg,
+        default=None,
+        metavar="USD",
+        help="cost of the release's paid fallback once the Fireworks free-training "
+             f"promo ends ({fireworks_free.FIREWORKS_FREE_PROMO_END} 00:00 UTC); required "
+             "from the cutoff on and it must be 0 (default: refuse)",
+    )
+    ap.add_argument(
         "--dryrun",
         action="store_true",
         help="print planned operations without mutating HF",
@@ -179,7 +242,8 @@ def parse_from_repo_arg(raw: str) -> CopySpec:
     return CopySpec(src_repo=repo.strip(), src_path=src, dst_path=dst)
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, today: date | None = None) -> int:
+    """``today`` defaults to the UTC date; tests inject a simulated one."""
     a = build_parser().parse_args(argv)
     copies = [parse_from_repo_arg(r) for r in a.from_repo]
     locals_ = collect_local_specs(a.local_file, a.local_mlx_dir, a.mlx_subdir)
@@ -191,6 +255,15 @@ def main(argv: list[str] | None = None) -> int:
             "nothing to promote: pass --from-repo, --from-mlx-repo, "
             "--local-file, or --local-mlx-dir"
         )
+
+    # Offline, before any HF access, and binding on a dry run too: a dry run
+    # is a rehearsal of the release, so it shows the refusal the real one gets.
+    ok, message = check_fireworks_promo(today, a.paid_fallback_usd)
+    if not ok:
+        print(f"REFUSED: {message}", file=sys.stderr)
+        return 2
+    if message:
+        print(f"[gate] {message}")
 
     token = resolve_token()
     if a.dryrun:

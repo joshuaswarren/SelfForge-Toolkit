@@ -405,6 +405,18 @@ def test_plan_promotes_winning_gguf_and_mlx_to_flagship_repo(tmp_path):
     assert "--local-mlx-dir" in promo["cmd"]
 
 
+def test_plan_passes_the_paid_fallback_to_the_promo_gate(tmp_path):
+    """G43: promote_flagship.py refuses a release after the Fireworks promo
+    without a $0 paid fallback, so the pipeline must be able to declare one."""
+    promoting = dict(upload=True, gguf=True, mlx=True, promote_flagship=True)
+    promo = next(s for s in gp.build_plan(_args(tmp_path, **promoting))
+                 if s["name"] == "promote_flagship")
+    assert "--paid-fallback-usd" not in promo["cmd"]
+    a = _args(tmp_path, **promoting, paid_fallback_usd=0.0)
+    promo = next(s for s in gp.build_plan(a) if s["name"] == "promote_flagship")
+    assert "--paid-fallback-usd 0.0" in promo["cmd"]
+
+
 def test_main_plans_flagship_promotion_by_default(tmp_path, capsys):
     d = _full_stub_args(tmp_path, upload=True, gguf=True, dryrun=True)
     assert gp.main(_argv(d)) == 0

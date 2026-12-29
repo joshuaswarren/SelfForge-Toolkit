@@ -56,6 +56,9 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from promote_flagship import usd_arg  # noqa: E402 - the G43 promo gate's USD parser
+
 DEFAULT_FLAGSHIP_REPO = "joshuaswarren/SelfForge-35B"
 REFUSE = 44
 
@@ -319,6 +322,11 @@ def build_plan(a) -> list[dict]:
         if promote_flagship and (a.gguf or a.mlx):
             promo = (f"python3 {HERE}/promote_flagship.py "
                      f"--flagship-repo {shlex.quote(str(flagship_repo))}")
+            # G43: the gate refuses a release after the Fireworks free-training
+            # promo ends unless the paid fallback is declared at $0.
+            paid_fallback = getattr(a, "paid_fallback_usd", None)
+            if paid_fallback is not None:
+                promo += f" --paid-fallback-usd {paid_fallback}"
             run_name = Path(ctx["run"]).name
             if a.gguf:
                 promo += (f" --local-file "
@@ -447,6 +455,11 @@ def main(argv=None) -> int:
                     default=True,
                     help="promote winning GGUF/MLX artifacts into --flagship-repo "
                          "after eval + upload")
+    ap.add_argument("--paid-fallback-usd", type=usd_arg, default=None,
+                    metavar="USD",
+                    help="cost of the release's paid fallback once the Fireworks "
+                         "free-training promo ends; passed to promote_flagship.py, "
+                         "which refuses a release after that date unless it is 0")
     # step overrides
     ap.add_argument("--stage1-cmd", default="")
     ap.add_argument("--stage2-cmd", default="")

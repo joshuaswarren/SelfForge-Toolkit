@@ -2,11 +2,17 @@
 
 import argparse
 import json
+import sys
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from .distill_export import _no_duplicate_keys
-from .fireworks_free import free_training_available
+from .fireworks_free import (
+    FIREWORKS_FREE_PROMO_END,
+    PAID_FALLBACK_REQUIREMENT,
+    free_promo_active,
+    free_training_available,
+)
 
 MODELS = ("30B-Dense", "35B", "12B-Dense")
 
@@ -70,6 +76,24 @@ def _promote(data: dict, incumbent: Decimal) -> bool:
     )
 
 
+def _promo_gate(paid_fallback_usd: Decimal | None) -> tuple[bool, str]:
+    """(ok, message) for the Fireworks promo on a release that otherwise promotes.
+
+    Before the cutoff nothing is required and the message is empty. From the
+    cutoff on, ``route`` no longer offers ``fireworks-free``, so the release
+    must declare its paid fallback and that must be $0; unstated or non-zero
+    refuses.
+    """
+    if free_promo_active():
+        return True, ""
+    ended = f"Fireworks free-training promo ended at the {FIREWORKS_FREE_PROMO_END} 00:00 UTC cutoff"
+    if paid_fallback_usd is None:
+        return False, f"{ended}: {PAID_FALLBACK_REQUIREMENT} -- declare it with --paid-fallback-usd 0"
+    if paid_fallback_usd != 0:
+        return False, f"{ended}: paid fallback is {paid_fallback_usd} USD, but {PAID_FALLBACK_REQUIREMENT}"
+    return True, f"{ended}: paid fallback declared at $0"
+
+
 def _card(data: dict) -> str:
     model = data["model"]
     architecture = "Mixture of experts" if model == "35B" else "Dense"
@@ -130,6 +154,12 @@ def main(argv: list[str] | None = None) -> int:
         help="exit 0 to promote, 1 to hold, 2 on invalid evidence",
     )
     gate.add_argument("--incumbent-score", type=_number, required=True)
+    gate.add_argument(
+        "--paid-fallback-usd",
+        type=_number,
+        help="cost of the release's paid fallback once the Fireworks free-training "
+        "promo is over; required from the cutoff on and it must be 0",
+    )
     card = commands.add_parser(
         "card", allow_abbrev=False, help="write a Hugging Face card to stdout"
     )
@@ -151,6 +181,12 @@ def main(argv: list[str] | None = None) -> int:
             print(_card(data))
             return 0
         promote = _promote(data, args.incumbent_score)
+        if promote:
+            # Only a release that would otherwise go out is held back by the promo.
+            ok, message = _promo_gate(args.paid_fallback_usd)
+            if message:
+                print(f"{'REFUSED:' if not ok else '[gate]'} {message}", file=sys.stderr)
+            promote = ok
         print(json.dumps({"model": args.model, "promote": promote}))
         return 0 if promote else 1
     except (OSError, ValueError) as exc:

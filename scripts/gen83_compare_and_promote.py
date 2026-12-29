@@ -124,6 +124,13 @@ def _task_ids(data: Any, suite: str) -> bool:
             and all(isinstance(task, str) for task in data) and set(data) == expected)
 
 
+def check_counts(score: Any, suite: str, total: int, passed: int) -> None:
+    _require(isinstance(score, dict) and type(score.get("total")) is int
+             and type(score.get("passed")) is int
+             and score["total"] == total and score["passed"] == passed,
+             f"{suite}: summary does not match per-task outcomes")
+
+
 def _load_suite(text: str, suite: str, score: Any) -> dict[str, dict[str, Any]]:
     rows: dict[str, dict[str, Any]] = {}
     id_key = "task_id" if suite in PAIRED else "id"
@@ -144,10 +151,7 @@ def _load_suite(text: str, suite: str, score: Any) -> dict[str, dict[str, Any]]:
         except ValueError as exc:
             raise ValueError(f"{suite} row {lineno}: {exc}") from exc
     _require(rows.keys() == EXPECTED[suite], f"{suite}: incomplete task coverage")
-    _require(isinstance(score, dict) and type(score.get("total")) is int
-             and type(score.get("passed")) is int
-             and score["total"] == len(rows) and score["passed"] == sum(r["passed"] for r in rows.values()),
-             f"{suite}: summary does not match per-task outcomes")
+    check_counts(score, suite, len(rows), sum(r["passed"] for r in rows.values()))
     return rows
 
 

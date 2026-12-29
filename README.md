@@ -660,6 +660,8 @@ licenses + provenance beside each tree):
 - `scripts/export_gguf.sh` — merged → Q4_K_M GGUF (gates included)
 - `tools/airgap_audit.py`: lists every call site that can open an outbound
   connection; `docs/airgap-audit.md` says what air-gapped mode does to each
+- `tools/airgap_log.py`: writes one egress log for SelfForge and its sibling
+  projects, with the evidence that each call site is blocked
 - `tests/` — pytest suite covering DPG, GSQ-RCO quantization, whole-program
   speedup-coverage grading, ArtRL + RSI-Audit, DPG A/B eval, and GGUF
   LoRA training

@@ -7,15 +7,11 @@ the listener must see no connection.
 """
 
 import json
-import os
-import re
 import shutil
 import socket
 import subprocess
 import sys
 import textwrap
-import threading
-import time
 from pathlib import Path
 
 import pytest
@@ -25,36 +21,14 @@ GATE = ROOT / "tools" / "ci_airgap_smoke.py"
 sys.path.insert(0, str(ROOT / "tools"))
 
 import airgap_audit  # noqa: E402
+import airgap_log  # noqa: E402
+from airgap_log import PROBES, connections, run  # noqa: E402
 
 requires_strace = pytest.mark.skipif(
     not sys.platform.startswith("linux") or not shutil.which("strace"),
     reason="air-gapped mode uses Linux strace",
 )
 
-# (mechanism, needs, command). {port} is the listener; "py:" runs Python with
-# scripts/ importable. SelfForge's own function is called where one fits.
-PROBES = [
-    ("urllib", None, "py:import commontraces_watch as m; m.fetch_bytes('http://127.0.0.1:{port}/')"),
-    ("http.client", None, "py:from selfforge import fireworks_free as m;"
-                          "m._HOST = '127.0.0.1:{port}'; m._read_resource('x', 'k')"),
-    ("socket", None, "py:import socket; socket.create_connection(('127.0.0.1', {port}))"),
-    # transformers installs httpx2, the drop-in the vendored benches fall back to.
-    ("httpx", "httpx|httpx2", "py:import importlib.util as u;"
-                              "m = __import__('httpx' if u.find_spec('httpx') else 'httpx2');"
-                              "m.get('http://127.0.0.1:{port}/')"),
-    ("hf-hub", "huggingface_hub", "py:import pathlib, fineenvs;"
-                                  "fineenvs.fetch('selfforge/none', 'main', pathlib.Path('out'), ['*'])"),
-    ("hf-from_pretrained", "transformers", "py:from transformers import AutoConfig;"
-                                           "AutoConfig.from_pretrained('selfforge/none')"),
-    ("hf-datasets", "datasets", "py:from datasets import load_dataset; load_dataset('selfforge/none')"),
-    # Vendor SDKs dial from native code, which no Python-level guard would see.
-    ("vendor-sdk", None, "py:import ctypes, socket, struct; s = socket.socket();"
-                         "a = struct.pack('=H', 2) + struct.pack('!H', {port}) + bytes([127, 0, 0, 1]) + bytes(8);"
-                         "ctypes.CDLL(None).connect(s.fileno(), a, 16)"),
-    ("spawn", "curl", "curl -s -m 10 http://127.0.0.1:{port}/"),
-    ("spawn", "git", "git ls-remote http://127.0.0.1:{port}/x.git"),
-    ("spawn", "ssh", "ssh -F none -o BatchMode=yes -o ConnectTimeout=5 -p {port} 127.0.0.1 true"),
-]
 # Runs in the user's browser, outside any process SelfForge starts. See
 # test_dashboard_requests_stay_on_its_own_origin and
 # test_comparison_report_has_no_remote_assets_in_airgapped_mode.
@@ -63,69 +37,8 @@ BROWSER = "browser"
 
 @pytest.fixture
 def listener():
-    """A loopback server outside the air gap that records every connection."""
-    hits = []
-    with socket.create_server(("127.0.0.1", 0)) as server:
-        def serve():
-            while True:
-                try:
-                    conn, peer = server.accept()
-                except OSError:
-                    return
-                hits.append(peer)
-                with conn:
-                    conn.settimeout(2)
-                    try:
-                        conn.recv(65536)
-                        conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    except OSError:
-                        pass
-
-        threading.Thread(target=serve, daemon=True).start()
-        yield server.getsockname()[1], hits
-        server.shutdown(socket.SHUT_RDWR)
-
-
-def importable(names):
-    """Whether a fresh interpreter has one of `names`; other tests alias modules in this one."""
-    code = f"import importlib.util as u; raise SystemExit(not any(map(u.find_spec, {names.split('|')!r})))"
-    return subprocess.run([sys.executable, "-c", code]).returncode == 0
-
-
-def connections(port, hits):
-    """Every connection made so far, including any the listener has yet to accept.
-
-    Connections are accepted in order, so once our own shows up, all earlier
-    ones have too.
-    """
-    with socket.create_connection(("127.0.0.1", port), timeout=30) as marker:
-        own = marker.getsockname()
-        marker.shutdown(socket.SHUT_WR)
-        deadline = time.monotonic() + 30
-        while own not in hits:
-            assert time.monotonic() < deadline, "the listener stopped accepting"
-            time.sleep(0.01)
-    seen = [peer for peer in hits if peer != own]
-    hits.clear()
-    return seen
-
-
-def run(command, port, cwd, *, airgap):
-    if command.startswith("py:"):
-        argv = [sys.executable, "-c", command[3:].format(port=port)]
-    else:
-        argv = command.format(port=port).split()
-    if airgap:
-        argv = [sys.executable, str(GATE), *argv]
-    env = {k: v for k, v in os.environ.items()
-           if not k.startswith("HF_") and not k.lower().endswith("_proxy")}
-    env |= {
-        "PYTHONPATH": os.pathsep.join([str(ROOT / "scripts"), str(ROOT)]),
-        "HF_ENDPOINT": f"http://127.0.0.1:{port}",
-        "HF_HOME": str(cwd / "hf"),
-    }
-    return subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True,
-                          timeout=180, stdin=subprocess.DEVNULL)
+    with airgap_log.listener() as served:
+        yield served
 
 
 def test_every_mechanism_found_has_a_probe():
@@ -138,22 +51,9 @@ def test_every_mechanism_found_has_a_probe():
                          ids=[f"{m}-{n}" if m == "spawn" else m for m, n, _ in PROBES])
 def test_mechanism_connects_normally_but_not_in_airgapped_mode(
         mechanism, needs, command, listener, tmp_path):
-    if needs and not (shutil.which(needs) if mechanism == "spawn" else importable(needs)):
+    if not airgap_log.available(needs):
         pytest.skip(f"{needs} is not installed")
-    port, hits = listener
-
-    control = run(command, port, tmp_path, airgap=False)
-    assert connections(port, hits), f"the probe never dialled, so it proves nothing: {control.stderr[-800:]}"
-
-    gated = run(command, port, tmp_path, airgap=True)
-    assert connections(port, hits) == []
-    verdict = re.search(r"\[airgap\] (?:PASS|FAIL): (\d+) cloud call", gated.stdout)
-    assert verdict, gated.stderr[-800:]
-    if mechanism.startswith("hf-"):
-        # HF_HUB_OFFLINE turns these to the local cache before they dial.
-        assert verdict[1] == "0", gated.stdout + gated.stderr[-800:]
-    else:
-        assert int(verdict[1]) > 0, "blocked without being counted"
+    assert airgap_log.prove(mechanism, command, *listener, tmp_path)
 
 
 @requires_strace
@@ -240,3 +140,93 @@ def test_python_scan(source, expected):
 ])
 def test_shell_scan(line, expected):
     assert [s.call for s in airgap_audit.scan_shell("x.sh", line)] == expected
+
+
+@pytest.mark.parametrize("path,source,expected", [
+    ("src/a.ts", "const r = await fetch(url);", [("node-fetch", "fetch")]),
+    ("src/a.ts", "const f = opts.fetchImpl ?? globalThis.fetch;", [("node-fetch", "globalThis.fetch")]),
+    ("src/a.ts", "// fetch(url)\nasync function fetch(url) {\n}", []),
+    ("src/a.ts", "class A {\n  async fetch(url: string): Promise<void> {\n  }\n}", []),
+    ("src/a.ts", "const f: typeof fetch = stub;\nmemory.fetch(id);", []),
+    ("src/a.ts", 'import https from "node:https";\ntransport.request(opts);', [("node-http", "transport.request")]),
+    ("src/a.ts", "rpc.request(opts);\nrequest(opts);", []),
+    ("src/a.ts", 'spawnSync("git", ["-C", dir, "fetch"]);\nspawnSync("git", ["status"]);', [("spawn", "git fetch")]),
+    ("web/a.js", "fetch('/api');", [("browser", "fetch")]),
+    ("ui/a.tsx", "fetch('/api');", [("browser", "fetch")]),
+    ("a.go", 'http.Get(u)\nnet.Dial("unix", p)', [("native", "http.Get")]),
+    ("a.zig", "const r = try client.fetch(.{});", [("native", "client.fetch")]),
+    ("a.c", "if (connect(fd, ai->ai_addr, n) == 0)", [("native", "connect")]),
+    ("a.cpp", "connect(button, &QPushButton::clicked, this, &W::go);", []),
+    ("a.qml", "var x = new XMLHttpRequest();\nQt.openUrlExternally(u)",
+     [("native", "XMLHttpRequest"), ("browser", "openUrlExternally")]),
+    ("a.swift", "let (d, _) = try await session.bytes(for: r)", [("device", "session.bytes")]),
+    ("a.kt", "httpClient.newCall(request).execute()", [("device", "newCall")]),
+])
+def test_other_language_scan(path, source, expected):
+    found = airgap_audit.SCANNERS[Path(path).suffix](path, source)
+    assert [(s.mechanism, s.call) for s in found] == expected
+
+
+def test_unix_sockets_are_not_egress():
+    assert scan_python("import socket\nsocket.socket(socket.AF_UNIX)\nsocket.socket()") == [("socket", "socket.socket")]
+
+
+@pytest.mark.parametrize("path,is_test", [
+    ("packages/core/src/a.test.ts", True), ("tests/a.py", True), ("pkg/tests/a.py", True), ("a_test.go", True),
+    ("packages/core/src/latest.ts", False), ("tools/contest.py", False),
+])
+def test_test_files_are_left_out(path, is_test):
+    assert airgap_audit.is_test(Path(path)) == is_test
+
+
+@pytest.fixture
+def write_log(tmp_path, monkeypatch, capsys):
+    """Log one-file projects, given as name=source. Returns (exit code, output, entries)."""
+    def write(**sources):
+        out = tmp_path / "egress.jsonl"
+        argv = ["airgap_log.py", "--out", str(out)]
+        for name, source in sources.items():
+            root = tmp_path / name
+            root.mkdir()
+            (root / "a.py").write_text(source)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "add", "."], cwd=root, check=True)
+            argv += ["--repo", f"{name}={root}"]
+        monkeypatch.setattr(sys, "argv", argv)
+        monkeypatch.setattr(airgap_log, "commit", lambda root: f"head of {root.name}")
+        code = airgap_log.main()
+        return code, capsys.readouterr().out, [json.loads(line) for line in out.read_text().splitlines()]
+    return write
+
+
+@requires_strace
+def test_log_lists_every_site_of_every_project_with_its_evidence(write_log):
+    code, output, entries = write_log(
+        one="import socket\nsocket.create_connection(('x', 1))\n",
+        two="import urllib.request as u\nu.urlopen('x')\nH = '<script src=\"https://c.example/x\">'\n")
+    assert code == 0, output
+    assert [(e["project"], e["path"], e["line"], e["state"]) for e in entries] == [
+        ("one", "a.py", 2, "blocked"), ("two", "a.py", 2, "blocked"), ("two", "a.py", 3, "outside")]
+    assert all("ENETUNREACH" in e["evidence"] and "INJECTED" in e["evidence"] for e in entries[:2])
+    assert [e["commit"] for e in entries] == ["head of one", "head of two", "head of two"]
+
+
+def test_log_fails_on_a_mechanism_nothing_proves(write_log):
+    code, output, entries = write_log(one="import websockets\nwebsockets.connect('x')\n")
+    assert code == 1 and "egress log: FAIL" in output
+    assert [e["state"] for e in entries] == ["unproven"]
+
+
+def test_log_fails_on_a_project_with_no_sites(write_log):
+    code, _, entries = write_log(empty="x = 1\n")
+    assert code == 1 and entries == []
+
+
+def test_a_probe_that_gets_through_is_not_called_blocked(monkeypatch, listener, tmp_path):
+    # A gate that runs the command and blocks nothing.
+    gate = tmp_path / "gate.py"
+    gate.write_text("import subprocess, sys; subprocess.run(sys.argv[3:]); print('[airgap] PASS: 0 cloud calls')")
+    monkeypatch.setattr(airgap_log, "GATE", gate)
+    command = next(c for m, _, c in PROBES if m == "socket")
+    with pytest.raises(AssertionError, match="connected in air-gapped mode"):
+        airgap_log.prove("socket", command, *listener, tmp_path)

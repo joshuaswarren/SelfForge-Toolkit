@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""List every call site in the repo that can open an outbound connection.
+"""List every call site in a repo that can open an outbound connection.
 
-    python3 tools/airgap_audit.py            # counts per mechanism
-    python3 tools/airgap_audit.py --sites    # one line per call site
+    python3 tools/airgap_audit.py                 # counts per mechanism
+    python3 tools/airgap_audit.py --sites         # one line per call site
+    python3 tools/airgap_audit.py --root ../repo  # another checkout
 
 The scan only finds sites; docs/airgap-audit.md says what happens to each
 mechanism in air-gapped mode, and tests/test_airgap_audit.py proves it by
@@ -10,7 +11,9 @@ running every mechanism found here under tools/ci_airgap_smoke.py.
 
 Python is resolved through the AST, so aliased and function-local imports count
 and docstrings do not. A URL is not a site; the call that would open it is.
-Tests and CI workflows are left out: they are not local operations.
+Tests and CI workflows are left out: they are not local operations. Other
+languages are matched by pattern, comment lines removed, so an unusual spelling
+can be missed there; the gate blocks it all the same.
 """
 
 import argparse
@@ -47,7 +50,8 @@ PYTHON_SINKS = {
     "httpx.MockTransport": None,
     "httpx.HTTPStatusError": None,
     "httpx2": "httpx",
-    "aiohttp": "aiohttp",
+    "aiohttp.ClientSession": "aiohttp",  # the rest of aiohttp is mostly a server
+    "aiohttp.request": "aiohttp",
     "websockets": "websockets",
     "openai": "openai",
     "huggingface_hub": "hf-hub",
@@ -86,6 +90,51 @@ JS_SINK = re.compile(r"\b(fetch|XMLHttpRequest|EventSource|WebSocket|sendBeacon)
 # A page we ship or generate that loads something from another host.
 REMOTE_ASSET = re.compile(
     r"(?:<(?:script|link|img|iframe)\b[^>]*?(?:src|href)=|@import\s+(?:url\()?)[\"']?https?://([\w.-]+)")
+
+
+# Programs started from JavaScript or Go: spawn("curl", ...), exec.Command("git", "fetch").
+SPAWN_CALL = re.compile(
+    r"(?:\b(?:spawn|exec|execFile|launchProcess)(?:Sync|Async)?|\bexec\.Command(?:Context)?)\(\s*(?:ctx,\s*)?"
+    r"[\"'`](?:[^\"'`\s]*/)?(?:(?P<prog>" + "|".join(sorted(NET_PROGRAMS, key=len, reverse=True)) + r")(?![\w.-])"
+    r"|git\b[^)]{0,120}?\b(?P<git>" + "|".join(sorted(NET_GIT)) + r")\b)")
+
+# Language -> [(mechanism, pattern)]. Group 1 names the call.
+NODE_SINKS = [
+    ("node-fetch", re.compile(
+        r"(?<!function )(?<![\w$.])((?:globalThis\.)?fetch|(?:do|undici)Fetch|\w*[fF]etch(?:Impl|Fn))\s*\("
+        r"(?![^()]*\)\s*(?::[^=;]*)?\{)")),
+    # The global handed over as a default: `opts.fetchImpl ?? fetch`.
+    ("node-fetch", re.compile(r"(?:\?\?|\|\||[^=!<>]=)\s*\(?((?:globalThis\.)?fetch)\b(?!\s*[(\w.:=])")),
+    ("node-fetch", re.compile(r"\bnew\s+(OpenAI|Anthropic|WebSocket|EventSource)\s*\(")),
+    ("node-http", re.compile(r"\b(https?\.(?:request|get)|https?Request)\s*\(")),
+    ("node-socket", re.compile(
+        r"\b((?:net|tls)\.(?:connect|createConnection)|dgram\.createSocket|dns\.(?:lookup|resolve\w*))\s*\(")),
+]
+# In a file that imports node:http(s): the bare import, or a transport picked by URL scheme.
+NODE_HTTP_IMPORT = re.compile(r"[\"']node:https?[\"']")
+NODE_REQUEST = ("node-http", re.compile(r"(?<![\w$.])((?:transport\.)?request)\s*\("))
+NATIVE_SINKS = {
+    ".go": [("native", re.compile(
+        r"\b(http\.(?:Get|Post|PostForm|Head|NewRequest\w*)|net\.Dial\w*)\((?!\"unix)"))],
+    ".zig": [("native", re.compile(
+        r"\b(client\.(?:fetch|request|open|connect)|(?:posix|linux|c)\.(?:connect|sendto))\("))],
+    # Qt's connect() wires signals; the socket call always passes an address.
+    ".c": [("native", re.compile(
+               r"(?<![\w.>])((?:::)?connect(?=\s*\([^;]*addr)|getaddrinfo|curl_easy_perform)\s*\(")),
+           ("native", re.compile(r"\b(QNetworkAccessManager|QTcpSocket|QUdpSocket|QWebSocket)\b(?!\s*[>:])"))],
+    ".qml": [("native", re.compile(r"\bnew\s+(XMLHttpRequest)\b")),
+             ("native", re.compile(r"^\s*(WebSocket|WebEngineView)\s*\{", re.M)),
+             ("browser", re.compile(r"\b(openUrlExternally)\s*\("))],
+    # Phone and macOS apps. The gate is Linux only, so these stay outside it.
+    ".swift": [("device", re.compile(
+        r"\b((?:\w*[sS]ession|shared)\.(?:data|bytes|upload|download|\w+Task)|NWConnection)\s*\("))],
+    ".kt": [("device", re.compile(r"(?:\.|\b)(newCall|newWebSocket|openConnection|Socket)\s*\("))],
+}
+NATIVE_SINKS |= dict.fromkeys((".cc", ".cpp", ".h", ".hpp", ".m", ".mm"), NATIVE_SINKS[".c"])
+# JavaScript under one of these is loaded by a page, not by Node.
+PAGE_DIRS = {"avatar", "bench-ui", "mobile", "public", "static", "ui", "web"}
+TEST_DIRS = {"__tests__", "androidTest", "fixtures", "node_modules", "test", "tests", "Tests"}
+TEST_NAME = re.compile(r"^test_|_test\.\w+$|\.(?:test|spec)\.\w+$|^tst_|Tests?\.(?:swift|kt)$")
 
 
 class Site(NamedTuple):
@@ -135,7 +184,9 @@ class _Python(ast.NodeVisitor):
     def visit_Call(self, node: ast.Call) -> None:
         name = self.dotted(node.func)
         mechanism = _sink(name) if name else None
-        if mechanism:
+        if name == "socket.socket" and node.args and self.dotted(node.args[0]) == "socket.AF_UNIX":
+            pass  # another process on this machine
+        elif mechanism:
             self.add(node, mechanism, name)
         elif isinstance(node.func, ast.Attribute) and node.func.attr in LOADER_METHODS:
             local = any(
@@ -217,8 +268,41 @@ def scan_javascript(path: str, source: str) -> list[Site]:
     return sites
 
 
-SCANNERS = {".py": scan_python, ".sh": scan_shell, ".js": scan_javascript,
-            ".html": scan_javascript, ".css": scan_javascript}
+def _line(text: str, offset: int) -> int:
+    return text.count("\n", 0, offset) + 1
+
+
+def _match(path: str, source: str, rules: list) -> list[Site]:
+    # Blank comment lines rather than dropping them: line numbers must hold.
+    text = "\n".join("" if line.lstrip().startswith(("//", "*", "/*")) else line
+                     for line in source.splitlines())
+    sites = [Site(path, _line(text, m.start(1)), mechanism, m[1])
+             for mechanism, rule in rules for m in rule.finditer(text)]
+    sites += [Site(path, _line(text, m.start()), "spawn", m["prog"] or f"git {m['git']}")
+              for m in SPAWN_CALL.finditer(text)]
+    # HTML that a program writes out is opened in a browser later.
+    return sites + [Site(path, _line(text, m.start()), "browser", "remote asset: " + m[1])
+                    for m in REMOTE_ASSET.finditer(text)]
+
+
+def scan_node(path: str, source: str) -> list[Site]:
+    if PAGE_DIRS & set(Path(path).parts):
+        return scan_javascript(path, source)
+    return _match(path, source, NODE_SINKS + [NODE_REQUEST] * bool(NODE_HTTP_IMPORT.search(source)))
+
+
+def scan_native(path: str, source: str) -> list[Site]:
+    return _match(path, source, NATIVE_SINKS[Path(path).suffix])
+
+
+SCANNERS = {".py": scan_python, ".sh": scan_shell}
+SCANNERS |= dict.fromkeys((".html", ".css", ".tsx", ".jsx"), scan_javascript)
+SCANNERS |= dict.fromkeys((".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"), scan_node)
+SCANNERS |= dict.fromkeys(NATIVE_SINKS, scan_native)
+
+
+def is_test(path: Path) -> bool:
+    return bool(TEST_DIRS & set(path.parts[:-1]) or TEST_NAME.search(path.name))
 
 
 def scan(root: Path = ROOT) -> list[Site]:
@@ -227,16 +311,17 @@ def scan(root: Path = ROOT) -> list[Site]:
     sites = []
     for name in files:
         path = Path(name)
-        if path.suffix in SCANNERS and path.parts[0] != "tests" and not path.name.startswith("test_"):
-            sites += SCANNERS[path.suffix](name, (root / path).read_text(encoding="utf-8"))
+        if path.suffix in SCANNERS and not is_test(path) and (root / path).is_file():
+            sites += SCANNERS[path.suffix](name, (root / path).read_text(encoding="utf-8", errors="replace"))
     return sorted(set(sites))
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--sites", action="store_true", help="print every site, not just counts")
+    parser.add_argument("--root", type=Path, default=ROOT, help="checkout to scan (default: this one)")
     args = parser.parse_args()
-    sites = scan()
+    sites = scan(args.root)
     if args.sites:
         for s in sites:
             print(f"{s.path}:{s.line}\t{s.mechanism}\t{s.call}")

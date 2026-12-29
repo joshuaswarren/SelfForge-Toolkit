@@ -100,9 +100,9 @@ listener on the same machine. The normal run has to connect, or the probe proves
 nothing. The gated run must not. A mechanism the scan finds without a probe
 fails the suite.
 
-A probe is skipped when its package is missing. CI has no `datasets`, so
-`load_dataset` is only tested where that is installed. It passed locally with
-`datasets` 5.2.0.
+A probe is skipped when its package is missing. The `ci` workflow has no
+`datasets`, so `load_dataset` is tested in the `airgap-egress-log` workflow,
+which installs it and does not skip.
 
 The proof is per mechanism, not per site: the gate acts on the syscall, so it
 does not matter which line made the call.
@@ -113,3 +113,45 @@ killed, without one network attempt.
 
 Not run here: `rift`, `docker` and `gh`. They are covered by the same syscall
 block, and the Docker socket by its own test.
+
+## Egress log across projects
+
+```bash
+python3 tools/airgap_log.py --out egress.jsonl \
+  --repo selfforge=. --repo remnic=../remnic \
+  --repo coreglass=../coreglass --repo neuralsplice=../neuralsplice
+```
+
+This scans each checkout, runs the probes, and writes one JSON line per call
+site: project, commit, path, line, mechanism, call, `state` and `evidence`. The
+state is `blocked` when that mechanism's probes ran here and were stopped,
+`outside` when the gate cannot reach the code, and `unproven` when no probe ran.
+Any `unproven` site fails the command.
+
+The `airgap-egress-log` workflow runs it daily on the four public projects and
+keeps the log as an artifact. Darkhorse is private, so its own CI runs the tool
+and its list stays there.
+
+| Project | Commit | Egress points | Blocked | Outside the gate |
+|---|---|---:|---:|---:|
+| SelfForge | `9ba62cd` | 190 | 185 | 5 |
+| Remnic | `c1fddab` | 212 | 202 | 10 |
+| Coreglass | `0cbc928` | 14 | 14 | 0 |
+| NeuralSplice | `5bf99d3` | 275 | 272 | 3 |
+
+What to know before relying on it:
+
+- **It says what the gate does, not what each product does alone.** Unless a
+  project has its own air-gapped mode, its call sites are only blocked when it
+  runs under the gate.
+- **Outside the gate** means pages that run in a browser. In Remnic these are
+  its own dashboards; in NeuralSplice, a documentation page that loads Google
+  Fonts.
+- **Go, Zig, C and Qt share one probe**, a direct `connect` system call. No Go or
+  Zig program was run.
+- JavaScript, Go, Zig, C, QML, Swift and Kotlin are matched by pattern. A
+  command whose name is held in a variable is not listed.
+
+To list what one run tried to reach, use
+`tools/ci_airgap_smoke.py --log blocked.jsonl COMMAND`. It appends each blocked
+call with its address.

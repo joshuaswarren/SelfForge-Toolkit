@@ -2,6 +2,10 @@
 """Run the SelfForge smoke under a Linux outbound-network counter.
 
     python3 tools/ci_airgap_smoke.py bash tests/test_gen5_train.sh
+    python3 tools/ci_airgap_smoke.py --log blocked.jsonl COMMAND [ARG ...]
+
+--log appends one JSON line per blocked cloud call: the syscall, the address it
+was for, and the raw trace line. A clean run appends nothing.
 
 Trace from process startup through all threads and children, including native
 libraries. Inject failure *before* connect or a datagram send can reach the
@@ -11,6 +15,7 @@ and kernel netlink requests aren't cloud calls. io_uring is reported as absent,
 because its submissions would connect without any syscall for strace to see.
 """
 
+import json
 import os
 import re
 import subprocess
@@ -24,9 +29,27 @@ ENTRY = re.compile(r"\b(" + "|".join(CALLS) + r")\(")
 LOCAL = re.compile(r"sa_family=AF_(UNIX|NETLINK)\b|<(UNIX-|NETLINK:)")
 
 
+ADDRESS = re.compile(r'inet_(?:addr|pton)\((?:AF_INET6, )?"([^"]+)"')
+PORT = re.compile(r"sin6?_port=htons\((\d+)\)")
+
+
+def blocked_call(line: str) -> dict:
+    """What a trace line tried to reach. A send on a bare buffer names no address."""
+    address, port = ADDRESS.search(line), PORT.search(line)
+    return {
+        "syscall": ENTRY.search(line)[1],
+        "address": address and address[1],
+        "port": port and int(port[1]),
+        "trace": line,
+    }
+
+
 def main(command: list[str]) -> int:
+    log = None
+    if command[:1] == ["--log"] and len(command) > 1:
+        log, command = Path(command[1]), command[2:]
     if not command:
-        print("usage: ci_airgap_smoke.py COMMAND [ARG ...]", file=sys.stderr)
+        print("usage: ci_airgap_smoke.py [--log FILE] COMMAND [ARG ...]", file=sys.stderr)
         return 2
 
     calls = ",".join(CALLS)
@@ -72,9 +95,11 @@ def main(command: list[str]) -> int:
 
     # Count syscall entries, not resumed lines or successes. Count unknown
     # destinations too: e.g. sendmmsg can print only an abbreviated buffer.
-    cloud_calls = sum(
-        1 for line in lines if ENTRY.search(line) and not LOCAL.search(line)
-    )
+    blocked = [line for line in lines if ENTRY.search(line) and not LOCAL.search(line)]
+    cloud_calls = len(blocked)
+    if log:
+        with log.open("a", encoding="utf-8") as out:
+            out.writelines(json.dumps(blocked_call(line)) + "\n" for line in blocked)
     status = result.returncode or int(cloud_calls > 0)
     verdict = "FAIL" if status else "PASS"
     unit = "cloud call" if cloud_calls == 1 else "cloud calls"

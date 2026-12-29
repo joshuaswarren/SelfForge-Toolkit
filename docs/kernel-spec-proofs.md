@@ -81,6 +81,32 @@ python3 ../coreglass/tools/lean_proof_bench.py --out /tmp/lean-proof-evidence.js
 python3 scripts/lean_kernel_proof_gate.py /tmp/lean-proof-evidence.json
 ```
 
+### The committed Lean 4 receipt
+
+The job also keeps `data/receipts/lean_kernel_proofs_receipt.json`
+(schema `lean-kernel-proof-receipt/1`) current. It records the pinned Coreglass
+ref, the suite SHA-256, the pinned Lean version and one status per required
+theorem, sealed by a canonical `payload_sha256` — the same tamper seal as
+`kernel_spec_proofs_receipt.json`. After every benchmark run CI regenerates the
+receipt from the measured evidence (`--write`), machine-checks it (`--check`),
+and machine-checks the committed copy against the pinned `proofs/lean` bytes.
+The job fails when the receipt is missing, stale (pinned ref or suite bytes
+moved without regenerating), edited after the fact, or records a failed or
+missing required theorem. The receipt is evidence to recompute, not the source
+of truth: a training row that cites one of these Lean theorems is rewarded only
+while this check exits 0 on the current checkout.
+
+```sh
+python3 scripts/lean_kernel_proof_gate.py --write /tmp/lean-proof-evidence.json \
+  --out data/receipts/lean_kernel_proofs_receipt.json
+python3 scripts/lean_kernel_proof_gate.py --check \
+  data/receipts/lean_kernel_proofs_receipt.json --suite ../coreglass/proofs/lean
+```
+
+Bumping the pinned Coreglass ref means updating `REQUIRED` and `COREGLASS_REF`
+in `scripts/lean_kernel_proof_gate.py`, rerunning the benchmark and committing
+the regenerated receipt in the same change.
+
 ## Training use
 
 Training rows may cite a proof id and receive a binary reward only after this runner

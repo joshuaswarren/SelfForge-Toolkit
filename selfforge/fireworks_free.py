@@ -13,11 +13,15 @@ See https://docs.fireworks.ai/fine-tuning/training-api/free-training
 
 from __future__ import annotations
 
+from datetime import UTC, date, datetime
 from http.client import HTTPSConnection
 import json
 import os
 import re
 from typing import NoReturn
+
+# Exclusive UTC cutoff, conservative relative to the advertised "through January 7".
+FIREWORKS_FREE_PROMO_END = date(2027, 1, 7)
 
 _HOST = "api.fireworks.ai"
 _FREE_MODELS = (
@@ -28,6 +32,15 @@ _FREE_MODELS = (
 
 class FreeTierError(RuntimeError):
     """The requested operation cannot be verified as free."""
+
+
+def free_training_available(base_model: str) -> bool:
+    return base_model in _FREE_MODELS and datetime.now(UTC).date() < FIREWORKS_FREE_PROMO_END
+
+
+def _require_free_training(base_model: str) -> None:
+    if not free_training_available(base_model):
+        raise FreeTierError("Model ineligible or free training promo expired")
 
 
 def _connect(key: str):
@@ -87,8 +100,7 @@ class FireworksFreeClient:
             raise FreeTierError("Disable alternate Fireworks credential sources")
         if os.environ.get("FIREWORKS_TRAINING_TIER", "free") != "free":
             raise FreeTierError("FIREWORKS_TRAINING_TIER must be free")
-        if base_model not in _FREE_MODELS:
-            raise FreeTierError("Model not approved for free serverless training")
+        _require_free_training(base_model)
 
         self._key = key
         self._model = base_model
@@ -114,6 +126,7 @@ class FireworksFreeClient:
         """
         if self._closed:
             raise FreeTierError("Fireworks session is closed")
+        _require_free_training(self._model)
         if (
             self._service.training_session_name != self._session
             or self._training.run_name != self._run

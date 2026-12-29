@@ -1,5 +1,6 @@
 """Exercise the free-only boundary without installing the SDK or calling Fireworks."""
 
+from datetime import UTC, datetime
 from http.client import HTTPResponse
 from io import BytesIO
 import json
@@ -38,6 +39,9 @@ def response(body, *headers, status=200):
 
 @pytest.fixture
 def api(monkeypatch):
+    clock = Mock()
+    clock.now.return_value = datetime(2027, 1, 6, tzinfo=UTC)
+    monkeypatch.setattr(fw, "datetime", clock)
     monkeypatch.setenv("FIREWORKS_FREE_API_KEY", "fw_dedicated")
     monkeypatch.setenv("FIREWORKS_API_KEY", "fw_general")
     for var in (
@@ -59,6 +63,18 @@ def api(monkeypatch):
     return SimpleNamespace(
         sdk=sdk, service=service, trainer=trainer, https=https, conn=conn
     )
+
+
+def test_midnight_stops_training_and_blocks_new_sessions_before_connect(api):
+    with fw.FireworksFreeClient() as client:
+        fw.datetime.now.return_value = datetime(2027, 1, 7, tzinfo=UTC)
+        with pytest.raises(fw.FreeTierError, match="promo"):
+            client.optim_step("params")
+        api.trainer.optim_step.assert_not_called()
+    with pytest.raises(fw.FreeTierError, match="promo"):
+        fw.FireworksFreeClient()
+    api.sdk.FiretitanServiceClient.assert_called_once()
+    api.service.delete_training_session.assert_called_once()
 
 
 def test_only_explicit_free_run_and_dedicated_key(api):

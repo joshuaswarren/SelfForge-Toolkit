@@ -66,6 +66,21 @@ Paths passed to the CLI are resolved relative to the repository checkout that co
 absolute. This makes CI and training-runner invocation independent of their working
 directory.
 
+## Lean 4 kernel-proof benchmark
+
+The `lean4-kernel-proofs` job in `.github/workflows/ci.yml` runs the same Lean 4
+benchmark as Coreglass: its `tools/lean_proof_bench.py` and `proofs/lean/` suite from a
+pinned commit, on the same pinned Lean 4.5.0 archive. `scripts/lean_kernel_proof_gate.py`
+then prints PASS or FAIL for each proof file in the job summary. The job fails when a
+proof fails, or when a proof file or theorem in the script's `REQUIRED` list is missing.
+
+To run it locally with Lean 4.5.0 and a Coreglass checkout next to this one:
+
+```sh
+python3 ../coreglass/tools/lean_proof_bench.py --out /tmp/lean-proof-evidence.json
+python3 scripts/lean_kernel_proof_gate.py /tmp/lean-proof-evidence.json
+```
+
 ## Training use
 
 Training rows may cite a proof id and receive a binary reward only after this runner

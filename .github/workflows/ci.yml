@@ -155,17 +155,35 @@ jobs:
 
       # Always runs, whatever pytest files Squeal selects. Blocks and counts
       # every outbound attempt; one is enough to fail the job. Covers the
-      # Gen-5 fixture smoke and real CPU inference on a tiny Qwen.
-      - name: air-gapped smoke (fails on any cloud call)
+      # Gen-5 fixture smoke, a dataset build with --offline, and real CPU
+      # inference on a tiny Qwen. The receipt lists the calls: none, or the
+      # job is red.
+      - name: airgap_audit_selfforge
+        id: airgap_audit_selfforge
         run: |
           if ! command -v strace >/dev/null; then
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends strace
           fi
-          python tools/ci_airgap_smoke.py bash tests/test_gen5_train.sh
-          python tools/ci_airgap_smoke.py python -m pytest -q \
-            tests/test_sf_self_rewrite.py::test_hf_reads_and_samples_real_tiny_qwen_without_downloading
-          python -m pytest -q tests/test_ci_airgap_smoke.py tests/test_airgap_audit.py
+          receipt="$RUNNER_TEMP/airgap-audit-selfforge.json"
+          status=0
+          python tools/ci_airgap_smoke.py --receipt "$receipt" bash -euc '
+            bash tests/test_gen5_train.sh
+            python scripts/fineenvs.py --offline --root tests/fixtures/fineenvs --out "$RUNNER_TEMP/fineenvs"
+            python -m pytest -q \
+              tests/test_sf_self_rewrite.py::test_hf_reads_and_samples_real_tiny_qwen_without_downloading
+          ' || status=$?
+          cat "$receipt"
+          exit "$status"
+      - name: upload the air-gap receipt
+        if: ${{ !cancelled() && steps.airgap_audit_selfforge.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: airgap-audit-selfforge
+          path: ${{ runner.temp }}/airgap-audit-selfforge.json
+          if-no-files-found: error
+      - name: air-gap counter tests
+        run: python -m pytest -q tests/test_ci_airgap_smoke.py tests/test_airgap_audit.py
 
       - name: impact-scoped pytest via squeal (pull_request)
         if: github.event_name == 'pull_request'

@@ -166,3 +166,20 @@ What to know before relying on it:
 To list what one run tried to reach, use
 `tools/ci_airgap_smoke.py --log blocked.jsonl COMMAND`. It appends each blocked
 call with its address.
+
+## The CI receipt
+
+The `airgap_audit_selfforge` step in `ci.yml` runs the Gen-5 smoke, a
+`fineenvs.py --offline` build and a tiny Qwen inference under the gate, on every
+pull request and push to main. It fails the build on any outbound attempt and
+uploads a JSON receipt, `airgap-audit-selfforge`, whether it passes or fails.
+`tools/ci_airgap_smoke.py --receipt receipt.json COMMAND` writes the same file
+for any command:
+
+- `offline_flags`: the offline settings the command ran with
+- `egress_calls`: how many outbound calls were attempted, all of them blocked. It
+  is `null`, and the run fails, if they could not be counted
+- `calls`: the syscall, address, port and trace line of each
+- `verdict`: `PASS` only if there were no calls and the command succeeded
+
+The receipt covers what those commands ran, not every script in the repository.

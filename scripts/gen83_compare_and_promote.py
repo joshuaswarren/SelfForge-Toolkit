@@ -111,7 +111,7 @@ def _digest(value: Any, label: str) -> str:
     return value
 
 
-def _reference(root: Path, value: Any, label: str) -> Path:
+def relative_path(root: Path, value: Any, label: str) -> Path:
     _require(isinstance(value, str) and bool(value.strip()), f"missing {label} path")
     path = Path(value)
     _require(not path.is_absolute(), f"{label} path must be relative to the receipt")
@@ -124,8 +124,15 @@ def _task_ids(data: Any, suite: str) -> bool:
             and all(isinstance(task, str) for task in data) and set(data) == expected)
 
 
-def _load_suite(text: str, suite: str, score: Any) -> dict[str, bool]:
-    outcomes: dict[str, bool] = {}
+def check_counts(score: Any, suite: str, total: int, passed: int) -> None:
+    _require(isinstance(score, dict) and type(score.get("total")) is int
+             and type(score.get("passed")) is int
+             and score["total"] == total and score["passed"] == passed,
+             f"{suite}: summary does not match per-task outcomes")
+
+
+def _load_suite(text: str, suite: str, score: Any) -> dict[str, dict[str, Any]]:
+    rows: dict[str, dict[str, Any]] = {}
     id_key = "task_id" if suite in PAIRED else "id"
     for lineno, line in enumerate(text.split("\n"), 1):
         if not line.strip():
@@ -133,52 +140,60 @@ def _load_suite(text: str, suite: str, score: Any) -> dict[str, bool]:
         try:
             row = _object(line)
             task, passed = row.get(id_key), row.get("passed")
-            _require(isinstance(task, str) and task in EXPECTED[suite], "unexpected or missing task ID")
-            _require(task not in outcomes, "duplicate task ID")
+            if not isinstance(task, str) or task not in EXPECTED[suite]:
+                raise ValueError("unexpected or missing task ID")
+            _require(task not in rows, "duplicate task ID")
             _require(type(passed) is bool, "passed must be a boolean")
             if suite in PAIRED:
                 _require(row.get("verdict") == ("pass" if passed else "fail"),
                          "verifier verdict does not match passed")
-            outcomes[task] = passed
+            rows[task] = row
         except ValueError as exc:
             raise ValueError(f"{suite} row {lineno}: {exc}") from exc
-    _require(outcomes.keys() == EXPECTED[suite], f"{suite}: incomplete task coverage")
-    _require(isinstance(score, dict) and type(score.get("total")) is int
-             and type(score.get("passed")) is int
-             and score["total"] == len(outcomes) and score["passed"] == sum(outcomes.values()),
-             f"{suite}: summary does not match per-task outcomes")
-    return outcomes
+    _require(rows.keys() == EXPECTED[suite], f"{suite}: incomplete task coverage")
+    check_counts(score, suite, len(rows), sum(r["passed"] for r in rows.values()))
+    return rows
 
 
 @dataclass
 class EvalRun:
     path: Path
     receipt: dict[str, Any]
-    suites: dict[str, dict[str, bool]]
+    summary: dict[str, Any]
+    rows: dict[str, dict[str, dict[str, Any]]]
     evidence: dict[str, Any]
 
+    def outcomes(self, suite: str) -> dict[str, bool]:
+        return {task: row["passed"] for task, row in self.rows[suite].items()}
 
-def _load_run(path: Path, family: str, generation: str) -> EvalRun:
+
+def load_eval_run(path: Path, *, release: tuple[str, str] | None = None) -> EvalRun:
+    """Validate a full-157 bundle. Only Gen-8.2 release baselines may omit the guard suites."""
     text, receipt_sha = _load(path, "eval receipt")
     receipt = _object(text)
-    _require(receipt.get("schema") == INPUT_SCHEMA, f"expected {INPUT_SCHEMA}")
-    _require(receipt.get("family") == family and receipt.get("generation") == generation,
-             f"expected {family} Gen-{generation}")
+    required = tuple(EXPECTED)
+    if release is not None:
+        family, generation = release
+        _require(receipt.get("schema") == INPUT_SCHEMA, f"expected {INPUT_SCHEMA}")
+        _require(receipt.get("family") == family and receipt.get("generation") == generation,
+                 f"expected {family} Gen-{generation}")
+        if generation == "8.2":
+            required = PAIRED
     artifact = _digest(receipt.get("artifact_sha256"), "evaluated artifact")
-    summary_path = _reference(path.parent, receipt.get("eval_summary"), "eval summary")
+    summary_path = relative_path(path.parent, receipt.get("eval_summary"), "eval summary")
     text, summary_sha = _load(summary_path, "eval summary")
     summary = _object(text)
-    suites, rows_sha = {}, {}
-    for suite in EXPECTED if generation == "8.3" else PAIRED:
+    rows, rows_sha = {}, {}
+    for suite in required:
         text, rows_sha[suite] = _load(summary_path.with_name(suite + ".jsonl"), suite + " rows")
-        suites[suite] = _load_suite(text, suite, summary.get(suite))
-    return EvalRun(path, receipt, suites, {"artifact_sha256": artifact, "receipt_sha256": receipt_sha,
-                                           "summary_sha256": summary_sha, "rows_sha256": rows_sha})
+        rows[suite] = _load_suite(text, suite, summary.get(suite))
+    return EvalRun(path, receipt, summary, rows, {"artifact_sha256": artifact, "receipt_sha256": receipt_sha,
+                                                 "summary_sha256": summary_sha, "rows_sha256": rows_sha})
 
 
 def _audit(candidate: EvalRun) -> dict[str, Any]:
     corpus = _digest(candidate.receipt.get("corpus_sha256"), "training corpus")
-    path = _reference(candidate.path.parent, candidate.receipt.get("holdout"), "holdout audit")
+    path = relative_path(candidate.path.parent, candidate.receipt.get("holdout"), "holdout audit")
     text, audit_sha = _load(path, "holdout audit")
     audit = _object(text)
     _require(audit.get("sha256") == corpus, "holdout audit corpus SHA-256 does not match training receipt")
@@ -225,7 +240,7 @@ def _model_gate(family: str, candidate_path: Path | None, baseline_path: Path | 
             reasons.append(f"missing Gen-{generation} receipt")
             return None
         try:
-            return _load_run(path, family, generation)
+            return load_eval_run(path, release=(family, generation))
         except ValueError as exc:
             reasons.append(f"Gen-{generation}: {exc}")
             return None
@@ -235,7 +250,7 @@ def _model_gate(family: str, candidate_path: Path | None, baseline_path: Path | 
     floors, comparisons, audit = {}, {}, None
     if candidate:
         for suite, floor in FLOORS.items():
-            outcomes = candidate.suites[suite]
+            outcomes = candidate.outcomes(suite)
             passed, total = sum(outcomes.values()), len(outcomes)
             floors[suite] = {"passed": passed, "total": total, "min_passed": floor, "ok": passed >= floor}
             if passed < floor:
@@ -248,7 +263,7 @@ def _model_gate(family: str, candidate_path: Path | None, baseline_path: Path | 
         if candidate.evidence["artifact_sha256"] == baseline.evidence["artifact_sha256"]:
             reasons.append("Gen-8.3 and Gen-8.2 have the same artifact SHA-256")
         for suite in PAIRED:
-            pair = comparisons[suite] = _compare(candidate.suites[suite], baseline.suites[suite])
+            pair = comparisons[suite] = _compare(candidate.outcomes(suite), baseline.outcomes(suite))
             if pair["delta_passes"] < 0:
                 reasons.append(f"{suite}: solve-count regression vs Gen-8.2 ({pair['delta_passes']})")
     return {"decision": "hold" if reasons else "promote", "reasons": reasons,

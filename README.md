@@ -666,6 +666,12 @@ licenses + provenance beside each tree):
   see `docs/repo-curriculum.md`
 - `scripts/general_replay_log.py`: picks general prompts from OASST2 and records
   the base model's own answers, as input for the replay curator
+- `scripts/rsi_trace_harvest.py`: local trace harvest for the three-model RSI loop
+  (`selfforge.rsi.MODELS`: 30B-Dense, 35B, 12B-Dense). Asks each model where it is served,
+  refuses a server that does not answer under an id naming its slug, and appends RSI-3
+  attempt rows that clear the local trace verifier without a verdict (the harvester runs no
+  verifier). `verify` passes only with more than zero rows per model and no finding; see
+  `docs/rsi-trace-harvest.md`
 - `scripts/trace_verifier.py`: local integrity verifier for RSI and Remnic traces: an RSI-3 row
   verifies only with non-empty `prompt`/`source`, a verdict the loop writes, and a `pass` that
   finished with `finish_reason: stop`; a Remnic `export --format json` verifies only when every

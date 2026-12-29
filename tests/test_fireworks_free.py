@@ -61,13 +61,13 @@ def api(monkeypatch):
     conn = https.return_value
     conn.getresponse.side_effect = [response(SESSION), response(RUN)]
     return SimpleNamespace(
-        sdk=sdk, service=service, trainer=trainer, https=https, conn=conn
+        sdk=sdk, service=service, trainer=trainer, https=https, conn=conn, clock=clock
     )
 
 
 def test_midnight_stops_training_and_blocks_new_sessions_before_connect(api):
     with fw.FireworksFreeClient() as client:
-        fw.datetime.now.return_value = datetime(2027, 1, 7, tzinfo=UTC)
+        api.clock.now.return_value = datetime(2027, 1, 7, tzinfo=UTC)
         with pytest.raises(fw.FreeTierError, match="promo"):
             client.optim_step("params")
         api.trainer.optim_step.assert_not_called()
@@ -75,6 +75,19 @@ def test_midnight_stops_training_and_blocks_new_sessions_before_connect(api):
         fw.FireworksFreeClient()
     api.sdk.FiretitanServiceClient.assert_called_once()
     api.service.delete_training_session.assert_called_once()
+
+
+def test_expiry_during_network_checks_stops_dispatch(api):
+    def delayed_responses():
+        yield response(SESSION)
+        api.clock.now.return_value = datetime(2027, 1, 7, tzinfo=UTC)
+        yield response(RUN)
+
+    with fw.FireworksFreeClient() as client:
+        api.conn.getresponse.side_effect = delayed_responses()
+        with pytest.raises(fw.FreeTierError, match="promo"):
+            client.forward_backward([], "cross_entropy")
+        api.trainer.forward_backward.assert_not_called()
 
 
 def test_only_explicit_free_run_and_dedicated_key(api):

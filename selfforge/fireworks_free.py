@@ -107,6 +107,7 @@ class FireworksFreeClient:
         self._closed = False
         self._service = _connect(key)
         try:
+            _require_free_training(base_model)
             self._training = self._service.create_lora_training_client(
                 base_model=base_model, rank=rank, training_tier="free"
             )
@@ -140,6 +141,11 @@ class FireworksFreeClient:
             rf"accounts/{match[1]}/trainingRuns/run-[a-z0-9-]+", self._run or ""
         ):
             raise FreeTierError("Missing or invalid Fireworks session/run identity")
+        self._validate_resources(match[2])
+        # Control-plane round trips can cross the UTC cutoff.
+        _require_free_training(self._model)
+
+    def _validate_resources(self, session_id: str) -> None:
         session = _read_resource(self._session, self._key)
         if session.get("state") != "READY" or session.get("baseModel") != self._model:
             raise FreeTierError("Fireworks session not active for the requested model")
@@ -147,7 +153,7 @@ class FireworksFreeClient:
         if (
             run.get("state") != "READY"
             or run.get("trainingTier") != "free"
-            or run.get("sourceTrainingSessionId") != match[2]
+            or run.get("sourceTrainingSessionId") != session_id
             or run.get("baseModel") != self._model
         ):
             raise FreeTierError("No active, zero-cost run bound to this session")

@@ -16,7 +16,7 @@ def _number(text: str) -> Decimal:
         value = Decimal(text)
     except InvalidOperation as exc:
         raise ValueError("expected a number") from exc
-    if not value.is_finite():
+    if not value.is_finite() or "_" in text:
         raise ValueError("expected a finite number")
     return value
 

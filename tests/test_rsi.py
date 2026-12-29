@@ -29,10 +29,10 @@ def test_route_at_utc_cutoff(clock, capsys, monkeypatch):
     monkeypatch.setenv("FIREWORKS_TRAINING_TIER", "paid")
     assert rsi.main(ROUTE) == 0
     assert json.loads(capsys.readouterr().out) == {"backends": ["colab-g4", "local"]}
-    assert rsi.main([*ROUTE, "--paid-budget-usd", "2.50"]) == 0
+    assert rsi.main([*ROUTE, "--paid-budget-usd", "0.50"]) == 0
     assert json.loads(capsys.readouterr().out) == {
         "backends": ["fireworks-paid", "colab-g4", "local"],
-        "paid_budget_usd": "2.50",
+        "paid_budget_usd": "0.50",
     }
 
 
@@ -53,6 +53,7 @@ def test_no_free_claim_for_students_or_sampler(clock, capsys, args):
         "--paid-budget-usd=nan",
         "--paid-budget-usd=inf",
         "--paid-budget-usd=bad",
+        "--paid-budget-usd=1_0",
         "--paid=1",
     ],
 )
@@ -105,6 +106,7 @@ def test_gate_promotes_each_model_at_canary_threshold(receipt, capsys, model):
         {"candidate_score": 81},
         {"candidate_score": 80},
         {"coding_canary": 47},
+        {"coding_canary": 0},
         {"prefix_leaks": 1},
     ],
 )
@@ -146,6 +148,26 @@ def test_gate_refuses_invalid_missing_or_duplicate_fields(receipt, payload):
     with pytest.raises(SystemExit) as exc:
         gate(receipt)
     assert exc.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        [],
+        ["route"],
+        ["gate", "--model", "35B", "--receipt", "eval.json"],
+        ["card", "--receipt", "eval.json"],
+        ["card", "--model", "35B"],
+        ["card", "--mod", "35B", "--receipt", "eval.json"],
+        ["gate", "--model", "35B", "--receipt", "eval.json", "--inc", "81"],
+    ],
+)
+def test_cli_requires_complete_explicit_arguments(receipt, monkeypatch, args, capsys):
+    monkeypatch.chdir(receipt.parent)
+    with pytest.raises(SystemExit) as exc:
+        rsi.main(args)
+    assert exc.value.code == 2
+    assert "required" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("score", ["NaN", "-Infinity", "invalid"])

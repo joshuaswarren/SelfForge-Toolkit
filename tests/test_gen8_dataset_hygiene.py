@@ -43,6 +43,27 @@ def _benches(tmp_path: Path) -> dict:
 # ---------------------------------------------------------------------------
 # dedup
 
+def test_quarantine_tag_only_targets_before_dedup(tmp_path):
+    def chat(content, **fields):
+        return {"messages": [{"role": "user", "content": "compute"},
+                             {"role": "assistant", "content": content, **fields}]}
+
+    bad = chat("\n\n</think>")
+    empty = chat("<think>\n\n</think>")
+    good = [chat("42"), chat("print('</think>')"), chat("<think>work</think>42"),
+            chat("</think>", tool_calls=[{"function": {"name": "compute", "arguments": "{}"}}]),
+            chat("</think>", reasoning_content="check the units"),
+            {"messages": [{"role": "user", "content": "<think>"}]},
+            {"messages": [], "prompt": "non-chat trace"}]
+    rows = [bad, good[0], empty, *good[1:], good[0]]
+    report = hy.run_hygiene([_traces(tmp_path, rows)], {})
+    assert report["clean"] == good
+    assert [(q["index"], q["reason"]) for q in report["quarantine"]] == [
+        (0, "think-tags-only"), (2, "think-tags-only"), (len(rows) - 1, "exact-duplicate")]
+    assert report["counts"]["input"] == len(rows)
+    assert report["counts"]["think_tags_only"] == 2
+
+
 def test_exact_dedup_first_copy_wins(tmp_path):
     rows = [
         {"prompt": "optimize softmax"},

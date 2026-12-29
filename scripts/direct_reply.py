@@ -1,14 +1,20 @@
-"""Direct-answer prompts for Muse Glimmer (not reasoning or tool routing)."""
+"""Direct-answer prompts and loss masks for Muse Glimmer and Qwen."""
+
+import re
 
 
 def direct_reply_prefix(prompt: str, *, full_text: str | None = None) -> str:
-    """Put Muse's user recipient in the prompt, never in the graded answer.
+    """Keep direct-answer scaffolding out of the supervised completion.
 
     A bare assistant header leaves recipient selection to the model. Decoding
     with skip_special_tokens removes <|message|> but not the literal ' to=user'.
     For supervised examples only extend the mask when the rendered turn really
     starts with that recipient; keep other routes trainable.
     """
+    # Qwen's default generation prompt opens thinking even for answer-only rows.
+    if full_text is not None and prompt.rstrip().endswith("<think>"):
+        close = re.match(r"\s*</think>", full_text[len(prompt):])
+        return prompt + close[0] if close else prompt
     if not prompt.endswith("<|start|>assistant"):
         return prompt
     direct = prompt + " to=user<|message|>"

@@ -1,8 +1,8 @@
 {
   "schema": "selfforge-g08-harvest-receipt/1",
   "goal": "G08",
-  "timestamp_utc": "2026-12-29T06:25:36Z",
-  "commit": "54d846ed97b113f47b819d36647377e7e244a2a7",
+  "timestamp_utc": "2026-12-29T08:01:52Z",
+  "commit": "6950c5f001bf3ab82a12aa47e61ec6a8ecb7f336",
   "tool": "scripts/rsi3_stage_verified_wins.py",
   "reproduce": "python3 scripts/rsi3_stage_verified_wins.py --traces data/receipts/gen7_r6_triton_verified_traces_all.jsonl --out staged --trajectory-out staged/trajectories.jsonl --trajectory-target 500",
   "input_traces": {
@@ -112,6 +112,6 @@
     "exit_code": 1,
     "shortfall": 500
   },
-  "manifest_sha256": "930b372120e98a7806c367b2d53ca0641c0401df4531db11ca3dee7cfcc58181",
+  "manifest_sha256": "ada2d782afb56fcec7345996dff07295a26225e2a9d5405643eb33d04913736f",
   "blocked_on": "No loop-context journal and no Coreglass report for the 56 harvested traces exists in the repository or its branch history, so 0 of 56 turns close the six-stage loop. The 500-turn target cannot be reached from committed inputs; it needs the RSI-3 loop's own turn journal (--loop-context) or traces re-harvested with hypothesis/commit_sha/coreglass_profile/hardware_id recorded in-band."
 }

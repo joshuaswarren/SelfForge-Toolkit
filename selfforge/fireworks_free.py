@@ -13,11 +13,15 @@ See https://docs.fireworks.ai/fine-tuning/training-api/free-training
 
 from __future__ import annotations
 
+from datetime import UTC, date, datetime
 from http.client import HTTPSConnection
 import json
 import os
 import re
 from typing import NoReturn
+
+# Exclusive UTC cutoff, conservative relative to the advertised "through January 7".
+FIREWORKS_FREE_PROMO_END = date(2027, 1, 7)
 
 _HOST = "api.fireworks.ai"
 _FREE_MODELS = (
@@ -28,6 +32,15 @@ _FREE_MODELS = (
 
 class FreeTierError(RuntimeError):
     """The requested operation cannot be verified as free."""
+
+
+def free_training_available(base_model: str) -> bool:
+    return base_model in _FREE_MODELS and datetime.now(UTC).date() < FIREWORKS_FREE_PROMO_END
+
+
+def _require_free_training(base_model: str) -> None:
+    if not free_training_available(base_model):
+        raise FreeTierError("Model ineligible or free training promo expired")
 
 
 def _connect(key: str):
@@ -87,14 +100,14 @@ class FireworksFreeClient:
             raise FreeTierError("Disable alternate Fireworks credential sources")
         if os.environ.get("FIREWORKS_TRAINING_TIER", "free") != "free":
             raise FreeTierError("FIREWORKS_TRAINING_TIER must be free")
-        if base_model not in _FREE_MODELS:
-            raise FreeTierError("Model not approved for free serverless training")
+        _require_free_training(base_model)
 
         self._key = key
         self._model = base_model
         self._closed = False
         self._service = _connect(key)
         try:
+            _require_free_training(base_model)
             self._training = self._service.create_lora_training_client(
                 base_model=base_model, rank=rank, training_tier="free"
             )
@@ -114,6 +127,7 @@ class FireworksFreeClient:
         """
         if self._closed:
             raise FreeTierError("Fireworks session is closed")
+        _require_free_training(self._model)
         if (
             self._service.training_session_name != self._session
             or self._training.run_name != self._run
@@ -127,6 +141,11 @@ class FireworksFreeClient:
             rf"accounts/{match[1]}/trainingRuns/run-[a-z0-9-]+", self._run or ""
         ):
             raise FreeTierError("Missing or invalid Fireworks session/run identity")
+        self._validate_resources(match[2])
+        # Control-plane round trips can cross the UTC cutoff.
+        _require_free_training(self._model)
+
+    def _validate_resources(self, session_id: str) -> None:
         session = _read_resource(self._session, self._key)
         if session.get("state") != "READY" or session.get("baseModel") != self._model:
             raise FreeTierError("Fireworks session not active for the requested model")
@@ -134,7 +153,7 @@ class FireworksFreeClient:
         if (
             run.get("state") != "READY"
             or run.get("trainingTier") != "free"
-            or run.get("sourceTrainingSessionId") != match[2]
+            or run.get("sourceTrainingSessionId") != session_id
             or run.get("baseModel") != self._model
         ):
             raise FreeTierError("No active, zero-cost run bound to this session")

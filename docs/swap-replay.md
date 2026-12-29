@@ -94,6 +94,9 @@ re-derived, 3/3 memory records re-verified, 4/4 recall probes), exit 0 — and t
 a flipped frozen verdict in the same pack misses at 0.9937 and names the case, exit 4. That run
 predates the tokenization handler; `data/receipts/swap_replay_llama3_2026-12-28.json` is the output
 of the command below with it, on the real Llama-3-8B tokenizer.
+`data/receipts/swap_replay_qwen2_2026-12-29.json` is the same pack replayed as the Qwen-2-7B swap
+alone (`--swap "Qwen/Qwen2-7B"` — no tokenizer file, so `tokenization` is null): 158/158 evals,
+3/3 failure records, 4/4 probes, parity 1.0, exit 0.
 
 Parity is not the pass rate. `data/receipts/swap_replay_pass_rate_2026-12-29.json`, written by the
 last command below, records the frozen pass rate of the same pack: 155/158 (98.10%), with the three

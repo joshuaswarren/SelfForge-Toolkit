@@ -320,8 +320,11 @@ on the same skill files. If the score drops below threshold, commit the updated
 ledger entry at `rsi2/promotions/skills/<name>.json`. It records `status: retired`,
 the failing score, threshold and latest outcome time (UTC). CI verifies the
 retirement against the base commit and reports `retire`, not a promotion.
-Once merged, that skill ID is excluded from future requests, even if someone
-restores older passing evidence. A failing new version is rejected instead.
+A regression committed without that entry is rejected, and the row shows the
+retirement CI computed, so the pull request cannot carry the skill through as
+a promotion. Once merged, that skill ID is excluded from future requests, even
+if someone restores older passing evidence. A failing new version is rejected
+instead.
 
 **Gen-8.1 preflight.** `scripts/gen81_preflight.py` refuses a Gen-8.1 run that
 breaks a standing rule, before anything is allocated on a GPU. It reads only the

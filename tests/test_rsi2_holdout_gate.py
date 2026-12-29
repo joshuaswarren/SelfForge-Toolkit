@@ -3,6 +3,7 @@ configured threshold, and logs the score of one that passes."""
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -37,6 +38,8 @@ def write(repo, rel, text):
 @pytest.fixture
 def repo(tmp_path, monkeypatch):
     monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    # The tests commit as t@example.com; a global core.hooksPath identity guard refuses that.
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     repo = tmp_path / "repo"
     repo.mkdir()
     git(repo, "init", "-q")
@@ -57,6 +60,24 @@ def outcomes(treatment, control, age_days=0.0):
 def request(repo, kind="skill", name="triage"):
     return gate.main(["--repo", str(repo), "request", "--kind", kind, "--name", name,
                       "--outcomes", str(repo.parent / "outcomes.jsonl")])
+
+
+@pytest.fixture
+def origin(repo):
+    """The test repo on a bare remote, its branch named main, as a runner sees origin."""
+    git(repo, "branch", "-M", "main")
+    url = repo.parent / "origin.git"
+    git(repo, "clone", "-q", "--bare", str(repo), str(url))
+    git(repo, "remote", "add", "origin", str(url))
+    return url
+
+
+def pull_request_check(url, capsys, branch, runner):
+    """What the workflow runs: a fresh clone, the merge of branch into main, base origin/main."""
+    git(url.parent, "clone", "-q", str(url), str(runner))
+    git(runner, "checkout", "-q", "--detach", "origin/main")
+    git(runner, "merge", "-q", "--no-ff", "--no-edit", f"origin/{branch}")
+    return run(runner, capsys, base="origin/main")
 
 
 def promote(repo, rows, kind="skill", name="triage", body="do the thing\n"):
@@ -130,6 +151,65 @@ def test_regression_retires_the_promoted_skill_across_cycles(repo, capsys):
     code, rows = run(cycle, capsys, base="retired")
     assert code == 1
     assert rows[-1]["action"] == "reject" and "retired" in rows[-1]["reason"]
+
+
+def test_a_pull_request_with_an_unrecorded_regression_is_blocked_and_logs_the_retirement(
+        repo, origin, capsys, monkeypatch, tmp_path):
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary.md"))
+    promote(repo, outcomes((8, 8), (2, 8), age_days=1))
+    git(repo, "push", "-q", "origin", "main")
+
+    # New PAWL outcomes for the same skill files, committed without running request.
+    git(repo, "checkout", "-q", "-b", "pr")
+    failed = outcomes((3, 8), (7, 8))
+    path = gate.request_path(repo, "skill", "triage")
+    path.write_text(json.dumps({**json.loads(path.read_text()), "outcomes": failed}))
+    commit(repo)
+    git(repo, "push", "-q", "origin", "pr")
+
+    code, [row] = pull_request_check(origin, capsys, "pr", repo.parent / "runner")
+    assert (code, row["kind"], row["skill_id"], row["action"]) == (1, "skill", "triage", "reject")
+    assert row["eval_score"] == -0.4
+    assert row["timestamp"] == failed[0]["at"]
+    assert row["retirement"] == {"status": "retired", "eval_score": -0.4, "threshold": 0.05,
+                                 "timestamp": failed[0]["at"]}
+    assert row["reason"] == ("promoted skill regressed below the holdout threshold, but the ledger "
+                             "entry does not record this retirement; regenerate with request")
+    summary = (tmp_path / "summary.md").read_text()
+    assert ("| skill | triage | -0.4000 | +0.0500 | reject | promoted skill regressed below the "
+            "holdout threshold, but the ledger entry does not record this retirement; "
+            "regenerate with request |") in summary
+    assert "retire |" not in summary
+
+
+def test_a_recorded_regression_verifies_through_a_pull_request_and_the_skill_stays_retired(
+        repo, origin, capsys):
+    promote(repo, outcomes((8, 8), (2, 8), age_days=1))
+    git(repo, "tag", "promoted")
+    git(repo, "push", "-q", "origin", "main")
+
+    # request finds the promoted record on the branch and writes the retirement.
+    git(repo, "checkout", "-q", "-b", "pr")
+    failed = outcomes((3, 8), (7, 8))
+    promote(repo, failed)
+    git(repo, "push", "-q", "origin", "pr")
+
+    code, [row] = pull_request_check(origin, capsys, "pr", repo.parent / "runner")
+    assert (code, row["action"], row["eval_score"], row["reason"]) == (
+        0, "retire", -0.4, "promoted skill regressed below the holdout threshold")
+    assert row["timestamp"] == row["retirement"]["timestamp"] == failed[0]["at"]
+    assert row["retirement"] == {"status": "retired", "eval_score": -0.4, "threshold": 0.05,
+                                 "timestamp": failed[0]["at"]}
+    git(repo, "push", "-q", "origin", "pr:main")  # the retirement merges
+
+    # A later pull request restores the passing evidence by hand.
+    git(repo, "checkout", "-q", "-b", "again", "origin/main")
+    git(repo, "checkout", "promoted", "--", "rsi2/promotions/skills/triage.json")
+    commit(repo)
+    git(repo, "push", "-q", "origin", "again")
+    code, [row] = pull_request_check(origin, capsys, "again", repo.parent / "runner-again")
+    assert (code, row["action"], row["eval_score"]) == (1, "reject", None)
+    assert "retired" in row["reason"] and "retirement" not in row
 
 
 @pytest.mark.parametrize("kind,body,score,age,action", [
@@ -211,12 +291,31 @@ def test_retirement_preserves_a_score_that_rounds_above_the_threshold(repo, caps
 def test_ci_recomputes_the_retirement_record(repo, capsys, change):
     promote(repo, outcomes((8, 8), (2, 8), age_days=1))
     git(repo, "tag", "promoted")
-    promote(repo, outcomes((7, 8), (7, 8)))
+    rows = outcomes((7, 8), (7, 8))
+    promote(repo, rows)
     path = repo / "rsi2/promotions/skills/triage.json"
     path.write_text(json.dumps({**json.loads(path.read_text()), **change}))
     commit(repo)
     code, [row] = run(repo, capsys, base="promoted")
-    assert (code, row["action"]) == (1, "reject")
+    assert (code, row["action"], row["eval_score"]) == (1, "reject", 0.0)
+    # The forged receipt never reaches the log; the one CI computed does.
+    assert row["retirement"] == {"status": "retired", "eval_score": 0.0, "threshold": 0.05,
+                                 "timestamp": rows[0]["at"]}
+    assert "does not record this retirement" in row["reason"]
+
+
+def test_a_retirement_cannot_be_claimed_for_a_skill_that_still_passes(repo, capsys):
+    promote(repo, outcomes((8, 8), (2, 8), age_days=1))
+    git(repo, "tag", "promoted")
+    promote(repo, outcomes((8, 8), (2, 8)))
+    path = repo / "rsi2/promotions/skills/triage.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "status": "retired", "eval_score": -0.4,
+                                "threshold": 0.05, "timestamp": "2020-01-01T00:00:00Z"}))
+    commit(repo)
+    code, [row] = run(repo, capsys, base="promoted")
+    assert (code, row["action"], row["eval_score"]) == (1, "reject", None)
+    assert "retirement" not in row
+    assert row["reason"] == "unexpected or missing retirement fields; regenerate with request"
 
 
 @pytest.mark.parametrize("passed,action", [(11, "promote"), (10, "reject")])

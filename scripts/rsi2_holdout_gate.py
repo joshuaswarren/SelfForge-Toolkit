@@ -13,9 +13,11 @@ success rate with it minus the success rate without it, each smoothed as
 recomputes it from the per-task outcomes; a request cannot state its own score.
 
     promote   score >= threshold
-    retire    a newer holdout falls below threshold for the promoted skill
+    retire    a newer holdout falls below threshold for the promoted skill and the
+              record carries that retirement; the row repeats it under ``retirement``
     reject    any other score < threshold, or the evidence is missing, malformed or
-              for other bytes than the ones being promoted
+              for other bytes than the ones being promoted; also a regression whose
+              record lacks that retirement, which the row still shows under ``retirement``
     hold      too few outcomes in an arm, or outcomes older than max_age_days
 
 Settings live in configs/rsi2-holdout-gate.json and are read from the base
@@ -23,7 +25,10 @@ commit, so a pull request cannot lower the bar it is judged by.
 
 The committed promotion files are the ledger. Run ``request`` again on the
 promoted skill with new outcomes to record a regression. CI verifies the
-retirement against the base commit; it does not write to the repository.
+retirement against the base commit; it does not write to the repository. A
+regression whose record lacks the retirement is rejected, so a pull request
+cannot carry a regressed skill through as a promotion; its row shows the
+retirement CI computed.
 
 CI cannot tell whether the outcomes were really observed. It checks what they
 add up to, which bytes they are for and how old they claim to be.
@@ -294,8 +299,17 @@ def decide(repo: Path, base: str, kind: str, name: str, settings: Settings, now:
         if evidence.artifact_sha256 != artifact_sha256(repo, kind, name):
             raise ValueError("the holdout evidence is for a different version of the artifact")
         result = evaluate(evidence, previous, settings, now)
+        retirement = retirement_record(result)
+        if retirement:
+            result = {**result, "retirement": retirement}
         # Plain dict equality would accept false as a score of 0.0.
-        if json.dumps(record, sort_keys=True) != json.dumps(retirement_record(result), sort_keys=True):
+        if json.dumps(record, sort_keys=True) != json.dumps(retirement, sort_keys=True):
+            if retirement:
+                # The regression stands whether or not the record carries it. The change stays
+                # blocked until it does; the row still logs the retirement CI computed.
+                return {**row, **result, "action": "reject", "reason":
+                        "promoted skill regressed below the holdout threshold, but the ledger entry "
+                        "does not record this retirement; regenerate with request"}
             raise ValueError("unexpected or missing retirement fields; regenerate with request")
         return {**row, **result}
     except (OSError, ValueError) as e:

@@ -4,7 +4,8 @@ This implements the [Dec 27 Frontier SFT recipe](https://timxsy.com/blog/frontie
 
 ## Collect and export
 
-Run from the toolkit root with Python 3.11+. `synthesize` also needs authenticated `gh` access to the selected source PRs. Supply trusted local adapter executables as described below.
+Run from the toolkit root with Python 3.11+. GitHub sources need authenticated `gh` access.
+Local patches need `git` but no GitHub access. Use a local chat model or a trusted query adapter.
 
 ```sh
 python -m selfforge.frontier_sft synthesize configs/frontier-sft-deliverables.json \
@@ -31,7 +32,58 @@ The manifest's `deliverables` key holds an array (bare arrays still work). The n
 
 The bundled manifest points to real merged [omarchy-mlx #2942](https://github.com/joshuaswarren/omarchy-mlx/pull/2942), [TensorFold #12109](https://github.com/ashhart/TensorFold/pull/12109), and [NeuralSplice #545](https://github.com/joshuaswarren/neuralsplice/pull/545) deliverables. An entry names `repo`, `pr`, the `source_check` that must have passed on the PR, and a nonempty `required_checks` list for evaluating new rollouts. These are different checks: a green source PR is not a grade for a new rollout. Omit `path` to use the merged PR diff; specify a changed `path` to use one kernel/config/file at the merge commit. The runner checks out the merge commit's first parent. Curate merge/squash PRs or single-commit rebase PRs; a multi-commit rebase can put part of the solution in that parent.
 
-Pass `--seeds` a JSON array of real user queries approved for use with your generator. Don't commit raw user logs or send private artifacts to an unapproved model service. The generator sees the deliverable and seed prompts, but neither is copied into the task record; the output carries the query, source provenance and check names. Review generated queries for reference disclosures, task/check alignment and realism before running them. The prompt targets about 26 words and the gate refuses queries over 40 words or 320 characters, multiline output, code fences and copies of the seed prompts. The measured corpus median is reported on stderr. **26 vs. 36 words is the article's seeded/unseeded comparison, not a measured result from this toolkit.**
+#### Local kernel patches and config diffs
+
+Use a trusted check that records the SHA-256 of the exact UTF-8 diff it tested, including the final newline.
+Keep the check result in a JSON file with these fields:
+
+| Field | Value |
+|---|---|
+| `repo`, `base_commit` | The checkout in `owner/repo` form and the 40-character lowercase commit before the change |
+| `source_check`, `conclusion` | The check name and `SUCCESS` |
+| `sha256` | The lowercase hex digest from the check |
+
+For example, combine a check result and a patch without editing or escaping the patch by hand:
+
+```sh
+jq -n --rawfile diff change.patch --slurpfile checks verification.json \
+  '{deliverables: [{kind: "kernel_patch", diff: $diff, verification: $checks[0],
+                    required_checks: ["parity", "partial_blocks"]}]}' > changes.json
+```
+
+Use `config_diff` for config changes. Set `required_checks` to the tests for the new rollout.
+The CLI compares the digest and parses the diff with `git apply --numstat` without applying it.
+It rejects broken hunks, binary changes and added conflict markers.
+It trusts the check result. It does not authenticate the issuer, rerun the check or test applicability to the base.
+Do not generate the digest anew at import time.
+
+#### Write prompts and prepare jobs
+
+Pass `--seeds` a JSON array of approved, de-identified user requests.
+Keep logs, private artifacts and personal data out of the manifest and examples.
+The writer sees one artifact and up to four style examples at a time.
+The toolkit screens for common secrets, email addresses, home paths and network addresses.
+These checks cannot identify every private detail. Review inputs before use and prompts before training.
+
+For a local Transformers chat model, install the project dependencies and supply a model directory.
+Use a model that returns one JSON object with a `query` string and no surrounding text.
+
+```sh
+python3 -m selfforge.frontier_sft synthesize changes.json \
+  --seeds style.json --model ./writer --candidates 3 \
+  --checkpoint student@immutable-revision --samples 2 > plan.jsonl
+```
+
+`--candidates` sets a maximum per deliverable (default: one). The writer rotates examples between calls.
+The toolkit rejects common boilerplate, copied examples, literal solution excerpts and multiline replies.
+The limits are 40 words and 320 characters. The closest valid request to 26 words wins, with the first winning ties.
+An exact match ends sampling early. The toolkit never pads or truncates requests.
+The reported median counts each selected prompt once, before harness expansion.
+The [recipe's 26-word median](https://timxsy.com/blog/frontier-sft/#curated) is a target, not a guarantee.
+
+Omit `--checkpoint` and `--samples` to save tasks for review, `reject` or `distill`.
+Add `--checkpoint` to emit the same jobs as `plan` directly. Two samples give four jobs per task.
+The jobs contain the base checkout, not the reference diff, examples, check names or verification receipt.
 
 ### Harnesses and rejection
 

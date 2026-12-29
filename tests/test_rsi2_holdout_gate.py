@@ -54,11 +54,15 @@ def outcomes(treatment, control, age_days=0.0):
             for i in range(total)]
 
 
-def promote(repo, rows, kind="skill", name="triage"):
-    write(repo, f"rsi2/{gate.DIRS[kind]}/{name}/BODY.md", "do the thing\n")
-    path = write(repo.parent, "outcomes.jsonl", "".join(json.dumps(r) + "\n" for r in rows))
-    assert gate.main(["--repo", str(repo), "request", "--kind", kind, "--name", name,
-                      "--outcomes", str(path)]) == 0
+def request(repo, kind="skill", name="triage"):
+    return gate.main(["--repo", str(repo), "request", "--kind", kind, "--name", name,
+                      "--outcomes", str(repo.parent / "outcomes.jsonl")])
+
+
+def promote(repo, rows, kind="skill", name="triage", body="do the thing\n"):
+    write(repo, f"rsi2/{gate.DIRS[kind]}/{name}/BODY.md", body)
+    write(repo.parent, "outcomes.jsonl", "".join(json.dumps(r) + "\n" for r in rows))
+    assert request(repo, kind, name) == 0
     commit(repo)
 
 
@@ -86,6 +90,133 @@ def test_a_passing_promotion_proceeds_and_logs_its_score(repo, capsys, monkeypat
     assert row["eval_score"] == pytest.approx(19 / 22 - 5 / 10, abs=1e-6)
     assert row["treatment"] == {"passed": 18, "total": 20}
     assert f"| {kind} | triage | +0.3636 | +0.0500 | promote |" in (tmp_path / "summary.md").read_text()
+
+
+def test_regression_retires_the_promoted_skill_across_cycles(repo, capsys):
+    promote(repo, outcomes((11, 18), (10, 18), age_days=1))  # exactly at threshold
+    assert run(repo, capsys)[0] == 0
+    git(repo, "tag", "promoted")
+
+    failed = outcomes((3, 8), (7, 8))
+    promote(repo, failed)
+    code, [row] = run(repo, capsys, base="promoted")
+    assert (code, row["action"], row["eval_score"]) == (0, "retire", -0.4)
+    assert run(repo, capsys, base="promoted") == (code, [row])
+
+    # A fresh checkout has only the committed promotion ledger, not the CI log.
+    cycle = repo.parent / "next"
+    git(repo, "clone", "-q", str(repo), str(cycle))
+    git(cycle, "tag", "retired")
+    path = cycle / "rsi2/promotions/skills/triage.json"
+    record = json.loads(path.read_text())
+    assert record["status"] == "retired"
+    assert record["eval_score"] == -0.4
+    assert record["timestamp"] == row["timestamp"] == failed[0]["at"]
+    assert record["threshold"] == 0.05
+
+    promote(cycle, outcomes((8, 8), (2, 8)), name="other")
+    promote(cycle, outcomes((8, 8), (2, 8)), kind="harness")
+    assert request(cycle) == 2
+    assert "retired" in capsys.readouterr().err
+    assert json.loads(path.read_text()) == record
+    code, rows = run(cycle, capsys, base="retired")
+    assert code == 0
+    assert [(r["kind"], r["skill_id"], r["action"]) for r in rows] == [
+        ("harness", "triage", "promote"), ("skill", "other", "promote")]
+
+    # Restoring passing evidence by hand must not bypass candidate exclusion.
+    git(cycle, "checkout", "promoted", "--", "rsi2/promotions/skills/triage.json")
+    commit(cycle)
+    code, rows = run(cycle, capsys, base="retired")
+    assert code == 1
+    assert rows[-1]["action"] == "reject" and "retired" in rows[-1]["reason"]
+
+
+@pytest.mark.parametrize("kind,body,score,age,action", [
+    ("skill", "new revision", (3, 8), 0, "reject"),
+    ("harness", "original", (3, 8), 0, "reject"),
+    ("skill", "original", (3, 7), 0, "hold"),
+    ("skill", "original", (3, 8), 20, "hold"),
+    ("skill", "original", (3, 8), -1, "reject"),
+    ("skill", "original", (3, 8), 2, "reject"),
+    ("skill", "original", (11, 18), 0, "promote"),
+])
+def test_only_a_new_valid_failure_of_the_promoted_skill_retires(repo, capsys, kind, body, score, age, action):
+    promote(repo, outcomes((8, 8), (2, 8), age_days=1), kind, body="original")
+    git(repo, "tag", "promoted")
+    promote(repo, outcomes(score, (10, 18), age_days=age), kind, body=body)
+    _, [row] = run(repo, capsys, base="promoted")
+    assert row["action"] == action
+    assert "status" not in json.loads(gate.request_path(repo, kind, "triage").read_text())
+
+
+def test_the_promotion_window_cannot_be_relabelled_as_a_regression(repo, capsys):
+    rows = outcomes((8, 8), (2, 8))
+    promote(repo, rows)
+    git(repo, "tag", "promoted")
+    for row in rows:
+        row["passed"] = False
+    promote(repo, rows)
+    code, [row] = run(repo, capsys, base="promoted")
+    assert (code, row["action"]) == (1, "reject")
+
+
+def test_regression_at_the_freshness_and_clock_skew_limits(repo):
+    promote(repo, outcomes((8, 8), (2, 8), age_days=30))
+    git(repo, "tag", "promoted")
+    now = datetime.now(timezone.utc)
+    rows = outcomes((3, 8), (7, 8))
+    rows[0]["at"] = now.isoformat()
+    rows[-1]["at"] = (now + timedelta(minutes=5)).isoformat()
+    promote(repo, rows)
+    for checked_at in (now, now + timedelta(days=14)):
+        [row] = gate.check(repo, "promoted", checked_at)
+        assert row["action"] == "retire"
+
+
+@pytest.mark.parametrize("treatment", [(1, 8), (7, 7)])
+def test_a_rejected_or_held_request_does_not_establish_a_promotion(repo, capsys, treatment):
+    promote(repo, outcomes(treatment, (2, 8), age_days=1))
+    assert run(repo, capsys)[0] == 1
+    git(repo, "tag", "attempt")
+    promote(repo, outcomes((3, 8), (7, 8)))
+    code, [row] = run(repo, capsys, base="attempt")
+    assert (code, row["action"]) == (1, "reject")
+
+
+@pytest.mark.parametrize("bad", [None, {"extra": 1}, {"schema": "unknown"}, {"artifact_sha256": None}, {"outcomes": []}])
+def test_a_corrupt_ledger_is_not_overwritten(repo, capsys, bad):
+    promote(repo, outcomes((8, 8), (2, 8)))
+    path = repo / "rsi2/promotions/skills/triage.json"
+    record = None if bad is None else {**json.loads(path.read_text()), **bad}
+    path.write_text(json.dumps(record))
+    commit(repo)
+    assert request(repo) == 2
+    assert "error:" in capsys.readouterr().err
+    assert json.loads(path.read_text()) == record
+
+
+def test_retirement_preserves_a_score_that_rounds_above_the_threshold(repo, capsys):
+    write(repo, gate.CONFIG, json.dumps({**SETTINGS, "threshold": 0.6666669}))
+    promote(repo, outcomes((8, 8), (0, 8), age_days=1))
+    git(repo, "tag", "promoted")
+    promote(repo, outcomes((9, 10), (1, 10)))
+    _, [row] = run(repo, capsys, base="promoted")
+    record = json.loads((repo / "rsi2/promotions/skills/triage.json").read_text())
+    assert row["action"] == "retire"
+    assert record["eval_score"] == row["eval_score"] == 2 / 3 < record["threshold"]
+
+
+@pytest.mark.parametrize("change", [{"eval_score": 0.9}, {"eval_score": False}, {"timestamp": "2020-01-01T00:00:00Z"}])
+def test_ci_recomputes_the_retirement_record(repo, capsys, change):
+    promote(repo, outcomes((8, 8), (2, 8), age_days=1))
+    git(repo, "tag", "promoted")
+    promote(repo, outcomes((7, 8), (7, 8)))
+    path = repo / "rsi2/promotions/skills/triage.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), **change}))
+    commit(repo)
+    code, [row] = run(repo, capsys, base="promoted")
+    assert (code, row["action"]) == (1, "reject")
 
 
 @pytest.mark.parametrize("passed,action", [(11, "promote"), (10, "reject")])

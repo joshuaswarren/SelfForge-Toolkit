@@ -3,9 +3,14 @@
 
     python3 tools/ci_airgap_smoke.py bash tests/test_gen5_train.sh
     python3 tools/ci_airgap_smoke.py --log blocked.jsonl COMMAND [ARG ...]
+    python3 tools/ci_airgap_smoke.py --receipt receipt.json COMMAND [ARG ...]
 
 --log appends one JSON line per blocked cloud call: the syscall, the address it
 was for, and the raw trace line. A clean run appends nothing.
+
+--receipt writes one JSON document for the run, clean or not: the offline flags
+that were set, the number of egress calls, and each call as --log records it.
+`egress_calls` is null, never 0, when the calls could not be counted.
 
 Trace from process startup through all threads and children, including native
 libraries. Inject failure *before* connect or a datagram send can reach the
@@ -45,24 +50,52 @@ def blocked_call(line: str) -> dict:
     }
 
 
+# Fail hub lookups up front; the counter still catches anything that tries.
+# SELFFORGE_AIRGAPPED covers what the counter can't see: a generated HTML
+# report that would load CDN assets later, in the user's browser.
+OFFLINE_FLAGS = {
+    "HF_HUB_OFFLINE": "1",
+    "HF_HUB_DISABLE_TELEMETRY": "1",
+    "SELFFORGE_AIRGAPPED": "1",
+}
+
+
+def write_receipt(path: Path, command: list[str], status: int, exit_code: int | None,
+                  blocked: list[str] | None, error: str | None = None) -> None:
+    """`blocked` is None when there is no trace to count, which is not zero calls."""
+    path.write_text(json.dumps({
+        "schema": "selfforge-airgap-receipt/1",
+        "verdict": "FAIL" if status else "PASS",
+        "offline_flags": OFFLINE_FLAGS,
+        "egress_calls": None if blocked is None else len(blocked),
+        "calls": [blocked_call(line) for line in blocked or ()],
+        "command": command,
+        "command_exit_code": exit_code,
+        "commit": os.environ.get("GITHUB_SHA"),
+        "error": error,
+    }, indent=2) + "\n", encoding="utf-8")
+
+
 def main(command: list[str]) -> int:
-    log = None
-    if command[:1] == ["--log"] and len(command) > 1:
-        log, command = Path(command[1]), command[2:]
+    outputs: dict[str, Path] = {}
+    while command[:1] in (["--log"], ["--receipt"]) and len(command) > 1:
+        outputs[command[0]], command = Path(command[1]), command[2:]
+    log, receipt = outputs.get("--log"), outputs.get("--receipt")
+    if receipt:  # invalid or interrupted runs must not leave an earlier PASS behind
+        receipt.unlink(missing_ok=True)
     if not command:
-        print("usage: ci_airgap_smoke.py [--log FILE] COMMAND [ARG ...]", file=sys.stderr)
+        print("usage: ci_airgap_smoke.py [--log FILE] [--receipt FILE] COMMAND [ARG ...]",
+              file=sys.stderr)
+        return 2
+
+    def uncounted(error: str, exit_code: int | None = None) -> int:
+        print(f"[airgap] FAIL: {error}", file=sys.stderr)
+        if receipt:
+            write_receipt(receipt, command, 2, exit_code, None, error)
         return 2
 
     calls = ",".join(CALLS)
-    # Fail hub lookups up front; the counter still catches anything that tries.
-    # SELFFORGE_AIRGAPPED covers what the counter can't see: a generated HTML
-    # report that would load CDN assets later, in the user's browser.
-    env = {
-        **os.environ,
-        "HF_HUB_OFFLINE": "1",
-        "HF_HUB_DISABLE_TELEMETRY": "1",
-        "SELFFORGE_AIRGAPPED": "1",
-    }
+    env = {**os.environ, **OFFLINE_FLAGS}
     with tempfile.TemporaryDirectory() as tmp:
         trace = Path(tmp) / "network.trace"
         try:
@@ -85,14 +118,12 @@ def main(command: list[str]) -> int:
             )
             lines = trace.read_text(errors="replace").splitlines()
         except OSError as exc:
-            print(f"[airgap] FAIL: cannot collect strace: {exc}", file=sys.stderr)
-            return 2
+            return uncounted(f"cannot collect strace: {exc}")
 
     # -q keeps process exit records even when no sockets were touched. Never
     # interpret a missing/empty trace as evidence of zero cloud calls.
     if not any("+++ exited with " in line for line in lines):
-        print("[airgap] FAIL: no completed trace", file=sys.stderr)
-        return 2
+        return uncounted("no completed trace", result.returncode)
 
     # Count syscall entries, not resumed lines or successes. Count unknown
     # destinations too: e.g. sendmmsg can print only an abbreviated buffer.
@@ -102,6 +133,8 @@ def main(command: list[str]) -> int:
         with log.open("a", encoding="utf-8") as out:
             out.writelines(json.dumps(blocked_call(line)) + "\n" for line in blocked)
     status = result.returncode or int(cloud_calls > 0)
+    if receipt:
+        write_receipt(receipt, command, status, result.returncode, blocked)
     verdict = "FAIL" if status else "PASS"
     unit = "cloud call" if cloud_calls == 1 else "cloud calls"
     print(f"[airgap] {verdict}: {cloud_calls} {unit}")

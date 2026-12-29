@@ -46,6 +46,41 @@ python3 scripts/adapter_soup_lab.py \
 
 A candidate promotes (`decision == "PROMOTE"`) **only** when it strictly beats the prior flagship incumbent on the primary metric (`optbench_v4` or `optbench_v5`) AND has zero regressions against both the incumbent and the SFT anchor on every guard metric (`python_bpb`, `coding_canary`, etc.). Otherwise the CLI records `decision == "HOLD"` and leaves the flagship untouched.
 
+## Plan a TIES and DARE-TIES grid
+
+Preview the grid before you build it. The planner reads local PEFT configs and checks for weight files.
+It orders `checkpoint-N` directories by step. To specify the order yourself, replace `--rl-root runs/grpo`
+with `--rl runs/rl-20 --rl runs/rl-40`. Keep that order fixed for reproducible DARE masks.
+
+```sh
+python3 scripts/lora_merge_plan.py --sft runs/sft --rl-root runs/grpo
+python3 scripts/lora_merge_plan.py --sft runs/sft --rl-root runs/grpo --build-dir runs/grid
+```
+
+The SFT anchor gets 80% of the weight. All RL checkpoints split the rest equally.
+TIES keeps a density of 0.35. DARE-TIES uses 0.40, drops half the RL coordinates and uses seed 42.
+Repeat `--w-sft`, `--density` or `--drop-rate` to sweep their combinations. Only DARE-TIES uses `--drop-rate`.
+The plan records requested densities and applies the 0.30 floor before removing duplicate recipes.
+
+`--build-dir` needs a new or empty directory. The CPU build checks the tensors and uses each parent's own
+`lora_alpha / r`. It saves the candidates at the SFT rank alongside `merge_plan.json` and
+`sweep_manifest.json`. Use `soup_grid_eval.py` on practice data to select one candidate.
+
+## Check the frozen candidate on OptBench-v5h
+
+Keep the holdout out of the sweep. Compare one frozen candidate with a baseline on all 42 tasks.
+Give each run its own JSONL file with one `{"task_id":"v5-hld-001","solved":true}` row per task.
+The guard also accepts the full-157 evaluator's boolean `passed` with a matching `verdict`.
+
+```sh
+python3 scripts/optbench_v5h_guard.py --baseline base.jsonl --candidate frozen.jsonl --out-json guard.json
+python3 scripts/optbench_v5h_guard.py --negative-control
+```
+
+Exit 0 means the solve count held or improved. Exit 1 means a loss or a missed `--min-pass` floor.
+Exit 2 means invalid arguments or evidence. The paired McNemar p-value describes the result.
+This check does not replace the [release gate](optbench-apple-heldout.md).
+
 ## Diagnostics & cross-generation Pareto (#15594)
 
 Before committing GPU eval budget to the grid, run

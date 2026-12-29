@@ -60,13 +60,14 @@ jobs:
         run: |
           pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.6"
           pip install numpy "transformers>=5.27.1"
+      # As Remnic's Dockerfile builds it: type declarations take minutes and nothing here reads them.
       - name: build Remnic's server
         working-directory: projects/remnic
         run: |
           corepack enable
           pnpm install --frozen-lockfile
-          pnpm --filter @remnic/core build
-          pnpm --filter @remnic/server build
+          REMNIC_DOCKER_RUNTIME_BUILD=1 pnpm --filter @remnic/core build
+          pnpm --filter @remnic/server exec tsup src/index.ts --format esm --target es2022 --platform node --outDir dist
       - name: build NeuralSplice's native door with its pinned zig
         run: |
           curl -fsSL https://ziglang.org/download/index.json -o "$RUNNER_TEMP/zig.json"

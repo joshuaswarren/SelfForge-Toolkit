@@ -15,6 +15,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .frontier_sources import COMMIT, REPO, check_names, reverse_queries, text
+from .reverse_query import check_public
 
 HINT_MARKER = "[FRONTIER_SFT_TEACHER_HINT]"
 HARNESS_TEMPLATES = (
@@ -282,13 +283,42 @@ def _adapter(program, operation):
     return invoke
 
 
+def _local_generator(model: Path):
+    if not model.is_dir():
+        raise ValueError("--model must be a local chat model directory")
+    try:
+        from transformers import pipeline
+    except ImportError as exc:
+        raise ValueError("--model requires transformers and torch") from exc
+    chat = pipeline("text-generation", model=str(model.resolve()), trust_remote_code=False,
+                    model_kwargs={"local_files_only": True}, device_map="auto")
+
+    def generate(request):
+        data = {"deliverable": request["deliverable"], "seed_prompts": request["seed_prompts"]}
+        # Keep template delimiters in untrusted examples out of the chat control stream.
+        content = json.dumps(data).replace("<", r"\u003c").replace(">", r"\u003e")
+        messages = [{"role": "system", "content": request["instruction"]}, {"role": "user", "content": content}]
+        try:
+            response = chat(messages, return_full_text=False, max_new_tokens=160, do_sample=True)
+        except (RuntimeError, TypeError, ValueError) as exc:
+            raise ValueError("local query generation failed") from exc
+        return _load(response[0]["generated_text"])
+
+    return generate
+
+
 def _parser():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    synth = commands.add_parser("synthesize", help="reverse-generate tasks from verified merged PRs")
+    synth = commands.add_parser("synthesize", help="reverse-generate tasks or rollout jobs from verified changes")
     synth.add_argument("manifest", type=Path)
-    synth.add_argument("--seeds", required=True, type=Path)
-    synth.add_argument("--generator", required=True)
+    synth.add_argument("--seeds", required=True, type=Path, help="JSON array of approved style examples")
+    writer = synth.add_mutually_exclusive_group(required=True)
+    writer.add_argument("--generator", help="trusted query adapter executable")
+    writer.add_argument("--model", type=Path, help="local Transformers chat model directory")
+    synth.add_argument("--candidates", type=int, default=1, help="maximum queries to sample per change (default: 1)")
+    synth.add_argument("--checkpoint", help="emit jobs for both harnesses instead of task rows")
+    synth.add_argument("--samples", type=int, help="samples per harness with --checkpoint (default: 1)")
     for command in ("plan", "reject", "distill"):
         sub = commands.add_parser(command)
         sub.add_argument("tasks", type=Path)
@@ -302,10 +332,26 @@ def _parser():
     return parser
 
 
+def _synthesize(args):
+    if args.samples is not None and (args.samples < 1 or args.checkpoint is None):
+        raise ValueError("positive --samples requires --checkpoint")
+    if args.checkpoint is not None:
+        if not text(args.checkpoint):
+            raise ValueError("--checkpoint must not be empty")
+        check_public(args.checkpoint)
+    manifest, seeds = _load(args.manifest.read_text()), _load(args.seeds.read_text())
+    generate = _local_generator(args.model) if args.model else _adapter(args.generator, "query")
+    tasks, report = reverse_queries(manifest, seeds, generate, lambda cmd: _child(["gh", *cmd]),
+                                    candidates=args.candidates)
+    if args.checkpoint is None:
+        return tasks, report
+    jobs = plan(tasks, args.checkpoint, args.samples or 1)
+    return jobs, {**report, "rollouts": len(jobs)}
+
+
 def _dispatch(args):
     if args.command == "synthesize":
-        return reverse_queries(_load(args.manifest.read_text()), _load(args.seeds.read_text()),
-                               _adapter(args.generator, "query"), lambda cmd: _child(["gh", *cmd]))
+        return _synthesize(args)
     tasks = [_load(line) for line in args.tasks.read_text().splitlines() if line.strip()]
     if args.command == "plan":
         return plan(tasks, args.checkpoint, args.samples), None

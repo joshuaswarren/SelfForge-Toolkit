@@ -167,9 +167,9 @@ jobs:
 
       # Always runs, whatever pytest files Squeal selects. Blocks and counts
       # every outbound attempt; one is enough to fail the job. Covers the
-      # Gen-5 fixture smoke, a dataset build with --offline, and real CPU
-      # inference on a tiny Qwen. The receipt lists the calls: none, or the
-      # job is red.
+      # Gen-5 fixture smoke, a dataset build with --offline, real CPU
+      # inference on a tiny Qwen, and the G21 free-only 594B training window
+      # (including TOML-only changes). Any outbound call fails the job.
       - name: airgap_audit_selfforge
         id: airgap_audit_selfforge
         run: |
@@ -183,6 +183,7 @@ jobs:
             bash tests/test_gen5_train.sh
             python scripts/fineenvs.py --offline --root tests/fixtures/fineenvs --out "$RUNNER_TEMP/fineenvs"
             python -m pytest -q \
+              tests/test_fireworks_free.py \
               tests/test_sf_self_rewrite.py::test_hf_reads_and_samples_real_tiny_qwen_without_downloading
           ' || status=$?
           cat "$receipt"

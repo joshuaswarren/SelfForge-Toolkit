@@ -116,6 +116,11 @@ Parity is not the pass rate. `data/receipts/swap_replay_pass_rate_2026-12-29.jso
 last command below, records the frozen pass rate of the same pack: 155/158 (98.10%), with the three
 deliberate failures named.
 
+`data/receipts/swap_replay_llama3_to_qwen2_2026-12-29.json` puts the Llama-3-8B to Qwen2-7B swap in
+one file. Its `pass_rates` are 155/158 workflow evals, 3/3 failure records and 4/4 Remnic recall
+probes; it also holds both raw reports and two negative controls. Neither model was run, and the
+pack's evidence was not gathered on Llama-3-8B.
+
 ```bash
 python3 scripts/build_swap_replay_pack.py            # refuses when data/swap-replay exists
 python3 -m selfforge.upgrade_pack export \

@@ -145,7 +145,7 @@ def test_declared_zero_paid_fallback_releases_after_the_promo(clock, receipt, ca
     assert captured.err == f"[gate] {ENDED}: paid fallback declared at $0\n"
 
 
-@pytest.mark.parametrize("cost", ["0.01", "12.50", "1e-999", "-1"])
+@pytest.mark.parametrize("cost", ["0.01", "12.50", "1e-999", "-1", "-0", "0." + "0" * 323 + "1"])
 def test_non_zero_paid_fallback_still_refuses(clock, receipt, capsys, cost):
     clock.now.return_value = AFTER_PROMO
     assert gate(receipt, "35B", "81", "--paid-fallback-usd", cost) == 1

@@ -174,7 +174,7 @@ def test_non_zero_paid_fallback_still_refuses(cost, commits, capsys):
     assert "the release needs a $0 paid fallback" in err
 
 
-@pytest.mark.parametrize("raw", ["1e-999", "nan", "inf", "-1", "+0", "", "$0", "0,00", "free"])
+@pytest.mark.parametrize("raw", ["1e-999", "nan", "inf", "-1", "-0", "+0", "", "$0", "0,00", "free"])
 def test_malformed_paid_fallback_is_an_invalid_argument(raw):
     # Refused by the parser whatever the date: an underflowing 1e-999 must not
     # pass as $0 the way the strict cost-header check refuses it.
@@ -232,7 +232,9 @@ def test_check_fireworks_promo_boundary(today, ok):
     assert ("$0 paid fallback" in message) is not ok
 
 
-@pytest.mark.parametrize("cost", [False, float("nan"), float("inf"), 0.0, "0", 0j])
+@pytest.mark.parametrize("cost", [
+    False, float("nan"), float("inf"), 0.0, "0", 0j, Decimal("-0"), Decimal("sNaN"), Decimal("Infinity"),
+])
 def test_check_fireworks_promo_refuses_any_cost_that_is_not_exactly_zero(cost):
     # bool, NaN, inf, a float zero, text and complex are not $0 even when they
     # look like it: a float has already lost the digits that prove it.

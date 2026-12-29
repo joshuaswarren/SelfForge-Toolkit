@@ -12,6 +12,7 @@ from .fireworks_free import (
     PAID_FALLBACK_REQUIREMENT,
     free_promo_active,
     free_training_available,
+    is_zero_paid_fallback,
 )
 
 MODELS = ("30B-Dense", "35B", "12B-Dense")
@@ -89,7 +90,7 @@ def _promo_gate(paid_fallback_usd: Decimal | None) -> tuple[bool, str]:
     ended = f"Fireworks free-training promo ended at the {FIREWORKS_FREE_PROMO_END} 00:00 UTC cutoff"
     if paid_fallback_usd is None:
         return False, f"{ended}: {PAID_FALLBACK_REQUIREMENT} -- declare it with --paid-fallback-usd 0"
-    if paid_fallback_usd != 0:
+    if not is_zero_paid_fallback(paid_fallback_usd):
         return False, f"{ended}: paid fallback is {paid_fallback_usd} USD, but {PAID_FALLBACK_REQUIREMENT}"
     return True, f"{ended}: paid fallback declared at $0"
 

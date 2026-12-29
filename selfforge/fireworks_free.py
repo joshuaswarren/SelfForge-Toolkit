@@ -14,6 +14,7 @@ See https://docs.fireworks.ai/fine-tuning/training-api/free-training
 from __future__ import annotations
 
 from datetime import UTC, date, datetime
+from decimal import Decimal
 from http.client import HTTPSConnection
 import json
 import os
@@ -42,6 +43,13 @@ def free_promo_active(today: date | None = None) -> bool:
     if today is None:
         today = datetime.now(UTC).date()
     return today < FIREWORKS_FREE_PROMO_END
+
+
+def is_zero_paid_fallback(value: object) -> bool:
+    """Require unsigned exact zero; a float may have lost positive digits."""
+    if isinstance(value, Decimal):
+        return value.is_zero() and not value.is_signed()
+    return type(value) is int and value == 0
 
 
 def free_training_available(base_model: str) -> bool:

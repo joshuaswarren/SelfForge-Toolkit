@@ -7,6 +7,7 @@ commands (true/false), stub receipt JSON, and fixture merged dirs.
 from datetime import date
 from decimal import Decimal
 import json
+import shlex
 import sys
 from pathlib import Path
 
@@ -420,16 +421,16 @@ def test_plan_passes_the_paid_fallback_to_the_promo_gate(tmp_path):
     assert "--paid-fallback-usd 0" in promo["cmd"]
 
 
-def test_plan_forwards_the_paid_fallback_exactly_as_parsed(tmp_path):
-    """gen6 shares promote_flagship's parser, so an amount that float() would
-    round to $0 reaches the gate with every digit intact and is refused there."""
-    underflow = "0." + "0" * 323 + "1"
-    promoting = dict(upload=True, gguf=True, mlx=True, promote_flagship=True)
-    a = _args(tmp_path, **promoting, paid_fallback_usd=gp.usd_arg(underflow))
-    promo = next(s for s in gp.build_plan(a) if s["name"] == "promote_flagship")
-    forwarded = promo["cmd"].split("--paid-fallback-usd ", 1)[1].split(" ", 1)[0]
-    assert forwarded == underflow
-    assert pf.check_fireworks_promo(date(2027, 1, 8), pf.usd_arg(forwarded))[0] is False
+@pytest.mark.parametrize("cost, expected", [("0.0", 0), ("0." + "0" * 323 + "1", 2)])
+def test_plan_forwards_the_paid_fallback_exactly_as_parsed(tmp_path, capsys, cost, expected):
+    """Run the planned promotion offline to check both CLI parsers and the gate."""
+    d = _full_stub_args(tmp_path, upload=True, gguf=True, dryrun=True, paid_fallback_usd=cost)
+    assert gp.main(_argv(d)) == 0
+    plan = capsys.readouterr().out.splitlines()
+    promo = next(line for line in plan if "promote_flagship.py" in line)
+    args = shlex.split(promo.split("promote_flagship.py ", 1)[1])
+    assert args[args.index("--paid-fallback-usd") + 1] == cost
+    assert pf.main(["--dryrun", *args], today=date(2027, 1, 8)) == expected
 
 
 def test_main_plans_flagship_promotion_by_default(tmp_path, capsys):

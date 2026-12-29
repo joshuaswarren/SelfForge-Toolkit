@@ -145,13 +145,6 @@ def usd_arg(raw: str) -> Decimal:
     return Decimal(raw)
 
 
-def _is_exact_zero(value: object) -> bool:
-    """A Decimal or int zero. A float has already lost the digits that prove it."""
-    if isinstance(value, bool) or not isinstance(value, (Decimal, int)):
-        return False
-    return value == 0
-
-
 def usd_text(value: object) -> str:
     """The amount as plain decimal text, every digit kept.
 
@@ -180,7 +173,7 @@ def check_fireworks_promo(
     if paid_fallback_usd is None:
         return False, (f"{ended}: {fireworks_free.PAID_FALLBACK_REQUIREMENT} "
                        "-- declare it with --paid-fallback-usd 0")
-    if not _is_exact_zero(paid_fallback_usd):
+    if not fireworks_free.is_zero_paid_fallback(paid_fallback_usd):
         return False, (f"{ended}: paid fallback is {usd_text(paid_fallback_usd)} USD, "
                        f"but {fireworks_free.PAID_FALLBACK_REQUIREMENT}")
     return True, f"{ended}: paid fallback declared at $0"

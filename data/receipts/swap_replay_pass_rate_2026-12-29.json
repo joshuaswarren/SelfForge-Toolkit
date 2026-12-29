@@ -1,0 +1,42 @@
+{
+  "aggregate": {
+    "cases": 158,
+    "evals": 1,
+    "failed": 3,
+    "pass_rate": 0.9810126582278481,
+    "passed": 155,
+    "suites": 1
+  },
+  "created_at": "2026-12-25T09:00:00Z",
+  "evals": [
+    {
+      "cases": 158,
+      "eval": "preexec-reference",
+      "failed": 3,
+      "failed_cases": [
+        "cloud-01",
+        "cloud-02",
+        "cloud-03"
+      ],
+      "frozen_at": "2026-12-25T09:00:00Z",
+      "metrics": {
+        "cases": 158,
+        "pass_rate": 0.9810126582278481
+      },
+      "model": {
+        "id": "preexec-reference-verdicts",
+        "revision": "0c62c46d443c71b11e654e1e1ca921eb9abf0a595a27b1ebca87cacfc7101da0"
+      },
+      "pass_rate": 0.9810126582278481,
+      "passed": 155,
+      "suite": "preexec",
+      "suite_version": "1.0.0"
+    }
+  ],
+  "manifest_sha256": "d17ab8b666fc433897b003ab02fccc9a630f8f182d71269b7c05f49684e2e570",
+  "schema": "selfforge/upgrade-pack-replay/v1",
+  "source_model": {
+    "id": "joshuaswarren/SelfForge-Toolkit",
+    "revision": "11fe29c7344f5305021a52a57edd3929211d9839"
+  }
+}

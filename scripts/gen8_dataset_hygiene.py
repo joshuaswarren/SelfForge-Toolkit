@@ -5,7 +5,8 @@ One gate for every Gen-8 training corpus — harvested RSI-3 kernel traces
 (5060 Ti Triton legs, Apple vulkan/metal legs), SFT/GRPO shard JSONLs, or
 message-pair corpora — before it feeds training:
 
-1. **Exact dedup** — sha256 over normalized row text; first copy wins.
+1. **Exact dedup** — quarantine tag-only replies first, then keep the
+   first copy by sha256 over normalized row text.
 2. **Near dedup** — collapse renamed Python functions in otherwise identical
    examples, then apply MinHash-LSH over word 5-gram shingles (the
    ``prepare_corpus`` implementation, imported): union-find clusters at
@@ -369,6 +370,18 @@ def contamination_hits(row, benches, n_gram=DEFAULT_NGRAM, prep=None):
     return hits
 
 
+def _think_tags_only(row: Mapping[str, Any]) -> bool:
+    """Template routing and EOS tokens can make an empty target pass token floors."""
+    messages = row.get("messages")
+    if not messages or not _is_chat(messages):
+        return False
+    last = messages[-1]
+    content = last.get("content")
+    return (last["role"] == "assistant" and isinstance(content, str)
+            and not (last.get("tool_calls") or last.get("reasoning_content") or last.get("reasoning"))
+            and re.fullmatch(r"(?:</?think>\s*)+", content.strip()) is not None)
+
+
 def run_hygiene(
     trace_paths: Sequence[Path],
     benches: Mapping[str, Mapping[str, Any]],
@@ -387,14 +400,20 @@ def run_hygiene(
     seen: set[bytes] = set()
     distinct: list[dict[str, Any]] = []
     exact_dups: list[dict[str, Any]] = []
+    tags_only: list[dict[str, Any]] = []
+    total = 0
     for p in trace_paths:
         with Path(p).open(encoding="utf-8") as stream:
             for line in stream:
                 if not line.strip():
                     continue
                 row = json.loads(line)
+                item = {"index": total, "row": row}
+                total += 1
+                if _think_tags_only(row):
+                    tags_only.append({**item, "reason": "think-tags-only"})
+                    continue
                 key = hashlib.sha256(row_text(row).encode()).digest()
-                item = {"index": len(distinct) + len(exact_dups), "row": row}
                 (exact_dups if key in seen else distinct).append(item)
                 seen.add(key)
 
@@ -447,7 +466,7 @@ def run_hygiene(
            for d in ast_dups]
         + [{"index": d["index"], "row": d["row"], "reason": "near-duplicate"}
            for d in near_dups]
-        + contaminated)
+        + tags_only + contaminated)
 
     bench_meta = {
         name: {"docs": b["docs"], "gram_count": len(b["grams"]),
@@ -461,7 +480,8 @@ def run_hygiene(
         "traces": [str(p) for p in trace_paths],
         "n_gram": n_gram, "jaccard": jaccard,
         "counts": {
-            "input": len(distinct) + len(exact_dups),
+            "input": total,
+            "think_tags_only": len(tags_only),
             "exact_duplicates": len(exact_dups),
             "ast_duplicates": len(ast_dups),
             "near_duplicates": len(near_dups),
@@ -557,7 +577,7 @@ def main(argv: list[str] | None = None) -> int:
     write_outputs(report, args.out_dir)
     print(f"{c['clean']}/{c['input']} clean "
           f"({c['exact_duplicates']} exact dup, {c['ast_duplicates']} AST dup, {c['near_duplicates']} near dup, "
-          f"{c['contaminated']} contaminated) -> {args.out_dir}")
+          f"{c['think_tags_only']} tag-only, {c['contaminated']} contaminated) -> {args.out_dir}")
     return 0 if c["contaminated"] == 0 else 1
 
 

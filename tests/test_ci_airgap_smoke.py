@@ -144,13 +144,20 @@ def test_receipt_lists_zero_egress_with_the_offline_flag_set(tmp_path):
 
 
 @requires_strace
-def test_receipt_names_a_swallowed_external_call_and_the_run_fails(tmp_path):
+@pytest.mark.parametrize("proxy", [None, "http://127.0.0.1:3128"], ids=["ambient", "configured-proxy"])
+def test_receipt_names_a_swallowed_external_call_and_the_run_fails(tmp_path, monkeypatch, proxy):
+    if proxy:
+        for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+            monkeypatch.setenv(name, proxy)
+        for name in ("NO_PROXY", "no_proxy"):
+            monkeypatch.delenv(name, raising=False)
     # 192.0.2.1 is reserved for documentation, and the gate blocks the call anyway.
     receipt, log = tmp_path / "receipt.json", tmp_path / "blocked.jsonl"
     result = run_smoke("""
         import urllib.request
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
-            urllib.request.urlopen('http://192.0.2.1:8080/ping', timeout=5)
+            opener.open('http://192.0.2.1:8080/ping', timeout=5)
         except OSError:
             pass
     """, "--log", log, "--receipt", receipt)
@@ -169,6 +176,20 @@ def test_receipt_of_a_failing_command_is_not_a_pass(tmp_path):
     assert run_smoke("raise SystemExit(44)", "--receipt", receipt).returncode == 44
     report = json.loads(receipt.read_text())
     assert (report["verdict"], report["egress_calls"], report["command_exit_code"]) == ("FAIL", 0, 44)
+
+
+def test_missing_command_removes_stale_pass_receipt(tmp_path):
+    receipt = tmp_path / "receipt.json"
+    receipt.write_text('{"verdict": "PASS", "egress_calls": 0}')
+    result = subprocess.run(
+        [sys.executable, str(GATE), "--receipt", str(receipt)],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert result.returncode == 2
+    assert "usage:" in result.stderr
+    assert not receipt.exists()
 
 
 def test_missing_counter_fails_closed(monkeypatch, tmp_path):

@@ -81,12 +81,12 @@ def main(command: list[str]) -> int:
     while command[:1] in (["--log"], ["--receipt"]) and len(command) > 1:
         outputs[command[0]], command = Path(command[1]), command[2:]
     log, receipt = outputs.get("--log"), outputs.get("--receipt")
+    if receipt:  # invalid or interrupted runs must not leave an earlier PASS behind
+        receipt.unlink(missing_ok=True)
     if not command:
         print("usage: ci_airgap_smoke.py [--log FILE] [--receipt FILE] COMMAND [ARG ...]",
               file=sys.stderr)
         return 2
-    if receipt:  # a run that is killed must not leave an earlier run's PASS behind
-        receipt.unlink(missing_ok=True)
 
     def uncounted(error: str, exit_code: int | None = None) -> int:
         print(f"[airgap] FAIL: {error}", file=sys.stderr)

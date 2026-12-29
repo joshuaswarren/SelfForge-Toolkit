@@ -214,11 +214,12 @@ def test_contamination_in_hidden_metadata_does_not_block_a_clean_copy(tmp_path, 
 
 def test_valid_json_arguments_and_key_order(tmp_path, capsys):
     messages = json.loads(json.dumps(AGENT["messages"]))
-    messages[2]["tool_calls"][0]["function"]["arguments"] = '{"spare":true}'
+    messages[2]["tool_calls"][0]["function"]["arguments"] = r'{"sp\u0061re":true}'
     reference = dict(AGENT, messages=messages)
     trial = [dict(reversed(m.items())) for m in messages]
     report = run(tmp_path, capsys, [reference], [attempt(reference, messages=trial)])
     assert report["kept"]["agentic"] == 1
+    assert json.loads((tmp_path / "corpus/train.jsonl").read_text())["messages"] == messages
 
 
 @pytest.mark.parametrize("missing", ["--oracle", "--traces", "--out"])

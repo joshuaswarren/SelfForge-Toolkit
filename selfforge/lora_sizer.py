@@ -6,12 +6,14 @@ import math
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, TypeVar
 
 LN2 = math.log(2)
 IGNORE_INDEX = -100
 DEFAULT_TARGET = 0.95
+DEFAULT_WEIGHT_BITS = 16
 
 
 @dataclass(frozen=True)
@@ -421,16 +423,35 @@ class RankRecommendation:
     warnings: tuple[str, ...]
 
 
+def _validate_target(dataset_bits: float, target: float, overcapacity_ratio: float) -> None:
+    _number(dataset_bits, "dataset bits")
+    if not 0 < _number(target, "target fraction") <= 1:
+        raise ValueError("target fraction must be in (0, 1]")
+    _number(overcapacity_ratio, "overcapacity ratio", minimum=1)
+
+
+def _assess_rank(
+    rank: int, capacity: float | Fraction, recommended: int | None, target_bits: float | Fraction,
+    dataset_bits: float | Fraction, overcapacity_ratio: float | Fraction,
+) -> tuple[str, tuple[str, ...]]:
+    if capacity < target_bits:
+        return "under_capacity", (f"Under-capacity: rank {rank} falls short of the target by "
+                                  f"{float(target_bits - capacity):.6g} bits.",)
+    if capacity > 0 and (dataset_bits == 0 or capacity / dataset_bits >= overcapacity_ratio):
+        return "over_capacity", (f"Rank {rank} has excess capacity relative to the entire dataset; "
+                                 "it may be over-parameterized. Check held-out loss for overfitting.",)
+    if recommended is not None and rank > recommended:
+        return "meets_target", (f"Rank {rank} is larger than necessary for the target; "
+                                f"try rank {recommended} and compare held-out loss.",)
+    return "meets_target", ()
+
+
 def recommend_rank(
     dataset_bits: float, curve: Iterable[CapacityPoint], *, target: float = DEFAULT_TARGET,
     check_rank: int | None = None, overcapacity_ratio: float = 2.0,
 ) -> RankRecommendation:
     """Find the smallest supported rank meeting the target, and assess a rank."""
-    dataset_bits = _number(dataset_bits, "dataset bits")
-    target = _number(target, "target fraction")
-    if not 0 < target <= 1:
-        raise ValueError("target fraction must be in (0, 1]")
-    overcapacity_ratio = _number(overcapacity_ratio, "overcapacity ratio", minimum=1)
+    _validate_target(dataset_bits, target, overcapacity_ratio)
     points = {}
     for point in curve:
         rank = _integer(point.rank, "rank", minimum=0)
@@ -458,21 +479,115 @@ def recommend_rank(
         assessed = points[check_rank]
     else:
         assessed = chosen or max(ranked, key=lambda point: point.capacity_bits)
-    if assessed.capacity_bits < target_bits:
-        status = "under_capacity"
-        warnings.append(f"Under-capacity: rank {assessed.rank} falls short of the target by "
-                        f"{target_bits - assessed.capacity_bits:.6g} bits.")
-    elif assessed.capacity_bits > 0 and (dataset_bits == 0 or assessed.capacity_bits / dataset_bits >= overcapacity_ratio):
-        status = "over_capacity"
-        warnings.append(f"Rank {assessed.rank} has excess capacity relative to the entire dataset; "
-                        "it may be over-parameterized. Check held-out loss for overfitting.")
-    else:
-        status = "meets_target"
-        if chosen and assessed.rank > chosen.rank:
-            warnings.append(f"Rank {assessed.rank} is larger than necessary for the target; "
-                            f"try rank {chosen.rank} and compare held-out loss.")
+    recommended = chosen.rank if chosen else None
+    status, assessment = _assess_rank(assessed.rank, assessed.capacity_bits, recommended, target_bits,
+                                      dataset_bits, overcapacity_ratio)
+    warnings.extend(assessment)
     for point in ranked:
         if point.fit:
             warnings.extend(f"Rank {point.rank}: {warning}" for warning in point.fit.warnings)
-    return RankRecommendation(chosen.rank if chosen else None, target_bits, assessed.rank,
-                              assessed.capacity_bits, status, tuple(warnings))
+    return RankRecommendation(recommended, target_bits, assessed.rank, assessed.capacity_bits, status, tuple(warnings))
+
+
+@dataclass(frozen=True)
+class TargetModule:
+    """A group of identical, independently adapted linear maps."""
+
+    name: str
+    rows: int
+    columns: int
+    count: int = 1
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not self.name or any(c.isspace() for c in self.name):
+            raise ValueError("target module name must be nonempty and contain no whitespace")
+        _integer(self.rows, "rows")
+        _integer(self.columns, "columns")
+        _integer(self.count, "count")
+
+    @property
+    def parameters_per_rank(self) -> int:
+        return self.count * (self.rows + self.columns)
+
+
+@dataclass(frozen=True)
+class LayoutBudget:
+    target_modules: tuple[TargetModule, ...]
+    rank: int
+    trainable_parameters: int
+    parameter_bits: int
+    capacity_bits: float
+
+
+@dataclass(frozen=True)
+class LayoutPlan:
+    target_bits: float
+    minimum_parameters: int
+    minimum_parameter_bits: int
+    recommended_layout: LayoutBudget | None
+    assessed_layout: LayoutBudget
+    status: str
+    warnings: tuple[str, ...]
+
+
+def recommend_layout(
+    dataset_bits: float, layouts: Iterable[Iterable[TargetModule]], *, capacity_bits_per_param: float,
+    weight_bits: int = DEFAULT_WEIGHT_BITS, target: float = DEFAULT_TARGET, max_rank: int | None = None,
+    check_rank: int | None = None, overcapacity_ratio: float = 2.0,
+) -> LayoutPlan:
+    """Minimize A+B payload over alternative scopes under an explicit linear capacity assumption.
+
+    Each scope uses a uniform rank. Prefer lower rank on equal cost, then input
+    order. If none fits, assess the highest available capacity instead.
+    """
+    _validate_target(dataset_bits, target, overcapacity_ratio)
+    _integer(weight_bits, "weight_bits")
+    if max_rank is not None:
+        _integer(max_rank, "max_rank")
+    if not _number(capacity_bits_per_param, "capacity_bits_per_param"):
+        raise ValueError("capacity_bits_per_param must be positive")
+
+    # Decimal inputs at a rank boundary must not round up to an extra rank.
+    code_length = Fraction(str(dataset_bits))
+    target_bits = code_length * Fraction(str(target))
+    rate = Fraction(str(capacity_bits_per_param))
+    minimum = math.ceil(target_bits / rate)
+
+    def budget(modules: tuple[TargetModule, ...], rank: int, per_rank: int) -> LayoutBudget:
+        params = rank * per_rank
+        return LayoutBudget(modules, rank, params, params * weight_bits, float(params * rate))
+
+    def candidates() -> Iterator[LayoutBudget]:
+        for layout in layouts:
+            modules = tuple(layout)
+            if not modules:
+                raise ValueError("a layout must contain at least one target module")
+            if len({m.name for m in modules}) != len(modules):
+                raise ValueError("duplicate target module name within a layout")
+            limit = min(min(m.rows, m.columns) for m in modules)
+            if max_rank is not None:
+                limit = min(limit, max_rank)
+            per_rank = sum(m.parameters_per_rank for m in modules)
+            rank = min(limit, (minimum + per_rank - 1) // per_rank)
+            yield budget(modules, rank, per_rank)
+
+    def priority(candidate: LayoutBudget) -> tuple[bool, int, int]:
+        params = candidate.trainable_parameters
+        short = params < minimum
+        return short, -params if short else params, candidate.rank
+
+    best = min(candidates(), key=priority, default=None)
+    if best is None:
+        raise ValueError("provide at least one layout")
+    chosen = best if best.trainable_parameters >= minimum else None
+    assessed = best
+    if check_rank is not None:
+        _integer(check_rank, "check_rank", minimum=0)
+        if ((max_rank is not None and check_rank > max_rank)
+                or any(check_rank > min(m.rows, m.columns) for m in best.target_modules)):
+            raise ValueError("check_rank exceeds the rank limit of the selected layout")
+        assessed = budget(best.target_modules, check_rank, sum(m.parameters_per_rank for m in best.target_modules))
+    status, warnings = _assess_rank(assessed.rank, assessed.trainable_parameters * rate,
+                                    chosen.rank if chosen else None, target_bits, code_length,
+                                    Fraction(str(overcapacity_ratio)))
+    return LayoutPlan(float(target_bits), minimum, minimum * weight_bits, chosen, assessed, status, warnings)

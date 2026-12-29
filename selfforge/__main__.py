@@ -18,6 +18,16 @@ def _matrix(value: str) -> tuple[int, int, int]:
     return int(rows), int(columns), int(count or 1)
 
 
+def _layout(value: str) -> tuple[lora_sizer.TargetModule, ...]:
+    modules = []
+    for spec in value.split(","):
+        name, sep, shape = spec.partition("=")
+        if not name or not sep:
+            raise argparse.ArgumentTypeError("expected NAME=ROWSxCOLS[:COUNT] per target module")
+        modules.append(lora_sizer.TargetModule(name, *_matrix(shape)))
+    return tuple(modules)
+
+
 def _size_lora(args: argparse.Namespace) -> dict:
     if args.offline is not None and any(value is not None for value in (
         args.model, args.revision, args.device, args.max_length,
@@ -26,10 +36,20 @@ def _size_lora(args: argparse.Namespace) -> dict:
     if args.dataset is not None and (not args.model or args.loss_unit is not None):
         raise ValueError("--dataset requires --model and does not accept --loss-unit")
 
-    calibration = lora_sizer.read_calibration_jsonl(args.calibration) if args.calibration else None
-    matrices = (shape for m, n, count in args.matrix for shape in repeat((m, n), count))
-    curve = lora_sizer.capacity_curve(matrices, max_rank=args.max_rank, calibration=calibration,
-                                      samples=args.mc_samples, seed=args.seed)
+    if args.weight_bits < 1:
+        raise ValueError("weight_bits must be positive")
+    if args.layout:
+        if args.capacity_bits_per_param is None:
+            raise ValueError("--layout requires --capacity-bits-per-param")
+        if args.calibration or args.mc_samples or args.seed:
+            raise ValueError("--calibration, --mc-samples and --seed require --matrix")
+    else:
+        if args.capacity_bits_per_param is not None:
+            raise ValueError("--capacity-bits-per-param requires --layout")
+        calibration = lora_sizer.read_calibration_jsonl(args.calibration) if args.calibration else None
+        matrices = (shape for m, n, count in args.matrix for shape in repeat((m, n), count))
+        curve = lora_sizer.capacity_curve(matrices, max_rank=args.max_rank, calibration=calibration,
+                                          samples=args.mc_samples, seed=args.seed)
     if args.offline is not None:
         info = lora_sizer.score_offline_jsonl(args.offline, unit=args.loss_unit or "nats")
     else:
@@ -49,14 +69,36 @@ def _size_lora(args: argparse.Namespace) -> dict:
             ),
         )
 
+    report = {
+        "dataset": {**asdict(info), "bits_per_token": info.bits_per_token},
+        "target_fraction": args.target,
+        "weight_bits": args.weight_bits,
+    }
+    if args.layout:
+        plan = lora_sizer.recommend_layout(
+            info.bits, args.layout, capacity_bits_per_param=args.capacity_bits_per_param, weight_bits=args.weight_bits,
+            max_rank=args.max_rank, target=args.target, check_rank=args.check_rank,
+            overcapacity_ratio=args.overcapacity_ratio,
+        )
+        return {
+            **report, **asdict(plan),
+            "capacity_method": "linear_estimate",
+            "capacity_bits_per_param": args.capacity_bits_per_param,
+            "recommended_rank": plan.recommended_layout.rank if plan.recommended_layout else None,
+            "assessed_rank": plan.assessed_layout.rank,
+            "assessed_capacity_bits": plan.assessed_layout.capacity_bits,
+        }
+
+    per_rank = sum((m + n) * count for m, n, count in args.matrix)
     result = lora_sizer.recommend_rank(info.bits, curve, target=args.target, check_rank=args.check_rank,
                                        overcapacity_ratio=args.overcapacity_ratio)
     return {
-        "dataset": {**asdict(info), "bits_per_token": info.bits_per_token},
-        "target_fraction": args.target,
+        **report,
         "capacity_method": ("joint_empirical" if calibration is not None else
                             "fisher_wilks_monte_carlo" if args.mc_samples else "fisher_wilks_marchenko_pastur"),
-        "capacity_curve": [{**asdict(point), "joint_to_additive_ratio": point.joint_to_additive_ratio}
+        "capacity_curve": [{**asdict(point), "joint_to_additive_ratio": point.joint_to_additive_ratio,
+                            "trainable_parameters": point.rank * per_rank,
+                            "parameter_bits": point.rank * per_rank * args.weight_bits}
                            for point in curve],
         **asdict(result),
     }
@@ -74,10 +116,17 @@ def main(argv: list[str] | None = None) -> int:
     size.add_argument("--revision", help="Hugging Face revision for model and tokenizer")
     size.add_argument("--device", help="single torch device for live scoring (default: cpu)")
     size.add_argument("--max-length", type=int, help="reject live rows above this token count; never truncate")
-    size.add_argument("--matrix", type=_matrix, action="append", required=True, metavar="ROWSxCOLS[:COUNT]",
-                      help="target weight shape; repeat for multiple shapes, or use :COUNT")
-    size.add_argument("--calibration", help="joint training observations JSONL (required for multiple matrices)")
-    size.add_argument("--max-rank", type=int, help="maximum allowed rank (default: smallest matrix dimension)")
+    scope = size.add_mutually_exclusive_group(required=True)
+    scope.add_argument("--matrix", type=_matrix, action="append", metavar="ROWSxCOLS[:COUNT]",
+                       help="target weight shape; repeat for multiple shapes, or use :COUNT")
+    scope.add_argument("--layout", type=_layout, action="append", metavar="NAME=ROWSxCOLS[:COUNT],...",
+                       help="comma-separated targets; repeat to compare alternative uniform-rank layouts")
+    size.add_argument("--capacity-bits-per-param", type=float,
+                      help="assumed effective information bits per trained parameter (required for --layout)")
+    size.add_argument("--weight-bits", type=int, default=lora_sizer.DEFAULT_WEIGHT_BITS,
+                      help="storage bits per adapter weight, not learning capacity (default: 16)")
+    size.add_argument("--calibration", help="joint training observations JSONL (required for multiple --matrix targets)")
+    size.add_argument("--max-rank", type=int, help="maximum rank (layouts also respect each target dimension)")
     size.add_argument("--mc-samples", type=int, default=0,
                       help="Gaussian SVD samples for theory (default: 0, use Marchenko–Pastur)")
     size.add_argument("--seed", type=int, default=0, help="seed for Gaussian SVD sampling (default: 0)")

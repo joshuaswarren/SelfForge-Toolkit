@@ -95,6 +95,10 @@ a flipped frozen verdict in the same pack misses at 0.9937 and names the case, e
 predates the tokenization handler; `data/receipts/swap_replay_llama3_2026-12-28.json` is the output
 of the command below with it, on the real Llama-3-8B tokenizer.
 
+Parity is not the pass rate. `data/receipts/swap_replay_pass_rate_2026-12-29.json`, written by the
+last command below, records the frozen pass rate of the same pack: 155/158 (98.10%), with the three
+deliberate failures named.
+
 ```bash
 python3 scripts/build_swap_replay_pack.py            # refuses when data/swap-replay exists
 python3 -m selfforge.upgrade_pack export \
@@ -105,4 +109,6 @@ python3 -m selfforge.swap_replay packs/g07.tar \
     --tokenizer meta-llama/Meta-Llama-3-8B=tokenizer.json \
     --probes data/swap-replay/recall-probes.jsonl --created-at 2026-12-28T00:00:00Z \
     --run-graders
+python3 scripts/replay_upgrade_pack.py packs/g07.tar \
+    --out data/receipts/swap_replay_pass_rate_2026-12-29.json
 ```

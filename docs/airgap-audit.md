@@ -19,11 +19,15 @@ It needs Linux and `strace`. For the command and everything it starts, it
 - sets `SELFFORGE_AIRGAPPED=1`, so generated HTML leaves out CDN assets
 - exits non-zero if anything tried to reach the network
 
-There is no other air-gapped mode. Two limits follow from how it works:
+There is no other air-gapped mode. Some limits follow from how it works:
 
 - **Local sockets are blocked too.** Single-process work runs normally. A model
   server on `127.0.0.1`, distributed training, and worker processes that share
   data over sockets do not.
+- **Only outgoing connections are stopped.** A command that listens can still
+  answer a connection that arrives from outside.
+- **Two unusual attempts are blocked but not counted:** a connect from a child
+  started with `CLONE_UNTRACED`, and an internet address sent to a Unix socket.
 - **`HF_HUB_OFFLINE=1` on its own is not an air gap.** See
   [Sites that ignore it](#sites-that-ignore-hf_hub_offline).
 
@@ -151,6 +155,9 @@ What to know before relying on it:
   Zig program was run.
 - **A client is one site, where it is made.** The requests it sends later are
   not listed, so the counts are ways out, not numbers of requests.
+- **The list includes some lines that never connect**, such as a table that
+  names `ssh`, an error message that quotes a command, or a `urllib` helper that
+  only converts a path. Counting too many is the safer mistake.
 - **The list can miss a site.** Python clients come from a table of known
   libraries, and JavaScript, Go, Zig, C, QML, Swift and Kotlin are matched by
   pattern. A command whose name is held in a variable is not listed. A site the

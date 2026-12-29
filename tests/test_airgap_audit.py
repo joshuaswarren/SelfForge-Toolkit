@@ -115,7 +115,7 @@ def test_comparison_report_has_no_remote_assets_in_airgapped_mode(tmp_path):
         result = run(code, 0, tmp_path, airgap=airgap)
         assert result.returncode == 0, result.stderr[-800:]
         pages[airgap] = (tmp_path / "report.html").read_text(encoding="utf-8")
-    assert "https://cdn.tailwindcss.com" in pages[False]
+    assert airgap_audit.REMOTE_ASSET.search(pages[False])
     assert airgap_audit.REMOTE_ASSET.search(pages[True]) is None
     assert "</style>" in pages[True] and "<p>the results</p>" in pages[True]
 

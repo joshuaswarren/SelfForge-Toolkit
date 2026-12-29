@@ -100,6 +100,10 @@ listener on the same machine. The normal run has to connect, or the probe proves
 nothing. The gated run must not. A mechanism the scan finds without a probe
 fails the suite.
 
+A probe is skipped when its package is missing. CI has no `datasets`, so
+`load_dataset` is only tested where that is installed. It passed locally with
+`datasets` 5.2.0.
+
 The proof is per mechanism, not per site: the gate acts on the syscall, so it
 does not matter which line made the call.
 

@@ -6,7 +6,6 @@ twice against a listener on this machine: once normally, where it must connect
 the listener must see no connection.
 """
 
-import importlib.util
 import json
 import os
 import re
@@ -39,7 +38,10 @@ PROBES = [
     ("http.client", None, "py:from selfforge import fireworks_free as m;"
                           "m._HOST = '127.0.0.1:{port}'; m._read_resource('x', 'k')"),
     ("socket", None, "py:import socket; socket.create_connection(('127.0.0.1', {port}))"),
-    ("httpx", "httpx", "py:import httpx; httpx.get('http://127.0.0.1:{port}/')"),
+    # transformers installs httpx2, the drop-in the vendored benches fall back to.
+    ("httpx", "httpx|httpx2", "py:import importlib.util as u;"
+                              "m = __import__('httpx' if u.find_spec('httpx') else 'httpx2');"
+                              "m.get('http://127.0.0.1:{port}/')"),
     ("hf-hub", "huggingface_hub", "py:import pathlib, fineenvs;"
                                   "fineenvs.fetch('selfforge/none', 'main', pathlib.Path('out'), ['*'])"),
     ("hf-from_pretrained", "transformers", "py:from transformers import AutoConfig;"
@@ -82,6 +84,12 @@ def listener():
         threading.Thread(target=serve, daemon=True).start()
         yield server.getsockname()[1], hits
         server.shutdown(socket.SHUT_RDWR)
+
+
+def importable(names):
+    """Whether a fresh interpreter has one of `names`; other tests alias modules in this one."""
+    code = f"import importlib.util as u; raise SystemExit(not any(map(u.find_spec, {names.split('|')!r})))"
+    return subprocess.run([sys.executable, "-c", code]).returncode == 0
 
 
 def connections(port, hits):
@@ -130,7 +138,7 @@ def test_every_mechanism_found_has_a_probe():
                          ids=[f"{m}-{n}" if m == "spawn" else m for m, n, _ in PROBES])
 def test_mechanism_connects_normally_but_not_in_airgapped_mode(
         mechanism, needs, command, listener, tmp_path):
-    if needs and not (shutil.which(needs) if mechanism == "spawn" else importlib.util.find_spec(needs)):
+    if needs and not (shutil.which(needs) if mechanism == "spawn" else importable(needs)):
         pytest.skip(f"{needs} is not installed")
     port, hits = listener
 

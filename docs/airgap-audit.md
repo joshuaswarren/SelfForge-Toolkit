@@ -177,7 +177,7 @@ uploads a JSON receipt, `airgap-audit-selfforge`, whether it passes or fails.
 for any command:
 
 - `offline_flags`: the offline settings the command ran with
-- `egress_calls`: how many outbound calls were attempted, all of them blocked. It
+- `outbound_cloud_calls`: how many outbound calls were attempted, all of them blocked. It
   is `null`, and the run fails, if they could not be counted
 - `calls`: the syscall, address, port and trace line of each
 - `verdict`: `PASS` only if there were no calls and the command succeeded

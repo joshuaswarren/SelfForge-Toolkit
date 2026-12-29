@@ -1,0 +1,71 @@
+name: airgap-egress-log
+
+# Goal G16: list every outbound call site in SelfForge, Remnic, Coreglass and
+# NeuralSplice, and prove each kind is blocked in air-gapped mode. Fails if a
+# project gains a way out that no probe covers. Apart from ci.yml, because a
+# change in another project must not fail an unrelated pull request here.
+# Darkhorse is private: its own CI runs the same tool and keeps its list there.
+on:
+  pull_request:
+    paths:
+      - tools/airgap_audit.py
+      - tools/airgap_log.py
+      - tools/ci_airgap_smoke.py
+      - .github/workflows/airgap-egress-log.yml
+  schedule:
+    - cron: "17 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: airgap-egress-log-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  egress-log:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: joshuaswarren/remnic
+          path: projects/remnic
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: joshuaswarren/coreglass
+          path: projects/coreglass
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: joshuaswarren/neuralsplice
+          path: projects/neuralsplice
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: install the clients the probes run
+        run: |
+          pip install httpx aiohttp huggingface_hub transformers datasets
+          command -v strace >/dev/null || { sudo apt-get update && sudo apt-get install -y --no-install-recommends strace; }
+      - name: write the egress log
+        run: |
+          python tools/airgap_log.py --out airgap-egress.jsonl \
+            --repo selfforge=. \
+            --repo remnic=projects/remnic \
+            --repo coreglass=projects/coreglass \
+            --repo neuralsplice=projects/neuralsplice
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: airgap-egress-log
+          path: airgap-egress.jsonl
+          if-no-files-found: error

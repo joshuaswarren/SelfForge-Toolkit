@@ -165,7 +165,7 @@ jobs:
           python tools/ci_airgap_smoke.py bash tests/test_gen5_train.sh
           python tools/ci_airgap_smoke.py python -m pytest -q \
             tests/test_sf_self_rewrite.py::test_hf_reads_and_samples_real_tiny_qwen_without_downloading
-          python -m pytest -q tests/test_ci_airgap_smoke.py
+          python -m pytest -q tests/test_ci_airgap_smoke.py tests/test_airgap_audit.py
 
       - name: impact-scoped pytest via squeal (pull_request)
         if: github.event_name == 'pull_request'

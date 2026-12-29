@@ -62,7 +62,9 @@ jobs:
 
   # The Lean 4 kernel-proof benchmark Coreglass runs, from a pinned Coreglass
   # commit and with the same pinned Lean archive as its lean-proof-bench.yml.
-  # When bumping the ref, update REQUIRED in scripts/lean_kernel_proof_gate.py.
+  # When bumping the ref, update REQUIRED and COREGLASS_REF in
+  # scripts/lean_kernel_proof_gate.py, then regenerate and commit
+  # data/receipts/lean_kernel_proofs_receipt.json with --write.
   lean4-kernel-proofs:
     runs-on: ubuntu-latest
     timeout-minutes: 12
@@ -98,6 +100,16 @@ jobs:
         run: |
           set -o pipefail
           python3 scripts/lean_kernel_proof_gate.py coreglass/out/lean-proof-evidence.json | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # The committed receipt must recompute from this run: a missing receipt,
+      # one pinned to an older ref or stale suite bytes, or one recording a
+      # failed/missing required theorem fails the job here — same pattern as
+      # the kernel spec proof verification step below.
+      - name: committed Lean 4 receipt must be current and regression-free
+        run: |
+          python3 scripts/lean_kernel_proof_gate.py --write coreglass/out/lean-proof-evidence.json --out /tmp/lean-kernel-proofs-receipt.json
+          python3 scripts/lean_kernel_proof_gate.py --check /tmp/lean-kernel-proofs-receipt.json
+          python3 scripts/lean_kernel_proof_gate.py --check data/receipts/lean_kernel_proofs_receipt.json --suite coreglass/proofs/lean
 
   python:
     runs-on: ubuntu-latest

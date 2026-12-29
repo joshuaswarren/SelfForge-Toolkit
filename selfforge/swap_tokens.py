@@ -78,6 +78,10 @@ class SwapTokens:
         self.texts = self.tokens = 0
         self.mismatches: list[dict[str, str]] = []
 
+    def encode(self, text: str) -> list[int]:
+        """The model's ids for `text`: what its default path gives, less the template's control token."""
+        return self._tokenizer.encode(text, add_special_tokens=False).ids
+
     def carry(self, value: Any, where: str) -> Any:
         """`value` with every string in it encoded and decoded by the model; `where` names it in a mismatch."""
         if isinstance(value, dict):
@@ -92,7 +96,7 @@ class SwapTokens:
         except UnicodeEncodeError:  # JSON can spell a lone surrogate; no tokenizer can encode one
             self.mismatches.append({"where": where, "reason": "is not valid Unicode"})
             return value
-        ids = self._tokenizer.encode(value, add_special_tokens=False).ids
+        ids = self.encode(value)
         self.tokens += len(ids)
         back = self._tokenizer.decode(ids, skip_special_tokens=False)
         if any(number >= self._layout.text_ids for number in ids):

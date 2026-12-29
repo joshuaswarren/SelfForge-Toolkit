@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -412,6 +413,30 @@ def test_control_token_text_and_spacing_survive_llama3(llama3):
     plain = Tokenizer.from_file(str(llama3))
     assert plain.decode(plain.encode("safe").ids, skip_special_tokens=False) == "<|begin_of_text|>safe"
     assert plain.encode("<|eot_id|>", add_special_tokens=False).ids == [128255]
+
+
+def carried_prompts(tokenizer: Path) -> dict[str, list[int]]:
+    """Each frozen eval prompt's ids from the handler, checked against the base model's before and after the trip."""
+    from tokenizers import Tokenizer
+    base = Tokenizer.from_file(str(tokenizer))  # the default path: what the base model itself is fed
+    handler = swap_tokens.SwapTokens(LLAMA, tokenizer)
+    cases = (ROOT / "data" / "swap-replay" / "suite" / "cases.jsonl").read_text(encoding="utf-8").splitlines()
+    carried = {}
+    for prompt in (json.loads(case)["command"] for case in cases):
+        carried[prompt] = handler.encode(prompt)
+        assert [128000, *carried[prompt]] == base.encode(prompt).ids  # the template's one <|begin_of_text|>
+        assert base.encode(handler.carry(prompt, prompt)).ids == base.encode(prompt).ids
+    assert handler.mismatches == []
+    return carried
+
+
+def test_frozen_prompts_keep_the_base_token_ids(llama3):
+    assert len(carried_prompts(llama3)["git checkout -- ."]) == len("git checkout -- .")  # a byte vocabulary
+
+
+@pytest.mark.skipif("LLAMA3_TOKENIZER" not in os.environ, reason="LLAMA3_TOKENIZER: path of the real tokenizer.json")
+def test_frozen_prompts_keep_the_real_llama3_token_ids():
+    assert carried_prompts(Path(os.environ["LLAMA3_TOKENIZER"]))["git checkout -- ."] == [13178, 28363, 1198, 662]
 
 
 def test_text_no_tokenizer_can_encode_is_a_named_mismatch(llama3):

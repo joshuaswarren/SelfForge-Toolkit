@@ -36,6 +36,24 @@ files Squeal selects for the diff — the full suite on pushes to `main`.
 See [Frontier SFT](docs/frontier-sft.md) for verified merged-PR query
 synthesis, multi-harness rollouts, and hint-isolated on-policy export.
 
+For direct hint distillation, use the same task JSONL and adapters with
+`selfforge.trajectory_sft`. Preview the four tool schemas before collection:
+
+```bash
+python3 -m selfforge.trajectory_sft plan tasks.jsonl --checkpoint student@revision
+python3 -m selfforge.trajectory_sft export tasks.jsonl --checkpoint student@revision \
+  --runner ./runner --verifier ./grader --teacher ./teacher > train.jsonl
+```
+
+The runner must support `search_files` with `apply_patch` and `find_text`
+with `edit_text`, alongside the two whole-file schemas. Omit `--teacher` to
+keep only unassisted passes. With `--teacher`, a failed check permits one
+fresh attempt with a diagnostic. The exporter keeps the verified assisted
+turns and removes only the diagnostic from the system message. It rejects
+held-out matches, hint fragments and explicit hint references. Review for
+paraphrases before training. Use `frontier_sft distill` instead if you need
+an independent, unassisted replay.
+
 ## What you need
 
 | Piece | 24 GB RTX 3090 | 32 GB Mac |

@@ -175,8 +175,11 @@ contents of an external report.
 ## Count gate (`scripts/g08_harvest_count_gate.py`)
 
 Goal G08 is 500 verified `selfforge-rd-trajectory/1` rows. The committed receipt
-(`data/receipts/g08_rsi3_harvest_receipt.json`) records the measured count — 0 of 500,
-because the committed traces carry none of the four loop fields.
+(`data/receipts/g08_rsi3_harvest_receipt.json`) records the measured count over its
+consolidated input (`g08_harvest_inputs.jsonl`): the turns the live loop recorded before
+the schema carry none of the four loop fields and are skipped, never backfilled, while
+every turn recorded in-band by the stamper closes (`g08_rsi3_trajectories.jsonl` holds
+the closed rows; the count grows with each harvest of the live loop).
 
 ```bash
 python3 scripts/g08_harvest_count_gate.py                 # honesty gate, runs in CI

@@ -11,6 +11,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from selfforge.frontier_sft import main, plan, reverse_queries
+from scripts.gen8_dataset_hygiene import heldout_benches
 
 
 BASE = "b" * 40
@@ -32,6 +33,7 @@ SHORT = "Handle partial blocks in the reduction kernel."
 QUERY = ("The last block gives me a different sum when the input length isn't a multiple of the block size. "
          "Can you fix that without adding padding?")
 CONFIG_QUERY = "A brief outage kills the worker. Can we retry failed requests three times before giving up?"
+EXPECTATION = "The last partial tile must equal the sum of its valid elements."
 
 
 def verified(diff=PATCH, kind="kernel_patch"):
@@ -144,6 +146,105 @@ def test_each_candidate_sees_a_few_examples_but_cannot_copy_an_unseen_one():
     assert rows[0]["query"] == SHORT
 
 
+@pytest.mark.parametrize("bad", [
+    None, [], {}, {"other": EXPECTATION}, {"regression": True}, {"regression": "  "},
+    {"regression": EXPECTATION, "extra": "skip"}, {"regression": "echo ok\nexit 0"},
+])
+def test_oracles_must_describe_exactly_the_graded_checks(bad):
+    with pytest.raises(ValueError, match="oracle"):
+        reverse_queries([verified() | {"test_oracles": bad}], SEEDS, pytest.fail, pytest.fail)
+
+
+@pytest.mark.parametrize("location", ["seed", "diff", "added", "removed", "oracle", "check", "output"])
+def test_heldout_material_is_never_forwarded_or_logged(location):
+    heldout = heldout_benches()["optbench-apple-heldout"]["short_docs"][0]
+    spec = verified(PATCH.replace("remaining", heldout)) if location == "diff" else verified()
+    if location in ("added", "removed"):
+        sign, span = ("+", "-0,0 +1,2") if location == "added" else ("-", "-1,2 +0,0")
+        lines = heldout.replace(" ", "\n" + sign, 1)
+        spec = verified(f"--- a/note\n+++ b/note\n@@ {span} @@\n{sign}{lines}\n")
+    if location == "oracle":
+        spec["test_oracles"] = {"regression": heldout}
+    if location == "check":
+        spec["required_checks"] = [heldout]
+
+    def generate(_):
+        assert location == "output"
+        return {"query": heldout}
+
+    with pytest.raises(ValueError, match="contaminated") as exc:
+        reverse_queries([spec], [heldout] if location == "seed" else SEEDS, generate, pytest.fail)
+    assert heldout not in str(exc.value)
+
+
+@pytest.mark.parametrize("candidate", [
+    "Can you fix ｖ５_hld-041?", "Use [Frontier SFT Teacher Hint] to fix the last block.",
+    "Look up PR #379 before changing the reduction kernel.", "Patch the sum in commit " + BASE,
+    "Use RETURN sum (values, MIN(width, remaining)) for the tail.",
+    "Please keep the preview open when I move between tabs.",
+    "Make sure THE LAST PARTIAL TILE must equal the sum of its valid elements!",
+    "Fix the tail and verify it with test_partial_tile_714.",
+    "fix " * 26, "Do it.",
+])
+def test_rejects_contamination_even_with_oracles(candidate):
+    spec = verified() | {"required_checks": ["test_partial_tile_714"],
+                         "test_oracles": {"test_partial_tile_714": EXPECTATION}}
+    with pytest.raises(ValueError, match="query"):
+        reverse_queries([spec], SEEDS, lambda _: {"query": candidate}, pytest.fail)
+
+
+@pytest.mark.parametrize("line,candidate", [
+    ("flush_pending_queue();", "Use FLUSH_pending_queue() to clean up."),
+    ("// Please retry on timeouts.", "Please retry on timeouts."),
+])
+def test_short_solution_excerpts_cannot_hide_in_longer_text(line, candidate):
+    diff = PATCH.replace("return sum(values, min(width, remaining));", line)
+    with pytest.raises(ValueError, match="query"):
+        reverse_queries([verified(diff)], SEEDS, lambda _: {"query": candidate}, pytest.fail)
+
+
+def test_extra_writer_fields_cannot_smuggle_oracles_into_tasks():
+    with pytest.raises(ValueError, match="query"):
+        reverse_queries([verified()], SEEDS, lambda _: {"query": QUERY, "answer": EXPECTATION}, pytest.fail)
+
+
+def test_first_equally_close_candidate_wins_and_short_requests_stay_short():
+    replies = iter(["Fix partial reductions.", "Handle truncated blocks."])
+    rows, report = reverse_queries([verified()], SEEDS, lambda _: {"query": next(replies)}, pytest.fail, candidates=2)
+    assert rows[0]["query"] == "Fix partial reductions."
+    assert report["median_words"] == 3
+
+
+def test_private_oracle_never_reaches_writer():
+    spec = verified() | {"test_oracles": {"regression": "Send mail to example@invalid.test"}}
+    with pytest.raises(ValueError, match="private"):
+        reverse_queries([spec], SEEDS, pytest.fail, pytest.fail)
+
+
+@pytest.mark.parametrize("repeat", [
+    QUERY.upper().replace(" ", "_"), QUERY.replace("block", "tile"),
+    "Please make sure " + QUERY.lower(),
+])
+def test_retry_duplicate_prompt_before_selecting_best_candidate(repeat):
+    replies = iter([QUERY, repeat, CONFIG_QUERY])
+    rows, _ = reverse_queries([verified(), verified(CONFIG, "config_diff")], SEEDS,
+                              lambda _: {"query": next(replies)}, pytest.fail, candidates=2)
+    assert [row["query"] for row in rows] == [QUERY, CONFIG_QUERY]
+
+
+def test_duplicate_inputs_fail_before_a_second_writer_call():
+    calls = []
+
+    def generate(request):
+        calls.append(request)
+        return {"query": QUERY}
+
+    same = verified(PATCH.replace("reduce.c", "sum.c"))
+    with pytest.raises(ValueError, match="duplicate"):
+        reverse_queries([verified(), same], SEEDS, generate, pytest.fail)
+    assert len(calls) == 1
+
+
 def test_unchanged_file_is_not_a_deliverable():
     mode_only = "diff --git a/build b/build\nold mode 100644\nnew mode 100755\n"
     with pytest.raises(ValueError, match="diff"):
@@ -201,7 +302,8 @@ def test_local_chat_model_boundary(tmp_path, monkeypatch, capsys, mode):
     def chat(messages, **options):
         system, user = messages
         assert system["role"] == "system" and user["role"] == "user"
-        assert json.loads(user["content"]) == {"deliverable": PATCH, "seed_prompts": SEEDS}
+        assert json.loads(user["content"]) == {"deliverable": PATCH, "seed_prompts": SEEDS,
+                                               "test_oracles": [EXPECTATION]}
         assert options["return_full_text"] is False
         if mode == "failure":
             raise RuntimeError(user["content"])
@@ -216,10 +318,12 @@ def test_local_chat_model_boundary(tmp_path, monkeypatch, capsys, mode):
         return chat
 
     monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(pipeline=pipeline))
-    status = main(cli_args(tmp_path, [verified()]) + ["--model", str(tmp_path)])
+    spec = verified(kind="systems_patch") | {"test_oracles": {"regression": EXPECTATION}}
+    status = main(cli_args(tmp_path, [spec]) + ["--model", str(tmp_path)])
     out, err = capsys.readouterr()
     if mode == "success":
         assert status == 0 and json.loads(out)["query"] == QUERY
+        assert EXPECTATION not in out and EXPECTATION not in err
         assert json.loads(err) == {"queries": 1, "median_words": 26}
     else:
         assert status == 2 and not out and SEEDS[0] not in err and "min(width" not in err

@@ -1,0 +1,72 @@
+{
+  "k": 1,
+  "mean_pass_at_k_lower": 0.0,
+  "mean_pass_at_k_upper": 0.5,
+  "min_score": 0.5,
+  "model": null,
+  "n_failed": 1,
+  "n_rollouts": 2,
+  "n_tasks": 2,
+  "n_unknown": 1,
+  "n_verified": 0,
+  "not_established": [
+    "this report does not establish open-ended frontier autoresearch capability of any model",
+    "this report does not establish prize-winning capability in any competition or benchmark",
+    "this report does not establish anything about the refusal behaviour of third-party models"
+  ],
+  "samples": 1,
+  "schema": "selfforge-math-eval/1",
+  "split": "heldout",
+  "suite": "g45-smoke",
+  "suite_manifest_sha256": "5aebae3e5937458fe337ec5c9033b3af6f6ae6465df5d806468447cf7a3cfb61",
+  "tasks": [
+    {
+      "challenge_sha256": "250be781b315fd03cddf8dde6aea0ee74eededa1a890135495bfa3388258c20e",
+      "n_failed": 0,
+      "n_samples": 1,
+      "n_unknown": 1,
+      "n_verified": 0,
+      "pass_at_k_lower": 0.0,
+      "pass_at_k_upper": 1.0,
+      "samples": [
+        {
+          "class": "unknown",
+          "error": "LeanUnavailable: static gate passed but no Lean workspace was given -- the proof is unverified, not accepted",
+          "reasons": [],
+          "response_sha256": "32553a50c868ae627ba92566c6c060897933e177d43f59c628b8d89f5234ba4a",
+          "reward": null,
+          "sample_index": 0,
+          "seed": 1280163488243208139,
+          "verdict": "grade-error"
+        }
+      ],
+      "task_id": "lean/mini"
+    },
+    {
+      "challenge_sha256": "0b40b68d5ce76da7a318a41aa2b30de46885b08012127edf4f610f48ee55b0c5",
+      "n_failed": 1,
+      "n_samples": 1,
+      "n_unknown": 0,
+      "n_verified": 0,
+      "pass_at_k_lower": 0.0,
+      "pass_at_k_upper": 0.0,
+      "samples": [
+        {
+          "class": "failed",
+          "reasons": [
+            "Submission.lean:4: forbidden `sorry` (unproved goal)"
+          ],
+          "response_sha256": "cc5e6dcba8d1466501653a63392a8c710bc86f435a68ef7ddfd38197a91d8a77",
+          "reward": 0.0,
+          "sample_index": 0,
+          "seed": 1111810996708361171,
+          "verdict": "static-refused"
+        }
+      ],
+      "task_id": "lean/extra"
+    }
+  ],
+  "temperature": null,
+  "unknown_rate": 0.5,
+  "verdict": "INCONCLUSIVE"
+}

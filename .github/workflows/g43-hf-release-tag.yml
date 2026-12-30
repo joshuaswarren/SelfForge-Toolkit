@@ -1,0 +1,179 @@
+name: G43 HF release tag
+
+# The release half of the G43 promotion gate. The gate job runs
+# `scripts/release_tag.py plan`: the code-enforced gate in selfforge.rsi
+# (Combined-157 score above the incumbent, coding canary >= 48/50, zero prefix
+# leaks, then the Fireworks promo check) plus the model-card lint, with no
+# Hugging Face access. It reports `promoted=true` only when every check
+# passed. The release job runs only when the gate job succeeded, its
+# `promoted` output is 'true' and this is the home repository, and it
+# publishes the card and the tag through `release_tag.py publish`, which
+# re-runs the same gate on the same receipt before any HF access.
+#
+# Manual dispatch (dry_run defaults to true: the release job rehearses the
+# publish without HF_TOKEN) or a workflow_call from the eval that produced the
+# receipt (pass `secrets: inherit`). Never a pull request: the release job
+# holds HF_TOKEN.
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "candidate model family"
+        required: true
+        type: choice
+        options: [30B-Dense, 35B, 12B-Dense]
+      tag:
+        description: "release tag to create on the HF repository"
+        required: true
+        type: string
+      incumbent_score:
+        description: "pinned generation's Combined-157 score the candidate must beat"
+        required: true
+        type: string
+      receipt:
+        description: "JSON text of the candidate receipt (model, candidate_score, coding_canary, prefix_leaks)"
+        required: true
+        type: string
+      paid_fallback_usd:
+        description: "cost of the release's paid fallback once the Fireworks promo ends; must be 0"
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: "rehearse the release job without writing to Hugging Face"
+        required: false
+        default: true
+        type: boolean
+  workflow_call:
+    inputs:
+      model:
+        description: "candidate model family"
+        required: true
+        type: string
+      tag:
+        description: "release tag to create on the HF repository"
+        required: true
+        type: string
+      incumbent_score:
+        description: "pinned generation's Combined-157 score the candidate must beat"
+        required: true
+        type: string
+      receipt:
+        description: "JSON text of the candidate receipt (model, candidate_score, coding_canary, prefix_leaks)"
+        required: true
+        type: string
+      paid_fallback_usd:
+        description: "cost of the release's paid fallback once the Fireworks promo ends; must be 0"
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: "rehearse the release job without writing to Hugging Face"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+# An upload in flight must not be cancelled half-way by a newer dispatch.
+concurrency:
+  group: g43-hf-release-tag-${{ github.ref }}
+  cancel-in-progress: false
+
+# Every input reaches bash through an environment variable; none is
+# interpolated into a script with ${{ }}.
+env:
+  RELEASE_MODEL: ${{ inputs.model }}
+  RELEASE_TAG: ${{ inputs.tag }}
+  RELEASE_INCUMBENT_SCORE: ${{ inputs.incumbent_score }}
+  RELEASE_RECEIPT_JSON: ${{ inputs.receipt }}
+  RELEASE_PAID_FALLBACK_USD: ${{ inputs.paid_fallback_usd }}
+
+jobs:
+  gate:
+    name: G43 promotion gate (offline)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      promoted: ${{ steps.gate.outputs.promoted }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Write the candidate receipt
+        run: printf '%s' "$RELEASE_RECEIPT_JSON" > "$RUNNER_TEMP/receipt.json"
+      # The release is only trusted once it has refused every broken receipt.
+      - name: The release must catch every broken receipt before it decides
+        run: python3 scripts/release_tag.py negative-control
+      - name: G43 promotion gate
+        id: gate
+        run: |
+          fallback=()
+          [ -n "$RELEASE_PAID_FALLBACK_USD" ] && fallback=(--paid-fallback-usd "$RELEASE_PAID_FALLBACK_USD")
+          rc=0
+          python3 scripts/release_tag.py plan --model "$RELEASE_MODEL" --receipt "$RUNNER_TEMP/receipt.json" \
+            --incumbent-score "$RELEASE_INCUMBENT_SCORE" --tag "$RELEASE_TAG" "${fallback[@]}" \
+            --out-dir "$RUNNER_TEMP/release" || rc=$?
+          case "$rc" in
+            0) echo "promoted=true" >> "$GITHUB_OUTPUT" ;;
+            1) echo "promoted=false" >> "$GITHUB_OUTPUT" ;;   # held: a decision, not a failure
+            *) echo "promoted=false" >> "$GITHUB_OUTPUT"; exit "$rc" ;;
+          esac
+      - name: Gate summary
+        if: always()
+        run: '[ -f "$RUNNER_TEMP/release/release-plan.json" ] && cat "$RUNNER_TEMP/release/release-plan.json" >> "$GITHUB_STEP_SUMMARY" || true'
+      - name: Keep the release plan (and the card, when promoted)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: g43-release-plan
+          path: ${{ runner.temp }}/release/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  release:
+    name: HF model-card release tag (promoted candidates only)
+    needs: gate
+    if: needs.gate.result == 'success' && needs.gate.outputs.promoted == 'true' && github.repository == 'joshuaswarren/SelfForge-Toolkit'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Write the candidate receipt
+        run: printf '%s' "$RELEASE_RECEIPT_JSON" > "$RUNNER_TEMP/receipt.json"
+      # publish re-runs the gate on these same bytes, so the tag binds to the
+      # receipt the gate job promoted and to nothing else. The rehearsal is
+      # the publish command plus --dry-run: same gate, same card, no HF access.
+      - name: Rehearse the release (dry run)
+        if: inputs.dry_run == true
+        run: |
+          fallback=()
+          [ -n "$RELEASE_PAID_FALLBACK_USD" ] && fallback=(--paid-fallback-usd "$RELEASE_PAID_FALLBACK_USD")
+          python3 scripts/release_tag.py publish --model "$RELEASE_MODEL" --receipt "$RUNNER_TEMP/receipt.json" \
+            --incumbent-score "$RELEASE_INCUMBENT_SCORE" --tag "$RELEASE_TAG" "${fallback[@]}" --dry-run \
+            | tee "$RUNNER_TEMP/release.json"
+      - name: Install huggingface_hub
+        if: inputs.dry_run != true
+        run: python3 -m pip install "huggingface_hub>=0.34"
+      - name: Publish the model card and create the tag
+        if: inputs.dry_run != true
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          fallback=()
+          [ -n "$RELEASE_PAID_FALLBACK_USD" ] && fallback=(--paid-fallback-usd "$RELEASE_PAID_FALLBACK_USD")
+          python3 scripts/release_tag.py publish --model "$RELEASE_MODEL" --receipt "$RUNNER_TEMP/receipt.json" \
+            --incumbent-score "$RELEASE_INCUMBENT_SCORE" --tag "$RELEASE_TAG" "${fallback[@]}" \
+            | tee "$RUNNER_TEMP/release.json"
+      - name: Release summary
+        if: always()
+        run: '[ -f "$RUNNER_TEMP/release.json" ] && cat "$RUNNER_TEMP/release.json" >> "$GITHUB_STEP_SUMMARY" || true'

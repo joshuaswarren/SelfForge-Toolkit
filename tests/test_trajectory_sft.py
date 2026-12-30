@@ -47,8 +47,9 @@ def guided(job):
     return frontier.HINT_MARKER in job["messages"][0]["content"]
 
 
-def test_plan_diversifies_the_actual_edit_contract_per_task_without_sharing_prompts_or_schemas():
-    diff = {"repo": "example/queue", "base_commit": "c" * 40, "kind": "config_diff",
+@pytest.mark.parametrize("kind", ["config_diff", "systems_patch"])
+def test_plan_diversifies_the_actual_edit_contract_per_task_without_sharing_prompts_or_schemas(kind):
+    diff = {"repo": "example/queue", "base_commit": "c" * 40, "kind": kind,
             "source_check": "fixture", "sha256": "d" * 64}
     tasks = [TASK, TASK | {"source": diff, "query": "Change the default retention period."}]
     jobs = sft.plan(tasks, CHECKPOINT, 2)

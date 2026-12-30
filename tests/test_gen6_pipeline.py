@@ -7,6 +7,7 @@ commands (true/false), stub receipt JSON, and fixture merged dirs.
 from datetime import date
 from decimal import Decimal
 import json
+import os
 import shlex
 import sys
 from pathlib import Path
@@ -16,6 +17,11 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
 import gen6_pipeline as gp
 import promote_flagship as pf  # the G43 promo gate its promote step runs
+import release_tag  # the G43 promotion gate + release tag its release steps run
+
+HONEST = {"model": "35B", "candidate_score": 81.5, "coding_canary": 48, "prefix_leaks": 0}
+# Inside the Fireworks promo; the release tests pin the clock here.
+BEFORE_PROMO = date(2027, 1, 6)
 
 MOUNTS = """\
 proc /proc proc rw 0 0
@@ -40,7 +46,10 @@ def _args(tmp_path, **kw):
         eval_cmds=[], serve_port=8100, upload=False, upload_cmd="",
         stage1_cmd="", stage2_cmd="", stage2_lt2=True,
         stage2_maple=True, stage2_crossdlm=True, step_timeout=60,
-        force=False, dryrun=False)
+        force=False, dryrun=False,
+        flagship_repo=gp.DEFAULT_FLAGSHIP_REPO, promote_flagship=False,
+        paid_fallback_usd=None, release_receipt=None, incumbent_score=None,
+        release_model=None, release_tag=None)
     for k, v in kw.items():
         setattr(a, k, v)
     return a
@@ -73,6 +82,14 @@ def _gate(tmp_path, passing=True):
         "base_ppl": 2.0, "tuned_ppl": 1.0,
         "checks": [{"check": "synthetic", "ok": passing}]}))
     return g
+
+
+def _release(tmp_path, **change):
+    """The promotion gate's evidence for a candidate that clears every check."""
+    receipt = tmp_path / "eval.json"
+    receipt.write_text(json.dumps(HONEST | change))
+    return dict(release_receipt=receipt, incumbent_score=Decimal("81"),
+                release_model="35B", release_tag="gen8.3")
 
 
 def _merged(tmp_path, processor=True, tok_class="TokenizersBackend"):
@@ -397,43 +414,144 @@ def test_upload_requires_repo(tmp_path):
         gp.main(_argv(d))
 
 
-def test_plan_promotes_winning_gguf_and_mlx_to_flagship_repo(tmp_path):
-    steps = gp.build_plan(
-        _args(tmp_path, upload=True, gguf=True, mlx=True,
-              promote_flagship=True, flagship_repo=gp.DEFAULT_FLAGSHIP_REPO)
-    )
-    promo = next(s for s in steps if s["name"] == "promote_flagship")
+PROMOTING = dict(upload=True, gguf=True, mlx=True, promote_flagship=True)
+
+
+def _hf_cli_on_path(tmp_path, monkeypatch):
+    """The upload leg's preflight wants an ``hf`` executable; the upload step
+    itself is stubbed, so a no-op on PATH is all it needs."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    hf = bin_dir / "hf"
+    hf.write_text("#!/bin/sh\nexit 0\n")
+    hf.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+
+
+def _release_steps(steps):
+    return [s["name"] for s in steps if s["name"] in ("promotion_gate", "promote_flagship", "release_tag")]
+
+
+def test_plan_gates_then_promotes_then_tags_with_the_release_evidence(tmp_path):
+    """G43: the promotion gate runs before the flagship repo is touched and the
+    release tag after promote_flagship, all three over the same evidence."""
+    steps = gp.build_plan(_args(tmp_path, **PROMOTING, flagship_repo="org/flagship", **_release(tmp_path)))
+    assert _release_steps(steps) == ["promotion_gate", "promote_flagship", "release_tag"]
+    names = [s["name"] for s in steps]
+    assert names.index("upload") < names.index("promotion_gate") < names.index("release_tag")
+    gate, promo, tag = (next(s for s in steps if s["name"] == n) for n in _release_steps(steps))
+    assert gate["kind"] == "gate" and "release_tag.py plan" in gate["cmd"]
+    assert tag["kind"] == "exec" and "release_tag.py publish" in tag["cmd"]
+    for cmd in (gate["cmd"], tag["cmd"]):
+        for fragment in ("--model 35B", "--receipt " + shlex.quote(str(tmp_path / "eval.json")),
+                         "--incumbent-score 81", "--repo org/flagship", "--tag gen8.3"):
+            assert fragment in cmd
     assert "promote_flagship.py" in promo["cmd"]
-    assert "joshuaswarren/SelfForge-35B" in promo["cmd"]
+    assert "org/flagship" in promo["cmd"]
     assert "--local-file" in promo["cmd"]
     assert "--local-mlx-dir" in promo["cmd"]
 
 
-def test_plan_passes_the_paid_fallback_to_the_promo_gate(tmp_path):
-    """G43: promote_flagship.py refuses a release after the Fireworks promo
+@pytest.mark.parametrize("missing", ["release_receipt", "incumbent_score", "release_model", "release_tag"])
+def test_promotion_without_the_gate_evidence_plans_no_release(tmp_path, missing):
+    """G43: omitting one input is how a gate gets bypassed, so each one alone
+    removes every release step and fails the release-evidence preflight check."""
+    evidence = _release(tmp_path)
+    evidence.pop(missing)
+    a = _args(tmp_path, **PROMOTING, **evidence)
+    assert _release_steps(gp.build_plan(a)) == []
+    ok, message = gp.check_release_evidence(a)
+    assert ok is False
+    assert "--" + missing.replace("_", "-") in message
+    assert "no HF release without the promotion gate" in message
+
+
+def test_no_promotion_needs_no_evidence(tmp_path):
+    a = _args(tmp_path, upload=True, gguf=True, promote_flagship=False)
+    assert gp.build_plan(a) and _release_steps(gp.build_plan(a)) == []
+    a = _args(tmp_path, upload=False, gguf=True, promote_flagship=True)
+    assert _release_steps(gp.build_plan(a)) == []
+    a = _args(tmp_path, upload=True, gguf=False, mlx=False, promote_flagship=True)
+    assert _release_steps(gp.build_plan(a)) == []
+
+
+def test_plan_passes_the_paid_fallback_to_every_gate(tmp_path):
+    """G43: every release step refuses a release after the Fireworks promo
     without a $0 paid fallback, so the pipeline must be able to declare one."""
-    promoting = dict(upload=True, gguf=True, mlx=True, promote_flagship=True)
-    promo = next(s for s in gp.build_plan(_args(tmp_path, **promoting))
-                 if s["name"] == "promote_flagship")
-    assert "--paid-fallback-usd" not in promo["cmd"]
-    a = _args(tmp_path, **promoting, paid_fallback_usd=Decimal("0"))
-    promo = next(s for s in gp.build_plan(a) if s["name"] == "promote_flagship")
-    assert "--paid-fallback-usd 0" in promo["cmd"]
+    for paid in (None, Decimal("0")):
+        steps = gp.build_plan(_args(tmp_path, **PROMOTING, paid_fallback_usd=paid, **_release(tmp_path)))
+        cmds = {s["name"]: s["cmd"] for s in steps if s["name"] in _release_steps(steps)}
+        for cmd in cmds.values():
+            assert ("--paid-fallback-usd 0" in cmd) is (paid is not None)
 
 
-@pytest.mark.parametrize("cost, expected", [("0.0", 0), ("0." + "0" * 323 + "1", 2)])
-def test_plan_forwards_the_paid_fallback_exactly_as_parsed(tmp_path, capsys, cost, expected):
-    """Run the planned promotion offline to check both CLI parsers and the gate."""
-    d = _full_stub_args(tmp_path, upload=True, gguf=True, dryrun=True, paid_fallback_usd=cost)
+@pytest.mark.parametrize("cost, promote_rc, gate_rc", [
+    ("0.0", 0, 0), ("0." + "0" * 323 + "1", 2, 1)])
+def test_plan_forwards_the_paid_fallback_exactly_as_parsed(tmp_path, capsys, cost, promote_rc, gate_rc):
+    """Run the planned steps offline after the cutoff: both CLI parsers keep
+    the amount exactly, promote_flagship.py refuses a non-zero fallback (2)
+    and the promotion gate holds it (1)."""
+    d = _full_stub_args(tmp_path, upload=True, gguf=True, dryrun=True, paid_fallback_usd=cost,
+                        **_release(tmp_path))
     assert gp.main(_argv(d)) == 0
     plan = capsys.readouterr().out.splitlines()
     promo = next(line for line in plan if "promote_flagship.py" in line)
     args = shlex.split(promo.split("promote_flagship.py ", 1)[1])
     assert args[args.index("--paid-fallback-usd") + 1] == cost
-    assert pf.main(["--dryrun", *args], today=date(2027, 1, 8)) == expected
+    assert pf.main(["--dryrun", *args], today=date(2027, 1, 8)) == promote_rc
+    gate = next(line for line in plan if "release_tag.py plan" in line)
+    args = shlex.split(gate.split("release_tag.py ", 1)[1])
+    assert args[args.index("--paid-fallback-usd") + 1] == cost
+    assert release_tag.main(args, today=date(2027, 1, 8)) == gate_rc
 
 
-def test_main_plans_flagship_promotion_by_default(tmp_path, capsys):
-    d = _full_stub_args(tmp_path, upload=True, gguf=True, dryrun=True)
+def test_main_plans_the_gated_release_with_the_evidence(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("HF_TOKEN", "test-token")
+    d = _full_stub_args(tmp_path, upload=True, gguf=True, dryrun=True, **_release(tmp_path))
     assert gp.main(_argv(d)) == 0
-    assert "promote_flagship.py" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "release_tag.py plan" in out and "promote_flagship.py" in out and "release_tag.py publish" in out
+    assert "[preflight] ok   release-evidence: " in out
+
+
+def test_main_refuses_to_promote_without_the_gate_evidence(tmp_path, capsys, monkeypatch):
+    """G43: a real run with --upload and no receipt refuses up front, before
+    step one; the dry run reports the same check without refusing."""
+    monkeypatch.setenv("HF_TOKEN", "test-token")
+    d = _full_stub_args(tmp_path, upload=True, gguf=True, upload_cmd="true")
+    assert gp.main(_argv(d)) == 44
+    out = capsys.readouterr().out
+    assert "release-evidence" in out and "no HF release without the promotion gate" in out
+    assert not (tmp_path / "work" / "handoff").exists()  # nothing ran
+    d = _full_stub_args(tmp_path, upload=True, gguf=True, upload_cmd="true", dryrun=True)
+    assert gp.main(_argv(d)) == 0
+    out = capsys.readouterr().out
+    assert "would refuse this host" in out and "promote_flagship.py" not in out
+
+
+@pytest.mark.parametrize("change, promoted", [({}, True), ({"coding_canary": 47}, False)])
+def test_main_stops_a_held_candidate_at_the_promotion_gate(tmp_path, capsys, monkeypatch, change, promoted):
+    """G43 end to end: the real gate step runs over the real receipt. A held
+    candidate stops the chain with a failed promotion_gate receipt and
+    promote_flagship is never reached; a promoted one carries on to it."""
+    monkeypatch.setenv("HF_TOKEN", "test-token")
+    monkeypatch.delenv("HF_TOKEN_FILE", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "nohome"))
+    _hf_cli_on_path(tmp_path, monkeypatch)
+    _merged(tmp_path)
+    d = _full_stub_args(tmp_path, run_dir=tmp_path / "run", gguf=False, mlx=True, mlx_cmd="true",
+                        upload=True, upload_cmd="true", promote_flagship=True, **_release(tmp_path, **change))
+    rc = gp.main(_argv(d))
+    hand = tmp_path / "work" / "handoff"
+    recs = {p.stem: json.loads(p.read_text()) for p in hand.glob("*.json")}
+    assert recs["upload"]["ok"] is True
+    assert recs["promotion_gate"]["ok"] is promoted
+    assert ("promote_flagship" in recs) is promoted
+    assert rc == 44
+    log = (hand / "promotion_gate.log").read_text()
+    assert ('"promoted": ' + ("true" if promoted else "false")) in log
+    if not promoted:
+        assert "REFUSED: coding_canary_below_floor" in log
+    else:
+        # the chain carried on to promote_flagship; the stub run has nothing to promote
+        assert recs["promote_flagship"]["rc"] != 0 and "release_tag" not in recs

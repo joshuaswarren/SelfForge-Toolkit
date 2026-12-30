@@ -5,19 +5,31 @@
       "pr": 2942,
       "source_check": "numerics spec",
       "path": "overlay/mlx/backend/omarchy/shaders/scan_suffix_rows_ops.comp",
-      "required_checks": ["integer_scan_parity", "interleaved_scan_speedup"]
+      "required_checks": ["integer_scan_parity", "interleaved_scan_speedup"],
+      "test_oracles": {
+        "integer_scan_parity": "Integer suffix sums must match the reference exactly.",
+        "interleaved_scan_speedup": "The scan should run faster on interleaved rows."
+      }
     },
     {
       "repo": "ashhart/TensorFold",
       "pr": 12109,
       "source_check": "verify",
-      "required_checks": ["pre_xe2_coopmat_default_off", "native_coopmat_unchanged"]
+      "required_checks": ["pre_xe2_coopmat_default_off", "native_coopmat_unchanged"],
+      "test_oracles": {
+        "pre_xe2_coopmat_default_off": "Pre-Xe2 devices should not default to cooperative matrices.",
+        "native_coopmat_unchanged": "Devices with native support must retain their existing behavior."
+      }
     },
     {
       "repo": "joshuaswarren/neuralsplice",
       "pr": 545,
       "source_check": "python-gates",
-      "required_checks": ["page_table_and_summary_parity", "fixed_stride_decode_speedup"]
+      "required_checks": ["page_table_and_summary_parity", "fixed_stride_decode_speedup"],
+      "test_oracles": {
+        "page_table_and_summary_parity": "Page table entries and summary outputs must match the reference.",
+        "fixed_stride_decode_speedup": "Decoding with a fixed stride should take less time."
+      }
     }
   ]
 }

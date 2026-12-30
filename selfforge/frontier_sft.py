@@ -3,23 +3,19 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import shutil
 import subprocess
 import sys
-import unicodedata
 from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from scripts.gen8_code_similarity import documents
-
+from .frontier_hygiene import HINT_MARKER, strings, words
 from .frontier_sources import COMMIT, REPO, check_names, reverse_queries, text
 from .reverse_query import check_public
 
-HINT_MARKER = "[FRONTIER_SFT_TEACHER_HINT]"
 HARNESS_TEMPLATES = (
     ("Work in the checked-out repository. Verify changes with run_tests.", (
         ("read_file", "Read a repository file.", ("path",)),
@@ -163,41 +159,23 @@ def _attempt(task, job, run, verify):
     return None
 
 
-def _words(value):
-    normalized = unicodedata.normalize("NFKC", value).casefold()
-    visible = "".join(c for c in normalized if unicodedata.category(c) != "Cf")
-    return re.findall(r"[^\W_]+", visible)
-
-
-def _strings(value):
-    if isinstance(value, dict):
-        yield from value.keys()
-        for child in value.values():
-            yield from _strings(child)
-    elif isinstance(value, list):
-        for child in value:
-            yield from _strings(child)
-    elif isinstance(value, str):
-        yield from documents(value)
-
-
 def _screen(record):
-    for field in _strings(record):
+    for field in strings(record):
         check_public(field)
 
 
 def _fingerprints(hint):
-    words = _words(hint)
-    width = min(len(words), 4)
-    return {"".join(words[i:i + width]) for i in range(len(words) - width + 1)} if width else set()
+    tokens = words(hint)
+    width = min(len(tokens), 4)
+    return {"".join(tokens[i:i + width]) for i in range(len(tokens) - width + 1)} if width else set()
 
 
 def _has_hint(row, hint):
-    denied = _fingerprints(hint) | {"".join(_words(HINT_MARKER))}
-    fields = list(_strings(row))
+    denied = _fingerprints(hint) | {"".join(words(HINT_MARKER))}
+    fields = list(strings(row))
     fields.append(" ".join(fields))
     fields.append(" ".join(m["content"] for m in row["messages"]))
-    normalized = ("".join(_words(field)) for field in fields)
+    normalized = ("".join(words(field)) for field in fields)
     return any(phrase in field for field in normalized for phrase in denied)
 
 
@@ -221,7 +199,7 @@ def _hint(task, original, teacher):
                               "failed_checks": original.failed_checks,
                               "instruction": "Give a short diagnostic hint, not the solution. "
                                              "Return one JSON string field: hint."}))
-    if _object_fields(reply, {"hint"}) and text(reply["hint"]) and _words(reply["hint"]):
+    if _object_fields(reply, {"hint"}) and text(reply["hint"]) and words(reply["hint"]):
         _screen(reply)
         return reply["hint"].strip()
     return None
@@ -309,7 +287,7 @@ def _local_generator(model: Path):
                     model_kwargs={"local_files_only": True}, device_map="auto")
 
     def generate(request):
-        data = {"deliverable": request["deliverable"], "seed_prompts": request["seed_prompts"]}
+        data = {key: value for key, value in request.items() if key != "instruction"}
         # Keep template delimiters in untrusted examples out of the chat control stream.
         content = json.dumps(data).replace("<", r"\u003c").replace(">", r"\u003e")
         messages = [{"role": "system", "content": request["instruction"]}, {"role": "user", "content": content}]

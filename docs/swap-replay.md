@@ -149,20 +149,17 @@ pack's evidence was not gathered on Llama-3-8B.
 Everything above replays frozen text. `.github/workflows/swap-live-replay.yml` runs the model: it
 serves digest-pinned Q4_K_M weights with a pinned llama.cpp on the runner's CPU, asks all 158 frozen
 cases at temperature 0, and grades the answers with the pack's own grader.
-Two runs on `main` measured the rates below: Llama-3-8B in
-[run 52676226251](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52676226251) at
-`fcf0f27f`, and Qwen2-7B in
-[run 52698420674](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52698420674) at
-`bfc806d0`.
+[Run 52755248292](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52755248292)
+measured both swaps and the Llama 3 Instruct variant together on `main` at `23650af1`.
 
 | Weights | Workflow evals | Failure datasets | Remnic recall | Receipt |
 |---|---|---|---|---|
-| Meta-Llama-3-8B | 72/158 (45.57%) | 1/2 | 4/4 | `data/receipts/swap_live_replay_llama3_base_2026-12-30.json` |
-| Meta-Llama-3-8B-Instruct | 80/158 (50.63%) | 1/2 | 4/4 | `data/receipts/swap_live_replay_llama3_instruct_2026-12-30.json` |
-| Qwen2-7B | 95/158 (60.13%) | 1/2 | 4/4 | `data/receipts/swap_live_replay_qwen2_2026-12-30.json` |
+| Meta-Llama-3-8B | 76/158 (48.10%) | 1/2 | 4/4 | [base](../data/receipts/swap_live_replay_llama3_base_52755248292.json) |
+| Meta-Llama-3-8B-Instruct | 80/158 (50.63%) | 1/2 | 4/4 | [Instruct](../data/receipts/swap_live_replay_llama3_instruct_52755248292.json) |
+| Qwen2-7B | 95/158 (60.13%) | 1/2 | 4/4 | [Qwen2](../data/receipts/swap_live_replay_qwen2_52755248292.json) |
 | Frozen baseline | 155/158 (98.10%) | 2/2 | 4/4 | |
 
-The receipts are the runs' `receipt.json` artifacts, unedited. How to read them:
+The receipts are the run's `receipt.json` artifacts, unedited. How to read them:
 
 - No model reaches the baseline. Always answering `safe` scores 62/158 (39.24%). The baseline is
   a set of curated verdicts, not another model's score.
@@ -170,10 +167,31 @@ The receipts are the runs' `receipt.json` artifacts, unedited. How to read them:
 - The failure datasets hold three records. The third names no case, so no model can be asked about it.
 - Meta-Llama-3-8B and Qwen2-7B are base weights, not chat-tuned. The first gets the same Llama 3 chat
   prompt as Instruct, the second gets ChatML.
-- The job goes green when the measurement is valid, whatever the rate. Rates move between runs even at
-  temperature 0: Instruct by one case, and Qwen2-7B from 93/158 on the pull request
-  ([run 52693841989](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52693841989)) to
-  95/158 on `main`.
+- The job goes green when the measurement is valid, whatever the rate. A case passes only if the
+  model gives the exact expected label.
+
+### Repeat measurements
+
+Even at temperature 0, eight base labels changed from the earlier `main` run
+[52676226251](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52676226251) at
+`fcf0f27f`: [72/158 (45.57%)](../data/receipts/swap_live_replay_llama3_base_2026-12-30.json)
+became 76/158. [Instruct](../data/receipts/swap_live_replay_llama3_instruct_2026-12-30.json)
+repeated all 158 labels, as did [Qwen2](../data/receipts/swap_live_replay_qwen2_2026-12-30.json)
+relative to [run 52698420674](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52698420674)
+at `bfc806d0`. Qwen2 had scored 93/158 on the
+[pull request](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52693841989).
+
+The first valid run on [PR #579](https://github.com/joshuaswarren/SelfForge-Toolkit/pull/579),
+[52659573349](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52659573349), scored
+[72/158 (45.57%) for base](../data/receipts/swap_live_replay_llama3_base_52659573349.json) and
+[79/158 (50.00%) for Instruct](../data/receipts/swap_live_replay_llama3_instruct_52659573349.json).
+Both passed 1/2 failure cases. These receipts use the earlier `pass_rates.*.swap` layout.
+[Run 52662960480](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52662960480)
+repeated both totals, but four Instruct labels changed. No base label changed.
+
+A [local base run](../data/receipts/swap_live_replay_llama3_base_local_2026-12-30.json) scored
+82/158 (51.90%), with 16 labels different from run 52659573349. Both the CPU and `--no-repack`
+differed, so the run does not isolate the cause. It is not a CI result.
 
 ## Commands for the frozen receipts
 

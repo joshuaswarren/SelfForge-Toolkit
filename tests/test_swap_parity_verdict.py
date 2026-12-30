@@ -15,7 +15,11 @@ import swap_parity_verdict as step  # noqa: E402
 from selfforge import upgrade_pack  # noqa: E402
 
 LLAMA = "meta-llama/Meta-Llama-3-8B"
-RECEIPT = ROOT / "data" / "receipts" / "swap_live_replay_llama3_base_52755248292.json"
+QWEN = "Qwen/Qwen2-7B"
+RECEIPTS = ROOT / "data" / "receipts"
+RECEIPT = RECEIPTS / "swap_live_replay_llama3_base_52755248292.json"
+QWEN_RECEIPT = RECEIPTS / "swap_live_replay_qwen2_52755248292.json"
+GATE_RECEIPT = RECEIPTS / "swap_replay_gate_52798309647.json"
 
 
 @pytest.fixture(scope="module")
@@ -30,14 +34,14 @@ def pack(tmp_path_factory):
 @pytest.fixture
 def judge(pack, tmp_path, capsys):
     """Run the script on the real receipt and a perfect offline replay, after `change(live, parity)`."""
-    def call(change=lambda live, parity: None):
-        tokenizer = tmp_path / "llama3.json"
+    def call(change=lambda live, parity: None, model=LLAMA, receipt=RECEIPT):
+        tokenizer = tmp_path / "tokenizer.json"
         tokenizer.write_text("{}")
-        live = json.loads(RECEIPT.read_text())
+        live = json.loads(receipt.read_text())
         revision = live["model"]["revision"]
         live["tokenizer_sha256"] = hashlib.sha256(tokenizer.read_bytes()).hexdigest()
         parity = {"pack": {"manifest_sha256": upgrade_pack.verify_pack(pack).manifest["manifest_sha256"]},
-                  "swaps": [{"model": LLAMA, "pass": True, "parity": 1.0, "memory": {"passed": 4, "probes": 4},
+                  "swaps": [{"model": model, "pass": True, "parity": 1.0, "memory": {"passed": 4, "probes": 4},
                              "tokenization": {"evals": {"cases": 158, "passed": 158}}}]}
         change(live, parity)
         (tmp_path / "live.json").write_text(json.dumps(live))
@@ -45,7 +49,7 @@ def judge(pack, tmp_path, capsys):
         out = tmp_path / "verdict.json"
         out.unlink(missing_ok=True)
         capsys.readouterr()
-        code = step.main([str(tmp_path / "parity.json"), str(pack), "--model", LLAMA, "--revision", revision,
+        code = step.main([str(tmp_path / "parity.json"), str(pack), "--model", model, "--revision", revision,
                           "--live", str(tmp_path / "live.json"), "--tokenizer", str(tokenizer),
                           "--run-graders", "--out", str(out)])
         printed = capsys.readouterr()
@@ -59,6 +63,24 @@ def test_the_committed_receipt_and_a_perfect_replay_pass(judge):
     assert f"{LLAMA} swap parity verdict: PASS" in text
     # The low live rate stays visible next to the pass.
     assert "not part of the verdict: 76/158 (48.10%), below the frozen baseline of 155/158" in text
+
+
+def test_the_committed_qwen2_receipt_passes_with_its_low_live_rate_visible(judge):
+    code, result, text = judge(model=QWEN, receipt=QWEN_RECEIPT)
+    assert code == 0 and result["pass"] is True and result["live"]["mismatches"] == []
+    assert f"{QWEN} swap parity verdict: PASS" in text
+    assert "not part of the verdict: 95/158 (60.13%), below the frozen baseline of 155/158" in text
+
+
+def test_the_recorded_main_run_replayed_the_gate_pack_at_100_percent_on_both_swaps(pack):
+    recorded = json.loads(GATE_RECEIPT.read_text())
+    assert recorded["pack"]["manifest_sha256"] == upgrade_pack.verify_pack(pack).manifest["manifest_sha256"]
+    assert recorded["pass"] is True and [swap["model"] for swap in recorded["swaps"]] == [LLAMA, QWEN]
+    for swap in recorded["swaps"]:
+        evals = swap["tokenization"]["evals"]
+        assert swap["parity"] == 1 and evals["passed"] == evals["cases"] == 158
+        assert swap["failures"]["passed"] == swap["failures"]["records"] == 3
+        assert swap["memory"]["passed"] == swap["memory"]["probes"] == 4
 
 
 def test_an_offline_miss_fails_the_verdict(judge):
@@ -117,15 +139,16 @@ def test_halves_that_do_not_belong_together_are_refused(judge, change, why):
     assert code == 1 and result is None and "refused" in text and why in text
 
 
-def test_ci_runs_the_step_on_the_pinned_weights_and_does_not_mask_it():
+@pytest.mark.parametrize("model,path,step_id", [(LLAMA, RECEIPT, "verdict"), (QWEN, QWEN_RECEIPT, "verdict_qwen2")])
+def test_ci_runs_the_step_on_the_pinned_weights_and_does_not_mask_it(model, path, step_id):
     yaml = pytest.importorskip("yaml")
     workflows = ROOT / ".github/workflows"
     replay = yaml.safe_load((workflows / "swap-replay.yml").read_text())
-    found = next(entry for entry in replay["jobs"]["replay"]["steps"] if entry.get("id") == "verdict")
-    receipt = RECEIPT.relative_to(ROOT).as_posix()
+    found = next(entry for entry in replay["jobs"]["replay"]["steps"] if entry.get("id") == step_id)
+    receipt = path.relative_to(ROOT).as_posix()
     assert f"--live {receipt}" in found["run"] and 'exit "$rc"' in found["run"]
     assert not found.get("continue-on-error")
     assert receipt in replay[True]["pull_request"]["paths"]  # YAML 1.1 reads the key `on` as true
     live = yaml.safe_load((workflows / "swap-live-replay.yml").read_text())
-    base = next(row for row in live["jobs"]["measure"]["strategy"]["matrix"]["include"] if row["model"] == LLAMA)
+    base = next(row for row in live["jobs"]["measure"]["strategy"]["matrix"]["include"] if row["model"] == model)
     assert f"--revision {base['sha256']}" in found["run"]

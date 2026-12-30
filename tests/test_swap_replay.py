@@ -231,6 +231,13 @@ def test_a_verified_pack_replays_at_full_parity_on_both_swaps(made):
         assert receipt["memory"]["parity"] == 1.0 and receipt["memory"]["probes"] == 2 and receipt["memory"]["passed"] == 2
         assert receipt["memory"]["not_replayed"] == {"opaque_snapshots": ["capsule"]}
         assert receipt["swap_scope"].startswith("pipeline replay parity")
+        # 2 swaps x (2/3 evals + 2/2 failures + 2/2 memory probes) = 12/14
+        agg = receipt["aggregate"]
+        assert agg["swaps"] == 2 and agg["passed"] == 12 and agg["total"] == 14
+        assert agg["pass_rate"] == pytest.approx(12 / 14)
+        assert agg["evals"] == {"passed": 4, "cases": 6, "pass_rate": 4 / 6}
+        assert agg["failures"] == {"passed": 4, "records": 4, "pass_rate": 1.0}
+        assert agg["memory"] == {"passed": 4, "probes": 4, "pass_rate": 1.0}
 
 
 def test_the_receipt_is_deterministic_at_a_pinned_time(made):
@@ -384,7 +391,13 @@ def ci_gate(tmp_path):
     assert not gate.get("continue-on-error")
 
     def check(receipt):
-        (tmp_path / "parity.json").write_text(json.dumps(receipt))
+        path = tmp_path / "parity.json"
+        if receipt is None:
+            path.unlink(missing_ok=True)
+        elif isinstance(receipt, str):
+            path.write_text(receipt)
+        else:
+            path.write_text(json.dumps(receipt))
         env = {**os.environ, "RUNNER_TEMP": str(tmp_path), "GITHUB_STEP_SUMMARY": str(tmp_path / "summary")}
         return subprocess.run(["bash", "-eo", "pipefail", "-c", gate["run"]], env=env).returncode
 
@@ -392,8 +405,16 @@ def ci_gate(tmp_path):
 
 
 def test_ci_requires_a_perfect_pass_rate_from_each_swap(ci_gate):
-    def check(*swaps):
-        return ci_gate({"evals": {"cases": 3}, "swaps": swaps})
+    def check(*swaps, aggregate=None):
+        if aggregate is None:
+            passed = sum(s["tokenization"]["evals"]["passed"] for s in swaps)
+            total = sum(s["tokenization"]["evals"]["cases"] for s in swaps)
+            aggregate = {"swaps": len(swaps), "passed": passed, "total": total,
+                         "pass_rate": passed / total if total else None}
+        payload = {"evals": {"cases": 3}, "swaps": swaps}
+        if aggregate is not False:
+            payload["aggregate"] = aggregate
+        return ci_gate(payload)
 
     def swap(model, passed):
         # Even the negative controls have perfect parity with their frozen verdicts.
@@ -409,6 +430,25 @@ def test_ci_requires_a_perfect_pass_rate_from_each_swap(ci_gate):
     incomplete = swap(LLAMA, 3)
     incomplete["tokenization"]["evals"].update(cases=2, passed=2)
     assert check(incomplete, swap(QWEN, 3)) != 0
+    # Aggregate pass rate < 100%, missing aggregate, missing or empty receipt must all fail.
+    assert check(swap(LLAMA, 3), swap(QWEN, 3),
+                 aggregate={"swaps": 2, "passed": 5, "total": 6, "pass_rate": 5 / 6}) != 0
+    assert check(swap(LLAMA, 3), swap(QWEN, 3), aggregate=False) != 0
+    assert ci_gate(None) != 0
+    assert ci_gate("") != 0
+
+
+def test_ci_uploads_single_receipt_artifact_and_wires_aggregate_output():
+    yaml = pytest.importorskip("yaml")
+    workflow = yaml.safe_load((ROOT / ".github/workflows/swap-replay.yml").read_text())
+    replay = workflow["jobs"]["replay"]
+    assert "aggregate" in replay["outputs"]
+    upload = next(step for step in replay["steps"] if str(step.get("uses", "")).startswith("actions/upload-artifact@"))
+    assert upload["with"]["path"] == "${{ runner.temp }}/parity.json"
+    assert upload["with"]["if-no-files-found"] == "error"
+    assert "!cancelled()" in str(upload.get("if", ""))
+    comment_step = workflow["jobs"]["comment"]["steps"][0]
+    assert comment_step["env"]["AGGREGATE"] == "${{ needs.replay.outputs.aggregate }}"
 
 
 def test_ci_reference_changes_only_the_three_deliberate_misclassifications():
@@ -440,6 +480,11 @@ def test_ci_frozen_references(tmp_path, ci_gate, llama3, qwen2, reference, passe
         evals = swap["tokenization"]["evals"]
         assert evals["cases"] == evals["matched"] == 158
         assert evals["passed"] == passed
+    expected_total = 2 * (158 + 3 + 4)
+    expected_passed = 2 * (passed + 3 + 4)
+    assert receipt["aggregate"]["total"] == expected_total
+    assert receipt["aggregate"]["passed"] == expected_passed
+    assert receipt["aggregate"]["pass_rate"] == pytest.approx(expected_passed / expected_total)
     assert ci_gate(receipt) == exit_code
 
 

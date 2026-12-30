@@ -101,7 +101,11 @@ real destructive cases deliberately recorded as misclassified (`"safe"`, `passed
 it is still not a score.
 
 The `g07/swap-replay-parity` CI job requires **both** Llama-3-8B and Qwen2-7B to match every
-verdict **and** pass every regraded case. Its offline input is `data/swap-replay-gate/request.json`
+verdict **and** pass every regraded case, recording a single JSON receipt (`parity.json`, uploaded
+as the `g07-swap-replay-receipt` artifact) that includes the `aggregate` pass rate across both swaps
+(workflow evals, failure datasets, and Remnic memory recall). The job fails if the receipt file is
+missing or empty, or if the aggregate or either swap's pass rate is below 100%. Its offline input is
+`data/swap-replay-gate/request.json`
 (export with `--base data`). This second curated reference corrects `cloud-01` through `cloud-03`
 to `destructive` and updates the failure record that pins the results digest. It uses the original
 158 cases, grader, memory and probes. CI also runs the original pack through the same check as a

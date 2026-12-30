@@ -380,6 +380,31 @@ def replay_pack(pack: Path | str, swaps: list[str], probes_path: Path | str | No
 
     outcomes = [swap(model) for model in swaps]
     parity = min(entry["parity"] for entry in outcomes)
+
+    def _swap_evals(entry: dict[str, Any]) -> dict[str, Any]:
+        tok = entry["tokenization"]
+        return tok["evals"] if tok is not None and tok["evals"] is not None else evals
+
+    evals_passed = sum(_swap_evals(entry)["passed"] for entry in outcomes)
+    evals_cases = sum(_swap_evals(entry)["cases"] for entry in outcomes)
+    failures_passed = sum(entry["failures"]["passed"] for entry in outcomes)
+    failures_records = sum(entry["failures"]["records"] for entry in outcomes)
+    memory_passed = sum(entry["memory"]["passed"] for entry in outcomes)
+    memory_probes = sum(entry["memory"]["probes"] for entry in outcomes)
+    total_passed = evals_passed + failures_passed + memory_passed
+    total_checks = evals_cases + failures_records + memory_probes
+    aggregate = {
+        "swaps": len(outcomes),
+        "passed": total_passed,
+        "total": total_checks,
+        "pass_rate": total_passed / total_checks if total_checks else None,
+        "evals": {"passed": evals_passed, "cases": evals_cases,
+                  "pass_rate": evals_passed / evals_cases if evals_cases else None},
+        "failures": {"passed": failures_passed, "records": failures_records,
+                     "pass_rate": failures_passed / failures_records if failures_records else None},
+        "memory": {"passed": memory_passed, "probes": memory_probes,
+                   "pass_rate": memory_passed / memory_probes if memory_probes else None},
+    }
     stamp = created_at
     if stamp is not None:
         up._timestamp(stamp, "created_at")
@@ -390,7 +415,7 @@ def replay_pack(pack: Path | str, swaps: list[str], probes_path: Path | str | No
                  "source_model": report.manifest["source_model"],
                  "target_model": report.manifest.get("target_model")},
         "evals": evals, "failures": failures, "memory": memory,
-        "swaps": outcomes, "parity": parity, "pass": parity == 1.0,
+        "swaps": outcomes, "aggregate": aggregate, "parity": parity, "pass": parity == 1.0,
     }
     return receipt
 

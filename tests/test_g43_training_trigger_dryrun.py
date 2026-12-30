@@ -63,17 +63,19 @@ def test_trigger_dry_run_writes_receipt_and_log(tmp_path):
         row["date"]: row for row in receipt["invocations"]["fireworks_api_client"]
     }
     assert fireworks_rows["2027-01-06"]["allowed"] is True
-    assert fireworks_rows["2027-01-06"]["request"]["kwargs"] == {
+    request = fireworks_rows["2027-01-06"]["request"]
+    assert request["kwargs"] == {
         "base_model": "accounts/fireworks/models/inkling-2-small",
-        "rank": 32,
+        "rank": 16,
+        "alpha": 32,
         "training_tier": "free",
     }
+    assert request["budget"] == {
+        "max_tokens": 16384, "tokens_per_step": 4096, "max_steps": 4,
+        "step_timeout_seconds": 120, "sampling": False,
+    }
     assert fireworks_rows["2027-01-06"]["invoked"] == {
-        "create_lora_training_client": {
-            "base_model": "accounts/fireworks/models/inkling-2-small",
-            "rank": 32,
-            "training_tier": "free",
-        },
+        "create_lora_training_client": request["kwargs"],
         "training_calls": ["forward_backward", "optim_step"],
     }
     assert fireworks_rows["2027-01-07"]["allowed"] is False

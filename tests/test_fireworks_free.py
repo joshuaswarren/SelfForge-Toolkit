@@ -1,5 +1,6 @@
 """Exercise the free-only boundary without installing the SDK or calling Fireworks."""
 
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from http.client import HTTPResponse
 from io import BytesIO
@@ -10,6 +11,7 @@ from unittest.mock import Mock, call
 
 import pytest
 
+from selfforge import fireworks_594b as g21
 from selfforge import fireworks_free as fw
 
 MODEL = "accounts/fireworks/models/glm-5p3-flash"
@@ -336,3 +338,120 @@ def test_no_sampling_even_with_a_fresh_free_session(api):
         assert [c[0] for c in api.service.method_calls] == [
             "create_lora_training_client"
         ]
+
+
+def _batch(*lengths):
+    return [SimpleNamespace(model_input=SimpleNamespace(length=n)) for n in lengths]
+
+
+@pytest.fixture
+def inkling(api, monkeypatch):
+    # One session, checked before each operation, as in the SDK wrapper.
+    resources = (SESSION | {"baseModel": g21.MODEL}, RUN | {"baseModel": g21.MODEL})
+    api.conn.getresponse.side_effect = (response(obj) for obj in resources * 9)
+    api.elapsed = 0
+    monkeypatch.setattr(fw, "monotonic", lambda: api.elapsed)
+    return api
+
+
+def test_594b_full_token_budget_fits_one_free_session_without_sampling(inkling):
+    cfg = g21.load_config()
+    assert (cfg.lora_rank, cfg.lora_alpha) == (16, 32)
+    assert cfg.max_tokens == 16384 == cfg.max_steps * cfg.tokens_per_step
+    assert cfg.max_steps * cfg.step_timeout_seconds == 480 < g21.SESSION_SECONDS == 600
+    assert "Jan 7 2027" in g21.CONFIG.read_text()
+    assert cfg.sampling is False
+    plan = cfg.plan(today=date(2027, 1, 6))
+    assert plan["kwargs"] == {
+        "base_model": "accounts/fireworks/models/inkling-2-small",
+        "training_tier": "free", "rank": 16, "alpha": 32,
+    }
+    assert plan["training_calls"] == ["forward_backward", "optim_step"]
+
+    def wait(*, timeout):
+        assert timeout == 120
+        inkling.elapsed += 100
+        return "output"
+
+    def update(*, timeout):
+        assert timeout == 20  # optimizer shares the step's remaining time
+        inkling.elapsed += 19
+
+    inkling.trainer.forward_backward.return_value.result.side_effect = wait
+    inkling.trainer.optim_step.return_value.result.side_effect = update
+    batch = _batch(1024, 3072)
+    assert cfg.train([batch] * 4, "params") == ["output"] * 4
+    assert inkling.service.method_calls == [
+        call.create_lora_training_client(**plan["kwargs"]),
+        call.delete_training_session(), call.close(),
+    ]
+    assert inkling.trainer.method_calls == [
+        call.forward_backward(batch, "cross_entropy", None), call.optim_step("params")
+    ] * 4
+
+
+@pytest.mark.parametrize("change", [
+    {"training_tier": "paid"}, {"sampling": True}, {"sampling": 0}, {"base_model": MODEL},
+    {"lora_rank": 0}, {"lora_rank": 32}, {"lora_alpha": 64}, {"max_tokens": True},
+    {"max_tokens": 16385},  # one more token needs a fifth slot, reaching the cutoff
+    {"tokens_per_step": 0}, {"tokens_per_step": 8192}, {"step_timeout_seconds": 150},
+])
+def test_594b_invalid_preset_fails_before_connect(api, change):
+    with pytest.raises(fw.FreeTierError):
+        replace(g21.load_config(), **change)
+    api.sdk.FiretitanServiceClient.assert_not_called()
+
+
+def test_594b_rejects_oversize_batches_or_short_promo_before_connect(api):
+    cfg = replace(g21.load_config(), max_tokens=4097)
+    assert cfg.max_steps == 2
+    for batches in ([_batch(4096, 1)], [_batch(4096), _batch(2)], [_batch(1)] * 3,
+                    [_batch(-1, 2)], [_batch(True)], [[]], []):
+        with pytest.raises(fw.FreeTierError):
+            cfg.train(batches, "params")
+    api.clock.now.return_value = datetime(2027, 1, 6, 23, 56, tzinfo=UTC)
+    with pytest.raises(fw.FreeTierError, match="promo"):
+        cfg.train([_batch(4096), _batch(1)], "params")
+    with pytest.raises(fw.FreeTierError, match="promo"):
+        cfg.plan(today=date(2027, 1, 7))
+    api.sdk.FiretitanServiceClient.assert_not_called()
+    api.https.assert_not_called()
+
+
+def test_594b_setup_eats_session_window_and_blocks_first_step(inkling):
+    def slow_setup(**kwargs):
+        inkling.elapsed = 480
+        return inkling.trainer
+
+    inkling.service.create_lora_training_client.side_effect = slow_setup
+    with pytest.raises(fw.FreeTierError, match="No time"):
+        g21.load_config().train([_batch(1)], "params")
+    assert inkling.trainer.method_calls == []
+    inkling.service.delete_training_session.assert_called_once()
+
+
+def test_594b_timeout_closes_the_session_without_retrying_or_sampling(inkling):
+    inkling.trainer.forward_backward.return_value.result.side_effect = TimeoutError
+    with pytest.raises(TimeoutError):
+        g21.load_config().train([_batch(1), _batch(1)], "params")
+    assert [c[0] for c in inkling.trainer.method_calls] == ["forward_backward"]
+    assert [c[0] for c in inkling.service.method_calls] == [
+        "create_lora_training_client", "delete_training_session", "close"
+    ]
+
+
+def test_594b_step_timeout_during_revalidation_blocks_optimizer(inkling):
+    responses = inkling.conn.getresponse.side_effect
+
+    def delayed():
+        for i, resource in enumerate(responses):
+            if i == 5:  # last resource read before optim_step
+                inkling.elapsed = 120
+            yield resource
+
+    inkling.conn.getresponse.side_effect = delayed()
+    with pytest.raises(fw.FreeTierError, match="timed out"):
+        g21.load_config().train([_batch(4096)], "params")
+    inkling.trainer.forward_backward.assert_called_once()
+    inkling.trainer.optim_step.assert_not_called()
+    inkling.service.delete_training_session.assert_called_once()

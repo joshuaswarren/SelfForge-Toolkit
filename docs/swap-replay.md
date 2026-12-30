@@ -165,6 +165,10 @@ are printed next to the verdicts and do not decide them: PASS means the evidence
 either model matches the baseline. To use a newer live receipt, change its path in the step and in
 the workflow's `paths`.
 
+Each run uploads the artifact `g07-parity-verdict`: `parity.json` (both swaps, with their regraded
+pass rates), `verdict.json` (Llama-3-8B) and `verdict-qwen2.json`. It is uploaded on a parity or
+pass-rate miss too; a refused replay produces no report, so the job fails without one.
+
 `data/receipts/swap_replay_gate_52798309647.json` is the parity report of
 [run 52798309647](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52798309647) on
 `main` at `cb195553`, copied from its log. One command replayed the gate pack under both swaps, exit 0:

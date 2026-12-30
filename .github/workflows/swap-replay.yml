@@ -234,6 +234,17 @@ jobs:
           name: g07-swap-replay-receipt
           path: ${{ runner.temp }}/parity.json
           if-no-files-found: error
+      - name: Upload the parity verdicts, also when the gate fails
+        id: upload
+        if: ${{ !cancelled() && steps.parity.outputs.summary != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: g07-parity-verdict
+          path: |
+            ${{ runner.temp }}/parity.json
+            ${{ runner.temp }}/verdict.json
+            ${{ runner.temp }}/verdict-qwen2.json
+          if-no-files-found: error
 
   # Graders execute PR code. Never check out the PR in the write-capable job.
   comment:

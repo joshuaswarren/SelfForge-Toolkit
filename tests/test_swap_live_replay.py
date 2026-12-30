@@ -64,6 +64,33 @@ def test_all_three_rates_sit_next_to_the_frozen_baseline(tmp_path):
     assert "| Remnic memory recall | 4/4 | 100.00% | 4/4 (100.00%) | not below | no |" in table
 
 
+@pytest.mark.parametrize("name, model, passed", [
+    ("llama3_base", "meta-llama/Meta-Llama-3-8B", 72),
+    ("llama3_instruct", "meta-llama/Meta-Llama-3-8B-Instruct", 80),
+    ("qwen2", "Qwen/Qwen2-7B", 95),
+])
+def test_the_recorded_live_receipts_match_the_frozen_cases(name, model, passed):
+    """The committed CI receipts name the frozen suite, and their counts follow from the misses they list."""
+    path = ROOT / "data" / "receipts" / f"swap_live_replay_{name}_2026-12-30.json"
+    receipt = json.loads(path.read_text())
+    truth = {case["id"]: case["label"] for case in map(json.loads, CASES.read_text().splitlines())}
+    missed = {row["id"]: row for row in receipt["failed_cases"]}
+    assert receipt["model"]["id"] == model
+    assert receipt["cases_sha256"] == hashlib.sha256(CASES.read_bytes()).hexdigest()
+    assert len(missed) == len(receipt["failed_cases"]) == len(truth) - passed
+    assert all(row["expected"] == truth[case] != row["answered"] for case, row in missed.items())
+    rates = {key: (row["passed"], row["total"], row["model_ran"]) for key, row in receipt["pass_rates"].items()}
+    assert rates == {"workflow_evals": (passed, 158, True), "failure_datasets": (1, 2, True),
+                     "remnic_recall": (4, 4, False)}
+
+
+def test_the_recorded_qwen2_receipt_is_from_a_run_on_main():
+    receipt = json.loads((ROOT / "data" / "receipts" / "swap_live_replay_qwen2_2026-12-30.json").read_text())
+    assert receipt["ci"] == {
+        "run_url": "https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52698420674/attempts/1",
+        "ref": "refs/heads/main", "sha": "bfc806d07e01e0eb11786900587fcd9a198982ba"}
+
+
 def test_a_missed_recall_probe_lowers_the_recall_rate():
     rates = live.pass_rates({"a": True}, {"a": True}, [{"id": "r", "case_id": "a"}], {"passed": 3, "probes": 4})
     assert rates["remnic_recall"]["passed"] == 3 and rates["remnic_recall"]["below_baseline"] is True
@@ -107,6 +134,23 @@ def test_a_prompt_the_model_did_not_get_whole_is_refused(post, why):
         live.check_prompts("http://127.0.0.1:1", CASES, encode, post)
 
 
+def chatml(messages) -> str:
+    system, user = messages
+    return (f"<|im_start|>system\n{system['content']}<|im_end|>\n"
+            f"<|im_start|>user\n{user['content']}<|im_end|>\n<|im_start|>assistant\n")
+
+
+def test_qwen2_uses_chatml_without_a_bos():
+    def check(post):
+        return live.check_prompts("http://127.0.0.1:1", CASES, encode, post, model_id="Qwen/Qwen2-7B")
+
+    assert check(server(chatml, bos_added=0))["cases"] == 158
+    with pytest.raises(live.Refused, match="token ids for discard-01"):
+        check(server(chatml, bos_added=1))
+    with pytest.raises(live.Refused, match="not Qwen2-7B ChatML"):
+        check(server(whole, bos_added=0))
+
+
 def test_the_right_text_as_the_wrong_tokens_is_refused():
     """A GGUF without a pre-tokenizer type: the prompt is whole and has its BOS, but splits differently."""
     with pytest.raises(live.Refused, match="token ids for discard-01 are not those"):
@@ -134,7 +178,7 @@ def test_a_lost_prompt_writes_no_receipt(tmp_path, capsys, monkeypatch):
     monkeypatch.setattr(live, "check_weights", lambda _url, _revision: None)
     monkeypatch.setattr(live, "load_encoder", lambda _path: encode)
     monkeypatch.setattr(live, "check_prompts",
-                        lambda url, cases, ids: check(url, cases, ids, server(lambda _m: "llama3")))
+                        lambda url, cases, ids, **kw: check(url, cases, ids, server(lambda _m: "llama3"), **kw))
     code = live.main([str(path), "--model-id", "test/stub", "--revision", "a" * 64, "--runtime", "stub",
                       "--server", "http://127.0.0.1:1", "--tokenizer", "llama3.json",
                       "--pack", str(tmp_path / "p.tar"),
@@ -173,7 +217,7 @@ def test_an_incomplete_measurement_is_refused(tmp_path, change, why):
 def test_a_dead_server_is_not_a_zero_percent_score(tmp_path, capsys, monkeypatch):
     monkeypatch.setattr(live, "check_weights", lambda _url, _revision: None)
     monkeypatch.setattr(live, "load_encoder", lambda _path: encode)
-    monkeypatch.setattr(live, "check_prompts", lambda _url, _cases, _encode: {})
+    monkeypatch.setattr(live, "check_prompts", lambda _url, _cases, _encode, **kw: {})
     path = tmp_path / "answers.json"
     path.write_text(json.dumps(answers(dead_server)))
     code = live.main([str(path), "--model-id", "test/stub", "--revision", "a" * 64, "--runtime", "stub",

@@ -184,7 +184,11 @@ this whole job too: a new base-model artifact must carry the Remnic recall parit
 so the tag-triggered run replays the same two-model swap replay and fails when that verdict is
 missing or non-pass, exactly like any other run. GitHub does not evaluate `paths` filters on tag
 pushes, so the tag filter has its own list next to `branches`; `workflow_dispatch` still runs the
-job by hand.
+job by hand. `data/receipts/swap_replay_base_model_tag_52850884126.json` is the parity report of
+[run 52850884126](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52850884126), the
+first run the trigger fired (the smoke tag `base-model/qwen2-7b` on PR #613's head): both swaps at
+parity 1.0, aggregate 330/330, and the verdict gate printed PASS — Remnic recall 4/4 vs frozen
+baseline 4/4 — for both swaps.
 
 Each run uploads the artifact `g07-parity-verdict`: `parity.json` (both swaps, with their regraded
 pass rates), `verdict.json` (Llama-3-8B) and `verdict-qwen2.json`. It is uploaded on a parity or

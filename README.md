@@ -556,6 +556,11 @@ licenses + provenance beside each tree):
   (G21); see `docs/distill-export.md`
 - `scripts/verify_model.py` — generation + 0/10 refusal gate
 - `scripts/eval_heldout.py` — frozen held-out + safety/format probes
+- `scripts/heldout_math.py` — frozen held-out math split (56 tasks across 8
+  domains, each a statement with its exact expected result) behind a loader
+  that refuses mutation: a byte pin on the committed fixture and a content pin
+  on the task table, frozen rows, canonical answers only, and deterministic
+  rational grading with no judge model; see `docs/heldout-math.md`
 - `scripts/merge_adapter.py` — CPU adapter merge (no GPU needed); casts
   floating-point tensors only, integer buffers pass through bit-exact
 - `scripts/residual_pair_fusion.py` — fuses an RL LoRA into the fp16 low-rank

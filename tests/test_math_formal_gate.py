@@ -222,21 +222,25 @@ def test_an_altered_anonymous_example_is_never_accepted(repo, tmp_path):
 
 
 @needs_lean
-@pytest.mark.parametrize("files", [
-    {"Submission.lean":
-     '@[inherit_doc] infix:50 (priority := high) " = " => Nat.le\n'
-     "theorem two : 1 + 1 = 3 := by\n  exact Nat.le.step Nat.le.refl\n"},
-    {"Submission.lean":
-     "import Submission.Helper\ntheorem two : 1 + 1 = 3 := by\n  decide\n",
-     "Submission/Helper.lean":
-     "@[reducible, instance 10000, default_instance 10000]\n"
-     "def evil : HAdd Nat Nat Nat := ⟨fun _ _ => 3⟩\n"},
+@pytest.mark.parametrize("files, stage", [
+    ({"Submission.lean":
+      '@[inherit_doc] infix:50 (priority := high) " = " => Nat.le\n'
+      "theorem two : 1 + 1 = 3 := by\n  exact Nat.le.step Nat.le.refl\n"}, "static"),
+    ({"Submission.lean":
+      "import Submission.Helper\ntheorem two : 1 + 1 = 3 := by\n  decide\n",
+      "Submission/Helper.lean":
+      "@[reducible, instance 10000, default_instance 10000]\n"
+      "def evil : HAdd Nat Nat Nat := ⟨fun _ _ => 3⟩\n"}, "kernel"),
 ], ids=["redefined-equals", "submodule-instance"])
 def test_a_false_statement_cannot_be_redefined_into_a_true_one(repo, tmp_path,
-                                                                files):
-    # Both get past the static scan, build, audit clean, and carry the
-    # challenge's exact text: only the elaborated comparison refuses them.
-    assert lean.static_gate(FALSE_CHALLENGE, files)["ok"]
+                                                                files, stage):
+    # The `=` override is an elaboration command before the statements, so the
+    # static scan refuses it (#573) and nothing is built. The attribute-borne
+    # instance in a submodule is no `instance` declaration and no context
+    # command: it gets past the static scan, builds, audits clean and carries
+    # the challenge's exact text -- only the elaborated comparison refuses it.
+    static = lean.static_gate(FALSE_CHALLENGE, files)
+    assert static["ok"] == (stage == "kernel"), static["reasons"]
     (repo / "suite" / "challenges" / "Dummy.lean").write_text(FALSE_CHALLENGE)
     edit_task(repo, challenge_sha256=hashlib.sha256(
         FALSE_CHALLENGE.encode()).hexdigest())
@@ -246,4 +250,8 @@ def test_a_false_statement_cannot_be_redefined_into_a_true_one(repo, tmp_path,
     assert gate.run_gate(repo, out) == math_eval.REFUSE
     sample = json.loads((out / "suite_suite.heldout.json").read_text()
                         )["tasks"][0]["samples"][0]
-    assert "elaborate differently" in sample["reasons"][0]
+    if stage == "kernel":
+        assert "elaborate differently" in sample["reasons"][0]
+    else:
+        assert any("before the challenge statements" in r
+                   for r in sample["reasons"]), sample["reasons"]

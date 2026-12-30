@@ -18,11 +18,11 @@ from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
 
-from scripts import gen8_dataset_hygiene as hygiene
 from scripts.gen8_code_similarity import documents
 
 from . import frontier_sft as frontier
-from .frontier_sources import COMMIT, text
+from .frontier_hygiene import contaminated, words
+from .frontier_sources import COMMIT, DIFF_KINDS, text
 
 
 # Keep the runner's read and test interfaces, but change how it locates and applies edits.
@@ -38,19 +38,10 @@ _TARGETED = {
         ("edit_text", "Replace exactly one occurrence or report a mismatch.", ("document", "before", "after")),
     ),
 }
-_RESERVED = ("v5hld", "aplhld", "aplknw", "v5cfm", "oacfm", "privateconfirm")
 
 
 class _Rejected(Exception):
     """Drop one draw without logging any private trajectory text."""
-
-
-def _contaminated(record):
-    for field in frontier._strings(record):
-        compact = "".join(frontier._words(field))
-        if any(marker in compact for marker in _RESERVED):
-            return True
-    return bool(hygiene.contamination_hits(record, hygiene.heldout_benches()))
 
 
 def _payload(messages):
@@ -69,7 +60,7 @@ def _source_ok(source):
         return False
     if "kind" in source:
         return (source.keys() == common | {"kind", "sha256"}
-                and source["kind"] in ("kernel_patch", "config_diff")
+                and source["kind"] in DIFF_KINDS
                 and text(source["sha256"]) and re.fullmatch(r"[0-9a-f]{64}", source["sha256"]) is not None)
     if "path" in source:
         if not text(source["path"]):
@@ -89,7 +80,7 @@ def _checked_tasks(tasks):
         if (not isinstance(task, dict) or task.keys() != {"source", "query", "required_checks"}
                 or not _source_ok(task["source"])):
             raise ValueError("expected a Frontier task with verified source provenance")
-        if _contaminated(task) or frontier._has_hint({"messages": [], "task": task}, ""):
+        if contaminated(task) or frontier._has_hint({"messages": [], "task": task}, ""):
             raise ValueError("contaminated Frontier task")
         yield task
 
@@ -121,7 +112,7 @@ def _attempt(task, job, run, verify, hint=""):
             raise _Rejected("invalid_rollout")  # A final answer alone is not a tool trajectory.
         messages = job["messages"] + turns
         row = {"messages": messages, "tools": job["tools"]}
-        if _contaminated(row):
+        if contaminated(row):
             raise _Rejected("contaminated")
         if frontier._has_hint(row | {"payload": " ".join(_payload(messages))}, hint):
             raise _Rejected("hint_leak")
@@ -141,7 +132,7 @@ def _collect(task, job, run, verify, teacher, hints):
         raise _Rejected("failed_checks")
     hint = frontier._hint(task, first, teacher)
     if (not hint or len(hint) > 320 or len(hint.splitlines()) != 1 or "```" in hint
-            or frontier._has_hint({"messages": [], "hint": hint}, "") or _contaminated({"prompt": hint})):
+            or frontier._has_hint({"messages": [], "hint": hint}, "") or contaminated({"prompt": hint})):
         raise _Rejected("invalid_hint")
     hints.add(hint)
     repair = _attempt(task, job, run, verify, hint)
@@ -160,7 +151,7 @@ def _strip_at_sft(job, attempt, hint, hints):
     if row is None or not hints:
         return row
     payload = " ".join(_payload(attempt.turns))
-    if {"hint", "hints", "hinted", "teacher"}.intersection(frontier._words(payload)):
+    if {"hint", "hints", "hinted", "teacher"}.intersection(words(payload)):
         return None
     screen = row | {"payload": payload}
     if any(frontier._has_hint(screen, other) for other in hints if other != hint):

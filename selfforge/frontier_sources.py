@@ -10,10 +10,11 @@ from statistics import median
 from typing import TypeGuard
 from urllib.parse import quote
 
-from .reverse_query import QueryWriter, check_public
+from .reverse_query import QueryWriter, check_synthesis
 
 REPO = re.compile(r"[\w-]+/[A-Za-z0-9_][A-Za-z0-9_.-]*", re.ASCII)
 COMMIT = re.compile(r"[a-f0-9]{40}")
+DIFF_KINDS = ("kernel_patch", "systems_patch", "config_diff")
 
 
 def text(value) -> TypeGuard[str]:
@@ -24,6 +25,18 @@ def check_names(names):
     if not isinstance(names, list) or not names or not all(map(text, names)) or len(set(names)) != len(names):
         raise ValueError("required_checks must be a nonempty list of distinct check names")
     return names
+
+
+def _test_oracles(spec, checks):
+    if "test_oracles" not in spec:
+        return []
+    oracles = spec["test_oracles"]
+    if not isinstance(oracles, dict) or oracles.keys() != set(checks):
+        raise ValueError("test_oracles must describe exactly the required checks")
+    for value in oracles.values():
+        if not text(value) or not value.isprintable():
+            raise ValueError("each test oracle needs a single line of expected behavior")
+    return [oracles[name] for name in checks]
 
 
 def _source_spec(spec):
@@ -49,9 +62,11 @@ def _verified_commit(metadata, check):
     return oid
 
 
-def _artifact(repo, pr, path, oid, files, github):
+def _artifact(repo, base, path, oid, files, github):
     if path is None:
-        return github(["pr", "diff", str(pr), "--repo", repo])
+        diff = github(["api", f"repos/{repo}/compare/{base}...{oid}", "-H", "Accept: application/vnd.github.diff"])
+        _validate_diff(diff)
+        return diff
     if (not text(path) or PurePosixPath(path).is_absolute() or ".." in PurePosixPath(path).parts
             or path not in {file["path"] for file in files}):
         raise ValueError("artifact path must be a changed repository file in the merged PR")
@@ -70,20 +85,24 @@ def _validate_diff(diff: str) -> None:
         raise ValueError("expected a clean text diff with valid hunks")
 
 
-def _local_diff(spec):
-    if set(spec) != {"kind", "diff", "verification", "required_checks"}:
-        raise ValueError("a local deliverable needs only kind, diff, verification and required_checks")
-    kind, diff, receipt = spec["kind"], spec["diff"], spec["verification"]
-    if kind not in ("kernel_patch", "config_diff") or not text(diff) or not isinstance(receipt, dict):
-        raise ValueError("expected a verified kernel_patch or config_diff")
+def _verified_receipt(receipt, diff):
     repo, base, check = receipt.get("repo"), receipt.get("base_commit"), receipt.get("source_check")
     if (not text(repo) or not REPO.fullmatch(repo) or not text(base) or not COMMIT.fullmatch(base)
             or not text(check) or receipt.get("conclusion") != "SUCCESS"
             or receipt.get("sha256") != hashlib.sha256(diff.encode()).hexdigest()):
         raise ValueError("expected a verified source check, pinned checkout and matching diff digest")
+    return {"repo": repo, "base_commit": base, "source_check": check, "sha256": receipt["sha256"]}
+
+
+def _local_diff(spec):
+    if spec.keys() - {"test_oracles"} != {"kind", "diff", "verification", "required_checks"}:
+        raise ValueError("expected kind, diff, verification, required_checks and optional test_oracles")
+    kind, diff, receipt = spec["kind"], spec["diff"], spec["verification"]
+    if kind not in DIFF_KINDS or not text(diff) or not isinstance(receipt, dict):
+        raise ValueError("expected a verified kernel_patch, systems_patch or config_diff")
+    source = _verified_receipt(receipt, diff)
     _validate_diff(diff)
-    return {"repo": repo, "base_commit": base, "source_check": check,
-            "kind": kind, "sha256": receipt["sha256"]}, diff
+    return {**source, "kind": kind}, diff
 
 
 def _deliverable(spec, github):
@@ -99,7 +118,7 @@ def _deliverable(spec, github):
     if not COMMIT.fullmatch(base) or base == oid:
         raise ValueError("deliverable lacks a verified pre-merge parent commit")
     path = spec.get("path")
-    artifact = _artifact(repo, pr, path, oid, metadata.get("files", []), github)
+    artifact = _artifact(repo, base, path, oid, metadata.get("files", []), github)
     if not text(artifact):
         raise ValueError("empty verified deliverable")
     source = {"repo": repo, "pr": pr, "merge_commit": oid, "base_commit": base, "source_check": check}
@@ -119,8 +138,10 @@ def reverse_queries(manifest, seed_prompts, generate, github, *, candidates=1):
     for spec in manifest:
         source, artifact = _deliverable(spec, github)
         checks = check_names(spec.get("required_checks"))
+        oracles = _test_oracles(spec, checks)
         for value in (*source.values(), *checks):
             if isinstance(value, str):
-                check_public(value)
-        tasks.append({"source": source, "query": writer.write(artifact), "required_checks": checks})
+                check_synthesis(value)
+        query = writer.write(artifact, oracles=oracles, checks=[source["source_check"], *checks])
+        tasks.append({"source": source, "query": query, "required_checks": checks})
     return tasks, {"queries": len(tasks), "median_words": median(len(t["query"].split()) for t in tasks)}

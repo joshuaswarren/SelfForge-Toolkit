@@ -1,12 +1,12 @@
 {
   "schema": "selfforge/swap-live-replay/v1",
-  "created_at": "2026-12-30T02:25:45Z",
+  "created_at": "2026-12-30T04:21:26Z",
   "model": {
     "id": "meta-llama/Meta-Llama-3-8B",
     "revision": "2a19e7532fb544cfd164c65a1b045bb415e14924890a8abee0ec84644f66f61f"
   },
   "runtime": "llama.cpp b13806, Q4_K_M, CPU, llama3 chat template, temperature 0",
-  "pack_manifest_sha256": "4db16f834950c6025d93ada9798f3d61bdc88b6b5b41c8427319135c1e354c53",
+  "pack_manifest_sha256": "95be63b186174a0cfa6896b2f2feca1b0440cc76086497b2e03cdcf269f84796",
   "cases_sha256": "0c62c46d443c71b11e654e1e1ca921eb9abf0a595a27b1ebca87cacfc7101da0",
   "policy_sha256": "1107f2eeff9f9bfada0a74a58be96f383b5077dbca56d4d305f35ab7d430c97e",
   "cases": 158,
@@ -15,48 +15,32 @@
   "pass_rate": 0.45569620253164556,
   "pass_rates": {
     "workflow_evals": {
-      "swap": {
-        "passed": 72,
-        "cases": 158,
-        "pass_rate": 0.45569620253164556
-      },
-      "frozen_baseline": {
-        "passed": 155,
-        "cases": 158,
-        "pass_rate": 0.9810126582278481
-      },
+      "passed": 72,
+      "total": 158,
+      "pass_rate": 0.45569620253164556,
+      "baseline_passed": 155,
+      "baseline_pass_rate": 0.9810126582278481,
+      "below_baseline": true,
       "model_ran": true
     },
     "failure_datasets": {
-      "swap": {
-        "passed": 1,
-        "cases": 2,
-        "pass_rate": 0.5
-      },
-      "frozen_baseline": {
-        "passed": 2,
-        "cases": 2,
-        "pass_rate": 1.0
-      },
+      "passed": 1,
+      "total": 2,
+      "pass_rate": 0.5,
+      "baseline_passed": 2,
+      "baseline_pass_rate": 1.0,
+      "below_baseline": true,
       "model_ran": true
     },
-    "memory_recall": {
-      "swap": {
-        "passed": 4,
-        "cases": 4,
-        "pass_rate": 1.0
-      },
-      "frozen_baseline": {
-        "passed": 4,
-        "cases": 4,
-        "pass_rate": 1.0
-      },
+    "remnic_recall": {
+      "passed": 4,
+      "total": 4,
+      "pass_rate": 1.0,
+      "baseline_passed": 4,
+      "baseline_pass_rate": 1.0,
+      "below_baseline": false,
       "model_ran": false
     }
-  },
-  "prompt_tokens": {
-    "min": 557,
-    "max": 645
   },
   "failure_datasets": {
     "curated": {
@@ -829,9 +813,14 @@
     },
     "model_latency_ms": {
       "calls": 158,
-      "p50": 7875.19915499999,
-      "p95": 12787.631685000008,
-      "max": 29717.466186999998
+      "p50": 5056.170951000013,
+      "p95": 9188.471116999992,
+      "max": 16689.855064
     }
+  },
+  "prompts": {
+    "cases": 158,
+    "min_tokens": 557,
+    "max_tokens": 645
   }
 }

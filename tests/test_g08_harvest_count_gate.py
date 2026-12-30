@@ -163,16 +163,22 @@ def test_a_refused_reproduce_exits_2(repo, tmp_path, capsys):
 
 
 def test_the_committed_receipt_reproduces_and_records_the_shortfall():
-    """The receipt in data/receipts must match the checkout, and 0/500 is a recorded fact."""
+    """The receipt in data/receipts must match the checkout and record the honest count.
+
+    The verified count moves as the live loop records in-band turns (0 before the
+    stamper shipped, then the first closed turns); what must not move is the
+    honesty invariant: the receipt matches the recomputation, and the shortfall
+    is exactly what the recomputed count leaves to 500."""
     receipt_path = ROOT / "data" / "receipts" / "g08_rsi3_harvest_receipt.json"
     report = gate.check(receipt_path, repo_root=ROOT)
     assert report["problems"] == []
-    assert report["verified"] == 0
-    assert report["target"] == 500
-    assert report["target_met"] is False
-    assert report["shortfall"] == 500
+    verified, target = report["verified"], report["target"]
+    assert isinstance(verified, int) and verified >= 0
+    assert target == 500
+    assert report["target_met"] == (verified >= target)
+    assert report["shortfall"] == max(0, target - verified)
     assert gate.main([]) == 0  # the CI honesty gate passes on the committed receipt
-    assert gate.main(["--require-target"]) == 1  # the goal gate is open until 500 close
+    assert gate.main(["--require-target"]) == (0 if report["target_met"] else 1)
 
 
 def test_ci_runs_the_count_gate():

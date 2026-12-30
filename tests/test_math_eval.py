@@ -425,7 +425,7 @@ def test_evaluate_pass_at_k_bounds_count_unknowns_both_ways():
 def test_verdict_boundaries():
     def report(lower, upper, n_unknown):
         return {"n_unknown": n_unknown, "mean_pass_at_k_lower": lower,
-                "mean_pass_at_k_upper": upper}
+                "mean_pass_at_k_upper": upper, "tasks": []}
 
     # boundary: mean_lower == min_score passes when there are no unknowns
     assert me.verdict_for(report(0.5, 0.75, 0), 0.5) == "PASS"

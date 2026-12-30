@@ -32,7 +32,12 @@ Guarantees, all tested:
     ``mean_lower >= min_score``; ``FAIL`` when even the upper bound
     misses ``min_score``; otherwise ``INCONCLUSIVE``. Receipts are
     deterministic: sorted keys, ``allow_nan=False``, no timestamps, no
-    absolute temp paths.
+    absolute temp paths;
+  * formal tasks -- a task with ``"verification": "formal_lan"`` needs a
+    valid Lean 4 kernel receipt from at least one rollout, whatever
+    ``min_score`` says. Without one the verdict is never ``PASS``. The
+    receipt is embedded in the report. ``formal_lean`` is accepted as the
+    same mark; any other value is refused.
 
 Exit codes follow the repo convention: 0 pass, 44 refuse/fail,
 3 inconclusive, 2 bad usage.
@@ -65,6 +70,10 @@ REFUSE = 44
 INCONCLUSIVE = 3
 
 SPLITS = ("train", "heldout")
+
+# ``formal_lan`` is the mark's name in goal G45; the other spelling must not
+# be a way to skip the gate.
+FORMAL_MARKS = ("formal_lan", "formal_lean")
 
 DEFAULT_MAX_TOKENS = 8192
 
@@ -165,6 +174,10 @@ def check_suite(suite, root, split=None) -> list[str]:
             else:
                 seen_ids[tid] = i
 
+        if "verification" in t and t["verification"] not in FORMAL_MARKS:
+            refusals.append(f"{where}: unknown verification "
+                            f"{t['verification']!r} (expected "
+                            f"{FORMAL_MARKS[0]!r})")
         for msg in _refuse_rel_field(where, "instruction", t.get("instruction")):
             refusals.append(msg)
         instruction = t.get("instruction")
@@ -279,7 +292,8 @@ def load_tasks(suite, root, split=None) -> list[dict]:
         tasks.append({"task_id": t["task_id"], "split": t.get("split"),
                       "challenge_sha256": digest,
                       "challenge_text": challenge,
-                      "instruction_text": instruction})
+                      "instruction_text": instruction,
+                      "formal": t.get("verification") in FORMAL_MARKS})
     return tasks
 
 
@@ -350,6 +364,16 @@ def _run_rollout(task, sample_index, generate, grade_fn) -> dict:
         row["verdict"] = receipt.get("verdict") or "inconclusive"
         return row
     reward = receipt.get("reward")
+    if reward == 1.0 and task.get("formal"):
+        import lean_proof_gate  # sibling in scripts/, same-dir import
+
+        problems = lean_proof_gate.kernel_receipt_problems(
+            receipt, task.get("challenge_sha256"))
+        if problems:
+            row["verdict"] = "invalid-kernel-receipt"
+            row["error"] = "; ".join(problems)
+            return row
+        row["kernel_receipt"] = receipt
     if reward == 1.0:
         row["class"] = "verified"
     elif reward == 0.0:
@@ -397,7 +421,12 @@ def evaluate(suite_tasks, generate, grade_fn, *, samples, k, split,
         challenge_text = task.get("challenge_text", "")
         digest = (task.get("challenge_sha256")
                   or hashlib.sha256(challenge_text.encode("utf-8")).hexdigest())
+        formal = ({"formal_lan": True,
+                   "has_kernel_receipt": any("kernel_receipt" in r
+                                             for r in sample_rows)}
+                  if task.get("formal") else {})
         rows.append({
+            **formal,
             "task_id": task["task_id"], "challenge_sha256": digest,
             "n_samples": samples, "n_verified": per["verified"],
             "n_failed": per["failed"], "n_unknown": per["unknown"],
@@ -420,12 +449,24 @@ def evaluate(suite_tasks, generate, grade_fn, *, samples, k, split,
         "tasks": rows}
 
 
+def missing_kernel_receipts(report) -> list[str]:
+    """Ids of formal tasks with no valid Lean 4 kernel receipt."""
+    return [r["task_id"] for r in report["tasks"]
+            if r.get("formal_lan") and not r["has_kernel_receipt"]]
+
+
 def verdict_for(report, min_score) -> str:
     """PASS iff no unknowns and the conservative bound clears min_score.
 
     With unknowns in the mix PASS is unreachable: the run is FAIL when
-    even the upper bound misses min_score, INCONCLUSIVE otherwise.
+    even the upper bound misses min_score, INCONCLUSIVE otherwise. A formal
+    task whose every rollout was graded and none verified is a FAIL at any
+    min_score.
     """
+    missing = set(missing_kernel_receipts(report))
+    if any(r["task_id"] in missing and r["n_unknown"] == 0
+           for r in report["tasks"]):
+        return "FAIL"
     if report["n_unknown"] == 0 and report["mean_pass_at_k_lower"] >= min_score:
         return "PASS"
     if report["mean_pass_at_k_upper"] < min_score:
@@ -662,6 +703,9 @@ def main(argv=None, *, grade_fn=None) -> int:
     report = evaluate(tasks, generate, grade_fn, samples=args.samples,
                       k=args.k, split=args.split, model=args.model,
                       temperature=args.temperature)
+    for tid in missing_kernel_receipts(report):
+        print(f"[math-eval] formal_lan task {tid!r} has no valid Lean 4 "
+              f"kernel receipt", file=sys.stderr)
     receipt = build_receipt(report, suite=suite.get("suite"),
                             manifest_sha256=manifest_sha256,
                             min_score=args.min_score)

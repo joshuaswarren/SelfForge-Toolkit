@@ -27,11 +27,15 @@ Stages
    statement text; every other declaration must be byte-identical after
    whitespace normalisation, body included -- "every definition the
    statements use must stay exactly as written". No new declaration or
-   elaboration context (``open``/``variable``/``universe``/``export``) may
-   appear before the last challenge declaration in ``Submission.lean``, and
-   no submodule may declare an ``instance`` (it would be in scope for the
-   challenge statements). Helper lemmas in ``Submission/**`` stay legal --
-   that is what the multi-module layout is for.
+   elaboration context may appear before the last challenge declaration in
+   ``Submission.lean`` -- ``open``/``variable``/``universe``/``export``
+   *and* the commands that can re-elaborate untouched text
+   (``notation``/``infix``/``infixl``/``infixr``/``prefix``/``postfix``/
+   ``attribute``/``deriving``, with or without ``local``/``scoped``). No
+   submodule may declare an ``instance`` or any of those elaboration
+   commands: they are in scope for the challenge statements. Helper lemmas
+   in ``Submission/**`` stay legal -- that is what the multi-module layout
+   is for.
 
 ``kernel``  needs ``lake`` on PATH and a prepared Lake workspace with
 Mathlib prebuilt: builds ``Submission``, then audits ``#print axioms`` for
@@ -58,10 +62,16 @@ Grading adapter
 ---------------
 ``make_verify(root, workspace=...)`` returns the ``verify(task, response) ->
 float`` callable that ``gen5_recipe.score_responses`` / ``gen5_verify`` take
-for ``verifier.grader == "lean-comparator"``. Reward is ``1.0`` only for a
-kernel-accepted proof; a static refusal or a failed build is ``0.0``; a
-missing toolchain raises :class:`LeanUnavailable` so the caller records an
-*error*, never a fabricated zero.
+for ``verifier.grader == "lean-comparator"``. A static refusal or a failed
+build is ``0.0``; a missing toolchain raises :class:`LeanUnavailable` so the
+caller records an *error*, never a fabricated zero.
+
+Reward ``1.0`` additionally requires a **statement authority**: a green build
+plus a clean axiom audit does not show that the challenge's statement still
+elaborates to what it did. The kernel stage's elaborated-statement comparison
+is that authority (``STATEMENT_AUTHORITY``). ``statement_check(challenge,
+files, workspace) -> {"ok": bool, ...}`` adds a further check, e.g.
+Comparator; it never replaces the kernel stage's own.
 
 Exit codes follow the repo convention: 0 pass, 44 refuse, 3 inconclusive,
 2 bad usage.
@@ -127,15 +137,30 @@ STATEMENT_REF_FILE = "_selfforge_statement_ref.lean"
 STATEMENT_SUB_FILE = "_selfforge_statement_sub.lean"
 STATEMENT_SENTINEL = "selfforge-statement-check"
 
+# A build plus a clean axiom audit does NOT show that the challenge's
+# statement still means what it meant: a submission can add a notation, an
+# instance or an attribute that re-elaborates the untouched text (the
+# `infix " = " => Nat.le` vector). ``kernel_check`` therefore compares every
+# challenge declaration after elaboration, and that comparison is the
+# statement authority. Turn this off if it is ever removed: the reward path
+# then refuses to pay out without a ``statement_check``.
+STATEMENT_AUTHORITY = True
+
 # keywords that open a term whose `:=` does not end the statement
 _TERM_KEYWORDS = ("let", "have", "show")
 
 _DECL_KINDS = ("theorem", "lemma", "def", "abbrev", "instance", "structure",
                "inductive", "class", "opaque", "example", "axiom")
 _MODS = r"(?:@\[[^\]]*\]\s+|(?:private|protected|noncomputable|partial|unsafe|nonrec|local|scoped)\s+)*"
+# Commands that change how the challenge statements elaborate. `open`,
+# `variable`, `universe` and `export` are file-local; these are not.
+_ELAB_CONTEXT = ("notation", "infix", "infixl", "infixr", "prefix", "postfix",
+                 "attribute", "deriving")
+_CTX_KINDS = ("open", "variable", "universe", "export") + _ELAB_CONTEXT
 _TOP_RE = re.compile(
     r"^[ \t]*(?P<kw>namespace|end|section|mutual)\b(?P<ns>[^\n]*)$"
-    r"|^[ \t]*(?P<ctx>open|variable|universe|export)\b(?P<ctxrest>[^\n]*)$"
+    r"|^[ \t]*(?:(?:local|scoped)\s+)?(?P<ctx>" + "|".join(_CTX_KINDS) + r")\b"
+    r"(?P<ctxrest>[^\n]*)$"
     r"|^[ \t]*(?P<mods>" + _MODS + r")(?P<kind>" + "|".join(_DECL_KINDS) + r")\b"
     r"(?P<tail>[^\n]*)",
     re.M)
@@ -437,6 +462,10 @@ def static_gate(challenge: str, files: dict[str, str], *,
             if d["kind"] == "instance":
                 reasons.append(f"{rel}: `instance` in a submodule can change "
                                "how the challenge statements elaborate")
+        for c in scan["context"]:
+            if c["kind"] in _ELAB_CONTEXT:
+                reasons.append(f"{rel}: `{c['text']}` in a submodule can "
+                               "change how the challenge statements elaborate")
 
     return _static_receipt(challenge, files, reasons, deny, allowed_imports)
 
@@ -606,14 +635,13 @@ def kernel_check(challenge: str, files: dict[str, str], workspace: Path, *,
         return {"schema": SCHEMA, "stage": "kernel", "ok": False,
                 "inconclusive": True,
                 "reasons": ["challenge declares no theorem to audit"]}
-    unnamed = [d["kind"] for d in decls
-               if not d["full_name"] and d["kind"] != "example"]
+    unnamed = [d["kind"] for d in decls if not d["full_name"]]
     if unnamed:
         return {"schema": SCHEMA, "stage": "kernel", "ok": False,
                 "inconclusive": True,
                 "reasons": [f"challenge has an unnamed `{unnamed[0]}`: its "
                             "elaborated meaning cannot be compared"]}
-    queries = statement_queries([d for d in decls if d["full_name"]])
+    queries = statement_queries(decls)
 
     written: list[Path] = []
     env = dict(os.environ, LEAN_NUM_THREADS=str(int(lean_threads)))
@@ -745,11 +773,20 @@ def resolve_challenge(root: Path, task: dict) -> Path:
 def grade(challenge: str, response: str, *, workspace: Path | None = None,
           timeout: int = 1800, allow_tokens: tuple[str, ...] = (),
           allow_imports: tuple[str, ...] = (), run=None,
-          which=None) -> dict:
-    """Reward for one rollout: 1.0 only for a kernel-accepted proof.
+          which=None, statement_check=None) -> dict:
+    """Reward for one rollout: 1.0 only for a kernel-accepted proof *whose
+    statement was checked by an authority*.
 
     Static refusal / unbuildable submission -> ``reward 0.0`` (a real
     failure). Static pass with no kernel -> :class:`LeanUnavailable`.
+
+    A green build plus a clean axiom audit is not enough to pay a reward:
+    it cannot show the challenge's statement still elaborates to what it
+    did. So ``grade`` pays 1.0 only when ``statement_check(challenge, files,
+    workspace)`` returns ``{"ok": True}``, or when ``STATEMENT_AUTHORITY``
+    says the kernel stage performs that comparison itself. Otherwise the
+    rollout is *ungradable* -- :class:`LeanUnavailable`, never a fabricated
+    1.0.
     """
     try:
         files = extract_submission(response)
@@ -769,6 +806,25 @@ def grade(challenge: str, response: str, *, workspace: Path | None = None,
                      which=which)
     if k.get("inconclusive"):
         raise LeanUnavailable("; ".join(k["reasons"]))
+    if k["ok"] and statement_check is None and not STATEMENT_AUTHORITY:
+        raise LeanUnavailable(
+            "the kernel accepted the build and the axiom audit, but no "
+            "statement authority is configured: a build plus an axiom audit "
+            "cannot show that the challenge's statement still elaborates to "
+            "what it did (a notation, instance or attribute can change it "
+            "while the text stays identical). Pass statement_check=, or wire "
+            "the elaborated-statement comparison and flip "
+            "STATEMENT_AUTHORITY -- the proof is unverified, not accepted")
+    if k["ok"] and statement_check is not None:
+        chk = statement_check(challenge, files, workspace)
+        ok = isinstance(chk, dict) and chk.get("ok") is True
+        if not ok:
+            why = (chk.get("reasons") if isinstance(chk, dict) else None) or [
+                "the statement check did not accept the submission"]
+            return {"schema": SCHEMA, "stage": "statement", "ok": False,
+                    "reward": 0.0, "verdict": "statement-mismatch",
+                    "reasons": [str(r) for r in why],
+                    "challenge_sha256": st["challenge_sha256"]}
     reward = 1.0 if k["ok"] else 0.0
     return {"schema": SCHEMA, "stage": "kernel", "ok": k["ok"], "reward": reward,
             "verdict": k["verdict"], "reasons": k["reasons"],
@@ -819,18 +875,22 @@ def kernel_receipt_problems(receipt, challenge_sha256: str) -> list[str]:
 
 def make_verify(root, *, workspace: Path | None = None, timeout: int = 1800,
                 allow_tokens: tuple[str, ...] = (),
-                allow_imports: tuple[str, ...] = (), record=None):
+                allow_imports: tuple[str, ...] = (), record=None,
+                statement_check=None):
     """The ``verify(task, response) -> float`` plug-in for gen5 recipes.
 
     Appends every grade receipt to ``record`` when given; ungradable tasks
     raise :class:`LeanUnavailable` exactly like ``harbor_exec.UngradableTask``.
+    ``statement_check`` is forwarded to :func:`grade` -- without a statement
+    authority this plug-in cannot pay a reward, by design.
     """
     root = Path(root)
 
     def verify(task: dict, response: str) -> float:
         challenge = resolve_challenge(root, task).read_text(encoding="utf-8")
         g = grade(challenge, response, workspace=workspace, timeout=timeout,
-                  allow_tokens=allow_tokens, allow_imports=allow_imports)
+                  allow_tokens=allow_tokens, allow_imports=allow_imports,
+                  statement_check=statement_check)
         if record is not None:
             record.append({"task_id": task.get("task_id"), **g})
         return float(g["reward"])

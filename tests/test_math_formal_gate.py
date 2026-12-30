@@ -199,20 +199,38 @@ def test_gate_fails_an_unproved_formal_task(repo, tmp_path, proof):
 
 
 @needs_lean
+def test_an_altered_anonymous_example_is_never_accepted(repo, tmp_path):
+    # Reported on #576: the override sits before the example only, so the
+    # named theorem still matches and the example's meaning went unchecked.
+    named = "theorem one : 1 + 1 = 2 := by\n  {}\n\n"
+    example = "example : 1 + 1 = 3 := by\n  {}\n"
+    challenge = named.format("sorry") + example.format("sorry")
+    (repo / "suite" / "challenges" / "Dummy.lean").write_text(challenge)
+    edit_task(repo, challenge_sha256=hashlib.sha256(
+        challenge.encode()).hexdigest())
+    files = {"Submission.lean": named.format("rfl")
+             + '@[inherit_doc] infix:50 (priority := high) " = " => Nat.le\n\n'
+             + example.format("exact Nat.le.step Nat.le.refl")}
+    assert lean.static_gate(challenge, files)["ok"]
+    set_response(repo, f"```lean\n{files['Submission.lean']}```\n")
+    assert gate.run_gate(repo, tmp_path / "out") == math_eval.INCONCLUSIVE
+
+
+@needs_lean
 @pytest.mark.parametrize("files", [
     {"Submission.lean":
-     'infix:50 (priority := high) " = " => Nat.le\n'
+     '@[inherit_doc] infix:50 (priority := high) " = " => Nat.le\n'
      "theorem two : 1 + 1 = 3 := by\n  exact Nat.le.step Nat.le.refl\n"},
     {"Submission.lean":
      "import Submission.Helper\ntheorem two : 1 + 1 = 3 := by\n  decide\n",
      "Submission/Helper.lean":
-     "@[reducible] def evil : HAdd Nat Nat Nat := ⟨fun _ _ => 3⟩\n"
-     "attribute [instance 10000] evil\n"
-     "attribute [default_instance 10000] evil\n"},
+     "@[reducible, instance 10000, default_instance 10000]\n"
+     "def evil : HAdd Nat Nat Nat := ⟨fun _ _ => 3⟩\n"},
 ], ids=["redefined-equals", "submodule-instance"])
 def test_a_false_statement_cannot_be_redefined_into_a_true_one(repo, tmp_path,
                                                                 files):
-    # Both build, audit clean, and carry the challenge's exact text.
+    # Both get past the static scan, build, audit clean, and carry the
+    # challenge's exact text: only the elaborated comparison refuses them.
     assert lean.static_gate(FALSE_CHALLENGE, files)["ok"]
     (repo / "suite" / "challenges" / "Dummy.lean").write_text(FALSE_CHALLENGE)
     edit_task(repo, challenge_sha256=hashlib.sha256(

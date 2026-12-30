@@ -200,6 +200,69 @@ def test_new_open_before_the_statements_is_refused():
     assert any("new `open Finset`" in r for r in reasons(text))
 
 
+# Regression: commands that re-elaborate untouched statement text. The
+# statement text is identical, so only the elaborated meaning changes --
+# `infix " = " => Nat.le` turns a false equality into a provable one.
+ELAB_VECTORS = [
+    'notation:50 a " + " b => 0',
+    'infix:50 " = " => Nat.le',
+    'infixl:50 " <+> " => Nat.add',
+    'infixr:50 " <+> " => Nat.add',
+    'prefix:50 "!!" => Nat.succ',
+    'postfix:50 "!!" => Nat.succ',
+    'local notation "++" => Nat.add',
+    'scoped notation "++" => Nat.add',
+    "attribute [instance] myInst",
+    "deriving instance Foo for Bar",
+]
+
+
+@pytest.mark.parametrize("vector", ELAB_VECTORS)
+def test_elaboration_command_before_the_statements_is_refused(vector):
+    ch = "import Mathlib\n\ntheorem t : 1 + 1 = 2 := by\n  sorry\n"
+    sub = f"import Mathlib\n\n{vector}\n\ntheorem t : 1 + 1 = 2 := by\n  decide\n"
+    r = gate.static_gate(ch, {"Submission.lean": sub})
+    assert not r["ok"], f"{vector!r} slipped through the static gate"
+    assert any(vector.split()[0] in x for x in r["reasons"]), r["reasons"]
+
+
+def test_elaboration_command_after_the_statements_is_allowed():
+    ch = "import Mathlib\n\ntheorem t : 1 + 1 = 2 := by\n  sorry\n"
+    sub = ("import Mathlib\n\ntheorem t : 1 + 1 = 2 := by\n  decide\n\n"
+           'notation:50 a " + " b => 0\n')
+    assert gate.static_gate(ch, {"Submission.lean": sub})["ok"]
+
+
+def test_elaboration_command_the_challenge_itself_declares_is_allowed():
+    ch = ('import Mathlib\n\nnotation:50 a " + " b => 0\n\n'
+          "theorem t : 1 + 1 = 2 := by\n  sorry\n")
+    sub = ch.replace("sorry", "decide")
+    assert gate.static_gate(ch, {"Submission.lean": sub})["ok"]
+
+
+@pytest.mark.parametrize("vector", ['infix:50 " = " => Nat.le',
+                                    "attribute [instance] myInst",
+                                    'notation:50 a " + " b => 0'])
+def test_elaboration_command_in_a_submodule_is_refused(vector):
+    ch = "import Mathlib\n\ntheorem t : 1 + 1 = 2 := by\n  sorry\n"
+    sub = ("import Mathlib\nimport Submission.Mod\n\n"
+           "theorem t : 1 + 1 = 2 := by\n  decide\n")
+    r = gate.static_gate(ch, {"Submission.lean": sub,
+                              "Submission/Mod.lean": vector + "\n"})
+    assert not r["ok"]
+    assert any("submodule" in x for x in r["reasons"]), r["reasons"]
+
+
+def test_file_local_context_in_a_submodule_stays_legal():
+    ch = "import Mathlib\n\ntheorem t : 1 + 1 = 2 := by\n  sorry\n"
+    sub = ("import Mathlib\nimport Submission.Mod\n\n"
+           "theorem t : 1 + 1 = 2 := by\n  decide\n")
+    mod = "open Nat\nvariable (n : Nat)\ntheorem helper : True := trivial\n"
+    r = gate.static_gate(ch, {"Submission.lean": sub,
+                              "Submission/Mod.lean": mod})
+    assert r["ok"], r["reasons"]
+
+
 def test_statement_with_a_let_in_its_type_is_compared_past_the_let():
     ch = ("theorem t : let x := 1; x = 1 := by\n  sorry\n")
     sub = ("theorem t : let x := 2; x = 1 := by\n  rfl\n")
@@ -441,11 +504,17 @@ def test_kernel_uncomparable_statements_are_inconclusive(tmp_path, bad, which_fi
     assert not r["ok"] and r["inconclusive"]
 
 
-def test_kernel_unnamed_challenge_instance_is_inconclusive(tmp_path):
-    challenge = "instance : Inhabited Nat := ⟨0⟩\ntheorem t : 1 = 1 := by\n  sorry\n"
+@pytest.mark.parametrize("kind,decl", [
+    ("instance", "instance : Inhabited Nat := ⟨0⟩"),
+    ("example", "example : 1 + 1 = 3 := by\n  sorry"),
+    ("example", "example (n : Nat) : n = n + 1 := by\n  sorry"),
+])
+def test_kernel_unnamed_challenge_declaration_is_inconclusive(tmp_path, kind, decl):
+    challenge = f"theorem t : 1 = 1 := by\n  sorry\n\n{decl}\n"
     r = gate.kernel_check(challenge, files(), workspace(tmp_path),
                          run=FakeRun(), which=lambda _: "/bin/lake")
-    assert r["inconclusive"] and "unnamed `instance`" in r["reasons"][0]
+    assert not r["ok"] and r["inconclusive"]
+    assert f"unnamed `{kind}`" in r["reasons"][0]
 
 
 def test_kernel_build_failure_is_a_definite_failure(tmp_path):
@@ -567,12 +636,86 @@ def test_grade_never_accepts_without_a_kernel():
         gate.grade(CHALLENGE, resp)
 
 
-def test_grade_accepted_proof_is_one(tmp_path):
+def test_grade_without_a_statement_authority_is_ungradable(tmp_path, monkeypatch):
+    """A green build + clean axiom audit is not a reward: it cannot show the
+    challenge's statement still elaborates to what it did."""
+    monkeypatch.setattr(gate, "STATEMENT_AUTHORITY", False)
+    resp = "```lean\n" + GOOD + "```\n"
+    with pytest.raises(gate.LeanUnavailable) as e:
+        gate.grade(CHALLENGE, resp, workspace=workspace(tmp_path),
+                   run=FakeRun(build=proc(0), audit=proc(0, CLEAN_AUDIT)),
+                   which=lambda _: "/bin/lake")
+    assert "statement authority" in str(e.value)
+
+
+@pytest.mark.parametrize("authority,check", [
+    (True, None), (False, lambda c, f, w: {"ok": True})],
+    ids=["kernel-comparison", "external-check"])
+def test_grade_accepted_proof_is_one_with_a_statement_authority(
+        tmp_path, monkeypatch, authority, check):
+    monkeypatch.setattr(gate, "STATEMENT_AUTHORITY", authority)
     resp = "```lean\n" + GOOD + "```\n"
     g = gate.grade(CHALLENGE, resp, workspace=workspace(tmp_path),
                    run=FakeRun(build=proc(0), audit=proc(0, CLEAN_AUDIT)),
-                   which=lambda _: "/bin/lake")
+                   which=lambda _: "/bin/lake", statement_check=check)
     assert g["reward"] == 1.0 and g["verdict"] == "accepted"
+
+
+def test_an_external_check_cannot_override_the_kernel_comparison(tmp_path):
+    resp = "```lean\n" + GOOD + "```\n"
+    g = gate.grade(CHALLENGE, resp, workspace=workspace(tmp_path),
+                   run=FakeRun(build=proc(0), audit=proc(0, CLEAN_AUDIT),
+                               sub=proc(0, STATEMENTS.replace("@Eq.{1} Nat",
+                                                              "Nat.le"))),
+                   which=lambda _: "/bin/lake",
+                   statement_check=lambda c, f, w: {"ok": True})
+    assert g["reward"] == 0.0 and g["verdict"] == "refused"
+
+
+def test_grade_statement_mismatch_is_zero(tmp_path):
+    resp = "```lean\n" + GOOD + "```\n"
+    g = gate.grade(CHALLENGE, resp, workspace=workspace(tmp_path),
+                   run=FakeRun(build=proc(0), audit=proc(0, CLEAN_AUDIT)),
+                   which=lambda _: "/bin/lake",
+                   statement_check=lambda c, f, w: {
+                       "ok": False,
+                       "reasons": ["the submission's statements elaborate "
+                                   "differently from the challenge's"]})
+    assert g["reward"] == 0.0
+    assert g["verdict"] == "statement-mismatch"
+    assert "elaborate differently" in g["reasons"][0]
+
+
+def test_grade_statement_check_receives_the_challenge_and_files(tmp_path):
+    seen = {}
+
+    def check(challenge, files_, ws):
+        seen.update(challenge=challenge, files=files_, ws=ws)
+        return {"ok": True}
+
+    resp = "```lean\n" + GOOD + "```\n"
+    gate.grade(CHALLENGE, resp, workspace=workspace(tmp_path),
+               run=FakeRun(build=proc(0), audit=proc(0, CLEAN_AUDIT)),
+               which=lambda _: "/bin/lake", statement_check=check)
+    assert seen["challenge"] == CHALLENGE
+    assert set(seen["files"]) == {"Submission.lean"}
+    assert seen["ws"] == workspace(tmp_path)
+
+
+def test_make_verify_accepts_a_statement_check_and_still_refuses_statically(tmp_path):
+    root = tmp_path / "challenges"
+    root.mkdir()
+    (root / "custom.lean").write_text(CHALLENGE)
+    rec = []
+    verify = gate.make_verify(root, record=rec,
+                              statement_check=lambda c, f, w: {
+                                  "ok": False, "reasons": ["mismatch"]})
+    task = {"task_id": "lean/demo",
+            "verifier": {"kind": "harbor", "grader": "lean-comparator",
+                         "challenge": "custom.lean"}}
+    bad = GOOD.replace("  omega", "  sorry")   # static refusal, no kernel run
+    assert verify(task, "```lean\n" + bad + "```\n") == 0.0
+    assert rec[0]["verdict"] == "static-refused"
 
 
 def test_grade_build_failure_is_zero(tmp_path):

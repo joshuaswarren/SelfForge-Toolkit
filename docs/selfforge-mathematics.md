@@ -113,12 +113,22 @@ workspace, not a new way to install Lean.
   statement text and must stay in `Submission.lean`; every other challenge
   declaration must be identical body included (a redefined `def` would make
   the theorems true for the wrong reason); no new declaration or
-  elaboration context before the statements; no `instance` in a submodule.
+  elaboration context before the statements -- including the commands that
+  can re-elaborate untouched text (`notation`/`infix`/`prefix`/`postfix`/
+  `attribute`/`deriving`, with or without `local`/`scoped`); no `instance`
+  and no such command in a submodule.
   Fail-closed by construction: a missing toolchain, a dirty workspace, a
   timeout, an audit error or unparseable audit output is **inconclusive**
   (exit 3), never a pass and never a silent zero. `make_verify()` is the
   `verify=` plug-in the Gen-5 recipes expect; it raises `LeanUnavailable`
   rather than fabricating a reward.
+  **The reward path needs a statement authority.** A green build plus a
+  clean axiom audit cannot show that the challenge's statement still
+  elaborates to what it did. The kernel stage makes that comparison itself,
+  so `STATEMENT_AUTHORITY` is on and `grade()`/`make_verify()` can pay `1.0`.
+  With it off, a kernel-accepted proof is ungradable unless a
+  `statement_check` callable accepts it. A `statement_check` passed while it
+  is on is an additional check, never a replacement.
 - `scripts/math_eval.py` + `tests/test_math_eval.py`. Digest-pinned suite
   manifests, train/heldout leak and isolation audits, k-sample rollouts,
   and pass@k reported as a **[lower, upper] band** where every unverified
@@ -157,11 +167,16 @@ Claim to re-verify: the static statement check is a pre-filter, not the
 authority. It stops at the first top-level `:=`/`where` (with a
 `let`/`have`/`show` carve-out) and cannot see elaboration. Running real Lean
 showed this matters: a submission that redefined `=` or `+` passed the static
-stage, the build and the axiom audit for the text `1 + 1 = 3`. The kernel
-stage now also compares every challenge declaration after elaboration
-(`pp.all`), which refuses both. Comparator on a separate machine remains the
-independent check (M5). The older `g45_math_eval_smoke.json` receipt was made
-without a toolchain and says so.
+stage, the build and the axiom audit for the text `1 + 1 = 3`. Two layers now
+refuse that. The static stage treats `notation`, `infix`, `prefix`,
+`postfix`, `attribute` and `deriving` as elaboration context, in the root
+file and in submodules. The kernel stage compares every challenge declaration
+after elaboration (`pp.all`), which also catches forms the text scan misses,
+such as `@[inherit_doc] infix` or `@[instance] def`. A challenge declaration
+with no name, `example` included, cannot be printed and compared, so it is
+inconclusive. Comparator on a separate machine remains the independent check
+(M5). The older `g45_math_eval_smoke.json` receipt was made without a
+toolchain and says so.
 
 ## 6. Milestones
 

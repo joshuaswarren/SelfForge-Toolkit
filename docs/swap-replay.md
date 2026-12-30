@@ -27,7 +27,11 @@ evidence is refused; 2 for wrong arguments.
   in-process with the caller's rights; the replay refuses without the explicit `--run-graders`
   flag, and their bytes are re-checked against the manifest before import.
 - **Failure datasets** — every record re-digests to what the manifest froze, in-pack provenance
-  re-verifies against the re-read file bytes, and records naming suite cases still resolve.
+  re-verifies against the re-read file bytes, records naming suite cases still resolve, and the case
+  a record names must re-grade to its frozen verdict. Every swap replays the records itself: on
+  Llama-3-8B and Qwen2-7B a record's own text must also survive the tokenizer, and its case is graded
+  on what that tokenizer returns. Each entry in `swaps` holds its own `failures` counts; `regraded`
+  is how many records named a graded case.
 - **Memory recall** — for every `remnic-export-json/1` snapshot, every record re-verifies against
   the snapshot's own manifest, then every recall probe re-runs: a record is recalled when every
   token of the query is a substring of its path or content, and the recalled paths must equal the
@@ -117,6 +121,13 @@ Qwen2-7B's three frozen pass rates (workflow evals, failure datasets and Remnic 
 log and summary. Same-repository PRs also get a comment. The job fails if a rate falls or a sample
 count differs from `data/receipts/swap_replay_qwen2_pass_rate_2026-12-29.json`.
 These rates score the frozen evidence; Qwen2-7B is not run.
+
+The step `Assert the failure-dataset replay under each swap` (`scripts/swap_failure_replay.py`) prints
+the failure-dataset pass rate of both swaps next to their workflow and Remnic recall rates, in the
+same log, summary and comment. It fails when any failure record misses under either swap, and names
+the record. It refuses a run in which no record had a case to re-grade. Two of the three checked-in
+records name a case; the third, `reference-baseline-drift`, is checked on its bytes and text only.
+A record passes when its frozen verdict reproduces, so this is not a model's score on those cases.
 
 Parity is not the pass rate. `data/receipts/swap_replay_pass_rate_2026-12-29.json`, written by the
 last command below, records the frozen pass rate of the same pack: 155/158 (98.10%), with the three

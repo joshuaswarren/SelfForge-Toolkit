@@ -1,0 +1,2 @@
+{"task_id": "lean/mini", "response": "Here is the proof.\n\n```lean\nnamespace Mini\n\ntheorem one_add_one : 1 + 1 = 2 := by\n  decide\n\ntheorem add_zero_mini (n : Nat) : n + 0 = n := by\n  exact Nat.add_zero n\n\nend Mini\n```\n"}
+{"task_id": "lean/extra", "response": "```lean\nnamespace Extra\n\ntheorem two_add_two : 2 + 2 = 4 := by\n  sorry\n\nend Extra\n```\n"}

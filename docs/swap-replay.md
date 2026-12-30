@@ -112,6 +112,11 @@ support. It replayed Qwen2-7B alone without tokenization (`tokenization: null`):
 from the log of [run 52513576505](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52513576505).
 Qwen2-7B: 158/158 evals, 3/3 failure records, 4/4 probes, 1697/1697 strings, parity 1.0.
 
+On every run, `scripts/swap_replay_rates.py` logs Qwen2-7B's three pass rates (workflow evals, failure
+datasets, Remnic recall) to the job log, the job summary and the PR comment. It compares them with
+`data/receipts/swap_replay_qwen2_pass_rate_2026-12-29.json` and fails the job when one falls. These
+score the frozen evidence; Qwen2-7B is not run.
+
 Parity is not the pass rate. `data/receipts/swap_replay_pass_rate_2026-12-29.json`, written by the
 last command below, records the frozen pass rate of the same pack: 155/158 (98.10%), with the three
 deliberate failures named.

@@ -210,9 +210,16 @@ could not be counted. After writing the receipt the tool reads it back, and
 fails the run if `outbound_cloud_calls` is missing or not 0, in total or for any
 project that ran.
 
+`--selfforge-receipt FILE` adds the receipt described under
+[The CI receipt](#the-ci-receipt) to SelfForge's row, as `egress_receipt`, and
+adds its calls to SelfForge's count and the total. The run fails if the file is
+missing, has no count, counts a call, or did not pass.
+
 Darkhorse is private, so the run of all five is in its own CI. The
-`airgap-stack-smoke` workflow here runs the other four, and its receipt says
-`INCOMPLETE`, not `PASS`.
+`g16/five-component-smoke` job here (workflow `airgap-stack-smoke`) runs the
+other four with SelfForge's egress receipt, and its own receipt says
+`INCOMPLETE`, not `PASS`. It runs daily and on pull requests that touch the smoke
+or the scripts it audits.
 
 What it does not show:
 

@@ -51,11 +51,12 @@ def compare(parity: dict[str, Any], rate: dict[str, Any], baseline: dict[str, An
     rates = {}
     for name, (passed, total) in now.items():
         base_passed, base_total = then[name]
+        if total != base_total:
+            raise ValueError(f"{name} has {total} rows; frozen baseline has {base_total}")
         rates[name] = {"passed": passed, "total": total, "pass_rate": passed / total,
                        "baseline_passed": base_passed, "baseline_total": base_total,
                        "baseline_pass_rate": base_passed / base_total,
-                       # Cross-multiplied: no float rounding decides the gate.
-                       "below_baseline": passed * base_total < base_passed * total}
+                       "below_baseline": passed < base_passed}
     swap = _swap(parity, model)
     return {"schema": "selfforge/swap-replay-rates/v1", "model": model, "parity": swap["parity"],
             "rates": rates, "scope": SCOPE,
@@ -73,7 +74,7 @@ def markdown(result: dict[str, Any]) -> str:
                      f"| {'below baseline' if row['below_baseline'] else 'ok'} |")
     lines += ["", f"Replay parity: {result['parity']:.2%}. {result['scope']}"]
     if not result["same_pack_as_baseline"]:
-        lines.append("The pack differs from the baseline's, so the totals may not match.")
+        lines.append("The pack differs from the baseline's.")
     return "\n".join(lines)
 
 

@@ -2,7 +2,7 @@ name: Swap replay
 
 on:
   pull_request:
-    paths:
+    paths: &replay_paths
       # Model selectors use several keys and filenames across recipes.
       - 'configs/**'
       - 'data/swap-replay/**'
@@ -11,14 +11,18 @@ on:
       - 'selfforge/swap_tokens.py'
       - 'selfforge/upgrade_pack.py'
       - 'tests/test_swap_replay.py'
+      - 'tests/test_swap_replay_rates.py'
       - 'scripts/replay_upgrade_pack.py'
       - 'scripts/swap_replay_rates.py'
       - 'data/receipts/swap_replay_qwen2_pass_rate_2026-12-29.json'
       - '.github/workflows/swap-replay.yml'
+  push:
+    branches: [main]
+    paths: *replay_paths
 
 permissions: {}
 concurrency:
-  group: swap-replay-${{ github.event.pull_request.number }}
+  group: swap-replay-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
 jobs:
@@ -104,7 +108,7 @@ jobs:
   # Graders execute PR code. Never check out the PR in the write-capable job.
   comment:
     needs: replay
-    if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' }}
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' }}
     runs-on: ubuntu-latest
     timeout-minutes: 3
     permissions:

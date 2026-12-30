@@ -59,10 +59,22 @@ def test_a_parity_miss_fails_even_with_every_rate_at_baseline(run):
     assert code == 4 and not any(row["below_baseline"] for row in result["rates"].values())
 
 
-def test_a_changed_pack_is_compared_by_rate_and_says_so(run):
+@pytest.mark.parametrize("component", list(rates.COMPONENTS))
+def test_equal_rates_with_different_sample_counts_are_refused(run, component):
+    parity, rate, call = run
+    rows, total = {"workflow_evals": (rate["aggregate"], "cases"),
+                   "failure_datasets": (parity["failures"], "records"),
+                   "remnic_recall": (parity["memory"], "probes")}[component]
+    rows["passed"] *= 2
+    rows[total] *= 2
+    code, result, printed = call()
+    assert code == 1 and result is None
+    assert f"{component} has {rows[total]} rows; frozen baseline has" in printed.err
+
+
+def test_a_changed_pack_with_the_same_counts_is_reported(run):
     parity, rate, call = run
     parity["pack"]["manifest_sha256"] = rate["manifest_sha256"] = "0" * 64
-    rate["aggregate"].update(passed=310, cases=316)  # the baseline rate, twice the cases
     code, result, printed = call()
     assert code == 0 and not result["same_pack_as_baseline"]
     assert "The pack differs" in printed.out

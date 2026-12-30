@@ -280,3 +280,47 @@ jobs:
       # Squeal's python selection never sees .sh changes.
       - name: CloudRift launcher checks (stub rift, no GPU)
         run: bash tests/test_cloudrift_gen5.sh
+
+  # G21 scaffold: local verifier for 594B rollout validation against
+  # CUDA/Metal/unit oracles. Today this exercises the stub -- the unit
+  # oracle on CPU plus the scaffold's own tests, including the honesty
+  # check that an uninstalled oracle fails the gate instead of passing
+  # silently. When the real CUDA/Metal verifiers land, this job is the
+  # skeleton they plug into: swap runs-on to a GPU runner and point the
+  # smoke step at the oracle plugin (--plugin file.py:install).
+  verify-rollouts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pytest
+      - name: scaffold tests
+        run: python -m pytest -q tests/test_verify_rollouts.py
+      - name: unit-oracle smoke through the CLI
+        run: |
+          set -e
+          printf '%s\n' \
+            '{"rollout_id":"r1","oracle":"unit","output":2.0000001,"expected":2.0,"atol":1e-3}' \
+            '{"rollout_id":"r2","oracle":"unit","output":"sorted ok","expected":"sorted ok"}' \
+            > /tmp/rollouts.jsonl
+          python3 scripts/verify_rollouts.py --rollouts /tmp/rollouts.jsonl --out /tmp/receipt.json
+          python3 - <<'EOF'
+          import json
+          receipt = json.load(open("/tmp/receipt.json"))
+          assert receipt["schema"] == "verify-rollouts/1", receipt
+          assert receipt["verdict"] == "PASS", receipt
+          assert receipt["summary"] == {"pass": 2}, receipt
+          EOF
+          # hook honesty: a rollout for the not-yet-written CUDA oracle
+          # must exit nonzero with an error verdict, never a silent pass
+          printf '%s\n' '{"rollout_id":"g1","oracle":"cuda","output":1,"expected":1}' \
+            > /tmp/rollouts-gpu.jsonl
+          if python3 scripts/verify_rollouts.py --rollouts /tmp/rollouts-gpu.jsonl; then
+            echo "cuda rollout passed without an installed oracle" >&2
+            exit 1
+          fi

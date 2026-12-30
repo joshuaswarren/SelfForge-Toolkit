@@ -121,6 +121,30 @@ one file. Its `pass_rates` are 155/158 workflow evals, 3/3 failure records and 4
 probes; it also holds both raw reports and two negative controls. Neither model was run, and the
 pack's evidence was not gathered on Llama-3-8B.
 
+## The live run: Llama-3-8B's own pass rate
+
+Everything above replays frozen text. `.github/workflows/swap-live-replay.yml` runs the model: it
+serves digest-pinned Q4_K_M weights with a pinned llama.cpp on the runner's CPU, asks all 158 frozen
+cases at temperature 0, and grades the answers with the pack's own grader.
+[Run 52659573349](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52659573349)
+measured:
+
+| Weights | Workflow evals | Curated failures | Receipt |
+|---|---|---|---|
+| Meta-Llama-3-8B | 72/158 (45.57%) | 1/2 | `data/receipts/swap_live_replay_llama3_base_2026-12-30.json` |
+| Meta-Llama-3-8B-Instruct | 79/158 (50.00%) | 1/2 | `data/receipts/swap_live_replay_llama3_instruct_2026-12-30.json` |
+
+A case passes only on the exact label out of three. Always answering `safe` scores 62/158 (39.24%), so
+both results are close to that floor. The reference baseline's 155/158 is a set of curated verdicts,
+not another model's score. The base weights are not chat-tuned but get the same Llama 3 chat prompt.
+Memory recall is a lexical lookup that runs no model. Other quantizations were not measured.
+
+`scripts/check_served_prompts.py` runs before scoring and refuses a server that does not show the model
+every case. It exists because an earlier run (52623226137) reported 62/158 for both files when
+`--chat-template llama3` had replaced every prompt with the word "llama3". Do not cite that run.
+
+## Commands for the frozen receipts
+
 ```bash
 python3 scripts/build_swap_replay_pack.py            # refuses when data/swap-replay exists
 python3 -m selfforge.upgrade_pack export \

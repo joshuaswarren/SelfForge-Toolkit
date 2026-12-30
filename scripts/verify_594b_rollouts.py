@@ -77,7 +77,8 @@ def _kernel(task: v5.TaskV5 | apple.TaskApple, response: str) -> dict[str, Any]:
         source = v5_eval.extract_candidate_source(response)
         verify, device = v5.verify_v5_pair, "cuda"
     else:
-        if os.environ.get("PYTORCH_ENABLE_MPS_FALLBACK") == "1":
+        # PyTorch's MPSFallback.mm enables fallback for any value except unset or "0".
+        if os.environ.get("PYTORCH_ENABLE_MPS_FALLBACK", "0") != "0":
             return _fail("disable MPS CPU fallback for Metal verification")
         source = apple_eval.extract_candidate_source(response)
         verify, device = apple.verify_apple_pair_isolated, "mps"

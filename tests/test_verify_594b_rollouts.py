@@ -113,8 +113,9 @@ def test_correct_kernel_grader_gets_sealed_source_and_pinned_task(backend, monke
     assert duplicate["verdict"] == "fail" and "duplicate" in duplicate["reason"]
 
 
-def test_metal_cpu_fallback_is_not_a_device_pass(monkeypatch):
-    monkeypatch.setenv("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+@pytest.mark.parametrize("value", ["1", "true", "2", ""])
+def test_metal_cpu_fallback_is_not_a_device_pass(monkeypatch, value):
+    monkeypatch.setenv("PYTORCH_ENABLE_MPS_FALLBACK", value)
     task = local.apple.load_tasks_apple()[0]
     trace = sample(local.apple.task_prompt_apple(task), task.bench_impl, backend="metal")
     row, = local.receipts([encode(trace)], allow_kernel_execution=True)

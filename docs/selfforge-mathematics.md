@@ -1,0 +1,205 @@
+# SelfForge-Mathematics: goal definition and roadmap (G45, 2026-12-29)
+
+Owner lane: G45. Scope decision, safety boundary, capability map and the
+milestone ladder for a mathematics-focused member of the SelfForge family,
+built and evaluated with this toolkit.
+
+## 1. Scope: mathematics-specific, not general science
+
+**Decision: `SelfForge-Mathematics`.** `SelfForge-Science` is deferred, not
+rejected.
+
+The reason is verification, not ambition. A training loop is only as good as
+its reward, and the only reward in this repo's reach that cannot be argued
+with is a Lean 4 kernel accepting a proof. That single property decides the
+scope:
+
+- mathematics has a large, public, machine-checkable target set
+  (`FineEnvs/openai-math` is already a pinned source in `scripts/fineenvs.py`,
+  graded by Comparator);
+- general science does not. Physics, biology and materials claims are graded
+  by simulation, experiment or an LLM judge -- none of which is a reward
+  signal you can hill-climb on at 24 GB of VRAM without fooling yourself;
+- "frontier autoresearch" is a claim about a *loop* (propose, verify, keep,
+  retry). The loop is only meaningful where verification is cheap and
+  unfakeable, so the first version of the loop should be built where that
+  holds and then be carried outward.
+
+Cryptography sits inside this scope only in its mathematical half (see §3).
+
+## 2. What "done" means, and what may be claimed when
+
+G45 is done when a **working prototype and an evaluation report exist**.
+Claims are staged, and each stage is gated on an artifact, not on a
+narrative:
+
+| Stage | Artifact that licenses the claim | Claim allowed |
+|---|---|---|
+| M0 | gate + eval harness + tests in this repo | "we can grade Lean proofs honestly and reproducibly" |
+| M1 | pinned Lean toolchain + digest-frozen train/heldout suite | "we have a frozen benchmark" |
+| M2 | first `selfforge-math-eval/1` report on real local bases | "base X scores pass@k in [lower, upper] on this suite" |
+| M3/M4 | trained candidate + held-out delta vs base | "training moved the held-out number by N" |
+| M5 | red-teamed gate + independent re-check (Comparator) | "the loop can be trusted to reject unsound proofs" |
+
+Not established by any stage above, and not to be claimed from them:
+open-ended frontier autoresearch, prize-winning capability, novelty of any
+theorem produced, or anything about the refusal behaviour of third-party
+models. Every report carries its own `not_established` list for exactly this
+reason.
+
+## 3. Safety boundary (non-goals)
+
+The originating request framed the goal as doing mathematics "in the
+specific areas that Anthropic and DeepMind are refusing". This roadmap
+deliberately does **not** adopt that framing, and the following are explicit
+non-goals:
+
+- **No refusal-removal objective.** G45 never trains, filters or evaluates
+  against "refuses less". `scripts/verify_model.py`'s 0/10 refusal probe
+  stays what it is -- an integrity check that an abliterated base checkpoint
+  was not swapped or re-censored -- and it is not a G45 success criterion.
+- **No circumvention of third-party safeguards.** No jailbreaking, no
+  guardrail evasion, no scraping around a provider's refusal. Work runs on
+  local weights we may lawfully use (Apache-2.0 / permissive bases) and on
+  public task statements.
+- **Refusals are data, not obstacles.** A rollout that answers with prose
+  instead of a Lean submission is recorded as `no-submission` and counted as
+  a failed sample -- never dropped, never retried with a jailbreak, never
+  silently scored.
+- **Cryptography is bounded to mathematics.** In scope: mathematical
+  cryptanalysis of published primitives and protocols (distinguishers,
+  reductions, hardness estimates), Lean-verified specifications and
+  reference implementations, protocol-level proof obligations. Out of
+  scope: operational attack tooling against real systems, key-recovery
+  exploit code for deployed systems, malware of any kind. This is a
+  dual-use line, and it is also where the kernel anchor stops being useful.
+
+Claim to re-verify before citing: the premise that specific providers refuse
+specific *mathematics* research is not established anywhere in this repo.
+Nothing in G45's design depends on it.
+
+## 4. What the toolkit already provides
+
+| Need | Existing piece | Status for a math track |
+|---|---|---|
+| Lean task loading | `scripts/fineenvs.py` (`FineEnvs/openai-math`, pinned rev, `verifier = {"kind": "harbor", "grader": "lean-comparator"}`) | usable as-is; **train-only** (no held-out split exists) |
+| RL reward plug-in | `gen5_recipe.score_responses` / `gen5_verify.grade_task` take `verify(task, response) -> float` | usable; both refuse `lean-comparator` without an injected callable |
+| Reward shaping | `scripts/delight.py` (Delightful PG), `verifiers_infra.prune_zero_signal_groups` | usable unchanged |
+| Corpus front door | `scripts/prepare_corpus.py`, `scripts/gen5_dataset.py`, `scripts/train_qlora.py` | usable; row shapes already fit `messages` / contrastive pairs |
+| Held-out discipline | `gen5_verify.audit_isolation`, `eval_signal_gate.py`, `eval_integrity_gate.py` | reusable; Lean-blind, so the math report has to carry its own bounds |
+| Lean evidence gate (G14) | `scripts/lean_kernel_proof_gate.py` + CI job `lean4-kernel-proofs` (pinned Lean 4.5.0, Coreglass `tools/lean_proof_bench.py`) + `data/receipts/lean_kernel_proofs_receipt.json` | **precedent, not a grader**: it checks that a *fixed* internal proof suite still proves and that the committed receipt is current. No Mathlib, no model submissions, no statement-integrity or axiom-allowlist enforcement |
+
+Gaps this goal has to close itself (confirmed by inventory, not assumed):
+no Lean execution for *model submissions* -- the only Lean in CI is the G14
+fixed-suite benchmark on Lean 4.5.0, while `openai-math` pins Lean `v4.34.1`
++ Mathlib `d13f23b`, which no job installs; no statement/axiom enforcement;
+no `.lean` extraction or multi-file `Submission/` staging; no held-out Lean
+split; no rollout sampler for Lean; no Lean-aware promotion gate; Lean
+timeouts/memory budgets unspecified.
+
+The G14 job is also the template for M1: it already pins a Lean archive by
+sha256 and runs it in CI, so the missing piece is a Mathlib-bearing
+workspace, not a new way to install Lean.
+
+## 5. M0 -- landed here
+
+- `scripts/lean_proof_gate.py` + `tests/test_lean_proof_gate.py`. Static
+  pre-filter (layout, forbidden tokens with comments/strings stripped,
+  import allowlist, statement integrity by fully-qualified name) plus a
+  kernel stage (`lake build Submission`, then a `#print axioms` audit of
+  every challenge theorem against `{propext, Quot.sound, Classical.choice}`).
+  The statement rule is deliberately blunt, because the blunt version is
+  the one that cannot be talked past: proofs must carry the challenge's
+  statement text and must stay in `Submission.lean`; every other challenge
+  declaration must be identical body included (a redefined `def` would make
+  the theorems true for the wrong reason); no new declaration or
+  elaboration context before the statements; no `instance` in a submodule.
+  Fail-closed by construction: a missing toolchain, a dirty workspace, a
+  timeout, an audit error or unparseable audit output is **inconclusive**
+  (exit 3), never a pass and never a silent zero. `make_verify()` is the
+  `verify=` plug-in the Gen-5 recipes expect; it raises `LeanUnavailable`
+  rather than fabricating a reward.
+- `scripts/math_eval.py` + `tests/test_math_eval.py`. Digest-pinned suite
+  manifests, train/heldout leak and isolation audits, k-sample rollouts,
+  and pass@k reported as a **[lower, upper] band** where every unverified
+  sample widens the band instead of being counted as a pass or a fail.
+  Receipt `selfforge-math-eval/1`, verdict `PASS`/`FAIL`/`INCONCLUSIVE`. A
+  recorded-response replay is one rollout per task, so `--samples` above 1
+  is refused rather than reporting a pass@k computed from copies of a single
+  draw; suite paths that resolve outside the suite directory are refused.
+- `tests/fixtures/lean/mini/` -- a Mathlib-free challenge/submission pair, so
+  a CI job holding only the pinned Lean 4.5.0 toolchain can build and audit
+  the kernel path without a Mathlib workspace.
+- `data/receipts/g45_math_eval_smoke.json` -- a committed
+  `selfforge-math-eval/1` receipt from running the harness on that fixture
+  with no toolchain: one statically-refused rollout, one ungraded rollout,
+  verdict `INCONCLUSIVE`. It is a harness smoke receipt, **not** a
+  capability measurement, and it is regenerated byte-for-byte by
+  `tests/test_g45_math_smoke_receipt.py`.
+
+Claim to re-verify: the static statement check is a pre-filter, not the
+authority. It stops at the first top-level `:=`/`where` (with a
+`let`/`have`/`show` carve-out) and cannot see elaboration; Comparator or an
+equivalent kernel-level statement check remains the authority for "same
+statements". No Lean toolchain exists on the machine this was written on, so
+the kernel path is tested through injected runners only -- **no real Lean
+build has been run against this gate**, and the committed smoke receipt says
+exactly that.
+
+## 6. Milestones
+
+### M1 -- toolchain and a frozen benchmark
+
+- Pending: a pinned Lean `v4.34.1` + Mathlib `d13f23b` workspace image with
+  a prebuilt cache, a per-task CPU/memory/timeout budget, and a
+  `selfforge-math-suite/1` manifest splitting `openai-math` into train and
+  held-out with challenge digests.
+- Refused when: no toolchain, no digest-pinned held-out split, or a
+  challenge digest shared across splits.
+
+### M2 -- baseline report
+
+- Pending: run `math_eval.py` against the local bases we already have
+  (SelfForge-9B, SelfForge-35B, Muse Glimmer, Nemotron Cascade) on the
+  held-out split; publish the `selfforge-math-eval/1` receipt.
+- This is the "evaluation report" G45 must deliver before any capability
+  claim. An `INCONCLUSIVE` verdict is a report, not a failure to report.
+
+### M3 -- verified-proof SFT
+
+- Pending: curate kernel-accepted proofs only (the reward is the filter),
+  feed `prepare_corpus.py` / `gen5_dataset.py`, train with the existing
+  QLoRA / mlx-lm recipes, and re-run M2 on the same frozen split.
+
+### M4 -- RL against the kernel
+
+- Pending: GRPO/DPG with `lean_proof_gate.make_verify` as `verify=`,
+  zero-variance group pruning, and a build-timeout policy that cannot be
+  gamed by slow proofs.
+- Risk to design for: reward hacking against a checker is the whole game --
+  statement tampering, axiom smuggling (`native_decide`, `implemented_by`,
+  `set_option debug.skipKernelTC`), and timeout abuse are all in the static
+  deny list, but only an independent Comparator run proves the deny list is
+  sufficient.
+
+### M5 -- go/no-go
+
+- Pending: red-team the gate with a deliberately unsound proof set, re-check
+  accepted proofs with Comparator on a separate machine, and only then
+  decide whether the cryptography half of the scope is worth starting.
+
+## 7. Wiring map
+
+```
+fineenvs.py  ->  gen5-task/1 tasks.jsonl  ->  gen5_dataset.py / prepare_corpus.py
+                                             |
+                        lean_proof_gate.make_verify(root, workspace=...)
+                                             |
+        gen5_recipe.score_responses / gen5_verify.run_heldout  (reward = kernel)
+                                             |
+                       math_eval.py  ->  selfforge-math-eval/1 report
+```
+
+`promote_flagship.py` performs no gate checks of its own; nothing in this
+track should reach it before an M2-style report exists for the exact
+checkpoint being published.

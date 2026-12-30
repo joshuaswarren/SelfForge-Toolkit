@@ -79,15 +79,19 @@ committed training corpora (only clean rows become references), then a batch of
 300+ 594B rollouts is scored against the four oracles and exported under the
 gate. Without `--samples` the batch is a deterministic control batch built over
 the clean references — positive controls (the references' own answers) must
-pass all four oracles and be exported, negative controls (a reversed patch, a
-mutated kernel, an answer without the reference's measurements, a truncated
-pass, the wrong memory, a prompt nothing owns) must fail the oracle they target
-and stay out of SFT. It is not Fireworks output. `data/receipts/g21_oracle_receipt.json`
-is that batch's committed receipt: 329 rollouts, 221 four-pass and exported,
-108 controls excluded, zero exported without four passes; every control-batch run
-must reproduce it (`--check`), so a moved reference or a changed oracle fails the job. A captured batch gets the same receipt with
-`workflow_dispatch` (upload `samples.jsonl` as a `g21-rollouts` artifact and
-pass the run id); the capture and its SFT text are never uploaded.
+pass all four oracles and be exported, negative controls (a mutated kernel, a
+program that does not parse, an answer without the reference's measurements, a
+truncated pass, the wrong memory, a prompt nothing owns) must fail the oracle
+they target and stay out of SFT. It is not Fireworks output, and it never
+executes the gauntlet: hosted runners cannot create user namespaces, so there
+the unit oracle fails closed (`tests/test_verify_594b_rollouts.py` runs it where
+they exist). `data/receipts/g21_oracle_receipt.json` is that batch's committed
+receipt: 316 rollouts, 205 four-pass and exported, 111 controls excluded, zero
+exported without four passes; every control-batch run must reproduce it
+(`--check`), so a moved reference or a changed oracle fails the job. A captured
+batch gets the same receipt with `workflow_dispatch` (upload `samples.jsonl` as
+a `g21-rollouts` artifact and pass the run id); the capture and its SFT text
+are never uploaded.
 
 ## Token formats
 

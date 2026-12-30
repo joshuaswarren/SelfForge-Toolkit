@@ -12,10 +12,12 @@
 2. The batch. --samples is tools/fireworks_sampler.py stdout. Without it a deterministic control
    batch is built over the clean references: sealed selfforge-teacher-rollout/1 rows with origin
    "synthetic-control" and the control each one is. A positive control (the reference's own answer)
-   must pass all four oracles and be exported; a negative control (a reversed patch, a mutated
-   kernel, an answer without the reference's measurements or with a bogus citation, a truncated
-   pass, the wrong memory, a prompt no reference owns) must fail the oracle it targets and stay
-   out of SFT. The control batch is not Fireworks output.
+   must pass all four oracles and be exported; a negative control (a mutated kernel, a program that
+   does not parse, an answer without the reference's measurements or with a bogus citation, a
+   truncated pass, the wrong memory, a prompt no reference owns) must fail the oracle it targets and
+   stay out of SFT. The control batch is not Fireworks output, and it never executes the gauntlet:
+   hosted runners cannot create user namespaces, so there the unit oracle fails closed
+   (tests/test_verify_594b_rollouts.py runs it where they exist).
 3. Scoring. scripts/verify_594b_rollouts.py: one receipt per rollout with a pass/fail line per
    oracle.
 4. Export. distill_export with those receipts: only four-pass rollouts reach SFT. The receipt
@@ -41,7 +43,6 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT))
-import bugfix_gauntlet as gauntlet  # noqa: E402
 import clean_trace_loader as loader  # noqa: E402
 import trace_verifier as tv  # noqa: E402
 import verify_594b_rollouts as local  # noqa: E402
@@ -60,13 +61,14 @@ PROBES = ROOT / "data/swap-replay/recall-probes.jsonl"
 TRAIN = (ROOT / "data/lxe_inference_techniques_pairs.jsonl",
          ROOT / "data/applesilicon_m5m6_specialist_pairs.jsonl",
          ROOT / "data/kernelbench_cuda_corpus.jsonl")
-# Control sizes. Gauntlet controls are the tasks whose toolchain every CI image has; a cargo
-# build per rollout is not worth the minutes.
-GAUNTLET = {"python": (12, 6), "cpp": (4, 2)}  # per task: (positive, negative)
-TRACE_NEGATIVE_EVERY = 3                        # every third verified kernel trace also gets a mutated reply
+# Control sizes. The control batch never executes the gauntlet: GitHub-hosted runners cannot
+# create user namespaces, so the unit oracle fails closed there (tests/test_verify_594b_rollouts.py
+# runs it where they exist). The kernel oracle's execution-free lines are exercised instead.
+TRACE_NEGATIVE_EVERY = 2                        # every second verified kernel trace also gets a mutated reply
 PAIR = (20, 6, 6)                               # per harvest prompt: pass, inference-negative, rsi-negative
 PROBE = (8, 2)                                  # per recall probe: pass, negative
-UNOWNED = 2                                     # prompts no reference owns
+UNOWNED = 2                                     # prompts no reference owns, answered without a program
+BARE_CODE = "Write a Python function that adds two numbers."
 
 
 class Refused(ValueError):
@@ -193,21 +195,6 @@ def _neg(source: str, oracle: str) -> dict[str, Any]:
     return {"expect": "fail", "source": source, "oracle": oracle}
 
 
-def reverse_patch(fix: str) -> str:
-    """The fix applied backwards: every ``+`` body line becomes ``-`` and vice versa."""
-    out = []
-    for line in fix.splitlines():
-        if line.startswith("+++") or line.startswith("---"):
-            out.append(line)
-        elif line.startswith("+"):
-            out.append("-" + line[1:])
-        elif line.startswith("-"):
-            out.append("+" + line[1:])
-        else:
-            out.append(line)
-    return "\n".join(out) + "\n"
-
-
 def mutate_kernel(code: str) -> str:
     """The verified kernel with one token changed, so the reply is a different program."""
     for old, new in (("float32", "float16"), ("f32", "i32"), ("1", "2")):
@@ -225,16 +212,6 @@ def control_batch(refs: local.References) -> Iterator[dict[str, Any]]:
         number += 1
         return sealed(question, response, number, control, **extra)
 
-    for task in sorted((t for t in refs.tasks.values() if isinstance(t, gauntlet.Task)), key=lambda t: t.id):
-        if task.lang not in GAUNTLET or task.fix is None:
-            continue
-        positive, negative = GAUNTLET[task.lang]
-        fix, question = task.fix.read_text(), gauntlet.build_prompt(task)
-        for _ in range(positive):
-            yield emit(question, fix, _pos(f"gauntlet:{task.id}"), task_id=task.id, finish_reason="stop")
-        for _ in range(negative):
-            yield emit(question, reverse_patch(fix), _neg(f"gauntlet:{task.id}", "kernel"), task_id=task.id,
-                       finish_reason="stop")
     for index, trace in enumerate(sorted(refs.traces.values(), key=lambda t: t.trace_id)):
         language = "glsl" if trace.schema.startswith("selfforge-apple") else "python"
         reply = f"```{language}\n{trace.code}\n```\n"
@@ -267,6 +244,10 @@ def control_batch(refs: local.References) -> Iterator[dict[str, Any]]:
     for index in range(UNOWNED):
         yield emit(f"What is the capital of the country number {index}?", "Paris.", _neg("unowned", "none"),
                    finish_reason="stop")
+    yield emit(BARE_CODE, "```python\ndef add(a, b):\n    return a +\n```\n", _neg("unowned", "kernel"),
+               finish_reason="stop")  # a program that does not parse is never right, whoever owns the prompt
+    yield emit(BARE_CODE, "```python\ndef add(a, b):\n    return a + b\n```\n", _neg("unowned", "none"),
+               finish_reason="stop")  # parses, but no reference owns the prompt
 
 
 # ---- scoring, export, receipt ---------------------------------------------------------

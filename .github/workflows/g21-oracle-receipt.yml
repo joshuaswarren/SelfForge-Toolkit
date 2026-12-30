@@ -81,7 +81,8 @@ jobs:
           run-id: ${{ inputs.run_id }}
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/g21-rollouts
-      # Stdlib only; the gauntlet controls run python3 and g++ inside unshare.
+      # Stdlib only. The control batch does not execute the gauntlet (hosted
+      # runners cannot create user namespaces), so this job needs no toolchain.
       - name: score 300+ 594B rollouts against the kernel, inference, RSI and Remnic oracles
         env:
           RUN_ID: ${{ inputs.run_id }}

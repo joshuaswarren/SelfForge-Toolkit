@@ -15,7 +15,6 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT))
-import bugfix_gauntlet as gauntlet  # noqa: E402
 import g21_rollout_batch as batch  # noqa: E402
 import verify_594b_rollouts as local  # noqa: E402
 from selfforge import distill_export  # noqa: E402
@@ -29,7 +28,6 @@ FOUR = {o: "pass" for o in local.ORACLES}
 @pytest.fixture
 def small(monkeypatch):
     """The committed references with control sizes a unit test can afford."""
-    monkeypatch.setattr(batch, "GAUNTLET", {"python": (2, 1), "cpp": (1, 1)})
     monkeypatch.setattr(batch, "PAIR", (2, 1, 1))
     monkeypatch.setattr(batch, "PROBE", (2, 1))
     monkeypatch.setattr(batch, "TRACE_NEGATIVE_EVERY", 7)
@@ -79,8 +77,9 @@ def test_control_batch_positives_pass_and_export_and_negatives_fail_their_oracle
     assert receipt["ok"] and receipt["problems"] == []
     controls = receipt["batch"]["controls"]
     assert receipt["batch"]["source"] == batch.CONTROL and receipt["batch"]["rollouts"] == len(receipts)
-    assert controls == {"pass": 2 + 1 + len(refs.traces) + 2 * len(refs.pairs) + 2 * len(refs.store.probes),
-                        "fail": 1 + 1 + len(range(0, len(refs.traces), 7)) + 2 * len(refs.pairs) + len(refs.store.probes) + 1}
+    negatives = -(-len(refs.traces) // 7)  # every seventh trace mutates
+    assert controls == {"pass": len(refs.traces) + 2 * len(refs.pairs) + 2 * len(refs.store.probes),
+                        "fail": negatives + 2 * len(refs.pairs) + len(refs.store.probes) + batch.UNOWNED + 2}
     assert receipt["verdicts"]["pass"] == controls["pass"] == receipt["export"]["admitted"]
     assert receipt["verdicts"]["fail"] == controls["fail"]
     assert receipt["export"]["excluded"] == {"oracle_fail": controls["fail"]}
@@ -149,17 +148,13 @@ def test_check_mode_reports_a_stale_receipt(tmp_path, capsys, small):
     assert (tmp_path / "again/receipt.json").read_bytes() == (tmp_path / "good/receipt.json").read_bytes()
 
 
-def test_reverse_patch_and_mutate_kernel():
-    fix = "--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n context\n-old\n+new\n"
-    assert batch.reverse_patch(fix) == "--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n context\n+old\n-new\n"
+def test_mutate_kernel_changes_the_program():
     assert batch.mutate_kernel("x = tl.float32\n") == "x = tl.float16\n"
     assert batch.mutate_kernel("a1b") == "a2b"
     assert batch.mutate_kernel("a\nb\n") == "a\n"
 
 
 def test_committed_receipt_reproduces_from_the_checkout(tmp_path, capsys):
-    if not gauntlet.sandbox_available():
-        pytest.skip("the control batch executes the gauntlet in its sandbox")
     assert COMMITTED.is_file()
     out = tmp_path / "out"
     assert batch.main(["--artifact-dir", str(out), "--check", str(COMMITTED)]) == 0, capsys.readouterr().err

@@ -621,7 +621,7 @@ licenses + provenance beside each tree):
   batch over the clean references) against the four oracles, exports under the
   SFT gate, and cross-checks the written SFT rows against the per-rollout
   verdicts; `data/receipts/g21_oracle_receipt.json` is the control batch's
-  committed receipt (329 rollouts, 221 four-pass exported, 108 controls
+  committed receipt (316 rollouts, 205 four-pass exported, 111 controls
   excluded), which every control-batch run must reproduce (`--check`)
 - `scripts/verify_model.py` — generation + 0/10 refusal gate
 - `scripts/eval_heldout.py` — frozen held-out + safety/format probes

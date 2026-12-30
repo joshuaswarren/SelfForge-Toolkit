@@ -13,9 +13,11 @@ on:
       - 'selfforge/upgrade_pack.py'
       - 'tests/test_swap_replay.py'
       - 'tests/test_swap_replay_rates.py'
+      - 'tests/test_swap_failure_replay.py'
       - 'tests/test_swap_recall_replay.py'
       - 'scripts/replay_upgrade_pack.py'
       - 'scripts/swap_replay_rates.py'
+      - 'scripts/swap_failure_replay.py'
       - 'scripts/swap_recall_replay.py'
       - 'data/receipts/swap_replay_qwen2_pass_rate_2026-12-29.json'
       - '.github/workflows/swap-replay.yml'
@@ -39,6 +41,7 @@ jobs:
       parity: ${{ steps.parity.outputs.summary }}
       rate: ${{ steps.rate.outputs.summary }}
       qwen2: ${{ steps.qwen2.outputs.summary }}
+      failures: ${{ steps.failures.outputs.summary }}
       recall: ${{ steps.recall.outputs.summary }}
     steps:
       - uses: actions/checkout@v4
@@ -88,6 +91,21 @@ jobs:
           summary=$(jq -ce '.aggregate | [.passed, .cases, .pass_rate]' "$RUNNER_TEMP/rate.json")
           echo "summary=$summary" >> "$GITHUB_OUTPUT"
           cat "$RUNNER_TEMP/rate.json"
+      - name: Assert the failure-dataset replay under each swap
+        id: failures
+        if: ${{ !cancelled() && steps.parity.outputs.summary != '' }}
+        run: |
+          rc=0
+          python3 scripts/swap_failure_replay.py "$RUNNER_TEMP/parity.json" \
+            --swap meta-llama/Meta-Llama-3-8B --swap Qwen/Qwen2-7B \
+            --out "$RUNNER_TEMP/failure-replay.json" > "$RUNNER_TEMP/failure-replay.md" || rc=$?
+          # Exit 4 still carries the rates. Never mask the gate failure.
+          if [[ $rc == 0 || $rc == 4 ]]; then
+            tee -a "$GITHUB_STEP_SUMMARY" < "$RUNNER_TEMP/failure-replay.md"
+            summary=$(jq -ce '[.swaps[].rates.failure_datasets | .passed, .total]' "$RUNNER_TEMP/failure-replay.json")
+            echo "summary=$summary" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$rc"
       - name: Log Qwen2-7B pass rates against the frozen baseline
         id: qwen2
         if: ${{ !cancelled() && steps.parity.outputs.summary != '' && steps.rate.outcome == 'success' }}
@@ -159,6 +177,7 @@ jobs:
           PARITY: ${{ needs.replay.outputs.parity }}
           RATE: ${{ needs.replay.outputs.rate }}
           QWEN2: ${{ needs.replay.outputs.qwen2 }}
+          FAILURES: ${{ needs.replay.outputs.failures }}
           RECALL: ${{ needs.replay.outputs.recall }}
         with:
           script: |
@@ -173,10 +192,10 @@ jobs:
             const parity = numbers(process.env.PARITY, 2)
             const rate = numbers(process.env.RATE, 3)
             const qwen2 = numbers(process.env.QWEN2, 6)
+            const failures = numbers(process.env.FAILURES, 4)
             const recall = numbers(process.env.RECALL, 4)
-            const recalled = i => recall ? `${recall[i]}/${recall[i + 1]} (${percent(recall[i] / recall[i + 1])})` : 'unavailable'
             const percent = n => `${(100 * n).toFixed(2)}%`
-            const share = i => `${qwen2[i]}/${qwen2[i + 1]} (${percent(qwen2[i] / qwen2[i + 1])})`
+            const share = (values, i) => values ? `${values[i]}/${values[i + 1]} (${percent(values[i] / values[i + 1])})` : 'unavailable'
             const pr = context.payload.pull_request
             const run = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${context.runId}`
             const marker = '<!-- g07-swap-replay -->'
@@ -186,8 +205,9 @@ jobs:
               '',
               `Parity — Llama 3 8B: ${parity ? percent(parity[0]) : 'unavailable'} · Qwen2 7B: ${parity ? percent(parity[1]) : 'unavailable'}`,
               `Frozen gate reference (v2): ${rate ? `${rate[0]}/${rate[1]} (${percent(rate[2])})` : 'unavailable'}`,
-              `Qwen2 7B frozen pass rates — workflow evals: ${qwen2 ? share(0) : 'unavailable'} · failure datasets: ${qwen2 ? share(2) : 'unavailable'} · Remnic recall: ${qwen2 ? share(4) : 'unavailable'}`,
-              `Remnic memory recall under each swap — Llama 3 8B: ${recalled(0)} · Qwen2 7B: ${recalled(2)}`,
+              `Qwen2 7B frozen pass rates — workflow evals: ${share(qwen2, 0)} · failure datasets: ${share(qwen2, 2)} · Remnic recall: ${share(qwen2, 4)}`,
+              `Failure-dataset replay — Llama 3 8B: ${share(failures, 0)} · Qwen2 7B: ${share(failures, 2)}`,
+              `Remnic memory recall under each swap — Llama 3 8B: ${share(recall, 0)} · Qwen2 7B: ${share(recall, 2)}`,
               '',
               'Offline reference evidence only. Parity includes correctly reproduced failures; neither model ran.'
             ].join('\n')

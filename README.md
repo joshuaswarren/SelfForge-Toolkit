@@ -603,6 +603,15 @@ licenses + provenance beside each tree):
 - `scripts/distill_export.py` — verified 594B teacher-rollout traces →
   SFT-ready JSONL in the SelfForge-12B / SelfForge-35B chat token formats
   (G21); see `docs/distill-export.md`
+- `scripts/verify_594b_rollouts.py` — offline grades for captured Inkling 2
+  Small (594B) rollouts: one `selfforge-594b-rollout-receipt/1` JSONL row
+  per sample, verified by the local OptBench-v5 (CUDA), OptBench-Apple
+  (Metal) or bugfix-gauntlet (unit) oracle that owns the prompt
+- `scripts/g21_rollout_gate.py` — the G21 rollout gate behind
+  `.github/workflows/g21-rollout-gate.yml`: fails unless every line of a
+  submitted `samples.jsonl` + `receipts.jsonl` batch (300+ rollouts) has
+  a matching local CUDA, Metal or unit pass; `ci` runs its positive and
+  negative controls on every PR
 - `scripts/verify_model.py` — generation + 0/10 refusal gate
 - `scripts/eval_heldout.py` — frozen held-out + safety/format probes
 - `scripts/heldout_math.py` — frozen held-out math split (56 tasks across 8

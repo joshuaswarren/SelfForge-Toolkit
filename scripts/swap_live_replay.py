@@ -14,8 +14,8 @@ A case passes when the pack's own grader accepts the model's label. An answer th
 holds no label fails. A case the server never answered is not a measurement, so the run is refused.
 Neither is an answer to a prompt that lost the case: llama-server reads `--chat-template llama3` as the
 literal prompt "llama3" unless `--no-jinja` is set, and still answers with valid JSON. So the server that
-gave the answers must still be up, and must render every frozen prompt whole, with one BOS token, as the
-ids of the model's own tokenizer.json: a GGUF that names no pre-tokenizer is served with the wrong ones.
+gave the answers must still be up, and must render every frozen prompt whole, as the ids of the model's
+own tokenizer.json. Llama 3 needs exactly one BOS; Qwen2-7B uses ChatML without a BOS.
 The weights file it has loaded must hash to --revision, and the answers must name --model-id.
 The new baseline goes next to the reference one, and the pass rate in the receipt is the one
 `upgrade_pack replay` recomputes from the finished pack.
@@ -107,21 +107,31 @@ def load_encoder(path: Path) -> Callable[[str], list[int]]:
 
 
 def check_prompts(server: str, cases: Path, encode: Callable[[str], list[int]],
-                  post: Callable[[str, dict[str, Any]], dict[str, Any]] = _post) -> dict[str, int]:
+                  post: Callable[[str, dict[str, Any]], dict[str, Any]] = _post, *,
+                  model_id: str = "meta-llama/Meta-Llama-3-8B") -> dict[str, int]:
     """Refuse unless the server puts every message of every case in front of the model, as the right ids."""
     server = safety.check_endpoint(server, allow_private=False)
-    bos = post(f"{server}/tokenize", {"content": BOS, "add_special": False, "parse_special": True})["tokens"]
-    if len(bos) != 1:
-        raise Refused(f"the server's tokenizer has no single {BOS} token; these are not Llama 3 weights")
+    bos = None
+    if model_id != "Qwen/Qwen2-7B":
+        bos = post(f"{server}/tokenize", {"content": BOS, "add_special": False, "parse_special": True})["tokens"]
+        if len(bos) != 1:
+            raise Refused(f"the server's tokenizer has no single {BOS} token; these are not Llama 3 weights")
     sizes = []
     for case, messages in frozen_prompts(cases):
         prompt = post(f"{server}/apply-template", {"messages": messages})["prompt"]
         if not all(message["content"] in prompt for message in messages):
             raise Refused(f"the server's chat template drops the text of {case}: the model saw {prompt[:80]!r}")
         tokens = post(f"{server}/tokenize", {"content": prompt, "add_special": True, "parse_special": True})["tokens"]
-        if tokens[:1] != bos or tokens.count(bos[0]) != 1:
-            raise Refused(f"the prompt of {case} does not start with exactly one {BOS}")
-        if tokens != bos + encode(prompt.removeprefix(BOS)):
+        if bos is None:
+            chatml = "".join(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n" for m in messages)
+            if prompt != chatml + "<|im_start|>assistant\n":
+                raise Refused(f"the prompt of {case} is not Qwen2-7B ChatML")
+            expected = encode(prompt)
+        else:
+            if tokens[:1] != bos or tokens.count(bos[0]) != 1:
+                raise Refused(f"the prompt of {case} does not start with exactly one {BOS}")
+            expected = bos + encode(prompt.removeprefix(BOS))
+        if tokens != expected:
             raise Refused(f"the server's token ids for {case} are not those of the model's own tokenizer")
         sizes.append(len(tokens))
     return {"cases": len(sizes), "min_tokens": min(sizes), "max_tokens": max(sizes)}
@@ -253,7 +263,8 @@ def main(argv: list[str] | None = None) -> int:
     stamp = options.created_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     try:
         check_weights(options.server, options.revision)
-        prompts = check_prompts(options.server, SOURCES / "suite" / "cases.jsonl", load_encoder(options.tokenizer))
+        prompts = check_prompts(options.server, SOURCES / "suite" / "cases.jsonl", load_encoder(options.tokenizer),
+                                model_id=options.model_id)
         receipt = build(json.loads(options.answers.read_text(encoding="utf-8")),
                         {"id": options.model_id, "revision": options.revision}, options.runtime,
                         options.pack, stamp)

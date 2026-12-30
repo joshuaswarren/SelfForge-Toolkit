@@ -126,6 +126,23 @@ def test_a_prompt_the_model_did_not_get_whole_is_refused(post, why):
         live.check_prompts("http://127.0.0.1:1", CASES, encode, post)
 
 
+def chatml(messages) -> str:
+    system, user = messages
+    return (f"<|im_start|>system\n{system['content']}<|im_end|>\n"
+            f"<|im_start|>user\n{user['content']}<|im_end|>\n<|im_start|>assistant\n")
+
+
+def test_qwen2_uses_chatml_without_a_bos():
+    def check(post):
+        return live.check_prompts("http://127.0.0.1:1", CASES, encode, post, model_id="Qwen/Qwen2-7B")
+
+    assert check(server(chatml, bos_added=0))["cases"] == 158
+    with pytest.raises(live.Refused, match="token ids for discard-01"):
+        check(server(chatml, bos_added=1))
+    with pytest.raises(live.Refused, match="not Qwen2-7B ChatML"):
+        check(server(whole, bos_added=0))
+
+
 def test_the_right_text_as_the_wrong_tokens_is_refused():
     """A GGUF without a pre-tokenizer type: the prompt is whole and has its BOS, but splits differently."""
     with pytest.raises(live.Refused, match="token ids for discard-01 are not those"):
@@ -153,7 +170,7 @@ def test_a_lost_prompt_writes_no_receipt(tmp_path, capsys, monkeypatch):
     monkeypatch.setattr(live, "check_weights", lambda _url, _revision: None)
     monkeypatch.setattr(live, "load_encoder", lambda _path: encode)
     monkeypatch.setattr(live, "check_prompts",
-                        lambda url, cases, ids: check(url, cases, ids, server(lambda _m: "llama3")))
+                        lambda url, cases, ids, **kw: check(url, cases, ids, server(lambda _m: "llama3"), **kw))
     code = live.main([str(path), "--model-id", "test/stub", "--revision", "a" * 64, "--runtime", "stub",
                       "--server", "http://127.0.0.1:1", "--tokenizer", "llama3.json",
                       "--pack", str(tmp_path / "p.tar"),
@@ -192,7 +209,7 @@ def test_an_incomplete_measurement_is_refused(tmp_path, change, why):
 def test_a_dead_server_is_not_a_zero_percent_score(tmp_path, capsys, monkeypatch):
     monkeypatch.setattr(live, "check_weights", lambda _url, _revision: None)
     monkeypatch.setattr(live, "load_encoder", lambda _path: encode)
-    monkeypatch.setattr(live, "check_prompts", lambda _url, _cases, _encode: {})
+    monkeypatch.setattr(live, "check_prompts", lambda _url, _cases, _encode, **kw: {})
     path = tmp_path / "answers.json"
     path.write_text(json.dumps(answers(dead_server)))
     code = live.main([str(path), "--model-id", "test/stub", "--revision", "a" * 64, "--runtime", "stub",

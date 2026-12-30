@@ -33,7 +33,9 @@ What the replay re-derives, per component kind:
 - memory recall — for every Remnic snapshot (format remnic-export-json/1), every record re-verifies
   against the snapshot's own manifest, and every recall probe re-runs: a record is recalled when
   every token of the query is a substring of its path or content; the recalled paths must equal
-  the probe's `expect`. A snapshot without probes is a vacuous pass, so it is refused.
+  the probe's `expect`. A snapshot without probes is a vacuous pass, so it is refused. Each swap
+  replays recall itself: under a tokenizer the query searches the store as that tokenizer returns it,
+  and every record it recalls has to come back from the tokenizer unchanged.
 
 Tokenization: a swap onto Llama-3-8B or Qwen2-7B carries every frozen string through that model's
 tokenizer (selfforge/swap_tokens.py) and grades what comes back, so its entry can miss where the
@@ -218,9 +220,9 @@ def replay_failures(report: up.Report, tree: dict[str, bytes]) -> dict[str, Any]
 
 
 def _recall(contents: dict[str, str], query: str) -> list[str]:
-    tokens = query.lower().split()
+    tokens = query.lower().split()  # a tokenizer can leave none; that recalls nothing, not everything
     return sorted(path for path, content in contents.items()
-                  if all(token in path.lower() or token in content.lower() for token in tokens))
+                  if tokens and all(token in path.lower() or token in content.lower() for token in tokens))
 
 
 def parse_probes(data: bytes, where: str) -> list[dict[str, Any]]:
@@ -249,8 +251,17 @@ def parse_probes(data: bytes, where: str) -> list[dict[str, Any]]:
     return probes
 
 
-def replay_memory(report: up.Report, tree: dict[str, bytes], probes: list[dict[str, Any]] | None) -> dict[str, Any]:
-    """Re-verify Remnic snapshot records and re-run recall probes against them."""
+def replay_memory(report: up.Report, tree: dict[str, bytes], probes: list[dict[str, Any]] | None,
+                  tokens: swap_tokens.SwapTokens | None = None) -> dict[str, Any]:
+    """Re-verify Remnic snapshot records and re-run recall probes against them. With `tokens`, a probe
+    searches the frozen store with its query as that tokenizer returns it, and what it recalls must survive."""
+    def carry(text: str, where: str) -> tuple[str, bool]:
+        if tokens is None:
+            return text, True
+        before = len(tokens.mismatches)
+        back = tokens.carry(text, where)
+        return back, len(tokens.mismatches) == before
+
     remnic = [snapshot for snapshot in report.manifest["memory_snapshots"] if snapshot["format"] == up.REMNIC_FORMAT]
     opaque = [snapshot["id"] for snapshot in report.manifest["memory_snapshots"] if snapshot["format"] != up.REMNIC_FORMAT]
     if remnic and probes is None:
@@ -267,6 +278,7 @@ def replay_memory(report: up.Report, tree: dict[str, bytes], probes: list[dict[s
         for path, content in contents.items():
             if up._sha(content.encode("utf-8")) == digest_map.get(path):
                 verified += 1
+        lost = {path for path, content in contents.items() if not carry(content, f"memory/{snapshot['id']}:{path}")[1]}
         mine = [probe for probe in (probes or []) if probe["snapshot"] == snapshot["id"]]
         if not mine:
             raise SwapError(f"memory/{snapshot['id']}/: no probe covers this snapshot; "
@@ -275,11 +287,13 @@ def replay_memory(report: up.Report, tree: dict[str, bytes], probes: list[dict[s
         failing = []
         for probe in mine:
             checked += 1
-            recalled = _recall(contents, probe["query"])
-            if recalled == probe["expect"]:
+            recalled = _recall(contents, carry(probe["query"], f"probes:{probe['id']}.query")[0])
+            changed = sorted(lost.intersection(recalled))
+            if recalled == probe["expect"] and not changed:
                 passed += 1
             else:
-                failing.append({"probe": probe["id"], "expect": probe["expect"], "recalled": recalled})
+                failing.append({"probe": probe["id"], "expect": probe["expect"], "recalled": recalled,
+                                **({"changed_by_tokenizer": changed} if changed else {})})
         probes_total += checked
         passed_total += passed
         snapshots_out[snapshot["id"]] = {"records": len(digest_map), "records_verified": verified,
@@ -296,19 +310,14 @@ def replay_memory(report: up.Report, tree: dict[str, bytes], probes: list[dict[s
 
 def replay_tokens(report: up.Report, tree: dict[str, bytes], extra: dict[str, bytes],
                   probes: list[dict[str, Any]] | None, tokens: swap_tokens.SwapTokens) -> dict[str, Any]:
-    """Carry the pack's frozen text through the swap model's tokenizer and re-grade the evals on it."""
+    """Carry the pack's frozen text through the swap model's tokenizer; replay evals and memory recall on it."""
     evals = replay_evals(report, tree, extra, True, tokens) if report.manifest["baselines"] else None
     for dataset in report.manifest["failure_datasets"]:
         path = f"failures/{dataset['id']}/records.jsonl"
         for name, record in up._parse_failures(tree[path], path).items():
             tokens.carry(record, f"failures/{dataset['id']}:{name}")
-    for snapshot in report.manifest["memory_snapshots"]:
-        if snapshot["format"] == up.REMNIC_FORMAT:
-            for record in json.loads(tree[f"memory/{snapshot['id']}/bundle.json"])["records"]:
-                tokens.carry(record["content"], f"memory/{snapshot['id']}:{record['path']}")
-    for probe in probes or []:
-        tokens.carry(probe["query"], f"probes:{probe['id']}.query")
-    return {**tokens.report(), "evals": evals}
+    memory = replay_memory(report, tree, probes, tokens)
+    return {**tokens.report(), "evals": evals, "memory": memory}
 
 
 def replay_pack(pack: Path | str, swaps: list[str], probes_path: Path | str | None = None,
@@ -341,14 +350,15 @@ def replay_pack(pack: Path | str, swaps: list[str], probes_path: Path | str | No
         raise SwapError("the pack holds nothing the replay can check")
 
     def swap(model: str) -> dict[str, Any]:
-        tokenization, swap_evals = None, evals
+        tokenization, swap_evals, swap_memory = None, evals, memory
         if model in tokenizers:
             tokenization = replay_tokens(report, tree, extra, probes, swap_tokens.SwapTokens(model, tokenizers[model]))
             swap_evals = tokenization["evals"] or evals
-        parity = min(part["parity"] for part in (swap_evals, failures, memory, tokenization)
+            swap_memory = tokenization.pop("memory")
+        parity = min(part["parity"] for part in (swap_evals, failures, swap_memory, tokenization)
                      if part is not None and part["parity"] is not None)
         return {"model": model, "evals_parity": swap_evals["parity"], "failures_parity": failures["parity"],
-                "memory_parity": memory["parity"], "tokenization": tokenization,
+                "memory_parity": swap_memory["parity"], "memory": swap_memory, "tokenization": tokenization,
                 "parity": parity, "pass": parity == 1.0}
 
     outcomes = [swap(model) for model in swaps]

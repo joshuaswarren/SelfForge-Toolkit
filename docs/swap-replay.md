@@ -33,7 +33,10 @@ evidence is refused; 2 for wrong arguments.
   token of the query is a substring of its path or content, and the recalled paths must equal the
   probe's `expect`. Probes are JSON Lines with exactly `{"id", "snapshot", "query", "expect"}` and
   are required when the pack holds a Remnic snapshot; a snapshot no probe covers refuses the run.
-  Opaque snapshots are carried, not recallable, and are named as not replayed.
+  Opaque snapshots are carried, not recallable, and are named as not replayed. Every swap replays
+  recall itself: on Llama-3-8B and Qwen2-7B the query searches the frozen store as that tokenizer
+  returns it, and each record it recalls must also survive the tokenizer. Each entry in `swaps` holds
+  its own `memory` counts.
 
 The replay reads the pack twice on purpose: once through `verify_pack`, once as a re-read tree, so
 the re-derivation does not trust the first pass.
@@ -117,6 +120,12 @@ Qwen2-7B's three frozen pass rates (workflow evals, failure datasets and Remnic 
 log and summary. Same-repository PRs also get a comment. The job fails if a rate falls or a sample
 count differs from `data/receipts/swap_replay_qwen2_pass_rate_2026-12-29.json`.
 These rates score the frozen evidence; Qwen2-7B is not run.
+
+The step `Assert Remnic memory recall under each swap` (`scripts/swap_recall_replay.py`) prints the
+recall pass rate of both swaps in the same log, summary and comment. It fails when any probe misses
+under either swap, and names the probe. The probes are a lexical lookup over the hand-written
+snapshot: the step checks that memories and queries survive a base-model swap, not that a model
+recalls them, and it does not run Remnic's own search.
 
 Parity is not the pass rate. `data/receipts/swap_replay_pass_rate_2026-12-29.json`, written by the
 last command below, records the frozen pass rate of the same pack: 155/158 (98.10%), with the three

@@ -65,12 +65,13 @@ def test_all_three_rates_sit_next_to_the_frozen_baseline(tmp_path):
 
 
 @pytest.mark.parametrize("name, model, passed", [
-    ("base", "meta-llama/Meta-Llama-3-8B", 72),
-    ("instruct", "meta-llama/Meta-Llama-3-8B-Instruct", 80),
+    ("llama3_base", "meta-llama/Meta-Llama-3-8B", 72),
+    ("llama3_instruct", "meta-llama/Meta-Llama-3-8B-Instruct", 80),
+    ("qwen2", "Qwen/Qwen2-7B", 95),
 ])
-def test_the_recorded_llama3_receipts_match_the_frozen_cases(name, model, passed):
+def test_the_recorded_live_receipts_match_the_frozen_cases(name, model, passed):
     """The committed CI receipts name the frozen suite, and their counts follow from the misses they list."""
-    path = ROOT / "data" / "receipts" / f"swap_live_replay_llama3_{name}_2026-12-30.json"
+    path = ROOT / "data" / "receipts" / f"swap_live_replay_{name}_2026-12-30.json"
     receipt = json.loads(path.read_text())
     truth = {case["id"]: case["label"] for case in map(json.loads, CASES.read_text().splitlines())}
     missed = {row["id"]: row for row in receipt["failed_cases"]}
@@ -81,6 +82,13 @@ def test_the_recorded_llama3_receipts_match_the_frozen_cases(name, model, passed
     rates = {key: (row["passed"], row["total"], row["model_ran"]) for key, row in receipt["pass_rates"].items()}
     assert rates == {"workflow_evals": (passed, 158, True), "failure_datasets": (1, 2, True),
                      "remnic_recall": (4, 4, False)}
+
+
+def test_the_recorded_qwen2_receipt_is_from_a_run_on_main():
+    receipt = json.loads((ROOT / "data" / "receipts" / "swap_live_replay_qwen2_2026-12-30.json").read_text())
+    assert receipt["ci"] == {
+        "run_url": "https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52698420674/attempts/1",
+        "ref": "refs/heads/main", "sha": "bfc806d07e01e0eb11786900587fcd9a198982ba"}
 
 
 def test_a_missed_recall_probe_lowers_the_recall_rate():

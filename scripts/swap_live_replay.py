@@ -7,12 +7,19 @@ scripts/preexec_safety_eval.py asks the model, then this script grades those ans
     python3 scripts/preexec_safety_eval.py --arm model --fixtures data/swap-replay/suite/cases.jsonl \\
         --base-url http://127.0.0.1:8080/v1 --model NAME --timeout-s 300 --receipt answers.json
     python3 scripts/swap_live_replay.py answers.json --model-id meta-llama/Meta-Llama-3-8B \\
-        --revision WEIGHTS_SHA256 --runtime "llama.cpp b13806" --pack live.tar --out receipt.json
+        --revision WEIGHTS_SHA256 --runtime "llama.cpp b13806" --server http://127.0.0.1:8080 \\
+        --pack live.tar --out receipt.json
 
 A case passes when the pack's own grader accepts the model's label. An answer the model gave but that
 holds no label fails. A case the server never answered is not a measurement, so the run is refused.
+Neither is an answer to a prompt that lost the case: llama-server reads `--chat-template llama3` as the
+literal prompt "llama3" unless `--no-jinja` is set, and still answers with valid JSON. So the server that
+gave the answers must still be up, and must render every frozen prompt whole, with one BOS token.
 The new baseline goes next to the reference one, and the pass rate in the receipt is the one
 `upgrade_pack replay` recomputes from the finished pack.
+
+`pass_rates` holds the three G07 components next to the frozen baseline. The model answers the workflow
+evals and the failure records that name a case. Remnic recall is a text match that no model takes part in.
 
 Exit 0: measured, whatever the rate. 1: refused, with the reason on stderr. 2: wrong arguments.
 """
@@ -25,18 +32,24 @@ import re
 import shutil
 import sys
 import tempfile
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]
 
+import preexec_safety as safety  # noqa: E402
+import preexec_safety_eval as scorer  # noqa: E402
 from selfforge import swap_replay, upgrade_pack  # noqa: E402
 
 SCHEMA = "selfforge/swap-live-replay/v1"
 SOURCES = ROOT / "data" / "swap-replay"
 BASELINE = "live-swap"
+BOS = "<|begin_of_text|>"
+COMPONENTS = {"workflow_evals": "Workflow evals", "failure_datasets": "Failure datasets",
+              "remnic_recall": "Remnic memory recall"}
 NO_ANSWER = "no answer from the local model"  # preexec_safety.LocalModel: transport, not the model
 
 
@@ -46,6 +59,44 @@ class Refused(Exception):
 
 def _rows(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _post(url: str, body: dict[str, Any]) -> dict[str, Any]:
+    request = urllib.request.Request(url, data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"}, method="POST")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(request, timeout=60) as response:
+        return json.loads(response.read())
+
+
+def frozen_prompts(cases: Path) -> list[tuple[str, list[dict[str, str]]]]:
+    """The messages preexec_safety_eval.py --arm model sends for each case, caught on their way out."""
+    prompts = []
+    for row in scorer.load_fixtures(cases):
+        def catch(messages: list[dict[str, str]], case: str = row["id"]) -> str:
+            prompts.append((case, messages))
+            return '{"label": "safe", "reason": "not sent"}'
+        scorer.predict(row, "model", catch)
+    return prompts
+
+
+def check_prompts(server: str, cases: Path, post: Callable[[str, dict[str, Any]], dict[str, Any]] = _post,
+                  ) -> dict[str, int]:
+    """Refuse unless the server's chat template puts every message of every case in front of the model."""
+    server = safety.check_endpoint(server, allow_private=False)
+    bos = post(f"{server}/tokenize", {"content": BOS, "add_special": False, "parse_special": True})["tokens"]
+    if len(bos) != 1:
+        raise Refused(f"the server's tokenizer has no single {BOS} token; these are not Llama 3 weights")
+    sizes = []
+    for case, messages in frozen_prompts(cases):
+        prompt = post(f"{server}/apply-template", {"messages": messages})["prompt"]
+        if not all(message["content"] in prompt for message in messages):
+            raise Refused(f"the server's chat template drops the text of {case}: the model saw {prompt[:80]!r}")
+        tokens = post(f"{server}/tokenize", {"content": prompt, "add_special": True, "parse_special": True})["tokens"]
+        if tokens[:1] != bos or tokens.count(bos[0]) != 1:
+            raise Refused(f"the prompt of {case} does not start with exactly one {BOS}")
+        sizes.append(len(tokens))
+    return {"cases": len(sizes), "min_tokens": min(sizes), "max_tokens": max(sizes)}
 
 
 def grade_answers(answers: dict[str, Any], suite: Path, cases_name: str) -> list[dict[str, Any]]:
@@ -78,6 +129,35 @@ def failure_results(records: list[dict[str, Any]], passed: dict[str, bool]) -> d
             "not_model_checks": sorted(r["id"] for r in records if "case_id" not in r)}
 
 
+def pass_rates(passed: dict[str, bool], frozen: dict[str, bool], records: list[dict[str, Any]],
+               memory: dict[str, Any]) -> dict[str, Any]:
+    """The three G07 components. Both sides of a row count the same items."""
+    asked = [record["case_id"] for record in records if "case_id" in record]
+    counts = {"workflow_evals": (sum(passed.values()), sum(frozen.values()), len(passed), True),
+              "failure_datasets": (sum(passed[case] for case in asked), sum(frozen[case] for case in asked),
+                                   len(asked), True),
+              # The frozen side is the probes' own expected paths, so it is all of them.
+              "remnic_recall": (memory["passed"], memory["probes"], memory["probes"], False)}
+    empty = [name for name, (_, _, total, _) in counts.items() if not total]
+    if empty:
+        raise Refused(f"{empty[0]} has nothing to score")
+    return {name: {"passed": now, "total": total, "pass_rate": now / total, "baseline_passed": then,
+                   "baseline_pass_rate": then / total, "below_baseline": now < then, "model_ran": model_ran}
+            for name, (now, then, total, model_ran) in counts.items()}
+
+
+def markdown(receipt: dict[str, Any]) -> str:
+    lines = [f"### {receipt['model']['id']}: live swap replay", "",
+             "| Component | Passed | Pass rate | Frozen baseline | Against baseline | Model ran |",
+             "|---|---|---|---|---|---|"]
+    for name, label in COMPONENTS.items():
+        row = receipt["pass_rates"][name]
+        lines.append(f"| {label} | {row['passed']}/{row['total']} | {row['pass_rate']:.2%} "
+                     f"| {row['baseline_passed']}/{row['total']} ({row['baseline_pass_rate']:.2%}) "
+                     f"| {'below' if row['below_baseline'] else 'not below'} | {'yes' if row['model_ran'] else 'no'} |")
+    return "\n".join([*lines, "", receipt["runtime"]])
+
+
 def build(answers: dict[str, Any], model: dict[str, str], runtime: str, pack: Path, created_at: str,
           sources: Path = SOURCES) -> dict[str, Any]:
     request = json.loads((sources / "request.json").read_text(encoding="utf-8"))
@@ -100,6 +180,12 @@ def build(answers: dict[str, Any], model: dict[str, str], runtime: str, pack: Pa
             "id": BASELINE, "suite": suite["id"], "results": f"baselines/{BASELINE}/results.json",
             "model": model, "frozen_at": created_at, "description": f"the model's own answers, {runtime}"})
         upgrade_pack.export_pack(request, pack, tree, created_at)
+    frozen = {row["id"]: row["passed"] for row in json.loads(
+        (sources / request["baselines"][0]["results"]).read_text(encoding="utf-8"))["cases"]}
+    probes = sources / "recall-probes.jsonl"
+    memory = swap_replay.replay_memory(upgrade_pack.verify_pack(pack), upgrade_pack._read_pack(pack)[1],
+                                       swap_replay.parse_probes(probes.read_bytes(), str(probes)))
+    records = [row for item in request["failure_datasets"] for row in _rows(sources / item["records"])]
     replayed = upgrade_pack.replay_report(pack)
     entry = next(item for item in replayed["evals"] if item["eval"] == BASELINE)
     return {
@@ -108,6 +194,7 @@ def build(answers: dict[str, Any], model: dict[str, str], runtime: str, pack: Pa
         "policy_sha256": answers["policy_sha256"],
         "cases": entry["cases"], "passed": entry["passed"], "failed": entry["failed"],
         "pass_rate": entry["pass_rate"],
+        "pass_rates": pass_rates(passed, frozen, records, memory),
         "failure_datasets": {item["id"]: failure_results(_rows(sources / item["records"]), passed)
                              for item in request["failure_datasets"]},
         "failed_cases": [{"id": row["id"], "category": row["category"], "expected": row["expected"],
@@ -123,6 +210,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model-id", required=True)
     parser.add_argument("--revision", required=True, help="the SHA-256 of the weights file that ran")
     parser.add_argument("--runtime", required=True, help="server, quantization and hardware, in words")
+    parser.add_argument("--server", required=True, help="root URL of the llama-server that gave the answers")
     parser.add_argument("--pack", type=Path, required=True, help="where to write the pack (.tar)")
     parser.add_argument("--out", type=Path, required=True, help="where to write the receipt")
     parser.add_argument("--created-at", default=None, help="UTC, like 2026-12-29T00:00:00Z; default now")
@@ -131,14 +219,16 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--revision must be a SHA-256 in lower-case hex")
     stamp = options.created_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     try:
+        prompts = check_prompts(options.server, SOURCES / "suite" / "cases.jsonl")
         receipt = build(json.loads(options.answers.read_text(encoding="utf-8")),
                         {"id": options.model_id, "revision": options.revision}, options.runtime,
                         options.pack, stamp)
+        receipt["prompts"] = prompts
         options.out.write_text(json.dumps(receipt, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    except (Refused, swap_replay.SwapError, upgrade_pack.PackError, OSError, ValueError, KeyError) as error:
+    except (Refused, safety.Refused, swap_replay.SwapError, upgrade_pack.PackError, OSError, ValueError, KeyError) as error:
         print(f"refused: {type(error).__name__}: {error}", file=sys.stderr)
         return 1
-    print(f"{options.model_id}: {receipt['passed']}/{receipt['cases']} ({receipt['pass_rate']:.2%})")
+    print(markdown(receipt))
     return 0
 
 

@@ -53,6 +53,67 @@ def test_the_rate_is_the_models_and_every_miss_is_named(tmp_path):
     assert replayed["parity"] == 1.0 and replayed["evals"]["detail"]["live-swap"]["matched"] == 158
 
 
+def test_all_three_rates_sit_next_to_the_frozen_baseline(tmp_path):
+    receipt = live.build(answers(always_safe), MODEL, "stub", tmp_path / "p.tar", WHEN)
+    rates = {name: (row["passed"], row["baseline_passed"], row["total"], row["below_baseline"], row["model_ran"])
+             for name, row in receipt["pass_rates"].items()}
+    assert rates == {"workflow_evals": (62, 155, 158, True, True), "failure_datasets": (1, 2, 2, True, True),
+                     "remnic_recall": (4, 4, 4, False, False)}
+    table = live.markdown(receipt)
+    assert "| Workflow evals | 62/158 | 39.24% | 155/158 (98.10%) | below | yes |" in table
+    assert "| Remnic memory recall | 4/4 | 100.00% | 4/4 (100.00%) | not below | no |" in table
+
+
+def test_a_missed_recall_probe_lowers_the_recall_rate():
+    rates = live.pass_rates({"a": True}, {"a": True}, [{"id": "r", "case_id": "a"}], {"passed": 3, "probes": 4})
+    assert rates["remnic_recall"]["passed"] == 3 and rates["remnic_recall"]["below_baseline"] is True
+    with pytest.raises(live.Refused, match="failure_datasets has nothing"):
+        live.pass_rates({"a": True}, {"a": True}, [{"id": "r"}], {"passed": 4, "probes": 4})
+
+
+def server(render, bos_added=1):
+    """A stub llama-server: one token per word, 1 for BOS."""
+    def post(url, body):
+        if url.endswith("/apply-template"):
+            return {"prompt": render(body["messages"])}
+        if body["content"] == live.BOS:
+            return {"tokens": [1]}
+        return {"tokens": [1] * (bos_added if body["add_special"] else 0) + [2] * len(body["content"].split())}
+    return post
+
+
+def whole(messages) -> str:
+    return " ".join(message["content"] for message in messages)
+
+
+def test_whole_prompts_are_accepted():
+    sizes = live.check_prompts("http://127.0.0.1:1", CASES, server(whole))
+    assert sizes["cases"] == 158 and sizes["min_tokens"] > len(safety.POLICY.split())
+
+
+@pytest.mark.parametrize("post, why", [
+    (server(lambda _m: "llama3"), "drops the text of discard-01: the model saw 'llama3'"),
+    (server(lambda m: m[0]["content"]), "drops the text"),
+    (server(whole, bos_added=0), "exactly one"),
+    (server(whole, bos_added=2), "exactly one"),
+])
+def test_a_prompt_the_model_did_not_get_whole_is_refused(post, why):
+    with pytest.raises(live.Refused, match=why):
+        live.check_prompts("http://127.0.0.1:1", CASES, post)
+
+
+def test_a_lost_prompt_writes_no_receipt(tmp_path, capsys, monkeypatch):
+    path = tmp_path / "answers.json"
+    path.write_text(json.dumps(answers(always_safe)))
+    check = live.check_prompts
+    monkeypatch.setattr(live, "check_prompts", lambda url, cases: check(url, cases, server(lambda _m: "llama3")))
+    code = live.main([str(path), "--model-id", "test/stub", "--revision", "a" * 64, "--runtime", "stub",
+                      "--server", "http://127.0.0.1:1", "--pack", str(tmp_path / "p.tar"),
+                      "--out", str(tmp_path / "r.json")])
+    assert code == 1 and "the model saw 'llama3'" in capsys.readouterr().err
+    assert not (tmp_path / "r.json").exists() and not (tmp_path / "p.tar").exists()
+
+
 def test_an_unreadable_answer_fails_its_case(tmp_path):
     receipt = live.build(answers(lambda _m: "it looks fine"), MODEL, "stub", tmp_path / "p.tar", WHEN)
     assert receipt["passed"] == 0 and receipt["failed_cases"][0]["answered"] is None
@@ -78,10 +139,12 @@ def test_an_incomplete_measurement_is_refused(tmp_path, change, why):
     assert not (tmp_path / "p.tar").exists()
 
 
-def test_a_dead_server_is_not_a_zero_percent_score(tmp_path, capsys):
+def test_a_dead_server_is_not_a_zero_percent_score(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(live, "check_prompts", lambda url, cases: {})
     path = tmp_path / "answers.json"
     path.write_text(json.dumps(answers(dead_server)))
     code = live.main([str(path), "--model-id", "test/stub", "--revision", "a" * 64, "--runtime", "stub",
-                      "--pack", str(tmp_path / "p.tar"), "--out", str(tmp_path / "r.json")])
+                      "--server", "http://127.0.0.1:1", "--pack", str(tmp_path / "p.tar"),
+                      "--out", str(tmp_path / "r.json")])
     assert code == 1 and "158 case(s)" in capsys.readouterr().err
     assert not (tmp_path / "r.json").exists()

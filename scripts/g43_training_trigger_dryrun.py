@@ -32,11 +32,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from selfforge import fireworks_free, rsi  # noqa: E402
+from selfforge import fireworks_594b, fireworks_free, rsi  # noqa: E402
 import promote_flagship  # noqa: E402
 import rsi_trace_harvest as harvest  # noqa: E402
 
-FREE_TEACHER = "accounts/fireworks/models/inkling-2-small"
+FREE_TEACHER = fireworks_594b.MODEL
 SCHEMA = "selfforge-g43-training-trigger-dryrun/2"
 HARVEST_SAMPLE = ROOT / "data" / "rsi_trace_harvest_sample" / "traces.jsonl"
 HARVEST_KIND = "local-trace-harvest"
@@ -243,6 +243,7 @@ def fireworks_dataset(source: dict) -> dict:
 
 
 def fireworks_request_scenarios(evidence: Evidence, dataset: dict) -> list[dict]:
+    config = fireworks_594b.load_config()
     scenarios = []
     end = fireworks_free.FIREWORKS_FREE_PROMO_END
     for label, day in (
@@ -252,9 +253,7 @@ def fireworks_request_scenarios(evidence: Evidence, dataset: dict) -> list[dict]
     ):
         expected_allowed = day < end
         try:
-            request = fireworks_free.plan_free_training_request(
-                FREE_TEACHER, rank=32, today=day, dataset=dataset
-            )
+            request = config.plan(today=day, dataset=dataset)
         except fireworks_free.FreeTierError as exc:
             row = {
                 "label": label,
@@ -286,7 +285,10 @@ def fireworks_request_scenarios(evidence: Evidence, dataset: dict) -> list[dict]
             evidence.check(
                 row["request"]["api_client"] == "fireworks.training.sdk.FiretitanServiceClient"
                 and row["request"]["method"] == "create_lora_training_client"
-                and kwargs == {"base_model": FREE_TEACHER, "rank": 32, "training_tier": "free"},
+                and kwargs == {
+                    "base_model": FREE_TEACHER, "rank": config.lora_rank,
+                    "alpha": config.lora_alpha, "training_tier": "free",
+                },
                 "Fireworks API client invocation uses create_lora_training_client with the exact free-tier kwargs",
             )
             evidence.check(

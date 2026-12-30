@@ -544,11 +544,32 @@ licenses + provenance beside each tree):
   NVIDIA); see `docs/gguf-training.md`
 - `scripts/train_mac.sh` — mlx-lm LoRA (Apple Silicon)
 - `scripts/prepare_corpus.py` — corpus → train files + provenance
+- `scripts/autoscientist_recipe.py` — offline [Adaption Labs AutoScientist](https://docs.adaptionlabs.ai/autoscientist/running-autoscientist)
+  column check and recipe generator for **already verified**, flat JSONL exports.
+  No SDK, credentials, uploads or training. For example:
+  ```bash
+  python3 scripts/autoscientist_recipe.py validate wins.jsonl --corpus optbench-v4 --method sft
+  python3 scripts/autoscientist_recipe.py recipe pairs.jsonl --corpus agentic-rsi --method dpo \
+    --dataset-id "$DATASET_ID" > recipe.json
+  ```
+  SFT uses `prompt` and `completion`, falling back to `source` for `optbench-v4`/`optbench-v5h`
+  or `response` for `agentic-rsi`. DPO uses `prompt chosen rejected`. For renamed
+  **processed** columns, pass `--columns` in that role order. `validate` checks every row,
+  including evaluation data. `recipe` also rejects marked failures, non-training splits,
+  detected private data and benchmark holdout matches (including v5h). It emits JSON
+  kwargs for one `autoscientist.create` iteration, not proof of remote readiness.
+  Confirm the dataset ID, schema and minimum effective size (1,000 SFT rows or 12,000 DPO
+  pairs). DPO requires adapted `preference_pairs`; a raw upload can fall back to SFT.
 - `scripts/distill_export.py` — verified 594B teacher-rollout traces →
   SFT-ready JSONL in the SelfForge-12B / SelfForge-35B chat token formats
   (G21); see `docs/distill-export.md`
 - `scripts/verify_model.py` — generation + 0/10 refusal gate
 - `scripts/eval_heldout.py` — frozen held-out + safety/format probes
+- `scripts/heldout_math.py` — frozen held-out math split (56 tasks across 8
+  domains, each a statement with its exact expected result) behind a loader
+  that refuses mutation: a byte pin on the committed fixture and a content pin
+  on the task table, frozen rows, canonical answers only, and deterministic
+  rational grading with no judge model; see `docs/heldout-math.md`
 - `scripts/merge_adapter.py` — CPU adapter merge (no GPU needed); casts
   floating-point tensors only, integer buffers pass through bit-exact
 - `scripts/residual_pair_fusion.py` — fuses an RL LoRA into the fp16 low-rank

@@ -16,7 +16,8 @@ message-pair corpora — before it feeds training:
    must be disjoint from each benchmark's gram set, and its task ids must
    not collide with a benchmark task id. Check nested code against indexed
    references by normalized AST and token similarity, even with near dedup off.
-   The CLI always protects OptBench-v5h and OptBench-Apple. Add public
+   The CLI always protects OptBench-v5h, OptBench-Apple and the frozen
+   held-out math split (``scripts/heldout_math.py``, 56 tasks). Add public
    OptBench-v5 tasks with ``--bench-v5`` or other benchmarks with
    ``--bench name:path`` (a JSONL file, a directory of them, or .txt).
    OptBench-v4 exports and
@@ -261,9 +262,26 @@ def bench_apple_heldout(n: int = DEFAULT_NGRAM) -> dict[str, Any]:
             "split": apple.APPLE_SPLIT, "prefixes": ("apl-hld-", "apl-knw-")}
 
 
+def bench_heldout_math(n: int = DEFAULT_NGRAM) -> dict[str, Any]:
+    """Frozen held-out math split leak surface: every task id and statement.
+
+    The statement plus the answer-form line ``to_prompt`` appends is the doc. A
+    bare result ("3350", "5/16") is deliberately *not* a doc of its own -- an
+    integer that short matches any trace that happens to contain it -- while a
+    statement restated with its answer still trips the n-gram check."""
+    import heldout_math as hmath
+    ids, docs = set(), []
+    for t in hmath.load_heldout_math():
+        ids.add(t.task_id.lower())
+        docs.extend([t.statement, t.to_prompt()])
+    return {**_benchmark(ids, docs, n), "name": "heldout-math",
+            "split": hmath.SPLIT, "prefixes": (hmath.TASK_ID_PREFIX,)}
+
+
 @lru_cache(maxsize=2)
 def heldout_benches(n: int = DEFAULT_NGRAM) -> dict[str, dict[str, Any]]:
-    return {"optbench-v5h": bench_v5h(n), "optbench-apple-heldout": bench_apple_heldout(n)}
+    return {"optbench-v5h": bench_v5h(n), "optbench-apple-heldout": bench_apple_heldout(n),
+            "heldout-math": bench_heldout_math(n)}
 
 
 # ---------------------------------------------------------------------------

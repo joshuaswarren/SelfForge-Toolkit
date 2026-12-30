@@ -108,10 +108,15 @@ def test_trigger_dry_run_trains_every_model_on_the_local_trace_harvest(tmp_path)
     fireworks_rows = {row["date"]: row for row in receipt["invocations"]["fireworks_api_client"]}
     allowed = fireworks_rows["2027-01-06"]
     assert allowed["allowed"] is True
-    assert allowed["request"]["api_client"] == "fireworks.training.sdk.FiretitanServiceClient"
-    assert allowed["request"]["kwargs"] == {"base_model": FREE_TEACHER, "rank": 32, "training_tier": "free"}
+    request = allowed["request"]
+    assert request["api_client"] == "fireworks.training.sdk.FiretitanServiceClient"
+    assert request["kwargs"] == {"base_model": FREE_TEACHER, "rank": 16, "alpha": 32, "training_tier": "free"}
+    assert request["budget"] == {
+        "max_tokens": 16384, "tokens_per_step": 4096, "max_steps": 4,
+        "step_timeout_seconds": 120, "sampling": False,
+    }
     assert allowed["invoked"] == {
-        "create_lora_training_client": {"base_model": FREE_TEACHER, "rank": 32, "training_tier": "free"},
+        "create_lora_training_client": request["kwargs"],
         "training_calls": ["forward_backward", "optim_step"],
     }
     dataset = allowed["request"]["dataset"]

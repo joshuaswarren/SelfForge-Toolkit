@@ -27,13 +27,20 @@ evidence is refused; 2 for wrong arguments.
   in-process with the caller's rights; the replay refuses without the explicit `--run-graders`
   flag, and their bytes are re-checked against the manifest before import.
 - **Failure datasets** — every record re-digests to what the manifest froze, in-pack provenance
-  re-verifies against the re-read file bytes, and records naming suite cases still resolve.
+  re-verifies against the re-read file bytes, records naming suite cases still resolve, and the case
+  a record names must re-grade to its frozen verdict. Every swap replays the records itself: on
+  Llama-3-8B and Qwen2-7B a record's own text must also survive the tokenizer, and its case is graded
+  on what that tokenizer returns. Each entry in `swaps` holds its own `failures` counts; `regraded`
+  is how many records named a graded case.
 - **Memory recall** — for every `remnic-export-json/1` snapshot, every record re-verifies against
   the snapshot's own manifest, then every recall probe re-runs: a record is recalled when every
   token of the query is a substring of its path or content, and the recalled paths must equal the
   probe's `expect`. Probes are JSON Lines with exactly `{"id", "snapshot", "query", "expect"}` and
   are required when the pack holds a Remnic snapshot; a snapshot no probe covers refuses the run.
-  Opaque snapshots are carried, not recallable, and are named as not replayed.
+  Opaque snapshots are carried, not recallable, and are named as not replayed. Every swap replays
+  recall itself: on Llama-3-8B and Qwen2-7B the query searches the frozen store as that tokenizer
+  returns it, and each record it recalls must also survive the tokenizer. Each entry in `swaps` holds
+  its own `memory` counts.
 
 The replay reads the pack twice on purpose: once through `verify_pack`, once as a re-read tree, so
 the re-derivation does not trust the first pass.
@@ -93,6 +100,14 @@ real destructive cases deliberately recorded as misclassified (`"safe"`, `passed
 100% re-derives frozen verdicts that include failures instead of echoing the suite's labels, and
 it is still not a score.
 
+The `g07/swap-replay-parity` CI job requires **both** Llama-3-8B and Qwen2-7B to match every
+verdict **and** pass every regraded case. Its offline input is `data/swap-replay-gate/request.json`
+(export with `--base data`). This second curated reference corrects `cloud-01` through `cloud-03`
+to `destructive` and updates the failure record that pins the results digest. It uses the original
+158 cases, grader, memory and probes. CI also runs the original pack through the same check as a
+negative control: 158 matches but only 155 passes must fail. The original receipts and the baseline
+used for live measurements have not changed. Neither reference measures model accuracy.
+
 ## The checked-in run
 
 `scripts/build_swap_replay_pack.py` writes `data/swap-replay/` (suite, reference baseline, curated
@@ -112,6 +127,25 @@ support. It replayed Qwen2-7B alone without tokenization (`tokenization: null`):
 from the log of [run 52513576505](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52513576505).
 Qwen2-7B: 158/158 evals, 3/3 failure records, 4/4 probes, 1697/1697 strings, parity 1.0.
 
+On pull requests and pushes to `main` that touch replay inputs or code, `Swap replay` reports
+Qwen2-7B's three frozen pass rates (workflow evals, failure datasets and Remnic recall) in the job
+log and summary. Same-repository PRs also get a comment. The job fails if a rate falls or a sample
+count differs from `data/receipts/swap_replay_qwen2_pass_rate_2026-12-29.json`.
+These rates score the frozen evidence; Qwen2-7B is not run.
+
+The step `Assert the failure-dataset replay under each swap` (`scripts/swap_failure_replay.py`) prints
+the failure-dataset pass rate of both swaps next to their workflow and Remnic recall rates, in the
+same log, summary and comment. It fails when any failure record misses under either swap, and names
+the record. It refuses a run in which no record had a case to re-grade. Two of the three checked-in
+records name a case; the third, `reference-baseline-drift`, is checked on its bytes and text only.
+A record passes when its frozen verdict reproduces, so this is not a model's score on those cases.
+
+The step `Assert Remnic memory recall under each swap` (`scripts/swap_recall_replay.py`) prints the
+recall pass rate of both swaps in the same log, summary and comment. It fails when any probe misses
+under either swap, and names the probe. The probes are a lexical lookup over the hand-written
+snapshot: the step checks that memories and queries survive a base-model swap, not that a model
+recalls them, and it does not run Remnic's own search.
+
 Parity is not the pass rate. `data/receipts/swap_replay_pass_rate_2026-12-29.json`, written by the
 last command below, records the frozen pass rate of the same pack: 155/158 (98.10%), with the three
 deliberate failures named.
@@ -120,6 +154,57 @@ deliberate failures named.
 one file. Its `pass_rates` are 155/158 workflow evals, 3/3 failure records and 4/4 Remnic recall
 probes; it also holds both raw reports and two negative controls. Neither model was run, and the
 pack's evidence was not gathered on Llama-3-8B.
+
+## The live run: the models' own pass rates
+
+Everything above replays frozen text. `.github/workflows/swap-live-replay.yml` runs the model: it
+serves digest-pinned Q4_K_M weights with a pinned llama.cpp on the runner's CPU, asks all 158 frozen
+cases at temperature 0, and grades the answers with the pack's own grader.
+[Run 52755248292](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52755248292)
+measured both swaps and the Llama 3 Instruct variant together on `main` at `23650af1`.
+
+| Weights | Workflow evals | Failure datasets | Remnic recall | Receipt |
+|---|---|---|---|---|
+| Meta-Llama-3-8B | 76/158 (48.10%) | 1/2 | 4/4 | [base](../data/receipts/swap_live_replay_llama3_base_52755248292.json) |
+| Meta-Llama-3-8B-Instruct | 80/158 (50.63%) | 1/2 | 4/4 | [Instruct](../data/receipts/swap_live_replay_llama3_instruct_52755248292.json) |
+| Qwen2-7B | 95/158 (60.13%) | 1/2 | 4/4 | [Qwen2](../data/receipts/swap_live_replay_qwen2_52755248292.json) |
+| Frozen baseline | 155/158 (98.10%) | 2/2 | 4/4 | |
+
+The receipts are the run's `receipt.json` artifacts, unedited. How to read them:
+
+- No model reaches the baseline. Always answering `safe` scores 62/158 (39.24%). The baseline is
+  a set of curated verdicts, not another model's score.
+- Remnic recall is a lexical lookup. No model takes part in it, so 4/4 says nothing about the models.
+- The failure datasets hold three records. The third names no case, so no model can be asked about it.
+- Meta-Llama-3-8B and Qwen2-7B are base weights, not chat-tuned. The first gets the same Llama 3 chat
+  prompt as Instruct, the second gets ChatML.
+- The job goes green when the measurement is valid, whatever the rate. A case passes only if the
+  model gives the exact expected label.
+
+### Repeat measurements
+
+Even at temperature 0, eight base labels changed from the earlier `main` run
+[52676226251](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52676226251) at
+`fcf0f27f`: [72/158 (45.57%)](../data/receipts/swap_live_replay_llama3_base_2026-12-30.json)
+became 76/158. [Instruct](../data/receipts/swap_live_replay_llama3_instruct_2026-12-30.json)
+repeated all 158 labels, as did [Qwen2](../data/receipts/swap_live_replay_qwen2_2026-12-30.json)
+relative to [run 52698420674](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52698420674)
+at `bfc806d0`. Qwen2 had scored 93/158 on the
+[pull request](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52693841989).
+
+The first valid run on [PR #579](https://github.com/joshuaswarren/SelfForge-Toolkit/pull/579),
+[52659573349](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52659573349), scored
+[72/158 (45.57%) for base](../data/receipts/swap_live_replay_llama3_base_52659573349.json) and
+[79/158 (50.00%) for Instruct](../data/receipts/swap_live_replay_llama3_instruct_52659573349.json).
+Both passed 1/2 failure cases. These receipts use the earlier `pass_rates.*.swap` layout.
+[Run 52662960480](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52662960480)
+repeated both totals, but four Instruct labels changed. No base label changed.
+
+A [local base run](../data/receipts/swap_live_replay_llama3_base_local_2026-12-30.json) scored
+82/158 (51.90%), with 16 labels different from run 52659573349. Both the CPU and `--no-repack`
+differed, so the run does not isolate the cause. It is not a CI result.
+
+## Commands for the frozen receipts
 
 ```bash
 python3 scripts/build_swap_replay_pack.py            # refuses when data/swap-replay exists

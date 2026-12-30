@@ -1,0 +1,141 @@
+name: Swap live replay
+
+# Runs Llama-3-8B and Qwen2-7B on the frozen workflow evals (G07). swap-replay.yml checks the pack
+# offline and never runs the model; this one does, on the runner's CPU, so it only starts when the
+# measurement itself changes, or by hand.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: &measurement
+      - 'data/swap-replay/**'
+      - 'scripts/preexec_safety.py'
+      - 'scripts/preexec_safety_eval.py'
+      - 'scripts/swap_live_replay.py'
+      - 'selfforge/swap_replay.py'
+      - 'selfforge/upgrade_pack.py'
+      - '.github/workflows/swap-live-replay.yml'
+  push:
+    branches: [main]
+    paths: *measurement
+
+permissions:
+  contents: read
+
+concurrency:
+  group: swap-live-replay-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  LLAMA_CPP: b13806
+  LLAMA_CPP_SHA256: 284cf63e51ecf187b53662d83f95478803eac79069d29b5d096141b1c444a529
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: base
+            model: meta-llama/Meta-Llama-3-8B
+            template: llama3
+            pre: llama-bpe
+            tokenizer: &llama_tokenizer https://huggingface.co/NousResearch/Meta-Llama-3-8B/resolve/315b20096dc791d381d514deb5f8bd9c8d6d3061/tokenizer.json
+            tokenizer_sha256: &llama_sha e134af98b985517b4f068e3755ae90d4e9cd2d45d328325dc503f1c6b2d06cc7
+            url: https://huggingface.co/QuantFactory/Meta-Llama-3-8B-GGUF/resolve/1ca85c857dce892b673b988ad0aa83f2cb1bbd19/Meta-Llama-3-8B.Q4_K_M.gguf
+            sha256: 2a19e7532fb544cfd164c65a1b045bb415e14924890a8abee0ec84644f66f61f
+          - name: instruct
+            model: meta-llama/Meta-Llama-3-8B-Instruct
+            template: llama3
+            pre: llama-bpe
+            tokenizer: *llama_tokenizer
+            tokenizer_sha256: *llama_sha
+            url: https://huggingface.co/bartowski/Meta-Llama-3-8B-Instruct-GGUF/resolve/4ebc4aa83d60a5d6f9e1e1e9272a4d6306d770c1/Meta-Llama-3-8B-Instruct-Q4_K_M.gguf
+            sha256: 8ba9baf3a7345f705a11878397500fb25174034f0fd784e83aa4a96aaa47735f
+          - name: qwen2
+            model: Qwen/Qwen2-7B
+            template: chatml
+            pre: qwen2
+            tokenizer: https://huggingface.co/Qwen/Qwen2-7B/resolve/453ed1575b739b5b03ce3758b23befdb0967f40e/tokenizer.json
+            tokenizer_sha256: f7c9b2dba4a296b1aa76c16a34b8225c0c118978400d4bb66bff0902d702f5b8
+            url: https://huggingface.co/QuantFactory/Qwen2-7B-GGUF/resolve/04b07a21015494a9e3bf34fe76ecd9ca9d59bade/Qwen2-7B.Q4_K_M.gguf
+            sha256: 07131a575483df7708c2f3035539c7638d8805a2feb76e6d10cb440f448b3fff
+    env:
+      MODEL: ${{ matrix.model }}
+      TEMPLATE: ${{ matrix.template }}
+      SHA256: ${{ matrix.sha256 }}
+      TOKENIZER_SHA256: ${{ matrix.tokenizer_sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Fetch the pinned server and weights
+        env:
+          URL: ${{ matrix.url }}
+          TOKENIZER_URL: ${{ matrix.tokenizer }}
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o llama.tar.gz \
+            "https://github.com/ggml-org/llama.cpp/releases/download/$LLAMA_CPP/llama-$LLAMA_CPP-bin-ubuntu-x64.tar.gz"
+          echo "$LLAMA_CPP_SHA256  llama.tar.gz" | sha256sum -c
+          mkdir llama && tar -xzf llama.tar.gz -C llama
+          curl -fsSL --retry 3 -o model.gguf "$URL"
+          echo "$SHA256  model.gguf" | sha256sum -c
+          python3 -m pip install 'tokenizers==0.23.3'
+          curl -fsSL --retry 3 -o tokenizer.json "$TOKENIZER_URL"
+          echo "$TOKENIZER_SHA256  tokenizer.json" | sha256sum -c
+      - name: Serve the model
+        env:
+          PRE: ${{ matrix.pre }}
+        run: |
+          server=$(find "$RUNNER_TEMP/llama" -name llama-server -type f | head -1)
+          # With Jinja on, the template name itself becomes the whole prompt.
+          # The Llama base file names no pre-tokenizer: without one the server uses the wrong tokens, and no BOS.
+          nohup "$server" -m "$RUNNER_TEMP/model.gguf" --host 127.0.0.1 --port 8080 \
+            --no-jinja --chat-template "$TEMPLATE" --override-kv "tokenizer.ggml.pre=str:$PRE" \
+            --ctx-size 4096 --parallel 1 --threads "$(nproc)" --seed 0 \
+            > "$RUNNER_TEMP/server.log" 2>&1 &
+          for _ in $(seq 120); do
+            curl -fs http://127.0.0.1:8080/health && exit 0
+            sleep 5
+          done
+          tail -50 "$RUNNER_TEMP/server.log"
+          exit 1
+      - name: Ask the model all frozen cases
+        run: |
+          mkdir -p out
+          python3 scripts/preexec_safety_eval.py --arm model \
+            --fixtures data/swap-replay/suite/cases.jsonl \
+            --base-url http://127.0.0.1:8080/v1 --model "$MODEL" --timeout-s 300 \
+            --receipt out/answers.json
+      - name: Grade the answers and write the receipt
+        run: |
+          python3 scripts/swap_live_replay.py out/answers.json --model-id "$MODEL" --revision "$SHA256" \
+            --runtime "llama.cpp $LLAMA_CPP, Q4_K_M, CPU, $TEMPLATE chat template, temperature 0" \
+            --server http://127.0.0.1:8080 --tokenizer "$RUNNER_TEMP/tokenizer.json" \
+            --pack out/pack.tar --out "$RUNNER_TEMP/receipt.json" > out/rates.md
+          tee -a "$GITHUB_STEP_SUMMARY" < out/rates.md
+          jq '.tokenizer_sha256 = env.TOKENIZER_SHA256 | .ci = {
+            run_url: "\(env.GITHUB_SERVER_URL)/\(env.GITHUB_REPOSITORY)/actions/runs/\(env.GITHUB_RUN_ID)/attempts/\(env.GITHUB_RUN_ATTEMPT)",
+            ref: env.GITHUB_REF, sha: env.GITHUB_SHA
+          }' "$RUNNER_TEMP/receipt.json" | tee out/receipt.json
+      - name: Re-derive the frozen answers with the offline replay
+        if: matrix.name == 'base' || matrix.name == 'qwen2'
+        run: |
+          python3 -m selfforge.swap_replay out/pack.tar --swap "$MODEL" \
+            --tokenizer "$MODEL=$RUNNER_TEMP/tokenizer.json" \
+            --probes data/swap-replay/recall-probes.jsonl --run-graders > out/parity.json
+          jq '{parity, pass, evals}' out/parity.json
+      - name: Keep the server log
+        if: always()
+        run: mkdir -p out && cp "$RUNNER_TEMP/server.log" out/ || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: swap-live-replay-${{ matrix.name }}
+          path: out/
+          if-no-files-found: error

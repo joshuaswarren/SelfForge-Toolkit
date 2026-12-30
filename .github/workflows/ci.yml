@@ -333,6 +333,16 @@ jobs:
       - name: G08 harvest receipt must reproduce and count honestly
         run: python scripts/g08_harvest_count_gate.py --receipt data/receipts/g08_rsi3_harvest_receipt.json
 
+      # G21 oracle gate: the SFT exporter refuses any 594B rollout that lacks a
+      # passing kernel, inference, RSI or Remnic oracle score bound to its
+      # bytes, and writes nothing when it refuses. The committed sample must
+      # reproduce byte for byte beside its ledger; dropping any one score from
+      # any one of its rollouts must refuse the export. Always runs: squeal's
+      # python selection never sees data/*.jsonl edits, and the gate has to hold
+      # whatever files a PR touches.
+      - name: G21 SFT export gate refuses a 594B rollout without four passing oracle scores
+        run: python -m pytest -q tests/test_distill_export.py
+
       # Squeal's python selection never sees .sh changes.
       - name: CloudRift launcher checks (stub rift, no GPU)
         run: bash tests/test_cloudrift_gen5.sh

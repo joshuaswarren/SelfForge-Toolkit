@@ -13,15 +13,35 @@
     "SelfForge-12B": {
       "out": "data/distill_export_sample/distill-sft-12b.jsonl",
       "rows": 3,
-      "sha256": "0db1d79c33fb33846c44a8b460eb5dfb3b6e62f11a2b9dff24ab3ee93e3cf1ab"
+      "sha256": "3efe69c01f1aac87cdf59085a76979f69f4c71faa5d1d72223b5bbc90d20105e"
     },
     "SelfForge-35B": {
       "out": "data/distill_export_sample/distill-sft-35b.jsonl",
       "rows": 4,
-      "sha256": "8c9a99803ecdfa7b4d86c778dd934bf4d4e9a9539a507e649a8059ed8ce2c2f3"
+      "sha256": "e212b76563e42209c368833318f4c5d7861595a6f76096d3ab50095bddf6f815"
     }
   },
   "ok": true,
+  "oracles": {
+    "kernel_verifiers": {
+      "cuda": 2,
+      "metal": 1,
+      "unit": 1
+    },
+    "passed": {
+      "inference": 4,
+      "kernel": 4,
+      "remnic": 4,
+      "rsi": 4
+    },
+    "required": [
+      "kernel",
+      "inference",
+      "rsi",
+      "remnic"
+    ],
+    "scores_sha256": "4234563a728a7c8a7d2cf793d7425f6a6d8a745130406194c115e5c271ac5efd"
+  },
   "schema": "selfforge-distill-export/1",
   "unrenderable": {
     "SelfForge-12B": {

@@ -601,8 +601,11 @@ licenses + provenance beside each tree):
   Confirm the dataset ID, schema and minimum effective size (1,000 SFT rows or 12,000 DPO
   pairs). DPO requires adapted `preference_pairs`; a raw upload can fall back to SFT.
 - `scripts/distill_export.py` — verified 594B teacher-rollout traces →
-  SFT-ready JSONL in the SelfForge-12B / SelfForge-35B chat token formats
-  (G21); see `docs/distill-export.md`
+  SFT-ready JSONL in the SelfForge-12B / SelfForge-35B chat token formats,
+  gated (G21): no rollout is exported without a passing kernel, inference, RSI
+  and Remnic oracle score bound to its bytes (`--oracle-scores`,
+  `selfforge-594b-oracle-scores/1`); `ci` runs its positive and negative
+  controls on every PR; see `docs/distill-export.md`
 - `scripts/verify_594b_rollouts.py` — offline grades for captured Inkling 2
   Small (594B) rollouts: one `selfforge-594b-rollout-receipt/1` JSONL row
   per sample, verified by the local OptBench-v5 (CUDA), OptBench-Apple

@@ -1,0 +1,25 @@
+{
+  "abba_receipt_rows": 45,
+  "decision_counts": {
+    "keep/None": 45,
+    "revert/None": 56,
+    "revert/no_gain": 135,
+    "revert/parity_mismatch": 172
+  },
+  "hardware_counts": {
+    "jw16-linux-m1max-vulkan": 347,
+    "jw16-linux-rtx5060ti-cuda": 61
+  },
+  "input_rows": 651,
+  "ok": false,
+  "parity_counts": {
+    "False": 172,
+    "True": 236
+  },
+  "problems": [
+    "trajectory count 408 != 500"
+  ],
+  "schema": "g08-final-validation/1",
+  "target": 500,
+  "trajectory_count": 408
+}

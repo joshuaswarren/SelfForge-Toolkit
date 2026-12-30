@@ -3,7 +3,7 @@
 
     python3 scripts/g21_rollout_batch.py --artifact-dir out                       # the committed control batch
     python3 scripts/g21_rollout_batch.py --samples captured.jsonl --artifact-dir out   # a Fireworks capture
-    python3 scripts/g21_rollout_batch.py --check data/receipts/g21_oracle_receipt.json
+    python3 scripts/g21_rollout_batch.py --artifact-dir out --check data/receipts/g21_oracle_receipt.json
 
 1. References. The committed verified kernel traces, harvest rows and Remnic snapshot that the
    local trace verifier accepts, screened by the zero-contamination loader against the committed
@@ -23,7 +23,8 @@
 
 Outputs under --artifact-dir: receipt.json (one object), receipts.jsonl (one per rollout),
 samples.jsonl and sft/ (the control batch only; a capture stays private). One markdown summary on
-stdout. Exit 0 when every invariant holds, 1 when one fails, 2 on bad input.
+stdout. --check also requires this run's receipt to equal the committed one. Exit 0 when every
+invariant holds, 1 when one fails or the committed receipt is stale, 2 on bad input.
 """
 from __future__ import annotations
 
@@ -391,20 +392,19 @@ def markdown(receipt: Mapping[str, Any]) -> str:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--samples", type=Path, help="a captured batch (tools/fireworks_sampler.py stdout)")
-    parser.add_argument("--artifact-dir", type=Path,
+    parser.add_argument("--artifact-dir", type=Path, required=True,
                         help="where receipt.json, receipts.jsonl and, for a control batch, samples.jsonl and sft/ go")
-    parser.add_argument("--check", type=Path, help="recompute the control batch and compare with this receipt")
+    parser.add_argument("--check", type=Path,
+                        help="also require the receipt of this run to equal this committed one")
     parser.add_argument("--min-rollouts", type=int, default=MIN_ROLLOUTS)
     args = parser.parse_args(argv)
-    if args.check is None and args.artifact_dir is None:
-        parser.error("give --artifact-dir, or --check")
     try:
         refs, report = references()
         if args.samples is not None:
             samples, source = args.samples.read_bytes(), "samples"
         else:
             samples, source = b"".join(encode(t) for t in control_batch(refs)), CONTROL
-        if args.check is not None or source != CONTROL:
+        if source != CONTROL:
             # A capture's SFT text is private: it is rendered to prove the gate, then discarded.
             with tempfile.TemporaryDirectory() as scratch:
                 receipt, receipts = run(refs, report, samples, source=source, sft_dir=Path(scratch),
@@ -415,15 +415,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (OSError, ValueError) as exc:
         print(json.dumps({"schema": SCHEMA, "ok": False, "refused": str(exc)}))
         return 2
-    if args.check is not None:
-        committed = json.loads(args.check.read_text(encoding="utf-8"))
-        if committed == receipt:
-            print(f"{args.check}: reproduces from the checkout ({receipt['batch']['rollouts']} rollouts, "
-                  f"{receipt['export']['admitted']} exported)")
-            return 0
-        differing = sorted(k for k in set(committed) | set(receipt) if committed.get(k) != receipt.get(k))
-        print(f"{args.check}: stale; the recomputed receipt differs in {differing}", file=sys.stderr)
-        return 1
     out = args.artifact_dir
     out.mkdir(parents=True, exist_ok=True)
     (out / "receipt.json").write_text(json.dumps(receipt, sort_keys=True, indent=2) + "\n", encoding="utf-8")
@@ -432,6 +423,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if source == CONTROL:
         (out / "samples.jsonl").write_bytes(samples)
     print(markdown(receipt))
+    if args.check is not None:
+        committed = json.loads(args.check.read_text(encoding="utf-8"))
+        if committed != receipt:
+            differing = sorted(k for k in set(committed) | set(receipt) if committed.get(k) != receipt.get(k))
+            print(f"{args.check}: stale; this run's receipt differs in {differing}", file=sys.stderr)
+            return 1
+        print(f"{args.check}: reproduces from this run ({receipt['batch']['rollouts']} rollouts, "
+              f"{receipt['export']['admitted']} exported)")
     return 0 if receipt["ok"] else 1
 
 

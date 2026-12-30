@@ -84,8 +84,8 @@ mutated kernel, an answer without the reference's measurements, a truncated
 pass, the wrong memory, a prompt nothing owns) must fail the oracle they target
 and stay out of SFT. It is not Fireworks output. `data/receipts/g21_oracle_receipt.json`
 is that batch's committed receipt: 329 rollouts, 221 four-pass and exported,
-108 controls excluded, zero exported without four passes; `--check` recomputes
-it from the checkout. A captured batch gets the same receipt with
+108 controls excluded, zero exported without four passes; every control-batch run
+must reproduce it (`--check`), so a moved reference or a changed oracle fails the job. A captured batch gets the same receipt with
 `workflow_dispatch` (upload `samples.jsonl` as a `g21-rollouts` artifact and
 pass the run id); the capture and its SFT text are never uploaded.
 

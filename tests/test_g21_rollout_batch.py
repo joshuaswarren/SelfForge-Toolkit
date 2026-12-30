@@ -139,11 +139,14 @@ def test_a_capture_is_scored_without_controls_and_kept_private(refs, report, tmp
 def test_check_mode_reports_a_stale_receipt(tmp_path, capsys, small):
     stale = tmp_path / "stale.json"
     stale.write_text(json.dumps({"schema": batch.SCHEMA, "ok": True, "lines": []}))
-    assert batch.main(["--check", str(stale)]) == 1
-    assert "stale" in capsys.readouterr().err
-    assert batch.main(["--artifact-dir", str(tmp_path / "good"), "--min-rollouts", "1"]) == 0
-    assert batch.main(["--check", str(tmp_path / "good/receipt.json"), "--min-rollouts", "1"]) == 0
-    assert "reproduces from the checkout" in capsys.readouterr().out
+    common = ["--min-rollouts", "1"]
+    assert batch.main(["--artifact-dir", str(tmp_path / "stale-out"), "--check", str(stale), *common]) == 1
+    assert "stale; this run's receipt differs in" in capsys.readouterr().err
+    assert batch.main(["--artifact-dir", str(tmp_path / "good"), *common]) == 0
+    assert batch.main(["--artifact-dir", str(tmp_path / "again"), "--check", str(tmp_path / "good/receipt.json"),
+                       *common]) == 0
+    assert "reproduces from this run" in capsys.readouterr().out
+    assert (tmp_path / "again/receipt.json").read_bytes() == (tmp_path / "good/receipt.json").read_bytes()
 
 
 def test_reverse_patch_and_mutate_kernel():
@@ -154,11 +157,14 @@ def test_reverse_patch_and_mutate_kernel():
     assert batch.mutate_kernel("a\nb\n") == "a\n"
 
 
-def test_committed_receipt_reproduces_from_the_checkout(capsys):
+def test_committed_receipt_reproduces_from_the_checkout(tmp_path, capsys):
     if not gauntlet.sandbox_available():
         pytest.skip("the control batch executes the gauntlet in its sandbox")
     assert COMMITTED.is_file()
-    assert batch.main(["--check", str(COMMITTED)]) == 0, capsys.readouterr().err
+    out = tmp_path / "out"
+    assert batch.main(["--artifact-dir", str(out), "--check", str(COMMITTED)]) == 0, capsys.readouterr().err
+    assert (out / "receipt.json").read_bytes() == COMMITTED.read_bytes()
+    assert (out / "samples.jsonl").is_file() and (out / "sft/distill-sft-12b.jsonl").is_file()
     receipt = json.loads(COMMITTED.read_text())
     assert receipt["ok"] and receipt["schema"] == batch.SCHEMA
     assert receipt["batch"]["source"] == batch.CONTROL and receipt["batch"]["rollouts"] >= 300

@@ -81,17 +81,18 @@ jobs:
           run-id: ${{ inputs.run_id }}
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/g21-rollouts
-      # Stdlib only; the gauntlet tasks run python3 and g++ inside unshare.
-      - name: the committed receipt must reproduce from the checkout
-        if: github.event_name != 'workflow_dispatch' || inputs.run_id == ''
-        run: python3 scripts/g21_rollout_batch.py --check data/receipts/g21_oracle_receipt.json
+      # Stdlib only; the gauntlet controls run python3 and g++ inside unshare.
       - name: score 300+ 594B rollouts against the kernel, inference, RSI and Remnic oracles
         env:
           RUN_ID: ${{ inputs.run_id }}
         run: |
           set -euo pipefail
           args=(--artifact-dir "$RUNNER_TEMP/g21-receipt")
-          if [[ -n "$RUN_ID" ]]; then args+=(--samples "$RUNNER_TEMP/g21-rollouts/samples.jsonl"); fi
+          if [[ -n "$RUN_ID" ]]; then
+            args+=(--samples "$RUNNER_TEMP/g21-rollouts/samples.jsonl")
+          else
+            args+=(--check data/receipts/g21_oracle_receipt.json)  # the control batch must reproduce the committed receipt
+          fi
           python3 scripts/g21_rollout_batch.py "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: upload the receipt
         if: ${{ !cancelled() }}

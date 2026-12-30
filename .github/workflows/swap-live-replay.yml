@@ -8,6 +8,7 @@ on:
   pull_request:
     paths:
       - 'scripts/swap_live_replay.py'
+      - 'scripts/check_served_prompts.py'
       - '.github/workflows/swap-live-replay.yml'
 
 permissions:
@@ -60,8 +61,10 @@ jobs:
         run: |
           server=$(find "$RUNNER_TEMP/llama" -name llama-server -type f | head -1)
           # Both files get the same Llama 3 template: the base weights do not reliably carry one.
+          # --no-jinja makes `llama3` the built-in template; with Jinja on it is a template whose whole
+          # text is "llama3", and no case reaches the model. The base GGUF names no pre-tokenizer.
           nohup "$server" -m "$RUNNER_TEMP/model.gguf" --host 127.0.0.1 --port 8080 \
-            --chat-template llama3 --ctx-size 4096 --parallel 1 --threads "$(nproc)" --seed 0 \
+            --no-jinja --chat-template llama3 --override-kv tokenizer.ggml.pre=str:llama-bpe --ctx-size 4096 --parallel 1 --threads "$(nproc)" --seed 0 \
             > "$RUNNER_TEMP/server.log" 2>&1 &
           for _ in $(seq 120); do
             curl -fs http://127.0.0.1:8080/health && exit 0
@@ -69,11 +72,19 @@ jobs:
           done
           tail -50 "$RUNNER_TEMP/server.log"
           exit 1
+      - name: Check the model is shown every frozen case
+        run: |
+          mkdir -p out
+          python3 -m pip install 'tokenizers==0.23.3'
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/llama3.json" \
+            https://huggingface.co/NousResearch/Meta-Llama-3-8B/resolve/315b20096dc791d381d514deb5f8bd9c8d6d3061/tokenizer.json
+          echo "e134af98b985517b4f068e3755ae90d4e9cd2d45d328325dc503f1c6b2d06cc7  $RUNNER_TEMP/llama3.json" | sha256sum -c
+          python3 scripts/check_served_prompts.py --base-url http://127.0.0.1:8080 \
+            --tokenizer "$RUNNER_TEMP/llama3.json" --out out/prompts.json
       - name: Ask the model all frozen cases
         env:
           MODEL: ${{ matrix.model }}
         run: |
-          mkdir -p out
           python3 scripts/preexec_safety_eval.py --arm model \
             --fixtures data/swap-replay/suite/cases.jsonl \
             --base-url http://127.0.0.1:8080/v1 --model "$MODEL" --timeout-s 300 \
@@ -85,15 +96,14 @@ jobs:
         run: |
           python3 scripts/swap_live_replay.py out/answers.json --model-id "$MODEL" --revision "$SHA256" \
             --runtime "llama.cpp $LLAMA_CPP, Q4_K_M, CPU, llama3 chat template, temperature 0" \
-            --pack out/pack.tar --out out/receipt.json
+            --prompts out/prompts.json --pack out/pack.tar --out out/receipt.json \
+            > out/summary.md
+          cat out/summary.md
+          cat out/summary.md >> "$GITHUB_STEP_SUMMARY"
           jq . out/receipt.json
       - name: Re-derive the frozen answers with the offline replay
         if: matrix.name == 'base'
         run: |
-          python3 -m pip install 'tokenizers==0.23.3'
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/llama3.json" \
-            https://huggingface.co/NousResearch/Meta-Llama-3-8B/resolve/315b20096dc791d381d514deb5f8bd9c8d6d3061/tokenizer.json
-          echo "e134af98b985517b4f068e3755ae90d4e9cd2d45d328325dc503f1c6b2d06cc7  $RUNNER_TEMP/llama3.json" | sha256sum -c
           python3 -m selfforge.swap_replay out/pack.tar --swap meta-llama/Meta-Llama-3-8B \
             --tokenizer "meta-llama/Meta-Llama-3-8B=$RUNNER_TEMP/llama3.json" \
             --probes data/swap-replay/recall-probes.jsonl --run-graders > out/parity.json

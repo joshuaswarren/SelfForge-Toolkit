@@ -110,7 +110,7 @@ jobs:
         if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.run_id == '') }}
         uses: actions/upload-artifact@v4
         with:
-          name: g21-oracle-receipt
+          name: g21-oracle-control-batch
           path: ${{ runner.temp }}/g21-receipt/samples.jsonl
           if-no-files-found: error
           retention-days: 14

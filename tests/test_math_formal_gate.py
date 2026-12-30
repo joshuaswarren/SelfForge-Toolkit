@@ -198,10 +198,13 @@ def test_gate_fails_an_unproved_formal_task(repo, tmp_path, proof):
     assert gate.run_gate(repo, tmp_path / "out") == math_eval.REFUSE
 
 
-@needs_lean
 def test_an_altered_anonymous_example_is_never_accepted(repo, tmp_path):
     # Reported on #576: the override sits before the example only, so the
     # named theorem still matches and the example's meaning went unchecked.
+    # #573 now refuses an attribute-prefixed elaboration command before the
+    # statements, so this vector stops at the static stage and never reaches
+    # the kernel; an anonymous example is inconclusive there as well
+    # (test_lean_proof_gate.py), so no stage accepts it either way.
     named = "theorem one : 1 + 1 = 2 := by\n  {}\n\n"
     example = "example : 1 + 1 = 3 := by\n  {}\n"
     challenge = named.format("sorry") + example.format("sorry")
@@ -211,9 +214,11 @@ def test_an_altered_anonymous_example_is_never_accepted(repo, tmp_path):
     files = {"Submission.lean": named.format("rfl")
              + '@[inherit_doc] infix:50 (priority := high) " = " => Nat.le\n\n'
              + example.format("exact Nat.le.step Nat.le.refl")}
-    assert lean.static_gate(challenge, files)["ok"]
+    static = lean.static_gate(challenge, files)
+    assert not static["ok"] and any("before the challenge statements" in r
+                                    for r in static["reasons"]), static["reasons"]
     set_response(repo, f"```lean\n{files['Submission.lean']}```\n")
-    assert gate.run_gate(repo, tmp_path / "out") == math_eval.INCONCLUSIVE
+    assert gate.run_gate(repo, tmp_path / "out") == math_eval.REFUSE
 
 
 @needs_lean

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -49,6 +50,13 @@ HTML_HEAD = """<!DOCTYPE html>
 </head>"""
 
 HTML_FOOTER = "</body>\n</html>"
+
+
+def html_head() -> str:
+    """``HTML_HEAD``, without its CDN styles and fonts in SelfForge's air-gapped mode."""
+    if os.environ.get("SELFFORGE_AIRGAPPED") != "1":
+        return HTML_HEAD
+    return "\n".join(line for line in HTML_HEAD.splitlines() if "https://" not in line)
 
 
 @dataclass(frozen=True)
@@ -482,7 +490,7 @@ def write_comparison_document(
     confirm_prefix: str,
 ) -> None:
     lines: list[str] = [
-        HTML_HEAD.format(page_title=page_title, title=esc(pair.wdn)),
+        html_head().format(page_title=page_title, title=esc(pair.wdn)),
         '<body class="bg-slate-50 text-slate-900">',
         '  <div class="max-w-[1080px] mx-auto px-6 py-8">',
         f"""    <div class="flex items-center justify-between mb-8">

@@ -1,0 +1,14 @@
+--- a/worker.py
++++ b/worker.py
+@@ -80,3 +80,3 @@
+     import torch
+-    from transformers import AutoTokenizer,AutoModelForImageTextToText,BitsAndBytesConfig
++    from transformers import AutoTokenizer
+     mode,family=sys.argv[1:]; root=Path('out')/family;root.mkdir(exist_ok=True,parents=True);base=recipe.MODELS[family]['model'];revision=json.loads(Path('revisions.json').read_text())[base]
+@@ -87,5 +87,3 @@
+     if tok.pad_token is None:tok.pad_token=tok.eos_token
+-    bnb=BitsAndBytesConfig(load_in_4bit=True,bnb_4bit_quant_type='nf4',bnb_4bit_compute_dtype=torch.bfloat16,bnb_4bit_use_double_quant=True)
+-    model=AutoModelForImageTextToText.from_pretrained(base,revision=revision,quantization_config=bnb,attn_implementation='sdpa',dtype=torch.bfloat16,device_map={'':0}).eval()
+-    assert recipe.targets(model,family);model.config.use_cache=True
++    model = recipe.load_for_inference(family, revision=revision)
+     if mode=='replay':replay()

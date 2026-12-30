@@ -80,8 +80,16 @@ def load_vocab(path: Path) -> dict[str, int]:
             json.loads(path.read_text(encoding="utf-8")).items()}
 
 
+def build_index(merges: list[tuple[str, str]]) -> dict[tuple[str, str], tuple[int, str]]:
+    """Pair -> (rank, merged symbol). Build once per merges table: the encode
+    below does O(1) lookups, so corpus-scale callers hoist this out of the
+    per-word loop instead of rebuilding |merges| entries for every pretoken."""
+    return {(a, b): (i, a + b) for i, (a, b) in enumerate(merges)}
+
+
 def encode_symbols(symbols: list[str], merges: list[tuple[str, str]],
-                   dropout: float, rng: random.Random) -> list[str]:
+                   dropout: float, rng: random.Random,
+                   index: dict[tuple[str, str], tuple[int, str]] | None = None) -> list[str]:
     """Per-occurrence merge loop matching HF ``Word::merge_all``.
 
     A candidate is a (rank, pos, new_id) heap entry for one adjacent
@@ -94,11 +102,7 @@ def encode_symbols(symbols: list[str], merges: list[tuple[str, str]],
     the Rust implementation."""
     if not 0.0 <= dropout <= 1.0:
         raise ValueError(f"dropout {dropout} outside [0, 1]")
-    rank_of: dict[tuple[str, str], int] = {}
-    new_id_of: dict[tuple[str, str], str] = {}
-    for i, (a, b) in enumerate(merges):
-        rank_of[(a, b)] = i
-        new_id_of[(a, b)] = a + b
+    info = index if index is not None else build_index(merges)
 
     # Linked-list symbols: c = current string, prev/next = live-neighbor
     # indices (-1 at the ends), dead = tombstoned as a merge's right side.
@@ -110,9 +114,9 @@ def encode_symbols(symbols: list[str], merges: list[tuple[str, str]],
 
     queue: list[tuple[int, int, str]] = []
     for i in range(n - 1):
-        pair = (symbols[i], symbols[i + 1])
-        if pair in rank_of:
-            queue.append((rank_of[pair], i, new_id_of[pair]))
+        ent = info.get((symbols[i], symbols[i + 1]))
+        if ent is not None:
+            queue.append((ent[0], i, ent[1]))
     heapq.heapify(queue)
     skip: list[tuple[int, int, str]] = []
 
@@ -133,8 +137,8 @@ def encode_symbols(symbols: list[str], merges: list[tuple[str, str]],
         if nxt == -1:
             continue
         right = sym[nxt]
-        pair = (s["c"], right["c"])
-        if pair not in rank_of or new_id_of[pair] != new_id:
+        ent = info.get((s["c"], right["c"]))
+        if ent is None or ent[1] != new_id:
             continue
         # Merge: left absorbs right, right is tombstoned.
         s["c"] = new_id
@@ -144,20 +148,21 @@ def encode_symbols(symbols: list[str], merges: list[tuple[str, str]],
             sym[right["next"]]["prev"] = pos
         prev = s["prev"]
         if prev >= 0:
-            pp = (sym[prev]["c"], s["c"])
-            if pp in rank_of:
-                heapq.heappush(queue, (rank_of[pp], prev, new_id_of[pp]))
+            ent = info.get((sym[prev]["c"], s["c"]))
+            if ent is not None:
+                heapq.heappush(queue, (ent[0], prev, ent[1]))
         if s["next"] != -1:
-            np_ = (s["c"], sym[s["next"]]["c"])
-            if np_ in rank_of:
-                heapq.heappush(queue, (rank_of[np_], pos, new_id_of[np_]))
+            ent = info.get((s["c"], sym[s["next"]]["c"]))
+            if ent is not None:
+                heapq.heappush(queue, (ent[0], pos, ent[1]))
 
     return [s["c"] for s in sym if not s["dead"]]
 
 
 def encode_word(word: str, merges: list[tuple[str, str]],
-                dropout: float, rng: random.Random) -> list[str]:
-    return encode_symbols(list(word), merges, dropout, rng)
+                dropout: float, rng: random.Random,
+                index: dict[tuple[str, str], tuple[int, str]] | None = None) -> list[str]:
+    return encode_symbols(list(word), merges, dropout, rng, index=index)
 
 
 def main() -> int:
@@ -180,12 +185,13 @@ def main() -> int:
     if args.ids and vocab is None:
         raise SystemExit("--ids requires --vocab")
     rng = random.Random(args.seed)
+    index = build_index(merges)
 
     for line in sys.stdin:
         # Split on any whitespace run (space, tab, CRLF), matching the
         # docstring's "split on whitespace" contract (wB1 review).
         for w in line.split():
-            subwords = encode_word(w, merges, args.dropout, rng)
+            subwords = encode_word(w, merges, args.dropout, rng, index=index)
             if args.ids:
                 missing = [s for s in subwords if s not in vocab]
                 if missing:

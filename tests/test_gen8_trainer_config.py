@@ -76,8 +76,22 @@ def test_default_optimizer_steps_and_keeps_fp16_buffer():
     opt = erl.build_optimizer([p], cfg)
     p.grad = torch.randn(4, 4)
     opt.step()
-    buf = opt.state[p]["exp_avg_sq"]
+    buf = opt.state[p]["exp_avg"]
     assert buf.dtype == torch.float16  # scaled buffer, not FP32
+
+
+def test_default_optimizer_trains_like_the_opt_out():
+    """The default must save memory, not change training: at |grad| = 1e-5
+    (typical once the global norm is clipped) it used to move 6.6x as far."""
+    default, plain = (torch.nn.Parameter(torch.zeros(4)) for _ in range(2))
+    grad = torch.tensor([1e-5, -1e-5, 1e-4, 1e-6])
+    for p, cfg in ((default, erl.Gen8TrainerConfig()),
+                   (plain, erl.Gen8TrainerConfig(scaled_fp16_momentum=False))):
+        opt = erl.build_optimizer([p], cfg)
+        for _ in range(100):
+            p.grad = grad.clone()
+            opt.step()
+    assert torch.allclose(default, plain, rtol=1e-2, atol=0.0)
 
 
 def test_sgd_default_steps_and_keeps_fp16_momentum_buffer():

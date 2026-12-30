@@ -1,8 +1,11 @@
 """Synthetic CPU parity tests for scripts/gen8_exact_speedups.py.
 
-Items 1–3 claim bitwise equality with the unoptimized path; item 4's
-FP8 optimizer state is a bounded approximation and is tested as one —
-the role predicate and the safetensors shadow are tested exact.
+Items 1–3 pin the exact section: the sliced loss's scored-row logits,
+per-row losses and gradients are bitwise-equal to the unoptimized path;
+its scalar mean is bounded at float-summation-order scale because the full
+and sliced reductions have different shapes. Item 4's FP8 optimizer state is a bounded
+approximation and is tested as one — the role predicate and the
+safetensors shadow are tested exact.
 """
 import gc
 import sys
@@ -27,11 +30,44 @@ def _mlp_inputs(seed=0, b=2, t=16, d_model=32, d_ff=64, vocab=128):
 # --- 1. scored-position-only lm_head slicing -------------------------------
 
 
-def test_sliced_loss_bitwise_equal():
-    hidden, lm_w, labels = _mlp_inputs()
-    full = g.full_lm_head_loss(hidden, lm_w, labels)
-    sliced = g.scored_lm_head_loss(hidden, lm_w, labels)
-    assert torch.equal(full, sliced)
+# The sliced path pins its scored-row logits, per-row losses and gradients
+# bitwise against the full projection. The scalar mean is NOT bitwise: the
+# full path reduces over the zero-padded row set in an internal ATen order
+# that no re-summing of the scored rows reproduces, so the mean is bounded
+# at float-summation-order scale (seed 4 diverges even without a bias, so
+# this is structural, not a bias artifact).
+
+_EPS = torch.finfo(torch.float32).eps
+
+
+def _mean_within_summation_order(full, sliced):
+    torch.testing.assert_close(full, sliced, rtol=8 * _EPS, atol=0.0)
+
+
+@pytest.mark.parametrize("bias", [False, True])
+@pytest.mark.parametrize("seed", [0, 4])
+def test_sliced_scored_rows_bitwise_equal(bias, seed):
+    hidden, lm_w, labels = _mlp_inputs(seed=seed)
+    bias_v = torch.randn(lm_w.size(0)) if bias else None
+    flat_h = hidden.reshape(-1, hidden.size(-1))
+    flat_l = labels.reshape(-1)
+    scored = flat_l != -100
+    full_logits = torch.nn.functional.linear(flat_h, lm_w, bias_v)
+    sliced_logits = torch.nn.functional.linear(flat_h[scored], lm_w, bias_v)
+    assert torch.equal(full_logits[scored], sliced_logits)
+    full_rows = torch.nn.functional.cross_entropy(full_logits, flat_l, ignore_index=-100, reduction="none")
+    sliced_rows = torch.nn.functional.cross_entropy(sliced_logits, flat_l[scored], reduction="none")
+    assert torch.equal(full_rows[scored], sliced_rows)
+
+
+@pytest.mark.parametrize("bias", [False, True])
+@pytest.mark.parametrize("seed", [0, 4])
+def test_sliced_loss_mean_matches_within_summation_order(bias, seed):
+    hidden, lm_w, labels = _mlp_inputs(seed=seed)
+    bias_v = torch.randn(lm_w.size(0)) if bias else None
+    full = g.full_lm_head_loss(hidden, lm_w, labels, bias=bias_v)
+    sliced = g.scored_lm_head_loss(hidden, lm_w, labels, bias=bias_v)
+    _mean_within_summation_order(full, sliced)
 
 
 def test_sliced_loss_grads_bitwise_equal():
@@ -56,12 +92,19 @@ def test_sliced_loss_all_ignored_positions():
     assert out.item() == 0.0
 
 
-def test_sliced_loss_with_bias():
+def test_sliced_loss_bias_grads_match_the_full_path():
+    """Weight and hidden grads stay bitwise on the fixture; the bias grad
+    reduces over a different row count and is bounded like the mean."""
     hidden, lm_w, labels = _mlp_inputs()
     bias = torch.randn(lm_w.size(0))
-    full = g.full_lm_head_loss(hidden, lm_w, labels, bias=bias)
-    sliced = g.scored_lm_head_loss(hidden, lm_w, labels, bias=bias)
-    assert torch.equal(full, sliced)
+    h_full, h_sliced = hidden.clone().requires_grad_(), hidden.clone().requires_grad_()
+    w_full, w_sliced = lm_w.clone().requires_grad_(), lm_w.clone().requires_grad_()
+    b_full, b_sliced = bias.clone().requires_grad_(), bias.clone().requires_grad_()
+    g.full_lm_head_loss(h_full, w_full, labels, bias=b_full).backward()
+    g.scored_lm_head_loss(h_sliced, w_sliced, labels, bias=b_sliced).backward()
+    assert torch.equal(h_full.grad, h_sliced.grad)
+    assert torch.equal(w_full.grad, w_sliced.grad)
+    _mean_within_summation_order(b_full.grad, b_sliced.grad)
 
 
 # --- 2. MLP-down-first selective projection caching ------------------------

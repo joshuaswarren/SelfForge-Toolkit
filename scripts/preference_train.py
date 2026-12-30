@@ -432,9 +432,10 @@ def main(argv: list[str] | None = None) -> int:
         for i, enc in enumerate(encoded):
 
             if args.objective == "dpo":
-                with torch.no_grad():
-                    ref_c = lp(enc, "chosen", ref)
-                    ref_r = lp(enc, "rejected", ref)
+                if epoch == 0:
+                    with torch.no_grad():
+                        enc["ref_logps"] = (lp(enc, "chosen", ref), lp(enc, "rejected", ref))
+                ref_c, ref_r = enc["ref_logps"]
                 loss, m = dpo_loss(
                     lp(enc, "chosen"), lp(enc, "rejected"),
                     ref_c, ref_r, beta, enc["margin"])

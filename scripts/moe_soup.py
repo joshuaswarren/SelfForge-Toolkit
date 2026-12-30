@@ -41,7 +41,14 @@ BpbByDomain = Mapping[str, float]
 
 
 def _check_weight(w_hq: float) -> float:
-    if not (isinstance(w_hq, (int, float)) and math.isfinite(w_hq) and 0.0 <= w_hq <= 1.0):
+    # a bool is not a weight: float(True) is 1.0, so a config that wrote
+    # w_hq: true would silently mean "ignore the HQ model entirely"
+    try:
+        judged = isinstance(w_hq, (int, float)) and not isinstance(w_hq, bool) \
+            and math.isfinite(w_hq) and 0.0 <= w_hq <= 1.0
+    except OverflowError:
+        judged = False  # a whole number past the float range is not a weight in [0, 1]
+    if not judged:
         raise ValueError(f"w_hq must be a finite number in [0, 1], got {w_hq!r}")
     return float(w_hq)
 
@@ -105,18 +112,35 @@ def beats_all(candidate: BpbByDomain, references: Mapping[str, BpbByDomain],
     for name, ref in references.items():
         if set(ref) != set(domains):
             raise ValueError(f"domain sets differ for {name!r}: {sorted(set(ref) ^ set(domains))}")
-    margins: dict[str, dict[str, float]] = {}
+    # an evaluator that wrote "n/a" or a bool would otherwise raise a bare
+    # TypeError here, with no domain named
+    for owner, bpb in [("candidate", candidate), *references.items()]:
+        for d in bpb:
+            v = bpb[d]
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                raise ValueError(
+                    f"{owner} BPB for {d!r} must be a number, got {v!r}")
+    def _num(v):
+        # a whole number past the float range overflows float(); treat it as
+        # signed infinity so the pair lands in the nonfinite report as the
+        # docstring promises, instead of crashing the check
+        try:
+            return float(v)
+        except OverflowError:
+            return math.inf if v > 0 else -math.inf
+
+    margins: dict[str, dict[str, float]] = {name: {} for name in references}
     failing: list[tuple[str, str]] = []
     nonfinite: list[tuple[str, str]] = []
     for d in domains:
-        if not math.isfinite(candidate[d]):
+        cand = _num(candidate[d])
+        if not math.isfinite(cand):
             nonfinite.append(("candidate", d))
-    for name, ref in references.items():
-        margins[name] = {}
-        for d in domains:
-            if not math.isfinite(ref[d]):
+        for name, ref in references.items():
+            rv = _num(ref[d])
+            if not math.isfinite(rv):
                 nonfinite.append((name, d))
-            margin = ref[d] - candidate[d]
+            margin = rv - cand
             margins[name][d] = margin
             if not (math.isfinite(margin) and margin > min_margin):
                 failing.append((name, d))

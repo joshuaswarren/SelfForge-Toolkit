@@ -272,6 +272,55 @@ def test_optbench_leg_runs_fake_chat_and_verify(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+def test_confirm_keeps_distinct_receipts_for_same_served_model(tmp_path, monkeypatch):
+    monkeypatch.setattr(oc, "load_confirm_tasks", lambda args: ([], {"source": "test"}))
+
+    def fake_leg(tasks, endpoint, model, path, **kwargs):
+        result = rows((f"t{i}", endpoint.endswith("candidate")) for i in range(8))
+        path.write_text("\n".join(map(json.dumps, result)) + "\n")
+        return result
+
+    monkeypatch.setattr(oc, "run_optbench_leg", fake_leg)
+    assert oc.main(["--candidate-endpoint", "http://test/candidate", "--candidate-model", "same",
+                    "--baseline-endpoint", "http://test/baseline", "--baseline-model", "same",
+                    "--source", "public", "--out-dir", str(tmp_path),
+                    "--expect-n", "8", "--min-pass", "1"]) == 0
+    candidate = (tmp_path / "cand-optbench.jsonl").read_text().splitlines()
+    baseline = (tmp_path / "base-optbench.jsonl").read_text().splitlines()
+    assert all(json.loads(line)["solved"] for line in candidate)
+    assert not any(json.loads(line)["solved"] for line in baseline)
+    assert not (tmp_path / "same-optbench.jsonl").exists()
+
+
+def test_apple_confirmation_uses_distinct_roles_for_same_model(tmp_path, monkeypatch):
+    seen = []
+
+    def fake_apple(endpoint, model, path, **kwargs):
+        seen.append(path.name)
+        result = rows((f"t{i}", endpoint.endswith("candidate")) for i in range(8))
+        path.write_text("\n".join(map(json.dumps, result)) + "\n")
+        return {"rows": result, "summary": {"floor": {"ok": True}, "tasks": {}, "knowledge": {}}}
+
+    monkeypatch.setitem(sys.modules, "optbench_apple_heldout",
+                        SimpleNamespace(run_apple_leg=fake_apple, N_TASKS=4, N_KNOWLEDGE=4))
+    result = oc.run_apple_confirm_leg("http://e/candidate", "same", "http://e/baseline", "same", tmp_path)
+    assert result["decision"]["ok"]
+    assert seen == ["cand-optbench-apple-heldout.jsonl", "base-optbench-apple-heldout.jsonl"]
+
+
+def test_confirm_refuses_an_existing_report_before_running_legs(tmp_path, monkeypatch, capsys):
+    report = tmp_path / "confirm-report.json"
+    report.write_text("previous report\n")
+    monkeypatch.setattr(oc, "load_confirm_tasks", lambda *_: pytest.fail("old report should be protected first"))
+    with pytest.raises(SystemExit) as err:
+        oc.main(["--candidate-endpoint", "http://test/candidate", "--candidate-model", "cand",
+                 "--baseline-endpoint", "http://test/baseline", "--baseline-model", "base",
+                 "--source", "public", "--out-dir", str(tmp_path)])
+    assert err.value.code == 2
+    assert "fresh --out-dir" in capsys.readouterr().err
+    assert report.read_text() == "previous report\n"
+
+
 # report
 # ---------------------------------------------------------------------------
 

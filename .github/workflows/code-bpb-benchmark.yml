@@ -1,0 +1,42 @@
+name: Code BPB report benchmark
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/code_bpb_harness.py'
+      - 'scripts/bench_code_bpb_report.py'
+      - 'tests/test_code_bpb_harness.py'
+      - '.github/workflows/code-bpb-benchmark.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test report, corpus building, and CLI
+        run: |
+          python -m pip install pytest
+          python -m pytest -q tests/test_code_bpb_harness.py -k 'not test_score'
+      - name: Compare PR and base on the same runner
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -o pipefail
+          baseline="$RUNNER_TEMP/code_bpb_harness.py"
+          git show "$BASE_SHA:scripts/code_bpb_harness.py" > "$baseline"
+          {
+            echo "Base: \`$BASE_SHA\`; candidate tree: \`$(git rev-parse HEAD)\`"
+            echo
+            python -m scripts.bench_code_bpb_report --baseline "$baseline"
+          } | tee -a "$GITHUB_STEP_SUMMARY"

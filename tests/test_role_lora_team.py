@@ -527,6 +527,31 @@ def test_run_team_checks_the_rows_before_the_first_request(stub):
     assert stub.log == []
 
 
+@pytest.mark.parametrize("row", [
+    {"task_id": "t-bare", "family": "decode kernel", "input": "sum the list", "answer": "REFERENCE-42"},
+    {"task_id": "t-blank", "prompt": "  ", "solution": "REFERENCE-42"},
+    {"task_id": "t-number", "prompt": 7, "solution": "REFERENCE-42"},
+])
+def test_a_row_without_a_prompt_is_not_sent_as_itself(stub, row):
+    """The row's own JSON was the prompt, reference answer included."""
+    with pytest.raises(rlt.Refused, match=rf"1 row.s. have no prompt .*: {row['task_id']}\."):
+        rlt.run_team(stub.url, TEAM, [*corpus(), row])  # the last row
+    assert stub.log == []
+
+
+def test_every_request_is_greedy_and_the_receipt_says_so(stub):
+    """No sampling option was sent, so llama-server drew each answer at its default temperature."""
+    for arm in ({"adapters": TEAM}, {"adapters": {}, "generalist": "one-lora"}):
+        stub.log.clear()
+        receipt = rlt.run_team(stub.url, rows=corpus(), **arm)
+        chats = [body for kind, body in stub.log if kind == "chat"]
+        assert len(chats) == len(corpus())
+        assert all(body["temperature"] == 0 for body in chats)
+        assert all("REFERENCE" not in json.dumps(body) and "solution" not in json.dumps(body)
+                   for body in chats)
+        assert receipt["sampling"] == {"temperature": 0}
+
+
 # -------------------------------------------------------------------- cli --
 def test_an_existing_receipt_is_refused_before_the_run(tmp_path: Path, stub):
     rows, out = tmp_path / "rows.jsonl", tmp_path / "receipt.json"

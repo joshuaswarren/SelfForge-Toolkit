@@ -9,6 +9,12 @@ No checkpoint downloads; intended to drive ``speculators train`` for tiny
 Reference: https://github.com/vllm-project/speculators
   - ``src/speculators/losses/utils.py`` (``dpace_loss_decay``)
   - ``docs/cli/train.md`` (CLI knobs)
+
+WB #374 (Baidu OmegaLoop, arXiv:2612.35519) adds the alternate drafter
+path: a single-loop attention-only MTP head on uniform first-pass KV,
+stop-gradient MTP loss (lambda*CE + (1-lambda)*L1, exp(-(j-1)/7)
+position weights), and FLOPs-aligned stratified stochastic loop
+training (28, 16, 12, 8 for B=64, k_fix=2).
 """
 from __future__ import annotations
 
@@ -27,6 +33,44 @@ import torch.nn.functional as F
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import fusespec_components as fusespec_lib  # noqa: E402
+import omegaloop_components as omegaloop_lib  # noqa: E402
+from omegaloop_components import (  # noqa: E402
+    DEFAULT_ASD_ACCEPT_THRESHOLD as DEFAULT_ASD_ACCEPT_THRESHOLD,
+    DEFAULT_ASD_MAX_BLOCKS as DEFAULT_ASD_MAX_BLOCKS,
+    DEFAULT_ASD_SHALLOW_DEPTH as DEFAULT_ASD_SHALLOW_DEPTH,
+    DEFAULT_DRAFTER_PARAM_FRACTION as DEFAULT_DRAFTER_PARAM_FRACTION,
+    DEFAULT_LOOP_BATCH_SIZE as DEFAULT_LOOP_BATCH_SIZE,
+    DEFAULT_LOOP_DEPTH_COUNTS as DEFAULT_LOOP_DEPTH_COUNTS,
+    DEFAULT_LOOP_K_FIX as DEFAULT_LOOP_K_FIX,
+    DEFAULT_MTP_BLOCK_SIZE as DEFAULT_MTP_BLOCK_SIZE,
+    DEFAULT_MTP_LAMBDA as DEFAULT_MTP_LAMBDA,
+    DEFAULT_MTP_WEIGHT_DECAY as DEFAULT_MTP_WEIGHT_DECAY,
+    FIRST_PASS_KV_INDEX as FIRST_PASS_KV_INDEX,
+    OMEGALOOP_DRAFTER_ATTN_MODULES as OMEGALOOP_DRAFTER_ATTN_MODULES,
+    ASDDecodeResult as ASDDecodeResult,
+    BackboneForwardOutput as BackboneForwardOutput,
+    DecodeResult as DecodeResult,
+    FirstPassKVCache as FirstPassKVCache,
+    OmegaLoopBackbone as OmegaLoopBackbone,
+    OmegaLoopConfig as OmegaLoopConfig,
+    OmegaLoopMTPDrafter as OmegaLoopMTPDrafter,
+    OmegaLoopOptions as OmegaLoopOptions,
+    PerPassKVCache as PerPassKVCache,
+    StratifiedStepResult as StratifiedStepResult,
+    aggressive_speculative_decode as aggressive_speculative_decode,
+    assert_first_pass_kv as assert_first_pass_kv,
+    autoregressive_decode as autoregressive_decode,
+    check_drafter_param_budget as check_drafter_param_budget,
+    demo_omegaloop as demo_omegaloop,
+    loop_depth_assignments as loop_depth_assignments,
+    mtp_drafter_param_budget as mtp_drafter_param_budget,
+    mtp_position_weights as mtp_position_weights,
+    omegaloop_draft_attention_mask as omegaloop_draft_attention_mask,
+    omegaloop_drafter_tensor_names as omegaloop_drafter_tensor_names,
+    omegaloop_mtp_loss as omegaloop_mtp_loss,
+    stratified_loop_step as stratified_loop_step,
+    validate_loop_depth_counts as validate_loop_depth_counts,
+)
 
 SCHEMA = "dflash2-speculator-recipe/1"
 
@@ -207,6 +251,12 @@ def dflash2_kv_bridge_loss(
     return total, stats
 
 
+# OmegaLoop MTP drafter + CLR backbone + stratified loop training live in
+# ``scripts/omegaloop_components.py`` (WB #374, arXiv:2612.35519) and are
+# re-exported above so callers of ``dflash2_speculator_recipe`` keep one
+# entry point.
+
+
 def resolve_tap_layer_ids(
     tap_layer_ids: Sequence[int] | None,
     verifier_num_layers: int,
@@ -329,6 +379,9 @@ class DFlash2TrainRecipe:
     kv_bridge_tap_layer_ids: list[int] | None = None
     # FuseSpec (Workbook #328): its two-round TV+CE loss replaces D-PACE CE.
     fusespec: fusespec_lib.FuseSpecOptions | None = None
+    # OmegaLoop (WB #374): single-loop attention-only MTP drafter on uniform
+    # first-pass KV + stop-gradient + stratified stochastic loop training.
+    omegaloop: OmegaLoopOptions | None = None
     # Looped verifier (model_type glm_loop_text): taps are execution slots, not
     # physical layers. GLM-5.4 runs 26 + 2*28 = 82 slots before its coda, so its
     # post-loop taps run 82..106 (Inferact/GLM-5.4-DFlash2, vllm #77269).
@@ -428,6 +481,8 @@ class DFlash2TrainRecipe:
             self.resolved_kv_bridge_tap_layers()
         if self.fusespec is not None:
             self.fusespec.validate()
+        if self.omegaloop is not None:
+            self.omegaloop.validate()
         self.resolved_tap_layers()
 
     def to_dict(self) -> dict[str, Any]:
@@ -435,6 +490,8 @@ class DFlash2TrainRecipe:
         d["resolved_tap_layer_ids"] = self.resolved_tap_layers()
         if self.fusespec is None:
             del d["fusespec"]
+        if self.omegaloop is None:
+            del d["omegaloop"]
         if self.kv_bridge:
             d["resolved_kv_bridge_tap_layer_ids"] = self.resolved_kv_bridge_tap_layers()
         return d
@@ -485,6 +542,11 @@ class DFlash2TrainRecipe:
                 **(
                     {"fusespec": self.fusespec.to_yaml_dict()}
                     if self.fusespec is not None
+                    else {}
+                ),
+                **(
+                    {"omegaloop": self.omegaloop.to_yaml_dict()}
+                    if self.omegaloop is not None
                     else {}
                 ),
                 **(
@@ -545,6 +607,11 @@ class DFlash2TrainRecipe:
                     *[str(i) for i in self.resolved_kv_bridge_tap_layers()],
                 ]
                 if self.kv_bridge
+                else []
+            ),
+            *(
+                self.omegaloop.cli_argv()
+                if self.omegaloop is not None
                 else []
             ),
             "--target-layer-ids", *[str(i) for i in taps],
@@ -626,8 +693,12 @@ def glm_loop_taps(effective: int, coda_layers: int, count: int = 5) -> list[int]
     ``effective + coda_layers`` is the residual stream before the final norm.
     DFlash-2 drafts from five aux streams, evenly spaced between the two.
     """
+    if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+        raise ValueError(f"tap count must be an integer >= 1, got {count!r}")
     if coda_layers < count - 1:
         raise ValueError(f"{count} taps need at least {count - 1} coda layers, got {coda_layers}")
+    if count == 1:
+        return [effective]
     step = coda_layers / (count - 1)
     taps = sorted({effective + round(i * step) for i in range(count)})
     if len(taps) != count:
@@ -671,11 +742,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--emit-yaml", type=Path)
     ap.add_argument("--demo-loss", action="store_true")
     ap.add_argument("--fusespec", action="store_true", help="two-round FuseSpec training")
+    ap.add_argument("--omegaloop", action="store_true",
+                    help="OmegaLoop attention-only MTP drafter on first-pass KV + stratified loop training (WB #374)")
     args = ap.parse_args(argv)
 
     recipe = _recipe_for_target(args.preset)
     if args.fusespec:
         recipe.fusespec = fusespec_lib.FuseSpecOptions()
+    if args.omegaloop:
+        recipe.omegaloop = OmegaLoopOptions()
     recipe.validate()
     receipt = recipe.to_dict()
     print(json.dumps({k: receipt[k] for k in sorted(receipt) if k != "fp8_bf16_ignore"}, indent=2))
@@ -687,6 +762,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.demo_loss and recipe.fusespec is not None:
         print("demo_loss", fusespec_lib.demo_two_rounds(recipe.fusespec, **recipe.block_layout()))
+    elif args.demo_loss and recipe.omegaloop is not None:
+        print("demo_loss", omegaloop_lib.demo_omegaloop(recipe.omegaloop))
     elif args.demo_loss:
         torch.manual_seed(0)
         b, seq, vocab = 1, 16, 32

@@ -96,6 +96,20 @@ def test_every_reference_passes_its_own_rules_oracle_and_vectors():
 # inputs + rule engine
 # ---------------------------------------------------------------------------
 
+@pytest.mark.parametrize(("task_id", "outputs"), [
+    ("apl-hld-003", "seq_ids, pos_ids"),
+    ("apl-hld-004", "q, scale"),
+])
+def test_oracle_accepts_list_form_of_correct_multiple_outputs(task_id, outputs):
+    task = TASKS[task_id]
+    original, literal = f"return {outputs}", f"return [{outputs}]"
+    assert original in task.ref_python
+    twin = task.ref_python.replace(original, literal)
+    assert oa.run_oracle(task, twin)["ok"]
+    short = task.ref_python.replace(original, f"return [{outputs.split(',')[0]}]")
+    assert not oa.run_oracle(task, short)["ok"]
+
+
 def test_gen_inputs_deterministic_and_shaped():
     t = TASKS["apl-hld-012"]
     a, b = oa.gen_inputs(t, 0), oa.gen_inputs(t, 0)
@@ -376,9 +390,121 @@ def test_parse_apple_reply_json_and_fallbacks():
     assert src == t1.ref_impl.strip() and twin is None and "whole reply" in note
 
 
+def test_parse_apple_reply_variant_python_tags():
+    """w15: replies fenced as ```python3 / ```mlx / ```coreml scored zero
+    ("no kernel block found") and a shader twin fenced ```python3 was dropped —
+    only bare/python/py counted as Python."""
+    t1 = TASKS["apl-hld-001"]
+    for tag in ("python3", "mlx", "coreml"):
+        body = f"```{tag}\n{t1.ref_impl}\n```\n```python\n{t1.ref_python}\n```"
+        src, twin, _ = oa.parse_apple_reply(body, "mlx")
+        assert src == t1.ref_impl.strip() and twin == t1.ref_python.strip(), tag
+    # shader task: a ```python3 block is still the twin, the shader the source
+    t = TASKS["apl-hld-008"]
+    body = "```python3\n" + t.ref_python + "```\n```glsl\n" + t.ref_impl + "```\n"
+    src, twin, _ = oa.parse_apple_reply(body, "vulkan")
+    assert src == t.ref_impl.strip() and twin == t.ref_python.strip()
+    # a ```text aside stays neither, whichever side of the kernel it arrives on
+    body = "```text\nnote about the shader\n```\n```glsl\n" + t.ref_impl + "```\n```python\n" + t.ref_python + "```"
+    src, twin, _ = oa.parse_apple_reply(body, "vulkan")
+    assert src == t.ref_impl.strip() and twin == t.ref_python.strip()
+    # a json fence is never taken as the kernel
+    body = "```json\n{\"note\": 1}\n```\n```glsl\n" + t.ref_impl + "```\n```python\n" + t.ref_python + "```"
+    src, twin, _ = oa.parse_apple_reply(body, "vulkan")
+    assert src == t.ref_impl.strip() and twin == t.ref_python.strip()
+
+
+def test_parse_apple_reply_unfenced_json_keeps_the_twin():
+    """Gen-8.1 answers skipped the ```json fence: the object arrived bare, the
+    whole reply was graded as source, and every row read "no python twin
+    supplied". The same object unfenced must keep both fields."""
+    t1 = TASKS["apl-hld-001"]
+    src, twin, note = oa.parse_apple_reply(
+        json.dumps({"source": t1.ref_impl, "python_twin": t1.ref_python}), "mlx")
+    assert src == t1.ref_impl.strip() and twin == t1.ref_python.strip()
+    assert note == "unfenced json object"
+    # prose around the object (a preamble or a trailing remark) still parses
+    body = "Here is the kernel.\n" + json.dumps({"source": t1.ref_impl,
+                                                 "python_twin": t1.ref_python}) + "\nDone."
+    src, twin, note = oa.parse_apple_reply(body, "vulkan")
+    assert src == t1.ref_impl.strip() and twin == t1.ref_python.strip()
+    # an unfenced object without the twin stays honest about it
+    src, twin, note = oa.parse_apple_reply(json.dumps({"source": t1.ref_impl}), "mlx")
+    assert src == t1.ref_impl.strip() and twin is None and note == "unfenced json object"
+    # plain source with no fence and no JSON still falls through whole
+    src, twin, note = oa.parse_apple_reply("print('hi')", "mlx")
+    assert src == "print('hi')" and twin is None and "whole reply" in note
+
+
 # ---------------------------------------------------------------------------
 # summary + submission grading + leg runner
 # ---------------------------------------------------------------------------
+
+def test_parse_apple_reply_fallback_ignores_fenced_prose_asides():
+    """A ```text aside before the code must not take the kernel slot: the old
+    first-block rule graded the aside on MLX tasks and pushed the shader of a
+    Vulkan task into the twin. The language-aware split puts both back."""
+    tv = TASKS["apl-hld-008"]
+    aside = "```text\nHere is my approach, a tiled scan:\n```\n"
+    body = aside + "```glsl\n" + tv.ref_impl + "\n```\n```python\n" + tv.ref_python + "\n```"
+    src, twin, note = oa.parse_apple_reply(body, "vulkan")
+    assert src == tv.ref_impl.strip() and twin == tv.ref_python.strip()
+    assert note == "fallback block parsing"
+    # an aside before an MLX kernel + twin no longer grades the aside
+    t1 = TASKS["apl-hld-001"]
+    body = ("```text\nMy MLX plan:\n```\n```python\n" + t1.ref_impl
+            + "\n```\n```python\n" + t1.ref_python + "\n```")
+    src, twin, _ = oa.parse_apple_reply(body, "mlx")
+    assert src == t1.ref_impl.strip() and twin == t1.ref_python.strip()
+    # a fenced aside is not a twin either: the twin stays honestly absent
+    src, twin, _ = oa.parse_apple_reply("```python\n" + t1.ref_impl + "\n```\n```text\nnote\n```", "mlx")
+    assert src == t1.ref_impl.strip() and twin is None
+    # the shapes that already worked are unchanged
+    src, twin, note = oa.parse_apple_reply("```python\n" + tv.ref_python + "\n```", "vulkan")
+    assert src == "" and twin == tv.ref_python.strip() and note == "no kernel block found"
+    src, twin, _ = oa.parse_apple_reply("```\n" + t1.ref_impl + "```\n```python\n" + t1.ref_python + "```", "mlx")
+    assert src == t1.ref_impl.strip() and twin == t1.ref_python.strip()
+
+
+def test_grade_submission_refuses_corrupt_submission_shapes():
+    """A submission JSON that is not an object (or whose knowledge payload
+    is not an object) is a named failure, not an AttributeError; the CLI
+    grades nothing and exits 2."""
+    with pytest.raises(ValueError, match="must be a JSON object"):
+        oa.grade_submission([1, 2])
+    with pytest.raises(ValueError, match="knowledge"):
+        oa.grade_submission({"knowledge": ["apl-knw-001"]})
+
+
+def test_run_apple_leg_plumbs_the_oracle_seed(tmp_path, monkeypatch):
+    """The leg forwards its seed to every verify call instead of silently
+    re-running the split on seed 0."""
+    seeds: list[int] = []
+
+    def fake_verify(task, source, *, twin=None, live_runner=None, seed=0):
+        seeds.append(seed)
+        return {"verdict": "fail", "reason": "seed probe", "failed_rules": [],
+                "oracle_ok": False, "live": None, "pass": False}
+
+    monkeypatch.setattr(oa, "verify_apple_candidate", fake_verify)
+
+    def chat(messages, max_tokens):
+        return "```json\n{}\n```", ta.TokenSample(1, 1, 0, 2, estimated=False), 0.0
+
+    tasks = oa.load_tasks_apple(domains=[oa.DOMAIN_ANE])
+    run = oa.run_apple_leg("http://unused", "cand", tmp_path / "seeded.jsonl",
+                           chat_fn=chat, with_knowledge=False, tasks=tasks, seed=7)
+    assert seeds == [7] * len(tasks) and not run["summary"]["floor"]["ok"]
+    # the seed actually chosen is recorded on the emitted summary
+    assert run["summary"]["seed"] == 7
+    seeds.clear()
+    oa.run_apple_leg("http://unused", "cand", None, chat_fn=chat,
+                     with_knowledge=False, tasks=tasks)
+    assert seeds == [0] * len(tasks)
+    # the default stays the pinned seed 0, on the summary too
+    assert oa.run_apple_leg("http://unused", "cand", None, chat_fn=chat,
+                            with_knowledge=False, tasks=tasks)["summary"]["seed"] == 0
+
 
 def test_grade_submission_from_references_hits_the_floor():
     sub = {t.task_id: {"source": t.ref_impl, "python_twin": t.ref_python} for t in oa.load_tasks_apple()}
@@ -485,6 +611,7 @@ def test_cli_grade_submission(tmp_path):
     assert len(out.read_text().splitlines()) == 44
     summary = json.loads(out.with_suffix(".summary.json").read_text())
     assert summary["schema"] == oa.SCHEMA_RUN and summary["floor"]["ok"]
+    assert summary["seed"] == 0
     empty = tmp_path / "empty.json"
     empty.write_text("{}")
     r = _cli("--grade", str(empty))
@@ -493,3 +620,31 @@ def test_cli_grade_submission(tmp_path):
     out = tmp_path / "x.jsonl"
     r = _cli("--endpoint", "http://127.0.0.1:9/v1", "--model", "m", "--out", str(out))
     assert r.returncode == 2 and "optbench_apple_heldout:" in r.stderr and "Traceback" not in r.stderr
+
+
+def test_parse_apple_reply_empty_source_falls_through():
+    """'"source": ""' is not a kernel: isinstance(str) alone accepted it and
+    graded a blank file as an extraction success, while the python block after
+    the fence went ignored. An empty or whitespace source is absent, exactly
+    like an empty twin, and the block fallback still reads it."""
+    t1 = TASKS["apl-hld-001"]
+    body = "```json\n" + json.dumps({"source": "", "python_twin": t1.ref_python}) + "\n```\n" \
+        + "```python\n" + t1.ref_python + "```\n" + "```\n" + t1.ref_impl + "```"
+    src, twin, note = oa.parse_apple_reply(body, "mlx")
+    # the json fence is metadata; the block fallback then applies its standing
+    # rule (first block is the source, the second the twin) — what the empty
+    # source must never do is win and grade a blank kernel as extracted
+    assert src and src != "" and 'import mlx' not in src[:20]
+    assert src == t1.ref_python.strip() and twin == t1.ref_impl.strip()
+    assert note == "fallback block parsing"
+    # an unfenced object with an empty source falls through the same way
+    body = json.dumps({"source": "   "}) + "\n```python\n" + t1.ref_impl + "```"
+    src, twin, note = oa.parse_apple_reply(body, "mlx")
+    assert src == t1.ref_impl.strip() and note == "fallback block parsing"
+    # and a later junk fence does not shadow an earlier good one
+    body = "```json\n" + json.dumps({"source": t1.ref_impl, "python_twin": t1.ref_python}) \
+        + "\n```\n```json\n{\"notes\": \"scored low\"}\n```"
+    src, twin, note = oa.parse_apple_reply(body, "mlx")
+    # the junk fence carries no source, so the walk lands on the good one and
+    # neither a shadowed source nor a fallback note exists
+    assert src == t1.ref_impl.strip() and twin == t1.ref_python.strip() and note is None

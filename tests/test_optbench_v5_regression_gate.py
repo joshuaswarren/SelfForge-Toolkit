@@ -117,6 +117,20 @@ def test_rejects_task_coverage_gap_and_duplicate_ids():
     assert any("duplicate task_id" in issue for issue in report["violations"])
 
 
+@pytest.mark.parametrize(("field", "value"), [
+    ("regime", "sparse"), ("variant", 1), ("dataset", "joshuaswarren/OptBench-v5h"),
+])
+def test_matching_ids_do_not_pair_different_workloads(field, value):
+    gen7 = _rows([1.0, 2.0, 3.0])
+    gen8 = _rows([2.0, 3.0, 4.0])
+    gen8[1][field] = value
+    report = gate.compare_candidates(gen8, gen7)
+    assert report["ok"] is False
+    assert report["tasks"]["gen7_only"] == report["tasks"]["gen8_only"] == []
+    assert report["tasks"]["paired"] == report["speedup"]["n_paired"] == 2
+    assert any("v5-pub-002" in issue and field in issue for issue in report["violations"])
+
+
 def test_requires_two_paired_speedups_and_valid_numbers():
     report = gate.compare_candidates(_rows([2.0]), _rows([1.0]))
     assert report["ok"] is False
@@ -176,3 +190,28 @@ def test_load_rows_rejects_malformed_json(tmp_path):
     path.write_text("{not-json}\n", encoding="utf-8")
     with pytest.raises(ValueError, match="bad.jsonl:1: invalid JSON"):
         gate.load_rows(path)
+
+
+def test_a_row_with_non_numeric_token_counts_is_reported_not_raised():
+    # total_tokens is a valid int, so the coverage sum in validate_result_row used to run on
+    # the raw operands: a null, string or list prompt_tokens raised TypeError and the gate
+    # printed a traceback instead of its report.
+    for bad in (None, "10", [10], {"n": 10}):
+        gen8 = _rows([2.0, 3.0])
+        gen8[0]["prompt_tokens"] = bad
+        report = gate.compare_candidates(gen8, _rows([1.0, 2.0]))
+        assert report["ok"] is False
+        issues = report["trace_completeness"]["gen8"]["row_issues"][0]["issues"]
+        assert any("prompt_tokens must be a non-negative int" in issue for issue in issues)
+
+
+def test_cli_reports_a_row_with_non_numeric_token_counts(tmp_path, capsys):
+    gen8 = _rows([2.0, 3.0])
+    gen8[0]["prompt_tokens"] = None
+    out = tmp_path / "gate.json"
+    code = gate.main(["--gen7", str(_write_rows(tmp_path / "gen7.jsonl", _rows([1.0, 2.0]))),
+                      "--gen8", str(_write_rows(tmp_path / "gen8.jsonl", gen8)),
+                      "--output", str(out)])
+    assert code == 1
+    assert "Traceback" not in capsys.readouterr().err
+    assert json.loads(out.read_text(encoding="utf-8"))["ok"] is False

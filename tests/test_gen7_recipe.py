@@ -100,3 +100,85 @@ def test_rlvr_distill_leg_when_y2_passes():
     assert grad is not None and torch.isfinite(grad).all()
     assert grad[3, ord(answer[0])] < 0
     assert torch.count_nonzero(grad[:3]) == 0
+
+# ---- parser and contract refusals (WB #330) ---------------------------------
+
+
+def test_generation_receipt_refuses_an_empty_history():
+    with pytest.raises(ValueError, match="at least one completed generation"):
+        g7.generation_receipt([])
+
+
+def test_read_tasks_names_the_corrupt_line_and_skips_blank_ones(tmp_path):
+    f = tmp_path / "tasks.jsonl"
+    f.write_text('{"a": 1}\n\n{"a": 2}\nnot json at all\n')
+    with pytest.raises(ValueError, match=f"{f}: line 4 is not JSON"):
+        g7._read_tasks(f)
+    ok = tmp_path / "ok.jsonl"
+    ok.write_text('{"a": 1}\n\n{"a": 2}\n')
+    assert [r["a"] for r in g7._read_tasks(ok)] == [1, 2]
+
+
+def test_distill_leg_requires_prompt_ids_on_the_rollout():
+    task = _train_task()
+    answer = task["verifier"]["answer"]
+
+    def reflect(x, y1, stderr):
+        return ("fix", answer)
+
+    V, T = 24, 8
+    logits = torch.randn(T, V)
+    rollouts = [
+        g5.PolicyRollout(
+            harness="h0",
+            response="wrong",
+            logits=logits,
+            labels=torch.randint(0, V, (T,)),
+            train_logits=logits.clone().requires_grad_(True),
+            prompt_ids=[],  # the rollout kept no prompt: nothing to replay against
+            gen_ids=[4, 5],
+        ),
+    ]
+    cfg = g7.Gen7Config(g5=g5.RecipeConfig(opd_weight=0.0, invariant_check=False))
+
+    def replay(prompt, text):
+        return [1], torch.randn(2, V, requires_grad=True)
+
+    with pytest.raises(ValueError, match="requires replay and prompt_ids"):
+        g7.rlvr_erl_step(task, rollouts, cfg, reflect=reflect, replay=replay)
+
+
+def test_distill_leg_refuses_a_non_differentiable_replay():
+    task = _train_task()
+    answer = task["verifier"]["answer"]
+
+    def reflect(x, y1, stderr):
+        return ("fix", answer)
+
+    V, T = 24, 8
+    logits = torch.randn(T, V)
+    rollouts = [
+        g5.PolicyRollout(
+            harness="h0",
+            response="wrong",
+            logits=logits,
+            labels=torch.randint(0, V, (T,)),
+            train_logits=logits.clone().requires_grad_(True),
+            prompt_ids=[1, 2, 3],
+            gen_ids=[4, 5],
+        ),
+    ]
+    cfg = g7.Gen7Config(g5=g5.RecipeConfig(opd_weight=0.0, invariant_check=False))
+
+    def detached_replay(prompt, text):
+        ids = list(text.encode())
+        return ids, torch.randn(len(prompt) + len(ids), V)  # no requires_grad
+
+    with pytest.raises(ValueError, match="repair tokens and differentiable logits"):
+        g7.rlvr_erl_step(task, rollouts, cfg, reflect=reflect, replay=detached_replay)
+
+    def empty_tokens_replay(prompt, text):
+        return [], torch.randn(len(prompt), V, requires_grad=True)
+
+    with pytest.raises(ValueError, match="repair tokens and differentiable logits"):
+        g7.rlvr_erl_step(task, rollouts, cfg, reflect=reflect, replay=empty_tokens_replay)

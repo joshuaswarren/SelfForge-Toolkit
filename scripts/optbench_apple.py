@@ -998,6 +998,10 @@ def load_private_confirm_manifest(
             f"Unexpected private confirm manifest schema: {data.get('schema')!r}"
         )
     raw_tasks = data.get("tasks") or []
+    if not isinstance(raw_tasks, list):
+        raise ValueError(
+            f"Private confirm manifest 'tasks' must be a list, got {type(raw_tasks).__name__}"
+        )
     tasks: list[TaskApple] = []
     for i, row in enumerate(raw_tasks):
         family = row["family"]
@@ -1110,6 +1114,14 @@ def _sync_device(device: str) -> None:
     elif device.startswith("cuda"):
         import torch
         torch.cuda.synchronize()
+
+
+def verify_apple_pair_isolated(
+    candidate_src: str, task: TaskApple, *,
+    timeout_s: float = v5.DEFAULT_VERIFY_TIMEOUT_S, **options: Any,
+) -> dict[str, Any]:
+    """Run Apple parity/timing in a fresh process, not the caller's MPS context."""
+    return v5.run_verify_worker(__file__, candidate_src, task, timeout_s=timeout_s, **options)
 
 
 def verify_apple_pair(
@@ -1243,6 +1255,19 @@ def verify_apple_pair(
 agent_visible_reason = v5.agent_visible_reason
 
 
+def row_solved(row: Mapping[str, Any]) -> bool:
+    """Whether a receipt row genuinely records a solve.
+
+    ``solved`` counts only when it is a real boolean. Anything else — a
+    hand-edited receipt with ``"solved": "false"``, a null — falls back to
+    the row's ``verdict``, so a corrupt value can never flip a fail into a
+    pass, and verdict-only summary inputs still score as before."""
+    solved = row.get("solved")
+    if isinstance(solved, bool):
+        return solved
+    return row.get("verdict") == "pass"
+
+
 def summarize_apple_run(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """Summarize an OptBench-Apple run: pass rate per tier + tokens-to-solve."""
     by_tier: dict[str, dict[str, int]] = {
@@ -1251,7 +1276,7 @@ def summarize_apple_run(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     passed = 0
     for r in rows:
         tier = str(r.get("tier") or "")
-        ok = bool(r.get("solved", r.get("verdict") == "pass"))
+        ok = row_solved(r)
         passed += int(ok)
         if tier in by_tier:
             by_tier[tier]["tasks"] += 1
@@ -1335,4 +1360,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--verify-worker"]:
+        raise SystemExit(v5.verify_worker_main(TaskApple, verify_apple_pair))
     raise SystemExit(main())

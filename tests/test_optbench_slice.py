@@ -35,6 +35,15 @@ def test_holdout_larger_than_rows_refused():
         serve_slice([1, 2], 5, "train")
 
 
+def test_negative_holdout_refused():
+    # rows[-holdout_n:] with a negative n labels the FIRST |n| rows as
+    # validation - the boundary must be refused, not silently moved.
+    with pytest.raises(ValueError):
+        serve_slice(list(range(10)), -3, "validation")
+    with pytest.raises(ValueError):
+        serve_slice(list(range(10)), -3, "train")
+
+
 def test_split_is_stable_under_late_row_drops():
     # The boundary is in file order before filtering: dropping a train row
     # later never moves a validation row into train.
@@ -48,3 +57,16 @@ def test_split_is_stable_under_late_row_drops():
 def test_works_on_any_sequence_element():
     rows = [{"id": i} for i in range(6)]
     assert serve_slice(rows, 2, "validation") == [{"id": 4}, {"id": 5}]
+
+
+def test_unknown_split_is_refused_not_routed_to_train():
+    # A misspelled, differently-cased, or empty split must not silently fall
+    # through to the training slice — that hands the caller training rows
+    # dressed as held-out validation.
+    for bad in ("val", "TEST", "Validation", "", "test"):
+        with pytest.raises(ValueError):
+            serve_slice(list(range(10)), 3, bad)
+    # The refusal is unconditional: it fires even when holdout_n == 0 would
+    # otherwise return early, so the split contract never depends on n.
+    with pytest.raises(ValueError):
+        serve_slice(list(range(10)), 0, "val")

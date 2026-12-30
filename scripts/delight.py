@@ -218,6 +218,9 @@ def delight_trainer_cls():
         def __init__(self, *a, delight: DelightConfig = DelightConfig(),
                      **kw):
             super().__init__(*a, **kw)
+            # compute_loss returns a per-batch mean. Trainer reads this flag from the model's
+            # signature, and when it is true it does not divide by gradient_accumulation_steps.
+            self.model_accepts_loss_kwargs = False
             self.dg = delight
 
         def compute_loss(self, model, inputs, return_outputs=False,

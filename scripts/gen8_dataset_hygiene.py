@@ -5,19 +5,22 @@ One gate for every Gen-8 training corpus — harvested RSI-3 kernel traces
 (5060 Ti Triton legs, Apple vulkan/metal legs), SFT/GRPO shard JSONLs, or
 message-pair corpora — before it feeds training:
 
-1. **Exact dedup** — sha256 over normalized row text; first copy wins.
-2. **Near dedup** — MinHash-LSH over word 5-gram shingles (the
+1. **Exact dedup** — quarantine tag-only replies first, then keep the
+   first copy by sha256 over normalized row text.
+2. **Near dedup** — collapse renamed Python functions in otherwise identical
+   examples, then apply MinHash-LSH over word 5-gram shingles (the
    ``prepare_corpus`` implementation, imported): union-find clusters at
    ``--jaccard`` (default 0.85) drop all but the earliest member.
 3. **Contamination firewall** — every surviving row's normalized word
    n-grams (``--n-gram``, default 13, matching the held-out-eval firewall)
    must be disjoint from each benchmark's gram set, and its task ids must
-   not collide with a benchmark task id. Benchmarks are declared as
-   ``--bench name:path`` (a JSONL file, a directory of them, or .txt), or
-   built from the in-repo registries with ``--bench-v5`` (180 public
-   tasks) / ``--bench-v5h`` (42 held-out tasks) / ``--bench-apple-heldout``
-   (OptBench-Apple: 20 held-out Apple Silicon tasks + 24 architecture
-   knowledge items). OptBench-v4 exports and
+   not collide with a benchmark task id. Check nested code against indexed
+   references by normalized AST and token similarity, even with near dedup off.
+   The CLI always protects OptBench-v5h, OptBench-Apple and the frozen
+   held-out math split (``scripts/heldout_math.py``, 56 tasks). Add public
+   OptBench-v5 tasks with ``--bench-v5`` or other benchmarks with
+   ``--bench name:path`` (a JSONL file, a directory of them, or .txt).
+   OptBench-v4 exports and
    the Coding Canary-50 task file arrive the same way — ``--bench
    optbench-v4:v4.jsonl --bench canary-50:canary50.jsonl``.
 
@@ -45,12 +48,19 @@ import argparse
 import glob
 import hashlib
 import json
+import multiprocessing
+import os
+import re
 import sys
+import unicodedata
 from collections.abc import Iterator, Mapping, Sequence
+from concurrent.futures import ProcessPoolExecutor
+from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gen8_code_similarity as code  # noqa: E402
 import prepare_corpus as pc  # noqa: E402 — stdlib only, shared hygiene helpers
 
 SCHEMA = "gen8-dataset-hygiene/1"
@@ -58,19 +68,17 @@ DEFAULT_NGRAM = 13
 DEFAULT_JACCARD = 0.85
 NEAR_SHINGLE_N = 5
 
-# Text-bearing row fields. A row with none of them is checked whole. A row with
-# one is checked on these fields alone, so every field that the packager reads
-# for a prompt or an answer must be here: a GRPO shard row keeps its answer in
-# ``completion``, an Apple trace its baseline in ``baseline_source``, and the
-# replay log its chain of thought in ``reasoning_content``.
+# Dedup uses training fields in stable order. The firewall also checks nested metadata.
 _TEXT_KEYS = (
     "prompt", "spec", "expect", "response", "text", "title", "summary",
     "prompt_md", "instruction", "problem", "completion",
     "candidate_source", "optimized_code", "source", "code",
     "ref_impl", "bench_impl", "baseline_code", "baseline_source",
     "ref_impl_code", "ref_source", "solution", "reasoning_content",
+    "ref_python", "python_twin", "chosen", "rejected", "output", "answer",
 )
 _ID_KEYS = ("task_id", "task", "id")
+_HELDOUT_ID = re.compile(r"(?:v5-hld|apl-hld|apl-knw)-\d+")
 
 
 # ---------------------------------------------------------------------------
@@ -115,32 +123,47 @@ def _chat_parts(msgs: Sequence[Mapping[str, Any]]) -> Iterator[Any]:
             yield args
 
 
-def _chat_text(msgs: Sequence[Mapping[str, Any]]) -> str:
-    return " ".join(leaf for part in _chat_parts(msgs) if part for leaf in _leaves(part))
+def _chat_text(msgs: Sequence[Mapping[str, Any]], normalize_code: bool) -> str:
+    parts = (leaf for part in _chat_parts(msgs) if part for leaf in _leaves(part))
+    return " ".join(map(code.normalized, parts) if normalize_code else parts)
 
 
 def _is_chat(value: Any) -> bool:
     return isinstance(value, list) and all(isinstance(m, Mapping) and "role" in m for m in value)
 
 
-def row_docs(row: Mapping[str, Any]) -> list[str]:
+def row_docs(row: Mapping[str, Any], *, normalize_code: bool = False) -> list[str]:
     """Field-granular documents: each text field is its own doc so a short
     leakable field (an 11-word spec) is checkable on its own terms."""
     msgs = row.get("messages")
-    parts = [_chat_text(msgs)] if isinstance(msgs, list) else []
-    parts += [v for k in _TEXT_KEYS if isinstance(v := row.get(k), str)]
-    parts = [p for p in parts if p.strip()] or [" ".join(_leaves(row))]
-    # A prompt or an answer can itself be a chat (TRL's conversational rows).
-    return parts + [_chat_text(v) for k in _TEXT_KEYS if _is_chat(v := row.get(k))]
+    parts = [_chat_text(msgs, normalize_code)] if isinstance(msgs, list) else []
+    for key in _TEXT_KEYS:
+        if key not in row:
+            continue
+        value = row[key]
+        if isinstance(value, str):
+            parts.append(code.normalized(value) if normalize_code else value)
+        elif isinstance(value, Mapping):
+            leaves = _leaves(value)
+            parts.append(" ".join(map(code.normalized, leaves) if normalize_code else leaves))
+        elif _is_chat(value):
+            parts.append(_chat_text(value, normalize_code))
+    return [p for p in parts if p.strip()] or [" ".join(_leaves(row))]
 
 
 def row_ids(row: Mapping[str, Any]) -> frozenset:
-    ids = set()
-    for k in _ID_KEYS:
-        v = row.get(k)
-        if isinstance(v, (str, int)) and str(v).strip():
-            ids.add(str(v).strip().lower())
-    return frozenset(ids)
+    def collect(value):
+        if isinstance(value, dict):
+            for k, v in value.items():
+                if k in _ID_KEYS and isinstance(v, (str, int)) and str(v).strip():
+                    yield str(v).strip().lower()
+                elif isinstance(v, (dict, list)):
+                    yield from collect(v)
+        elif isinstance(value, list):
+            for v in value:
+                yield from collect(v)
+
+    return frozenset(collect(row))
 
 
 # ---------------------------------------------------------------------------
@@ -161,6 +184,12 @@ def _bench_doc_grams(docs: Sequence[str], n: int) -> tuple[set, list[str]]:
         else:
             grams |= pc.word_ngrams(norm, n)
     return grams, short
+
+
+def _benchmark(ids, docs, n):
+    grams, short = _bench_doc_grams(docs, n)
+    return {"ids": frozenset(ids), "grams": frozenset(grams), "short_docs": short,
+            "docs": len(docs), "code": code.CodeIndex(docs), "grams_sha256": pc.ngrams_sha256(grams)}
 
 
 def load_bench(path: str | Path, n: int = DEFAULT_NGRAM) -> dict[str, Any]:
@@ -185,9 +214,7 @@ def load_bench(path: str | Path, n: int = DEFAULT_NGRAM) -> dict[str, Any]:
             row = json.loads(line)
             ids |= row_ids(row)
             docs.extend(row_docs(row))
-    grams, short = _bench_doc_grams(docs, n)
-    return {"ids": frozenset(ids), "grams": frozenset(grams),
-            "short_docs": short, "docs": len(docs)}
+    return _benchmark(ids, docs, n)
 
 
 def _registry_bench(tasks: Sequence[Any], name: str,
@@ -201,9 +228,7 @@ def _registry_bench(tasks: Sequence[Any], name: str,
     for t in tasks:
         ids.add(str(t.task_id).lower())
         docs.extend([t.spec, t.ref_impl, t.bench_impl])
-    grams, short = _bench_doc_grams(docs, n)
-    return {"ids": frozenset(ids), "grams": frozenset(grams),
-            "short_docs": short, "docs": len(docs), "name": name}
+    return {**_benchmark(ids, docs, n), "name": name}
 
 
 def bench_v5(n: int = DEFAULT_NGRAM) -> dict[str, Any]:
@@ -213,7 +238,8 @@ def bench_v5(n: int = DEFAULT_NGRAM) -> dict[str, Any]:
 
 def bench_v5h(n: int = DEFAULT_NGRAM) -> dict[str, Any]:
     import optbench_v5h as v5h
-    return _registry_bench(v5h.load_tasks_v5h(), "optbench-v5h", n)
+    return {**_registry_bench(v5h.load_tasks_v5h(), "optbench-v5h", n),
+            "split": v5h.HELDOUT_SPLIT, "prefixes": ("v5-hld-",)}
 
 
 def bench_apple_heldout(n: int = DEFAULT_NGRAM) -> dict[str, Any]:
@@ -232,14 +258,147 @@ def bench_apple_heldout(n: int = DEFAULT_NGRAM) -> dict[str, Any]:
         # question is caught); question + options is the n-gram doc. A lone
         # option ("8", "512") is never a doc: it would match any text.
         docs.extend([k["question"], k["question"] + " " + " ".join(k["options"]), k["why"]])
-    grams, short = _bench_doc_grams(docs, n)
-    return {"ids": frozenset(ids), "grams": frozenset(grams),
-            "short_docs": short, "docs": len(docs), "name": "optbench-apple-heldout"}
+    return {**_benchmark(ids, docs, n), "name": "optbench-apple-heldout",
+            "split": apple.APPLE_SPLIT, "prefixes": ("apl-hld-", "apl-knw-")}
+
+
+def bench_heldout_math(n: int = DEFAULT_NGRAM) -> dict[str, Any]:
+    """Frozen held-out math split leak surface: every task id and statement.
+
+    The statement plus the answer-form line ``to_prompt`` appends is the doc. A
+    bare result ("3350", "5/16") is deliberately *not* a doc of its own -- an
+    integer that short matches any trace that happens to contain it -- while a
+    statement restated with its answer still trips the n-gram check."""
+    import heldout_math as hmath
+    ids, docs = set(), []
+    for t in hmath.load_heldout_math():
+        ids.add(t.task_id.lower())
+        docs.extend([t.statement, t.to_prompt()])
+    return {**_benchmark(ids, docs, n), "name": "heldout-math",
+            "split": hmath.SPLIT, "prefixes": (hmath.TASK_ID_PREFIX,)}
+
+
+@lru_cache(maxsize=2)
+def heldout_benches(n: int = DEFAULT_NGRAM) -> dict[str, dict[str, Any]]:
+    return {"optbench-v5h": bench_v5h(n), "optbench-apple-heldout": bench_apple_heldout(n),
+            "heldout-math": bench_heldout_math(n)}
+
+
+# ---------------------------------------------------------------------------
+# Parallel row prep
+#
+# Prepare only distinct rows. The fork pool preserves their original order.
+# ---------------------------------------------------------------------------
+
+class _RowPrep(NamedTuple):
+    text: str
+    shingles: frozenset
+    sig: list
+    grams: frozenset
+    ids: frozenset
+    ast_key: bytes | None
+    sources: tuple[str, ...]
+
+
+def _prep_row(args: tuple[Mapping[str, Any], int, bool], *, sign: bool = True) -> _RowPrep:
+    row, n_gram, want_near = args
+    text = row_text(row)
+    shingles = pc.word_ngrams(text, NEAR_SHINGLE_N) if want_near else frozenset()
+    ast_key = None
+    if want_near and "def " in text:
+        normalized = pc.norm_text(" ".join(row_docs(row, normalize_code=True)))
+        ast_key = hashlib.sha256(normalized.encode()).digest()
+    docs = dict.fromkeys(unicodedata.normalize("NFKC", s) for s in code.strings(row))
+    extra = [s for doc in docs if (s := pc.norm_text(doc)) and s not in text]
+    if extra:
+        text += " " + " ".join(extra)
+    return _RowPrep(
+        text=text,
+        shingles=shingles,
+        sig=pc.minhash_sig(shingles) if want_near and sign else [],
+        grams=pc.word_ngrams(text, n_gram),
+        ids=row_ids(row),
+        ast_key=ast_key,
+        sources=code.sources(docs),
+    )
+
+
+# Fork-inherited input: the row list crosses into workers copy-on-write, so
+# only the row index is pickled per task (the _RowPrep results still return
+# through the normal result pipe — that direction cannot be inherited).
+_FORK_PREP_ROWS: Sequence[Mapping[str, Any]] | None = None
+_FORK_PREP_NGRAM = 0
+_FORK_PREP_NEAR = True
+
+
+def _prep_index(i: int) -> _RowPrep:
+    return _prep_row((_FORK_PREP_ROWS[i], _FORK_PREP_NGRAM, _FORK_PREP_NEAR))
+
+
+def _prep_rows(rows: Sequence[Mapping[str, Any]], n_gram: int, workers: int,
+               want_near: bool) -> list[_RowPrep]:
+    global _FORK_PREP_ROWS, _FORK_PREP_NGRAM, _FORK_PREP_NEAR
+    try:
+        ctx = multiprocessing.get_context("fork")
+        _FORK_PREP_ROWS = rows
+        _FORK_PREP_NGRAM = n_gram
+        _FORK_PREP_NEAR = want_near
+        with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
+            chunksize = max(1, len(rows) // (workers * 8))
+            return list(pool.map(_prep_index, range(len(rows)), chunksize=chunksize))
+    except Exception:
+        # No usable fork pool (restricted sandbox, spawn-only platform): the
+        # serial map is the same computation — degrade, never diverge.
+        return [_prep_row((r, n_gram, want_near)) for r in rows]
+    finally:
+        _FORK_PREP_ROWS = None
+        _FORK_PREP_NGRAM = 0
+        _FORK_PREP_NEAR = True
 
 
 # ---------------------------------------------------------------------------
 # The gate
 # ---------------------------------------------------------------------------
+
+def contamination_hits(row, benches, n_gram=DEFAULT_NGRAM, prep=None):
+    """Screen every string, including fields beside a recognized training field."""
+    if prep is None:
+        prep = _prep_row((row, n_gram, False))
+    reserved = _HELDOUT_ID.findall(prep.text)
+    hits = []
+    for name, bench in benches.items():
+        overlap = prep.grams & bench["grams"]
+        ids = set(prep.ids & bench["ids"])
+        if prefixes := bench.get("prefixes"):
+            ids.update(task for task in reserved if task.startswith(prefixes))
+        id_hit = sorted(ids)
+        short_hit = [d[:80] for d in bench.get("short_docs", []) if d in prep.text]
+        split = bench.get("split")
+        split_hit = split and split in prep.text
+        match = bench["code"].match(prep.sources) if prep.sources and "code" in bench else None
+        if overlap or id_hit or short_hit or split_hit or match:
+            hit = {"bench": name, "matched_grams": len(overlap),
+                   "sample_grams": [" ".join(g) for g in sorted(overlap)[:3]],
+                   "task_id_hit": id_hit, "short_doc_hit": short_hit[:3]}
+            if match:
+                hit["code_match"] = match
+            if split_hit:
+                hit["split"] = split
+            hits.append(hit)
+    return hits
+
+
+def _think_tags_only(row: Mapping[str, Any]) -> bool:
+    """Template routing and EOS tokens can make an empty target pass token floors."""
+    messages = row.get("messages")
+    if not messages or not _is_chat(messages):
+        return False
+    last = messages[-1]
+    content = last.get("content")
+    return (last["role"] == "assistant" and isinstance(content, str)
+            and not (last.get("tool_calls") or last.get("reasoning_content") or last.get("reasoning"))
+            and re.fullmatch(r"(?:</?think>\s*)+", content.strip()) is not None)
+
 
 def run_hygiene(
     trace_paths: Sequence[Path],
@@ -248,62 +407,71 @@ def run_hygiene(
     n_gram: int = DEFAULT_NGRAM,
     jaccard: float = DEFAULT_JACCARD,
     near_dedup: bool = True,
+    near_dedup_workers: int = 0,
 ) -> dict[str, Any]:
-    """Dedup + contamination gate over the trace rows. Returns the receipt."""
-    rows: list[dict[str, Any]] = []
-    for p in trace_paths:
-        for line in Path(p).read_text().splitlines():
-            if line.strip():
-                rows.append(json.loads(line))
+    """Dedup + contamination gate over the trace rows. Returns the receipt.
 
-    # exact dedup — first copy wins
-    seen: set[str] = set()
-    survivors: list[dict[str, Any]] = []
+    near_dedup_workers: 0 (default) auto-selects a small fork pool for row
+    preparation and candidate verification; 1 forces serial execution.
+    Both paths preserve input order and produce the same report."""
+    workers = near_dedup_workers if near_dedup_workers > 0 else min(8, (os.cpu_count() or 1))
+    seen: set[bytes] = set()
+    distinct: list[dict[str, Any]] = []
     exact_dups: list[dict[str, Any]] = []
-    for i, row in enumerate(rows):
-        key = hashlib.sha256(row_text(row).encode()).hexdigest()
-        if key in seen:
-            exact_dups.append({"index": i, "row": row})
-        else:
-            seen.add(key)
-            survivors.append({"index": i, "row": row})
+    tags_only: list[dict[str, Any]] = []
+    total = 0
+    for p in trace_paths:
+        with Path(p).open(encoding="utf-8") as stream:
+            for line in stream:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                item = {"index": total, "row": row}
+                total += 1
+                if _think_tags_only(row):
+                    tags_only.append({**item, "reason": "think-tags-only"})
+                    continue
+                key = hashlib.sha256(row_text(row).encode()).digest()
+                (exact_dups if key in seen else distinct).append(item)
+                seen.add(key)
 
-    # near dedup via MinHash-LSH (prepare_corpus implementation)
-    near_dups: list[dict[str, Any]] = []
+    parallel = workers > 1 and len(distinct) >= 64
+    if parallel:
+        prepared = _prep_rows([s["row"] for s in distinct], n_gram, workers, near_dedup)
+    else:
+        prepared = [_prep_row((s["row"], n_gram, near_dedup), sign=False) for s in distinct]
+    canonical: set[bytes] = set()
+    survivors: list[dict[str, Any]] = []
+    ast_dups: list[dict[str, Any]] = []
+    for item, prep in zip(distinct, prepared):
+        if prep.ast_key is not None:
+            if prep.ast_key in canonical:
+                ast_dups.append(item)
+                continue
+            canonical.add(prep.ast_key)
+        item["prep"] = prep
+        survivors.append(item)
+
+    drop_idx: set[int] = set()
     verified_pairs = 0
     if near_dedup and len(survivors) > 1:
-        shingles = [pc.word_ngrams(row_text(s["row"]), NEAR_SHINGLE_N)
-                    for s in survivors]
-        drop_idx, verified_pairs = pc.near_dup_drop(shingles, jaccard)
-        kept = []
-        for j, s in enumerate(survivors):
-            (near_dups if j in drop_idx else kept).append(s)
-        survivors = kept
+        shingles = [s["prep"].shingles for s in survivors]
+        options = {"sigs": [s["prep"].sig for s in survivors]} if parallel else {}
+        drop_idx, verified_pairs = pc.near_dup_drop(shingles, jaccard, workers=workers, **options)
 
-    # contamination firewall on the deduplicated survivors
+    near_dups: list[dict[str, Any]] = []
     contaminated: list[dict[str, Any]] = []
     clean: list[dict[str, Any]] = []
     bench_hits: dict[str, int] = {name: 0 for name in benches}
-    for s in survivors:
+    for j, s in enumerate(survivors):
+        if j in drop_idx:
+            near_dups.append(s)
+            continue
         row = s["row"]
-        text = row_text(row)
-        grams = pc.word_ngrams(text, n_gram)
-        ids = row_ids(row)
-        hits = []
-        for name, b in benches.items():
-            overlap = grams & b["grams"]
-            id_hit = sorted(ids & b["ids"])
-            short_hit = [d[:80] for d in b.get("short_docs", []) if d in text]
-            if overlap or id_hit or short_hit:
-                bench_hits[name] += 1
-                hits.append({
-                    "bench": name,
-                    "matched_grams": len(overlap),
-                    "sample_grams": [" ".join(g) for g in sorted(overlap)[:3]],
-                    "task_id_hit": id_hit,
-                    "short_doc_hit": short_hit[:3],
-                })
+        hits = contamination_hits(row, benches, n_gram, s["prep"])
         if hits:
+            for hit in hits:
+                bench_hits[hit["bench"]] += 1
             contaminated.append({"index": s["index"], "row": row,
                                  "reason": "contamination", "hits": hits})
         else:
@@ -312,14 +480,16 @@ def run_hygiene(
     quarantine = (
         [{"index": d["index"], "row": d["row"], "reason": "exact-duplicate"}
          for d in exact_dups]
+        + [{"index": d["index"], "row": d["row"], "reason": "ast-duplicate"}
+           for d in ast_dups]
         + [{"index": d["index"], "row": d["row"], "reason": "near-duplicate"}
            for d in near_dups]
-        + contaminated)
+        + tags_only + contaminated)
 
     bench_meta = {
         name: {"docs": b["docs"], "gram_count": len(b["grams"]),
                "task_ids": len(b["ids"]),
-               "grams_sha256": pc.ngrams_sha256(b["grams"]),
+               "grams_sha256": b.get("grams_sha256") or pc.ngrams_sha256(b["grams"]),
                "hits": bench_hits[name]}
         for name, b in benches.items()
     }
@@ -328,8 +498,10 @@ def run_hygiene(
         "traces": [str(p) for p in trace_paths],
         "n_gram": n_gram, "jaccard": jaccard,
         "counts": {
-            "input": len(rows),
+            "input": total,
+            "think_tags_only": len(tags_only),
             "exact_duplicates": len(exact_dups),
+            "ast_duplicates": len(ast_dups),
             "near_duplicates": len(near_dups),
             "near_dup_pairs_verified": verified_pairs,
             "contaminated": len(contaminated),
@@ -376,25 +548,33 @@ def main(argv: list[str] | None = None) -> int:
                     help="benchmark corpus (JSONL file, dir of them, or .txt)")
     ap.add_argument("--bench-v5", action="store_true",
                     help="check against the in-repo OptBench-v5 public registry")
-    ap.add_argument("--bench-v5h", action="store_true",
-                    help="check against the in-repo OptBench-v5h held-out registry")
-    ap.add_argument("--bench-apple-heldout", action="store_true",
-                    help="check against the in-repo OptBench-Apple held-out registry "
-                         "(20 Apple Silicon tasks + 24 knowledge items)")
+    ap.add_argument("--bench-v5h", "--bench-apple-heldout", action="store_true",
+                    help="check both held-out registries (always enabled)")
+    ap.add_argument("--fp8-parity", nargs=2, type=Path, metavar=("M6", "BLACKWELL"),
+                    help="require bitwise paired FP8 JSONL and protect both sets of eval cases")
     ap.add_argument("--n-gram", type=int, default=DEFAULT_NGRAM)
     ap.add_argument("--jaccard", type=float, default=DEFAULT_JACCARD)
     ap.add_argument("--no-near-dedup", action="store_true",
-                    help="exact dedup only — skip the MinHash-LSH pass")
+                    help="skip AST and MinHash deduplication, but still check holdout similarity")
+    ap.add_argument("--near-dedup-workers", type=int, default=0,
+                    help="MinHash signature pool size (0 = min(8, cpu_count); 1 = serial)")
     ap.add_argument("--out-dir", type=Path, required=True)
     args = ap.parse_args(argv)
 
-    benches: dict[str, Mapping[str, Any]] = {}
+    if args.n_gram < 1 or not 0 < args.jaccard <= 1:
+        ap.error("expected positive --n-gram and 0 < --jaccard <= 1")
+    benches: dict[str, Mapping[str, Any]] = heldout_benches(args.n_gram).copy()
     if args.bench_v5:
         benches["optbench-v5"] = bench_v5(args.n_gram)
-    if args.bench_v5h:
-        benches["optbench-v5h"] = bench_v5h(args.n_gram)
-    if args.bench_apple_heldout:
-        benches["optbench-apple-heldout"] = bench_apple_heldout(args.n_gram)
+    if args.fp8_parity:
+        from gen8_fp8_parity import paired_rows
+        try:
+            paired = paired_rows(*args.fp8_parity)
+        except (OSError, ValueError) as error:
+            ap.error(str(error))
+        benches["fp8-parity"] = _benchmark(
+            {r["task_id"].strip().lower() for r in paired},
+            [doc for row in paired for doc in row_docs(row)], args.n_gram)
     for spec in args.bench:
         name, sep, path = spec.partition(":")
         if not sep or not name:
@@ -402,19 +582,20 @@ def main(argv: list[str] | None = None) -> int:
         if name in benches:
             ap.error(f"benchmark {name!r} is given twice")
         benches[name] = load_bench(path, args.n_gram)
-    if not benches:
-        ap.error("declare at least one --bench/--bench-v5/--bench-v5h/--bench-apple-heldout")
 
     report = run_hygiene(_expand(args.traces), benches,
                          n_gram=args.n_gram, jaccard=args.jaccard,
-                         near_dedup=not args.no_near_dedup)
+                         near_dedup=not args.no_near_dedup,
+                         near_dedup_workers=args.near_dedup_workers)
+    if args.fp8_parity:
+        report["fp8_parity"] = {"matched": len(benches["fp8-parity"]["ids"])}
     c = report["counts"]
     if not c["input"]:
         ap.error("no trace rows to check")
     write_outputs(report, args.out_dir)
     print(f"{c['clean']}/{c['input']} clean "
-          f"({c['exact_duplicates']} exact dup, {c['near_duplicates']} near dup, "
-          f"{c['contaminated']} contaminated) -> {args.out_dir}")
+          f"({c['exact_duplicates']} exact dup, {c['ast_duplicates']} AST dup, {c['near_duplicates']} near dup, "
+          f"{c['think_tags_only']} tag-only, {c['contaminated']} contaminated) -> {args.out_dir}")
     return 0 if c["contaminated"] == 0 else 1
 
 

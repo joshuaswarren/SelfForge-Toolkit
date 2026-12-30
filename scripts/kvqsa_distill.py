@@ -95,6 +95,9 @@ def causal_block_mask(t_len: int, n_blk: int, r: int, device=None) -> torch.Tens
     return b <= t // r
 
 
+_SCORE_TILE_ROWS = 512
+
+
 class QSARoutingHead(nn.Module):
     """One NoPE routing head for one global layer (4Q/1K, r=4 block pooling)."""
 
@@ -123,13 +126,26 @@ class QSARoutingHead(nn.Module):
         """[T, n_blk] routing scores; causally invisible blocks get -inf."""
         q = self.queries(x)
         k = self.block_keys(x)
-        # LeakyReLU straight on the raw dot products: clamping to >= 0 first
-        # would make the annealing leak slope a no-op (dead-ReLU for all steps).
-        s = torch.einsum("thd,bd->thb", q, k)
-        s = torch.nn.functional.leaky_relu(s, negative_slope=float(self.leak))
-        s = s.sum(dim=1)
-        mask = causal_block_mask(x.shape[0], k.shape[0], self.cfg.block_size, device=x.device)
-        return s.masked_fill(~mask, float("-inf"))
+        r = self.cfg.block_size
+        leak = float(self.leak)
+        n_blocks = k.size(0)
+        query_blocks = torch.arange(q.size(0), device=q.device) // r
+        key_blocks = torch.arange(n_blocks, device=k.device)
+        tiles = []
+        for i, queries in enumerate(q.split(_SCORE_TILE_ROWS, dim=0)):
+            start = i * _SCORE_TILE_ROWS
+            end = start + queries.size(0)
+            # Skip key blocks that are invisible to every query in this tile.
+            visible_prefix = (end + r - 1) // r
+            dots = queries @ k[:visible_prefix].T
+            # Apply the annealed slope to each head before reducing the heads.
+            scores = torch.nn.functional.leaky_relu(dots, negative_slope=leak).sum(dim=1)
+            mask = key_blocks[:visible_prefix] > query_blocks[start:end, None]
+            scores = scores.masked_fill(mask, float("-inf"))
+            if visible_prefix < n_blocks:
+                scores = torch.nn.functional.pad(scores, (0, n_blocks - visible_prefix), value=float("-inf"))
+            tiles.append(scores)
+        return tiles[0] if len(tiles) == 1 else torch.cat(tiles, dim=0)
 
     def topk_blocks(self, x: torch.Tensor, k_blocks: int) -> torch.Tensor:
         """[T, k] selected block indices per query (fewer near the start)."""

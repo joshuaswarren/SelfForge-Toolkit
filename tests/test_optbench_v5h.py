@@ -1,4 +1,5 @@
 """OptBench-v5 held-out expansion — 42 unseen tasks (#15848, WB #232)."""
+import json
 import sys
 from pathlib import Path
 
@@ -58,6 +59,26 @@ def test_tier_and_family_filters():
         v5h.load_tasks_v5h(families=["nope"])
     with pytest.raises(ValueError, match="Unknown OptBench-v5 tier"):
         v5h.load_tasks_v5h(tier="nope")
+
+
+def test_cli_smoke_parity_honors_the_tier_filter(monkeypatch, capsys):
+    checked = []
+
+    def verify(_src, task, **_kwargs):
+        checked.append(task.family)
+        return {"verdict": "pass", "max_abs_err": 0.0}
+
+    monkeypatch.setattr(v5, "verify_v5_pair", verify)
+    assert v5h.main(["--tier", "attention_gqa_mla", "--smoke-parity"]) == 0
+    assert checked == ["paged_kv_gather", "rotary_partial_apply"]
+    assert "2/2 families" in capsys.readouterr().out
+
+
+def test_cli_verify_manifest_reports_the_full_split_with_a_tier_filter(capsys):
+    assert v5h.main(["--tier", "attention_gqa_mla", "--verify-manifest"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["tasks"] == report["disjointness"]["heldout_tasks"] == 42
+    assert report["families"] == len(report["disjointness"]["families"]) == 7
 
 
 def test_every_variant_regime_and_six_shapes():

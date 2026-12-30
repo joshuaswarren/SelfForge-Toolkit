@@ -75,6 +75,27 @@ once `loss` is consumed or stripped upstream; split is still by `problem_id`.
 funnel (e.g. "answer never shared on board" should dominate on base-model runs;
 silent-team share falls after training).
 
+## Checking a teammate's claim: `dissent_evidence_flip.py` (Workbook #349)
+
+`swarm_traj.py` drops trajectories that agree without checking. This script makes training
+rows that teach the opposite habit: doubt the claim, run a test that can tell the two answers
+apart, then follow the result. The pattern comes from Snorkel's
+[Swarms4Sci](https://research.snorkel.ai/thoughts/swarms4sci-agent-swarms-scientific-tasks/)
+study, where 259 of 631 peer-claim adoptions were never checked. Snorkel published no traces,
+so episodes must come from our own runs. The input format is in the script's docstring.
+
+- `dpo` writes two pairs per episode: test before adopting, then follow the result. The wording
+  is a fixed template around the episode's own text, so mix these rows with recorded data.
+- `grpo` scores sibling rollouts. Only an answer that follows a discriminating test earns its
+  task score. Adopting the claim untested costs 0.5, or 1.0 when the claim is a guess about how
+  the benchmark was built. That holds even when the claim was right.
+- An episode with a non-finite number, or a test that does not settle the dispute, refuses the
+  whole batch.
+- The `dpo` summary counts rows by outcome: `flip` when the result contradicts the claim,
+  `confirm` when it supports it. Keep both: flips alone would teach a model to disagree by reflex.
+
+The penalties are starting values and have not been tuned in a training run.
+
 ## Not ported, and why
 
 | Pattern | Why it is not here |

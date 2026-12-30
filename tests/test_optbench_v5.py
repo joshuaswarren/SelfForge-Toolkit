@@ -46,6 +46,14 @@ def test_manifest_drift_fails_closed():
         v5.load_tasks_v5(expected_sha256="0" * 64)
 
 
+def test_shape_overrides_must_supply_exactly_one_shape_per_input():
+    task = v5.load_tasks_v5(families=["fused_residual_rmsnorm"])[0]
+    smoke = v5.FAMILY_SPECS[task.family]["smoke_shapes"]
+    for shapes in ((), smoke[:-1], (*smoke, (1,))):
+        with pytest.raises(ValueError, match="one shape per input"):
+            v5.make_inputs_v5(task, shapes_override=shapes)
+
+
 def test_all_30_families_bench_vs_ref_parity_cpu():
     """Every one of the 30 production operator families must compile and pass
     exact numerical parity between bench_impl and ref_impl across uniform,

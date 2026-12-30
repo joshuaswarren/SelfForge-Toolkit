@@ -175,6 +175,14 @@ the published files. A GGUF whose name is not in the table is not checked, and t
 - **One file at a time.** For a split model, make and apply a patch for each shard that changed.
 - **What `check` looks at.** Every matching file under a directory, through links to directories too.
   A directory that cannot be read fails the check, and so does a split model without all its shards.
+  A GGUF is told by its name or by its first four bytes: a blob of the hub cache (named by its hash),
+  `MODEL.GGUF` and the `.pre-graft` file of `--keep-backup` are read like `model.gguf`, so
+  `--manifest` settles them and `--date-only` does not pass an old one. `--full` needs `--manifest`
+  or `--release`; without a published hash to compare with it is bad input (exit 2).
+- **A manifest must change something.** One whose new tensors are its old ones, or whose result is
+  its base, is bad input: `check` would call the file from before the update the new one.
+- **The manifest beside the patch.** `make-patch` and `fetch-patch` write `OUT.json` as well as
+  `OUT`, and refuse when either name is a file the patch is made from.
   A model of which nothing is in the cache is not noticed. A shard given by its own path is judged
   alone.
 - **The rollback link is a hard link.** A file system without them (exFAT) cannot be grafted on.

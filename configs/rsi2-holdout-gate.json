@@ -1,0 +1,5 @@
+{
+  "threshold": 0.05,
+  "min_samples_per_arm": 8,
+  "max_age_days": 14
+}

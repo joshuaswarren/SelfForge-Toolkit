@@ -49,7 +49,14 @@ def load_trace_rows(path: Path, name: str) -> tuple[list[dict[str, Any]], int]:
             line = line.strip()
             if not line:
                 continue
-            row = json.loads(line)
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as exc:
+                # A stopped run leaves a truncated final line; refuse the
+                # whole file with its location, like the other JSONL gates.
+                raise ValueError(f"{path}:{lineno}: invalid JSON: {exc.msg}") from exc
+            if not isinstance(row, dict):
+                raise ValueError(f"{path}:{lineno}: trace row must be a JSON object")
             if not isinstance(row.get("trace"), dict):
                 skipped += 1  # plain receipt row, no trace payload
                 continue

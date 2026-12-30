@@ -18,6 +18,8 @@
 Usage:
     python3 scripts/optbench_apple_diagnostics.py report receipt.jsonl \
         [--audit audit/report.json]
+    python3 scripts/optbench_apple_diagnostics.py three-seed c1.jsonl c2.jsonl c3.jsonl \
+        [--baseline b1.jsonl b2.jsonl b3.jsonl]
     python3 scripts/optbench_apple_diagnostics.py hodoscope-export trace.jsonl \
         --out-dir runs/hodoscope/MODEL
 """
@@ -35,9 +37,11 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import optbench_apple as apple  # noqa: E402  (the shared row_solved scorer)
 from checkpoint_contamination_audit import SCHEMA as AUDIT_SCHEMA  # noqa: E402
 from checkpoint_contamination_audit import VERDICTS  # noqa: E402
 from code_bpb_harness import DEFAULT_BOOTSTRAPS, DEFAULT_SEED  # noqa: E402
+from eval_artifacts import require_distinct_paths  # noqa: E402
 
 SCHEMA = "optbench-apple-diagnostics/1"
 
@@ -65,7 +69,7 @@ def failure_signature(reason: str | None) -> str:
 
 def failure_clusters(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Failed rows grouped by signature, largest cluster first."""
-    failed = sorted((r for r in rows if not r.get("solved")), key=lambda r: r["task_id"])
+    failed = sorted((r for r in rows if not apple.row_solved(r)), key=lambda r: r["task_id"])
     groups: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
     for r in failed:
         groups[failure_signature(r.get("reason"))].append(r)
@@ -81,12 +85,19 @@ def failure_clusters(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
 
 def solve_rate(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """Solve rate with a percentile bootstrap 95% CI over task families."""
-    families: dict[str, list[bool]] = defaultdict(list)
-    for r in rows:
-        families[str(r.get("family"))].append(bool(r.get("solved")))
+    out = clustered_mean([(str(r.get("family")), apple.row_solved(r)) for r in rows])
+    out["pass_rate"] = out.pop("mean")
+    return out
+
+
+def clustered_mean(scores: Sequence[tuple[str, float]]) -> dict[str, Any]:
+    """Task-weighted mean; resample whole families, including repeated draws."""
+    families: dict[str, list[float]] = defaultdict(list)
+    for family, score in scores:
+        families[family].append(score)
     tallies = [(sum(v), len(v)) for _, v in sorted(families.items())]
-    out: dict[str, Any] = {"n_tasks": len(rows), "n_families": len(tallies),
-                           "pass_rate": None, "ci95": None,
+    out: dict[str, Any] = {"n_tasks": len(scores), "n_families": len(tallies),
+                           "mean": None, "ci95": None,
                            "bootstraps": DEFAULT_BOOTSTRAPS, "seed": DEFAULT_SEED}
     if not tallies:
         return out
@@ -96,10 +107,46 @@ def solve_rate(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         solved, total = map(sum, zip(*rng.choices(tallies, k=len(tallies))))
         draws.append(solved / total)
     draws.sort()
-    out["pass_rate"] = round(sum(s for s, _ in tallies) / len(rows), 4)
+    out["mean"] = round(sum(s for s, _ in tallies) / len(scores), 4)
     out["ci95"] = [round(draws[math.floor(0.025 * DEFAULT_BOOTSTRAPS)], 4),
                    round(draws[math.ceil(0.975 * DEFAULT_BOOTSTRAPS) - 1], 4)]
     return out
+
+
+Receipt = Mapping[str, Mapping[str, Any]]
+
+
+def _seed_scores(runs: Sequence[Receipt], families: Mapping[str, str]) -> dict[str, list[float]]:
+    if len(runs) != 3:
+        raise ValueError("expected exactly three seed receipts")
+    for run in runs:
+        if run.keys() != families.keys():
+            raise ValueError("unmatched task IDs across seed receipts")
+        for task, family in families.items():
+            if not isinstance(family, str) or not family.strip() or run[task].get("family") != family:
+                raise ValueError(f"{task}: missing or mismatched family")
+    counts = [sum(apple.row_solved(run[t]) for run in runs) for t in families]
+    return {"pass@1": [n / 3 for n in counts],
+            "Best@3": [n > 0 for n in counts],
+            "Worst@3": [n == 3 for n in counts]}
+
+
+def three_seed_report(candidate: Sequence[Receipt],
+                      baseline: Sequence[Receipt] | None = None) -> dict[str, Any]:
+    """Reduce seeds within tasks, then bootstrap task scores and paired differences."""
+    if not candidate or not candidate[0]:
+        raise ValueError("empty candidate receipts")
+    families = {t: candidate[0][t].get("family", "") for t in sorted(candidate[0])}
+    new = _seed_scores(candidate, families)
+    scores = {"candidate": new}
+    if baseline is not None:
+        base = _seed_scores(baseline, families)
+        scores["baseline"] = base
+        scores["paired_delta"] = {
+            key: [a - b for a, b in zip(new[key], base[key])] for key in new}
+    return {label: {metric: clustered_mean(list(zip(families.values(), values)))
+                    for metric, values in metrics.items()}
+            for label, metrics in scores.items()}
 
 
 def load_audit(path: Path) -> dict[str, str]:
@@ -143,10 +190,19 @@ def _trajectory(row: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(trace, Mapping):
         raise ValueError(f"{task_id}: no trace; export the eval's --trace-out file")
     # prompt_messages holds every turn except the last reply.
-    messages = list(trace.get("prompt_messages") or [])
-    if detail := trace.get("turns_detail"):
-        messages.append({"role": "assistant", "content": detail[-1]["response"]})
-    solved = bool(row.get("solved"))
+    messages = trace.get("prompt_messages")
+    if not isinstance(messages, list):
+        raise ValueError(f"{task_id}: trace prompt_messages is not a list")
+    messages = list(messages)
+    detail = trace.get("turns_detail")
+    if detail is not None and not isinstance(detail, list):
+        raise ValueError(f"{task_id}: trace turns_detail is not a list")
+    if detail:
+        last = detail[-1]
+        if not isinstance(last, Mapping) or not isinstance(last.get("response"), str):
+            raise ValueError(f"{task_id}: the last turn detail carries no response text")
+        messages.append({"role": "assistant", "content": last["response"]})
+    solved = apple.row_solved(row)
     meta = {k: row.get(k) for k in ("task_id", "tier", "family", "regime", "reason",
                                     "turns", "total_tokens")}
     meta |= {"score": float(solved),
@@ -173,6 +229,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     r = sub.add_parser("report", help="failure clusters and solve-rate CI of a receipt")
     r.add_argument("receipt", type=Path)
     r.add_argument("--audit", type=Path, default=None)
+    s = sub.add_parser("three-seed", help="three matched seed runs per model, in seed order")
+    s.add_argument("candidate", nargs=3, type=Path)
+    s.add_argument("--baseline", nargs=3, type=Path)
     h = sub.add_parser("hodoscope-export", help="trace rows -> Hodoscope trajectory dir")
     h.add_argument("trace", type=Path)
     h.add_argument("--out-dir", type=Path, required=True)
@@ -183,6 +242,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             audit = load_audit(args.audit) if args.audit else None
             rows = list(cmp.load_rows(args.receipt).values())
             print(json.dumps(diagnose(rows, audit), indent=2))
+        elif args.cmd == "three-seed":
+            def load_seeds(paths):
+                require_distinct_paths({f"seed {i}": p for i, p in enumerate(paths)})
+                return [cmp.load_rows(p) for p in paths]
+
+            baseline = load_seeds(args.baseline) if args.baseline else None
+            print(json.dumps(three_seed_report(load_seeds(args.candidate), baseline), indent=2))
         else:
             rows = list(cmp.load_rows(args.trace).values())
             export_hodoscope(rows, args.out_dir)

@@ -65,6 +65,7 @@ from kahan_bf16_adamw import KahanBF16AdamW  # noqa: E402
 SCHEMA = "selfforge-role-lora-team/1"
 ROLES = ("planner", "coder", "reviewer", "verifier")
 SWAP_ENDPOINT = "/lora-adapters"
+SAMPLING = {"temperature": 0}  # greedy: llama-server samples at 0.8 unless told otherwise
 HTTP_ERRORS = (OSError, ValueError, http.client.HTTPException)  # refused, timed out, cut short, not JSON
 
 ROLE_OPENINGS = {
@@ -419,6 +420,10 @@ def run_team(endpoint: str, adapters: dict[str, str], rows: list[dict],
     comparison.  Each row records which adapter was attached at call time and
     whether the row triggered a swap, so the receipt is a provenance ledger,
     not just scores.
+
+    A row needs a prompt field: the row itself is no substitute, because it
+    carries the reference answer.  Every request is greedy (``SAMPLING``), so
+    two arms differ by their adapters and not by the draw.
     """
     if generalist is not None:
         adapters = {**{role: generalist for role in ROLES}, "generalist": generalist}
@@ -428,9 +433,14 @@ def run_team(endpoint: str, adapters: dict[str, str], rows: list[dict],
     if not rows:
         raise Refused("no rows to evaluate")
     roles = [role_for_row(row, mapping) for row in rows]  # refuse a bad mapping before the first dispatch
+    prompts = [_probe(row, _PROMPT_FIELDS) for row in rows]
+    blank = [str(row.get("task_id")) for row, prompt in zip(rows, prompts, strict=True) if not prompt]
+    if blank:
+        raise Refused(f"{len(blank)} row(s) have no prompt in {', '.join(_PROMPT_FIELDS)}: "
+                      f"{', '.join(blank[:5])}. Sending the row itself would show the model its answer")
     swapper = EndpointSwapper(endpoint, timeout=timeout)
     ledger, swaps = [], 0
-    for row, role in zip(rows, roles, strict=True):
+    for row, role, prompt in zip(rows, roles, prompts, strict=True):
         want = adapters["generalist" if generalist is not None else role]
         swapped = want != swapper.current
         if swapped:
@@ -440,8 +450,8 @@ def run_team(endpoint: str, adapters: dict[str, str], rows: list[dict],
             endpoint.rstrip("/") + "/v1/chat/completions",
             data=json.dumps({"messages": [
                 {"role": "system", "content": ROLE_OPENINGS[role]},
-                {"role": "user", "content": _probe(row, _PROMPT_FIELDS) or json.dumps(row)[:512]},
-            ]}).encode(),
+                {"role": "user", "content": prompt},
+            ], **SAMPLING}).encode(),
             headers={"Content-Type": "application/json"}, method="POST")
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -457,7 +467,7 @@ def run_team(endpoint: str, adapters: dict[str, str], rows: list[dict],
         ledger.append({"task_id": row.get("task_id"), "role": role, "adapter": want,
                        "swapped": swapped, "text": text})
     return {"schema": SCHEMA, "kind": "team-run", "rows": ledger, "swaps": swaps,
-            "endpoint": endpoint, "adapters": {**adapters}}
+            "endpoint": endpoint, "adapters": {**adapters}, "sampling": {**SAMPLING}}
 
 
 # -------------------------------------------------------------------- cli --

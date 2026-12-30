@@ -143,10 +143,9 @@ def validate_result_row(row: Mapping[str, Any]) -> list[str]:
     for key in ("prompt_tokens", "completion_tokens", "reasoning_tokens", "total_tokens"):
         if key in row and not _is_nonneg_int(row[key]):
             issues.append(f"{key} must be a non-negative int")
-    if "prompt_tokens" in row and "completion_tokens" in row and "total_tokens" in row:
-        if _is_nonneg_int(row["total_tokens"]) and (
-            row["total_tokens"] < row["prompt_tokens"] + row["completion_tokens"]
-        ):
+    if all(_is_nonneg_int(row.get(key))
+           for key in ("prompt_tokens", "completion_tokens", "total_tokens")):
+        if row["total_tokens"] < row["prompt_tokens"] + row["completion_tokens"]:
             issues.append("total_tokens must cover prompt_tokens + completion_tokens")
     for key in ("wall_s", "gen_s"):
         if key in row and not _is_nonneg_num(row[key]):
@@ -165,9 +164,14 @@ def validate_public_jsonl(path: str | Path) -> dict[str, Any]:
             if not line.strip():
                 continue
             try:
-                rows.append(json.loads(line))
+                row = json.loads(line)
             except json.JSONDecodeError as exc:
                 issues.append(f"line {n}: invalid JSON ({exc.msg})")
+                continue
+            if not isinstance(row, dict):
+                issues.append(f"line {n}: not a JSON object ({type(row).__name__})")
+                continue
+            rows.append(row)
     except OSError as exc:
         return {"schema": SCHEMA, "ok": False, "issues": [f"cannot read {p}: {exc}"],
                 "rows": 0}
@@ -176,14 +180,15 @@ def validate_public_jsonl(path: str | Path) -> dict[str, Any]:
         for issue in validate_task_row(row):
             issues.append(f"row {n} ({row.get('task_id', '?')}): {issue}")
 
-    ids = [r.get("task_id") for r in rows]
+    ids = [r["task_id"] for r in rows if isinstance(r.get("task_id"), str)]
     if len(ids) != len(set(ids)):
         issues.append("duplicate task_id values in export")
 
     canonical = [t.to_public_row() for t in v5.load_tasks_v5()]
     canon_by_id = {r["task_id"]: r for r in canonical}
     for row in rows:
-        ref = canon_by_id.get(row.get("task_id"))
+        task_id = row.get("task_id")
+        ref = canon_by_id.get(task_id) if isinstance(task_id, str) else None
         if ref is None:
             continue  # already flagged by the schema checks
         if row != ref:

@@ -28,7 +28,8 @@ already exist in this repo:
    ([invariant-parity.md](invariant-parity.md)).
    Before any of this, `RecipeConfig(require_ttsp_gate=True, ttsp_gate=...)` refuses the step unless the Stage-0
    self-pretraining held-out-perplexity gate passed ([ttsp-stage0.md](ttsp-stage0.md)).
-6. **Losses** — Delightful PG on per-rollout mean logp, plus the
+6. **Losses** — Delightful PG on per-rollout mean logp over the sampled
+   tokens (masked prompt and padding positions do not count), plus the
    Full-Vocab OPD + DPG fused loss
    (`full_vocab_opd.opd_delight_combined_loss`) when a teacher packet is
    supplied.

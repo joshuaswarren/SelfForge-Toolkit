@@ -234,3 +234,64 @@ def test_cli_exit_codes(tmp_path):
     assert r.returncode == 2 and "gen8_promotion_gate:" in r.stderr
     r = subprocess.run([sys.executable, str(SCRIPT), "--candidate", "optbench_v5h"], capture_output=True, text=True)
     assert r.returncode == 2 and "LEG=PATH" in r.stderr
+# ---------------------------------------------------------------------------
+# override boundaries: a malformed override must refuse, never silently
+# weaken the gate (empty require promoted with zero receipts; a negative
+# floor never binds; a NaN alpha silently moves the McNemar decision).
+# ---------------------------------------------------------------------------
+
+def test_build_gate_refuses_an_empty_or_unknown_require():
+    with pytest.raises(ValueError, match="require is empty"):
+        gate.build_gate({}, require=[])
+    with pytest.raises(ValueError, match="unknown legs in require"):
+        gate.build_gate({}, require=["optbench_v5h", "nonsense"])
+
+
+@pytest.mark.parametrize("alpha", [0.0, 1.0, -0.5, 1.5, float("nan"), float("inf"), True, "0.05"])
+def test_alpha_must_be_a_fraction(alpha, tmp_path):
+    with pytest.raises(ValueError, match="alpha must be a finite number in \\(0, 1\\)"):
+        gate.build_gate({}, alpha=alpha)
+    canary = gate.load_leg(gate.LEG_CANARY, _write(tmp_path / "c.json", _canary()))
+    with pytest.raises(ValueError, match="alpha must be a finite number in \\(0, 1\\)"):
+        gate.decide_leg(gate.LEG_CANARY, canary, alpha=alpha)
+
+
+@pytest.mark.parametrize("floor", [-3, 40.5, True])
+def test_floor_overrides_must_be_non_negative_integers(floor):
+    with pytest.raises(ValueError, match="non-negative integer"):
+        gate.build_gate({}, floors={gate.LEG_CANARY: floor})
+    with pytest.raises(ValueError, match="unknown leg in floors"):
+        gate.build_gate({}, floors={"optbench_v4": 10})
+
+
+@pytest.mark.parametrize("value", [float("nan"), 1.5, -0.1, "0.8", True])
+def test_min_knowledge_must_be_a_fraction(value):
+    with pytest.raises(ValueError, match="min_knowledge must be None or a finite number in \\[0, 1\\]"):
+        gate.build_gate({}, min_knowledge=value)
+
+
+def test_cli_refuses_weakening_overrides(tmp_path):
+    def w(name, data):
+        return str(_write(tmp_path / name, data))
+
+    good = ["--candidate", f"optbench_v5h={w('v.jsonl', _v5h_rows())}",
+            "--candidate", f"coding_canary_50={w('c.json', _canary())}",
+            "--candidate", f"general_5={w('g.json', _general())}",
+            "--candidate", f"optbench_apple_heldout={w('a.json', _apple_summary())}"]
+    for extra, message in [
+            (["--require", ""], "--require names no legs"),
+            (["--require", ","], "--require names no legs"),
+            (["--require", "optbench_v5h,nonsense"], "unknown legs in --require"),
+            (["--min-pass", "coding_canary_50=-3"], "non-negative integer"),
+            (["--alpha", "nan"], "alpha must be a finite number"),
+            (["--min-knowledge", "1.5"], "min_knowledge must be None or a finite number")]:
+        r = subprocess.run([sys.executable, str(SCRIPT), *good, *extra],
+                           capture_output=True, text=True)
+        assert r.returncode == 2, (extra, r.stdout, r.stderr)
+        assert message in r.stderr, (extra, r.stderr)
+    # a legitimate subset override still promotes, and 0 floors stay expressible
+    r = subprocess.run([sys.executable, str(SCRIPT), *good,
+                        "--min-pass", "coding_canary_50=45", "--require", "coding_canary_50"],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert "**Promoted: YES**" in r.stdout and "(alpha 0.05; required legs: coding_canary_50)" in r.stdout

@@ -51,6 +51,33 @@ stored layers instead, so with a looped verifier `kv_bridge` needs explicit
 `--fusespec` switches to FuseSpec's two-round training: see
 [fusespec-components.md](fusespec-components.md).
 
+`--omegaloop` enables the Baidu OmegaLoop path (`scripts/omegaloop_components.py`,
+[arXiv:2612.35519](https://arxiv.org/abs/2612.35519), WB #374):
+
+- **Uniform first-pass KV context (`PerPassKVCache.first_pass_view`)**: each core
+  pass keeps its own KV cache, and the single-loop drafter reads only detached
+  pass-1 KV (prelude, pass-1 core, and pass-1 coda) so committed and draft tokens
+  stay depth-uniform across any target depth $k_\star$.
+- **0.70% stop-gradient attention-only MTP drafter (`OmegaLoopMTPDrafter`)**:
+  shares the backbone's frozen embeddings, RMSNorms, FFN/MoE, and readout via
+  detached weights; trains only its own attention projections and $M-1$ learned
+  mask embeddings with asymmetric next-token draft alignment and
+  `omegaloop_mtp_loss`.
+- **FLOPs-aligned stratified loop training (`stratified_loop_step`) & lossless
+  ASD (`aggressive_speculative_decode`)**: distributes each batch across depths
+  $1 \dots K$ at exact baseline core-pass cost (default `28, 16, 12, 8` for
+  $B=64, k_{\text{fix}}=2$) and accelerates inference with shallow-gated
+  multi-block drafting and exact joint deep verification.
+
+```bash
+# CPU OmegaLoop smoke (0.70% stop-grad drafter + stratified step + lossless ASD)
+python3 scripts/dflash2_speculator_recipe.py --omegaloop --demo-loss
+
+# Matched CPU benchmark (stratified vs fixed-depth NLL, Pass-1 vs final-loop KV, ASD ABBA)
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+  python3 scripts/bench_omegaloop.py
+```
+
 ## FP8_BLOCK BF16 ignore list
 
 Regex patterns in `fp8_block_bf16_ignore_patterns()` keep dynamic conv

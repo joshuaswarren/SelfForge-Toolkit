@@ -149,17 +149,34 @@ def audit_gguf(export: Path) -> list[str]:
             arch = f.parts[-1].tobytes().decode("utf-8", "replace")
         if k in ple_keys:
             vals = []
+            kinds = set()
             for p in f.parts:
-                if p.size == 1 and p.dtype.kind in "iu":
-                    v = int(p.reshape(-1)[0])
+                kind = getattr(getattr(p, "dtype", None), "kind", None)
+                kinds.add(kind if kind is not None else type(p).__name__)
+                if kind not in ("i", "u"):
+                    continue
+                for raw in p.reshape(-1).tolist():
+                    v = int(raw)
                     if v > 256:
                         vals.append(v)
-            ple[k] = vals
+            ple[k] = (vals, kinds)
     if arch != "qwen4exp" or not ple:
         return []
     errs = []
-    for k, vals in ple.items():
-        if vals and all(bf16_round_i64(v) == v for v in vals):
+    for k, (vals, kinds) in ple.items():
+        if not vals or kinds - {"i", "u"}:
+            # The field is present but nothing readable survived the int
+            # filter (float-typed PLE metadata, packed non-scalar parts, or
+            # all values <= 256). Reporting PASS here would claim "no
+            # bf16-grid corruption" on constants the audit never read —
+            # an unreadable PLE field is itself corruption evidence.
+            errs.append(
+                f"PLE-UNREADABLE {k}: field is present but no integer "
+                f"constants above 256 were readable (part kinds "
+                f"{sorted(kinds)}); a qwen4exp PLE metadata field must be "
+                f"integer-typed — unreadable metadata is itself evidence "
+                f"of corruption, not a clean audit")
+        elif all(bf16_round_i64(v) == v for v in vals):
             errs.append(
                 f"BF16-GRID {k}: all {len(vals)} stored values are exactly "
                 f"bf16-representable (e.g. {vals[0]}) — PLE hash constants "

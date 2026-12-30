@@ -69,6 +69,13 @@ def test_dedup_off_by_default_preserves_everything(tmp_path):
 
 # --- MinHash-LSH near-dedup -------------------------------------------------
 
+def test_word_ngrams_keeps_short_documents_and_deduplicates_windows():
+    assert pc.word_ngrams("", 5) == frozenset()
+    assert pc.word_ngrams("one\t two\n", 5) == frozenset({("one", "two")})
+    assert pc.word_ngrams("a b a b", 2) == frozenset({("a", "b"), ("b", "a")})
+    assert pc.word_ngrams("a b", 0) == frozenset({()})
+
+
 def test_minhash_signature_is_deterministic():
     shingles = pc.word_ngrams(_words_doc("a", 20), 5)
     assert pc.minhash_sig(shingles) == pc.minhash_sig(shingles)
@@ -108,6 +115,20 @@ def test_near_dedup_transitive_cluster_keeps_earliest(tmp_path):
     sc = sb | frozenset({("c0",)})
     drop, verified = pc.near_dup_drop([sa, sb, sc], 0.85)
     assert verified >= 2 and drop == {1, 2}
+
+
+def test_near_dedup_repeated_bands_count_each_passing_pair_once():
+    sets = [
+        frozenset(range(10)),
+        frozenset(range(7)),
+        frozenset(),
+        frozenset(range(8)),
+        frozenset(range(10, 18)),
+    ]
+    sigs = [[0] * pc._MH_PERMS] * len(sets)
+    assert pc.near_dup_drop(sets, 0.8, sigs=sigs) == ({1, 3}, 2)
+    assert pc.near_dup_drop(sets, 0.81, sigs=sigs) == ({3}, 1)
+    assert pc.near_dup_drop(sets, 0.0, sigs=sigs) == ({1, 3}, 3)
 
 
 def test_near_dedup_empty_documents_do_not_crash(tmp_path):
@@ -176,6 +197,34 @@ def test_budget_without_params_logs_nulls(tmp_path):
 
 
 # --- determinism ------------------------------------------------------------
+
+def test_valid_frac_at_or_above_one_is_refused(tmp_path):
+    # 1.5 used to write an empty train.jsonl and exit 0; nan crashed int().
+    src = _write_corpus(tmp_path, [_row("a"), _row("b")])
+    for frac in ("1.0", "1.5", "-0.5", "nan"):
+        sys.argv = ["prepare_corpus.py", "--corpus", str(src),
+                    "--out", str(tmp_path / "out_bad"),
+                    "--valid-frac", frac]
+        try:
+            pc.main()
+        except SystemExit as e:
+            assert e.code == 2, (frac, e.code)
+        else:
+            raise AssertionError(f"--valid-frac {frac} was not refused")
+
+
+def test_valid_slice_never_empties_train(tmp_path):
+    # A one-record corpus used to put its only row in valid and emit an
+    # empty train.jsonl.
+    src = _write_corpus(tmp_path, [_row("only")])
+    sys.argv = ["prepare_corpus.py", "--corpus", str(src),
+                "--out", str(tmp_path / "out_one"), "--valid-frac", "0.5"]
+    assert pc.main() == 0
+    train = (tmp_path / "out_one" / "train.jsonl").read_text().splitlines()
+    valid = (tmp_path / "out_one" / "mlx" / "valid.jsonl"
+             ).read_text().splitlines()
+    assert len(train) == 1 and len(valid) == 0
+
 
 def test_full_pipeline_is_deterministic(tmp_path):
     rows = [_row(f"answer {i}") for i in range(6)] + [_row("answer 0")]

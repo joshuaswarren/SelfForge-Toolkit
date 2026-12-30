@@ -1,0 +1,34 @@
+name: RSI-2 promotion gate
+
+# Fails when a change promotes an RSI-2 skill or harness whose PAWL holdout
+# score is below the threshold in configs/rsi2-holdout-gate.json, or while any
+# regressed skill is active without a retirement record. Runs on every pull
+# request, without a path filter, because it is a required check.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rsi2-promotion-gate-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  holdout-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0   # the gate diffs against the base commit
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: check every promotion and active skill against its PAWL holdout score
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
+        run: python3 scripts/rsi2_holdout_gate.py check --base "$BASE"

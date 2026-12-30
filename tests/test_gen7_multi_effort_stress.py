@@ -100,6 +100,28 @@ def test_effort_weights_do_not_depend_on_the_count_dtype(dtype):
         torch.testing.assert_close(got.double(), expected, rtol=1e-5, atol=0)
 
 
+def test_fractional_optimizer_step_counts_are_refused():
+    batch = _batch(6, seed=4)
+    counts = batch[MASK].sum((1, 2))
+    exact_float = counts.to(torch.float64)
+    torch.testing.assert_close(
+        qwen.grpo_loss(CFG, "compression", *batch, step_tokens=exact_float).float(),
+        qwen.grpo_loss(CFG, "compression", *batch, step_tokens=counts),
+    )
+    exact_float[0] += 0.5
+    with pytest.raises(ValueError, match="step_tokens.*whole"):
+        qwen.grpo_loss(CFG, "compression", *batch, step_tokens=exact_float)
+    assert batch[0].grad is None
+
+
+def test_the_step_total_does_not_wrap_at_int64():
+    step = torch.tensor([2**62, 2**62, 2**61])
+    torch.testing.assert_close(qwen.effort_weights(step, CAP), torch.tensor([5/6, 5/6, 5/3]))
+    batch = _batch(6, seed=4)
+    loss = qwen.grpo_loss(CFG, "compression", *batch, step_tokens=step)
+    torch.testing.assert_close(loss.double(), _reference(batch, step), rtol=1e-4, atol=0)
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_token_counts_in_half_precision_are_refused(dtype):
     # Each count fits float16 and their sum does not: the loss and every gradient were exactly 0.
@@ -114,13 +136,24 @@ def test_token_counts_in_half_precision_are_refused(dtype):
     assert batch[0].grad.abs().sum() > 0
 
 
-@pytest.mark.parametrize("tokens", [[float("nan"), 5., 5.], [float("inf"), 5., 5.], [5., -1., 5.], [0., 0., 0.]])
+@pytest.mark.parametrize("cap", [2**64 - 1, 2**64, int(qwen.MAX_CAP)])
+def test_a_whole_number_cap_that_validate_takes_works_at_the_first_step(cap):
+    """The cap went to torch as a whole number. From 2**64 on, the preset passed and the first step did not."""
+    cfg, tokens = CFG | {"effort_weight_cap": cap}, torch.tensor([90, 9, 1])
+    qwen.validate(cfg)
+    assert torch.equal(qwen.effort_weights(tokens, cap), qwen.effort_weights(tokens, float(cap)))
+    assert torch.isfinite(qwen.grpo_loss(cfg, "compression", *_batch(5)))
+
+
+@pytest.mark.parametrize("tokens", [
+    [float("nan"), 5., 5.], [float("inf"), 5., 5.], [5., -1., 5.], [0., 0., 0.], [2e38, 2e38, 2e38],
+])
 def test_effort_weights_refuse_counts_that_are_not_counts(tokens):
     with pytest.raises(ValueError, match="trained tokens"):
         qwen.effort_weights(torch.tensor(tokens), CAP)
 
 
-@pytest.mark.parametrize("cap", [float("nan"), 0, -1, 0.5, None, True, "3"])
+@pytest.mark.parametrize("cap", [float("nan"), float("inf"), 10**100, 0, -1, 0.5, None, True, "3"])
 def test_effort_weights_refuse_a_cap_that_validate_would_refuse(cap):
     # grpo_loss reads the cap from the config without calling validate(): 0 silenced the loss,
     # -1 turned it upside down and NaN made it NaN.
@@ -131,6 +164,14 @@ def test_effort_weights_refuse_a_cap_that_validate_would_refuse(cap):
 
 
 # --- loss: values ----------------------------------------------------------------------------
+
+
+def test_loss_refuses_a_nonfinite_tool_count_instead_of_paying_for_the_rollout():
+    batch = _batch(5)
+    batch[-1] = batch[-1].float()
+    batch[-1][0, 1] = float("inf")  # a verified pass still received credit after the tool term clamped
+    with pytest.raises(ValueError, match="tool counts must be finite"):
+        qwen.grpo_loss(CFG, "compression", *batch)
 
 
 @pytest.mark.parametrize("seed", range(12))
@@ -278,6 +319,34 @@ def test_a_nan_log_prob_on_a_trained_token_is_refused_and_a_large_finite_ratio_i
     assert torch.isfinite(loss) and torch.isfinite(grad).all() and grad[1, 1, 1] == 0
 
 
+def test_fp16_refuses_a_finite_loss_with_an_unrepresentable_gradient():
+    batch = _batch(6, seed=4, dtype=torch.float16)
+    failed = int((~batch[3][1]).nonzero()[0])
+    passed = int(batch[3][1].nonzero()[0])
+    batch[1][1, failed, 0] = -35.0  # unclipped negative advantage; fp16 backward would be inf
+    with pytest.raises(ValueError, match="float16.*gradient"):
+        qwen.grpo_loss(CFG, "compression", *batch)
+
+    logp32 = batch[0].detach().float().requires_grad_()
+    grad, = torch.autograd.grad(qwen.grpo_loss(CFG, "compression", logp32, *batch[1:]), logp32)
+    assert torch.isfinite(grad).all() and grad[1, failed, 0] > torch.finfo(torch.float16).max
+
+    batch[1][1, failed, 0] = batch[0][1, failed, 0].detach()
+    batch[1][1, passed, 0] = -35.0  # high ratio, but the positive advantage is clipped
+    grad, = torch.autograd.grad(qwen.grpo_loss(CFG, "compression", *batch), batch[0])
+    assert torch.isfinite(grad).all() and grad[1, passed, 0] == 0
+
+
+def test_large_finite_surrogates_are_normalized_before_summing():
+    batch = _batch(6, seed=4)
+    # Each failed rollout has a finite per-token surrogate, but their sum overflows float32.
+    batch[1][~batch[3]] = -88.0
+    loss = qwen.grpo_loss(CFG, "compression", *batch)
+    grad, = torch.autograd.grad(loss, batch[0])
+    assert torch.isfinite(grad).all()
+    torch.testing.assert_close(loss.double(), _reference(batch), rtol=1e-5, atol=0)
+
+
 LOGP, OLD, MASK, PASSED, TOOLS = range(5)
 
 
@@ -314,7 +383,7 @@ def test_nan_counts_and_a_nan_clip_are_refused():
     for step in ([float("nan"), 100., 100.], [math.inf, 100., 100.], [47, 48, 48], [48, 48]):
         with pytest.raises(ValueError, match="step_tokens"):
             qwen.grpo_loss(CFG, "compression", *batch, step_tokens=torch.tensor(step))
-    for clip in (float("nan"), -0.1):
+    for clip in (float("nan"), float("inf"), 10**100, -0.1):
         with pytest.raises(ValueError, match="clip"):
             qwen.grpo_loss(CFG, "compression", *batch, clip=clip)
     assert torch.isfinite(qwen.grpo_loss(CFG, "compression", *batch, clip=0))
@@ -477,11 +546,12 @@ def _solved_rows(policy, solved_per_task):
 def test_checkpoints_with_the_same_result_tie_instead_of_being_ranked_by_rounding():
     # Each checkpoint solves one attempt of twelve more than the base, on different tasks: +8.33 points.
     # Summed in task order that is 8.333333333333336, ...334 and ...332, and the largest float used to win.
+    # Python 3.11, whose sum() does not compensate, gives two values and not three.
     solved = {"step-90": (0, 0, 1, 2), "step-100": (0, 3, 0, 0), "step-110": (0, 0, 0, 3)}
     rows = _solved_rows("base", (0, 0, 1, 1)) + [r for p, k in solved.items() for r in _solved_rows(p, k)]
     out = _report(rows)
     means = {p: out["candidates"][p]["mean_delta"] for p in solved}
-    assert len(set(means.values())) == 3 and max(means, key=means.get) == "step-110"
+    assert len(set(means.values())) > 1 and max(means, key=means.get) != "step-90"
     assert all(m == pytest.approx(100 / 12) for m in means.values())
     assert (out["chosen"], out["tied"]) == ("step-90", ["step-100", "step-110"])
     # The names do not matter, only the order they give: the earliest step.

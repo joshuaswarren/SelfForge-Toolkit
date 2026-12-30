@@ -1,0 +1,49 @@
+name: LoRA-NPO active rows benchmark
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/npo-active-rows-benchmark.yml'
+      - 'scripts/npo_rlvr.py'
+      - 'scripts/bench_npo_active_rows.py'
+      - 'tests/test_npo_active_rows.py'
+
+permissions:
+  contents: read
+
+jobs:
+  npo-loss-abba:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install CPU verification dependencies
+        run: |
+          python -m pip install --only-binary=:all: pytest numpy
+          python -m pip install --only-binary=:all: --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple 'torch==2.7.1+cpu'
+      - name: Verify exact NPO parity
+        run: python -m pytest -q tests/test_npo_active_rows.py tests/test_npo_rlvr.py tests/test_rlvr_rollout_pack.py
+      - name: Compare with the exact PR base
+        shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git show "$PR_BASE_SHA:scripts/npo_rlvr.py" > "$RUNNER_TEMP/npo_rlvr_before.py"
+          python scripts/bench_npo_active_rows.py --baseline "$RUNNER_TEMP/npo_rlvr_before.py" | tee npo-active-rows-abba.json
+          {
+            printf '### LoRA-NPO objective, matched CPU ABBA\n\n'
+            printf 'Base: `%s` · Tested tree: `%s`\n' "$PR_BASE_SHA" "$(git rev-parse HEAD)"
+            printf '\n```json\n'
+            cat npo-active-rows-abba.json
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npo-active-rows-abba
+          path: npo-active-rows-abba.json

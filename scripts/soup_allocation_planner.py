@@ -52,6 +52,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import subprocess
 import sys
 import tempfile
@@ -61,6 +62,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -73,6 +75,15 @@ TIES_DENSITY_FLOOR = 0.30
 DEFAULT_WINDOW_SIZES: tuple[int, ...] = (2, 3)
 DEFAULT_EMA_DECAYS: tuple[float, ...] = (0.7, 0.9)
 DEFAULT_PRIMARY_METRIC = ("holdout_bpb", "lower")
+
+# L2-cache-friendly tile sizes (FP64 scratch stays cache-resident on CPU;
+# GPU uses larger tiles to amortize kernel launch overhead).
+_CPU_TILE_ELEMS = 16_384
+_CPU_TIES_TILE_ELEMS = 32_768
+_CPU_HIST_TILE_ELEMS = 32_768
+_CPU_SELECT_MAX_ELEMS = 2_097_152
+_GPU_TILE_ELEMS = 4_194_304
+_F64_TOP16_OFFSET = 3 if sys.byteorder == "little" else 0
 
 
 # ---------------------------------------------------------------------------
@@ -102,9 +113,70 @@ def _validate_schema(anchor: StateDict, sds: Mapping[str, StateDict]) -> list[st
     return float_keys
 
 
-def _check_finite(sd: StateDict, float_keys: Sequence[str], label: str) -> None:
+def _flat_view(t: torch.Tensor) -> torch.Tensor:
+    return t.view(-1) if t.is_contiguous() else t.reshape(-1)
+
+
+def _is_finite_tensor(t: torch.Tensor) -> bool:
+    """Exact finiteness check; avoids slow PyTorch CPU BF16/FP16 isfinite loops."""
+    numel = t.numel()
+    if numel == 0:
+        return True
+    if t.device.type == "cpu" and t.is_contiguous():
+        dt = t.dtype
+        if dt is torch.bfloat16:
+            u = t.view(torch.uint16).numpy().reshape(-1)
+            for s in range(0, numel, _CPU_HIST_TILE_ELEMS):
+                if np.any((u[s:s + _CPU_HIST_TILE_ELEMS] & 0x7F80) == 0x7F80):
+                    return False
+            return True
+        if dt is torch.float16:
+            u = t.view(torch.uint16).numpy().reshape(-1)
+            for s in range(0, numel, _CPU_HIST_TILE_ELEMS):
+                if np.any((u[s:s + _CPU_HIST_TILE_ELEMS] & 0x7C00) == 0x7C00):
+                    return False
+            return True
+        if dt is torch.float32:
+            u = t.view(torch.uint32).numpy().reshape(-1)
+            for s in range(0, numel, _CPU_HIST_TILE_ELEMS):
+                if np.any((u[s:s + _CPU_HIST_TILE_ELEMS] & 0x7F800000) == 0x7F800000):
+                    return False
+            return True
+        if dt is torch.float64:
+            arr = t.numpy().reshape(-1)
+            for s in range(0, numel, _CPU_HIST_TILE_ELEMS):
+                if not np.isfinite(arr[s:s + _CPU_HIST_TILE_ELEMS]).all():
+                    return False
+            return True
+    return bool(torch.isfinite(t).all())
+
+
+def _load_f64(src: torch.Tensor, dst: torch.Tensor, f32_buf: torch.Tensor | None) -> None:
+    """Copy a 1D tile into FP64 scratch (bit-exact FP16->FP32->FP64 fast path on CPU)."""
+    if f32_buf is not None and src.dtype is torch.float16 and src.device.type == "cpu":
+        tmp = f32_buf[:src.numel()]
+        tmp.copy_(src)
+        dst.copy_(tmp)
+    else:
+        dst.copy_(src)
+
+
+def _check_finite(
+    sd: StateDict,
+    float_keys: Sequence[str],
+    label: str,
+    verified: set[tuple[int, int]] | None = None,
+) -> None:
     for k in float_keys:
-        if not torch.isfinite(sd[k]).all():
+        t = sd[k]
+        if verified is not None and not t.is_inference():
+            sig = (id(t), t._version)
+            if sig in verified:
+                continue
+            if not _is_finite_tensor(t):
+                raise ValueError(f"{label}: non-finite values in {k!r}")
+            verified.add(sig)
+        elif not _is_finite_tensor(t):
             raise ValueError(f"{label}: non-finite values in {k!r}")
 
 
@@ -123,7 +195,73 @@ def delta_cosine(a: torch.Tensor, b: torch.Tensor) -> float:
     denom = float(a.norm()) * float(b.norm())
     if denom <= 0.0:
         raise ValueError("zero-magnitude delta: cosine is undefined")
-    return max(-1.0, min(1.0, float((a * b).sum().item()) / denom))
+    return max(-1.0, min(1.0, float(torch.dot(a.reshape(-1), b.reshape(-1)).item()) / denom))
+
+
+def _mean_cosine_from_gram(gram: torch.Tensor) -> float:
+    """Mean pairwise cosine over strict upper triangle of a Gram matrix."""
+    g = gram.detach().cpu()
+    n = g.shape[0]
+    norms = [math.sqrt(max(0.0, float(g[i, i].item()))) for i in range(n)]
+    acc, count = 0.0, 0
+    for i in range(n):
+        ni = norms[i]
+        for j in range(i + 1, n):
+            denom = ni * norms[j]
+            if denom <= 0.0:
+                raise ValueError("zero-magnitude delta: cosine is undefined")
+            acc += max(-1.0, min(1.0, float(g[i, j].item()) / denom))
+            count += 1
+    return acc / count
+
+
+def _delta_gram_matrix(
+    anchor: StateDict,
+    checkpoints: Mapping[str, StateDict],
+    names: Sequence[str],
+    float_keys: Sequence[str],
+) -> torch.Tensor:
+    """Stream L2-tiled FP64 deltas into the symmetric Gram matrix ``D @ D.T``.
+
+    Casts each anchor tile once, packs small tensors into shared tiles so BLAS-3
+    ``addmm_`` amortizes overhead, and keeps peak working memory at ``O(N * tile)``
+    instead of materializing ``N`` full-model FP64 task vectors.
+    """
+    m = len(names)
+    dev = anchor[float_keys[0]].device
+    tile = _CPU_TILE_ELEMS if dev.type == "cpu" else _GPU_TILE_ELEMS
+    gram = torch.zeros((m, m), dtype=torch.float64, device=dev)
+    anchor_buf = torch.empty(tile, dtype=torch.float64, device=dev)
+    delta_buf = torch.empty((m, tile), dtype=torch.float64, device=dev)
+    has_fp16 = dev.type == "cpu" and any(anchor[k].dtype is torch.float16 for k in float_keys)
+    f32_buf = torch.empty(tile, dtype=torch.float32, device=dev) if has_fp16 else None
+
+    pos = 0
+    for k in float_keys:
+        a_flat = _flat_view(anchor[k])
+        numel = a_flat.numel()
+        if numel == 0:
+            continue
+        c_flats = [_flat_view(checkpoints[name][k]) for name in names]
+        offset = 0
+        while offset < numel:
+            take = min(tile - pos, numel - offset)
+            end = offset + take
+            a_dst = anchor_buf[:take]
+            _load_f64(a_flat[offset:end], a_dst, f32_buf)
+            for i, cf in enumerate(c_flats):
+                row = delta_buf[i, pos:pos + take]
+                _load_f64(cf[offset:end], row, f32_buf)
+                row.sub_(a_dst)
+            pos += take
+            offset = end
+            if pos == tile:
+                gram.addmm_(delta_buf, delta_buf.T)
+                pos = 0
+    if pos > 0:
+        d = delta_buf[:, :pos]
+        gram.addmm_(d, d.T)
+    return gram
 
 
 def mean_pairwise_cosine(deltas: Sequence[torch.Tensor]) -> float:
@@ -131,6 +269,30 @@ def mean_pairwise_cosine(deltas: Sequence[torch.Tensor]) -> float:
     n = len(deltas)
     if n < 2:
         raise ValueError(f"mean pairwise cosine needs >= 2 deltas, got {n}")
+    flats = [_flat_view(d) for d in deltas]
+    numel = flats[0].numel()
+    dev = flats[0].device
+    if all(f.numel() == numel and f.device == dev for f in flats):
+        if numel == 0:
+            raise ValueError("zero-magnitude delta: cosine is undefined")
+        tile = _CPU_TILE_ELEMS if dev.type == "cpu" else _GPU_TILE_ELEMS
+        if numel <= tile:
+            mat = torch.stack([f.to(torch.float64) for f in flats])
+            gram = mat @ mat.T
+        else:
+            gram = torch.zeros((n, n), dtype=torch.float64, device=dev)
+            buf = torch.empty((n, tile), dtype=torch.float64, device=dev)
+            has_fp16 = dev.type == "cpu" and any(f.dtype is torch.float16 for f in flats)
+            f32_buf = torch.empty(tile, dtype=torch.float32, device=dev) if has_fp16 else None
+            for s in range(0, numel, tile):
+                e = min(s + tile, numel)
+                take = e - s
+                sub = buf[:, :take]
+                for i, f in enumerate(flats):
+                    _load_f64(f[s:e], sub[i], f32_buf)
+                gram.addmm_(sub, sub.T)
+        if bool(torch.isfinite(gram.diagonal()).all()):
+            return _mean_cosine_from_gram(gram)
     acc, count = 0.0, 0
     for i in range(n):
         for j in range(i + 1, n):
@@ -261,15 +423,28 @@ def plan_allocations(
         raise ValueError(f"need >= 2 checkpoints to plan a soup, got {n}")
     enforced_density = enforce_density_floor(density)
     float_keys = _validate_schema(anchor, checkpoints)
-    for name in names:
-        _check_finite(checkpoints[name], float_keys, name)
-
-    all_deltas = {name: delta_vector(checkpoints[name], anchor, float_keys) for name in names}
 
     sizes = sorted({k for k in window_sizes if 1 < k <= n} | {min(2, n)})
     decays = [float(d) for d in ema_decays]
     for d in decays:
         ema_window_weights(2, d)  # validates range
+
+    # Checkpoints outside the widest window still get finiteness checks, but
+    # only the trailing `max_window` checkpoints enter any Gram submatrix.
+    max_window = sizes[-1]
+    for name in names[:-max_window]:
+        _check_finite(checkpoints[name], float_keys, name)
+
+    active_names = names[-max_window:]
+    gram = _delta_gram_matrix(anchor, checkpoints, active_names, float_keys)
+    fallback_deltas: dict[str, torch.Tensor] | None = None
+    if not bool(torch.isfinite(gram.diagonal()).all()):
+        for name in active_names:
+            _check_finite(checkpoints[name], float_keys, name)
+        fallback_deltas = {
+            name: delta_vector(checkpoints[name], anchor, float_keys)
+            for name in active_names
+        }
 
     plans: list[AllocationPlan] = []
     used_names: set[str] = set()
@@ -284,7 +459,11 @@ def plan_allocations(
 
     for k in sizes:
         window = tuple(names[-k:])
-        cos_theta = mean_pairwise_cosine([all_deltas[c] for c in window])
+        if fallback_deltas is not None:
+            cos_theta = mean_pairwise_cosine([fallback_deltas[c] for c in window])
+        else:
+            start = max_window - k
+            cos_theta = _mean_cosine_from_gram(gram[start:, start:])
         t_star = model_stock_t(k, cos_theta)
         tag = f"k{k}_t{int(round(t_star * 100))}"
         common = {
@@ -312,18 +491,372 @@ def plan_allocations(
 # Materialization
 # ---------------------------------------------------------------------------
 
-def materialize(
+def _select_kth_narrow(arr: np.ndarray, k: int) -> float:
+    """Iterative MSB 16-bit radix narrowing on finite non-negative float64."""
+    while arr.size > 4096:
+        u = arr.view(np.uint64)
+        umin = int(u.min())
+        umax = int(u.max())
+        if umin == umax:
+            return float(arr[0])
+        shift = max(0, (umin ^ umax).bit_length() - 16)
+        keys = (u >> np.uint64(shift)) & np.uint64(0xFFFF)
+        hist = np.bincount(keys.astype(np.int64), minlength=65536)
+        cs = np.cumsum(hist)
+        b = int(np.searchsorted(cs, k, side="right"))
+        k -= int(cs[b - 1]) if b > 0 else 0
+        sub = arr[keys == b]
+        if sub.size == arr.size:
+            break
+        arr = sub
+    return float(arr[0]) if arr.size <= 1 else float(np.partition(arr, k)[k])
+
+
+def _select_kth_f64(arr: np.ndarray, k: int) -> float:
+    """Exact k-th smallest (0-indexed) finite non-negative float64.
+
+    Top-16-bit IEEE-754 bucket select (sign=0, 11-bit exponent, top 4 mantissa
+    bits -> 0..32767) followed by MSB radix narrowing and ``np.partition``.
+    O(N) worst-case even under heavy quantized BF16/FP16 ties.
+    """
+    n = arr.size
+    if n <= 1:
+        return float(arr[0])
+    if n <= 4096:
+        return float(np.partition(arr, k)[k])
+    keys = arr.view(np.uint16)[_F64_TOP16_OFFSET::4]
+    hist = np.bincount(keys, minlength=32768)
+    cs = np.cumsum(hist)
+    b = int(np.searchsorted(cs, k, side="right"))
+    rem = k - (int(cs[b - 1]) if b > 0 else 0)
+    sub = arr[keys == b]
+    if sub.size <= 1:
+        return float(sub[0])
+    su = sub.view(np.uint64)
+    if int(su.min()) == int(su.max()):
+        return float(sub[0])
+    return _select_kth_narrow(sub, rem)
+
+
+class _MaterializeScratch:
+    """Reusable FP64/FP32 scratch buffers shared across tensors in one materialize call."""
+
+    def __init__(self) -> None:
+        self.select_a: torch.Tensor | None = None
+        self.select_d: torch.Tensor | None = None
+        self.select_f32: torch.Tensor | None = None
+        self.tile_base: torch.Tensor | None = None
+        self.tile_acc: torch.Tensor | None = None
+        self.tile_tmp: torch.Tensor | None = None
+        self.tile_den: torch.Tensor | None = None
+        self.tile_prod: torch.Tensor | None = None
+        self.tile_D: torch.Tensor | None = None
+        self.tile_f32: torch.Tensor | None = None
+
+    def ensure_select_cpu(self, numel: int, need_f32: bool) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        if self.select_a is None or self.select_a.numel() < numel:
+            self.select_a = torch.empty(numel, dtype=torch.float64)
+            self.select_d = torch.empty(numel, dtype=torch.float64)
+        if need_f32 and (self.select_f32 is None or self.select_f32.numel() < numel):
+            self.select_f32 = torch.empty(numel, dtype=torch.float32)
+        return self.select_a[:numel], self.select_d[:numel], (self.select_f32[:numel] if need_f32 else None)
+
+    def ensure_linear(
+        self, tile: int, dev: torch.device, need_f32: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        if self.tile_base is None or self.tile_base.device != dev or self.tile_base.numel() < tile:
+            self.tile_base = torch.empty(tile, dtype=torch.float64, device=dev)
+            self.tile_acc = torch.empty(tile, dtype=torch.float64, device=dev)
+            self.tile_tmp = torch.empty(tile, dtype=torch.float64, device=dev)
+        if need_f32 and (self.tile_f32 is None or self.tile_f32.device != dev or self.tile_f32.numel() < tile):
+            self.tile_f32 = torch.empty(tile, dtype=torch.float32, device=dev)
+        return (
+            self.tile_base[:tile],
+            self.tile_acc[:tile],
+            self.tile_tmp[:tile],
+            self.tile_f32[:tile] if need_f32 else None,
+        )
+
+    def ensure_ties(
+        self, w_count: int, tile: int, dev: torch.device, need_f32: bool,
+    ) -> tuple[
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None
+    ]:
+        if (
+            self.tile_base is None or self.tile_base.device != dev or self.tile_base.numel() < tile
+            or self.tile_den is None or self.tile_den.device != dev or self.tile_den.numel() < tile
+            or self.tile_prod is None or self.tile_prod.device != dev or self.tile_prod.numel() < tile
+        ):
+            self.tile_base = torch.empty(tile, dtype=torch.float64, device=dev)
+            self.tile_acc = torch.empty(tile, dtype=torch.float64, device=dev)
+            self.tile_tmp = torch.empty(tile, dtype=torch.float64, device=dev)
+            self.tile_den = torch.empty(tile, dtype=torch.float64, device=dev)
+            self.tile_prod = torch.empty(tile, dtype=torch.float64, device=dev)
+        if (
+            self.tile_D is None or self.tile_D.device != dev
+            or self.tile_D.shape[0] < w_count or self.tile_D.shape[1] < tile
+        ):
+            self.tile_D = torch.empty((w_count, tile), dtype=torch.float64, device=dev)
+        if need_f32 and (self.tile_f32 is None or self.tile_f32.device != dev or self.tile_f32.numel() < tile):
+            self.tile_f32 = torch.empty(tile, dtype=torch.float32, device=dev)
+        return (
+            self.tile_base[:tile],
+            self.tile_D[:w_count, :tile],
+            self.tile_acc[:tile],
+            self.tile_tmp[:tile],
+            self.tile_den[:tile],
+            self.tile_prod[:tile],
+            self.tile_f32[:tile] if need_f32 else None,
+        )
+
+
+def _ties_thresholds_for_tensor(
+    a_flat: torch.Tensor,
+    ckpt_flats: Sequence[torch.Tensor],
+    density: float,
+    scratch: _MaterializeScratch,
+    thresh_cache: dict[tuple[int, int, int, int, float], float] | None = None,
+    orig_anchor: torch.Tensor | None = None,
+    orig_ckpts: Sequence[torch.Tensor] | None = None,
+) -> list[float]:
+    """Exact per-checkpoint TIES magnitude thresholds for one tensor.
+
+    On CPU, tensors up to ``_CPU_SELECT_MAX_ELEMS`` use a single reusable FP64
+    buffer + top-16-bit IEEE-754 bucket selection (anchor cast once across all
+    checkpoints); larger tensors stream a 2-pass top-16-bit histogram so peak
+    working memory stays bounded. Non-CPU tensors stay on-device.
+    """
+    numel = a_flat.numel()
+    w = len(ckpt_flats)
+    k_keep = max(1, int(math.ceil(numel * density)))
+    if numel == 0 or density >= 1.0 or k_keep >= numel:
+        return [0.0] * w
+    nth = numel - k_keep
+
+    out: list[float | None] = [None] * w
+    cache_keys: list[tuple[int, int, int, int, float] | None] = [None] * w
+    need: list[int] = []
+    if (thresh_cache is not None and orig_anchor is not None and orig_ckpts is not None
+            and not orig_anchor.is_inference()
+            and not any(c.is_inference() for c in orig_ckpts)):
+        a_id, a_ver = id(orig_anchor), orig_anchor._version
+        for i, c_orig in enumerate(orig_ckpts):
+            ck = (a_id, a_ver, id(c_orig), c_orig._version, density)
+            cache_keys[i] = ck
+            hit = thresh_cache.get(ck)
+            if hit is not None:
+                out[i] = hit
+            else:
+                need.append(i)
+    else:
+        need = list(range(w))
+
+    if not need:
+        return [float(x) for x in out]
+
+    dev = a_flat.device
+    if dev.type != "cpu":
+        base = a_flat.to(torch.float64)
+        buf = torch.empty(numel, dtype=torch.float64, device=dev)
+        for i in need:
+            buf.copy_(ckpt_flats[i]).sub_(base).abs_()
+            th = float(torch.kthvalue(buf, nth + 1).values.item())
+            out[i] = th
+            if thresh_cache is not None and cache_keys[i] is not None:
+                thresh_cache[cache_keys[i]] = th
+        return [float(x) for x in out]
+
+    need_f32 = a_flat.dtype is torch.float16
+    if numel <= _CPU_SELECT_MAX_ELEMS:
+        buf_a, buf_d, f32_buf = scratch.ensure_select_cpu(numel, need_f32)
+        _load_f64(a_flat, buf_a, f32_buf)
+        buf_np = buf_d.numpy()
+        for i in need:
+            _load_f64(ckpt_flats[i], buf_d, f32_buf)
+            buf_d.sub_(buf_a).abs_()
+            th = _select_kth_f64(buf_np, nth)
+            out[i] = th
+            if thresh_cache is not None and cache_keys[i] is not None:
+                thresh_cache[cache_keys[i]] = th
+        return [float(x) for x in out]
+
+    # Huge tensors (> _CPU_SELECT_MAX_ELEMS): bounded-memory streaming 2-pass top-16-bit select
+    tile = _CPU_HIST_TILE_ELEMS
+    buf_a, buf_c, f32_buf = scratch.ensure_select_cpu(tile, need_f32)
+    c_np = buf_c.numpy()
+    hists = [np.zeros(32768, dtype=np.int64) for _ in need]
+    zeros = [0] * len(need)
+    for s in range(0, numel, tile):
+        length = min(tile, numel - s)
+        ba, bc = buf_a[:length], buf_c[:length]
+        _load_f64(a_flat[s:s + length], ba, f32_buf)
+        cn = c_np[:length]
+        for j, i in enumerate(need):
+            _load_f64(ckpt_flats[i][s:s + length], bc, f32_buf)
+            bc.sub_(ba).abs_()
+            zeros[j] += length - int(np.count_nonzero(cn.view(np.uint64)))
+            hists[j] += np.bincount(cn.view(np.uint16)[_F64_TOP16_OFFSET::4], minlength=32768)
+
+    pending: list[tuple[int, int, int, np.ndarray]] = []
+    pos_list: list[int] = []
+    for j, i in enumerate(need):
+        if zeros[j] > nth:
+            out[i] = 0.0
+            if thresh_cache is not None and cache_keys[i] is not None:
+                thresh_cache[cache_keys[i]] = 0.0
+            continue
+        cs = np.cumsum(hists[j])
+        bucket = int(np.searchsorted(cs, nth, side="right"))
+        rem = nth - (int(cs[bucket - 1]) if bucket > 0 else 0)
+        bcount = int(hists[j][bucket])
+        pending.append((i, bucket, rem, np.empty(bcount, dtype=np.float64)))
+        pos_list.append(0)
+
+    if pending:
+        for s in range(0, numel, tile):
+            length = min(tile, numel - s)
+            ba, bc = buf_a[:length], buf_c[:length]
+            _load_f64(a_flat[s:s + length], ba, f32_buf)
+            cn = c_np[:length]
+            for p_idx, (i, bucket, _rem, cand) in enumerate(pending):
+                _load_f64(ckpt_flats[i][s:s + length], bc, f32_buf)
+                bc.sub_(ba).abs_()
+                m = cn.view(np.uint16)[_F64_TOP16_OFFSET::4] == bucket
+                if m.any():
+                    sub = cn[m]
+                    k = sub.size
+                    p0 = pos_list[p_idx]
+                    cand[p0:p0 + k] = sub
+                    pos_list[p_idx] = p0 + k
+        for i, _bucket, rem, cand in pending:
+            th = _select_kth_narrow(cand, rem)
+            out[i] = th
+            if thresh_cache is not None and cache_keys[i] is not None:
+                thresh_cache[cache_keys[i]] = th
+
+    return [float(x) for x in out]
+
+
+def _materialize_linear_tensor(
+    a: torch.Tensor,
+    ckpts: Sequence[torch.Tensor],
+    weights: Sequence[float],
+    t_star: float,
+    scratch: _MaterializeScratch,
+) -> torch.Tensor:
+    """L2-tiled linear soup: ``(anchor + t_star * sum_i w_i * (ckpt_i - anchor)).to(a.dtype)``."""
+    out = torch.empty(a.shape, dtype=a.dtype, device=a.device)
+    numel = a.numel()
+    if numel == 0:
+        return out
+    a_flat = _flat_view(a)
+    c_flats = [_flat_view(c) for c in ckpts]
+    out_flat = out.view(-1)
+    dev = a.device
+    tile = min(numel, _CPU_TILE_ELEMS if dev.type == "cpu" else _GPU_TILE_ELEMS)
+    need_f32 = dev.type == "cpu" and a.dtype is torch.float16
+    base_t, acc_t, tmp_t, f32_buf = scratch.ensure_linear(tile, dev, need_f32)
+    for s in range(0, numel, tile):
+        length = min(tile, numel - s)
+        bt, at, tt = base_t[:length], acc_t[:length], tmp_t[:length]
+        _load_f64(a_flat[s:s + length], bt, f32_buf)
+        at.zero_()
+        for cf, w in zip(c_flats, weights):
+            _load_f64(cf[s:s + length], tt, f32_buf)
+            tt.sub_(bt).mul_(w)
+            at.add_(tt)
+        at.mul_(t_star)
+        bt.add_(at)
+        out_flat[s:s + length].copy_(bt)
+    return out
+
+
+def _materialize_ties_tensor(
+    a: torch.Tensor,
+    ckpts: Sequence[torch.Tensor],
+    weights: Sequence[float],
+    t_star: float,
+    density: float,
+    scratch: _MaterializeScratch,
+    thresh_cache: dict[tuple[int, int, int, int, float], float] | None = None,
+) -> torch.Tensor:
+    """L2-tiled TIES trim-elect-merge + anchor pullback with reusable scratch.
+
+    Uses exact IEEE-754 ``hardshrink(d, nextafter(th, 0.0))`` for magnitude
+    trimming (``|d| <= nextafter(th, 0.0) <=> |d| < th``) and the signed
+    positive-part identity ``max(d * s, 0)`` so disjoint-merge numerator and
+    denominator accumulate directly in FP64 without boolean mask tensors.
+    Explicit ``mul`` + ``add_`` avoids FMA rounding asymmetry on exact
+    sign-election ties (e.g. ``w * x + w * (-x) == 0``).
+    """
+    out = torch.empty(a.shape, dtype=a.dtype, device=a.device)
+    numel = a.numel()
+    if numel == 0:
+        return out
+    a_flat = _flat_view(a)
+    c_flats = [_flat_view(c) for c in ckpts]
+    out_flat = out.view(-1)
+    thresholds = _ties_thresholds_for_tensor(
+        a_flat, c_flats, density, scratch,
+        thresh_cache=thresh_cache, orig_anchor=a, orig_ckpts=ckpts,
+    )
+    lambds = [math.nextafter(th, 0.0) if th > 0.0 else -1.0 for th in thresholds]
+
+    dev = a.device
+    w_count = len(ckpts)
+    tile = min(numel, _CPU_TIES_TILE_ELEMS if dev.type == "cpu" else _GPU_TILE_ELEMS)
+    need_f32 = dev.type == "cpu" and a.dtype is torch.float16
+    base_t, d_buf, mass_t, num_t, den_t, prod_t, f32_buf = scratch.ensure_ties(w_count, tile, dev, need_f32)
+    hardshrink_out = torch.ops.aten.hardshrink.out
+
+    for s in range(0, numel, tile):
+        length = min(tile, numel - s)
+        bt = base_t[:length]
+        d_sub = d_buf[:, :length]
+        mt = mass_t[:length]
+        nt = num_t[:length]
+        dt = den_t[:length]
+        pt = prod_t[:length]
+        _load_f64(a_flat[s:s + length], bt, f32_buf)
+        mt.zero_()
+        for i, (cf, w, lb) in enumerate(zip(c_flats, weights, lambds)):
+            row = d_sub[i]
+            _load_f64(cf[s:s + length], row, f32_buf)
+            row.sub_(bt)
+            if lb >= 0.0:
+                hardshrink_out(row, lb, out=row)
+            torch.mul(row, w, out=pt)
+            mt.add_(pt)
+        mt.sign_()
+        # Vectorized sign agreement across all checkpoints: for finite d and
+        # elected_sign s in {-1, 0, +1}, max(d * s, 0) equals |d| iff d and s
+        # are nonzero with the same sign, and 0 otherwise.
+        d_sub.mul_(mt).clamp_(min=0.0)
+        nt.zero_()
+        for i, w in enumerate(weights):
+            torch.mul(d_sub[i], w, out=pt)
+            nt.add_(pt)
+        d_sub.sign_()
+        dt.zero_()
+        for i, w in enumerate(weights):
+            d_sub[i].mul_(w)
+            dt.add_(d_sub[i])
+        dt.masked_fill_(dt <= 0.0, 1.0)
+        nt.div_(dt).mul_(mt).mul_(t_star)
+        bt.add_(nt)
+        out_flat[s:s + length].copy_(bt)
+    return out
+
+
+def _materialize_impl(
     plan: AllocationPlan,
     anchor: StateDict,
     checkpoints: Mapping[str, StateDict],
+    *,
+    verified_finite: set[tuple[int, int]] | None = None,
+    thresh_cache: dict[tuple[int, int, int, int, float], float] | None = None,
+    scratch: _MaterializeScratch | None = None,
 ) -> dict[str, torch.Tensor]:
-    """Build the planned soup as a new state dict; inputs are never aliased.
-
-    ``linear``: ``anchor + t* * sum_i w_i (sd_i - anchor)`` accumulated in
-    float64 and cast back once. ``ties``: the same anchor pull-back applied to
-    the TIES merged delta (trim-elect-merge at the plan's floored density),
-    matching ``adapter_soup_lab.merge_ties(base_sd=anchor, scale=t*)``.
-    """
     missing = [c for c in plan.window if c not in checkpoints]
     if missing:
         raise ValueError(f"plan {plan.name!r} references unknown checkpoints: {missing}")
@@ -341,39 +874,66 @@ def materialize(
 
     sds = {c: checkpoints[c] for c in plan.window}
     float_keys = _validate_schema(anchor, sds)
-    _check_finite(anchor, float_keys, "anchor")
+    _check_finite(anchor, float_keys, "anchor", verified=verified_finite)
     for name in plan.window:
-        _check_finite(checkpoints[name], float_keys, name)
+        _check_finite(checkpoints[name], float_keys, name, verified=verified_finite)
         for k in anchor:
             a, b = anchor[k], checkpoints[name][k]
             if not a.is_floating_point() and not torch.equal(a, b):
                 raise ValueError(f"{name!r}/{k}: non-float tensor differs from anchor")
 
+    work = scratch if scratch is not None else _MaterializeScratch()
     out: dict[str, torch.Tensor] = {}
     for k, a in anchor.items():
         if not a.is_floating_point():
             out[k] = a.clone()
             continue
-        base = a.to(torch.float64)
-        deltas = [checkpoints[c][k].to(torch.float64) - base for c in plan.window]
+        ckpts_k = [checkpoints[c][k] for c in plan.window]
         if plan.merge == "ties":
-            merged_delta = _ties_merge_deltas(deltas, plan.weights, plan.density)
+            out[k] = _materialize_ties_tensor(
+                a, ckpts_k, plan.weights, plan.t_star, plan.density, work,
+                thresh_cache=thresh_cache,
+            )
         else:
-            merged_delta = torch.zeros_like(base)
-            for d, w in zip(deltas, plan.weights):
-                merged_delta = merged_delta + d * w
-        out[k] = (base + plan.t_star * merged_delta).to(dtype=a.dtype)
+            out[k] = _materialize_linear_tensor(a, ckpts_k, plan.weights, plan.t_star, work)
     return out
+
+
+def materialize(
+    plan: AllocationPlan,
+    anchor: StateDict,
+    checkpoints: Mapping[str, StateDict],
+) -> dict[str, torch.Tensor]:
+    """Build the planned soup as a new state dict; inputs are never aliased.
+
+    ``linear``: ``anchor + t* * sum_i w_i (sd_i - anchor)`` accumulated in
+    float64 and cast back once. ``ties``: the same anchor pull-back applied to
+    the TIES merged delta (trim-elect-merge at the plan's floored density),
+    matching ``adapter_soup_lab.merge_ties(base_sd=anchor, scale=t*)``.
+    """
+    return _materialize_impl(plan, anchor, checkpoints)
 
 
 def _trim_top_density(delta: torch.Tensor, density: float) -> torch.Tensor:
     """Keep the top-``density`` fraction of entries by |delta|; zero the rest."""
     flat_abs = delta.abs().reshape(-1)
-    k = max(1, int(math.ceil(flat_abs.numel() * density)))
-    if k >= flat_abs.numel():
+    numel = flat_abs.numel()
+    k = max(1, int(math.ceil(numel * density)))
+    if k >= numel:
         return delta.clone()
-    thresh = torch.kthvalue(flat_abs, flat_abs.numel() - k + 1).values
-    return torch.where(delta.abs() >= thresh, delta, torch.zeros_like(delta))
+    nth = numel - k
+    if flat_abs.device.type == "cpu":
+        arr = flat_abs.numpy() if flat_abs.dtype is torch.float64 else flat_abs.to(torch.float64).numpy()
+        thresh = _select_kth_f64(arr, nth)
+    else:
+        thresh = float(torch.kthvalue(flat_abs, nth + 1).values.item())
+    if thresh <= 0.0:
+        return delta.clone()
+    if delta.dtype is torch.float64:
+        return torch.nn.functional.hardshrink(delta, math.nextafter(thresh, 0.0))
+    out = delta.clone()
+    out.reshape(-1).masked_fill_(flat_abs < thresh, 0.0)
+    return out
 
 
 def _ties_merge_deltas(
@@ -386,22 +946,29 @@ def _ties_merge_deltas(
     Same semantics as ``adapter_soup_lab.merge_ties`` restricted to delta
     space: per-checkpoint magnitude trim at ``density``, weighted-mass sign
     election, then a weighted mean over strictly sign-agreeing kept entries.
+    An exact weighted-mass tie elects no sign and the coordinate stays at
+    zero, matching ``merge_ties(base_sd=anchor)`` where the anchor's own task
+    vector is identically zero and its tie-break therefore cannot inherit
+    either side.
     """
     trimmed = [_trim_top_density(d, density) for d in deltas]
     mass = torch.zeros_like(deltas[0])
+    prod = torch.empty_like(mass)
     for tr, w in zip(trimmed, weights):
-        mass = mass + tr * w
-    elected_sign = torch.where(mass != 0, torch.sign(mass), torch.sign(trimmed[0]))
+        torch.mul(tr, w, out=prod)
+        mass.add_(prod)
+    elected_sign = mass.sign_()
 
     num = torch.zeros_like(mass)
     den = torch.zeros_like(mass)
-    active = torch.zeros_like(mass, dtype=torch.bool)
     for tr, w in zip(trimmed, weights):
-        same = (tr != 0) & (torch.sign(tr) == elected_sign) & (elected_sign != 0)
-        num = num + torch.where(same, tr * w, torch.zeros_like(mass))
-        den = den + torch.where(same, torch.full_like(mass, w), torch.zeros_like(mass))
-        active = active | same
-    return torch.where(active, num / den.clamp(min=1e-12), torch.zeros_like(mass))
+        tr.mul_(elected_sign).clamp_(min=0.0)
+        torch.mul(tr, w, out=prod)
+        num.add_(prod)
+        tr.sign_().mul_(w)
+        den.add_(tr)
+    den.masked_fill_(den <= 0.0, 1.0)
+    return num.div_(den).mul_(elected_sign)
 
 
 # ---------------------------------------------------------------------------
@@ -495,10 +1062,18 @@ def select_on_holdout(
     best_idx: int | None = None
     best_val: float = 0.0
     p_name, p_dir = primary
+    verified_finite: set[tuple[int, int]] = set()
+    thresh_cache: dict[tuple[int, int, int, int, float], float] = {}
+    scratch = _MaterializeScratch()
     for idx, plan in enumerate(plans):
         row: dict[str, Any] = {"index": idx, "plan": plan.as_dict()}
         try:
-            sd = materialize(plan, anchor, checkpoints)
+            sd = _materialize_impl(
+                plan, anchor, checkpoints,
+                verified_finite=verified_finite,
+                thresh_cache=thresh_cache,
+                scratch=scratch,
+            )
             row["metrics"] = dict(eval_fn(sd))
             row["gate"] = holdout_gate(
                 row["metrics"], references,
@@ -554,7 +1129,16 @@ def _load_sd(path: Path) -> dict[str, torch.Tensor]:
 def _save_sd(sd: StateDict, out_dir: Path) -> None:
     from safetensors.torch import save_file
     out_dir.mkdir(parents=True, exist_ok=True)
-    save_file(dict(sd), str(out_dir / "model.safetensors"), metadata={"format": "pt"})
+    # Write through a sibling temp file so a crash mid-save can never leave a
+    # truncated model.safetensors at the final path.
+    final = out_dir / "model.safetensors"
+    tmp = out_dir / f".model.safetensors.tmp-{os.getpid()}"
+    try:
+        save_file(dict(sd), str(tmp), metadata={"format": "pt"})
+        os.replace(tmp, final)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _run_eval_cmd(template: str, ctx: Mapping[str, str], timeout: float) -> dict[str, Any]:

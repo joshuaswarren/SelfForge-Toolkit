@@ -25,6 +25,15 @@ def test_mcnemar_exact_values_match_sixcat_gate():
     assert wc.mcnemar_exact_two_sided(3, 3) == 1.0
 
 
+def test_mcnemar_discordant_count_past_float_range():
+    # b+c >= 1024 used to raise OverflowError on 2.0**n; a large paired suite
+    # must still yield a p-value.
+    assert wc.mcnemar_exact_two_sided(600, 600) == 1.0
+    assert wc.mcnemar_exact_two_sided(1200, 10) < 0.05
+    p = wc.mcnemar_exact_two_sided(700, 500)
+    assert 0.0 < p < 1.0
+
+
 def test_adjusted_alpha_holm_sidak_bonferroni_limits():
     # N=1: every method is the raw alpha
     assert wc.holm_alpha(0.05, 1) == pytest.approx(0.05)
@@ -106,10 +115,11 @@ def canned(monkeypatch):
     """chat returns an answer derived from the prompt id; judge PASSes when the
     id is in the allowlist — the whole pipeline runs without a socket."""
 
-    def fake_chat(
-        endpoint, model, prompt, system="", max_tokens=512, key="", no_think=False
+    def fake_chat_with_usage(
+        endpoint, model, prompt, system="", max_tokens=512, key="", no_think=False,
+        seed=0,
     ):
-        return prompt  # echo
+        return prompt, eh.ta.TokenSample(1, 1, 0, 2, estimated=False), 0.001
 
     def make_judge(pass_ids):
         def fake_judge(jep, jm, prompt, expect, answer, key=""):
@@ -117,7 +127,7 @@ def canned(monkeypatch):
 
         return fake_judge
 
-    monkeypatch.setattr(eh, "chat", fake_chat)
+    monkeypatch.setattr(eh, "chat_with_usage", fake_chat_with_usage)
     return make_judge
 
 

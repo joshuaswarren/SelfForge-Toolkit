@@ -290,7 +290,10 @@ def test_the_smallest_eps_keeps_the_identity_on_a_zero_embedding():
 
 
 def test_load_keeps_the_saved_eps_and_paths(tmp_path):
-    out = _saved(tmp_path, eps=1e-3, embedding="embed_tokens")
+    # Saved with this eps, not edited into the config afterwards: load() refuses two files that disagree on it.
+    esc = es.attach(LoopedLM(), eps=1e-3, embedding="embed_tokens")
+    out = esc.save(tmp_path / "esc")
+    esc.remove()
     loaded = es.load(LoopedLM(), out)
     assert loaded.eps == 1e-3 and loaded.embedding_path == "embed_tokens" and loaded.layers_path == "layers"
 

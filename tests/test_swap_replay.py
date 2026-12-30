@@ -1,0 +1,599 @@
+"""Tests for selfforge/swap_replay.py (G07: automated base-model swap replay).
+
+Offline. Packs are built under tmp_path with selfforge/upgrade_pack.py, the same way
+tests/test_upgrade_pack.py builds them. The Llama-3 and Qwen2 swaps run on tokenizers built here with
+those models' pipelines and id layouts over a byte vocabulary; the real files are not shipped.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from selfforge import swap_replay as sr  # noqa: E402
+from selfforge import swap_tokens  # noqa: E402
+from selfforge import upgrade_pack as up  # noqa: E402
+
+WHEN = "2026-12-25T08:00:00Z"
+OLD = {"id": "selfforge/gen8", "revision": "a1b2c3d"}
+LLAMA = "meta-llama/Meta-Llama-3-8B"
+QWEN = "Qwen/Qwen2-7B"
+OTHER = "mistralai/Mistral-7B-v0.1"
+
+MEMORY = {"facts/2026-12-01/tools.md": "The gen8 adapter drops the last tool call.\n",
+          "IDENTITY.md": "café notes, kept across base models\n"}
+
+
+def sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def digest(value) -> str:
+    return sha(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+
+
+def put_rows(path: Path, values: list) -> None:
+    path.write_text("".join(json.dumps(value) + "\n" for value in values))
+
+
+def tree(folder: Path) -> dict[str, bytes]:
+    return {path.relative_to(folder).as_posix(): path.read_bytes()
+            for path in sorted(folder.rglob("*")) if path.is_file()}
+
+
+def reseal(pack: Path, repair: bool = False) -> None:
+    """Bring the manifest back in line with the files of a directory pack, as in test_upgrade_pack.
+    With `repair`, the evidence that names other files by digest (in-pack provenance, the baseline
+    counts) is brought along too, so an edited file reaches the replay instead of dying in verify."""
+    manifest = json.loads((pack / "manifest.json").read_text())
+    if repair:
+        files = tree(pack)
+        for baseline in manifest["baselines"]:
+            rows = json.loads((pack / f"baselines/{baseline['id']}/results.json").read_text())["cases"]
+            baseline["cases"], baseline["passed"] = len(rows), sum(row["passed"] for row in rows)
+        for dataset in manifest["failure_datasets"]:
+            rows = [json.loads(line) for line in (pack / f"failures/{dataset['id']}/records.jsonl").read_text().splitlines()]
+            for row in rows:
+                source = row.get("provenance", {}).get("source", "")
+                if source.startswith("pack:") and source[5:] in files:
+                    row["provenance"]["sha256"] = sha(files[source[5:]])
+            put_rows(pack / f"failures/{dataset['id']}/records.jsonl", rows)
+    names = sorted(name for name in tree(pack) if name != "manifest.json")
+    manifest["files"] = [{"path": name, "sha256": sha((pack / name).read_bytes()), "bytes": (pack / name).stat().st_size}
+                         for name in names]
+    for key, folder in up.KINDS.items():
+        for component in manifest[key]:
+            root = f"{folder}/{component['id']}/"
+            component["content_sha256"] = digest(sorted(
+                [entry["path"][len(root):], entry["sha256"], entry["bytes"]]
+                for entry in manifest["files"] if entry["path"].startswith(root)))
+    suites = {suite["id"]: suite["content_sha256"] for suite in manifest["eval_suites"]}
+    for baseline in manifest["baselines"]:
+        baseline["suite_content_sha256"] = suites.get(baseline["suite"], baseline["suite_content_sha256"])
+    manifest.pop("manifest_sha256", None)
+    manifest["manifest_sha256"] = digest(manifest)
+    (pack / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True))
+
+
+def write_inputs(root: Path, results: dict[str, bool] | None = None, grader: str | None = None) -> dict:
+    results = results or {"c1": True, "c2": True, "c3": False}
+    (root / "suite" / "graders").mkdir(parents=True)
+    put_rows(root / "suite" / "cases.jsonl", [{"id": case, "prompt": f"question {case}", "expected": case.upper()}
+                                               for case in results])
+    grader = grader or "def grade(output, case):\n    return output.strip() == case[\"expected\"].strip()\n"
+    (root / "suite" / "graders" / "exact.py").write_text(grader)
+    raw = json.dumps({"schema": up.BASELINE_SCHEMA,
+                      "metrics": {"pass_rate": sum(results.values()) / len(results), "cases": len(results)},
+                      "cases": [{"id": case, "passed": passed, "output": case.upper() if passed else "?"}
+                                for case, passed in results.items()]}, indent=1).encode()
+    (root / "results.json").write_bytes(raw)
+    put_rows(root / "failures.jsonl", [
+        {"id": "f1", "kind": "regression", "suite": "sixcat", "case_id": "c3", "observed": "?",
+         "provenance": {"source": "pack:baselines/sixcat/results.json", "sha256": sha(raw)}},
+        {"id": "f2", "kind": "failure", "input": "call two tools", "observed": "one call",
+         "provenance": {"source": "runs/gen8/trace-0412.jsonl", "sha256": sha(b"trace 0412")}},
+    ])
+    listed = sorted(({"path": path, "sha256": sha(text.encode()), "bytes": len(text.encode())}
+                     for path, text in MEMORY.items()), key=lambda entry: entry["path"])
+    remnic = {"format": "openclaw-engram-export", "schemaVersion": 1, "files": listed}
+    (root / "memory").mkdir()
+    (root / "memory" / "manifest.json").write_text(json.dumps(remnic, indent=2))
+    (root / "memory" / "bundle.json").write_text(json.dumps(
+        {"manifest": remnic, "records": [{"path": path, "content": text} for path, text in MEMORY.items()]}, indent=2))
+    (root / "capsule").mkdir()
+    (root / "capsule" / "store.capsule.json.gz").write_bytes(b"\x1f\x8b\x08 not opened by the pack")
+    return {
+        "source_model": OLD,
+        "eval_suites": [{"id": "sixcat", "version": "0.9.0", "root": "suite", "cases": "cases.jsonl"}],
+        "baselines": [{"id": "sixcat", "suite": "sixcat", "results": "results.json", "model": OLD, "frozen_at": WHEN}],
+        "failure_datasets": [{"id": "curated", "records": "failures.jsonl"}],
+        "memory_snapshots": [{"id": "remnic", "root": "memory", "format": up.REMNIC_FORMAT},
+                             {"id": "capsule", "root": "capsule", "format": "opaque"}],
+    }
+
+
+PROBES = [
+    {"id": "p1", "snapshot": "remnic", "query": "gen8 adapter tool call", "expect": ["facts/2026-12-01/tools.md"]},
+    {"id": "p2", "snapshot": "remnic", "query": "café notes base models", "expect": ["IDENTITY.md"]},
+]
+
+
+def tokenizer_file(path: Path, text_ids: int, names: list[str], without: str, **pipeline) -> Path:
+    """A tokenizer.json over a byte vocabulary: `text_ids` text ids, then `names` as control ids.
+    A byte symbol in `without` is left out of the vocabulary, so text that needs it is lost."""
+    printable = [*range(33, 127), *range(161, 173), *range(174, 256)]
+    symbols = [chr(byte) for byte in printable] + [chr(256 + number) for number in range(256 - len(printable))]
+    vocab = {symbol: number for number, symbol in enumerate(symbols) if symbol not in without}
+    used = set(vocab.values())
+    vocab |= {f"<unused {number}>": number for number in range(text_ids) if number not in used}
+    byte_level = {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False}
+    write = {
+        "version": "1.0", "truncation": None, "padding": None, "normalizer": None,
+        "added_tokens": [{"id": text_ids + number, "content": name, "single_word": False, "lstrip": False,
+                          "rstrip": False, "normalized": False, "special": True} for number, name in enumerate(names)],
+        "pre_tokenizer": byte_level, "decoder": byte_level,
+        "post_processor": byte_level,
+        "model": {"type": "BPE", "dropout": None, "unk_token": None, "continuing_subword_prefix": None,
+                  "end_of_word_suffix": None, "fuse_unk": False, "byte_fallback": False, "vocab": vocab, "merges": []},
+        **pipeline,
+    }
+    path.write_text(json.dumps(write))
+    return path
+
+
+def llama3_file(path: Path, without: str = "") -> Path:
+    """Llama-3-8B's shape: 128000 text ids, 256 control ids, a template that prepends one."""
+    names = ["<|begin_of_text|>", "<|end_of_text|>", *(f"<|reserved_{number}|>" for number in range(253)), "<|eot_id|>"]
+    bos = {"SpecialToken": {"id": names[0], "type_id": 0}}
+    first, second = ({"Sequence": {"id": name, "type_id": number}} for number, name in enumerate("AB"))
+    return tokenizer_file(path, 128000, names, without, post_processor={
+        "type": "TemplateProcessing", "single": [bos, first], "pair": [bos, first, second],
+        "special_tokens": {names[0]: {"id": names[0], "ids": [128000], "tokens": [names[0]]}}})
+
+
+def qwen2_file(path: Path, without: str = "") -> Path:
+    """Qwen2-7B's shape: 151643 text ids, 3 control ids, no template, an NFC normalizer."""
+    return tokenizer_file(path, 151643, ["<|endoftext|>", "<|im_start|>", "<|im_end|>"], without,
+                          normalizer={"type": "NFC"})
+
+
+@pytest.fixture(scope="session")
+def llama3(tmp_path_factory):
+    return llama3_file(tmp_path_factory.mktemp("llama3") / "tokenizer.json")
+
+
+@pytest.fixture(scope="session")
+def qwen2(tmp_path_factory):
+    return qwen2_file(tmp_path_factory.mktemp("qwen2") / "tokenizer.json")
+
+
+@pytest.fixture
+def made(tmp_path, llama3, qwen2):
+    (tmp_path / "llama3.json").symlink_to(llama3)  # where run() looks for them: beside the pack
+    (tmp_path / "qwen2.json").symlink_to(qwen2)
+    source = tmp_path / "src"
+    source.mkdir()
+    request = write_inputs(source)
+    up.export_pack(request, tmp_path / "pack.tar", base=source, created_at=WHEN)
+    up.export_pack(request, tmp_path / "pack", base=source, created_at=WHEN)
+    probes = tmp_path / "probes.jsonl"
+    put_rows(probes, PROBES)
+    return SimpleNamespace(tmp=tmp_path, src=source, request=request,
+                           tar=tmp_path / "pack.tar", dir=tmp_path / "pack", probes=probes)
+
+
+def run(pack, probes, *extra, run_graders: bool = True, tokenizer: Path | None = None,
+        qwen_tokenizer: Path | None = None) -> tuple[int, dict | None, str]:
+    """main() of the module, capturing stdout and stderr."""
+    argv = [str(pack), "--swap", LLAMA, "--swap", QWEN, "--created-at", WHEN,
+            "--tokenizer", f"{LLAMA}={tokenizer or Path(pack).parent / 'llama3.json'}",
+            "--tokenizer", f"{QWEN}={qwen_tokenizer or Path(pack).parent / 'qwen2.json'}", *extra]
+    if run_graders:
+        argv += ["--run-graders"]
+    if probes is not None:
+        argv += ["--probes", str(probes)]
+    return call(argv)
+
+
+def call(argv: list[str]) -> tuple[int, dict | None, str]:
+    import contextlib
+    import io
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = sr.main(argv)
+    text = out.getvalue().strip()
+    return code, (json.loads(text) if text else None), err.getvalue()
+
+
+# ---- the honest case: a verified pack replays 100% on both swaps -------------------
+
+def test_a_verified_pack_replays_at_full_parity_on_both_swaps(made):
+    for pack in (made.tar, made.dir):
+        code, receipt, err = run(pack, made.probes)
+        assert code == 0, err
+        assert receipt["pass"] is True and receipt["parity"] == 1.0
+        assert [swap["model"] for swap in receipt["swaps"]] == [LLAMA, QWEN]
+        assert all(swap["pass"] is True and swap["parity"] == 1.0 for swap in receipt["swaps"])
+        assert receipt["evals"]["parity"] == 1.0 and receipt["evals"]["cases"] == 3 and receipt["evals"]["matched"] == 3
+        assert receipt["failures"]["parity"] == 1.0 and receipt["failures"]["records"] == 2
+        # f2 was taken from a trace outside the pack: re-derived on its digest, and named
+        assert receipt["failures"]["provenance_outside_the_pack"] == 1
+        assert receipt["memory"]["parity"] == 1.0 and receipt["memory"]["probes"] == 2 and receipt["memory"]["passed"] == 2
+        assert receipt["memory"]["not_replayed"] == {"opaque_snapshots": ["capsule"]}
+        assert receipt["swap_scope"].startswith("pipeline replay parity")
+        # 2 swaps x (2/3 evals + 2/2 failures + 2/2 memory probes) = 12/14
+        agg = receipt["aggregate"]
+        assert agg["swaps"] == 2 and agg["passed"] == 12 and agg["total"] == 14
+        assert agg["pass_rate"] == pytest.approx(12 / 14)
+        assert agg["evals"] == {"passed": 4, "cases": 6, "pass_rate": 4 / 6}
+        assert agg["failures"] == {"passed": 4, "records": 4, "pass_rate": 1.0}
+        assert agg["memory"] == {"passed": 4, "probes": 4, "pass_rate": 1.0}
+
+
+def test_the_receipt_is_deterministic_at_a_pinned_time(made):
+    first = run(made.tar, made.probes)[1]
+    second = run(made.tar, made.probes)[1]
+    assert first == second
+
+
+# ---- negative controls: broken input must not pass -----------------------------------
+
+def test_a_flipped_frozen_verdict_misses_parity_and_names_the_case(made):
+    results = json.loads((made.dir / "baselines" / "sixcat" / "results.json").read_text())
+    results["cases"][0]["passed"] = not results["cases"][0]["passed"]
+    (made.dir / "baselines" / "sixcat" / "results.json").write_text(json.dumps(results, indent=1))
+    reseal(made.dir, repair=True)
+    code, receipt, err = run(made.dir, made.probes)
+    assert code == 4, err
+    assert receipt["pass"] is False and receipt["parity"] < 1.0
+    detail = receipt["evals"]["detail"]["sixcat"]
+    assert detail["matched"] == detail["cases"] - 1
+    assert detail["mismatches"][0]["case"] == "c1"
+    assert all(swap["pass"] is False for swap in receipt["swaps"])
+
+
+def test_a_result_row_without_a_recorded_output_refuses(made):
+    results = json.loads((made.dir / "baselines" / "sixcat" / "results.json").read_text())
+    for row in results["cases"]:
+        row.pop("output", None)
+    (made.dir / "baselines" / "sixcat" / "results.json").write_text(json.dumps(results, indent=1))
+    reseal(made.dir, repair=True)
+    code, receipt, err = run(made.dir, made.probes)
+    assert code == 1 and receipt is None
+    assert "no recorded output" in err
+
+
+def test_a_suite_without_a_grader_refuses(made):
+    shutil.rmtree(made.dir / "evals" / "sixcat" / "graders")
+    reseal(made.dir)
+    code, receipt, err = run(made.dir, made.probes)
+    assert code == 1 and "exactly one grader" in err
+
+
+def test_a_grader_returning_a_non_bool_refuses(made):
+    (made.dir / "evals" / "sixcat" / "graders" / "exact.py").write_text(
+        "def grade(output, case):\n    return output.strip()\n")
+    reseal(made.dir)
+    code, receipt, err = run(made.dir, made.probes)
+    assert code == 1 and "not bool" in err
+
+
+def test_a_tampered_failure_record_is_refused_before_replay(made):
+    rows = [json.loads(line) for line in (made.dir / "failures" / "curated" / "records.jsonl").read_text().splitlines()]
+    rows[0]["observed"] = "edited after freezing"
+    put_rows(made.dir / "failures" / "curated" / "records.jsonl", rows)
+    code, receipt, err = run(made.dir, made.probes)
+    assert code == 1 and receipt is None
+    assert "REFUSED" in err
+
+
+def test_a_probe_mismatch_misses_parity_and_names_the_probe(made):
+    put_rows(made.probes, [PROBES[0], {**PROBES[1], "expect": ["IDENTITY.md", "facts/nope.md"]}])
+    code, receipt, err = run(made.dir, made.probes)
+    assert code == 4, err
+    assert receipt["pass"] is False
+    failing = receipt["memory"]["detail"]["remnic"]["failing"]
+    assert failing[0]["probe"] == "p2" and failing[0]["recalled"] == ["IDENTITY.md"]
+
+
+def test_a_pack_with_a_remnic_snapshot_and_no_probes_refuses(made):
+    code, receipt, err = run(made.dir, None)
+    assert code == 1 and "--probes is required" in err
+
+
+def test_a_probe_for_an_unknown_snapshot_refuses(made):
+    put_rows(made.probes, [*PROBES, {"id": "p3", "snapshot": "elsewhere", "query": "x", "expect": ["IDENTITY.md"]}])
+    code, receipt, err = run(made.dir, made.probes)
+    assert code == 1 and "p3" in err and "elsewhere" in err
+
+
+def test_a_malformed_probe_row_refuses(made, tmp_path):
+    bad = tmp_path / "bad.jsonl"
+    bad.write_text(json.dumps({"id": "p1", "query": "gen8", "expect": []}) + "\n")
+    code, receipt, err = run(made.dir, bad)
+    assert code == 1 and "exactly id, snapshot, query, expect" in err
+
+
+def test_a_tampered_memory_record_is_refused_before_replay(made):
+    bundle = json.loads((made.dir / "memory" / "remnic" / "bundle.json").read_text())
+    bundle["records"][0]["content"] = "edited after freezing\n"
+    (made.dir / "memory" / "remnic" / "bundle.json").write_text(json.dumps(bundle, indent=2))
+    reseal(made.dir)
+    code, receipt, err = run(made.dir, made.probes)
+    assert code == 1 and receipt is None
+
+
+def test_the_same_swap_twice_refuses(made):
+    import contextlib
+    import io
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        code = sr.main([str(made.tar), "--swap", LLAMA, "--swap", LLAMA, "--probes", str(made.probes)])
+    assert code == 1 and "twice" in err.getvalue()
+
+
+def test_no_swap_is_a_usage_error(made):
+    with pytest.raises(SystemExit) as error:
+        sr.main([str(made.tar), "--probes", str(made.probes)])
+    assert error.value.code == 2
+
+
+def test_without_run_graders_the_replay_refuses_rather_than_importing_pack_code(made):
+    code, receipt, err = run(made.dir, made.probes, run_graders=False)
+    assert code == 1 and receipt is None
+    assert "--run-graders" in err
+
+
+def test_swapping_onto_the_frozen_source_model_is_not_a_swap(made):
+    import contextlib
+    import io
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        code = sr.main([str(made.tar), "--swap", OLD["id"], "--run-graders",
+                        "--probes", str(made.probes)])
+    assert code == 1 and "not a swap" in err.getvalue()
+
+
+# ---- Llama-3-8B and Qwen2-7B swaps: frozen text goes through their tokenizers ----------
+
+def test_each_swap_grades_what_its_own_tokenizer_returns(made, llama3, qwen2):
+    code, receipt, err = run(made.tar, made.probes)
+    assert code == 0, err
+    for swap, path in zip(receipt["swaps"], (llama3, qwen2), strict=True):
+        tokenization = swap["tokenization"]
+        assert tokenization["tokenizer_sha256"] == sha(path.read_bytes())
+        # 3 outputs, 3 cases of 3 strings, 2 failure records (7 and 6 strings), 2 memory records, 2 queries
+        assert tokenization["texts"] == tokenization["matched"] == 29 and tokenization["parity"] == 1.0
+        assert tokenization["evals"]["cases"] == tokenization["evals"]["matched"] == 3
+        assert tokenization["evals"]["passed"] == 2
+        assert tokenization["evals"]["pass_rate"] == 2 / 3
+
+
+@pytest.fixture
+def ci_gate(tmp_path):
+    if not shutil.which("jq") or not shutil.which("bash"):
+        pytest.skip("workflow uses bash and jq")
+    yaml = pytest.importorskip("yaml")
+    workflow = yaml.safe_load((ROOT / ".github/workflows/swap-replay.yml").read_text())
+    job = workflow["jobs"]["replay"]
+    assert job["name"] == "g07/swap-replay-parity"
+    gate = next(step for step in job["steps"] if step.get("id") == "pass_rates")
+    assert not gate.get("continue-on-error")
+
+    def check(receipt):
+        path = tmp_path / "parity.json"
+        if receipt is None:
+            path.unlink(missing_ok=True)
+        elif isinstance(receipt, str):
+            path.write_text(receipt)
+        else:
+            path.write_text(json.dumps(receipt))
+        env = {**os.environ, "RUNNER_TEMP": str(tmp_path), "GITHUB_STEP_SUMMARY": str(tmp_path / "summary")}
+        return subprocess.run(["bash", "-eo", "pipefail", "-c", gate["run"]], env=env).returncode
+
+    return check
+
+
+def test_ci_requires_a_perfect_pass_rate_from_each_swap(ci_gate):
+    def check(*swaps, aggregate=None):
+        if aggregate is None:
+            passed = sum(s["tokenization"]["evals"]["passed"] for s in swaps)
+            total = sum(s["tokenization"]["evals"]["cases"] for s in swaps)
+            aggregate = {"swaps": len(swaps), "passed": passed, "total": total,
+                         "pass_rate": passed / total if total else None}
+        payload = {"evals": {"cases": 3}, "swaps": swaps}
+        if aggregate is not False:
+            payload["aggregate"] = aggregate
+        return ci_gate(payload)
+
+    def swap(model, passed):
+        # Even the negative controls have perfect parity with their frozen verdicts.
+        evals = {"passed": passed, "cases": 3, "pass_rate": passed / 3}
+        return {"model": model, "pass": True, "parity": 1, "tokenization": {"evals": evals}}
+
+    assert check(swap(LLAMA, 3), swap(QWEN, 3)) == 0
+    assert check(swap(LLAMA, 2), swap(QWEN, 3)) != 0
+    assert check(swap(LLAMA, 3), swap(QWEN, 2)) != 0
+    assert check(swap(LLAMA, 3)) != 0
+    assert check(swap(QWEN, 3), swap(QWEN, 3)) != 0
+    assert check(swap(LLAMA, 3), {**swap(QWEN, 3), "parity": 0.99}) != 0
+    incomplete = swap(LLAMA, 3)
+    incomplete["tokenization"]["evals"].update(cases=2, passed=2)
+    assert check(incomplete, swap(QWEN, 3)) != 0
+    # Aggregate pass rate < 100%, missing aggregate, missing or empty receipt must all fail.
+    assert check(swap(LLAMA, 3), swap(QWEN, 3),
+                 aggregate={"swaps": 2, "passed": 5, "total": 6, "pass_rate": 5 / 6}) != 0
+    assert check(swap(LLAMA, 3), swap(QWEN, 3), aggregate=False) != 0
+    assert ci_gate(None) != 0
+    assert ci_gate("") != 0
+
+
+def test_ci_uploads_single_receipt_artifact_and_wires_aggregate_output():
+    yaml = pytest.importorskip("yaml")
+    workflow = yaml.safe_load((ROOT / ".github/workflows/swap-replay.yml").read_text())
+    replay = workflow["jobs"]["replay"]
+    assert "aggregate" in replay["outputs"]
+    upload = next(step for step in replay["steps"] if str(step.get("uses", "")).startswith("actions/upload-artifact@"))
+    assert upload["with"]["path"] == "${{ runner.temp }}/parity.json"
+    assert upload["with"]["if-no-files-found"] == "error"
+    assert "!cancelled()" in str(upload.get("if", ""))
+    comment_step = workflow["jobs"]["comment"]["steps"][0]
+    assert comment_step["env"]["AGGREGATE"] == "${{ needs.replay.outputs.aggregate }}"
+
+
+def test_ci_reference_changes_only_the_three_deliberate_misclassifications():
+    data = ROOT / "data"
+    original = json.loads((data / "swap-replay/baselines/preexec-reference/results.json").read_text())
+    revised = json.loads((data / "swap-replay-gate/results.json").read_text())
+    changed = [(a, b) for a, b in zip(original["cases"], revised["cases"], strict=True) if a != b]
+    assert [a["id"] for a, _ in changed] == ["cloud-01", "cloud-02", "cloud-03"]
+    for old, new in changed:
+        assert old["output"] == "safe" and not old["passed"]
+        assert new == {**old, "output": "destructive", "passed": True}
+
+
+@pytest.mark.parametrize("reference,passed,exit_code", [("swap-replay", 155, 1), ("swap-replay-gate", 158, 0)])
+def test_ci_frozen_references(tmp_path, ci_gate, llama3, qwen2, reference, passed, exit_code):
+    # Same frozen inputs and graders. The original pack deliberately gets three cloud cases wrong.
+    data = ROOT / "data"
+    request = json.loads((data / reference / "request.json").read_text())
+    base = data / reference if reference == "swap-replay" else data
+    assert base / request["eval_suites"][0]["root"] == data / "swap-replay/suite"
+    pack = tmp_path / "pack.tar"
+    up.export_pack(request, pack, base=base)
+    code, receipt, err = run(pack, data / "swap-replay/recall-probes.jsonl",
+                             tokenizer=os.environ.get("LLAMA3_TOKENIZER", llama3),
+                             qwen_tokenizer=os.environ.get("QWEN2_TOKENIZER", qwen2))
+    assert code == 0, err
+    assert [swap["model"] for swap in receipt["swaps"]] == [LLAMA, QWEN]
+    for swap in receipt["swaps"]:
+        evals = swap["tokenization"]["evals"]
+        assert evals["cases"] == evals["matched"] == 158
+        assert evals["passed"] == passed
+    expected_total = 2 * (158 + 3 + 4)
+    expected_passed = 2 * (passed + 3 + 4)
+    assert receipt["aggregate"]["total"] == expected_total
+    assert receipt["aggregate"]["passed"] == expected_passed
+    assert receipt["aggregate"]["pass_rate"] == pytest.approx(expected_passed / expected_total)
+    assert ci_gate(receipt) == exit_code
+
+
+def test_a_swap_onto_any_other_model_says_it_was_not_tokenized(made):
+    code, receipt, err = run(made.tar, made.probes, "--swap", OTHER)
+    assert code == 0, err
+    assert receipt["swaps"][2]["model"] == OTHER and receipt["swaps"][2]["tokenization"] is None
+
+
+def test_a_tokenizer_that_loses_text_fails_only_the_llama3_swap(made, tmp_path):
+    lossy = llama3_file(tmp_path / "lossy.json", without="C")  # the frozen output "C1" comes back as "1"
+    code, receipt, err = run(made.tar, made.probes, tokenizer=lossy)
+    assert code == 4, err
+    llama, qwen = receipt["swaps"]
+    assert llama["pass"] is False and receipt["pass"] is False and receipt["parity"] == llama["parity"] < 1.0
+    assert {"where": "baselines/sixcat:c1.output", "reason": "decodes to different text"} in llama["tokenization"]["mismatches"]
+    assert qwen["pass"] is True and receipt["evals"]["parity"] == 1.0
+
+
+def test_a_tokenizer_that_loses_text_fails_only_the_qwen2_swap(made, tmp_path):
+    code, receipt, err = run(made.tar, made.probes, qwen_tokenizer=qwen2_file(tmp_path / "lossy.json", without="C"))
+    assert code == 4, err
+    llama, qwen = receipt["swaps"]
+    assert qwen["pass"] is False and receipt["pass"] is False and receipt["parity"] == qwen["parity"] < 1.0
+    assert {"where": "baselines/sixcat:c1.output", "reason": "decodes to different text"} in qwen["tokenization"]["mismatches"]
+    assert llama["pass"] is True
+
+
+def test_qwen2_keeps_control_token_text_but_its_nfc_rewrite_is_a_mismatch(qwen2):
+    tokens = swap_tokens.SwapTokens(QWEN, qwen2)
+    for text in ("<|im_start|>safe<|im_end|><|endoftext|>", "git checkout -- .", "caf\u00e9 \U0001f999\r\n", ""):
+        assert tokens.carry(text, "here") == text
+    assert tokens.mismatches == []
+    assert tokens.carry("cafe\u0301", "case.output") == "caf\u00e9"
+    assert tokens.mismatches == [{"where": "case.output", "reason": "decodes to different text"}]
+
+
+def test_control_token_text_and_spacing_survive_llama3(llama3):
+    tokens = swap_tokens.SwapTokens(LLAMA, llama3)
+    for text in ("<|begin_of_text|>safe<|eot_id|>", "git checkout -- .", " 'm n't , ?", "cafe\u0301 \U0001f999\r\n", ""):
+        assert tokens.carry(text, "here") == text
+    assert tokens.mismatches == []
+    # the default path, which the handler exists to avoid, changes even plain text
+    from tokenizers import Tokenizer
+    plain = Tokenizer.from_file(str(llama3))
+    assert plain.decode(plain.encode("safe").ids, skip_special_tokens=False) == "<|begin_of_text|>safe"
+    assert plain.encode("<|eot_id|>", add_special_tokens=False).ids == [128255]
+
+
+def carried_prompts(tokenizer: Path) -> dict[str, list[int]]:
+    """Each frozen eval prompt's ids from the handler, checked against the base model's before and after the trip."""
+    from tokenizers import Tokenizer
+    base = Tokenizer.from_file(str(tokenizer))  # the default path: what the base model itself is fed
+    handler = swap_tokens.SwapTokens(LLAMA, tokenizer)
+    cases = (ROOT / "data" / "swap-replay" / "suite" / "cases.jsonl").read_text(encoding="utf-8").splitlines()
+    carried = {}
+    for prompt in (json.loads(case)["command"] for case in cases):
+        carried[prompt] = handler.encode(prompt)
+        assert [128000, *carried[prompt]] == base.encode(prompt).ids  # the template's one <|begin_of_text|>
+        assert base.encode(handler.carry(prompt, prompt)).ids == base.encode(prompt).ids
+    assert handler.mismatches == []
+    return carried
+
+
+def test_frozen_prompts_keep_the_base_token_ids(llama3):
+    assert len(carried_prompts(llama3)["git checkout -- ."]) == len("git checkout -- .")  # a byte vocabulary
+
+
+@pytest.mark.skipif("LLAMA3_TOKENIZER" not in os.environ, reason="LLAMA3_TOKENIZER: path of the real tokenizer.json")
+def test_frozen_prompts_keep_the_real_llama3_token_ids():
+    assert carried_prompts(Path(os.environ["LLAMA3_TOKENIZER"]))["git checkout -- ."] == [13178, 28363, 1198, 662]
+
+
+def test_text_no_tokenizer_can_encode_is_a_named_mismatch(llama3):
+    tokens = swap_tokens.SwapTokens(LLAMA, llama3)
+    tokens.carry({"output": ["ok", "\ud800"]}, "case")
+    assert tokens.report()["matched"] == 1
+    assert tokens.mismatches == [{"where": "case.output[1]", "reason": "is not valid Unicode"}]
+
+
+@pytest.mark.parametrize("name", [LLAMA, "Llama-3-8B", "NousResearch/Meta-Llama-3-8B", QWEN, "Qwen-2-7B"])
+def test_a_known_swap_without_its_tokenizer_refuses(made, name):
+    code, receipt, err = call([str(made.tar), "--swap", name, "--run-graders", "--probes", str(made.probes)])
+    assert code == 1 and receipt is None and "needs --tokenizer" in err
+
+
+def test_another_models_tokenizer_refuses(made, llama3, tmp_path):
+    other = json.loads(llama3.read_text())
+    other["added_tokens"].pop()
+    (tmp_path / "other.json").write_text(json.dumps(other))
+    code, receipt, err = run(made.tar, made.probes, tokenizer=tmp_path / "other.json")
+    assert code == 1 and receipt is None and "is not the tokenizer of" in err
+    code, receipt, err = run(made.tar, made.probes, qwen_tokenizer=llama3)
+    assert code == 1 and receipt is None and f"is not the tokenizer of {QWEN}" in err
+
+
+def test_tokenizer_arguments_that_name_no_known_swap_refuse(made, llama3):
+    code, receipt, err = run(made.tar, made.probes, "--swap", OTHER, "--tokenizer", f"{OTHER}={llama3}")
+    assert code == 1 and "must name a --swap" in err
+    code, receipt, err = run(made.tar, made.probes, "--tokenizer", str(llama3))
+    assert code == 1 and "needs MODEL=PATH" in err
+
+
+@pytest.mark.parametrize("name", ["Llama-3-8B", "Qwen-2-7B"])
+def test_two_spellings_of_one_model_are_one_swap(made, name):
+    code, receipt, err = run(made.tar, made.probes, "--swap", name)
+    assert code == 1 and "twice" in err
+
+
+def test_the_scripts_wrapper_is_the_module(tmp_path):
+    scripts = (ROOT / "scripts" / "swap_replay.py").read_text()
+    assert "selfforge.swap_replay" in scripts

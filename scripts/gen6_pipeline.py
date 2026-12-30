@@ -35,6 +35,13 @@ Steps (default commands; --<step>-cmd overrides any exec step):
   mlx          optional MLX 4-bit leg (--mlx / --mlx-cmd)
   eval         serve merged (vllm) -> endpoint evals (--eval-cmd rows)
   upload       hf upload of artifacts + every handoff receipt
+  promotion_gate  the G43 gate: scripts/release_tag.py plan over the candidate's
+               receipt (Combined-157 above the incumbent, coding canary >= 48/50,
+               zero prefix leaks, Fireworks promo) and the model-card lint; a
+               held candidate stops the chain here, before anything is promoted
+  promote_flagship  promote winning GGUF/MLX artifacts after upload
+  release_tag  scripts/release_tag.py publish: the same gate again, then the
+               model card is committed and tagged on the flagship repo
 
 Usage:
     python3 gen6_pipeline.py --dryrun \
@@ -55,6 +62,10 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from promote_flagship import usd_arg, usd_text  # noqa: E402 - the G43 promo gate's USD parser
+from selfforge.rsi import MODELS as RELEASE_MODELS, number_arg  # noqa: E402 - the G43 promotion gate
+
 DEFAULT_FLAGSHIP_REPO = "joshuaswarren/SelfForge-35B"
 REFUSE = 44
 
@@ -184,6 +195,8 @@ def run_preflight(a) -> list[tuple[str, bool, str]]:
     if a.upload:
         checks.append(("hf-auth",
                        *check_hf_auth(online=a.check_hf_online)))
+    if promotes(a):
+        checks.append(("release-evidence", *check_release_evidence(a)))
     tools = ["python3", "curl"]
     if a.upload:
         tools.append("hf")
@@ -200,6 +213,56 @@ def run_preflight(a) -> list[tuple[str, bool, str]]:
     for name, ok, msg in checks:
         print(f"[preflight] {'ok  ' if ok else 'FAIL'} {name}: {msg}")
     return checks
+
+
+def promotes(a) -> bool:
+    """Whether the chain is asked to release into the flagship repo."""
+    return bool(a.upload and getattr(a, "promote_flagship", False) and (a.gguf or a.mlx))
+
+
+RELEASE_FLAGS = ("release_receipt", "incumbent_score", "release_model", "release_tag")
+
+
+def release_evidence_missing(a) -> list[str]:
+    """The promotion gate's inputs the chain was not given."""
+    return ["--" + name.replace("_", "-") for name in RELEASE_FLAGS if not getattr(a, name, None)]
+
+
+def can_release(a) -> bool:
+    """``promotes`` with the gate's evidence in hand: the plan's release steps."""
+    return promotes(a) and not release_evidence_missing(a)
+
+
+def check_release_evidence(a) -> tuple[bool, str]:
+    """The promotion gate's inputs, or a refusal: no HF release without them.
+
+    promote_flagship is the release, so the candidate's receipt, the
+    incumbent's score, the model family and the release tag are required
+    together whenever the chain would promote; omitting one is how a gate
+    gets bypassed.
+    """
+    missing = release_evidence_missing(a)
+    if missing:
+        return False, (f"promote_flagship needs {', '.join(missing)}: "
+                       f"no HF release without the promotion gate "
+                       f"(or pass --no-promote-flagship)")
+    return True, (f"{a.release_receipt} (SelfForge-{a.release_model} vs incumbent "
+                  f"{usd_text(a.incumbent_score)}, tag {a.release_tag})")
+
+
+def release_command(a, command: str) -> str:
+    """``release_tag.py <command>`` over the candidate, every argument quoted."""
+    flagship_repo = getattr(a, "flagship_repo", DEFAULT_FLAGSHIP_REPO)
+    cmd = (f"python3 {HERE}/release_tag.py {command} "
+           f"--model {shlex.quote(str(a.release_model))} "
+           f"--receipt {shlex.quote(str(a.release_receipt))} "
+           f"--incumbent-score {shlex.quote(usd_text(a.incumbent_score))} "
+           f"--repo {shlex.quote(str(flagship_repo))} "
+           f"--tag {shlex.quote(str(a.release_tag))}")
+    paid_fallback = getattr(a, "paid_fallback_usd", None)
+    if paid_fallback is not None:
+        cmd += f" --paid-fallback-usd {usd_text(paid_fallback)}"
+    return cmd
 
 
 # ---------------------------------------------------------- merged check
@@ -314,10 +377,18 @@ def build_plan(a) -> list[dict]:
                              f"hf upload {ctx['repo']} {ctx['work']}/handoff "
                              f"postrun/handoff"})
         flagship_repo = getattr(a, "flagship_repo", DEFAULT_FLAGSHIP_REPO)
-        promote_flagship = getattr(a, "promote_flagship", False)
-        if promote_flagship and (a.gguf or a.mlx):
+        if can_release(a):
+            # G43: the promotion gate runs before the flagship repo is touched,
+            # and the release tag re-runs it before the card and tag go up.
+            steps.append({"name": "promotion_gate", "kind": "gate",
+                          "cmd": release_command(a, "plan")})
             promo = (f"python3 {HERE}/promote_flagship.py "
                      f"--flagship-repo {shlex.quote(str(flagship_repo))}")
+            # G43: the gate refuses a release after the Fireworks free-training
+            # promo ends unless the paid fallback is declared at $0.
+            paid_fallback = getattr(a, "paid_fallback_usd", None)
+            if paid_fallback is not None:
+                promo += f" --paid-fallback-usd {usd_text(paid_fallback)}"
             run_name = Path(ctx["run"]).name
             if a.gguf:
                 promo += (f" --local-file "
@@ -327,6 +398,8 @@ def build_plan(a) -> list[dict]:
                           f"--mlx-subdir {shlex.quote(run_name)}-MLX-4bit")
             steps.append({"name": "promote_flagship", "kind": "exec",
                           "cmd": promo})
+            steps.append({"name": "release_tag", "kind": "exec",
+                          "cmd": release_command(a, "publish")})
     return steps
 
 
@@ -446,6 +519,22 @@ def main(argv=None) -> int:
                     default=True,
                     help="promote winning GGUF/MLX artifacts into --flagship-repo "
                          "after eval + upload")
+    ap.add_argument("--paid-fallback-usd", type=usd_arg, default=None,
+                    metavar="USD",
+                    help="cost of the release's paid fallback once the Fireworks "
+                         "free-training promo ends; passed to the promotion gate, "
+                         "promote_flagship.py and release_tag.py, which refuse a "
+                         "release after that date unless it is 0")
+    # G43 promotion gate: required together whenever the chain would promote
+    ap.add_argument("--release-receipt", type=Path, default=None,
+                    help="candidate receipt for the promotion gate: JSON with model, "
+                         "candidate_score (Combined-157), coding_canary, prefix_leaks")
+    ap.add_argument("--incumbent-score", type=number_arg, default=None, metavar="N",
+                    help="pinned generation's Combined-157 score the candidate must beat")
+    ap.add_argument("--release-model", choices=RELEASE_MODELS, default=None,
+                    help="candidate model family the receipt must name")
+    ap.add_argument("--release-tag", default=None, metavar="NAME",
+                    help="release tag release_tag.py creates on --flagship-repo")
     # step overrides
     ap.add_argument("--stage1-cmd", default="")
     ap.add_argument("--stage2-cmd", default="")

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """SelfForge-35B LoRA trained directly on a Qwen4 GGUF — consumer NVIDIA GPUs.
 
-Unsloth keeps the GGUF blocks packed and frozen and trains a LoRA on the
-attention and Gated DeltaNet projections only (`--lora-mode attention`
-trims that to the rank-32 full-attention recipe of workbook #125).
+Unsloth keeps the GGUF blocks packed and frozen. The default is the rank-32
+full-attention-only LoRA of workbook #125; `--lora-mode all` restores the
+legacy attention + Gated DeltaNet recipe.
 With offload_layers="auto"
 the layers that do not fit in VRAM stream from system RAM, then the SSD.
 Unsloth documents UD-Q4_K_XL at 8 GB VRAM + 32 GB RAM; see
@@ -28,11 +28,14 @@ import json
 import math
 import re
 import sys
+from collections.abc import Iterable
+from itertools import islice
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from gguf_delta_graft import BadInput, check_cache, hf_snapshots, load_release
+from lora_target_scope import peft_targets
 from prepare_corpus import row_to_messages
 from train_qlora import load_rows, log
 
@@ -40,6 +43,7 @@ LORA_MODES = ("all", "attention")
 # Workbook #125: rank-32 LoRA on the full-attention projections only.
 ATTENTION_LORA = (32, 64)
 ALL_LORA = (16, 16)
+_CHAT_BATCH_ROWS = 64
 
 
 def lora_target_modules(mode: str) -> list[str]:
@@ -110,17 +114,27 @@ def count_conversations(rows: list) -> int:
     return found
 
 
-def encode_rows(rows: list[dict], tokenizer, max_len: int) -> list[dict]:
+def encode_rows(rows: Iterable[dict], tokenizer, max_len: int) -> list[dict]:
     """Token ids per conversation, through the GGUF's own chat template.
 
-    A conversation longer than max_len is dropped whole, never truncated:
-    a cut assistant turn is a wrong training target.
+    A conversation longer than max_len is dropped whole, never trained
+    on as a truncated assistant turn.
     """
+    conversations = (msgs for row in rows if (msgs := row_to_messages(row)) and len(msgs) >= 2)
     out = []
-    for row in rows:
-        msgs = row_to_messages(row)
-        if not msgs or len(msgs) < 2:
-            continue
+    if getattr(tokenizer, "is_fast", False):
+        for batch in iter(lambda: list(islice(conversations, _CHAT_BATCH_ROWS)), []):
+            # An extra token is enough to detect an oversized conversation.
+            # Keep ragged lists: padding or constructing a batch tensor
+            # would add work and could change the length filter.
+            packed = tokenizer.apply_chat_template(
+                batch, tokenize=True, add_generation_prompt=False,
+                return_dict=True, padding=False, truncation=True, max_length=max_len + 1,
+            )["input_ids"]
+            out.extend({"input_ids": ids} for ids in packed if 0 < len(ids) <= max_len)
+        return out
+
+    for msgs in conversations:
         ids = tokenizer.apply_chat_template(
             msgs, tokenize=True, add_generation_prompt=False,
             return_dict=True, return_tensors="pt")["input_ids"][0].tolist()
@@ -193,9 +207,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="stop after N optimizer steps (overrides --epochs); "
                          "-1, the default, is no limit")
     ap.add_argument("--lr", type=_positive, default=2e-4)
-    ap.add_argument("--lora-mode", choices=LORA_MODES, default="all",
-                    help="attention: rank-32 LoRA on the full-attention projections only "
-                         "(workbook #125); all: attention + DeltaNet (default)")
+    ap.add_argument("--lora-mode", choices=LORA_MODES, default="attention",
+                    help="attention: rank-32 full-attention-only LoRA (default, WB #125); "
+                         "all: legacy attention + DeltaNet")
     ap.add_argument("--lora-r", type=_count, default=None)
     ap.add_argument("--lora-alpha", type=_count, default=None)
     ap.add_argument("--seed", type=int, default=10815)
@@ -258,9 +272,11 @@ def main(argv: list[str] | None = None) -> int:
         log("no usable rows; raise --seq-len or check the corpus")
         return 1
 
-    # Routed experts, vision tower and engram table carry no LoRA in any
-    # mode and stay frozen.
-    log(f"LoRA mode {args.lora_mode}: r={lora_r} alpha={lora_alpha} on {targets}")
+    # Resolve exact layer paths against the text schedule; a projection
+    # suffix alone cannot distinguish a similarly named non-text module.
+    if args.lora_mode == "attention":
+        targets = peft_targets(model, "attention", "")
+    log(f"LoRA mode {args.lora_mode}: r={lora_r} alpha={lora_alpha}")
     model = FastLanguageModel.get_peft_model(
         model,
         r=lora_r,

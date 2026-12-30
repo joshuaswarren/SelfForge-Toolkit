@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import subprocess
 import sys
@@ -236,6 +237,15 @@ def collect(
     }
 
 
+def _finite(value: Any) -> bool:
+    """A real measurement: a non-bool int/float that is not NaN or infinite."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
 def evaluate(
     receipt: dict[str, Any], thresholds: dict[str, float | None]
 ) -> dict[str, Any]:
@@ -248,22 +258,31 @@ def evaluate(
     throttle_samples = 0
     for s in samples:
         if s.get("temp_c") is not None:
-            max_temp = s["temp_c"] if max_temp is None else max(max_temp, s["temp_c"])
-            if (
-                thresholds.get("max_temp_c") is not None
-                and s["temp_c"] > thresholds["max_temp_c"]
-            ):
-                breaches.append(f"temp {s['temp_c']}C > {thresholds['max_temp_c']}C")
+            if not _finite(s["temp_c"]):
+                # A NaN/inf or non-numeric reading cannot be compared against
+                # the envelope: refusing beats passing a run the gate cannot
+                # measure (nan > limit is False, so it used to slip through).
+                breaches.append(f"temp_c reading is not a finite number: {s['temp_c']!r}")
+            else:
+                max_temp = s["temp_c"] if max_temp is None else max(max_temp, s["temp_c"])
+                if (
+                    thresholds.get("max_temp_c") is not None
+                    and s["temp_c"] > thresholds["max_temp_c"]
+                ):
+                    breaches.append(f"temp {s['temp_c']}C > {thresholds['max_temp_c']}C")
         if s.get("power_w") is not None:
-            powers.append(s["power_w"])
-            max_power = (
-                s["power_w"] if max_power is None else max(max_power, s["power_w"])
-            )
-            if (
-                thresholds.get("max_power_w") is not None
-                and s["power_w"] > thresholds["max_power_w"]
-            ):
-                breaches.append(f"power {s['power_w']}W > {thresholds['max_power_w']}W")
+            if not _finite(s["power_w"]):
+                breaches.append(f"power_w reading is not a finite number: {s['power_w']!r}")
+            else:
+                powers.append(s["power_w"])
+                max_power = (
+                    s["power_w"] if max_power is None else max(max_power, s["power_w"])
+                )
+                if (
+                    thresholds.get("max_power_w") is not None
+                    and s["power_w"] > thresholds["max_power_w"]
+                ):
+                    breaches.append(f"power {s['power_w']}W > {thresholds['max_power_w']}W")
         if s.get("throttle"):
             throttle_samples += 1
     if thresholds.get("fail_on_throttle") and throttle_samples:

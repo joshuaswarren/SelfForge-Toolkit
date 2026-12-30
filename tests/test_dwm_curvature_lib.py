@@ -65,6 +65,29 @@ def test_orth_basis_orthogonal_to_protected_span():
     assert np.allclose(Q.T @ Q, np.eye(Q.shape[1]), atol=1e-12)
 
 
+def test_safe_dinv_dir_refuses_degenerate_residuals():
+    rng = _seeded()
+    Q_prot = dwm.protected_basis(rng.standard_normal(64), rng.standard_normal(64))
+    D = np.abs(rng.standard_normal(64)) + 0.5
+    # a zero residual has no direction to restore
+    with pytest.raises(ValueError):
+        dwm.safe_dinv_dir(np.zeros(64), D, Q_prot)
+    # a residual whose D-mapped direction lies in the protected span projects to nothing
+    absD = np.abs(D)
+    scale = np.sign(D) * np.maximum(absD, max(float(np.quantile(absD, 0.05)), 1e-4))
+    inside = scale * (Q_prot @ rng.standard_normal(Q_prot.shape[1]))
+    with pytest.raises(ValueError):
+        dwm.safe_dinv_dir(inside, D, Q_prot)
+    # a dead D channel divides by zero and poisons every component
+    dead = D.copy()
+    dead[3] = 0.0
+    with pytest.raises(ValueError):
+        dwm.safe_dinv_dir(rng.standard_normal(64), dead, Q_prot)
+    # a real residual still normalizes to a unit direction
+    out = dwm.safe_dinv_dir(rng.standard_normal(64), D, Q_prot)
+    assert np.isfinite(out).all() and abs(np.linalg.norm(out) - 1.0) < 1e-12
+
+
 def test_alpha_zero_bit_identity():
     W = torch.randn(16, 32, dtype=torch.bfloat16)
     Q = np.eye(16, 1, dtype=np.float64)  # [d_out=16, 1] direction
@@ -72,6 +95,14 @@ def test_alpha_zero_bit_identity():
     W0, st = dwm.apply_curvature_dwm_matrix(W, Q, H, alpha=0.0, device="cpu")
     assert torch.equal(W, W0)
     assert st["alpha_eff"] == 0.0 and st["benign_energy_ratio"] == 1.0
+
+
+def test_dense_tensor_helper_leaves_null_projection_unchanged():
+    W = torch.tensor([[0., 0.], [0., 0.], [1., 2.]], dtype=torch.float64)
+    Q = np.eye(3)[:, :2]
+    result, stats = dwm.apply_curvature_dwm_matrix(W, Q, torch.eye(2), device="cpu")
+    assert torch.equal(result, W)
+    assert stats["uncapped_fro_pct"] == stats["deployed_fro_pct"] == 0
 
 
 def test_isotropic_limit_matches_euclidean_dwm():

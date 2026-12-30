@@ -28,6 +28,7 @@ import functools
 import json
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from math import isfinite
 
 import torch
 
@@ -46,16 +47,27 @@ class LayerStats:
         """Add ``[N, k, d]`` weighted outputs of the experts ``ids`` ``[N, k]``; the masks are ``[N]`` bools."""
         if outputs.ndim != 3 or ids.shape != outputs.shape[:2] or not response.shape == ending.shape == ids.shape[:1]:
             raise ValueError("expected outputs [N, k, d], ids [N, k] and two masks [N]")
+        _check_masks((response, ending))
         if bool((ending & ~response).any()):
             raise ValueError("every ending position must be a response position")
+        if ids.dtype not in (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64):
+            raise ValueError("expert ids must use an integer dtype")
+        # Widen packed router IDs before the bounds check and the pair-index multiply.
+        ids = ids.to(device="cpu", dtype=torch.int64)
         if bool(((ids < 0) | (ids >= self.experts)).any()):  # index_add_ would raise with half of the batch added
             raise ValueError(f"expert ids must be from 0 to {self.experts - 1}")
         values = outputs.float()
         blocks = (values @ values.transpose(1, 2)).cpu().double()  # in this order: Metal (MPS) has no float64
-        ids, response, ending = ids.cpu(), response.cpu(), ending.cpu()
+        response, ending = response.cpu(), ending.cpu()
         cells = ids[:, :, None] * self.experts + ids[:, None, :]
         for gram, mask in ((self.all, slice(None)), (self.response, response), (self.ending, ending)):
             gram.view(-1).index_add_(0, cells[mask].reshape(-1), blocks[mask].reshape(-1))
+
+
+def _check_masks(masks: Iterable[torch.Tensor]) -> None:
+    # To an index, a mask of int64 zeros and ones is a list of rows: it would measure rows 0 and 1 over and over.
+    if any(mask.dtype != torch.bool for mask in masks):
+        raise ValueError("the masks must be bool, as calibration_masks returns them")
 
 
 @dataclass(frozen=True)
@@ -94,15 +106,18 @@ def remove_experts(stats: LayerStats, count: int, removed: Sequence[int] = ()) -
     for _ in range(count):
         margin = alone + 2 * cross
         cost = margin[0].tolist()
-        _, response, ending = (1 - (error[:, None] + margin) / energy[:, None]).tolist()
-        if len(left) == 1:  # nothing stays, so both shares are 0 and the floor holds; here they are rounding noise
-            response = ending = [0.0] * stats.experts
-        admissible = [e for e in left if ending[e] >= response[e]]
+        lost = (error[:, None] + margin) / energy[:, None]
+        # The floor is decided on these shares, not on the retentions of the receipt below: a loss below
+        # the float64 resolution of its energy rounds the retention to 1, and 1 >= 1 would admit anything.
+        resp_loss, end_loss = lost[1:].tolist()
+        if len(left) == 1:  # nothing stays, so every error share is 1 and the floor holds; here they are rounding noise
+            resp_loss = end_loss = [1.0] * stats.experts
+        admissible = [e for e in left if end_loss[e] <= resp_loss[e]]
         if admissible:
             pick = min(admissible, key=lambda e: (cost[e], e))
         else:
-            pick = min(left, key=lambda e: (-ending[e], e))
-        out.append(Removal(pick, cost[pick], ending[pick], response[pick], not admissible))
+            pick = min(left, key=lambda e: (end_loss[e], e))
+        out.append(Removal(pick, cost[pick], 1 - end_loss[pick], 1 - resp_loss[pick], not admissible))
         remove(pick)
     return out
 
@@ -142,9 +157,20 @@ class NestedOrder:
             raise ValueError(f"budgets must fall from all {count} experts to at least 1, got {budgets}")
         if layers not in (None, len(order)) or experts not in (None, count):
             raise ValueError(f"the order is for {len(order)} layers of {count} experts, not {layers} of {experts}")
+        # Older orders may omit the receipt, but a present receipt must describe the same pruning walk.
+        if not isinstance(removals, list) or (removals and (
+                len(removals) != len(order) or any(not isinstance(layer, list) or len(layer) != count
+                                                  for layer in removals))):
+            raise ValueError("malformed removals: expected a complete list per layer")
         try:
             steps = tuple(tuple(Removal(**r) for r in layer) for layer in removals)
-        except TypeError as error:
+            for kept, layer in zip(order, steps):
+                for expert, step in zip(reversed(kept), layer):
+                    if (type(step.expert) is not int or step.expert != expert or type(step.fallback) is not bool
+                            or not all(type(value) in (int, float) and isfinite(value)
+                                       for value in (step.cost, step.r_ending, step.r_response))):
+                        raise ValueError("malformed removals: invalid expert, fallback flag or non-finite score")
+        except (TypeError, OverflowError) as error:
             raise ValueError(f"malformed removals: {error}") from None
         return cls(tuple(budgets), tuple(map(tuple, order)), steps)
 
@@ -216,6 +242,44 @@ def _on_pool(gate: torch.nn.Module, forward: Callable, pool: Sequence[int]) -> C
     return run
 
 
+def _own_forward(gate: torch.nn.Module) -> str:
+    """The attribute that holds the router's own forward. accelerate puts a ``forward`` of its own on a
+    module whose weights it keeps on disk or on another device. That one reads the weights in and then
+    calls ``_old_forward``, and the pool's rows can only be cut from weights that have been read."""
+    return "_old_forward" if hasattr(gate, "_hf_hook") and "_old_forward" in gate.__dict__ else "forward"
+
+
+def _full_router(gate: torch.nn.Module) -> Callable:
+    """The router's forward as it is now, for a caller that needs the full router while a pool is in front of it.
+    Under accelerate the pool goes behind accelerate's ``forward``, so that one would route within the pool."""
+    if _own_forward(gate) == "forward":
+        return gate.forward
+    own = gate._old_forward
+
+    def route(x: torch.Tensor):
+        pooled, gate._old_forward = gate._old_forward, own
+        try:
+            return gate.forward(x)
+        finally:
+            gate._old_forward = pooled
+
+    return route
+
+
+def _check_pools(model: torch.nn.Module, pools: Pools) -> list[torch.nn.Module]:
+    """The gates of the MoE blocks, or a refusal of ``pools`` that they cannot route within."""
+    gates = [block.gate for block in moe_blocks(model)]
+    if len(pools) != len(gates):
+        raise ValueError(f"{len(pools)} pools for {len(gates)} MoE blocks")
+    for gate, pool in zip(gates, pools):
+        if (any(type(e) is not int for e in pool) or list(pool) != sorted(set(pool))
+                or not gate.top_k <= len(pool) or pool[0] < 0 or pool[-1] >= gate.num_experts):
+            raise ValueError(
+                f"a pool must be ascending ids (integers) of {gate.top_k} to {gate.num_experts} experts, got {pool}"
+            )
+    return gates
+
+
 @contextlib.contextmanager
 def restrict_routing(model: torch.nn.Module, pools: Pools) -> Generator[None]:
     """Route every MoE block within its pool, as an exported model with only those experts would.
@@ -223,24 +287,20 @@ def restrict_routing(model: torch.nn.Module, pools: Pools) -> Generator[None]:
     Run the backward pass inside the context too when the model uses gradient checkpointing. A deep copy
     made inside is a model of that budget for good: leaving the context frees the original only.
     """
-    gates = [block.gate for block in moe_blocks(model)]
-    if len(pools) != len(gates):
-        raise ValueError(f"{len(pools)} pools for {len(gates)} MoE blocks")
-    for gate, pool in zip(gates, pools):
-        if list(pool) != sorted(set(pool)) or not gate.top_k <= len(pool) or pool[0] < 0 or pool[-1] >= gate.num_experts:
-            raise ValueError(f"a pool must be ascending ids of {gate.top_k} to {gate.num_experts} experts, got {pool}")
-        if hasattr(gate.forward, "nested_pool"):
-            raise ValueError("the routing is already restricted")
-    before = [(gate, gate.__dict__.get("forward")) for gate in gates]
+    gates = _check_pools(model, pools)
+    slots = [_own_forward(gate) for gate in gates]
+    if any(hasattr(getattr(gate, slot), "nested_pool") for gate, slot in zip(gates, slots)):
+        raise ValueError("the routing is already restricted")
+    before = [(gate, slot, gate.__dict__.get(slot)) for gate, slot in zip(gates, slots)]
     try:
-        for gate, pool in zip(gates, pools):
-            gate.forward = _on_pool(gate, gate.forward, pool)
+        for gate, slot, pool in zip(gates, slots, pools):
+            setattr(gate, slot, _on_pool(gate, getattr(gate, slot), pool))
         yield
     finally:
-        for gate, forward in before:
-            gate.__dict__.pop("forward", None)
+        for gate, slot, forward in before:
+            gate.__dict__.pop(slot, None)
             if forward is not None:
-                gate.forward = forward
+                setattr(gate, slot, forward)
 
 
 def calibration_masks(input_ids: torch.Tensor, response: torch.Tensor, end_ids: Iterable[int], *,
@@ -284,7 +344,7 @@ def collect_stats(model: torch.nn.Module, batches: Iterable[tuple[Mapping, tuple
     masks: tuple[torch.Tensor, ...] = ()
 
     def observe(block: torch.nn.Module, layer: LayerStats):
-        route = block.gate.forward  # the full router, taken before restrict_routing replaces it
+        route = _full_router(block.gate)  # taken before restrict_routing replaces it
 
         def hook(_gate, args):
             sampled, response, ending = (m.reshape(-1).to(args[0].device) for m in masks)
@@ -301,7 +361,19 @@ def collect_stats(model: torch.nn.Module, batches: Iterable[tuple[Mapping, tuple
     try:
         with restrict_routing(model, pools):
             for inputs, masks in batches:
-                seen += int(masks[0].sum())
+                if len(masks) != 3:
+                    raise ValueError("calibration masks must contain sampled, response and ending")
+                _check_masks(masks)
+                sampled, response, ending = masks
+                tokens = inputs.get("input_ids")
+                if tokens is None:
+                    tokens = inputs.get("inputs_embeds")
+                if (sampled.ndim != 2 or any(m.shape != sampled.shape or m.device != sampled.device for m in masks)
+                        or (isinstance(tokens, torch.Tensor) and tokens.shape[:2] != sampled.shape)):
+                    raise ValueError("calibration masks must share the input [B, S] grid and a device")
+                if (response & ~sampled).any() or (ending & ~response).any():
+                    raise ValueError("calibration masks must nest ending within response within sampled")
+                seen += int(sampled.sum())
                 model(**inputs)
     finally:
         for handle in handles:
@@ -322,6 +394,7 @@ def order_model(model: torch.nn.Module, batches: Sequence, budgets: Iterable[int
 
 def _maskable(model: torch.nn.Module, small: Pools) -> list[tuple[torch.nn.Parameter, torch.Tensor]]:
     """Every trainable expert parameter with the rows of its layer's small pool, or a refusal."""
+    _check_pools(model, small)
     found = []
     for block, pool in zip(moe_blocks(model), small, strict=True):
         for p in (p for p in block.experts.parameters() if p.requires_grad):
@@ -355,15 +428,25 @@ def paired_backward(model: torch.nn.Module, small: Pools, large: Pools,
     """
     if any(not set(s) < set(b) for s, b in zip(small, large, strict=True)):
         raise ValueError("each small pool must be a strict subset of its large pool")
-    _maskable(model, small)  # before the first backward: a refusal after it would leave half a gradient in .grad
-    losses = []
+    # Both before the first backward: a refusal after it would leave half a gradient in .grad.
+    _maskable(model, small)
+    _check_pools(model, large)
+    losses, begun = [], False
     for pools, mask in ((small, contextlib.nullcontext()), (large, mask_shared_experts(model, small))):
         with restrict_routing(model, pools), mask:
-            loss = loss_fn(model)
-            if not bool(torch.isfinite(loss)):
+            try:
+                loss = loss_fn(model)
+                finite = bool(torch.isfinite(loss))
+                if finite:
+                    begun = True
+                    (loss / 2).backward()
+            except Exception as error:  # out of memory, say; a caller may skip the batch and go on
+                if begun:
+                    error.add_note("a part of the pair's gradient may be in .grad, so call zero_grad() before going on")
+                raise
+            if not finite:
                 raise ValueError(f"the loss is not finite: {loss.item()}" + (
                     "; the smaller budget's half gradient is already in .grad, so call zero_grad() before going on"
                     if losses else ""))
-            (loss / 2).backward()
         losses.append(loss.item())
     return losses[0], losses[1]

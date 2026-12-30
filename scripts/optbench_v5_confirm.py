@@ -64,6 +64,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from eval_artifacts import atomic_text, atomic_texts  # noqa: E402
 import eval_heldout  # noqa: E402
 import optbench_slice  # noqa: E402
 import optbench_v5 as v5  # noqa: E402
@@ -228,10 +229,11 @@ def run_optbench_leg(
     timing_iters: int,
     turns: int,
     max_tokens: int,
+    verify_timeout_s: float = v5.DEFAULT_VERIFY_TIMEOUT_S,
     chat_fn=None,
     verify_fn=None,
 ) -> list[dict[str, Any]]:
-    """Every confirm task through one endpoint; rows land on disk as they finish.
+    """Every confirm task through one endpoint; publish rows after the leg completes.
 
     ``chat_fn``/``verify_fn`` default to the HTTP chat + ``verify_v5_pair``
     pair; tests inject fakes instead of endpoints.
@@ -242,12 +244,11 @@ def run_optbench_leg(
     if verify_fn is None:
         def verify_fn(src, task):
             return v5.verify_v5_pair(
-                src, task, device=device, timing_iters=timing_iters,
+                src, task, device=device, timing_iters=timing_iters, timeout_s=verify_timeout_s,
                 min_speedup=task.min_speedup if timing_iters else 0.0)
 
     rows = []
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("w") as out:
+    with atomic_text(out_path) as out:
         for i, task in enumerate(tasks):
             row = v5eval.run_task_eval(task, chat_fn, verify_fn,
                                        turns=turns, max_tokens=max_tokens)
@@ -289,8 +290,7 @@ def run_general_leg(
                 judge_endpoint, judge_model, prompt, expect, answer,
                 key=judge_key)
     rows = []
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("w") as out:
+    with atomic_text(out_path) as out:
         for i, ev in enumerate(evals):
             t0 = time.monotonic()
             try:
@@ -331,10 +331,10 @@ def run_apple_confirm_leg(
     kw = {"min_pass": min_pass, "min_knowledge": min_knowledge}
     kw = {k: v for k, v in kw.items() if v is not None}
     cand = apple.run_apple_leg(candidate_endpoint, candidate_model,
-                               out_dir / f"{candidate_model}-optbench-apple-heldout.jsonl",
+                               out_dir / "cand-optbench-apple-heldout.jsonl",
                                live_runner=live_runner, chat_fn=cand_chat_fn, **kw)
     base = apple.run_apple_leg(baseline_endpoint, baseline_model,
-                               out_dir / f"{baseline_model}-optbench-apple-heldout.jsonl",
+                               out_dir / "base-optbench-apple-heldout.jsonl",
                                live_runner=live_runner, chat_fn=base_chat_fn, **kw)
     decision = confirm_decision(cand["rows"], base["rows"], "task_id",
                                 expect_n=apple.N_TASKS + apple.N_KNOWLEDGE,
@@ -435,6 +435,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--timing-iters", type=int, default=0,
                     help="ABBA timing iterations (0 = parity only)")
+    ap.add_argument("--verify-timeout", type=v5.parse_verify_timeout, default=v5.DEFAULT_VERIFY_TIMEOUT_S,
+                    help="max seconds for each verification subprocess (default: %(default)s)")
     ap.add_argument("--turns", type=int, default=1)
     ap.add_argument("--max-tokens", type=int, default=8192)
     ap.add_argument("--apple-leg", action="store_true",
@@ -449,18 +451,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         ap.error("name --private-manifest FILE, --source public for a "
                  "public-tail dry-run, or --apple-leg")
 
+    # Confirmation receipts identify a side, not a possibly shared served model name.
+    for name in ("confirm-report.json", "confirm-report.md", *(
+        f"{role}-{leg}{suffix}"
+        for role in ("cand", "base")
+        for leg, suffix in (("optbench", ".jsonl"), ("general", ".jsonl"),
+                            ("optbench-apple-heldout", ".jsonl"), ("optbench-apple-heldout", ".summary.json"))
+    )):
+        path = args.out_dir / name
+        if path.exists() or path.is_symlink():
+            ap.error(f"{path} already exists; choose a fresh --out-dir for confirmation")
+
     legs: dict[str, dict[str, Any]] = {}
     if args.private_manifest or args.source:
         tasks, task_meta = load_confirm_tasks(args)
         cand_rows = run_optbench_leg(
             tasks, args.candidate_endpoint, args.candidate_model,
-            args.out_dir / f"{args.candidate_model}-optbench.jsonl",
-            device=args.device, timing_iters=args.timing_iters,
+            args.out_dir / "cand-optbench.jsonl",
+            device=args.device, timing_iters=args.timing_iters, verify_timeout_s=args.verify_timeout,
             turns=args.turns, max_tokens=args.max_tokens)
         base_rows = run_optbench_leg(
             tasks, args.baseline_endpoint, args.baseline_model,
-            args.out_dir / f"{args.baseline_model}-optbench.jsonl",
-            device=args.device, timing_iters=args.timing_iters,
+            args.out_dir / "base-optbench.jsonl",
+            device=args.device, timing_iters=args.timing_iters, verify_timeout_s=args.verify_timeout,
             turns=args.turns, max_tokens=args.max_tokens)
         legs["optbench_v5"] = {
             "decision": confirm_decision(
@@ -484,12 +497,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         cand_g = run_general_leg(
             evals, args.candidate_endpoint, args.candidate_model,
             args.judge_endpoint, args.judge_model,
-            args.out_dir / f"{args.candidate_model}-general.jsonl",
+            args.out_dir / "cand-general.jsonl",
             gen_key=args.gen_key, judge_key=args.judge_key)
         base_g = run_general_leg(
             evals, args.baseline_endpoint, args.baseline_model,
             args.judge_endpoint, args.judge_model,
-            args.out_dir / f"{args.baseline_model}-general.jsonl",
+            args.out_dir / "base-general.jsonl",
             gen_key=args.gen_key, judge_key=args.judge_key)
         legs["general"] = {
             "decision": confirm_decision(
@@ -503,11 +516,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                           baseline_model=args.baseline_model,
                           meta={"device": args.device,
                                 "timing_iters": args.timing_iters,
+                                "verify_timeout_s": args.verify_timeout,
                                 "turns": args.turns})
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-    (args.out_dir / "confirm-report.json").write_text(
-        json.dumps(report, indent=2, sort_keys=True) + "\n")
-    (args.out_dir / "confirm-report.md").write_text(report_markdown(report))
+    with atomic_texts(args.out_dir / "confirm-report.md", args.out_dir / "confirm-report.json") as (out_md, out_json):
+        out_json.write(json.dumps(report, indent=2, sort_keys=True) + "\n")
+        out_md.write(report_markdown(report))
     print(json.dumps({"promoted": report["promoted"],
                       "legs": {k: v["ok"] for k, v in report["legs"].items()}},
                      indent=2))

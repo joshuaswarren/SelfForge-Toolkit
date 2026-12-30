@@ -120,6 +120,15 @@ def test_mask_ranks_each_expert_of_a_fused_tensor_by_itself():
     # a global ranking would write {9, 8, 7, 4}: expert 0 gets 7, which its own ranking denies
 
 
+@pytest.mark.parametrize("mode", ["new", "retained"])
+def test_fisher_partition_preserves_per_expert_tie_order(mode):
+    fisher = tensor([[[0, 5, 5], [1, 5, 1]], [[3, 0, 3], [0, 0, 3]]])
+    mask = catalyst_merge.fisher_mask(fisher, 0.375, mode)
+    want0 = [[False, True, True], [False, False, False]] if mode == "new" else [
+        [False, False, False], [True, False, True]]
+    assert mask.tolist() == [want0, [[True, False, True], [False, False, False]]]
+
+
 def test_mask_refuses_bad_input():
     with pytest.raises(catalyst_merge.Refused, match="fisher_on"):
         catalyst_merge.fisher_mask(tensor([1.0]), 0.5, "beats")
@@ -164,6 +173,29 @@ def test_merge_writes_only_the_mask_and_counts_it(tmp_path):
         assert close(out["model.layers.0.self_attn.q_proj.weight"][lam],
                      torch.where(written, start + lam * delta, start))
     catalyst_merge.check_report(report)
+
+
+@pytest.mark.parametrize("rho", [0.2, 0.9])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float64])
+def test_lambda_sweep_matches_dense_formula_and_receipt_bits(rho, dtype):
+    key = "model.layers.0.self_attn.q_proj.weight"
+    # Noncontiguous FP64 weights exercise the strided packing path, signed
+    # zero preservation, and the required FP32 intermediate round trip.
+    post = tensor([[-0., 2., -3.], [1.00000000001, 8., 17.5]], torch.float64).T
+    before = tensor([[2., 3., 0.], [1., -1., 8.]], torch.float64).T
+    after = tensor([[1., 6., 5.], [-2., 7., 11.]], torch.float64).T
+    fisher = tensor([[0., 3., 3.], [2., 3., 5.]]).T
+    mask = catalyst_merge.fisher_mask(fisher, rho, "new")
+    report = {}
+    result = dict(catalyst_merge.merge(
+        {key: post}, {key: before}, {key: after}, {key: fisher},
+        rho=rho, fisher_on="new", dtype=dtype, report=report,
+    ))[key]
+    for lam, actual in result.items():
+        reference = catalyst_merge.merge_tensor(post, before, after, mask, lam).to(dtype)
+        assert torch.equal(actual.contiguous().view(torch.uint8), reference.contiguous().view(torch.uint8))
+        assert report["changed"][lam] == int((reference != post.to(dtype)).sum())
+    assert report["written"] == int(mask.sum()) and report["unmeasured"] == 1
 
 
 def test_merge_keeps_the_output_type_of_every_other_tensor(tmp_path):

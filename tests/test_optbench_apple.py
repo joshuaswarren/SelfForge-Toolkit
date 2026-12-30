@@ -150,6 +150,16 @@ def test_private_confirm_manifest_valid_and_export_firewall(tmp_path):
     assert pub_rec["rows"] == 5
 
 
+def test_private_confirm_manifest_rejects_non_list_tasks(tmp_path):
+    """A manifest whose `tasks` is not a list is named, not crashed on (audit 2026-12-24)."""
+    data = _build_valid_private_manifest_dict()
+    data["tasks"] = {"t0": data["tasks"][0]}
+    p = tmp_path / "dict_tasks.json"
+    p.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="'tasks' must be a list"):
+        oa.load_private_confirm_manifest(p)
+
+
 def test_private_confirm_manifest_rejects_public_shape_contamination(tmp_path):
     data = _build_valid_private_manifest_dict()
     # Inject a shape tuple copied directly from public_benchmark
@@ -180,6 +190,24 @@ def test_private_confirm_manifest_rejects_public_prefix_and_missing_tiers(tmp_pa
     p2.write_text(json.dumps(data2))
     with pytest.raises(ValueError, match="missing tier coverage"):
         oa.load_private_confirm_manifest(p2)
+
+
+def test_row_solved_and_summarize_ignores_a_string_solved_value():
+    """A receipt row whose ``solved`` is not a real boolean (a hand-edited
+    "false", a null) must not flip a failed task into a pass; the verdict
+    decides, and verdict-only rows still score as before."""
+    fail_row = {"task_id": "oa-pub-001", "tier": "decode_bandwidth",
+                "solved": "false", "verdict": "fail"}
+    assert oa.row_solved(fail_row) is False
+    assert oa.summarize_apple_run([fail_row])["passed"] == 0
+    assert oa.row_solved({"task_id": "t", "solved": None, "verdict": "fail"}) is False
+    # a genuine bool is taken verbatim, both ways
+    assert oa.row_solved({"solved": True, "verdict": "fail"}) is True
+    assert oa.row_solved({"solved": False, "verdict": "pass"}) is False
+    # legacy verdict-only rows keep working
+    assert oa.row_solved({"verdict": "pass"}) is True
+    assert oa.summarize_apple_run([{"task_id": "t", "tier": "decode_bandwidth",
+                                    "verdict": "pass"}])["passed"] == 1
 
 
 def test_summarize_apple_run_includes_tiers_and_tokens_to_solve():

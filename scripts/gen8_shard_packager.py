@@ -3,7 +3,7 @@
 
 Harvests verified RSI-3 kernel-trace rows (Apple Silicon Vulkan/Metal wins
 and NVIDIA CUDA wins, e.g. the RTX 5060 Ti harvest) and packages them into
-training shards. Every emitted row survives all three gates — nothing is
+training shards. Every emitted row survives all five gates — nothing is
 invented or backfilled:
 
   1. **OptBench-v5 schema** — a row claiming OptBench-v5 provenance
@@ -27,6 +27,8 @@ invented or backfilled:
      decides what is a win: only speedups measured against a compiled
      engine baseline count; eager-PyTorch wrappers and parity failures are
      rejected, unevidenced rows are ungradeable and dropped.
+  5. **Holdout hygiene** — reject OptBench-v5h and Apple held-out task
+     ids, text and reference code, including scored negatives.
 
 SFT shard rows keep the established ``messages`` chat shape; GRPO rows
 carry ``group_id`` + ``reward`` so ``gated_erl.group_relative_advantages``
@@ -59,6 +61,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import artrl_reward_rules as artrl  # noqa: E402
 import eval_integrity_gate as _integrity  # noqa: E402
+import gen8_dataset_hygiene as hygiene  # noqa: E402
 import optbench_v5 as v5  # noqa: E402
 import optbench_v5_hf as hf_export  # noqa: E402
 import rsi3_promote_wins as _promote  # noqa: E402
@@ -154,7 +157,7 @@ def classify_row(
     registry: dict | None = None,
     min_speedup: float = _grader.MIN_SPEEDUP,
 ) -> dict[str, Any]:
-    """Run all four gates over one trace row.
+    """Run the training gates over one trace row.
 
     Returns ``{"status": "masked"/"reject", "reason": ...}`` or
     ``{"status": "scored", "row": row, "grade": ..., "score": ...,
@@ -183,6 +186,9 @@ def classify_row(
         prov = optbench_v5_provenance(row)
     except ValueError as exc:
         return {"status": "reject", "reason": f"optbench_v5_schema: {exc}"}
+    hits = hygiene.contamination_hits(row, hygiene.heldout_benches())
+    if hits:
+        return {"status": "reject", "reason": "holdout contamination: " + ", ".join(h["bench"] for h in hits)}
     grade = _grader.grade_proposal(row, registry=registry,
                                    min_speedup=min_speedup)
     g = grade["grade"]
@@ -313,6 +319,58 @@ def _emit_shards(out_dir: Path, name: str, rows: list[dict],
     return files
 
 
+_WORKER_REGISTRY: dict | None = None
+_WORKER_MIN_SPEEDUP: float = 0.0
+
+
+def _init_worker(registry: dict | None, min_speedup: float) -> None:
+    """Install per-worker gate parameters (spawn-compatible; set once)."""
+    global _WORKER_REGISTRY, _WORKER_MIN_SPEEDUP
+    _WORKER_REGISTRY = registry
+    _WORKER_MIN_SPEEDUP = min_speedup
+
+
+def _classify_worker(
+        item: tuple[str, dict[str, Any]]) -> dict[str, Any]:
+    """Gate one ordered ``(source, raw_row)`` item inside a pool worker."""
+    source, raw = item
+    return classify_row(source, raw, registry=_WORKER_REGISTRY,
+                        min_speedup=_WORKER_MIN_SPEEDUP)
+
+
+def _gate_rows(
+    ordered: list[tuple[str, dict[str, Any]]],
+    *,
+    registry: dict | None,
+    min_speedup: float,
+    workers: int,
+) -> list[dict[str, Any]]:
+    """Gate rows in input order — serial, or chunk-parallel via a pool.
+
+    Both paths return results in the same order as ``ordered``, so every
+    downstream stage (sort, shard assignment, manifest) is byte-identical
+    regardless of ``workers``.  The fork start method is preferred when the
+    platform offers it: gate modules are already imported at module scope,
+    so forked workers inherit them without re-import cost.
+    """
+    if workers <= 1 or not ordered:
+        return [
+            classify_row(source, raw, registry=registry,
+                         min_speedup=min_speedup)
+            for source, raw in ordered
+        ]
+    import multiprocessing as mp
+
+    methods = mp.get_all_start_methods()
+    ctx = mp.get_context("fork" if "fork" in methods else None)
+    n_proc = max(1, min(workers, len(ordered)))
+    chunk = max(1, len(ordered) // (n_proc * 8))
+    with ctx.Pool(processes=n_proc,
+                  initializer=_init_worker,
+                  initargs=(registry, min_speedup)) as pool:
+        return list(pool.imap(_classify_worker, ordered, chunksize=chunk))
+
+
 def _staged_receipt_ids(staging_dirs: list[Path]) -> set[str]:
     """trace_ids a verified-wins staging dir already covers (cross-check)."""
     ids: set[str] = set()
@@ -337,20 +395,24 @@ def package(
     registry: dict | None = None,
     staging_dirs: list[Path] | None = None,
     require_wins: int = 0,
+    workers: int = 1,
 ) -> dict[str, Any]:
     """Gate every trace row and write deterministic SFT/GRPO shards."""
     if shard_count < 1:
         raise ValueError("shard_count must be >= 1")
+    if workers < 1:
+        raise ValueError("workers must be >= 1")
     out_dir = Path(out_dir)
     rows = _promote.load_jsonl([Path(p) for p in trace_paths])
     scored: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
-    for source, raw in sorted(
+    ordered = sorted(
             rows,
             key=lambda sr: (str(sr[1].get("op") or ""),
-                            str(sr[1].get("trace_id") or ""), sr[0])):
-        result = classify_row(source, raw, registry=registry,
-                              min_speedup=min_speedup)
+                            str(sr[1].get("trace_id") or ""), sr[0]))
+    for (source, raw), result in zip(
+            ordered, _gate_rows(ordered, registry=registry,
+                                min_speedup=min_speedup, workers=workers)):
         if result["status"] != "scored":
             skipped.append({"trace_id": raw.get("trace_id"),
                             "source": source,
@@ -423,12 +485,16 @@ def main(argv: list[str] | None = None) -> int:
                     help="verified-wins staging dirs for the receipt cross-check")
     ap.add_argument("--require-wins", type=int, default=0,
                     help="fail unless at least N scored wins are emitted")
+    ap.add_argument("--workers", type=int, default=1,
+                    help="parallel gate workers (default 1 = serial, "
+                         "byte-identical output either way)")
     args = ap.parse_args(argv)
     manifest = package(list(args.traces), args.out,
                        shard_count=args.shards,
                        min_speedup=args.min_speedup,
                        staging_dirs=list(args.staging_dir),
-                       require_wins=args.require_wins)
+                       require_wins=args.require_wins,
+                       workers=args.workers)
     c = manifest["counts"]
     print(f"sft={c['sft_rows']} grpo={c['grpo_rows']} "
           f"groups={c['grpo_groups']} skipped={c['skipped']} -> {args.out}")

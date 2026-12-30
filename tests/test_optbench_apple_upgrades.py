@@ -14,6 +14,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import optbench_apple as v5  # noqa: E402
 import optbench_apple_compare as cmp  # noqa: E402
@@ -23,6 +25,25 @@ import token_accounting as ta  # noqa: E402
 
 TASKS = v5.load_tasks_apple()
 TASK = TASKS[0]
+
+
+@pytest.mark.parametrize(("bad", "reason"), [
+    (b"[]", "expected a JSON object"),
+    (b"\xff", "invalid UTF-8"),
+    (b"[1", "not valid JSON"),
+])
+def test_public_apple_jsonl_names_the_file_and_physical_line(tmp_path, bad, reason):
+    path = tmp_path / "public_benchmark.jsonl"
+    path.write_bytes(b"\n" + bad + b"\n")
+    with pytest.raises(ValueError, match=rf"public_benchmark\.jsonl:2: .*{reason}"):
+        ev.load_public_tasks(path)
+
+
+def test_public_apple_jsonl_accepts_a_pinned_row_after_a_blank_line(tmp_path):
+    path = tmp_path / "public_benchmark.jsonl"
+    path.write_text("\n" + json.dumps(TASK.to_public_row(), ensure_ascii=False) + "\n", encoding="utf-8")
+    assert ev.load_public_tasks(path) == [TASK]
+
 
 PASS = {"verdict": "pass", "reason": "ok", "speedup": 2.0,
         "max_abs_err": 0.0, "cand_median_s": 1.0, "ref_median_s": 2.0}
@@ -76,6 +97,29 @@ def test_completion_cap_never_raises_budget():
                      lambda s, t: dict(PASS),
                      max_tokens=128, completion_cap=1024)
     assert seen == [128]
+
+
+def test_nonfinite_speedup_on_a_pass_fails_not_solved():
+    # nan/inf slip the `< min_speedup` recheck (nan < x is False) and a
+    # non-number raised TypeError — a pass with an unmeasurable speedup is
+    # a fail, not a solve.
+    for bad in (float("nan"), float("inf"), float("-inf"), "2.0x", True):
+        row = ev.run_task_eval(TASK, _chat([WIN_BODY], []),
+                               lambda s, t, v=bad: {**PASS, "speedup": v})
+        assert row["verdict"] == "fail" and row["solved"] is False, bad
+        assert "non-finite" in row["reason"]
+
+
+def test_a_parity_pass_below_the_speed_floor_retries_and_keeps_the_trace():
+    verdicts = iter([{**PASS, "speedup": TASK.min_speedup / 2}, PASS])
+    row = ev.run_task_eval(
+        TASK, _chat([LOSE_BODY, WIN_BODY], []), lambda *_: next(verdicts),
+        turns=2, include_trace=True,
+    )
+    assert row["solved"] and row["turns"] == 2
+    first, second = row["trace"]["turns_detail"]
+    assert first["verdict"] == "fail" and "speedup" in first["reason"]
+    assert second["verdict"] == "pass"
 
 
 def test_cap_applies_every_turn():
@@ -174,6 +218,58 @@ def test_compare_main_cli(tmp_path, capsys):
     assert rep["table_2x2"]["a_only"]["n"] == 1
     assert rep["table_2x2"]["b_only"]["n"] == 0
     assert rep["labels"] == {"a": "a", "b": "b"}
+
+
+def test_load_rows_rejects_corrupt_receipt_lines(tmp_path):
+    """A receipt line that is not a JSON object (or not JSON at all) is a
+    clean path:line failure, not an AttributeError/JSONDecodeError."""
+    bad_object = tmp_path / "obj.jsonl"
+    bad_object.write_text(json.dumps(_row("oa-pub-001", True)) + "\n" + "null\n")
+    with pytest.raises(SystemExit, match="not a JSON object"):
+        cmp.load_rows(bad_object)
+    bad_json = tmp_path / "json.jsonl"
+    bad_json.write_text('{"task_id": "oa-pub-001",\n')
+    with pytest.raises(SystemExit, match="invalid JSON"):
+        cmp.load_rows(bad_json)
+
+
+def test_compare_never_scores_a_string_solved_as_a_solve():
+    """``"solved": "false"`` (truthy) in a foreign receipt must not count as
+    a solve in the 2x2 table or the cost split; the verdict decides."""
+    rows = {"oa-pub-001": {"task_id": "oa-pub-001", "solved": "false", "verdict": "fail",
+                           "prompt_tokens": 1, "completion_tokens": 1,
+                           "reasoning_tokens": 0, "total_tokens": 2,
+                           "gen_s": 0.1, "wall_s": 1.0}}
+    assert cmp.cost_report(rows, "x")["n_solved"] == 0
+    table = cmp.compare(rows, rows, "a", "b")["table_2x2"]
+    assert table["neither"]["n"] == 1 and table["both"]["n"] == 0
+
+
+def test_extract_candidate_source_survives_a_prose_def_forward_mention():
+    """An unfenced reply whose prose restates the signature (the prompt does)
+    used to slice from the mention and submit nothing; every occurrence is
+    tried and the first parseable function wins."""
+    body = ("Write def forward(a, w) as discussed.\n\n"
+            "def forward(a, w):\n    return a @ w\n"
+            "This is faster because of blocking.")
+    assert ev.extract_candidate_source(body) == "def forward(a, w):\n    return a @ w"
+    # the fenced path and the no-signature path are unchanged
+    assert ev.extract_candidate_source("```python\ndef forward(x):\n    return x\n```\nnoise") \
+        == "def forward(x):\n    return x"
+    assert ev.extract_candidate_source("x = 1") == "x = 1"
+    assert ev.extract_candidate_source("no code here, mentions def forward twice: def forward") == ""
+
+
+def test_load_tasks_from_rows_flags_a_non_object_input_meta():
+    """A hub row with a corrupt ``input_meta`` (parquet drift) is a named
+    schema failure, not a TypeError from the normalizer."""
+    row = dict(TASK.to_public_row())
+    row["input_meta"] = 5
+    with pytest.raises(ValueError, match="input_meta must be an object"):
+        ev.load_tasks_from_rows([row])
+    # a missing input_meta still loads
+    plain = {k: v for k, v in TASK.to_public_row().items() if k != "input_meta"}
+    assert len(ev.load_tasks_from_rows([plain])) == 1
 
 
 def test_compare_same_file_stem_keeps_all_cells(tmp_path, capsys):
@@ -361,6 +457,104 @@ def test_eval_main_trace_out_nested_dir(tmp_path, monkeypatch):
     assert summary["completion_cap"] == 1024
 
 
+def test_eval_main_refuses_trace_alias_before_charging_a_request(tmp_path, monkeypatch, capsys):
+    import pytest
+
+    seen = []
+    _patch_eval_main(monkeypatch, seen)
+    out = tmp_path / "eval.jsonl"
+    out.write_text("previous rows\n")
+    trace = tmp_path / "trace.jsonl"
+    trace.symlink_to(out.name)
+    with pytest.raises(SystemExit) as err:
+        ev.main(["--source", "export", "--endpoint", "http://e", "--model", "m",
+                 "--out", str(out), "--trace-out", str(trace)])
+    assert err.value.code == 2
+    assert "must be distinct" in capsys.readouterr().err
+    assert not seen and out.read_text() == "previous rows\n"
+
+
+def test_eval_failure_preserves_rows_trace_and_summary(tmp_path, monkeypatch):
+    import pytest
+
+    monkeypatch.setattr(ev, "load_public_tasks", lambda source: [TASK, TASK])
+    out = tmp_path / "eval.jsonl"
+    trace = tmp_path / "trace.jsonl"
+    summary = out.with_suffix(".summary.json")
+    old = {out: "last good rows\n", trace: "last good trace\n", summary: "last good summary\n"}
+    for path, data in old.items():
+        path.write_text(data)
+    completed = iter([{"verdict": "pass", "solved": True, "total_tokens": 5, "wall_s": 0.1, "trace": {}}])
+
+    def interrupted(*args, **kwargs):
+        row = next(completed, None)
+        if row is None:
+            raise RuntimeError("endpoint lost mid-run")
+        return row
+
+    monkeypatch.setattr(ev, "run_task_eval", interrupted)
+    with pytest.raises(RuntimeError, match="endpoint lost"):
+        ev.main(["--source", "export", "--endpoint", "http://e", "--model", "m",
+                 "--out", str(out), "--trace-out", str(trace)])
+    assert {path: path.read_text() for path in old} == old
+    assert set(tmp_path.iterdir()) == set(old)
+
+
+def test_eval_trace_flush_failure_does_not_publish_any_new_artifact(tmp_path, monkeypatch):
+    import pytest
+
+    _patch_eval_main(monkeypatch, [])
+    out = tmp_path / "eval.jsonl"
+    trace = tmp_path / "trace.jsonl"
+    summary = out.with_suffix(".summary.json")
+    old = {out: "last good rows\n", trace: "last good trace\n", summary: "last good summary\n"}
+    for path, data in old.items():
+        path.write_text(data)
+
+    import eval_artifacts as artifacts
+
+    fsync = artifacts.os.fsync
+    calls = []
+
+    def fail_second_sync(fd):
+        calls.append(fd)
+        if len(calls) == 2:
+            raise OSError("trace flush failed")
+        fsync(fd)
+
+    monkeypatch.setattr(artifacts.os, "fsync", fail_second_sync)
+    with pytest.raises(OSError, match="trace flush failed"):
+        ev.main(["--source", "export", "--endpoint", "http://e", "--model", "m",
+                 "--out", str(out), "--trace-out", str(trace)])
+    assert {path: path.read_text() for path in old} == old
+    assert set(tmp_path.iterdir()) == set(old)
+@pytest.mark.parametrize("alias_kind", ["receipt", "summary", "symlink", "hardlink"])
+def test_eval_refuses_aliased_outputs_before_spending_tokens(tmp_path, monkeypatch, alias_kind):
+    seen = []
+    _patch_eval_main(monkeypatch, seen)
+    out = tmp_path / "out.jsonl"
+    out.write_text("keep receipt\n")
+    trace = tmp_path / "trace.jsonl"
+    if alias_kind == "receipt":
+        trace = out
+    elif alias_kind == "summary":
+        trace = out.with_suffix(".summary.json")
+        trace.write_text("keep summary\n")
+    elif alias_kind == "symlink":
+        trace.symlink_to(out)
+    else:
+        trace.hardlink_to(out)
+
+    prior_trace = trace.read_text()
+    with pytest.raises(SystemExit) as exc:
+        ev.main(["--source", "export", "--endpoint", "http://e",
+                 "--model", "m", "--out", str(out), "--trace-out", str(trace)])
+    assert exc.value.code == 2
+    assert seen == []
+    assert out.read_text() == "keep receipt\n"
+    assert trace.read_text() == prior_trace
+
+
 def test_eval_main_explicit_max_tokens_wins(tmp_path, monkeypatch):
     seen = []
     _patch_eval_main(monkeypatch, seen)
@@ -396,7 +590,56 @@ def test_harvest_main_rejects_duplicate_basename_runs(tmp_path):
     pa.write_text(json.dumps(_trace_row("oa-pub-040", "a", True)) + "\n")
     pb.write_text(json.dumps(_trace_row("oa-pub-040", "b", False,
                                         body=LOSE_BODY, verdict="fail")) + "\n")
-    import pytest
     with pytest.raises(SystemExit, match="run names must be unique"):
         hv.main(["--traces", str(pa), str(pb),
                  "--out", str(tmp_path / "gen8.jsonl")])
+
+
+# ---------------------------------------------------------------------------
+# eval CLI: numeric selection args must refuse silent mis-slicing
+# ---------------------------------------------------------------------------
+
+def _patch_eval_tasks(monkeypatch, seen, tasks):
+    def fake_chat(endpoint, model, messages, max_tokens, api_key=""):
+        seen.append(max_tokens)
+        return WIN_BODY, _sample(), 0.01
+    monkeypatch.setattr(ev, "load_public_tasks", lambda source: list(tasks))
+    monkeypatch.setattr(ev, "chat_with_usage", fake_chat)
+    monkeypatch.setattr(v5, "verify_apple_pair", lambda *a, **k: dict(PASS))
+
+
+def test_eval_main_refuses_negative_selection_counts(tmp_path, monkeypatch, capsys):
+    """``--tasks -1`` used to slice ``tasks[:-1]`` and quietly drop the last
+    pinned task (only ``<= -93`` hit the empty guard); ``--turns 0`` ran one
+    turn per task while the summary stamped ``turns: 0``; a negative
+    ``--completion-cap`` silently disabled the runaway-spend cap."""
+    import pytest
+    for flag, value, message in [("--tasks", "-1", "--tasks must be nonnegative"),
+                                 ("--turns", "0", "--turns must be at least 1"),
+                                 ("--completion-cap", "-5",
+                                  "--completion-cap must be nonnegative")]:
+        seen = []
+        _patch_eval_tasks(monkeypatch, seen, TASKS[:3])
+        out = tmp_path / "out.jsonl"
+        with pytest.raises(SystemExit) as exc:
+            ev.main(["--source", "export", "--endpoint", "http://e",
+                     "--model", "m", "--out", str(out),
+                     flag, value, "--timing-iters", "0"])
+        assert exc.value.code == 2, (flag, value)
+        assert message in capsys.readouterr().err
+        # refused before any endpoint spend, leaving no receipt or summary
+        assert seen == [], (flag, value)
+        assert not out.exists() and not out.with_suffix(".summary.json").exists()
+
+
+def test_eval_main_tasks_cap_counts_from_the_head(tmp_path, monkeypatch):
+    seen = []
+    _patch_eval_tasks(monkeypatch, seen, TASKS[:3])
+    out = tmp_path / "out.jsonl"
+    assert ev.main(["--source", "export", "--endpoint", "http://e",
+                    "--model", "m", "--out", str(out),
+                    "--tasks", "2", "--timing-iters", "0"]) == 0
+    rows = [json.loads(line) for line in out.read_text().splitlines()]
+    assert [r["task_id"] for r in rows] == [t.task_id for t in TASKS[:2]]
+    summary = json.loads(out.with_suffix(".summary.json").read_text())
+    assert summary["turns"] == 1 and summary["completion_cap"] == 1024

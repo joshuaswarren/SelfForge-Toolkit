@@ -46,7 +46,12 @@ fills that gap on our harness.
 4. **Compare** (`run --generalist NAME`): the team arm swaps adapters per
    row's role; the generalist arm attaches one adapter and never swaps.
    Receipts are provenance ledgers: per row, the role, the adapter attached
-   at call time, and whether the row triggered a swap.
+   at call time, and whether the row triggered a swap. Every request is
+   greedy (`temperature` 0, recorded as `sampling`), so the arms differ by
+   their adapters and not by the draw. A row needs a prompt field
+   (`prompt`, `problem`, `question`, `task` or `instruction`); a row without
+   one is refused before the first request, because the row itself holds the
+   reference answer.
 
 ## Darkhorse Crew wiring
 

@@ -1,0 +1,125 @@
+# Kernel specification proof track (G14)
+
+SelfForge's kernel-spec proof track turns small kernel contracts into solver-checked
+training and verification signals. The contracts live in SMT-LIB v2 files under
+`specs/kernel/`; `specs/kernel/manifest.json` assigns each file a proof id, curriculum
+split, expected solver result and human-readable property.
+
+The first obligations are quantifier-free bit-vector (`QF_BV`) contracts:
+
+| Proof | Split | Property | Expected |
+|---|---|---|---|
+| `relu-zero-preserving` | training | signed 32-bit ReLU maps zero to zero | `unsat` |
+| `bitwise-mux-zero-mask` | training | a zero mask selects the false operand | `unsat` |
+| `relu-nonnegative` | verification | signed 32-bit ReLU never returns negative | `unsat` |
+| `clamp-s32-bounds` | verification | signed clamp stays inside `[-5, 7]` | `unsat` |
+| `uavg-exact-no-overflow` | verification | the overflow-safe unsigned average equals the widened exact average | `unsat` |
+| `bitwise-mux-select` | verification | an all-zero/all-one mask selects the false/true operand | `unsat` |
+
+For a correctness proof the `.smt2` file asserts the *negation* of the desired
+property. `unsat` means the solver found no counterexample. SAT witness queries can be
+added for curriculum generation, but they are not correctness proofs.
+
+These are solver-defined **reference semantics** for the training track. They do not by
+themselves prove that a pre-existing CUDA, Triton, Metal or Python kernel implements the
+same behavior; connecting a concrete kernel to a spec requires the usual execution/parity
+gate. Their role here is to provide a precise oracle and release obligation for generated
+kernels and proof-producing training runs. The runner accepts only pure `QF_BV`
+declarations, definitions and assertions: interactive commands such as `check-sat`,
+`get-model`, `set-option`, `push` and `pop` are rejected before solving.
+
+## Run the verification pass
+
+```sh
+python3 scripts/kernel_spec_prover.py verify \
+  --out data/receipts/kernel_spec_proofs_receipt.json
+```
+
+Use `--split verification` for only the release-gating verification obligations. The
+runner uses the `z3-solver` Python package and exits nonzero if any proof obligation is
+missing, malformed, times out, or returns a status different from the manifest.
+
+## Machine-check the receipt
+
+```sh
+python3 scripts/kernel_spec_prover.py check \
+  --receipt data/receipts/kernel_spec_proofs_receipt.json
+```
+
+The check is not a string comparison against a blessed output. It recomputes:
+
+1. the canonical `payload_sha256` over the receipt payload;
+2. the solver and verifier provenance and split summaries;
+3. the manifest SHA-256 named by the receipt;
+4. every `.smt2` file's byte length and SHA-256;
+5. every solver result against the manifest's expected result; and
+6. the pass counts and verdict.
+
+Timestamps, elapsed timings and solver diagnostic prose are metadata and are deliberately
+excluded from that comparison. A receipt edited after the fact fails even if its editor
+repairs the payload digest, because the solver-backed evidence is rerun from the current
+spec bytes. The proof dependency is pinned (`z3-solver==5.5.0.0`) so the committed receipt's
+solver provenance is reproducible; bumping the solver requires regenerating the receipt.
+
+Paths passed to the CLI are resolved relative to the repository checkout that contains
+`scripts/kernel_spec_prover.py`, not the caller's current directory, unless they are
+absolute. This makes CI and training-runner invocation independent of their working
+directory.
+
+## Lean 4 kernel-proof benchmark
+
+The `lean4-kernel-proofs` job in `.github/workflows/ci.yml` runs the same Lean 4
+benchmark as Coreglass: its `tools/lean_proof_bench.py` and `proofs/lean/` suite from a
+pinned commit, on the same pinned Lean 4.5.0 archive. `scripts/lean_kernel_proof_gate.py`
+then prints PASS or FAIL for each proof file in the job summary. The job fails when a
+proof fails, or when a proof file or theorem in the script's `REQUIRED` list is missing.
+
+To run it locally with Lean 4.5.0 and a Coreglass checkout next to this one:
+
+```sh
+python3 ../coreglass/tools/lean_proof_bench.py --out /tmp/lean-proof-evidence.json
+python3 scripts/lean_kernel_proof_gate.py /tmp/lean-proof-evidence.json
+```
+
+### The committed Lean 4 receipt
+
+The job also keeps `data/receipts/lean_kernel_proofs_receipt.json`
+(schema `lean-kernel-proof-receipt/1`) current. It records the pinned Coreglass
+ref, the suite SHA-256, the pinned Lean version and one status per required
+theorem, sealed by a canonical `payload_sha256` — the same tamper seal as
+`kernel_spec_proofs_receipt.json`. After every benchmark run CI regenerates the
+receipt from the measured evidence (`--write`), machine-checks it (`--check`),
+and machine-checks the committed copy against the pinned `proofs/lean` bytes.
+The job fails when the receipt is missing, stale (pinned ref or suite bytes
+moved without regenerating), edited after the fact, or records a failed or
+missing required theorem. The receipt is evidence to recompute, not the source
+of truth: a training row that cites one of these Lean theorems is rewarded only
+while this check exits 0 on the current checkout.
+
+```sh
+python3 scripts/lean_kernel_proof_gate.py --write /tmp/lean-proof-evidence.json \
+  --out data/receipts/lean_kernel_proofs_receipt.json
+python3 scripts/lean_kernel_proof_gate.py --check \
+  data/receipts/lean_kernel_proofs_receipt.json --suite ../coreglass/proofs/lean
+```
+
+Bumping the pinned Coreglass ref means updating `REQUIRED` and `COREGLASS_REF`
+in `scripts/lean_kernel_proof_gate.py`, rerunning the benchmark and committing
+the regenerated receipt in the same change.
+
+## Training use
+
+Training rows may cite a proof id and receive a binary reward only after this runner
+reproduces the expected solver status for the referenced spec bytes. The `training`
+split is a curriculum of smaller obligations; the `verification` split is the release
+gate. Do not train against the receipt text itself: the receipt is evidence to recompute,
+not the source of truth. A reward for a generated concrete kernel must additionally pass
+an execution/parity harness against these reference semantics; solver success on the spec
+alone is not evidence that the generated kernel binary is correct.
+
+## Add a proof
+
+1. Add a new `.smt2` obligation under `specs/kernel/`.
+2. Add it to `specs/kernel/manifest.json` with a unique id, split and expected status.
+3. Run `verify`, inspect the failing/passing row, then commit the updated receipt.
+4. Run `check` in the same job and keep its exit status in CI or the local run log.

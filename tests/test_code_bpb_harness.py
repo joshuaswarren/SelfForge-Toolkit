@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import math
+import random
 import subprocess
 import sys
 from pathlib import Path
@@ -76,11 +77,17 @@ def test_a_heterogeneous_side_gets_a_nonzero_ci_of_its_own():
     assert side["ci95"][0] < side["bpb"] < side["ci95"][1]
 
 
+def _legacy_sample_bpb(repos, rng):
+    """Seeded record-by-record reference, independent of report aggregation."""
+    names = sorted(repos)
+    selected = {name: repos[name] for name in (rng.choice(names) for _ in names)}
+    records = [r for items in selected.values() for r in items.values()]
+    return sum(r["nats"] for r in records) / (sum(r["bytes"] for r in records) * cb.LN2)
+
+
 def test_ci_is_percentile_not_extreme():
     # Replicate the seeded draws and require the 2.5/97.5 percentiles, not the
     # observed minimum and maximum of the bootstrap samples.
-    import random
-
     rows = ([_rec(f"a{i}", f"p{i}", "private_file", rate * 100, 100) for i, rate in enumerate((1.0, 2.0, 3.0, 4.0))]
             + [_rec(f"d{i}", f"q{i}", "recent_diff", rate * 100, 100) for i, rate in enumerate((1.5, 2.5, 3.5, 4.5))])
     sides = cb.load_records(rows)
@@ -88,8 +95,8 @@ def test_ci_is_percentile_not_extreme():
     report = cb.bpb_report(sides, private_weight=weight, bootstraps=bootstraps, seed=seed)
     rng = random.Random(seed)
     samples = sorted(
-        weight * cb._side_bpb(cb._draw_repos(sides["private_file"], rng))
-        + (1 - weight) * cb._side_bpb(cb._draw_repos(sides["recent_diff"], rng))
+        weight * _legacy_sample_bpb(sides["private_file"], rng)
+        + (1 - weight) * _legacy_sample_bpb(sides["recent_diff"], rng)
         for _ in range(bootstraps))
     lo, hi = report["combined"]["ci95"]
     assert samples[0] < lo < samples[-1]      # percentiles, not the extremes
@@ -97,29 +104,54 @@ def test_ci_is_percentile_not_extreme():
     assert hi == samples[math.ceil(0.975 * bootstraps) - 1]
 
 
-def test_bootstrap_draws_whole_repos_only():
-    import random
+@pytest.mark.parametrize("bootstraps", [1, 41, 160])
+def test_bootstrap_matches_record_reference_for_uneven_repos(bootstraps):
+    # Unsorted names and different repo counts per side expose accidental
+    # changes in the draw stream. Vary both byte counts and item losses.
+    sides = cb.load_records(
+        _rec(f"i{item}", f"r{repo}", side, (1 + item + repo**2) / 13, 60 + item * repo)
+        for side, n_repos in zip(cb.SIDES, (7, 4))
+        for repo in reversed(range(n_repos))
+        for item in range(2 + repo)
+    )
+    seed, weight = 13, 0.73
+    report = cb.bpb_report(sides, private_weight=weight, bootstraps=bootstraps, seed=seed)
+    rng = random.Random(seed)
+    samples = [
+        (_legacy_sample_bpb(sides["private_file"], rng), _legacy_sample_bpb(sides["recent_diff"], rng))
+        for _ in range(bootstraps)
+    ]
 
-    sides = _sides()
-    rng = random.Random(7)
-    for _ in range(200):
-        for side in cb.SIDES:
-            repos = sides[side]
-            draw = cb._draw_repos(repos, rng)
-            assert set(draw) <= set(repos)
-            # Every item of a drawn repo is present: whole repos, never single items.
-            assert all(draw[n] is repos[n] for n in draw)
+    def percentile_pair(values):
+        values = sorted(values)
+        return [values[math.floor(0.025 * bootstraps)], values[math.ceil(0.975 * bootstraps) - 1]]
+
+    assert report["sides"]["private_file"]["ci95"] == pytest.approx(
+        percentile_pair(p for p, _ in samples), rel=1e-14)
+    assert report["sides"]["recent_diff"]["ci95"] == pytest.approx(
+        percentile_pair(d for _, d in samples), rel=1e-14)
+    assert report["combined"]["ci95"] == pytest.approx(
+        percentile_pair(weight * p + (1 - weight) * d for p, d in samples), rel=1e-14)
 
 
-def test_draw_sequences_differ_across_seeds():
-    import random
+def test_report_does_not_revisit_items_during_bootstrap():
+    class TrackedItems(dict):
+        scans = 0
 
-    sides = _sides()
-    one = [sorted(cb._draw_repos(sides["private_file"], random.Random(1))) for _ in range(40)]
-    # A fresh Random(2) per draw would make every row identical, so build one RNG.
-    rng_two = random.Random(2)
-    two = [sorted(cb._draw_repos(sides["private_file"], rng_two)) for _ in range(40)]
-    assert one != two
+        def values(self):
+            self.scans += 1
+            return super().values()
+
+    sides = {side: {name: TrackedItems(items) for name, items in repos.items()}
+             for side, repos in _sides().items()}
+    cb.bpb_report(sides, bootstraps=123)
+    assert all(items.scans <= 2 for repos in sides.values() for items in repos.values())
+
+
+def test_bootstrap_uses_seed():
+    intervals = {tuple(cb.bpb_report(_sides(), bootstraps=1, seed=seed)["combined"]["ci95"])
+                 for seed in range(10)}
+    assert len(intervals) > 1
 
 
 def test_ci_is_deterministic_per_seed():

@@ -1,0 +1,51 @@
+name: agent-scope vectorized benchmark
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/agent-scope-benchmark.yml'
+      - 'scripts/agent_scope.py'
+      - 'scripts/bench_agent_scope.py'
+      - 'tests/test_agent_scope.py'
+
+permissions:
+  contents: read
+
+jobs:
+  agent-scope-abba:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install PyTorch CPU and NumPy verification dependencies
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.6"
+          python -m pip install --only-binary=:all: pytest numpy
+      - name: Verify agent_scope parity and edge-case tests
+        run: python -m pytest -q tests/test_agent_scope.py
+      - name: Compare with the exact PR base
+        shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          OMP_NUM_THREADS: '2'
+          OPENBLAS_NUM_THREADS: '2'
+        run: |
+          git show "$PR_BASE_SHA:scripts/agent_scope.py" > "$RUNNER_TEMP/agent_scope_before.py"
+          python scripts/bench_agent_scope.py --baseline "$RUNNER_TEMP/agent_scope_before.py" --threads 2 | tee agent-scope-abba.json
+          {
+            printf '### agent_scope distributional monitoring, matched CPU ABBA\n\n'
+            printf 'Base: `%s` · Tested tree: `%s`\n' "$PR_BASE_SHA" "$(git rev-parse HEAD)"
+            printf '\n```json\n'
+            cat agent-scope-abba.json
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-scope-abba
+          path: agent-scope-abba.json

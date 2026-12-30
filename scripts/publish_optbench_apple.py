@@ -70,7 +70,24 @@ def run_publish(
             stage / "data" / "public_benchmark.jsonl")
         receipt["export"] = export
         receipt["validation"] = check
-        receipt["ok"] = bool(export.get("validation_ok", True)) and check["ok"]
+        problems = []
+        if not check.get("ok"):
+            where = check.get("first_bad_row")
+            problems.append("validation refused the staged jsonl"
+                            + (f" at row {where}" if where is not None else ""))
+        if "validation_ok" not in export:
+            # an export result without the verdict is a shape change, not a
+            # pass: guessing True would publish whatever went wrong
+            problems.append("export result carried no validation_ok; refusing to guess")
+        elif not export.get("validation_ok"):
+            problems.append("export failed")
+        rows = check.get("rows", export.get("rows"))
+        if isinstance(rows, bool) or not isinstance(rows, int) or rows <= 0:
+            # validate_public_jsonl ok=True says the file parses, not that it
+            # has content: a syntactically valid empty export must not upload
+            problems.append(f"staged export has {rows!r} rows; refusing to publish an empty benchmark")
+        receipt["refusal"] = "; ".join(problems) if problems else None
+        receipt["ok"] = not problems
         return receipt
 
     if dry_run:
@@ -108,8 +125,14 @@ def main(argv: list[str] | None = None) -> int:
                     help="full export + validation in a temp dir; writes nothing, uploads nothing")
     args = ap.parse_args(argv)
 
-    receipt = run_publish(args.out, dry_run=args.dry_run,
-                          upload=args.upload, repo=args.repo)
+    try:
+        receipt = run_publish(args.out, dry_run=args.dry_run,
+                              upload=args.upload, repo=args.repo)
+    except (OSError, ValueError) as exc:
+        # a refused staging dir or unreadable export is a gate failure with a
+        # message, not a traceback; nothing uploads either way
+        print(f"publish_optbench_apple: {exc}", file=sys.stderr)
+        return 2
     print(json.dumps(receipt, indent=2))
     return 0 if receipt["ok"] else 1
 

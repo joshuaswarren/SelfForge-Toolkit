@@ -6,6 +6,7 @@ fetch-patch tests is a loopback server. Nothing leaves the temporary directory. 
 """
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import http.server
@@ -230,6 +231,20 @@ def test_a_patch_is_refused_when_a_tensor_moved_resized_or_went_missing(tmp_path
         g.make_patch(old, renamed, tmp_path / "p.gguf")
 
 
+def test_patch_publication_never_reuses_an_existing_staging_path(files):
+    out = files["patch"].with_name("new.patch.gguf")
+    old_names = [
+        out.with_name(f".{out.name}.{os.getpid()}.tmp"),
+        out.with_name(f".{out.name}.json.{os.getpid()}.tmp"),
+    ]
+    for path in old_names:
+        path.write_bytes(b"prior file, not ours to overwrite")
+
+    assert g.make_patch(files["old"], files["new"], out)["result"] == files["manifest"]["result"]
+    assert g.load_manifest(out)["tensors"] == files["manifest"]["tensors"]
+    assert all(p.read_bytes() == b"prior file, not ours to overwrite" for p in old_names)
+
+
 def test_a_patch_of_nothing_is_refused(tmp_path):
     old = write_model(tmp_path / "old.gguf")
     same = write_model(tmp_path / "same.gguf")
@@ -348,6 +363,62 @@ def test_the_old_file_can_be_kept(files):
 # ---- graft: what it refuses, with the target as it was -------------------------------------------------------------
 def unchanged(files) -> bool:
     return files["old"].read_bytes() == files["old_bytes"] and litter(files["old"].parent) == []
+
+
+@pytest.mark.parametrize("dry_run", [False, True], ids=["graft", "dry-run"])
+@pytest.mark.parametrize("reserved_input", ["patch", "patch-link", "target-blob"])
+def test_graft_does_not_reap_a_live_input_with_a_staging_name(files, reserved_input, dry_run):
+    target, patch = files["old"], files["patch"]
+    reserved = target.with_name(".model.gguf.graft-99999.tmp")
+    if reserved_input == "patch":
+        patch = patch.rename(reserved)
+    elif reserved_input == "patch-link":
+        patch.rename(reserved)
+        patch.symlink_to(reserved)
+    else:
+        target.rename(reserved)
+        target.symlink_to(reserved)
+    base_bytes, patch_bytes = target.read_bytes(), patch.read_bytes()
+
+    with pytest.raises(g.Refused, match="input .* has the name of a graft temporary file"):
+        g.graft(target, patch, dry_run=dry_run, replace_symlink=True, log=lambda _: None)
+
+    assert target.read_bytes() == base_bytes and patch.read_bytes() == patch_bytes
+    assert litter(target.parent) == [reserved.name]
+@pytest.mark.parametrize("dry_run", [False, True], ids=["graft", "dry-run"])
+@pytest.mark.parametrize("change", ["direct", "cache-link", "cache-blob"])
+def test_a_replacement_during_graft_is_not_clobbered(files, monkeypatch, dry_run, change):
+    target = files["old"]
+    symlink = change != "direct"
+    if symlink:
+        blob = target.with_name("cached-blob")
+        target.rename(blob)
+        target.symlink_to(blob.name)
+    other = write_model(target.with_name("other.gguf"), {"output.weight": 2})
+    other_bytes = other.read_bytes()
+    write_grafted = g._write_grafted
+
+    def replace_after_copy(*args, **kwargs):
+        hashes = write_grafted(*args, **kwargs)
+        if change == "cache-link":
+            target.unlink()
+            target.symlink_to(other.name)
+        elif change == "cache-blob":
+            os.replace(other, blob)
+        else:
+            os.replace(other, target)
+        return hashes
+
+    monkeypatch.setattr(g, "_write_grafted", replace_after_copy)
+    with pytest.raises(g.Refused, match="target changed while the graft was being prepared"):
+        g.graft(target, files["patch"], replace_symlink=symlink, dry_run=dry_run, log=lambda _: None)
+    assert target.is_symlink() == symlink and target.read_bytes() == other_bytes
+    assert litter(target.parent) == []
+    assert not Path(str(target) + g.RECEIPT_SUFFIX).exists()
+    if change == "cache-link":
+        assert blob.read_bytes() == files["old_bytes"]
+    elif change == "cache-blob":
+        assert target.readlink() == Path(blob.name)
 
 
 def test_a_file_the_patch_was_not_made_from_is_refused_before_anything_is_written(files):
@@ -529,6 +600,29 @@ def test_a_temporary_file_that_does_not_read_back_as_written_is_refused(files, m
     assert unchanged(files)
 
 
+def test_a_temp_mode_failure_releases_the_graft_descriptor(files, monkeypatch):
+    opened = []
+
+    def fail_mode(fd, mode):
+        opened.append(fd)
+        raise OSError(1, "cannot set temporary mode")
+
+    monkeypatch.setattr(g.os, "fchmod", fail_mode)
+    with pytest.raises(OSError, match="cannot set temporary mode"):
+        g.graft(files["old"], files["patch"], log=lambda _: None)
+    try:
+        assert unchanged(files) and len(opened) == 1
+        with pytest.raises(OSError) as caught:
+            os.fstat(opened[0])
+        assert caught.value.errno == errno.EBADF
+    finally:
+        for fd in opened:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def test_a_rename_that_fails_leaves_the_target_alone(files, monkeypatch):
     _fail_once(monkeypatch, g.os, "replace", lambda n, src, *_: ".graft-" in Path(src).name, OSError(1, "Operation not permitted"))
     with pytest.raises(OSError):
@@ -568,9 +662,12 @@ def test_a_linked_target_is_not_given_a_second_name(files, monkeypatch):
     assert sha(files["old"]) == sha(files["new"]) and litter(files["old"].parent) == []
 
 
+@pytest.mark.parametrize("linked", [False, True], ids=["file", "symlink"])
 @pytest.mark.parametrize("fault", ["wrong-file", "wrong-tensors", "flush"])
-def test_a_failure_after_the_swap_puts_the_old_file_back(files, monkeypatch, fault):
+def test_a_failure_after_the_swap_puts_the_old_file_back(files, monkeypatch, fault, linked):
     inode, said = os.stat(files["old"]).st_ino, []
+    if linked:  # the hub cache names the file by its hash, and the snapshot path is a link to it
+        files["old"].symlink_to(files["old"].rename(files["tmp"] / "blob"))
     if fault == "wrong-file":  # something else wrote the name between the rename and the check
         real = g._verify_swapped
         other = {**{name: 1 for name in BLK40}, "output.weight": 9}  # the new blk.40, and not the file that was verified
@@ -581,6 +678,31 @@ def test_a_failure_after_the_swap_puts_the_old_file_back(files, monkeypatch, fau
     else:  # the directory flush after the rename fails: the rename may not have reached the disk
         _fail_once(monkeypatch, g, "_fsync_dir", lambda n, *_: n == 2, OSError(5, "Input/output error"))
     with pytest.raises((g.Refused, OSError)):
+        g.graft(files["old"], files["patch"], replace_symlink=linked, log=said.append)
+    assert unchanged(files)
+    assert os.stat(files["old"]).st_ino == inode, "the very file from before, by the rollback link"
+    assert any("rolled back" in line for line in said)
+    monkeypatch.undo()
+    monkeypatch.setattr(g, "CHUNK", 4096)
+    assert g.graft(files["old"], files["patch"], replace_symlink=linked,
+                   log=lambda _: None)["status"] == "grafted"  # and it can be tried again
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt(), OSError(5, "Input/output error")], ids=["interrupt", "io-error"])
+def test_a_failure_as_the_rename_returns_puts_the_old_file_back(files, monkeypatch, error):
+    """The rename commits, and the failure is raised as the call returns - where a signal is delivered, before the
+    code can note the swap. It must be rolled back, not cleaned up: that would remove the backup, the old file's
+    last other name, and leave the file that was never checked at the target."""
+    inode, said = os.stat(files["old"]).st_ino, []
+    real = os.replace
+
+    def replace(src, dst):
+        real(src, dst)
+        if ".graft-" in Path(src).name:  # the swap, and not the receipt's or the rollback's rename
+            raise error
+
+    monkeypatch.setattr(os, "replace", replace)
+    with pytest.raises(type(error)):
         g.graft(files["old"], files["patch"], log=said.append)
     assert unchanged(files)
     assert os.stat(files["old"]).st_ino == inode, "the very file from before, by the rollback link"
@@ -608,6 +730,20 @@ def test_a_rollback_that_cannot_be_done_says_where_the_old_file_is(files, monkey
     assert g.main(["graft", "--target", str(files["old"]), "--patch", str(files["patch"])]) == 1
     assert capsys.readouterr().err.startswith("NOT ROLLED BACK  the graft failed after the rename")
     assert backup.read_bytes() == files["old_bytes"]
+
+
+def test_a_rollback_with_a_failed_directory_sync_is_not_reported_as_durable(files, monkeypatch, capsys):
+    target = files["old"]
+    monkeypatch.setattr(g, "tensor_state", _states(g.tensor_state, ["pre", "unknown"]))
+    _fail_once(monkeypatch, g, "_fsync_dir", lambda n, *_: n == 3, OSError(5, "Input/output error"))
+
+    assert g.main(["graft", "--target", str(target), "--patch", str(files["patch"])]) == 1
+
+    captured = capsys.readouterr()
+    assert "rollback durability could not be confirmed" in captured.err
+    assert str(target) in captured.err
+    assert "rolled back:" not in captured.out
+    assert unchanged(files)
 
 
 def test_a_failure_of_the_disk_is_a_message_and_exit_1_not_a_traceback(files, monkeypatch, capsys):
@@ -1160,13 +1296,16 @@ def test_a_link_whose_file_is_gone_is_not_passed_over(files):
         assert said[1:] == [f"MISSING  {second}: a link to ../../blobs/0000, which is not there; download the file again"]
 
 
-def test_a_shard_that_is_not_there_at_all_is_not_passed_over(files, capsys):
+@pytest.mark.parametrize("blocked_shard", [False, True], ids=["absent", "directory"])
+def test_a_missing_shard_is_not_passed_over(files, capsys, blocked_shard):
     """A download that died between the shards: what is there is right, and it is half a model."""
     cache = files["tmp"] / "download"
     cache.mkdir()
     first, second = (cache / f"model-0000{n}-of-00002.gguf" for n in (1, 2))
     first.write_bytes(files["new"].read_bytes())
     os.utime(first, (AFTER, AFTER))
+    if blocked_shard:
+        second.mkdir()
     release = release_table(files["tmp"] / "release.json", {first.name: (files["old"], files["new"])})
     for how in ({"manifest": files["manifest"]}, {"date_only": True}, {"release": release}):
         said = []
@@ -1175,6 +1314,8 @@ def test_a_shard_that_is_not_there_at_all_is_not_passed_over(files, capsys):
         assert g.check_cache([first], log=lambda _: None, **how) is True, "a shard asked for by name answers for itself"
     assert g.main(["check", str(cache), "--release-file", str(files["tmp"] / "release.json")]) == 1
     assert "REFUSED  do not retrain" in capsys.readouterr().out
+    if blocked_shard:
+        second.rmdir()
     second.write_bytes(files["new"].read_bytes())
     assert g.check_cache([cache], release=release, log=lambda _: None) is True
 
@@ -1319,7 +1460,10 @@ class _Hub(http.server.BaseHTTPRequestHandler):
         body = s.data if s.ignore_range else s.data[first:last + 1]
         self.send_response(200 if s.ignore_range else 206)
         if not s.ignore_range:
-            self.send_header("Content-Range", f"bytes {first}-{last}/{len(s.data)}")
+            # lie_range answers 206 with a well-formed Content-Range that is not the one the
+            # client asked for, and the body it did ask for: only the header lies.
+            self.send_header("Content-Range", f"bytes 0-{len(s.data) - 1}/{len(s.data)}"
+                             if s.lie_range else f"bytes {first}-{last}/{len(s.data)}")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if s.drops:
@@ -1337,7 +1481,7 @@ def hub(files, monkeypatch):
     """`files`, with the published file behind a loopback server and a release table that names it."""
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Hub)
     server.data, server.seen, server.sent = files["new"].read_bytes(), [], 0
-    server.drops, server.drop_after, server.ignore_range, server.status = 0, 0, False, None
+    server.drops, server.drop_after, server.ignore_range, server.status, server.lie_range = 0, 0, False, None, False
     threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
     monkeypatch.setattr(g, "HUB", f"http://127.0.0.1:{server.server_port}")
     monkeypatch.setattr(g, "RETRY_WAIT", 0)
@@ -1547,6 +1691,41 @@ def test_the_table_in_the_repository_describes_the_update_of_7_december():
     assert (len(files), len(changed)) == (51, 24)
 
 
+@pytest.mark.parametrize("break_it, error, says", [
+    # 206 whose Content-Range names bytes the client did not ask for, body correct: only the header lies.
+    (lambda s: vars(s).update(lie_range=True), g.Refused, "asked for"),
+    (lambda s: vars(s).update(status=416), g.Refused, "416"),
+])
+def test_a_range_answer_that_does_not_name_the_asked_bytes_writes_no_patch(files, hub, break_it, error, says):
+    break_it(hub)
+    with pytest.raises(error, match=says):
+        g.fetch_patch(files["old"], hub.out, hub.release, log=lambda _: None)
+    assert no_patch(hub) and files["old"].read_bytes() == files["old_bytes"]
+
+
+def test_a_corrupt_patch_or_target_header_refuses_and_leaves_the_target_whole(files, tmp_path):
+    """A header that no reader accepts must fail before anything is written, on either file."""
+    target = files["tmp"] / "cache" / "model.gguf"
+    good_patch = tmp_path / "patches" / "good.patch.gguf"
+    g.make_patch(files["old"], files["new"], good_patch)
+
+    raw = bytearray(files["patch"].read_bytes())
+    raw[0:8] = b"NOTGGUF!"
+    files["patch"].write_bytes(raw)
+    whole = sha(target)
+    with pytest.raises(g.BadInput, match="not a GGUF file that can be read"):
+        g.graft(target, files["patch"])
+    assert sha(target) == whole and litter(target.parent) == []
+
+    raw = bytearray(target.read_bytes())
+    raw[0:8] = b"NOTGGUF!"
+    target.write_bytes(raw)
+    corrupt = sha(target)
+    with pytest.raises(g.BadInput, match="not a GGUF file that can be read"):
+        g.graft(target, good_patch)
+    assert sha(target) == corrupt and litter(target.parent) == []
+
+
 @pytest.mark.parametrize("change", [
     {"schema": "x"}, {"repo": "nope"}, {"repo": "a/b/../c"}, {"new_revision": "main"}, {"select": []}, {"files": []},
     {"files": [{"path": "a.gguf", "size": 1, "old_sha256": "0" * 64}]},
@@ -1562,3 +1741,127 @@ def test_a_damaged_release_table_is_bad_input(tmp_path, change):
         g.load_release(path)
     with pytest.raises(g.BadInput):
         g.load_release(tmp_path / "missing.json")
+def test_check_with_no_paths_is_bad_input(tmp_path, capsys):
+    assert g.main(["check"]) == 2
+    assert "check needs a file, a directory or --repo" in capsys.readouterr().err
+
+
+def test_a_selection_that_matches_no_tensor_is_refused(files, tmp_path, capsys):
+    assert g.main(["make-patch", "--old", str(files["old"]), "--new", str(files["new"]),
+                   "--out", str(tmp_path / "none.gguf"), "--tensors", "does-not-exist.*"]) == 1
+    err = capsys.readouterr().err
+    assert "no tensor in" in err and "does-not-exist.*" in err and str(files["old"]) in err
+
+
+def test_changes_outside_the_selection_are_refused_with_a_widen_hint(files, tmp_path, capsys):
+    (tmp_path / "upstream2").mkdir()
+    wider = write_model(tmp_path / "upstream2" / "model.gguf",
+                        {**{n: 1 for n in BLK40}, "token_embd.weight": 3})
+    assert g.main(["make-patch", "--old", str(files["old"]), "--new", str(wider),
+                   "--out", str(tmp_path / "wide.gguf"), "--tensors", "blk.40.*"]) == 1
+    err = capsys.readouterr().err
+    assert "the files also differ outside" in err and "widen --tensors" in err
+
+
+def test_the_decoy_and_an_unchanged_selection_name_the_problem(files, tmp_path, capsys):
+    (tmp_path / "upstream3").mkdir()
+    decoy = write_model(tmp_path / "upstream3" / "model.gguf", {"blk.400.decoy.weight": 4})
+    assert g.main(["make-patch", "--old", str(files["old"]), "--new", str(decoy),
+                   "--out", str(tmp_path / "decoy.gguf"), "--tensors", "blk.40.*"]) == 1
+    err = capsys.readouterr().err
+    assert "the files also differ outside" in err and "blk.400.decoy.weight" in err
+
+    (tmp_path / "upstream4").mkdir()
+    same = write_model(tmp_path / "upstream4" / "model.gguf")
+    assert g.main(["make-patch", "--old", str(files["old"]), "--new", str(same),
+                   "--out", str(tmp_path / "same.gguf"), "--tensors", "blk.40.*"]) == 1
+    assert "same in both files: nothing to graft" in capsys.readouterr().err
+
+
+# ---- a model file is told by what it holds, and a flag that could do nothing is refused --------------------------------
+@pytest.mark.parametrize("name", ["9a246475f213489e57de82cea4838838f71d82c1", "MODEL.GGUF", "model.gguf.pre-graft"],
+                         ids=["hub-blob", "upper-case", "kept-backup"])
+def test_an_old_model_under_a_name_without_gguf_is_stale_and_not_passed_by_its_date(files, name, capsys):
+    """The hub cache keeps a model as a blob named by its hash. With the manifest at hand the old one was judged by
+    its date: UNVERIFIED with the advice to pass --manifest, and a pass with --date-only."""
+    blob = files["tmp"] / "blobs" / name
+    blob.parent.mkdir()
+    blob.write_bytes(files["old_bytes"])
+    os.utime(blob, (AFTER, AFTER))
+    when = g.parse_cutoff(g.DEFAULT_CUTOFF)
+    assert g.check_file(blob, files["manifest"], when) == {"verdict": "pre", "evidence": "content", "why": "3 tensors are the old ones"}
+    assert g.main(["check", str(blob), "--manifest", str(files["patch"]), "--date-only"]) == 1
+    assert f"STALE  {blob}" in capsys.readouterr().out
+    assert g.check_cache([blob.parent], manifest=files["manifest"], date_only=True, globs=("*",), log=lambda _: None) is False
+    blob.write_bytes(files["new"].read_bytes())
+    os.utime(blob, (BEFORE, BEFORE))  # the new file with a clock that was wrong
+    assert g.check_file(blob, files["manifest"], when, full=True)["verdict"] == "post"
+
+
+def test_half_a_model_under_a_name_without_gguf_is_not_passed_by_its_date(files):
+    half = files["tmp"] / "blobs" / "395c2816afa6350a6ad980d892c562912962d59c"
+    half.parent.mkdir()
+    half.write_bytes(files["old_bytes"][: len(files["old_bytes"]) // 2])
+    os.utime(half, (AFTER, AFTER))
+    result = g.check_file(half, None, g.parse_cutoff(g.DEFAULT_CUTOFF))
+    assert result["verdict"] == "unknown" and "not a whole GGUF" in result["why"]
+    assert g.check_cache([half], date_only=True, log=lambda _: None) is False
+    # what is no GGUF by its name or by its first bytes is still judged by its date, as --date-only is there for
+    note = files["tmp"] / "blobs" / "model.gguf.graft.json"
+    note.write_text("{}")
+    os.utime(note, (AFTER, AFTER))
+    assert g.check_file(note, files["manifest"], g.parse_cutoff(g.DEFAULT_CUTOFF))["verdict"] == "after-cutoff"
+
+
+def test_full_without_a_published_hash_is_bad_input_and_not_a_check_by_date(files, capsys):
+    """--full hashes the whole file against the manifest's result. Without a manifest it did nothing, and with
+    --date-only the file passed by its date under a flag that asks for every byte."""
+    os.utime(files["old"], (AFTER, AFTER))
+    for extra in ([], ["--date-only"]):
+        assert g.main(["check", str(files["old"]), "--full", *extra]) == 2
+        assert "--full hashes each whole file against the published one" in capsys.readouterr().err
+    with pytest.raises(g.BadInput, match="give --manifest"):
+        g.check_cache([files["old"]], full=True, date_only=True, log=lambda _: None)
+    assert g.check_cache([files["new"]], manifest=files["manifest"], full=True, log=lambda _: None) is True
+
+
+def test_the_hint_of_a_file_the_manifest_does_not_describe_does_not_ask_for_the_manifest(files, capsys):
+    other = write_model(files["tmp"] / "q4.gguf", tensors=TENSORS[:6])
+    os.utime(other, (AFTER, AFTER))
+    assert g.main(["check", str(other), "--manifest", str(files["patch"])]) == 1
+    out = capsys.readouterr().out
+    assert "the manifest does not describe this file" in out and "pass --manifest" not in out
+    assert "--date-only accepts the date" in out
+    assert g.main(["check", str(other)]) == 1
+    assert "pass --manifest to check its content" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("command", ["make-patch", "fetch-patch"])
+def test_the_manifest_beside_the_patch_is_not_written_over_a_file_the_patch_is_made_from(files, hub, command):
+    """OUT.json is written as well as OUT. A model whose name is the patch's name with .json was replaced by it."""
+    model = files["tmp"] / "cache" / "p.gguf.json"
+    os.link(files["old"], model)  # the cached model under a second name, which is the name of the manifest
+    out = files["tmp"] / "cache" / "p.gguf"
+    with pytest.raises(g.BadInput, match=r"p\.gguf\.json, the manifest beside --out, is .*which the patch is made from"):
+        if command == "make-patch":
+            g.make_patch(model, files["new"], out)
+        else:
+            g.fetch_patch(files["old"], out, hub.release, log=lambda _: None)
+    assert model.read_bytes() == files["old_bytes"] and not out.exists()
+
+
+@pytest.mark.parametrize("change", ["same-tensors", "same-file"])
+def test_a_manifest_that_changes_nothing_is_bad_input_and_does_not_pass_the_old_file(files, tmp_path, change, capsys):
+    """Its "new" tensors are the old ones, so `check` said PASS for the file from before the update."""
+    manifest = json.loads(json.dumps(files["manifest"]))
+    if change == "same-tensors":
+        for tensor in manifest["tensors"]:
+            tensor["new_sha256"] = tensor["old_sha256"]
+    else:
+        manifest["result"]["sha256"] = manifest["base"]["sha256"]
+    path = tmp_path / "nothing.json"
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(g.BadInput, match="it changes nothing"):
+        g.load_manifest(path)
+    assert g.main(["check", str(files["old"]), "--manifest", str(path)]) == 2
+    assert "it changes nothing" in capsys.readouterr().err

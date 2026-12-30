@@ -6,6 +6,7 @@ import math
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -397,3 +398,335 @@ def test_select_on_holdout_min_gain_and_empty_plans():
     assert report["decision"] == "HOLD"
     with pytest.raises(ValueError, match="at least one plan"):
         sap.select_on_holdout([], anchor, ckpts, _bowl_eval(torch.tensor([0.0])))
+
+
+# ---------------------------------------------------------------------------
+# Audit: TIES sign-election ties & atomic candidate export
+# ---------------------------------------------------------------------------
+
+def test_ties_merge_deltas_exact_tie_elects_no_sign():
+    """An exact weighted-mass tie has no consensus: the coordinate is zeroed,
+    matching adapter_soup_lab.merge_ties(base_sd=anchor) dense-mode behavior."""
+    d1 = torch.tensor([1.0, 2.0])
+    d2 = torch.tensor([-1.0, 1.0])  # coord 0 ties exactly; coord 1 agrees
+    merged = sap._ties_merge_deltas([d1, d2], [0.5, 0.5], 1.0)
+    assert merged[0].item() == 0.0  # never inherits one checkpoint's sign
+    assert merged[1].item() == pytest.approx(1.5)
+
+
+def test_materialize_ties_exact_tie_matches_adapter_soup_lab_merge_ties():
+    """The planner's ties materialization must stay equivalent to
+    adapter_soup_lab.merge_ties(base_sd=anchor) — including on exact ties."""
+    import adapter_soup_lab as lab  # noqa: E402
+
+    anchor = {"w": torch.tensor([5.0, 5.0]), "step": torch.tensor(7)}
+    cks = {
+        "c0": {"w": torch.tensor([6.0, 4.0]), "step": torch.tensor(7)},
+        "c1": {"w": torch.tensor([4.0, 6.0]), "step": torch.tensor(7)},
+    }
+    plan = sap.AllocationPlan(
+        name="ties_tie", strategy="uniform", window=("c0", "c1"),
+        weights=(0.5, 0.5), t_star=1.0, cos_theta=1.0, density=0.5, merge="ties")
+    m = sap.materialize(plan, anchor, cks)
+    lab_sd, _ = lab.merge_ties(
+        [anchor, cks["c0"], cks["c1"]], [0.0, 0.5, 0.5],
+        density=0.5, base_sd=anchor, scale=1.0)
+    assert torch.allclose(m["w"], lab_sd["w"])
+    assert torch.allclose(m["w"], anchor["w"])  # tie dropped -> anchor untouched
+    assert m["step"].item() == 7  # non-float buffer passes through in both
+
+
+def test_save_sd_is_atomic_with_no_temp_leftovers(tmp_path):
+    from safetensors.torch import load_file  # noqa: E402
+
+    d = tmp_path / "sd"
+    sap._save_sd({"w": torch.tensor([1.0, 2.0]), "step": torch.tensor(7)}, d)
+    assert [p.name for p in d.iterdir()] == ["model.safetensors"]
+    sd = load_file(str(d / "model.safetensors"))
+    assert torch.equal(sd["w"], torch.tensor([1.0, 2.0]))
+    assert sd["step"].item() == 7
+
+
+# ---------------------------------------------------------------------------
+# Parity & edge-case tests for vectorized Gram, radix selection & tiled merge
+# ---------------------------------------------------------------------------
+
+def _ref_plan_cosines(ckpts, anchor, window_sizes):
+    """Un-fused reference: flat delta_vector + pairwise delta_cosine per window."""
+    names = list(ckpts)
+    float_keys = sap._float_keys(anchor)
+    deltas = {name: sap.delta_vector(ckpts[name], anchor, float_keys) for name in names}
+    out = {}
+    for k in window_sizes:
+        win = tuple(names[-k:])
+        acc, count = 0.0, 0
+        for i in range(k):
+            for j in range(i + 1, k):
+                acc += sap.delta_cosine(deltas[win[i]], deltas[win[j]])
+                count += 1
+        out[win] = acc / count
+    return out
+
+
+def _ref_materialize(plan, anchor, ckpts):
+    """Un-fused FP64 reference matching pre-optimization materialize."""
+    out = {}
+    for k, a in anchor.items():
+        if not a.is_floating_point():
+            out[k] = a.clone()
+            continue
+        base = a.to(torch.float64)
+        deltas = [ckpts[c][k].to(torch.float64) - base for c in plan.window]
+        if plan.merge == "ties":
+            trimmed = []
+            for d in deltas:
+                flat_abs = d.abs().reshape(-1)
+                keep = max(1, int(math.ceil(flat_abs.numel() * plan.density)))
+                if keep >= flat_abs.numel():
+                    trimmed.append(d.clone())
+                else:
+                    th = torch.kthvalue(flat_abs, flat_abs.numel() - keep + 1).values
+                    trimmed.append(torch.where(d.abs() >= th, d, torch.zeros_like(d)))
+            mass = torch.zeros_like(base)
+            for tr, w in zip(trimmed, plan.weights):
+                mass = mass + tr * w
+            elected = torch.sign(mass)
+            num = torch.zeros_like(base)
+            den = torch.zeros_like(base)
+            for tr, w in zip(trimmed, plan.weights):
+                same = (tr != 0) & (torch.sign(tr) == elected) & (elected != 0)
+                num = num + torch.where(same, tr * w, torch.zeros_like(base))
+                den = den + torch.where(same, torch.full_like(base, w), torch.zeros_like(base))
+            merged = num / torch.where(den > 0, den, torch.ones_like(den))
+        else:
+            merged = torch.zeros_like(base)
+            for d, w in zip(deltas, plan.weights):
+                merged = merged + d * w
+        out[k] = (base + plan.t_star * merged).to(dtype=a.dtype)
+    return out
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32, torch.float64])
+def test_vectorized_plan_and_materialize_parity_across_dtypes_and_tile_boundaries(dtype):
+    """Covers multi-tile tensors (short final tile), packed small tensors,
+    0-D scalars, empty tensors, non-contiguous views, and tie-heavy deltas."""
+    g = torch.Generator().manual_seed(17)
+    # 40_003 crosses both 16_384 and 32_768 tile boundaries with an odd tail
+    big = torch.randn(40_003, generator=g).to(dtype)
+    mat_src = torch.randn(64, 96, generator=g).to(dtype)
+    anchor = {
+        "big": big,
+        "transposed": mat_src.T,          # non-contiguous strided view
+        "small_a": torch.randn(17, generator=g).to(dtype),
+        "small_b": torch.randn(5, 7, generator=g).to(dtype),
+        "scalar": torch.tensor(0.75, dtype=dtype),
+        "empty": torch.empty(0, 4, dtype=dtype),
+        "step": torch.tensor(12),
+    }
+    ckpts = {}
+    for idx in range(4):
+        scale = 0.01 if idx < 2 else 0.25
+        sd = {}
+        for k, v in anchor.items():
+            if not v.is_floating_point():
+                sd[k] = v.clone()
+            elif k == "transposed":
+                delta = (torch.randn(v.shape, generator=g) * scale).to(dtype)
+                sd[k] = (v.float() + delta.float()).to(dtype).T.contiguous().T
+            else:
+                delta = (torch.randn(v.shape, generator=g) * scale).to(dtype)
+                sd[k] = (v.float() + delta.float()).to(dtype)
+        # Inject exact sign-election ties and exact zeros into `big`
+        if idx == 0:
+            sd["big"][:200] = anchor["big"][:200]
+        elif idx == 1:
+            sd["big"][200:300] = (anchor["big"][200:300].float() + 0.5).to(dtype)
+        elif idx == 2:
+            sd["big"][200:300] = (anchor["big"][200:300].float() - 0.5).to(dtype)
+        ckpts[f"c{idx}"] = sd
+
+    ref_cos = _ref_plan_cosines(ckpts, anchor, (2, 3, 4))
+    for merge in ("linear", "ties"):
+        plans = sap.plan_allocations(
+            ckpts, anchor, window_sizes=(2, 3, 4), ema_decays=(0.7,),
+            density=0.35, merge=merge,
+        )
+        for plan in plans:
+            assert plan.cos_theta == pytest.approx(ref_cos[plan.window], rel=0, abs=1e-12)
+        for plan in (plans[0], plans[-1]):
+            got = sap.materialize(plan, anchor, ckpts)
+            ref = _ref_materialize(plan, anchor, ckpts)
+            for k in anchor:
+                assert got[k].shape == ref[k].shape and got[k].dtype == ref[k].dtype
+                if dtype is torch.float64:
+                    assert torch.allclose(got[k], ref[k], rtol=0, atol=1e-14)
+                else:
+                    assert torch.equal(got[k], ref[k]), f"{dtype} {merge} {k} mismatch"
+
+
+def test_streaming_two_pass_ties_threshold_matches_reference(monkeypatch):
+    """Force the bounded-memory streaming 2-pass top-16-bit threshold path
+    (including both exact-zero short-circuit and octave collection)."""
+    monkeypatch.setattr(sap, "_CPU_SELECT_MAX_ELEMS", 4096)
+    monkeypatch.setattr(sap, "_CPU_HIST_TILE_ELEMS", 2048)
+    g = torch.Generator().manual_seed(99)
+    anchor = {
+        "dense": torch.randn(10_000, generator=g, dtype=torch.bfloat16),
+        "mostly_zero": torch.randn(10_000, generator=g, dtype=torch.float32),
+        "all_equal": torch.zeros(10_000, dtype=torch.float32),
+    }
+    ckpts = {}
+    for i in range(3):
+        mz = anchor["mostly_zero"].clone()
+        mz[:1500] += (i + 1) * 0.25  # 85% zeros -> triggers zero short-circuit at density 0.30
+        ckpts[f"c{i}"] = {
+            "dense": (anchor["dense"].float() + 0.05 * torch.randn(10_000, generator=g)).bfloat16(),
+            "mostly_zero": mz,
+            "all_equal": torch.full((10_000,), float(i + 1) * 0.125, dtype=torch.float32),
+        }
+    plan = sap.AllocationPlan(
+        name="stream_ties", strategy="uniform", window=("c0", "c1", "c2"),
+        weights=(1 / 3, 1 / 3, 1 / 3), t_star=0.85, cos_theta=0.8,
+        density=0.30, merge="ties",
+    )
+    got = sap.materialize(plan, anchor, ckpts)
+    ref = _ref_materialize(plan, anchor, ckpts)
+    for k in anchor:
+        assert torch.equal(got[k], ref[k])
+
+
+def test_is_finite_tensor_covers_all_dtypes_and_special_values():
+    for dt in (torch.bfloat16, torch.float16, torch.float32, torch.float64):
+        finfo = torch.finfo(dt)
+        ok = torch.tensor([0.0, -0.0, finfo.tiny, finfo.max, -finfo.max], dtype=dt)
+        assert sap._is_finite_tensor(ok)
+        assert sap._is_finite_tensor(torch.empty(0, dtype=dt))
+        for bad_val in (float("nan"), float("inf"), float("-inf")):
+            t = torch.zeros(128, dtype=dt)
+            t[77] = bad_val
+            assert not sap._is_finite_tensor(t)
+            assert not sap._is_finite_tensor(t.reshape(8, 16).T)  # non-contiguous
+
+
+def test_plan_allocations_validates_inactive_checkpoints_and_handles_zero_inactive_delta():
+    """Checkpoints outside max_window still get finiteness checks, while a
+    zero-magnitude inactive checkpoint does not spuriously reject active windows."""
+    anchor = _sd([1.0, 2.0])
+    # c0 == anchor (zero delta), but window_sizes=(2,) only evaluates (c1, c2)
+    ckpts = {"c0": _sd([1.0, 2.0]), "c1": _sd([2.0, 2.0]), "c2": _sd([2.0, 2.5])}
+    plans = sap.plan_allocations(ckpts, anchor, window_sizes=(2,), ema_decays=())
+    assert len(plans) == 1 and plans[0].window == ("c1", "c2")
+
+    bad_ckpts = dict(ckpts)
+    bad_ckpts["c0"] = _sd([float("nan"), 2.0])
+    with pytest.raises(ValueError, match="non-finite"):
+        sap.plan_allocations(bad_ckpts, anchor, window_sizes=(2,), ema_decays=())
+
+    zero_active = {"c0": _sd([2.0, 2.0]), "c1": _sd([1.0, 2.0]), "c2": _sd([2.0, 2.5])}
+    with pytest.raises(ValueError, match="zero-magnitude"):
+        sap.plan_allocations(zero_active, anchor, window_sizes=(2,), ema_decays=())
+
+
+def test_mean_pairwise_cosine_large_tiled_and_fp64_overflow_fallback():
+    g = torch.Generator().manual_seed(7)
+    # Multi-tile path (> _CPU_TILE_ELEMS)
+    deltas = [torch.randn(20_000, generator=g, dtype=torch.float64) for _ in range(4)]
+    expected = sum(
+        sap.delta_cosine(deltas[i], deltas[j])
+        for i in range(4) for j in range(i + 1, 4)
+    ) / 6.0
+    assert sap.mean_pairwise_cosine(deltas) == pytest.approx(expected, rel=0, abs=1e-13)
+
+    # Large FP64 values whose squares overflow in Gram diagonal fall back safely
+    huge = [torch.tensor([1e200, 0.0], dtype=torch.float64),
+            torch.tensor([1e200, 1e200], dtype=torch.float64)]
+    with pytest.raises(ValueError, match="zero-magnitude"):
+        sap.mean_pairwise_cosine([torch.zeros(4), torch.ones(4)])
+    # Does not crash; matches pairwise delta_cosine behavior
+    c_got = sap.mean_pairwise_cosine(huge)
+    c_ref = sap.delta_cosine(huge[0], huge[1])
+    assert (math.isnan(c_got) and math.isnan(c_ref)) or c_got == pytest.approx(c_ref)
+
+
+def test_select_on_holdout_invalidates_threshold_cache_on_inplace_mutation():
+    """Threshold and finiteness caches key on tensor _version so in-place
+    mutations between plans cannot leak stale thresholds."""
+    anchor = {"w": torch.zeros(16, dtype=torch.float32)}
+    ckpts = {
+        "c0": {"w": torch.arange(1, 17, dtype=torch.float32)},
+        "c1": {"w": torch.arange(1, 17, dtype=torch.float32) * 0.5},
+    }
+    plans = [
+        sap.AllocationPlan(
+            name="p0", strategy="uniform", window=("c0", "c1"),
+            weights=(0.5, 0.5), t_star=1.0, cos_theta=1.0, density=0.5, merge="ties"),
+        sap.AllocationPlan(
+            name="p1", strategy="uniform", window=("c0", "c1"),
+            weights=(0.5, 0.5), t_star=1.0, cos_theta=1.0, density=0.5, merge="ties"),
+    ]
+    seen_sums: list[float] = []
+
+    def eval_fn(sd):
+        val = float(sd["w"].sum())
+        seen_sums.append(val)
+        if len(seen_sums) == 4:  # right after p0 is evaluated, mutate c0 in place
+            ckpts["c0"]["w"].mul_(10.0)
+        return {"holdout_bpb": -val}
+
+    sap.select_on_holdout(plans, anchor, ckpts, eval_fn, primary=("holdout_bpb", "lower"))
+    # p1 must match a fresh uncached materialize on the mutated c0
+    expected_p1 = float(sap.materialize(plans[1], anchor, ckpts)["w"].sum())
+    assert seen_sums[-1] == pytest.approx(expected_p1)
+    assert seen_sums[-1] > seen_sums[-2] * 5.0
+
+
+def test_inference_mode_state_dicts_plan_and_select_on_holdout():
+    """Inference tensors carry no ``_version`` counter; the finite-check
+    verified set and the TIES threshold cache must skip caching them
+    instead of raising RuntimeError."""
+    with torch.inference_mode():
+        anchor, ckpts = _anchor_and_ckpts([0.0, 0.0], [1.0, 0.2], [1.0, -0.2])
+    plans = sap.plan_allocations(ckpts, anchor, window_sizes=(2,),
+                                 ema_decays=(0.5,), density=0.10, merge="ties")
+    report = sap.select_on_holdout(
+        plans, anchor, ckpts, _bowl_eval(torch.tensor([1.0, 0.0])),
+        primary=("holdout_bpb", "lower"))
+    assert report["decision"] == "PROMOTE"
+    assert report["winner_metrics"]["holdout_bpb"] == pytest.approx(
+        _bowl_eval(torch.tensor([1.0, 0.0]))(
+            sap.materialize(plans[report["winner_index"]], anchor, ckpts))["holdout_bpb"])
+
+
+def test_concentrated_non_identical_bucket_over_4096_through_threshold_selection(monkeypatch):
+    """A >4096-element bucket of distinct values sharing the same top-16 IEEE-754
+    bits exercises `_select_kth_narrow` (`np.bincount` must accept a signed index
+    dtype on NumPy 1.26.x as well as NumPy 2.x) across both direct selection and
+    streaming two-pass TIES threshold selection."""
+    rng = np.random.default_rng(123)
+    for arr in (
+        np.linspace(1.0, 1.01, 8192, dtype=np.float64),
+        1.0 + np.arange(8192, dtype=np.float64) * 1e-12,
+    ):
+        perm = arr[rng.permutation(arr.size)]
+        ordered = np.sort(arr)
+        for k in (0, 1, 2048, 4095, 4096, 6144, 8191):
+            assert sap._select_kth_f64(perm, k) == float(ordered[k])
+
+    anchor = {"w": torch.zeros(8192, dtype=torch.float64)}
+    c0_delta = torch.linspace(1.0, 1.01, 8192, dtype=torch.float64)
+    c1_delta = torch.linspace(1.0, 1.005, 8192, dtype=torch.float64).flip(0)
+    ckpts = {"c0": {"w": c0_delta}, "c1": {"w": c1_delta}}
+    plan = sap.AllocationPlan(
+        name="concentrated_ties", strategy="uniform", window=("c0", "c1"),
+        weights=(0.5, 0.5), t_star=0.8, cos_theta=0.9,
+        density=0.35, merge="ties",
+    )
+    ref = _ref_materialize(plan, anchor, ckpts)
+    got_direct = sap.materialize(plan, anchor, ckpts)
+    assert torch.allclose(got_direct["w"], ref["w"], rtol=0, atol=1e-14)
+
+    # Also exercise `_select_kth_narrow` via the 2-pass streaming path
+    monkeypatch.setattr(sap, "_CPU_SELECT_MAX_ELEMS", 4096)
+    monkeypatch.setattr(sap, "_CPU_HIST_TILE_ELEMS", 2048)
+    got_stream = sap.materialize(plan, anchor, ckpts)
+    assert torch.allclose(got_stream["w"], ref["w"], rtol=0, atol=1e-14)

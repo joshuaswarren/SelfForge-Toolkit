@@ -1,6 +1,8 @@
 """Tests for scripts/nested_moe.py (Nested-MoE expert order, ending floor and "All" mask, WB #333)."""
 import itertools
+import random
 import sys
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
@@ -64,6 +66,20 @@ def test_gram_matches_the_dense_outputs():
     s, full = stats_of(values, ids, response, ending), dense(values, ids)
     for gram, mask in ((s.all, slice(None)), (s.response, response), (s.ending, ending)):
         torch.testing.assert_close(gram, torch.einsum("ned,nfd->ef", full[mask], full[mask]), rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.int8, torch.int16, torch.int32])
+def test_gram_indexes_are_widened_before_decoding_expert_pairs(dtype):
+    # The ids fit in each source dtype; ids[e] * experts + ids[f] does not.
+    ids = torch.tensor([[10, 100], [10, 101], [0, 101], [1, 100]])
+    values = torch.tensor([[[2.0], [-1.0]], [[1.0], [3.0]], [[4.0], [1.0]], [[1.0], [2.0]]])
+    response = torch.tensor([True, True, True, False])
+    ending = torch.tensor([True, False, True, False])
+    expected = stats_of(values, ids, response, ending, experts=128)
+    got = stats_of(values, ids.to(dtype), response, ending, experts=128)
+    for field in ("all", "response", "ending"):
+        assert torch.equal(getattr(got, field), getattr(expected, field))
+    assert nm.remove_experts(got, 3) == nm.remove_experts(expected, 3)
 
 
 def test_gram_adds_up_over_batches():
@@ -157,6 +173,61 @@ def test_order_matches_brute_force(seed, every):
     assert sorted(s.expert for s in steps) == list(range(E))
 
 
+def exact_removals(full, response, ending):
+    """The rule of the paper in whole numbers: no rounding, so a tie is a tie and the floor is met or not."""
+    def loss(gone, mask):
+        return sum(sum(token[e][i] for e in gone) ** 2 for token, on in zip(full, mask) if on for i in range(2))
+
+    everyone, everything = range(len(full[0])), [True] * len(full)
+    _, whole_r, whole_e = whole = [loss(everyone, mask) for mask in (everything, response, ending)]
+    if not all(whole):
+        return None
+    gone, out = [], []
+    while len(gone) < len(everyone):
+        before, rows = loss(gone, everything), []
+        for e in set(everyone) - set(gone):
+            after = [*gone, e]
+            rows.append((e, loss(after, everything) - before, 1 - Fraction(loss(after, ending), whole_e),
+                         1 - Fraction(loss(after, response), whole_r)))
+        ok = [row for row in rows if row[2] >= row[3]]
+        pick = min(ok, key=lambda row: (row[1], row[0])) if ok else min(rows, key=lambda row: (-row[2], row[0]))
+        out.append((*pick, not ok))
+        gone.append(pick[0])
+    return out
+
+
+def test_order_matches_exact_arithmetic_with_ties_idle_and_cancelling_experts():
+    """Outputs of -2 to 2: many removals tie, some experts are never routed, and some cancel others in
+    full. Random floats have none of these."""
+    rng, cases = random.Random(0), 0
+    seen = {"tie": 0, "negative": 0, "fallback": 0, "idle": 0}
+    for _ in range(300):
+        tokens, experts = rng.randint(3, 9), rng.randint(3, 6)
+        routed = [rng.sample(range(experts - rng.randint(0, 1)), 2) for _ in range(tokens)]
+        values = [[[rng.randint(-2, 2) for _ in range(2)] for _ in range(2)] for _ in range(tokens)]
+        response = [rng.random() < .8 for _ in range(tokens)]
+        ending = [on and rng.random() < .5 for on in response]
+        full = [[[0, 0] for _ in range(experts)] for _ in range(tokens)]
+        for token, ids, slots in zip(full, routed, values):
+            for e, value in zip(ids, slots):
+                token[e] = value
+        want = exact_removals(full, response, ending)
+        if want is None:
+            continue
+        cases += 1
+        got = nm.remove_experts(stats_of(torch.tensor(values, dtype=torch.float32), torch.tensor(routed),
+                                         torch.tensor(response), torch.tensor(ending), experts), experts)
+        assert [(r.expert, r.cost, r.fallback) for r in got] == [(e, cost, back) for e, cost, _, _, back in want]
+        for r, (_, _, end, keep, _) in zip(got, want):
+            assert (r.r_ending, r.r_response) == pytest.approx((float(end), float(keep)), abs=1e-12)
+        costs = [row[1] for row in want]
+        seen["tie"] += len(set(costs)) < len(costs)
+        seen["negative"] += min(costs) < 0
+        seen["fallback"] += any(row[4] for row in want)
+        seen["idle"] += any(all(token[e] == [0, 0] for token in full) for e in range(experts))
+    assert cases > 200 and min(seen.values()) > 20, (cases, seen)
+
+
 def test_the_last_removal_is_not_a_fallback():
     # It leaves no expert, so both shares are 0. Worked out here, 1 - (0.3 + 0.2 + 0.1) / 0.6 is 2e-16 and not 0.
     s = nm.LayerStats(3)
@@ -207,6 +278,22 @@ def test_fallback_keeps_the_most_at_the_endings():
     assert step.expert == 2
     without_floor = nm.remove_experts(stats_of(values, ids, response, response, 3), 1, removed=[0])[0]
     assert without_floor.expert == 1 and without_floor.cost < step.cost
+
+
+def test_the_floor_is_decided_before_the_retentions_round_to_one():
+    """A loss far below the float64 resolution of its energy gives a retention of exactly 1, so
+    comparing the two retentions would admit every expert and the floor would never refuse. The
+    expert the cost likes most (1, a rounding error everywhere but at the one ending position)
+    hurts the endings ten times more than the whole response, and the errors below still show it."""
+    s = nm.LayerStats(3)
+    s.ending = torch.tensor([[2.5e-19, 0.0, 5e-10], [0.0, 1e-18, 1e-9], [5e-10, 1e-9, 1.0]], dtype=torch.float64)
+    # nine further response positions where expert 1 is silent: the response shares its damage out
+    s.response = s.ending + torch.tensor([[2.25e-18, 0.0, 4.5e-9], [0.0, 0.0, 0.0], [4.5e-9, 0.0, 9.0]],
+                                         dtype=torch.float64)
+    s.all = s.response
+    step = nm.remove_experts(s, 1)[0]
+    assert step.expert == 0 and not step.fallback
+    assert step.r_ending == step.r_response == 1.0  # the receipt still rounds; the floor saw the errors
 
 
 def test_replay_continues_the_same_order():
@@ -460,10 +547,10 @@ def test_collect_refuses_a_training_model_and_a_used_up_generator():
 
 
 def test_a_collection_that_fails_leaves_the_model_as_it_was():
-    """The second batch has the masks of a shorter one, so it fails inside the first MoE layer."""
+    """The second batch has the masks of a shorter one and is refused before its forward."""
     model, (inputs, masks) = tiny("qwen3_moe"), batch()
     full = model(**inputs).logits
-    with pytest.raises(IndexError):
+    with pytest.raises(ValueError, match="calibration masks must share"):
         nm.collect_stats(model, [(inputs, masks), (inputs, tuple(m[:, 1:] for m in masks))], some_pools(model, 4))
     assert not any(block.gate._forward_pre_hooks for block in nm.moe_blocks(model))
     assert torch.equal(model(**inputs).logits, full)

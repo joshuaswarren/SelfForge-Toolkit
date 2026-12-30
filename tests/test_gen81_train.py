@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import direct_reply as dr  # noqa: E402
 import gen81_train as gt  # noqa: E402
 import path_credit as pc  # noqa: E402
 
@@ -74,6 +75,66 @@ class StubTokenizer:
         return {"input_ids": ids or [1]}
 
 
+def test_render_direct_reply():
+    messages = [{"role": "user", "content": "compute"}]
+
+    class Muse:
+        def apply_chat_template(self, turns, *, tokenize, add_generation_prompt, enable_thinking):
+            assert turns == messages and add_generation_prompt
+            assert not tokenize and not enable_thinking
+            return "compute<|eot|><|start|>assistant"
+
+    assert dr.render_direct_reply(Muse(), messages) == "compute<|eot|><|start|>assistant to=user<|message|>"
+    assert dr.render_direct_reply(StubTokenizer(), messages) == "<u>compute</u><|asst|>"
+
+
+def test_direct_reply_prefix_only_prefills_a_bare_muse_header():
+    bare = "previous to=user<|message|>text<|eot|><|start|>assistant"
+    direct = bare + " to=user<|message|>"
+    assert dr.direct_reply_prefix(bare) == direct
+    for prompt in (direct, bare + " to=self<|message|>", "<|im_start|>assistant\n", "assistant"):
+        assert dr.direct_reply_prefix(prompt) == prompt
+
+
+@pytest.mark.parametrize("opening,reasoning", [("<think>", ""), ("<think>\n", "\n"), ("<think>", "17*23")])
+def test_qwen_masks_only_empty_thinking(opening, reasoning):
+    prompt = "<|im_start|>assistant\n" + opening
+    completion = reasoning + "</think>391"
+
+    class Qwen(StubTokenizer):
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False):
+            return prompt if add_generation_prompt else prompt + completion
+
+    tok = Qwen()
+    row = {"messages": [{"role": "user", "content": "compute"},
+                        {"role": "assistant", "content": "391", "reasoning_content": reasoning}]}
+    example, = gt.encode_rows(tok, [row], seq_len=256)
+    answer = completion if reasoning.strip() else "391"
+    assert example["completion_ids"] == tok(answer)["input_ids"] + [tok.eos_token_id]
+    assert example["prompt_ids"] + example["completion_ids"][:-1] == tok(prompt + completion)["input_ids"]
+    assert dr.direct_reply_prefix(prompt) == prompt
+
+
+@pytest.mark.parametrize("recipient", ["user", "self", "commentary", "function"])
+def test_muse_recipient_mask_matches_direct_generation(recipient):
+    bare = "<|start|>user<|message|>compute<|eot|><|start|>assistant"
+    header = f" to={recipient}<|message|>"
+    body = "391 to=user"
+
+    class Muse(StubTokenizer):
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False):
+            return bare if add_generation_prompt else bare + header + messages[-1]["content"]
+
+    tok = Muse()
+    row = {"messages": [{"role": "user", "content": "compute"},
+                        {"role": "assistant", "content": body}]}
+    example, = gt.encode_rows(tok, [row], seq_len=256)
+    prompt = dr.direct_reply_prefix(bare) if recipient == "user" else bare
+    answer = body if recipient == "user" else header + body
+    assert example["prompt_ids"] == tok(prompt)["input_ids"]
+    assert example["completion_ids"] == tok(answer)["input_ids"] + [tok.eos_token_id]
+
+
 def encoded(examples, device="cpu"):
     return [{**ex, "weight": 1.0, "contrast_coeff": 0.0,
              "tensors": gt._example_tensors(ex, device)} for ex in examples]
@@ -93,6 +154,15 @@ def test_plan_windows_keeps_groups_atomic():
     assert all(len(g) <= 1 for g in groups_per_window)
 
 
+def test_plan_windows_keeps_first_occurrence_and_original_references():
+    groups = ("g", None, "h", "g", None, "h", "g")
+    examples = [{"row": i, "group": group, "completion_ids": [i, i + 1]} for i, group in enumerate(groups)]
+    windows = gt.plan_windows(examples, batch=4)
+    assert [[ex["row"] for ex in window] for window in windows] == [[0, 3, 6, 1], [2, 5, 4]]
+    assert all(ex is examples[ex["row"]] for window in windows for ex in window)
+    assert [ex["group"] for ex in examples] == list(groups)
+
+
 def test_plan_windows_refuses_oversized_group():
     examples = make_examples(StubTokenizer(), rows_plain(5))
     for ex in examples:
@@ -110,6 +180,15 @@ def test_expand_windows_epochs_and_cap():
         gt.expand_windows(windows, 0.0, None)
     with pytest.raises(gt.Refused, match="--steps"):
         gt.expand_windows(windows, 1.0, 0)
+
+
+def test_expand_windows_capped_epochs_preserve_the_exact_prefix():
+    windows = [[1], [2], [3], [4]]
+    expanded = gt.expand_windows(windows, epochs=50_000.75, cap=6)
+    assert expanded == [[1], [2], [3], [4], [1], [2]]
+    assert all(window is windows[i % 4] for i, window in enumerate(expanded))
+    assert gt.expand_windows(windows, epochs=0.01, cap=6) == [[1]]
+    assert gt.expand_windows([], epochs=0.25, cap=1) == []
 
 
 # ---- encoding -------------------------------------------------------------------------------
@@ -500,6 +579,33 @@ def test_cli_returns_44_on_bad_corpus(tmp_path):
     rc = gt.main(["catalyst", "--post", str(tmp_path), "--corpus", str(corpus),
                   "--cache", str(tmp_path / "cache")])
     assert rc == gt.REFUSE
+
+
+def test_catalyst_recipe_distinguishes_training_overrides(tmp_path, monkeypatch):
+    from catalyst_cache import cache_key
+
+    corpus = tmp_path / "corpus.jsonl"
+    corpus.write_text('{"text":"1 2 3"}\n')
+    (tmp_path / "weights.safetensors").write_bytes(b"test identity only")
+    keys = []
+
+    class CaptureCache:
+        def __init__(self, root):
+            self.root = root
+
+        def get_or_build(self, post, recipe, build):
+            keys.append(cache_key(post, recipe))
+            return self.root / keys[-1]
+
+    monkeypatch.setattr(gt, "CatalystCache", CaptureCache)
+    monkeypatch.setattr(gt, "load_model", lambda *_a, **_kw: pytest.fail("no model work expected"))
+    command = ["catalyst", "--post", str(tmp_path), "--corpus", str(corpus),
+               "--cache", str(tmp_path / "cache"), "--device", "cpu"]
+    assert gt.main(command) == gt.main(command + ["--epochs", "1.0"]) == 0
+    assert keys[0] == keys[1]
+    for flags in (["--epochs", "2"], ["--steps", "1"], ["--tau", "5"], ["--contrast", "0"]):
+        assert gt.main(command + flags) == 0
+    assert len(set(keys)) == 5
 
 
 @pytest.mark.parametrize(("flags", "why"), [

@@ -626,7 +626,8 @@ def test_weight_outlier_gate_fails_a_spike_past_the_limit():
     flat = linear(1.0)
     at_limit = wsp.weight_outlier_gate(flat, linear(2.0), ["weight"])
     assert at_limit["per_tensor"]["weight"] == {
-        "base": 1.0, "edit": 2.0, "max": [1.0, 2.0], "median": [1.0, 1.0], "pass": True}
+        "base": 1.0, "edit": 2.0, "growth": 2.0, "max": [1.0, 2.0], "median": [1.0, 1.0],
+        "pass": True}
     assert at_limit["limit"] == wsp.OUTLIER_GROWTH_LIMIT == 2.0 and at_limit["pass"] is True
     spiked = wsp.weight_outlier_gate(flat, linear(2.5), ["weight"])
     assert spiked["per_tensor"]["weight"]["pass"] is False and spiked["pass"] is False
@@ -635,8 +636,10 @@ def test_weight_outlier_gate_fails_a_spike_past_the_limit():
     # a sparse base has no ratio: reported as unmeasured, never as a pass on a number
     sparse = wsp.weight_outlier_gate(linear(5.0, fill=0.0), linear(50.0, fill=0.0), ["weight"])
     assert sparse["per_tensor"]["weight"] == {
-        "base": None, "edit": None, "max": [5.0, 50.0], "median": [0.0, 0.0], "pass": True}
+        "base": None, "edit": None, "growth": None, "max": [5.0, 50.0], "median": [0.0, 0.0],
+        "pass": True}
     assert sparse["measured"] == 0 and at_limit["measured"] == 1
+    assert sparse["unmeasured"] == ["weight"] and at_limit["unmeasured"] == []
     # an edit that zeroes a measured tensor's median is not a pass
     assert wsp.weight_outlier_gate(flat, linear(5.0, fill=0.0), ["weight"])["pass"] is False
     # one spiked tensor fails the edit however many others stay flat
@@ -766,6 +769,146 @@ def test_gate_verdict_is_not_a_plain_pass_with_an_unmeasured_depth():
     assert wsp.gate_verdict(gates([0]), 5120) == "pass-unmeasured-depth"
     assert wsp.gate_verdict(gates([0]), 4999) == "pass-below-5k"  # the 5k slice never ran at all
     assert wsp.gate_verdict(gates([0], passes=False), 5120) == "fail"
+
+
+def test_gate_verdict_is_not_a_plain_pass_with_an_unjudged_weight():
+    """A touched weight that is half zeros has no ratio. The outlier gate passed it unjudged, and
+    the verdict was ``pass``."""
+    def gates(unmeasured, **closed):
+        return {"closed": {"pass": True, **closed}, "dt": None,
+                "weight_outlier": {"pass": True, "unmeasured": unmeasured}}
+
+    assert wsp.gate_verdict(gates([]), 5120) == "pass"
+    assert wsp.gate_verdict(gates(["mlp.0.weight"]), 5120) == "pass-unmeasured-weights"
+    assert wsp.gate_verdict(gates(["mlp.0.weight"]), 4999) == "pass-below-5k"
+    assert wsp.gate_verdict(gates(["mlp.0.weight"], unmeasured_strata=[0]),
+                            5120) == "pass-unmeasured-depth"
+    assert wsp.gate_verdict({"weight_outlier": {"pass": False, "unmeasured": ["w"]}}, 5120) == "fail"
+
+
+def test_paired_gate_needs_a_gain_over_the_unedited_model():
+    def gate(base, placebo=0.5):
+        return wsp.paired_seed_gate(lambda _seed: {"edit": 0.75, "placebo": placebo, "base": base})
+
+    won = gate(0.5)
+    assert won["mean_gain"] == 0.25 and won["pass"] is True
+    assert [row["gain"] for row in won["per_seed"]] == [0.25, 0.25]
+    for base in (0.75, 1.0):  # no better than the model without the edit
+        level = gate(base)
+        assert level["all_seed_wins"] is True and level["pass"] is False
+    assert gate(0.5, placebo=0.75)["pass"] is False  # a gain alone is not a win over the placebo
+    # one seed gains and one loses as much: the mean is not a gain
+    bases = {0: 0.5, 1: 1.0}
+    mixed = wsp.paired_seed_gate(lambda seed: {"edit": 0.75, "placebo": 0.5, "base": bases[seed]})
+    assert mixed["mean_gain"] == 0.0 and mixed["pass"] is False
+    for bad in (math.nan, math.inf):
+        with pytest.raises(wsp.Refused, match="non-finite"):
+            gate(bad)
+    with pytest.raises(wsp.Refused, match="some seeds only"):
+        wsp.paired_seed_gate(lambda seed: {"edit": 1.0, "placebo": 0.0, **({"base": 0.0} if seed else {})})
+    # a caller's own effect_fn without a base is judged against the placebo alone
+    plain = wsp.paired_seed_gate(lambda _seed: {"edit": 1.0, "placebo": 0.0})
+    assert plain["mean_gain"] is None and plain["pass"] is True
+
+
+def test_an_edit_that_only_beats_a_harmful_placebo_does_not_pass():
+    """The edit left every answer of a healthy model as it was. Its placebos broke some, so the
+    paired gate counted three wins and every gate passed."""
+    healthy = bench.planted_model(0.0)
+    dirs, patch = bench.idle_edit(healthy)
+    report = wsp.run_gates(healthy, directions=dirs, patch=patch, seeds=(0, 1, 2), niah_ctx=512,
+                           slice_tasks=wsp.build_closed_slice(8, min_context=512, seed=11))
+    gates = report["gates"]
+    assert gates["closed_slice_nonregression"]["base"] == gates["closed_slice_nonregression"]["edit"] == 1.0
+    paired = gates["paired_seed_placebo"]
+    assert all(row["edit"] == row["base"] == 1.0 > row["placebo"] for row in paired["per_seed"])
+    assert paired["all_seed_wins"] is True and paired["mean_delta"] > 0.0
+    assert paired["mean_gain"] == 0.0 and paired["pass"] is False
+    assert [name for name, gate in gates.items() if gate and not gate["pass"]] == ["paired_seed_placebo"]
+    assert report["verdict"] == "fail"
+    # the same run: no weight of this sparse model was judged, and the report says which
+    assert gates["weight_outlier"]["measured"] == 0
+    assert gates["weight_outlier"]["unmeasured"] == [f"{name}.weight" for name in patch["targets"]]
+    # and it says how far each recalled needle was from its question
+    fixture = lrg.build_multi_needle_ntk4k_fixture(ctx_len=512, shuffle_values=True)
+    niah = gates["niah_recall_nonregression"]
+    assert niah["recalled_keys"] == ["k0", "k1", "k2", "k3"]
+    assert niah["needle_distance"] == {
+        needle.label: asked - needle.position
+        for needle, asked in zip(fixture.needles, fixture.query_positions)}
+    assert all(0 < distance < 512 for distance in niah["needle_distance"].values())
+
+
+def test_the_gain_of_a_lora_edit_is_over_the_dt_patch_alone():
+    """With a dt patch that repairs the model, the LoRA edit next to it has nothing left to gain."""
+    model = bench.planted_model()
+    dirs, patch = bench.closing_edit(model)
+    sweep = wsp.gdn_dt_sweep(model, bench.slice_recall)
+    tasks = wsp.build_closed_slice(8, min_context=512, seed=11)
+    alone = wsp.run_gates(model, directions=dirs, patch=patch, slice_tasks=tasks, niah_ctx=512)
+    assert alone["gates"]["paired_seed_placebo"]["mean_gain"] > 0.0
+    assert alone["gates"]["paired_seed_placebo"]["pass"] is True
+    both = wsp.run_gates(model, directions=dirs, patch=patch, dt_patch=sweep, slice_tasks=tasks,
+                         niah_ctx=512)["gates"]["paired_seed_placebo"]
+    assert [row["base"] for row in both["per_seed"]] == [1.0, 1.0]
+    assert both["mean_gain"] <= 0.0 and both["pass"] is False
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_a_merge_that_rounds_the_delta_away_is_refused(dtype):
+    """PEFT adds the adapter's output to the layer's. The gates add the delta to the weight, and a
+    half-precision weight kept three quarters of it or less."""
+    model = tiny_lt2(d=16, loops=2, seed=1)
+    dirs = wsp.directions_from_tasks(model, wsp.build_closed_slice(4, min_context=512, seed=5))
+    patch = wsp.build_lora_patch(model, dirs, scale=0.05)
+    half = copy.deepcopy(model).to(dtype)
+    before = copy.deepcopy(half.state_dict())
+    with pytest.raises(wsp.Refused, match=rf"{dtype}.*rounds away.*float32 copy"):
+        wsp.apply_lora_patch(half, patch)
+    assert all(torch.equal(value, before[name]) for name, value in half.state_dict().items())
+    # the float32 copy of the same half-precision weights holds the whole delta
+    wide = half.float()
+    assert wsp.apply_lora_patch(wide, patch) == sorted(patch["targets"])
+    for name in patch["targets"]:
+        a, b = (patch["tensors"][f"base_model.model.{name}.lora_{x}.weight"] for x in "AB")
+        landed = wide.get_submodule(name).weight.detach() - before[f"{name}.weight"].float()
+        assert float((landed - b @ a).norm() / (b @ a).norm()) < 1e-4
+
+
+CONFIG_CHANGES = [{"lora_alpha": 2}, {"r": 2}, {"target_modules": ["looped.block.mlp.0"]},
+                  {"target_modules": "looped.block.mlp.*"}, {"lora_dropout": 0.1},
+                  {"use_rslora": True}, {"bias": "all"}, {"peft_type": "LOHA"},
+                  {"alpha_pattern": {"looped.block.mlp.0": 4}}]
+
+
+@pytest.mark.parametrize("change", CONFIG_CHANGES, ids=lambda change: next(iter(change)))
+def test_load_refuses_a_config_that_peft_would_apply_differently(tmp_path: Path, change):
+    """``load_lora_patch`` read the tensors and never the config. With ``lora_alpha`` 2 the gates
+    scored the edit at half the strength PEFT runs it at, under the same ``adapter_digest``."""
+    model = tiny_lt2(d=16, loops=2, seed=1)
+    dirs = wsp.directions_from_tasks(model, wsp.build_closed_slice(4, min_context=512, seed=5))
+    patch = wsp.build_lora_patch(model, dirs)
+    adapter = wsp.save_lora_patch(patch, tmp_path / "adapter")
+    assert wsp.patch_digest(wsp.load_lora_patch(adapter)) == wsp.patch_digest(patch)
+    config = json.loads((adapter / "adapter_config.json").read_text())
+    (adapter / "adapter_config.json").write_text(json.dumps({**config, **change}))
+    with pytest.raises(wsp.Refused, match=rf"adapter_config.json.*{next(iter(change))}"):
+        wsp.load_lora_patch(adapter)
+
+
+def test_load_accepts_the_config_peft_itself_writes(tmp_path: Path):
+    """PEFT writes every option it knows, at its default, and the targets in any order."""
+    import peft
+
+    model = tiny_lt2(d=16, loops=2, seed=1)
+    dirs = wsp.directions_from_tasks(model, wsp.build_closed_slice(4, min_context=512, seed=5))
+    patch = wsp.build_lora_patch(model, dirs)
+    adapter = wsp.save_lora_patch(patch, tmp_path / "adapter")
+    resaved = tmp_path / "resaved"
+    peft.PeftModel.from_pretrained(copy.deepcopy(model), str(adapter)).save_pretrained(str(resaved))
+    (resaved / "wsp_metadata.json").write_text((adapter / "wsp_metadata.json").read_text())
+    assert len(json.loads((resaved / "adapter_config.json").read_text())) > 7
+    assert wsp.patch_digest(wsp.load_lora_patch(resaved)) == wsp.patch_digest(patch)
 
 
 def test_run_gates_measures_the_slice_instead_of_trusting_its_label():

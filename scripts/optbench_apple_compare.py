@@ -7,6 +7,7 @@ Reads two ``optbench_apple_eval.py --out`` receipt JSONLs (one task per line,
 
 * the pairwise 2x2 complementarity table (both-solved / A-only / B-only /
   neither) with the task ids in each discordant cell;
+* the paired B - A solve-rate delta and 95% family-bootstrap interval;
 * the exact two-sided McNemar p-value over the discordant pairs
   (binomial test with p=0.5, no normal approximation);
 * verifier-cascade token and wall-time cost per run, split by solved vs
@@ -29,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import optbench_apple as apple  # noqa: E402  (the shared row_solved scorer)
 import optbench_apple_diagnostics as diag  # noqa: E402
 
 COST_FIELDS = (
@@ -48,7 +50,12 @@ def load_rows(path: Path) -> dict[str, dict[str, Any]]:
             line = line.strip()
             if not line:
                 continue
-            row = json.loads(line)
+            try:
+                row = json.loads(line)
+            except ValueError as exc:
+                raise SystemExit(f"{path}:{lineno}: invalid JSON ({exc})") from exc
+            if not isinstance(row, dict):
+                raise SystemExit(f"{path}:{lineno}: row is not a JSON object")
             tid = row.get("task_id")
             if not tid:
                 raise SystemExit(f"{path}:{lineno}: row has no task_id")
@@ -84,8 +91,8 @@ def _agg(rows: list[dict[str, Any]]) -> dict[str, float | int]:
 
 
 def cost_report(rows: dict[str, dict[str, Any]], label: str) -> dict[str, Any]:
-    solved = [r for r in rows.values() if r.get("solved")]
-    failed = [r for r in rows.values() if not r.get("solved")]
+    solved = [r for r in rows.values() if apple.row_solved(r)]
+    failed = [r for r in rows.values() if not apple.row_solved(r)]
     return {
         "label": label,
         "n_tasks": len(rows),
@@ -111,19 +118,34 @@ def paired_deltas(a: dict[str, dict[str, Any]],
     return out
 
 
+def paired_solve_delta(a: diag.Receipt, b: diag.Receipt, common: list[str]) -> dict[str, Any]:
+    differences = []
+    for task in common:
+        family = a[task].get("family")
+        if family != b[task].get("family"):
+            raise ValueError(f"{task}: mismatched family")
+        group = family.strip() if isinstance(family, str) else ""
+        differences.append((group, apple.row_solved(b[task]) - apple.row_solved(a[task])))
+    result = diag.clustered_mean(differences)
+    if any(not group for group, _ in differences):
+        # Legacy receipts lack cluster IDs; a single artificial family gives false precision.
+        result.update(ci95=None, n_families=None, bootstraps=0)
+    return result
+
+
 def compare(a_rows: dict[str, dict[str, Any]],
             b_rows: dict[str, dict[str, Any]],
             label_a: str, label_b: str) -> dict[str, Any]:
     common = sorted(set(a_rows) & set(b_rows))
     a_only = sorted(t for t in common
-                    if a_rows[t].get("solved") and not b_rows[t].get("solved"))
+                    if apple.row_solved(a_rows[t]) and not apple.row_solved(b_rows[t]))
     b_only = sorted(t for t in common
-                    if b_rows[t].get("solved") and not a_rows[t].get("solved"))
+                    if apple.row_solved(b_rows[t]) and not apple.row_solved(a_rows[t]))
     both = sorted(t for t in common
-                  if a_rows[t].get("solved") and b_rows[t].get("solved"))
+                  if apple.row_solved(a_rows[t]) and apple.row_solved(b_rows[t]))
     neither = sorted(t for t in common
-                     if not a_rows[t].get("solved")
-                     and not b_rows[t].get("solved"))
+                     if not apple.row_solved(a_rows[t])
+                     and not apple.row_solved(b_rows[t]))
     return {
         "paired_tasks": len(common),
         "labels": {"a": label_a, "b": label_b},
@@ -145,6 +167,7 @@ def compare(a_rows: dict[str, dict[str, Any]],
         },
         "cost_a": cost_report(a_rows, label_a),
         "cost_b": cost_report(b_rows, label_b),
+        "paired_solve_delta_b_minus_a": paired_solve_delta(a_rows, b_rows, common),
         "paired_cost_delta_b_minus_a": paired_deltas(
             a_rows, b_rows, set(common)),
     }
@@ -164,14 +187,14 @@ def main(argv: list[str] | None = None) -> int:
     label_b = args.label_b or args.receipt_b.stem
     a_rows, b_rows = load_rows(args.receipt_a), load_rows(args.receipt_b)
     excluded = None
-    if args.audit:
-        try:
+    try:
+        if args.audit:
             excluded = diag.audit_exclusions([*a_rows, *b_rows], diag.load_audit(args.audit))
-        except (OSError, ValueError) as e:
-            ap.error(str(e))
-        a_rows = {t: r for t, r in a_rows.items() if t not in excluded}
-        b_rows = {t: r for t, r in b_rows.items() if t not in excluded}
-    report = compare(a_rows, b_rows, label_a, label_b)
+            a_rows = {t: r for t, r in a_rows.items() if t not in excluded}
+            b_rows = {t: r for t, r in b_rows.items() if t not in excluded}
+        report = compare(a_rows, b_rows, label_a, label_b)
+    except (OSError, ValueError) as e:
+        ap.error(str(e))
     if excluded is not None:
         report["audit_excluded"] = excluded
     print(json.dumps(report, indent=2))

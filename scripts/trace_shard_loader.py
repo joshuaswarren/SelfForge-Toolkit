@@ -33,13 +33,17 @@ Exit codes: 0 pass, 44 refuse (manifest drift / malformed shard).
 from __future__ import annotations
 
 import argparse
+import array
 import base64
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor
 import contextlib
 import datetime as dt
 import decimal
 import hashlib
 import json
 import math
+import multiprocessing
 import os
 import sys
 from pathlib import Path
@@ -49,6 +53,14 @@ REFUSE = 44
 JSONL_SUFFIXES = (".jsonl", ".ndjson")
 PARQUET_SUFFIXES = (".parquet", ".pq")
 HASH_CHUNK = 1 << 20
+
+
+def _optional_numpy():
+    try:
+        import numpy as np
+    except ImportError:
+        return None
+    return np
 
 
 class TraceShardError(RuntimeError):
@@ -103,6 +115,38 @@ def row_digest(row, key_fields: tuple[str, ...] | None = None) -> bytes:
     return hashlib.sha256(canonical_row_bytes(payload)).digest()
 
 
+def _row_payload(row, key_fields: tuple[str, ...] | None):
+    if key_fields and isinstance(row, dict):
+        return {k: row.get(k) for k in key_fields}
+    if key_fields:
+        return {"$row": row, "$key_fields": list(key_fields)}
+    return row
+
+
+def _row_digest_fast(row, raw: bytes | None,
+                     key_fields: tuple[str, ...] | None) -> bytes:
+    """row_digest without the normalize walk when the row is provably canonical.
+
+    A ``json.loads`` product holds only JSON natives, so ``_normalize_value``
+    is the identity except for ``$``-shaped literal keys (rewrapped) and
+    non-finite floats (``allow_nan=False`` refuses them, so the fallback
+    below still produces the canonical bytes). A raw JSON line can rule
+    out tag-shaped keys only when it has no dollar-key prefix, Unicode
+    escape, or NUL (which can also occur in wide-encoded JSON).
+    """
+    payload = _row_payload(row, key_fields)
+    if (raw is not None and b'"$' not in raw and b'\\u' not in raw
+            and b'\\U' not in raw and b'\0' not in raw
+            and (not isinstance(payload, dict) or payload.keys() not in _TAG_SHAPES)):
+        try:
+            return hashlib.sha256(json.dumps(
+                payload, sort_keys=True, separators=(",", ":"),
+                ensure_ascii=False, allow_nan=False).encode("utf-8")).digest()
+        except (TypeError, ValueError):
+            pass
+    return hashlib.sha256(canonical_row_bytes(payload)).digest()
+
+
 def file_sha256(path: Path, chunk_size: int = HASH_CHUNK) -> tuple[str, int]:
     """(hex sha256, byte size) of a file streamed in chunks."""
     digest = hashlib.sha256()
@@ -115,6 +159,59 @@ def file_sha256(path: Path, chunk_size: int = HASH_CHUNK) -> tuple[str, int]:
             digest.update(chunk)
             size += len(chunk)
     return digest.hexdigest(), size
+
+
+def file_sha256_and_jsonl_rows(path: Path,
+                               chunk_size: int = HASH_CHUNK) -> tuple[str, int, int]:
+    """(hex sha256, byte size, non-blank row count) of a JSONL shard in one
+    streaming pass.
+
+    Row counting rides the hash read: per chunk, numpy vector ops count
+    non-blank lines — ``reduceat`` ORs a content-byte mask per line segment,
+    so every scan is one released-GIL C pass with no per-line Python. Lines
+    split across chunk boundaries join through ``pending_x`` — the count
+    matches ``iter_jsonl_locators`` exactly (``{space, tab, CR}`` bytes are
+    blank; a trailing line with no newline still counts). Falls back to the
+    plain two-pass pipeline when numpy is absent."""
+    np = _optional_numpy()
+    if np is None:
+        digest, size = file_sha256(path)
+        return digest, size, count_shard_rows(path)
+    digest = hashlib.sha256()
+    size = 0
+    rows = 0
+    pending_x = False
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(chunk_size)
+            if not chunk:
+                break
+            digest.update(chunk)
+            size += len(chunk)
+            arr = np.frombuffer(chunk, dtype=np.uint8)
+            nl_pos = np.flatnonzero(arr == 10)
+            content = (arr != 32) & (arr != 9) & (arr != 13) & (arr != 10)
+            n_lines = len(nl_pos)
+            if n_lines:
+                # segments = one per complete line plus the trailing fragment;
+                # reduceat ends each segment at the next start index
+                tail_start = int(nl_pos[-1]) + 1
+                has_tail = tail_start < arr.size
+                starts = np.empty(n_lines + has_tail, dtype=np.int64)
+                starts[0] = 0
+                starts[1:n_lines] = nl_pos[:-1] + 1
+                if has_tail:
+                    starts[n_lines] = tail_start
+                seg = np.logical_or.reduceat(content, starts)
+                rows += int(np.count_nonzero(seg[:n_lines]))
+                if pending_x and not seg[0]:
+                    rows += 1
+                pending_x = bool(seg[-1]) if has_tail else False
+            else:
+                pending_x = pending_x or bool(np.any(content))
+    if pending_x:
+        rows += 1
+    return digest.hexdigest(), size, rows
 
 
 def shard_format(path: Path) -> str | None:
@@ -153,6 +250,9 @@ def discover_shards(paths, *, recursive: bool = True) -> list[Path]:
 # ---------------------------------------------------------------------------
 
 def _is_blank(mm, start: int, end: int) -> bool:
+    # Early exit on the first non-blank byte: a normal JSONL row answers at
+    # byte 0, so the per-byte loop is O(1) on the dominant case. A C-side
+    # slice+strip would copy and scan every line instead.
     for i in range(start, end):
         if mm[i] not in (0x20, 0x09, 0x0D):
             return False
@@ -411,46 +511,159 @@ def manifest_digest(manifest: dict) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def build_index(paths, *, key_fields=None, dedup: bool = True,
-                batch_size: int = 65536) -> TraceIndex:
-    """Stream every shard, hash every row, and build the deterministic index."""
-    files = discover_shards(paths)
-    keys = tuple(key_fields) if key_fields else None
+# Shards scan independently; dedup merges deterministically in
+# (shard path, row order) — so per-shard digest work can fan out over a
+# fork pool. Workers carry locators + digests back packed, never rows.
+_FORK_KEYS: tuple[str, ...] | None = None
+_FORK_BATCH = 65536
+_INDEX_PARALLEL_MIN = 2  # shards
+_RAW_CACHE_BYTES = 2 * 1024 * 1024  # retained raw bytes per shard worker
+_RAW_CACHE_ENTRIES = 2048         # also bound the Python-object overhead
+
+
+def _index_shard(path: Path):
+    """(fmt, sha256, size, rows, locators, digests, row_sha256s) for one shard.
+
+    ``locators`` is a packed ``array('q')`` of (loc1, loc2) pairs; ``digests``
+    and ``row_sha256s`` are concatenated 32-byte digests (``row_sha256s`` is
+    None when it would be identical to ``digests``). No row payloads cross
+    the wire.
+    """
+    import mmap
+
+    keys = _FORK_KEYS
+    fmt = shard_format(path)
+    locs = array.array("q")
+    digests = bytearray()
+    rshas = bytearray() if keys else None
+    rows = 0
+    if fmt == "jsonl":
+        size = path.stat().st_size
+        if size == 0:
+            return fmt, hashlib.sha256(b"").hexdigest(), 0, 0, \
+                locs.tobytes(), bytes(digests), None if rshas is None else bytes(rshas)
+        loads = json.loads
+        digest_row = _row_digest_fast
+        raw_seen: OrderedDict[bytes, tuple[bytes, bytes]] = OrderedDict()
+        raw_seen_bytes = 0
+        with open(path, "rb") as fh:
+            with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                file_hash = hashlib.sha256(mm).hexdigest()
+                for start, length in _iter_jsonl_spans(mm, size):
+                    rows += 1
+                    raw = mm[start:start + length]
+                    hit = raw_seen.get(raw)
+                    locs.extend((start, length))
+                    if hit is not None:
+                        # A byte-identical repeat line is canonically identical:
+                        # emit the first occurrence's digests, skip the
+                        # parse + canonicalize + hash entirely.
+                        raw_seen.move_to_end(raw)
+                        digests += hit[0]
+                        if rshas is not None:
+                            rshas += hit[1]
+                        continue
+                    try:
+                        row = loads(raw)
+                    except ValueError as exc:
+                        raise TraceShardError(
+                            f"{path}: invalid JSON at offset {start}: {exc}") from exc
+                    digest = digest_row(row, raw, keys)
+                    row_sha = digest_row(row, raw, None) if rshas is not None else b""
+                    digests += digest
+                    if rshas is not None:
+                        rshas += row_sha
+                    # The cache only saves parsing work. A miss or eviction
+                    # still emits the same digests, and real dedup is later.
+                    if len(raw) <= _RAW_CACHE_BYTES:
+                        while (len(raw_seen) >= _RAW_CACHE_ENTRIES
+                               or raw_seen_bytes + len(raw) > _RAW_CACHE_BYTES):
+                            expired, _ = raw_seen.popitem(last=False)
+                            raw_seen_bytes -= len(expired)
+                        raw_seen[raw] = (digest, row_sha)
+                        raw_seen_bytes += len(raw)
+    else:
+        file_hash, size = file_sha256(path)
+        for (row_group, row_in_group), row in iter_parquet_rows(path, _FORK_BATCH):
+            rows += 1
+            locs.append(row_group)
+            locs.append(row_in_group)
+            digests += row_digest(row, keys)
+            if rshas is not None:
+                rshas += row_digest(row)
+    return fmt, file_hash, size, rows, locs.tobytes(), bytes(digests), \
+        None if rshas is None else bytes(rshas)
+
+
+def _index_width(requested: int, n_shards: int) -> int:
+    """0 auto-selects a small pool past the shard threshold, 1 forces serial."""
+    if requested == 1 or n_shards < _INDEX_PARALLEL_MIN:
+        return 1
+    if requested == 0:
+        return min(8, os.cpu_count() or 1, n_shards)
+    return min(requested, n_shards)
+
+
+def _merge_shards(files, results, dedup: bool):
+    """Dedup-merge per-shard scan results in deterministic (shard, row)
+    order — consumes ``results`` lazily so a pool iterator merges while
+    later shards still scan."""
     shards: list[ShardInfo] = []
     refs: list[RowRef] = []
-    seen: dict[bytes, tuple[int, int]] = {}
+    seen: set[bytes] = set()
     total_rows = 0
     total_dups = 0
-    for shard_idx, path in enumerate(files):
-        fmt = shard_format(path)
-        file_hash, size = file_sha256(path)
-        rows = 0
+    for shard_idx, (path, res) in enumerate(zip(files, results)):
+        fmt, file_hash, size, rows, loc_b, dig_b, rsha_b = res
+        locs = array.array("q")
+        locs.frombytes(loc_b)
         kept = 0
         dups = 0
-
-        def consider(locator_pair):
-            nonlocal rows, kept, dups
-            loc1, loc2, row = locator_pair
-            rows += 1
-            digest = row_digest(row, keys)
+        for i in range(rows):
+            digest = dig_b[i * 32:(i + 1) * 32]
             if dedup:
                 if digest in seen:
                     dups += 1
-                    return
-                seen[digest] = (shard_idx, kept)
-            refs.append(RowRef(shard_idx, loc1, loc2, digest,
-                               row_digest(row) if keys else digest))
+                    continue
+                seen.add(digest)
+            refs.append(RowRef(shard_idx, locs[2 * i], locs[2 * i + 1],
+                               digest,
+                               rsha_b[i * 32:(i + 1) * 32]
+                               if rsha_b is not None else digest))
             kept += 1
-
-        if fmt == "jsonl":
-            for offset, length, row in iter_jsonl_rows(path):
-                consider((offset, length, row))
-        else:
-            for (row_group, row_in_group), row in iter_parquet_rows(path, batch_size):
-                consider((row_group, row_in_group, row))
         shards.append(ShardInfo(path, fmt, size, file_hash, rows, kept, dups))
         total_rows += rows
         total_dups += dups
+    return shards, refs, total_rows, total_dups
+
+
+def build_index(paths, *, key_fields=None, dedup: bool = True,
+                batch_size: int = 65536, workers: int = 0) -> TraceIndex:
+    """Stream every shard, hash every row, and build the deterministic index."""
+    files = discover_shards(paths)
+    keys = tuple(key_fields) if key_fields else None
+    width = _index_width(workers, len(files))
+    global _FORK_KEYS, _FORK_BATCH
+    _FORK_KEYS, _FORK_BATCH = keys, batch_size
+    try:
+        if width > 1:
+            try:
+                ctx = multiprocessing.get_context("fork")
+                with ProcessPoolExecutor(max_workers=width,
+                                         mp_context=ctx) as pool:
+                    # map yields in shard order as each finishes: the dedup
+                    # merge below overlaps the remaining worker scans.
+                    merged = _merge_shards(files, pool.map(
+                        _index_shard, files, chunksize=1), dedup)
+            except (OSError, ValueError, ImportError):
+                merged = _merge_shards(
+                    files, (_index_shard(p) for p in files), dedup)
+        else:
+            merged = _merge_shards(
+                files, (_index_shard(p) for p in files), dedup)
+    finally:
+        _FORK_KEYS = None
+    shards, refs, total_rows, total_dups = merged
     return TraceIndex(shards, refs, total_rows=total_rows, duplicate_rows=total_dups,
                       dedup=dedup, key_fields=keys)
 
@@ -459,9 +672,68 @@ def build_index(paths, *, key_fields=None, dedup: bool = True,
 # Manifest verification
 # ---------------------------------------------------------------------------
 
-def verify_manifest(manifest_path: Path, *, check_rows: bool = True) -> dict:
+def _verify_shard(shard, bases: tuple[Path, Path], check_rows: bool):
+    """(report, failures) for one manifest shard entry — the unit of work
+    the parallel verify fans out across threads."""
+    report = {"path": shard.get("path"), "ok": True, "failures": [],
+              "sha256": None, "size": None, "rows": None}
+    path = Path(str(shard.get("path", "")))
+    if not path.is_absolute() and not path.is_file():
+        for base in bases:
+            candidate = base / path
+            if candidate.is_file():
+                path = candidate
+                break
+    if not path.is_file():
+        report["ok"] = False
+        report["failures"].append("shard file missing")
+    else:
+        rows = None
+        try:
+            if check_rows and shard_format(path) == "jsonl":
+                digest, size, rows = file_sha256_and_jsonl_rows(path)
+            else:
+                digest, size = file_sha256(path)
+        except OSError as exc:
+            report["ok"] = False
+            report["failures"].append(f"cannot hash shard: {exc}")
+        else:
+            report["sha256"] = digest
+            report["size"] = size
+            if digest != shard.get("sha256"):
+                report["ok"] = False
+                report["failures"].append(
+                    f"sha256 mismatch: manifest {shard.get('sha256')} != actual {digest}")
+            if size != shard.get("size"):
+                report["ok"] = False
+                report["failures"].append(
+                    f"size mismatch: manifest {shard.get('size')} != actual {size}")
+            if check_rows and report["ok"]:
+                if rows is None:
+                    try:
+                        rows = count_shard_rows(path)
+                    except (TraceShardError, OSError) as exc:
+                        report["ok"] = False
+                        report["failures"].append(str(exc))
+                if rows is not None:
+                    report["rows"] = rows
+                    if rows != shard.get("rows"):
+                        report["ok"] = False
+                        report["failures"].append(
+                            f"row count mismatch: manifest {shard.get('rows')} != actual {rows}")
+    prefixed = [f"{shard.get('path')}: {f}" for f in report["failures"]]
+    return report, prefixed
+
+
+def verify_manifest(manifest_path: Path, *, check_rows: bool = True,
+                    workers: int | None = None) -> dict:
     """Re-verify a manifest: self-digest, per-shard SHA-256/size and (optionally)
-    a cheap row recount."""
+    a cheap row recount.
+
+    ``workers`` fans per-shard verification across threads (hashlib and the
+    numpy row scans release the GIL, so shards verify in parallel); reports
+    and failures stay in manifest order. ``None`` -> one worker per shard
+    up to cpu_count; ``1`` -> the original serial loop."""
     manifest_path = Path(manifest_path)
     try:
         manifest = json.loads(manifest_path.read_text())
@@ -485,53 +757,20 @@ def verify_manifest(manifest_path: Path, *, check_rows: bool = True) -> dict:
     if not isinstance(shards, list) or not shards:
         failures.append("manifest has no shards")
         shards = []
+    bases = (manifest_path.parent, Path.cwd())
+    checked = [s for s in shards if isinstance(s, dict)]
     for i, shard in enumerate(shards):
         if not isinstance(shard, dict):
             failures.append(f"shards[{i}]: not an object")
-            continue
-        path = Path(str(shard.get("path", "")))
-        if not path.is_absolute() and not path.is_file():
-            for base in (manifest_path.parent, Path.cwd()):
-                candidate = base / path
-                if candidate.is_file():
-                    path = candidate
-                    break
-        report = {"path": shard.get("path"), "ok": True, "failures": [],
-                  "sha256": None, "size": None, "rows": None}
-        if not path.is_file():
-            report["ok"] = False
-            report["failures"].append("shard file missing")
-        else:
-            try:
-                digest, size = file_sha256(path)
-            except OSError as exc:
-                report["ok"] = False
-                report["failures"].append(f"cannot hash shard: {exc}")
-            else:
-                report["sha256"] = digest
-                report["size"] = size
-                if digest != shard.get("sha256"):
-                    report["ok"] = False
-                    report["failures"].append(
-                        f"sha256 mismatch: manifest {shard.get('sha256')} != actual {digest}")
-                if size != shard.get("size"):
-                    report["ok"] = False
-                    report["failures"].append(
-                        f"size mismatch: manifest {shard.get('size')} != actual {size}")
-                if check_rows and report["ok"]:
-                    try:
-                        rows = count_shard_rows(path)
-                    except (TraceShardError, OSError) as exc:
-                        report["ok"] = False
-                        report["failures"].append(str(exc))
-                    else:
-                        report["rows"] = rows
-                        if rows != shard.get("rows"):
-                            report["ok"] = False
-                            report["failures"].append(
-                                f"row count mismatch: manifest {shard.get('rows')} != actual {rows}")
-        if not report["ok"]:
-            failures.extend(f"{shard.get('path')}: {f}" for f in report["failures"])
+    n_workers = min(len(checked), (workers or 0) or (os.cpu_count() or 4))
+    if n_workers <= 1:
+        results = [_verify_shard(shard, bases, check_rows) for shard in checked]
+    else:
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            results = list(pool.map(
+                lambda s: _verify_shard(s, bases, check_rows), checked))
+    for report, prefixed in results:
+        failures.extend(prefixed)
         shard_reports.append(report)
     return {
         "schema": SCHEMA,
@@ -636,11 +875,15 @@ def main(argv=None) -> int:
     ix.add_argument("--out", type=Path, default=None, help="write manifest JSON")
     ix.add_argument("--kept", type=Path, default=None,
                     help="write the zero-copy kept-row refs JSONL")
+    ix.add_argument("--workers", type=int, default=0,
+                    help="per-shard index workers (0 auto past 2 shards; 1 serial)")
     ix.add_argument("--json", action="store_true")
 
     vf = sub.add_parser("verify", help="verify a manifest's SHA-256s and row counts")
     vf.add_argument("manifest", type=Path)
     vf.add_argument("--no-row-count", action="store_true")
+    vf.add_argument("--workers", type=int, default=None,
+                    help="per-shard verify threads (default: one per shard up to cpu_count; 1 = serial)")
     vf.add_argument("--json", action="store_true")
 
     dd = sub.add_parser("dedup", help="stream unique rows out as canonical JSONL")
@@ -648,12 +891,15 @@ def main(argv=None) -> int:
     dd.add_argument("--out", type=Path, required=True)
     dd.add_argument("--manifest", type=Path, default=None)
     dd.add_argument("--key", default=None)
+    dd.add_argument("--workers", type=int, default=0,
+                    help="per-shard index workers (0 auto past 2 shards; 1 serial)")
     dd.add_argument("--json", action="store_true")
 
     args = ap.parse_args(argv)
 
     if args.cmd == "verify":
-        receipt = verify_manifest(args.manifest, check_rows=not args.no_row_count)
+        receipt = verify_manifest(args.manifest, check_rows=not args.no_row_count,
+                                  workers=args.workers)
         if args.json:
             print(_dump_json(receipt))
         else:
@@ -669,7 +915,8 @@ def main(argv=None) -> int:
         files = discover_shards(args.shards)
         _refuse_aliases(files, [p for p in (rows_path, manifest_path) if p is not None])
         index = build_index(files, key_fields=key_fields,
-                            dedup=not getattr(args, "no_dedup", False))
+                            dedup=not getattr(args, "no_dedup", False),
+                            workers=args.workers)
         manifest = index.manifest()
         outputs = []
         if rows_path is not None:

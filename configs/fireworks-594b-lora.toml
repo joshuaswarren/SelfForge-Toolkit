@@ -1,0 +1,20 @@
+# G21: Inkling 2 Small (594B). Promo expiry: Jan 7 2027, 00:00 UTC
+# (exclusive; selfforge.fireworks_free.FIREWORKS_FREE_PROMO_END).
+# https://docs.fireworks.ai/fine-tuning/training-api/free-training
+# One active free run per model. Base or expired-checkpoint sampling is paid.
+base_model = "accounts/fireworks/models/inkling-2-small"
+training_tier = "free"
+sampling = false
+
+# Match the rank/alpha pair in the Fireworks Serverless Training quickstart.
+# https://docs.fireworks.ai/fine-tuning/training-api/serverless#quickstart
+lora_rank = 16
+lora_alpha = 32
+
+# Local training-only budget, NOT a provider token quota or throughput promise.
+# https://docs.fireworks.ai/fine-tuning/training-api/serverless#checkpoint-retention
+# Fireworks expires sessions with no active runs for 10 min. G21 limits even
+# active work to four 120 s step slots, reserving 120 s for overhead.
+max_tokens = 16384
+tokens_per_step = 4096
+step_timeout_seconds = 120

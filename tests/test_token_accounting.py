@@ -1,9 +1,12 @@
 """Tests for scripts/token_accounting.py and total_tokens_to_solve harness wiring (#15595)."""
 from __future__ import annotations
 
+import io
 import json
+import math
 import sys
 import threading
+import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -14,6 +17,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import bugfix_gauntlet as bg  # noqa: E402
 import eval_heldout as eh  # noqa: E402
 import muse_glimmer_optbench_v4_endpoint as ob4  # noqa: E402
+import optbench_apple_eval as apple  # noqa: E402
+import optbench_v5_eval as ob5  # noqa: E402
 import token_accounting as ta  # noqa: E402
 
 
@@ -45,6 +50,27 @@ def test_extract_usage_llama_timings_and_top_level_reasoning():
     assert s.reasoning_tokens == 40
     assert s.total_tokens == 310
     assert s.estimated is False
+
+
+@pytest.mark.parametrize("count", [-0.5, 1.9, float("nan"), float("inf"), 2**63])
+def test_invalid_usage_counts_use_timing_or_estimation(count):
+    usage = {"prompt_tokens": count, "completion_tokens": count, "total_tokens": count}
+    sample = ta.extract_usage_tokens(
+        {"usage": usage, "timings": {"prompt_n": 7}}, text="abcdefgh")
+    assert (sample.prompt_tokens, sample.completion_tokens, sample.total_tokens) == (7, 2, 9)
+    assert sample.estimated
+
+
+@pytest.mark.parametrize("evaluator", [ob4, ob5, apple], ids=["v4", "v5", "apple"])
+@pytest.mark.parametrize("payload", [
+    {"error": {"message": "upstream unavailable"}},
+    {"choices": []},
+    {"choices": [{"message": {"content": ["not a text completion"]}}]},
+])
+def test_invalid_http_completion_is_distinguished_from_model_output(monkeypatch, evaluator, payload):
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: io.BytesIO(json.dumps(payload).encode()))
+    with pytest.raises(ValueError, match="invalid chat completion"):
+        evaluator.chat_with_usage("http://localhost/v1", "test", [{"role": "user", "content": "test"}])
 
 
 def test_extract_usage_fallback_estimation_flagged():
@@ -101,6 +127,36 @@ def test_aggregate_zero_solved_handles_gracefully():
     assert agg["total_tokens"] == 140
     assert agg["tokens_per_solved_task"] is None
     assert agg["median_tokens_solved"] is None
+
+
+def test_malformed_wall_clock_fields_count_as_zero_not_a_crash():
+    """wall_s/gen_s/turns bypassed _as_nonneg_*: a non-numeric value crashed
+    the whole aggregate and a JSON NaN/Infinity poisoned every sum."""
+    agg = ta.aggregate_tokens_to_solve([
+        {"task_id": "ok", "solved": True, "prompt_tokens": 100, "completion_tokens": 50,
+         "wall_s": 2.0, "gen_s": 1.0},
+        {"task_id": "bad-wall", "solved": True, "prompt_tokens": 10, "completion_tokens": 5,
+         "wall_s": "fast", "gen_s": {"n": 1}, "turns": "many"},
+        {"task_id": "nan-wall", "solved": True, "prompt_tokens": 10, "completion_tokens": 5,
+         "wall_s": float("nan"), "gen_s": float("inf")},
+        {"task_id": "neg-wall", "solved": True, "prompt_tokens": 10, "completion_tokens": 5,
+         "wall_s": -3.5, "gen_s": 4.0},
+    ])
+    # the bad rows contribute their tokens but zero wall/gen time
+    assert agg["solved"] == 4
+    assert agg["total_tokens"] == 195  # 150 + 15 + 15 + 15: only wall/gen are malformed, tokens stay
+    assert agg["total_wall_s"] == pytest.approx(6.0, abs=1e-9)  # 2.0 + 0 + 0 + 4.0(gen fallback)
+    assert agg["total_gen_s"] == pytest.approx(5.0, abs=1e-9)    # 1.0 + 0 + 0 + 4.0
+    assert all(math.isfinite(v) for v in (agg["total_wall_s"], agg["total_gen_s"],
+                                          agg["median_wall_s_solved"]))
+
+
+def test_wall_s_zero_falls_through_to_gen_s_as_before():
+    agg = ta.aggregate_tokens_to_solve([
+        {"task_id": "a", "solved": True, "prompt_tokens": 1, "completion_tokens": 1,
+         "wall_s": 0.0, "gen_s": 3.5},
+    ])
+    assert agg["total_wall_s"] == pytest.approx(3.5, abs=1e-9)
 
 
 def test_merge_token_summaries_across_legs():

@@ -58,6 +58,18 @@ def record(ledger: dict, fp: str, gates_passed, ts: str | None = None) -> dict:
             "first_seen": entry["first_seen"]}
 
 
+def _entry_ok(entry) -> bool:
+    """The shape record() needs: without it, a string 'gates' silently
+    spreads into per-character gates and pays duplicate credit, and a
+    string 'sightings' crashes record() unnamed."""
+    return (isinstance(entry, dict)
+            and isinstance(entry.get("gates"), list)
+            and all(isinstance(g, str) for g in entry["gates"])
+            and type(entry.get("sightings")) is int and entry["sightings"] >= 0
+            and (entry.get("first_seen") is None or isinstance(entry["first_seen"], str))
+            and (entry.get("last_seen") is None or isinstance(entry["last_seen"], str)))
+
+
 def load(path: str | Path) -> dict:
     """The ledger dict, or {} for a missing file. A corrupt ledger is a
     loud failure -- silently resetting it would un-record every gate and
@@ -68,6 +80,11 @@ def load(path: str | Path) -> dict:
     data = json.loads(p.read_text())
     if not isinstance(data, dict):
         raise ValueError(f"fingerprint ledger {p} is not a JSON object")
+    for fp, entry in data.items():
+        if not _entry_ok(entry):
+            raise ValueError(
+                f"fingerprint ledger {p}: entry {fp!r} is not a ledger entry "
+                "(need gates: [str], sightings: int >= 0, str-or-null seen stamps)")
     return data
 
 

@@ -43,6 +43,27 @@ def _benches(tmp_path: Path) -> dict:
 # ---------------------------------------------------------------------------
 # dedup
 
+def test_quarantine_tag_only_targets_before_dedup(tmp_path):
+    def chat(content, **fields):
+        return {"messages": [{"role": "user", "content": "compute"},
+                             {"role": "assistant", "content": content, **fields}]}
+
+    bad = chat("\n\n</think>")
+    empty = chat("<think>\n\n</think>")
+    good = [chat("42"), chat("print('</think>')"), chat("<think>work</think>42"),
+            chat("</think>", tool_calls=[{"function": {"name": "compute", "arguments": "{}"}}]),
+            chat("</think>", reasoning_content="check the units"),
+            {"messages": [{"role": "user", "content": "<think>"}]},
+            {"messages": [], "prompt": "non-chat trace"}]
+    rows = [bad, good[0], empty, *good[1:], good[0]]
+    report = hy.run_hygiene([_traces(tmp_path, rows)], {})
+    assert report["clean"] == good
+    assert [(q["index"], q["reason"]) for q in report["quarantine"]] == [
+        (0, "think-tags-only"), (2, "think-tags-only"), (len(rows) - 1, "exact-duplicate")]
+    assert report["counts"]["input"] == len(rows)
+    assert report["counts"]["think_tags_only"] == 2
+
+
 def test_exact_dedup_first_copy_wins(tmp_path):
     rows = [
         {"prompt": "optimize softmax"},
@@ -307,6 +328,29 @@ def test_every_held_out_prompt_is_caught_under_another_id(tmp_path, nested):
     prompts += [ah.task_prompt(t) for t in ah.load_tasks_apple()]
     rep = hy.run_hygiene([_traces(tmp_path, _prompt_rows(prompts, nested))], _heldout_benches(), near_dedup=False)
     assert rep["counts"]["contaminated"] == 62
+
+
+def test_heldout_math_is_protected_and_clean_prompts_are_not_flagged(tmp_path):
+    """The frozen math split is firewall surface: its statements leak, but the
+    answer-only line ``to_prompt`` appends must not flag unrelated traces, and
+    every task id collides by name."""
+    import heldout_math as hmath
+    tasks = hmath.load_heldout_math()
+    benches = hy.heldout_benches()
+    leaked = _prompt_rows([t.statement for t in tasks], nested=False)
+    rep = hy.run_hygiene([_traces(tmp_path, leaked)], benches, near_dedup=False)
+    assert rep["counts"]["contaminated"] == len(tasks)
+
+    # an id collision alone is enough, even with the statement rewritten
+    rows = [{"task_id": t.task_id, "prompt": f"rewritten {i} differently"}
+            for i, t in enumerate(tasks[:3])]
+    rep = hy.run_hygiene([_traces(tmp_path, rows)], benches, near_dedup=False)
+    assert rep["counts"]["contaminated"] == 3
+
+    clean = _prompt_rows(["What is the capital of France?", "Refactor the pagination helper"],
+                         nested=False)
+    rep = hy.run_hygiene([_traces(tmp_path, clean)], benches, near_dedup=False)
+    assert rep["counts"]["contaminated"] == 0
 
 
 def test_held_out_code_in_an_eval_trace_reply_is_caught(tmp_path):

@@ -311,6 +311,64 @@ def test_evaluate_missing_sensors_skips_checks():
     assert v["verdict"] == "pass"
 
 
+def test_evaluate_nan_temp_fails_closed():
+    # json.loads accepts NaN: nan > 85 is False, so an unmeasurable
+    # temperature used to pass the thermal envelope without a breach.
+    receipt = _receipt(
+        [
+            {
+                "device": "gpu0",
+                "power_w": 200.0,
+                "temp_c": float("nan"),
+                "util_pct": 90.0,
+                "throttle": False,
+                "raw": {},
+            },
+        ]
+    )
+    v = hg.evaluate(
+        receipt,
+        {
+            "max_temp_c": 85.0,
+            "max_power_w": None,
+            "min_mean_power_w": None,
+            "fail_on_throttle": True,
+        },
+    )
+    assert v["verdict"] == "fail"
+    assert any("finite" in b for b in v["breaches"])
+
+
+def test_evaluate_nan_and_string_power_fail_closed():
+    # A NaN power also poisons mean_power: nan < floor is False, so an
+    # idle-looking receipt passed the anti-idle check. A non-numeric
+    # reading must refuse by name, not crash on the comparison.
+    for bad in (float("nan"), "hot"):
+        receipt = _receipt(
+            [
+                {
+                    "device": "gpu0",
+                    "power_w": bad,
+                    "temp_c": 60.0,
+                    "util_pct": 90.0,
+                    "throttle": False,
+                    "raw": {},
+                },
+            ]
+        )
+        v = hg.evaluate(
+            receipt,
+            {
+                "max_temp_c": 85.0,
+                "max_power_w": 400.0,
+                "min_mean_power_w": 50.0,
+                "fail_on_throttle": True,
+            },
+        )
+        assert v["verdict"] == "fail", bad
+        assert any("finite" in b for b in v["breaches"]), bad
+
+
 def test_cli_sample_and_evaluate(tmp_path, monkeypatch):
     monkeypatch.setattr(hg, "_default_run", lambda cmd: (0, "0, 215.5, 62, 87, 0x0\n"))
     out = tmp_path / "gate.json"

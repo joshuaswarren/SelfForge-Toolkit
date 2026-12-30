@@ -113,12 +113,22 @@ workspace, not a new way to install Lean.
   statement text and must stay in `Submission.lean`; every other challenge
   declaration must be identical body included (a redefined `def` would make
   the theorems true for the wrong reason); no new declaration or
-  elaboration context before the statements; no `instance` in a submodule.
+  elaboration context before the statements -- including the commands that
+  can re-elaborate untouched text (`notation`/`infix`/`prefix`/`postfix`/
+  `attribute`/`deriving`, with or without `local`/`scoped`); no `instance`
+  and no such command in a submodule.
   Fail-closed by construction: a missing toolchain, a dirty workspace, a
   timeout, an audit error or unparseable audit output is **inconclusive**
   (exit 3), never a pass and never a silent zero. `make_verify()` is the
   `verify=` plug-in the Gen-5 recipes expect; it raises `LeanUnavailable`
   rather than fabricating a reward.
+  **The reward path is closed until a statement authority exists.** A green
+  build plus a clean axiom audit cannot show that the challenge's statement
+  still elaborates to what it did, so `grade()`/`make_verify()` pay `1.0`
+  only when a `statement_check` callable accepts the submission (or when
+  `STATEMENT_AUTHORITY` is switched on by a kernel stage that performs that
+  comparison itself). Until then a kernel-accepted proof is ungradable, not
+  accepted.
 - `scripts/math_eval.py` + `tests/test_math_eval.py`. Digest-pinned suite
   manifests, train/heldout leak and isolation audits, k-sample rollouts,
   and pass@k reported as a **[lower, upper] band** where every unverified
@@ -141,10 +151,23 @@ Claim to re-verify: the static statement check is a pre-filter, not the
 authority. It stops at the first top-level `:=`/`where` (with a
 `let`/`have`/`show` carve-out) and cannot see elaboration; Comparator or an
 equivalent kernel-level statement check remains the authority for "same
-statements". No Lean toolchain exists on the machine this was written on, so
-the kernel path is tested through injected runners only -- **no real Lean
-build has been run against this gate**, and the committed smoke receipt says
-exactly that.
+statements", which is why the reward path above stays closed without one.
+No Lean toolchain exists on the machine this was written on, so the kernel
+path is tested through injected runners only -- **no real Lean build has been
+run against this gate**, and the committed smoke receipt says exactly that.
+
+Review finding on this head (zai/glm-5.4, PR #573): the context scanner
+originally knew only `open`/`variable`/`universe`/`export`, so a `notation`,
+`infix`, `prefix`, `postfix`, `attribute` or `deriving` line before the
+challenge declarations slipped through the static stage while changing what
+the untouched statement means -- and the kernel stage (`#print axioms` only)
+could not see it. Fixed here: those commands are now elaboration context in
+both the root file and submodules, with regression tests for each vector,
+and the reward path no longer pays `1.0` without a statement authority. The
+stronger fix -- elaborating the frozen challenge separately and comparing
+every named declaration -- is tracked in the stacked PR #576, which also
+wires a CI gate; that comparison is what `STATEMENT_AUTHORITY` is waiting
+for.
 
 ## 6. Milestones
 

@@ -451,6 +451,199 @@ def test_ci_uploads_single_receipt_artifact_and_wires_aggregate_output():
     assert comment_step["env"]["AGGREGATE"] == "${{ needs.replay.outputs.aggregate }}"
 
 
+def test_ci_triggers_on_base_model_artifact_tags_for_two_registered_open_models():
+    import fnmatch
+
+    yaml = pytest.importorskip("yaml")
+    workflow = yaml.safe_load((ROOT / ".github/workflows/swap-replay.yml").read_text())
+    push = workflow[True]["push"]  # YAML 1.1 reads the key `on` as True
+    tags = push.get("tags") or []
+    assert tags == ["base-model-*", "base-model/**"]
+    for drop_tag in ("base-model-2026-12-30", "base-model-qwen4-35b", "base-model/gen9"):
+        assert any(fnmatch.fnmatch(drop_tag, pat) for pat in tags), drop_tag
+    assert not any(fnmatch.fnmatch("v1.0.0", pat) for pat in tags)
+    concurrency = workflow["concurrency"]
+    assert "github.ref" in concurrency["group"] and "github.sha" not in concurrency["group"]
+    assert concurrency["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
+
+    steps = {step["id"]: step for step in workflow["jobs"]["replay"]["steps"] if "id" in step}
+    parity_run = steps["parity"]["run"]
+    assert "python3 -m selfforge.swap_replay" in parity_run
+    registered = list(swap_tokens.MODELS)
+    assert len(registered) == 2
+    for model in registered:
+        assert f"--swap {model}" in parity_run
+    gate = steps["remnic_recall_verdict"]
+    assert not gate.get("continue-on-error")
+
+
+@pytest.fixture
+def ci_remnic_gate(tmp_path):
+    if not shutil.which("jq") or not shutil.which("bash"):
+        pytest.skip("workflow uses bash and jq")
+    yaml = pytest.importorskip("yaml")
+    workflow = yaml.safe_load((ROOT / ".github/workflows/swap-replay.yml").read_text())
+    gate = next(step for step in workflow["jobs"]["replay"]["steps"] if step.get("id") == "remnic_recall_verdict")
+    assert not gate.get("continue-on-error")
+
+    def check(files: dict[str, object | None], extra_env: dict[str, str] | None = None):
+        for name in ("parity.json", "recall.json", "verdict.json", "verdict-qwen2.json"):
+            path = tmp_path / name
+            value = files.get(name)
+            if value is None:
+                path.unlink(missing_ok=True)
+            elif isinstance(value, str):
+                path.write_text(value, encoding="utf-8")
+            else:
+                path.write_text(json.dumps(value), encoding="utf-8")
+        summary = tmp_path / "summary"
+        summary.unlink(missing_ok=True)
+        env = {**os.environ, "RUNNER_TEMP": str(tmp_path), "GITHUB_STEP_SUMMARY": str(summary), **(extra_env or {})}
+        proc = subprocess.run(["bash", "-eo", "pipefail", "-c", gate["run"]], env=env, capture_output=True, text=True)
+        return proc.returncode, summary.read_text(encoding="utf-8") if summary.exists() else "", proc.stdout + proc.stderr
+
+    return check
+
+
+def test_ci_fails_when_aggregate_below_100_or_remnic_recall_verdict_is_missing(ci_remnic_gate):
+    manifest_sha = "a" * 64
+
+    def valid_files():
+        parity = {
+            "pack": {"manifest_sha256": manifest_sha},
+            "aggregate": {"swaps": 2, "passed": 330, "total": 330, "pass_rate": 1.0},
+            "swaps": [
+                {"model": LLAMA, "pass": True, "parity": 1.0, "memory_parity": 1.0,
+                 "memory": {"passed": 4, "probes": 4, "parity": 1.0}},
+                {"model": QWEN, "pass": True, "parity": 1.0, "memory_parity": 1.0,
+                 "memory": {"passed": 4, "probes": 4, "parity": 1.0}},
+            ],
+        }
+        recall = {
+            "schema": "selfforge/swap-recall-replay/v1",
+            "pack_manifest_sha256": manifest_sha,
+            "pass": True,
+            "swaps": [
+                {"model": LLAMA, "passed": 4, "total": 4, "parity": 1.0, "below_baseline": False, "pass": True},
+                {"model": QWEN, "passed": 4, "total": 4, "parity": 1.0, "below_baseline": False, "pass": True},
+            ],
+        }
+
+        def make_verdict(model: str) -> dict:
+            return {
+                "schema": "selfforge/swap-parity-verdict/v1",
+                "pack_manifest_sha256": manifest_sha,
+                "model": model,
+                "pass": True,
+                "remnic_recall": {
+                    "pass": True, "passed": 4, "total": 4, "pass_rate": 1.0, "parity": 1.0,
+                    "baseline_passed": 4, "baseline_total": 4, "baseline_pass_rate": 1.0, "below_baseline": False,
+                },
+            }
+
+        return {
+            "parity.json": parity,
+            "recall.json": recall,
+            "verdict.json": make_verdict(LLAMA),
+            "verdict-qwen2.json": make_verdict(QWEN),
+        }
+
+    rc, summary, _ = ci_remnic_gate(valid_files(), {"GITHUB_REF_TYPE": "tag", "GITHUB_REF_NAME": "base-model-2026-12-30"})
+    assert rc == 0 and "base-model-2026-12-30" in summary and "Remnic recall parity" in summary
+
+    # Missing or empty receipt/verdict files must fail closed.
+    for missing in ("parity.json", "recall.json", "verdict.json", "verdict-qwen2.json"):
+        files = valid_files()
+        files[missing] = None
+        assert ci_remnic_gate(files)[0] != 0, missing
+        files[missing] = ""
+        assert ci_remnic_gate(files)[0] != 0, f"empty {missing}"
+
+    # Aggregate pass rate below 100% must fail.
+    files = valid_files()
+    files["parity.json"]["aggregate"].update(passed=329, pass_rate=329 / 330)
+    assert ci_remnic_gate(files)[0] != 0
+
+    # Missing or null remnic_recall verdict inside either model's verdict must fail.
+    files = valid_files()
+    del files["verdict.json"]["remnic_recall"]
+    assert ci_remnic_gate(files)[0] != 0
+
+    files = valid_files()
+    files["verdict-qwen2.json"]["remnic_recall"] = None
+    assert ci_remnic_gate(files)[0] != 0
+
+    # Failing or below-baseline remnic_recall verdict must fail.
+    files = valid_files()
+    files["verdict.json"]["remnic_recall"].update(pass_rate=0.75, passed=3, parity=0.75, below_baseline=True)
+    files["verdict.json"]["remnic_recall"]["pass"] = False
+    assert ci_remnic_gate(files)[0] != 0
+
+    # recall.json pass=false must fail.
+    files = valid_files()
+    files["recall.json"]["pass"] = False
+    assert ci_remnic_gate(files)[0] != 0
+
+    # Stale verdict from a different pack manifest must fail.
+    files = valid_files()
+    files["verdict-qwen2.json"]["pack_manifest_sha256"] = "b" * 64
+    assert ci_remnic_gate(files)[0] != 0
+
+    # Wrong model in verdict-qwen2.json must fail.
+    files = valid_files()
+    files["verdict-qwen2.json"]["model"] = LLAMA
+    assert ci_remnic_gate(files)[0] != 0
+
+
+def test_ci_remnic_recall_verdict_gate_accepts_end_to_end_cli_outputs(tmp_path, ci_remnic_gate, llama3, qwen2):
+    data = ROOT / "data"
+    pack = tmp_path / "g07.tar"
+    request = json.loads((data / "swap-replay-gate/request.json").read_text(encoding="utf-8"))
+    up.export_pack(request, pack, base=data)
+
+    llama_tok = Path(os.environ.get("LLAMA3_TOKENIZER", llama3))
+    qwen_tok = Path(os.environ.get("QWEN2_TOKENIZER", qwen2))
+    code, parity, err = run(pack, data / "swap-replay/recall-probes.jsonl",
+                            tokenizer=llama_tok, qwen_tokenizer=qwen_tok)
+    assert code == 0, err
+    parity_path = tmp_path / "cli-parity.json"
+    parity_path.write_text(json.dumps(parity), encoding="utf-8")
+
+    baseline_path = data / "receipts/swap_replay_llama3_to_qwen2_2026-12-29.json"
+    recall_path = tmp_path / "cli-recall.json"
+    proc = subprocess.run([
+        sys.executable, str(ROOT / "scripts/swap_recall_replay.py"), str(parity_path),
+        "--swap", LLAMA, "--swap", QWEN, "--baseline", str(baseline_path), "--out", str(recall_path),
+    ], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+
+    verdicts = {}
+    for out_name, model, live_file, tok in (
+        ("verdict.json", LLAMA, data / "receipts/swap_live_replay_llama3_base_52755248292.json", llama_tok),
+        ("verdict-qwen2.json", QWEN, data / "receipts/swap_live_replay_qwen2_52755248292.json", qwen_tok),
+    ):
+        live = json.loads(live_file.read_text(encoding="utf-8"))
+        live["tokenizer_sha256"] = sha(tok.read_bytes())
+        live_tmp = tmp_path / f"live-{out_name}"
+        live_tmp.write_text(json.dumps(live), encoding="utf-8")
+        out_path = tmp_path / f"cli-{out_name}"
+        proc = subprocess.run([
+            sys.executable, str(ROOT / "scripts/swap_parity_verdict.py"), str(parity_path), str(pack),
+            "--model", model, "--live", str(live_tmp), "--baseline", str(baseline_path),
+            "--revision", live["model"]["revision"], "--tokenizer", str(tok),
+            "--run-graders", "--out", str(out_path),
+        ], capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr
+        verdicts[out_name] = json.loads(out_path.read_text(encoding="utf-8"))
+
+    rc, _summary, output = ci_remnic_gate({
+        "parity.json": parity,
+        "recall.json": json.loads(recall_path.read_text(encoding="utf-8")),
+        **verdicts,
+    })
+    assert rc == 0, output
+
+
 def test_ci_reference_changes_only_the_three_deliberate_misclassifications():
     data = ROOT / "data"
     original = json.loads((data / "swap-replay/baselines/preexec-reference/results.json").read_text())

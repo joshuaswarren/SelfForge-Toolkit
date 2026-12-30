@@ -30,12 +30,17 @@ on:
       - '.github/workflows/swap-replay.yml'
   push:
     branches: [main]
+    # Path filters are not evaluated for tag pushes, so new base-model artifact
+    # tags always run the 2-model swap replay.
+    tags:
+      - 'base-model-*'
+      - 'base-model/**'
     paths: *replay_paths
 
 permissions: {}
 concurrency:
-  group: swap-replay-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: true
+  group: swap-replay-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   replay:
@@ -231,6 +236,81 @@ jobs:
             echo "::error::Both Llama-3-8B and Qwen2-7B must replay every eval and achieve 100% aggregate pass rate."
             exit 1
           }
+      - name: Require present Remnic recall parity verdicts for both swaps
+        id: remnic_recall_verdict
+        shell: bash
+        run: |
+          set -euo pipefail
+          parity="$RUNNER_TEMP/parity.json"
+          recall="$RUNNER_TEMP/recall.json"
+          verdict_llama="$RUNNER_TEMP/verdict.json"
+          verdict_qwen2="$RUNNER_TEMP/verdict-qwen2.json"
+          for file in "$parity" "$recall" "$verdict_llama" "$verdict_qwen2"; do
+            if [[ ! -f "$file" || ! -s "$file" ]]; then
+              echo "::error::Required G07 swap replay receipt or Remnic recall parity verdict is missing or empty: $file"
+              exit 1
+            fi
+          done
+          jq -e \
+            --slurpfile recall "$recall" \
+            --slurpfile vl "$verdict_llama" \
+            --slurpfile vq "$verdict_qwen2" '
+            . as $p |
+            $recall[0] as $r |
+            $vl[0] as $llama |
+            $vq[0] as $qwen |
+            ($p.pack.manifest_sha256 | type == "string" and length == 64) and
+            ($p.pack.manifest_sha256 as $manifest |
+              ($p.aggregate | type == "object" and
+                (.total | type == "number" and . > 0) and
+                (.passed | type == "number") and
+                (.pass_rate | type == "number") and
+                .passed == .total and .pass_rate == 1) and
+              [$p.swaps[].model] == ["meta-llama/Meta-Llama-3-8B", "Qwen/Qwen2-7B"] and
+              all($p.swaps[];
+                .pass == true and .parity == 1 and .memory_parity == 1 and
+                (.memory | type == "object" and
+                  (.probes | type == "number" and . > 0) and
+                  (.passed | type == "number") and .passed == .probes)) and
+              ($r | type == "object" and
+                .schema == "selfforge/swap-recall-replay/v1" and
+                .pack_manifest_sha256 == $manifest and
+                .pass == true and
+                [.swaps[].model] == ["meta-llama/Meta-Llama-3-8B", "Qwen/Qwen2-7B"] and
+                all(.swaps[];
+                  .pass == true and .below_baseline == false and
+                  (.total | type == "number" and . > 0) and
+                  (.passed | type == "number") and .passed == .total and .parity == 1)) and
+              ($llama.model == "meta-llama/Meta-Llama-3-8B") and
+              ($qwen.model == "Qwen/Qwen2-7B") and
+              all([$llama, $qwen][];
+                type == "object" and
+                .schema == "selfforge/swap-parity-verdict/v1" and
+                .pack_manifest_sha256 == $manifest and
+                .pass == true and
+                (.remnic_recall | type == "object" and
+                  .pass == true and .below_baseline == false and
+                  (.total | type == "number" and . > 0) and
+                  (.passed | type == "number") and .passed == .total and
+                  (.baseline_total | type == "number") and .baseline_total == .total and
+                  (.baseline_passed | type == "number") and .passed >= .baseline_passed and
+                  .parity == 1)))
+          ' "$parity" > /dev/null || {
+            echo "::error::G07 base-model drop gate failed: aggregate pass rate must be 100% and both Remnic recall parity verdicts must be present and passing."
+            exit 1
+          }
+          {
+            echo '### G07: Base-model drop gate (aggregate 100% + Remnic recall parity verdicts present)'
+            if [[ "${GITHUB_REF_TYPE:-}" == "tag" && -n "${GITHUB_REF_NAME:-}" ]]; then
+              printf -- '- Base-model artifact tag: `%s`\n' "$GITHUB_REF_NAME"
+            fi
+            jq -r '
+              "- Aggregate: \(.aggregate.passed)/\(.aggregate.total) passed (\(.aggregate.pass_rate * 10000 | round / 100)%)"
+            ' "$parity"
+            jq -r '
+              "- Remnic recall parity (\(.model)): \(.remnic_recall.passed)/\(.remnic_recall.total) (PASS, meets baseline \(.remnic_recall.baseline_passed)/\(.remnic_recall.baseline_total))"
+            ' "$verdict_llama" "$verdict_qwen2"
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload the two-model swap replay receipt
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4

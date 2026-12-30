@@ -316,6 +316,46 @@ python3 scripts/g43_training_trigger_dryrun.py \
     --artifact-dir data/run/g43-training-trigger
 ```
 
+**HF release tag behind the promotion gate (G43).** `scripts/release_tag.py`
+is the release step: it runs `selfforge.rsi`'s promotion gate over the
+candidate's receipt (`candidate_score` is the Combined-157 score, which must
+beat `--incumbent-score`; `coding_canary` must be >= 48/50; `prefix_leaks`
+must be 0; then the Fireworks promo check), renders the model card from the
+validated measurements only and lints it, and only then touches Hugging Face:
+an existing tag is refused before anything is written, the card is committed
+to the repository's `main` unless those exact bytes are already there, and
+that commit is tagged. A held candidate exits 1 with one `REFUSED: <reason>`
+line per failed check (`combined_157_not_above_incumbent`,
+`coding_canary_below_floor`, `prefix_leaks_present`); evidence that cannot be
+trusted (NaN, bool, out of range, duplicate key, another model) exits 2
+before anything is decided. `plan` is the same gate and card with no Hub
+access, `publish --dry-run` the publish command with none either, and
+`negative-control` feeds the release one broken receipt per rule - through
+`plan` and through `publish` against a recording Hub - and exits 0 only when
+every one is refused and the honest one releases:
+
+```bash
+python3 scripts/release_tag.py negative-control
+python3 scripts/release_tag.py plan --model 35B --receipt eval.json \
+    --incumbent-score 81 --tag gen8.3 --out-dir data/run/release-plan
+python3 scripts/release_tag.py publish --model 35B --receipt eval.json \
+    --incumbent-score 81 --tag gen8.3 --paid-fallback-usd 0
+```
+
+The `G43 HF release tag` workflow runs the same three steps: a `gate` job
+(`negative-control`, then `plan`) whose `promoted` output is the only thing
+that lets the `release` job run - and only in this repository - and the
+release job's `publish`, which re-runs the gate on the same bytes so the tag
+binds to the receipt the gate promoted. A manual dispatch rehearses by default
+(`dry_run`); the publish step is the only one that holds `HF_TOKEN`. In
+`gen6_pipeline.py` the gate is wired in front of the release: whenever the
+chain would promote into the flagship repo, `--release-receipt`,
+`--incumbent-score`, `--release-model` and `--release-tag` are required
+together (the `release-evidence` preflight refuses otherwise), the
+`promotion_gate` step runs `release_tag.py plan` before `promote_flagship`,
+and `release_tag` publishes after it. `colab_g4_notebook.py` forwards the four
+flags. See `docs/g43-hf-release-tag.md`.
+
 **RSI-2 promotion gate.** A pull request that adds or changes a skill in
 `rsi2/skills/<name>/` or a harness in `rsi2/harnesses/<name>/` must carry the
 outcomes of its live PAWL holdout: tasks that ran with it and tasks it was
@@ -572,6 +612,7 @@ licenses + provenance beside each tree):
   rollback), its download by byte range, and the cache check before a retrain; see
   `docs/wb338-gguf-delta-graft.md`
 - `scripts/promote_flagship.py` — promotes winning generation GGUF, LoRA GGUF, and MLX-4bit weights directly into flagship `joshuaswarren/SelfForge-35B` via server-side `CommitOperationCopy` (refuses to overwrite prior generations by default; from the 2027-01-07 UTC cutoff on, refuses a release unless `--paid-fallback-usd 0` declares a $0 paid fallback - the same check `selfforge.rsi gate` applies)
+- `scripts/release_tag.py` — the G43 HF release tag: `selfforge.rsi`'s promotion gate (Combined-157 score above the incumbent, coding canary >= 48/50, zero prefix leaks, Fireworks promo) and the model-card lint decide; only a promoted candidate's card is committed and tagged on the flagship repo (`plan`, `publish`, `publish --dry-run`, `negative-control`); see `docs/g43-hf-release-tag.md`
 - `scripts/g43_training_trigger_dryrun.py` — offline scheduled-trigger rehearsal for the Colab G4 notebook driver and Fireworks training client; writes JSON/text artifacts proving the 2027-01-07 UTC promo cutoff and exact-$0 fallback logic
 - `scripts/delight.py` — Delightful Policy Gradient gate, GRPO
   `group_advantages`, `pg_loss`, diagnostics, and trainer

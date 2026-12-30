@@ -129,6 +129,37 @@ The trace files harvested before this schema carry none of the four loop fields,
 no trajectories unless the journal supplies them: `data/receipts/gen7_r6_triton_verified_traces_all.jsonl`
 gives 0 of 56 on its own.
 
+**Recording the fields in-band: the loop-field stamper** (`scripts/rsi3_loop_fields.py`)
+
+The way forward is not a retrospective journal — it is the loop recording the turn while the
+turn still exists. A loop runner calls `stamp()` on each trace row before writing it:
+
+```python
+from rsi3_loop_fields import stamp
+row = stamp(row, hypothesis=claim_the_turn_tested, hardware_id="host-device-label",
+            harness_repo=Path(__file__).parent, baseline_path="run_loop.py",
+            baseline_text=task.baseline_source, coreglass_report=Path("coreglass-report.json"))
+```
+
+Every field is verified, never invented:
+
+- `commit_sha` is the harness checkout's `HEAD`, and the stamper *proves the before side is
+  there*: the baseline text must appear verbatim in the committed file `baseline_path`, and no
+  tracked file may be dirty. A harness whose baselines are not committed cannot name a commit —
+  the stamp is refused, so the fix is `git commit`, not a guess. This is what "the commit the
+  patch applies to" means for a harness-defined baseline: checking out the commit gives back
+  the exact text the patch diffs from.
+- `coreglass_profile.report_sha256` is the SHA-256 of a real report file's bytes; `counters`
+  are copied verbatim from it. The file must exist and carry at least one finite counter.
+- `hypothesis` is the claim the turn actually tested; the fingerprint is derived at harvest time.
+- `hardware_id` must name the measured host; a bare GPU model name is refused.
+
+A refused stamp raises `LoopFieldError` with every problem. Loops should log the refusal and
+write the row anyway — the harvester then skips it honestly — but never swallow the reason
+silently. 2026-12-29: the live Apple Silicon Vulkan loop on jw16-linux
+(`selfforge-apple-rsi3.service`) records its turns this way; its harness commit, capture file
+and runner live in the loop's own git-tracked harness directory.
+
 For repeated harvests, use `--trajectory-target 300` with `--trajectory-out` pointing at
 the existing JSONL. Without a target the stager **replaces** that file. Target mode
 validates the prior rows, preserves them, and adds only new IDs up to the target. A
@@ -144,8 +175,11 @@ contents of an external report.
 ## Count gate (`scripts/g08_harvest_count_gate.py`)
 
 Goal G08 is 500 verified `selfforge-rd-trajectory/1` rows. The committed receipt
-(`data/receipts/g08_rsi3_harvest_receipt.json`) records the measured count — 0 of 500,
-because the committed traces carry none of the four loop fields.
+(`data/receipts/g08_rsi3_harvest_receipt.json`) records the measured count over its
+consolidated input (`g08_harvest_inputs.jsonl`): the turns the live loop recorded before
+the schema carry none of the four loop fields and are skipped, never backfilled, while
+every turn recorded in-band by the stamper closes (`g08_rsi3_trajectories.jsonl` holds
+the closed rows; the count grows with each harvest of the live loop).
 
 ```bash
 python3 scripts/g08_harvest_count_gate.py                 # honesty gate, runs in CI

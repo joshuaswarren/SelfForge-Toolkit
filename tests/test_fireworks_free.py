@@ -131,6 +131,18 @@ def test_free_training_request_plan_is_the_exact_client_invocation(api):
     api.https.assert_not_called()
 
 
+def test_the_plan_carries_a_dataset_only_when_given(api):
+    dataset = {"kind": "local-trace-harvest", "files": [{"path": "traces.jsonl", "sha256": "0" * 64}]}
+    plan = fw.plan_free_training_request(MODEL, today=date(2027, 1, 6), dataset=dataset)
+    assert plan["dataset"] == dataset
+    assert plan["kwargs"] == fw.training_client_kwargs(MODEL, 32)
+    assert "dataset" not in fw.plan_free_training_request(MODEL, today=date(2027, 1, 6))
+    with pytest.raises(fw.FreeTierError, match="promo expired"):  # the gate comes before the dataset is named
+        fw.plan_free_training_request(MODEL, today=date(2027, 1, 7), dataset=dataset)
+    api.sdk.FiretitanServiceClient.assert_not_called()
+    api.https.assert_not_called()
+
+
 def test_issue_plan_invocation_dispatches_the_planned_calls(api):
     class Trainer:
         def forward_backward(self):

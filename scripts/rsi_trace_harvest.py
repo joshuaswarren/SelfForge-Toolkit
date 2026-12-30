@@ -22,17 +22,26 @@ refuses the run before a row is written.
         --serve 30B-Dense=http://127.0.0.1:8231/v1 --serve 35B=http://127.0.0.1:8235/v1
     python3 scripts/rsi_trace_harvest.py collect --config configs/rsi-trace-harvest.json --out traces.jsonl
     python3 scripts/rsi_trace_harvest.py verify traces.jsonl
+    python3 scripts/rsi_trace_harvest.py corpus --out-dir corpus traces.jsonl
 
 ``collect`` resumes: a (model, prompt) pair that already has a row in the file is not asked again, and a file
 that holds rows of one model from another server is refused rather than mixed. ``verify`` runs the local trace
 verifier over the files and counts rows per model; it passes only when no row has a finding and every model in
 ``--models`` (default: all three) has more than zero rows.
 
+``corpus`` is the training trigger's input: it verifies the files, then writes one Gen-6 corpus per model under
+``<out-dir>/<model>/`` from that model's own rows. ``train.jsonl`` holds the replay rows ``replay_curator.py``
+keeps (its gate drops a cut-off answer or a loop, counted under ``dropped``); ``rl_prompts.jsonl`` holds the
+prompts of the kept traces with ``verifier.kind`` ``none``, because the harvest is not graded and Stage-2 RL
+has nothing to verify yet. The scheduled Colab G4 trigger hands each corpus to ``colab_g4_notebook.py`` and the
+Fireworks trigger names the same files as the dataset of the next RSI iteration. A model without a kept row is
+``ok`` false and nothing is written; two proposer names behind one model's rows are refused.
+
 A failed request, or a reply without the shape of a chat completion, is counted under ``errors`` and never
 written; five in a row refuse the run.
 
-Exit 0 done, 1 incomplete (a model without a row, or a finding), 44 refused (bad arguments, another model
-answered, a damaged file). One JSON object on stdout. Stdlib only.
+Exit 0 done, 1 incomplete (a model without a row or a kept row, or a finding), 44 refused (bad arguments, another
+model answered, a damaged file). One JSON object on stdout. Stdlib only.
 
 Limits: the model is what the server says it is; this tool cannot check which weights answered. An answer is
 not checked for being right.
@@ -45,12 +54,14 @@ import http.client
 import json
 import os
 import re
+import shutil
 import sys
+import tempfile
 import time
 import urllib.parse
 import urllib.request
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -58,6 +69,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import commontraces_watch as privacy  # noqa: E402
+import replay_curator as curator  # noqa: E402
 import trace_verifier as tv  # noqa: E402
 from selfforge import rsi  # noqa: E402
 
@@ -448,6 +460,166 @@ def verify(paths: Sequence[Path], models: Sequence[str] = MODELS) -> dict[str, A
             "unattributed_rows": unattributed, "findings": findings, "missing": missing}
 
 
+# ---- corpus ------------------------------------------------------------------------------
+
+CORPUS_SCHEMA = "selfforge-rsi-trace-harvest-corpus/1"
+# gen6_pipeline.py needs both shards under --corpus: Stage-1 SFT reads train.jsonl, Stage-2 RL reads rl_prompts.jsonl.
+TRAIN, RL_PROMPTS = "train.jsonl", "rl_prompts.jsonl"
+# The harvest runs no verifier, so nothing in it is graded. gen6_rl_dryrun.py reads ``verifier.kind`` and counts
+# a row it cannot grade under ``no_verifier``; the kind says why instead of leaving the shard empty.
+NO_VERIFIER = {"kind": "none", "reason": "the local trace harvest runs no verifier; attach one before Stage-2 RL"}
+
+
+def iteration_after(rows: Iterable[Mapping[str, Any]]) -> int:
+    """The RSI loop turn after the latest one the rows were harvested at (a row without ``turn`` counts as 1)."""
+    turns = [row["turn"] for row in rows if type(row.get("turn")) is int]
+    return (max(turns) if turns else 1) + 1
+
+
+def proposer_of(rows: Sequence[Mapping[str, Any]], slug: str) -> str:
+    """The one model name behind a model's rows: the base its next iteration trains.
+
+    Two names mean two generations of the model are mixed (gen7 and gen8 of 30B-Dense), and which one the next
+    iteration trains cannot be read off the file; that is refused, not guessed.
+    """
+    names = sorted({row["proposer_model"] for row in rows if isinstance(row.get("proposer_model"), str)})
+    if len(names) != 1:
+        raise Refused(f"{slug}: rows name {len(names)} proposer models {names}; harvest one generation per file")
+    return names[0]
+
+
+def rl_prompt_row(row: Mapping[str, Any], slug: str, proposer: str) -> dict[str, Any]:
+    """The prompt of a kept trace in the shape ``gen6_rl_dryrun.py`` reads, with no verifier to grade a rollout."""
+    meta = row.get("meta") if isinstance(row.get("meta"), Mapping) else {}
+    return {"task_id": row["task_id"], "family": str(meta.get("topic") or "general"), "split": "train",
+            "verifier": dict(NO_VERIFIER), "prompt": row["prompt"], "rollouts": {},
+            "trace_id": row.get("trace_id"), "model_slug": slug, "proposer_model": proposer}
+
+
+def _jsonl(rows: Iterable[Mapping[str, Any]]) -> str:
+    return "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
+
+
+def _digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _values(rows: Sequence[Mapping[str, Any]], key: str) -> list[str]:
+    """The sorted distinct string values of a meta key or a top-level key across the rows."""
+    found = set()
+    for row in rows:
+        meta = row.get("meta")
+        value = row.get(key) if isinstance(row.get(key), str) else (
+            meta.get(key) if isinstance(meta, Mapping) else None)
+        if isinstance(value, str):
+            found.add(value)
+    return sorted(found)
+
+
+def curate_model(rows: Sequence[Mapping[str, Any]], proposer: str) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """The replay rows the curator keeps of a model's own rows, and why it dropped the rest.
+
+    The same gate as ``replay_curator.py curate`` -- ``trace_problem``, ``replay_row`` and ``screen`` per kind
+    -- run over the rows in memory, so a model that keeps nothing still reports what was dropped. Only this
+    model's rows go in: a proposer name shared with another model can never pull that model's rows in.
+    """
+    dropped: Counter[str] = Counter()
+    kept: dict[str, list[dict[str, Any]]] = {kind: [] for kind in curator.KINDS}
+    for row in rows:
+        problem = curator.trace_problem(row, proposer)
+        if problem:
+            dropped[problem] += 1
+        else:
+            kept[curator.kind_of(row, curator.messages_of(row))].append(curator.replay_row(row, proposer))
+    train: list[dict[str, Any]] = []
+    for kind in curator.KINDS:
+        if kept[kind]:
+            kept[kind], lost = curator.screen(kept[kind], kind)
+            dropped.update({f"{kind}: {reason}": count for reason, count in lost.items()})
+            train.extend(kept[kind])
+    return train, dict(dropped.most_common())
+
+
+def _model_corpus(slug: str, rows: Sequence[Mapping[str, Any]], work: Path) -> dict[str, Any]:
+    """Build ``<work>/corpus`` for one model from its own rows, and describe it. ``work`` must not exist."""
+    proposer = proposer_of(rows, slug)
+    train, dropped = curate_model(rows, proposer)
+    work.mkdir(parents=True)
+    kept_ids = {kept["task_id"] for kept in train if isinstance(kept.get("task_id"), str) and kept["task_id"]}
+    rl: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for row in rows:  # harvest order
+        ident = row.get("task_id")
+        if isinstance(ident, str) and ident in kept_ids and ident not in seen:
+            rl.append(rl_prompt_row(row, slug, proposer))
+            seen.add(ident)
+    corpus = work / "corpus"
+    corpus.mkdir()
+    (corpus / TRAIN).write_text(_jsonl(train))
+    (corpus / RL_PROMPTS).write_text(_jsonl(rl))
+    return {
+        "proposer_model": proposer, "served_models": _values(rows, "served_model"),
+        "proposer_quant": _values(rows, "proposer_quant"), "rows": len(rows), "kept_rows": len(train),
+        "dropped": dropped, "rl_prompts_verifiable": 0,
+        "rl_prompts_without_task_id": len(train) - len(kept_ids),
+        "train_jsonl": {"path": f"{slug}/{TRAIN}", "sha256": _digest(corpus / TRAIN), "rows": len(train)},
+        "rl_prompts_jsonl": {"path": f"{slug}/{RL_PROMPTS}", "sha256": _digest(corpus / RL_PROMPTS), "rows": len(rl)},
+    }
+
+
+def build_corpus(paths: Sequence[Path], out_dir: Path, models: Sequence[str] = MODELS) -> dict[str, Any]:
+    """One training corpus per loop model under ``out_dir/<model>/`` from the verified harvest in ``paths``.
+
+    Every file is verified first. A finding, a model without a row, or a model without a kept row is ``ok``
+    false and nothing is written; the summary still says what each model had. ``out_dir`` must not exist, so a
+    corpus is never mixed with an earlier one. ``next_rsi_iteration`` is the loop turn after the latest one the
+    rows were harvested at: the iteration this corpus is the input of.
+    """
+    if not paths:
+        raise Refused("nothing to build from: give at least one harvest file")
+    if out_dir.exists():
+        raise Refused(f"{out_dir} exists already; give a new --out-dir")
+    report = verify(paths, models)
+    summary: dict[str, Any] = {"schema": CORPUS_SCHEMA, "command": "corpus", "out_dir": str(out_dir),
+                               "files": report["files"], "verify": report, "models": {}}
+    if not report["ok"]:
+        return summary | {"ok": False, "without_kept_rows": [], "next_rsi_iteration": None}
+    rows_by_model: dict[str, list[dict[str, Any]]] = {model: [] for model in models}
+    for path in paths:
+        for _, row in tv.jsonl_rows(path.read_bytes(), str(path)):
+            slug = slug_of(row)
+            if slug in rows_by_model:
+                rows_by_model[slug].append(dict(row))
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix=f".{out_dir.name}-", dir=out_dir.parent))
+    try:
+        summary["models"] = {model: _model_corpus(model, rows, work / model) for model, rows in rows_by_model.items()}
+        summary["next_rsi_iteration"] = iteration_after(
+            row for rows in rows_by_model.values() for row in rows)
+        summary["without_kept_rows"] = [model for model, built in summary["models"].items() if not built["kept_rows"]]
+        summary["ok"] = not summary["without_kept_rows"]
+        if not summary["ok"]:
+            shutil.rmtree(work, ignore_errors=True)
+            return summary
+        for model, built in summary["models"].items():
+            (work / model / "corpus" / "harvest.json").write_text(
+                json.dumps({"schema": CORPUS_SCHEMA, "model": model, "files": report["files"],
+                            "next_rsi_iteration": summary["next_rsi_iteration"], **built}, indent=2) + "\n")
+        out_dir.mkdir()  # the check above and this mkdir decide together that the directory is new
+    except BaseException:
+        shutil.rmtree(work, ignore_errors=True)
+        raise
+    try:
+        for model in summary["models"]:
+            os.rename(work / model / "corpus", out_dir / model)
+    except BaseException:
+        shutil.rmtree(out_dir, ignore_errors=True)
+        raise
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return summary
+
+
 # ---- CLI --------------------------------------------------------------------------------
 
 
@@ -469,10 +641,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     v = sub.add_parser("verify", help="verify the files and count rows per model")
     v.add_argument("paths", nargs="+", type=Path)
     v.add_argument("--models", nargs="+", choices=MODELS, default=list(MODELS), help="default: all three")
+    k = sub.add_parser("corpus", help="write one Gen-6 training corpus per model from the verified harvest")
+    k.add_argument("paths", nargs="+", type=Path)
+    k.add_argument("--out-dir", type=Path, required=True, help="new directory; one <model>/ corpus per model")
+    k.add_argument("--models", nargs="+", choices=MODELS, default=list(MODELS), help="default: all three")
     args = ap.parse_args(argv)
     try:
         if args.command == "verify":
             result = verify(args.paths, args.models)
+        elif args.command == "corpus":
+            result = build_corpus(args.paths, args.out_dir, args.models)
         else:
             targets = read_config(args.config) if args.config else {}
             for slug, served in parse_serve(args.serve).items():  # the endpoint alone overrides a configured model

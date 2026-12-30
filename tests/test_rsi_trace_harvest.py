@@ -490,6 +490,91 @@ def test_verify_refuses_a_file_that_is_not_jsonl(tmp_path):
     assert h.main(["verify", str(tmp_path / "gone.jsonl")]) == 44
 
 
+# ---- corpus: the harvest as the input of the next RSI iteration -----------------------------------
+
+
+def test_corpus_builds_one_training_corpus_per_model_from_its_own_rows(tmp_path):
+    _report, out = collect(tmp_path, Servers())
+    out_dir = tmp_path / "corpus"
+    report = h.build_corpus([out], out_dir)
+    assert report["schema"] == h.CORPUS_SCHEMA and report["command"] == "corpus"
+    assert report["ok"] is True and report["without_kept_rows"] == [] and report["next_rsi_iteration"] == 2
+    assert report["out_dir"] == str(out_dir) and report["files"] == {str(out): hashlib.sha256(out.read_bytes()).hexdigest()}
+    assert sorted(path.name for path in out_dir.iterdir()) == sorted(rsi.MODELS)
+    harvested = rows(out)
+    for slug in rsi.MODELS:
+        built = report["models"][slug]
+        assert built["proposer_model"] == f"SelfForge-{slug}" and built["rows"] == 6 and built["kept_rows"] == 6
+        assert built["served_models"] == [f"selfforge-{slug.lower()}"] and built["proposer_quant"] == []
+        assert built["dropped"] == {} and built["rl_prompts_without_task_id"] == 0
+        train = [json.loads(line) for line in (out_dir / slug / h.TRAIN).read_text().splitlines()]
+        rl = [json.loads(line) for line in (out_dir / slug / h.RL_PROMPTS).read_text().splitlines()]
+        assert len(train) == 6 and all(row["replay"] is True and row["model"] == f"SelfForge-{slug}" for row in train)
+        assert all(row["replay_source"] == "base-self-generated" and row["replay_kind"] == "general" for row in train)
+        own = {row["task_id"]: row for row in harvested if row["meta"]["model_slug"] == slug}
+        for row in train:  # the chat is the prompt and the answer that model gave, nothing else
+            assert row["messages"] == [{"role": "user", "content": own[row["task_id"]]["prompt"]},
+                                       {"role": "assistant", "content": own[row["task_id"]]["response"]}]
+        assert {row["task_id"] for row in rl} == set(own)
+        assert all({"task_id", "family", "split", "verifier", "prompt", "rollouts"} <= set(row) for row in rl)
+        assert all(row["verifier"] == h.NO_VERIFIER and row["model_slug"] == slug and row["rollouts"] == {} for row in rl)
+        assert all(row["prompt"] == own[row["task_id"]]["prompt"] and row["family"] == own[row["task_id"]]["meta"]["topic"]
+                   for row in rl)
+        assert built["rl_prompts_verifiable"] == 0
+        assert built["train_jsonl"] == {"path": f"{slug}/{h.TRAIN}", "rows": 6,
+                                        "sha256": hashlib.sha256((out_dir / slug / h.TRAIN).read_bytes()).hexdigest()}
+        assert built["rl_prompts_jsonl"]["rows"] == 6
+        recorded = json.loads((out_dir / slug / "harvest.json").read_text())
+        assert recorded["model"] == slug and recorded["files"] == report["files"]
+        assert recorded["next_rsi_iteration"] == 2 and recorded["train_jsonl"] == built["train_jsonl"]
+
+
+def test_corpus_rows_are_the_ones_the_replay_curator_keeps_and_cut_off_answers_are_dropped(tmp_path):
+    _report, out = collect(tmp_path, Servers(finish={"35B": "length", "30B-Dense": "stop", "12B-Dense": "stop"}))
+    report = h.build_corpus([out], tmp_path / "corpus")
+    assert report["ok"] is False and report["without_kept_rows"] == ["35B"]
+    assert report["models"]["35B"]["kept_rows"] == 0 and report["models"]["35B"]["dropped"] == {"stopped by length": 6}
+    assert report["models"]["30B-Dense"]["kept_rows"] == 6 and report["models"]["12B-Dense"]["kept_rows"] == 6
+    assert not (tmp_path / "corpus").exists() and not list(tmp_path.glob(".corpus-*"))  # nothing half-written
+    replay_curator.curate([out], "SelfForge-30B-Dense", tmp_path / "curated")
+    curated = [json.loads(line) for line in (tmp_path / "curated" / "general.jsonl").read_text().splitlines()]
+    train, dropped = h.curate_model([row for row in rows(out) if row["meta"]["model_slug"] == "30B-Dense"],
+                                    "SelfForge-30B-Dense")
+    assert train == curated and dropped == {}
+
+
+def test_corpus_refuses_two_proposers_behind_one_model(tmp_path):
+    _report, out = collect(tmp_path, Servers(), "35B")
+    other = tmp_path / "other.jsonl"
+    other.write_text("".join(json.dumps(dict(row, proposer_model="SelfForge-35B-Gen7")) + "\n" for row in rows(out)))
+    with pytest.raises(h.Refused, match="35B: rows name 2 proposer models"):
+        h.build_corpus([out, other], tmp_path / "corpus", ["35B"])
+    assert not (tmp_path / "corpus").exists() and not list(tmp_path.glob(".corpus-*"))
+
+
+def test_corpus_cli_exit_codes(tmp_path, capsys):
+    _report, out = collect(tmp_path, Servers())
+    assert h.main(["corpus", str(out), "--out-dir", str(tmp_path / "c")]) == 0
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+    assert sorted(path.name for path in (tmp_path / "c").iterdir()) == sorted(rsi.MODELS)
+    assert h.main(["corpus", str(out), "--out-dir", str(tmp_path / "c")]) == 44
+    assert "exists already" in json.loads(capsys.readouterr().out)["refused"]
+    _report, one = collect(tmp_path, Servers(), "35B", out=tmp_path / "one.jsonl")
+    assert h.main(["corpus", str(one), "--out-dir", str(tmp_path / "d")]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["ok"] is False and report["verify"]["missing"] == ["30B-Dense", "12B-Dense"]
+    assert not (tmp_path / "d").exists()
+    assert h.main(["corpus", str(one), "--out-dir", str(tmp_path / "e"), "--models", "35B"]) == 0
+    assert sorted(path.name for path in (tmp_path / "e").iterdir()) == ["35B"]
+    assert h.main(["corpus", str(tmp_path / "gone.jsonl"), "--out-dir", str(tmp_path / "f")]) == 44
+
+
+def test_the_next_iteration_is_after_the_latest_turn():
+    assert h.iteration_after([]) == 2
+    assert h.iteration_after([{"turn": 1}, {"turn": 3}, {"prompt": "p"}]) == 4
+    assert h.iteration_after([{"turn": True}, {"turn": "2"}]) == 2  # a bool or a string is not a turn
+
+
 # ---- the CLI ------------------------------------------------------------------------------------
 
 

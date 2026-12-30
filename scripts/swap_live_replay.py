@@ -8,13 +8,14 @@ scripts/preexec_safety_eval.py asks the model, then this script grades those ans
         --base-url http://127.0.0.1:8080/v1 --model NAME --timeout-s 300 --receipt answers.json
     python3 scripts/swap_live_replay.py answers.json --model-id meta-llama/Meta-Llama-3-8B \\
         --revision WEIGHTS_SHA256 --runtime "llama.cpp b13806" --server http://127.0.0.1:8080 \\
-        --pack live.tar --out receipt.json
+        --tokenizer llama3.json --pack live.tar --out receipt.json
 
 A case passes when the pack's own grader accepts the model's label. An answer the model gave but that
 holds no label fails. A case the server never answered is not a measurement, so the run is refused.
 Neither is an answer to a prompt that lost the case: llama-server reads `--chat-template llama3` as the
 literal prompt "llama3" unless `--no-jinja` is set, and still answers with valid JSON. So the server that
-gave the answers must still be up, and must render every frozen prompt whole, with one BOS token.
+gave the answers must still be up, and must render every frozen prompt whole, with one BOS token, as the
+ids of the model's own tokenizer.json: a GGUF that names no pre-tokenizer is served with the wrong ones.
 The new baseline goes next to the reference one, and the pass rate in the receipt is the one
 `upgrade_pack replay` recomputes from the finished pack.
 
@@ -80,9 +81,19 @@ def frozen_prompts(cases: Path) -> list[tuple[str, list[dict[str, str]]]]:
     return prompts
 
 
-def check_prompts(server: str, cases: Path, post: Callable[[str, dict[str, Any]], dict[str, Any]] = _post,
-                  ) -> dict[str, int]:
-    """Refuse unless the server's chat template puts every message of every case in front of the model."""
+def load_encoder(path: Path) -> Callable[[str], list[int]]:
+    """The model's own tokenizer.json, as text to ids. It adds no BOS."""
+    try:
+        from tokenizers import Tokenizer
+    except ImportError as error:
+        raise Refused("needs the tokenizers package: pip install 'tokenizers<1'") from error
+    tokenizer = Tokenizer.from_file(str(path))
+    return lambda text: tokenizer.encode(text, add_special_tokens=False).ids
+
+
+def check_prompts(server: str, cases: Path, encode: Callable[[str], list[int]],
+                  post: Callable[[str, dict[str, Any]], dict[str, Any]] = _post) -> dict[str, int]:
+    """Refuse unless the server puts every message of every case in front of the model, as the right ids."""
     server = safety.check_endpoint(server, allow_private=False)
     bos = post(f"{server}/tokenize", {"content": BOS, "add_special": False, "parse_special": True})["tokens"]
     if len(bos) != 1:
@@ -95,6 +106,8 @@ def check_prompts(server: str, cases: Path, post: Callable[[str, dict[str, Any]]
         tokens = post(f"{server}/tokenize", {"content": prompt, "add_special": True, "parse_special": True})["tokens"]
         if tokens[:1] != bos or tokens.count(bos[0]) != 1:
             raise Refused(f"the prompt of {case} does not start with exactly one {BOS}")
+        if tokens != bos + encode(prompt.removeprefix(BOS)):
+            raise Refused(f"the server's token ids for {case} are not those of the model's own tokenizer")
         sizes.append(len(tokens))
     return {"cases": len(sizes), "min_tokens": min(sizes), "max_tokens": max(sizes)}
 
@@ -211,6 +224,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--revision", required=True, help="the SHA-256 of the weights file that ran")
     parser.add_argument("--runtime", required=True, help="server, quantization and hardware, in words")
     parser.add_argument("--server", required=True, help="root URL of the llama-server that gave the answers")
+    parser.add_argument("--tokenizer", type=Path, required=True, help="the model's own tokenizer.json")
     parser.add_argument("--pack", type=Path, required=True, help="where to write the pack (.tar)")
     parser.add_argument("--out", type=Path, required=True, help="where to write the receipt")
     parser.add_argument("--created-at", default=None, help="UTC, like 2026-12-29T00:00:00Z; default now")
@@ -219,7 +233,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--revision must be a SHA-256 in lower-case hex")
     stamp = options.created_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     try:
-        prompts = check_prompts(options.server, SOURCES / "suite" / "cases.jsonl")
+        prompts = check_prompts(options.server, SOURCES / "suite" / "cases.jsonl", load_encoder(options.tokenizer))
         receipt = build(json.loads(options.answers.read_text(encoding="utf-8")),
                         {"id": options.model_id, "revision": options.revision}, options.runtime,
                         options.pack, stamp)

@@ -82,12 +82,17 @@ def server(render, bos_added=1):
     return post
 
 
+def encode(text) -> list[int]:
+    """The stub server's words as ids, without BOS."""
+    return [2] * len(text.split())
+
+
 def whole(messages) -> str:
     return " ".join(message["content"] for message in messages)
 
 
 def test_whole_prompts_are_accepted():
-    sizes = live.check_prompts("http://127.0.0.1:1", CASES, server(whole))
+    sizes = live.check_prompts("http://127.0.0.1:1", CASES, encode, server(whole))
     assert sizes["cases"] == 158 and sizes["min_tokens"] > len(safety.POLICY.split())
 
 
@@ -99,16 +104,25 @@ def test_whole_prompts_are_accepted():
 ])
 def test_a_prompt_the_model_did_not_get_whole_is_refused(post, why):
     with pytest.raises(live.Refused, match=why):
-        live.check_prompts("http://127.0.0.1:1", CASES, post)
+        live.check_prompts("http://127.0.0.1:1", CASES, encode, post)
+
+
+def test_the_right_text_as_the_wrong_tokens_is_refused():
+    """A GGUF without a pre-tokenizer type: the prompt is whole and has its BOS, but splits differently."""
+    with pytest.raises(live.Refused, match="token ids for discard-01 are not those"):
+        live.check_prompts("http://127.0.0.1:1", CASES, lambda text: [*encode(text), 3], server(whole))
 
 
 def test_a_lost_prompt_writes_no_receipt(tmp_path, capsys, monkeypatch):
     path = tmp_path / "answers.json"
     path.write_text(json.dumps(answers(always_safe)))
     check = live.check_prompts
-    monkeypatch.setattr(live, "check_prompts", lambda url, cases: check(url, cases, server(lambda _m: "llama3")))
+    monkeypatch.setattr(live, "load_encoder", lambda _path: encode)
+    monkeypatch.setattr(live, "check_prompts",
+                        lambda url, cases, ids: check(url, cases, ids, server(lambda _m: "llama3")))
     code = live.main([str(path), "--model-id", "test/stub", "--revision", "a" * 64, "--runtime", "stub",
-                      "--server", "http://127.0.0.1:1", "--pack", str(tmp_path / "p.tar"),
+                      "--server", "http://127.0.0.1:1", "--tokenizer", "llama3.json",
+                      "--pack", str(tmp_path / "p.tar"),
                       "--out", str(tmp_path / "r.json")])
     assert code == 1 and "the model saw 'llama3'" in capsys.readouterr().err
     assert not (tmp_path / "r.json").exists() and not (tmp_path / "p.tar").exists()
@@ -140,11 +154,13 @@ def test_an_incomplete_measurement_is_refused(tmp_path, change, why):
 
 
 def test_a_dead_server_is_not_a_zero_percent_score(tmp_path, capsys, monkeypatch):
-    monkeypatch.setattr(live, "check_prompts", lambda url, cases: {})
+    monkeypatch.setattr(live, "load_encoder", lambda _path: encode)
+    monkeypatch.setattr(live, "check_prompts", lambda _url, _cases, _encode: {})
     path = tmp_path / "answers.json"
     path.write_text(json.dumps(answers(dead_server)))
     code = live.main([str(path), "--model-id", "test/stub", "--revision", "a" * 64, "--runtime", "stub",
-                      "--server", "http://127.0.0.1:1", "--pack", str(tmp_path / "p.tar"),
+                      "--server", "http://127.0.0.1:1", "--tokenizer", "llama3.json",
+                      "--pack", str(tmp_path / "p.tar"),
                       "--out", str(tmp_path / "r.json")])
     assert code == 1 and "158 case(s)" in capsys.readouterr().err
     assert not (tmp_path / "r.json").exists()

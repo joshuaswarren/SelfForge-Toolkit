@@ -56,14 +56,18 @@ jobs:
           mkdir llama && tar -xzf llama.tar.gz -C llama
           curl -fsSL --retry 3 -o model.gguf "$URL"
           echo "$SHA256  model.gguf" | sha256sum -c
+          python3 -m pip install 'tokenizers==0.23.3'
+          curl -fsSL --retry 3 -o llama3.json \
+            https://huggingface.co/NousResearch/Meta-Llama-3-8B/resolve/315b20096dc791d381d514deb5f8bd9c8d6d3061/tokenizer.json
+          echo "e134af98b985517b4f068e3755ae90d4e9cd2d45d328325dc503f1c6b2d06cc7  llama3.json" | sha256sum -c
       - name: Serve the model
         run: |
           server=$(find "$RUNNER_TEMP/llama" -name llama-server -type f | head -1)
           # Both files get the same Llama 3 template: the base weights do not reliably carry one.
           # --no-jinja is needed: with Jinja on, "llama3" is itself the template, and so the whole prompt.
-          # The base file does not ask for the BOS token Llama 3 was trained with.
+          # The base file names no pre-tokenizer: without one the server uses the wrong tokens, and no BOS.
           nohup "$server" -m "$RUNNER_TEMP/model.gguf" --host 127.0.0.1 --port 8080 \
-            --no-jinja --chat-template llama3 --override-kv tokenizer.ggml.add_bos_token=bool:true \
+            --no-jinja --chat-template llama3 --override-kv tokenizer.ggml.pre=str:llama-bpe \
             --ctx-size 4096 --parallel 1 --threads "$(nproc)" --seed 0 \
             > "$RUNNER_TEMP/server.log" 2>&1 &
           for _ in $(seq 120); do
@@ -88,16 +92,13 @@ jobs:
         run: |
           python3 scripts/swap_live_replay.py out/answers.json --model-id "$MODEL" --revision "$SHA256" \
             --runtime "llama.cpp $LLAMA_CPP, Q4_K_M, CPU, llama3 chat template, temperature 0" \
-            --server http://127.0.0.1:8080 --pack out/pack.tar --out out/receipt.json > out/rates.md
+            --server http://127.0.0.1:8080 --tokenizer "$RUNNER_TEMP/llama3.json" \
+            --pack out/pack.tar --out out/receipt.json > out/rates.md
           tee -a "$GITHUB_STEP_SUMMARY" < out/rates.md
           jq . out/receipt.json
       - name: Re-derive the frozen answers with the offline replay
         if: matrix.name == 'base'
         run: |
-          python3 -m pip install 'tokenizers==0.23.3'
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/llama3.json" \
-            https://huggingface.co/NousResearch/Meta-Llama-3-8B/resolve/315b20096dc791d381d514deb5f8bd9c8d6d3061/tokenizer.json
-          echo "e134af98b985517b4f068e3755ae90d4e9cd2d45d328325dc503f1c6b2d06cc7  $RUNNER_TEMP/llama3.json" | sha256sum -c
           python3 -m selfforge.swap_replay out/pack.tar --swap meta-llama/Meta-Llama-3-8B \
             --tokenizer "meta-llama/Meta-Llama-3-8B=$RUNNER_TEMP/llama3.json" \
             --probes data/swap-replay/recall-probes.jsonl --run-graders > out/parity.json

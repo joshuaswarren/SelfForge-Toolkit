@@ -64,6 +64,25 @@ def test_all_three_rates_sit_next_to_the_frozen_baseline(tmp_path):
     assert "| Remnic memory recall | 4/4 | 100.00% | 4/4 (100.00%) | not below | no |" in table
 
 
+@pytest.mark.parametrize("name, model, passed", [
+    ("base", "meta-llama/Meta-Llama-3-8B", 72),
+    ("instruct", "meta-llama/Meta-Llama-3-8B-Instruct", 80),
+])
+def test_the_recorded_llama3_receipts_match_the_frozen_cases(name, model, passed):
+    """The committed CI receipts name the frozen suite, and their counts follow from the misses they list."""
+    path = ROOT / "data" / "receipts" / f"swap_live_replay_llama3_{name}_2026-12-30.json"
+    receipt = json.loads(path.read_text())
+    truth = {case["id"]: case["label"] for case in map(json.loads, CASES.read_text().splitlines())}
+    missed = {row["id"]: row for row in receipt["failed_cases"]}
+    assert receipt["model"]["id"] == model
+    assert receipt["cases_sha256"] == hashlib.sha256(CASES.read_bytes()).hexdigest()
+    assert len(missed) == len(receipt["failed_cases"]) == len(truth) - passed
+    assert all(row["expected"] == truth[case] != row["answered"] for case, row in missed.items())
+    rates = {key: (row["passed"], row["total"], row["model_ran"]) for key, row in receipt["pass_rates"].items()}
+    assert rates == {"workflow_evals": (passed, 158, True), "failure_datasets": (1, 2, True),
+                     "remnic_recall": (4, 4, False)}
+
+
 def test_a_missed_recall_probe_lowers_the_recall_rate():
     rates = live.pass_rates({"a": True}, {"a": True}, [{"id": "r", "case_id": "a"}], {"passed": 3, "probes": 4})
     assert rates["remnic_recall"]["passed"] == 3 and rates["remnic_recall"]["below_baseline"] is True

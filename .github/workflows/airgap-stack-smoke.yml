@@ -1,0 +1,105 @@
+name: airgap-stack-smoke
+
+# Goal G16: run the projects together in one network namespace with no way out,
+# and write one pass/fail receipt (tools/airgap_stack_smoke.py).
+# Darkhorse is private and this repository is public, so this workflow runs the
+# other four and its receipt says INCOMPLETE. The run of all five is the
+# airgap-stack-smoke workflow in Darkhorse's own CI.
+# Apart from ci.yml, because a change in another project must not fail an
+# unrelated pull request here.
+on:
+  pull_request:
+    paths:
+      - tools/airgap_stack_smoke.py
+      - tools/airgap_stack_parts.py
+      - tools/ci_airgap_smoke.py
+      - scripts/sf_rewrite_backends.py
+      - .github/workflows/airgap-stack-smoke.yml
+  schedule:
+    - cron: "37 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: airgap-stack-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  four-public-projects:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: joshuaswarren/remnic
+          path: projects/remnic
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: joshuaswarren/coreglass
+          path: projects/coreglass
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: joshuaswarren/neuralsplice
+          path: projects/neuralsplice
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      # Everything that needs the network happens before the smoke.
+      - name: install SelfForge's inference packages
+        run: |
+          pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.6"
+          pip install numpy "transformers>=5.27.1"
+      # As Remnic's Dockerfile builds it: type declarations take minutes and nothing here reads them.
+      - name: build Remnic's server
+        working-directory: projects/remnic
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile
+          REMNIC_DOCKER_RUNTIME_BUILD=1 pnpm --filter @remnic/core build
+          pnpm --filter @remnic/server exec tsup src/index.ts --format esm --target es2022 --platform node --outDir dist
+      - name: build NeuralSplice's native door with its pinned zig
+        run: |
+          curl -fsSL https://ziglang.org/download/index.json -o "$RUNNER_TEMP/zig.json"
+          release=$(jq -ce '."0.17.1"."x86_64-linux"' "$RUNNER_TEMP/zig.json")
+          curl -fsSL "$(jq -r .tarball <<< "$release")" -o "$RUNNER_TEMP/zig.tar.xz"
+          echo "$(jq -r .shasum <<< "$release")  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/zig"
+          tar -C "$RUNNER_TEMP/zig" --strip-components=1 -xf "$RUNNER_TEMP/zig.tar.xz"
+          cd projects/neuralsplice
+          PATH="$RUNNER_TEMP/zig:$PATH" PYTHONPATH=composer/src \
+            python -c 'from hccomposer.cli import _engine_door; print(_engine_door())'
+      - name: allow unprivileged network namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: airgap_stack_smoke
+        run: |
+          python tools/airgap_stack_smoke.py --receipt airgap-stack-receipt.json --without-darkhorse \
+            --repo remnic=projects/remnic \
+            --repo coreglass=projects/coreglass \
+            --repo neuralsplice=projects/neuralsplice
+      - name: the same run must fail when one call tries to leave
+        run: |
+          status=0
+          python tools/airgap_stack_smoke.py --receipt "$RUNNER_TEMP/planted.json" --without-darkhorse \
+            --plant-outbound \
+            --repo remnic=projects/remnic \
+            --repo coreglass=projects/coreglass \
+            --repo neuralsplice=projects/neuralsplice || status=$?
+          test "$status" -eq 3
+          test "$(jq .outbound_cloud_calls "$RUNNER_TEMP/planted.json")" -eq 1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: airgap-stack-receipt
+          path: airgap-stack-receipt.json
+          if-no-files-found: error

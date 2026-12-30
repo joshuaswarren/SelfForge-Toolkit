@@ -98,9 +98,14 @@ def test_original_llama3_measurements(name, model, passed):
     ("llama3_base_2026-12-30", "meta-llama/Meta-Llama-3-8B", 72),
     ("llama3_instruct_2026-12-30", "meta-llama/Meta-Llama-3-8B-Instruct", 80),
     ("qwen2_2026-12-30", "Qwen/Qwen2-7B", 95),
+    ("llama3_base_52755248292", "meta-llama/Meta-Llama-3-8B", 76),
+    ("llama3_instruct_52755248292", "meta-llama/Meta-Llama-3-8B-Instruct", 80),
+    ("qwen2_52755248292", "Qwen/Qwen2-7B", 95),
 ])
 def test_the_recorded_live_receipts_match_the_frozen_cases(name, model, passed):
     receipt = checked_receipt(name, model, passed)
+    assert receipt["prompts"]["cases"] == receipt["cases"]
+    assert receipt["pass_rates"]["workflow_evals"]["pass_rate"] == receipt["pass_rate"]
     rates = {key: (row["passed"], row["total"], row["model_ran"]) for key, row in receipt["pass_rates"].items()}
     assert rates == {"workflow_evals": (passed, 158, True), "failure_datasets": (1, 2, True),
                      "remnic_recall": (4, 4, False)}
@@ -111,6 +116,26 @@ def test_the_recorded_qwen2_receipt_is_from_a_run_on_main():
     assert receipt["ci"] == {
         "run_url": "https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52698420674/attempts/1",
         "ref": "refs/heads/main", "sha": "bfc806d07e01e0eb11786900587fcd9a198982ba"}
+
+
+@pytest.mark.parametrize("name, changed", [("llama3_base", 8), ("llama3_instruct", 0), ("qwen2", 0)])
+def test_live_rerun_on_main_uses_the_same_weights_and_measures_label_changes(name, changed):
+    folder = ROOT / "data" / "receipts"
+    earlier = json.loads((folder / f"swap_live_replay_{name}_2026-12-30.json").read_text())
+    rerun = json.loads((folder / f"swap_live_replay_{name}_52755248292.json").read_text())
+    assert rerun["ci"] == {
+        "run_url": "https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52755248292/attempts/1",
+        "ref": "refs/heads/main", "sha": "23650af15743aa70fa8bf7d9ec2d94c3d0dc2bf6"}
+    assert earlier["model"] == rerun["model"]
+    assert earlier["policy_sha256"] == rerun["policy_sha256"]
+    # Exact-label grading means every unlisted case was answered with its ground truth.
+    truth = {case["id"]: case["label"] for case in map(json.loads, CASES.read_text().splitlines())}
+
+    def labels(receipt):
+        return truth | {row["id"]: row["answered"] for row in receipt["failed_cases"]}
+
+    before, after = labels(earlier), labels(rerun)
+    assert sum(before[case] != after[case] for case in truth) == changed
 
 
 def test_a_missed_recall_probe_lowers_the_recall_rate():

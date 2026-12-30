@@ -85,6 +85,11 @@ def _kernel(task: v5.TaskV5 | apple.TaskApple, response: str) -> dict[str, Any]:
     if not source:
         return _fail("no kernel source")
     result = verify(source, task, device=device, timing_iters=16, min_speedup=task.min_speedup)
+    return kernel_evidence(task, result)
+
+
+def kernel_evidence(task: v5.TaskV5 | apple.TaskApple, result: dict) -> dict[str, Any]:
+    """Apply the same measurement requirements when issuing and checking receipts."""
     if result.get("verdict") != "pass":
         return _fail(result.get("reason") or "kernel verification failed")
     speedup = result.get("speedup")
@@ -96,33 +101,35 @@ def _kernel(task: v5.TaskV5 | apple.TaskApple, response: str) -> dict[str, Any]:
     return {"verdict": "pass", "speedup": speedup, "max_abs_err": error}
 
 
-def _grade(trace: dict, catalog: dict[str, Task], receipt: dict, allow_kernel_execution: bool) -> dict:
+def _bind(trace: dict, catalog: dict[str, Task], receipt: dict) -> Task:
     messages = trace.get("messages")
     if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
-        return _fail("invalid messages")
+        raise ValueError("invalid messages")
     question = next((m.get("content") for m in messages if m.get("role") == "user"), None)
     task = catalog.get(question) if isinstance(question, str) else None
     if task is None:
-        return _fail("unknown task prompt")
+        raise ValueError("unknown task prompt")
     if isinstance(task, gauntlet.Task):
         receipt.update(task_id=task.id, verifier="unit")
     else:
         receipt.update(task_id=task.task_id, verifier="cuda" if isinstance(task, v5.TaskV5) else "metal")
     if trace.get("task_id", receipt["task_id"]) != receipt["task_id"]:
-        return _fail("task_id does not match prompt")
+        raise ValueError("task_id does not match prompt")
     response = trace.get("response")
     if not isinstance(response, str) or not response.strip():
-        return _fail("missing response")
-    if isinstance(task, gauntlet.Task):
-        return _unit(task, response)
-    if receipt["target"] != receipt["verifier"]:
-        return _fail("kernel target does not match task")
-    if not allow_kernel_execution:
-        return _fail("kernel execution requires --allow-kernel-execution")
-    return _kernel(task, response)
+        raise ValueError("missing response")
+    if not isinstance(task, gauntlet.Task) and receipt["target"] != receipt["verifier"]:
+        raise ValueError("kernel target does not match task")
+    return task
 
 
-def receipts(lines: Iterable[bytes], *, allow_kernel_execution: bool = False) -> Iterator[dict]:
+def decode_row(line: bytes) -> Any:
+    """Use the teacher's duplicate-key policy for both samples and receipt sidecars."""
+    return json.loads(line.decode("utf-8"), object_pairs_hook=teacher._object_without_duplicate_keys)
+
+
+def prepared_samples(lines: Iterable[bytes]) -> Iterator[tuple[dict, Task | None, str]]:
+    """Derive the receipt binding without executing answers. Invalid rows have no task."""
     catalog = _catalog()
     seen: set[str] = set()
     for number, line in enumerate(lines, 1):
@@ -133,22 +140,41 @@ def receipts(lines: Iterable[bytes], *, allow_kernel_execution: bool = False) ->
             "input_sha256": hashlib.sha256(line.rstrip(b"\r\n")).hexdigest(),
         }
         try:
-            trace = json.loads(line.decode("utf-8"), object_pairs_hook=teacher._object_without_duplicate_keys)
+            trace = decode_row(line)
         except (ValueError, RecursionError):
-            yield {**receipt, **_fail("invalid JSON or duplicate key")}
+            yield {**receipt, **_fail("invalid JSON or duplicate key")}, None, ""
             continue
         try:
             report = teacher.verify_teacher_rollout(trace)
             receipt.update(trace_id=report.trace_id, target=report.target)
             if not report.accepted:
-                result = _fail("teacher verification failed")
                 receipt["findings"] = [f.code for f in report.findings]
-            elif report.trace_id in seen:
-                result = _fail("duplicate trace_id")
+                raise ValueError("teacher verification failed")
+            if report.trace_id in seen:
+                raise ValueError("duplicate trace_id")
+            seen.add(report.trace_id)
+            receipt["trace_sha256"] = trace["trace_sha256"]
+            task = _bind(trace, catalog, receipt)
+        except ValueError as exc:
+            yield {**receipt, **_fail(str(exc))}, None, ""
+        except Exception as exc:
+            yield {**receipt, **_fail(f"verifier error: {type(exc).__name__}")}, None, ""
+        else:
+            yield receipt, task, trace["response"]
+
+
+def receipts(lines: Iterable[bytes], *, allow_kernel_execution: bool = False) -> Iterator[dict]:
+    for receipt, task, response in prepared_samples(lines):
+        if task is None:
+            yield receipt
+            continue
+        try:
+            if isinstance(task, gauntlet.Task):
+                result = _unit(task, response)
+            elif allow_kernel_execution:
+                result = _kernel(task, response)
             else:
-                seen.add(report.trace_id)
-                receipt["trace_sha256"] = trace["trace_sha256"]
-                result = _grade(trace, catalog, receipt, allow_kernel_execution)
+                result = _fail("kernel execution requires --allow-kernel-execution")
         except Exception as exc:  # one broken verifier must not lose the rest of the stream
             result = _fail(f"verifier error: {type(exc).__name__}")
         yield {**receipt, **result}

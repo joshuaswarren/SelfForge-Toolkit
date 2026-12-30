@@ -134,8 +134,14 @@ measured:
 | Meta-Llama-3-8B | 72/158 (45.57%) | 1/2 | `data/receipts/swap_live_replay_llama3_base_2026-12-30.json` |
 | Meta-Llama-3-8B-Instruct | 79/158 (50.00%) | 1/2 | `data/receipts/swap_live_replay_llama3_instruct_2026-12-30.json` |
 
+The rate depends on the machine, even at temperature 0. A second CI run (52662960480) gave the same
+totals: no base label changed, 4 Instruct labels did. A local run of the base weights with the same
+server build, on another CPU and with `--no-repack`, scored 82/158 (51.90%), with 16 labels different
+from CI (`data/receipts/swap_live_replay_llama3_base_local_2026-12-30.json`). Which of the two
+differences causes that was not tested. Do not read a gap of ten cases as a model difference.
+
 A case passes only on the exact label out of three. Always answering `safe` scores 62/158 (39.24%), so
-both results are close to that floor. The reference baseline's 155/158 is a set of curated verdicts,
+these results are not far above that floor. The reference baseline's 155/158 is a set of curated verdicts,
 not another model's score. The base weights are not chat-tuned but get the same Llama 3 chat prompt.
 Memory recall is a lexical lookup that runs no model. Other quantizations were not measured.
 

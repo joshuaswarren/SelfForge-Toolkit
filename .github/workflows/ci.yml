@@ -35,6 +35,24 @@ jobs:
       - run: pip install ruff==0.14.10
       - run: ruff check scripts tests selfforge
 
+  # Byte-compare the committed held-out math fixture against its two pins.
+  # Always runs: squeal's python selection never sees data/*.json edits, so
+  # without this job a fixture answer could be edited without the loader's
+  # pins moving, quietly redefining the benchmark a candidate is scored on.
+  # Stdlib only, so nothing to install.
+  heldout-math:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: fixture matches its pinned fixture and manifest sha256
+        run: python3 scripts/heldout_math.py --verify
+
   # Byte-compare the committed lxe corpus against a regeneration from the
   # pinned upstream rev. Always runs: squeal's python selection never sees
   # data/*.jsonl edits, so without this job a shipped response could be

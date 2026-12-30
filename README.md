@@ -716,7 +716,9 @@ licenses + provenance beside each tree):
   parity, matched ABBA, keep/revert decision) with hardware id, commit SHA,
   before/after medians and a dead-end tag. The decision is derived from the
   measurements. Recorded by `campaign_state.py trajectory` (RSI-1) and
-  `rsi3_stage_verified_wins.py --trajectory-out` (RSI-3); see
+  `rsi3_stage_verified_wins.py --trajectory-out` (RSI-3); the G08 count gate
+  byte-recomputes the committed artifact and audits every row back to its
+  harvested evidence (`scripts/g08_final_evidence_audit.py`); see
   `docs/rd-trajectory.md`
 - `scripts/sample_efficiency_ablation.py`: does step-level credit need fewer
   verified traces than outcome reward? Same three budgets, scored by solve rate

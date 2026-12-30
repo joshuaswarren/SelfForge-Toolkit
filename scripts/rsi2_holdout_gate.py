@@ -1,0 +1,392 @@
+#!/usr/bin/env python3
+"""Gate RSI-2 skill and harness promotions on their live PAWL holdout score (G09).
+
+A pull request that touches one of these is a promotion request:
+
+    rsi2/skills/<name>/...              the promoted skill
+    rsi2/harnesses/<name>/...           the promoted harness
+    rsi2/promotions/skills/<name>.json  its evidence (harnesses/ likewise)
+
+PAWL withholds the artifact from a share of live tasks. The score is the
+success rate with it minus the success rate without it, each smoothed as
+(passed + 1) / (n + 2). This is the score Remnic's recall holdout uses. CI
+recomputes it from the per-task outcomes; a request cannot state its own score.
+
+    promote   score >= threshold
+    retire    a newer holdout falls below threshold for the promoted skill and the
+              record carries that retirement; the row repeats it under ``retirement``
+    reject    any other score < threshold, or the evidence is missing, malformed or
+              for other bytes than the ones being promoted; also a regression whose
+              record lacks that retirement, which the row still shows under ``retirement``
+    hold      too few outcomes in an arm, or outcomes older than max_age_days
+
+Settings live in configs/rsi2-holdout-gate.json and are read from the base
+commit, so a pull request cannot lower the bar it is judged by.
+
+The committed promotion files are the ledger. Run ``request`` again on the
+promoted skill with new outcomes to record a regression. CI verifies the
+retirement against the base commit; it does not write to the repository. A
+regression whose record lacks the retirement is rejected, so a pull request
+cannot carry a regressed skill through as a promotion; its row shows the
+retirement CI computed.
+
+CI cannot tell whether the outcomes were really observed. It checks what they
+add up to, which bytes they are for and how old they claim to be.
+
+    # write the evidence file; one row per live task in outcomes.jsonl:
+    # {"task_id": "t1", "arm": "treatment" | "control", "passed": true,
+    #  "at": "2026-12-27T10:00:00Z"}
+    python3 scripts/rsi2_holdout_gate.py request --kind skill --name <name> \\
+        --outcomes outcomes.jsonl
+
+    # what CI runs
+    python3 scripts/rsi2_holdout_gate.py check --base origin/main
+
+``check`` prints one JSON row per promotion, with the columns of Remnic's
+retirement log (timestamp, skill_id, eval_score, threshold, action), and adds
+a table to the GitHub step summary. Exit status: 0 no blocked promotions
+(including verified retirements); 1 rejected or held; 2 the gate could not run.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from fractions import Fraction
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from selfforge.eval_signal import read_json, read_jsonl  # noqa: E402
+
+SCHEMA = "selfforge-rsi2-promotion/1"
+CONFIG = "configs/rsi2-holdout-gate.json"
+ROOT = "rsi2"
+DIRS = {"skill": "skills", "harness": "harnesses"}
+KINDS = {directory: kind for kind, directory in DIRS.items()}
+NAME = re.compile(r"[a-z0-9][a-z0-9._-]*")
+ARMS: tuple[str, str] = ("treatment", "control")
+REQUEST_KEYS = {"schema", "kind", "name", "artifact_sha256", "outcomes"}
+OUTCOME_KEYS = {"task_id", "arm", "passed", "at"}
+CLOCK_SKEW = timedelta(minutes=5)
+
+
+class GateError(Exception):
+    """The gate itself cannot run."""
+
+
+@dataclass(frozen=True)
+class Settings:
+    threshold: Fraction
+    min_samples_per_arm: int
+    max_age_days: int
+
+
+@dataclass(frozen=True)
+class Evidence:
+    artifact_sha256: str
+    passed: Mapping[str, int]
+    total: Mapping[str, int]
+    oldest: datetime
+    newest: datetime
+
+
+def git(repo: Path, *args: str) -> str:
+    done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+    if done.returncode:
+        raise GateError(f"git {args[0]}: {done.stderr.strip()}")
+    return done.stdout
+
+
+def parse_settings(text: str, where: str) -> Settings:
+    try:
+        raw = json.loads(text)
+    except ValueError as e:
+        raise GateError(f"{where}: {e}") from e
+    keys = {"threshold", "min_samples_per_arm", "max_age_days"}
+    if not isinstance(raw, dict) or set(raw) != keys:
+        raise GateError(f"{where}: expected exactly the keys {', '.join(sorted(keys))}")
+    threshold = raw["threshold"]
+    if type(threshold) not in (int, float) or not 0 <= threshold < 1:
+        raise GateError(f"{where}: threshold must be a number from 0 up to 1, got {threshold!r}")
+    for key in ("min_samples_per_arm", "max_age_days"):
+        if type(raw[key]) is not int or raw[key] < 1:
+            raise GateError(f"{where}: {key} must be a positive integer, got {raw[key]!r}")
+    # Through str so that 0.05 means 5/100 and a score of exactly 5/100 passes.
+    return Settings(Fraction(str(threshold)), raw["min_samples_per_arm"], raw["max_age_days"])
+
+
+def load_settings(repo: Path, base: str) -> Settings:
+    if git(repo, "ls-tree", "--name-only", base, "--", CONFIG).strip():
+        return parse_settings(git(repo, "show", f"{base}:{CONFIG}"), f"{base}:{CONFIG}")
+    # Only the change that introduces the gate has a base without settings.
+    try:
+        return parse_settings((repo / CONFIG).read_text(encoding="utf-8"), CONFIG)
+    except OSError as e:
+        raise GateError(str(e)) from e
+
+
+def changed(repo: Path, base: str) -> tuple[list[tuple[str, str]], list[str]]:
+    """The (kind, name) pairs this change promotes, and paths that belong to none."""
+    out = git(repo, "diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD", "--", ROOT)
+    targets, strays = set(), []
+    for path in filter(None, out.split("\0")):
+        parts = path.split("/")
+        if len(parts) == 4 and parts[1] == "promotions" and parts[3].endswith(".json"):
+            directory, name = parts[2], parts[3].removesuffix(".json")
+        elif len(parts) >= 4:
+            directory, name = parts[1], parts[2]
+        else:
+            directory = name = ""
+        if directory in KINDS and NAME.fullmatch(name):
+            targets.add((KINDS[directory], name))
+        else:
+            strays.append(path)
+    return sorted(targets), strays
+
+
+def artifact_files(repo: Path, kind: str, name: str) -> list[str]:
+    out = git(repo, "ls-files", "-z", "--cached", "--others", "--exclude-standard",
+              "--", f"{ROOT}/{DIRS[kind]}/{name}/")
+    return sorted(set(filter(None, out.split("\0"))))
+
+
+def artifact_sha256(repo: Path, kind: str, name: str) -> str:
+    prefix = f"{ROOT}/{DIRS[kind]}/{name}/"
+    manifest = {}
+    for rel in artifact_files(repo, kind, name):
+        path = repo / rel
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"{rel}: a promoted artifact holds regular files only")
+        manifest[rel.removeprefix(prefix)] = hashlib.sha256(path.read_bytes()).hexdigest()
+    if not manifest:
+        raise ValueError(f"{prefix} has no files")
+    return hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
+
+
+def request_path(repo: Path, kind: str, name: str) -> Path:
+    return repo / ROOT / "promotions" / DIRS[kind] / f"{name}.json"
+
+
+def parse_outcome(row: Any, n: int) -> tuple[str, str, bool, datetime]:
+    if not isinstance(row, dict) or set(row) != OUTCOME_KEYS:
+        raise ValueError(f"outcome {n}: expected exactly the keys {', '.join(sorted(OUTCOME_KEYS))}")
+    task_id, arm = row["task_id"], row["arm"]
+    if not isinstance(task_id, str) or not task_id.strip():
+        raise ValueError(f"outcome {n}: task_id must be a non-empty string")
+    if arm not in ARMS:
+        raise ValueError(f"outcome {n}: arm must be treatment or control, got {arm!r}")
+    # An ungraded control task counted as a failure would raise the score.
+    if not isinstance(row["passed"], bool):
+        raise ValueError(f"outcome {n}: passed must be true or false, got {row['passed']!r}")
+    try:
+        at = datetime.fromisoformat(row["at"])
+        if at.tzinfo is None:
+            raise ValueError
+    except (TypeError, ValueError):
+        raise ValueError(f"outcome {n}: at must be an ISO 8601 time with a zone, got {row['at']!r}") from None
+    return task_id, arm, row["passed"], at
+
+
+def parse_request(raw: Mapping[str, Any], kind: str, name: str) -> Evidence:
+    if set(raw) != REQUEST_KEYS:
+        raise ValueError(f"expected exactly the keys {', '.join(sorted(REQUEST_KEYS))}")
+    for key, want in (("schema", SCHEMA), ("kind", kind), ("name", name)):
+        if raw[key] != want:
+            raise ValueError(f"{key} must be {want!r}, got {raw[key]!r}")
+    if not isinstance(raw["artifact_sha256"], str):
+        raise ValueError("artifact_sha256 must be a string")
+    if not isinstance(raw["outcomes"], list) or not raw["outcomes"]:
+        raise ValueError("outcomes must be a non-empty list")
+    passed, total = dict.fromkeys(ARMS, 0), dict.fromkeys(ARMS, 0)
+    seen, times = set(), []
+    for n, row in enumerate(raw["outcomes"], 1):
+        task_id, arm, ok, at = parse_outcome(row, n)
+        if task_id in seen:  # a task is in one arm and counts once
+            raise ValueError(f"outcome {n}: task_id {task_id!r} is repeated")
+        seen.add(task_id)
+        times.append(at)
+        total[arm] += 1
+        passed[arm] += ok
+    return Evidence(raw["artifact_sha256"], passed, total, min(times), max(times))
+
+
+def holdout_score(evidence: Evidence) -> Fraction:
+    treatment, control = (Fraction(evidence.passed[arm] + 1, evidence.total[arm] + 2) for arm in ARMS)
+    return treatment - control
+
+
+def promoted_skill(repo: Path, ref: str, kind: str, name: str) -> Evidence | None:
+    if kind != "skill":
+        return None
+    path = request_path(repo, kind, name).relative_to(repo).as_posix()
+    if not git(repo, "ls-tree", "--name-only", ref, "--", path):
+        return None
+    raw = json.loads(git(repo, "show", f"{ref}:{path}"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"{ref}:{path}: expected a promotion record")
+    if raw.get("status") == "retired":
+        raise ValueError(f"skill {name} is retired; not a promotion candidate")
+    return parse_request(raw, kind, name)
+
+
+def previously_passed(previous: Evidence | None, evidence: Evidence, settings: Settings) -> bool:
+    # The promotion can be older than max_age_days; only the new holdout has to be fresh.
+    return (previous is not None and previous.artifact_sha256 == evidence.artifact_sha256
+            and previous.newest < evidence.newest
+            and min(previous.total.values()) >= settings.min_samples_per_arm
+            and holdout_score(previous) >= settings.threshold)
+
+
+def evaluate(evidence: Evidence, previous: Evidence | None, settings: Settings, now: datetime) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "timestamp": now.isoformat(timespec="seconds"), "threshold": float(settings.threshold),
+        "eval_score": None, "action": "reject",
+    }
+    if evidence.newest > now + CLOCK_SKEW:
+        return {**row, "reason": f"an outcome is dated in the future: {evidence.newest.isoformat()}"}
+    for arm in ARMS:
+        row[arm] = {"passed": evidence.passed[arm], "total": evidence.total[arm]}
+    for arm in ARMS:
+        if evidence.total[arm] < settings.min_samples_per_arm:
+            return {**row, "action": "hold", "reason":
+                    f"{evidence.total[arm]} of {settings.min_samples_per_arm} required {arm} outcomes"}
+    score = holdout_score(evidence)
+    row["eval_score"] = round(float(score), 6)
+    if evidence.oldest < now - timedelta(days=settings.max_age_days):
+        return {**row, "action": "hold", "reason":
+                f"the oldest outcome is from {evidence.oldest.isoformat()}, "
+                f"more than {settings.max_age_days} days ago"}
+    if score >= settings.threshold:
+        return {**row, "action": "promote", "reason": "holdout score meets the threshold"}
+    if previously_passed(previous, evidence, settings):
+        # Use the evaluation time, not the time of a CI retry.
+        return {**row, "action": "retire", "eval_score": float(score),
+                "timestamp": evidence.newest.astimezone(timezone.utc).isoformat(),
+                "reason": "promoted skill regressed below the holdout threshold"}
+    return {**row, "reason": "holdout score is below the threshold"}
+
+
+def retirement_record(row: Mapping[str, Any]) -> dict[str, Any]:
+    if row["action"] != "retire":
+        return {}
+    return {"status": "retired", "eval_score": row["eval_score"],
+            "timestamp": row["timestamp"], "threshold": row["threshold"]}
+
+
+def decide(repo: Path, base: str, kind: str, name: str, settings: Settings, now: datetime) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "timestamp": now.isoformat(timespec="seconds"), "kind": kind, "skill_id": name,
+        "eval_score": None, "threshold": float(settings.threshold), "action": "reject",
+    }
+    path = request_path(repo, kind, name)
+    try:
+        previous = promoted_skill(repo, base, kind, name)
+        if not artifact_files(repo, kind, name) and not path.exists():
+            return {**row, "action": "remove", "reason": "artifact removed; nothing to promote"}
+        if not path.exists():
+            raise ValueError(f"no holdout evidence at {path.relative_to(repo)}")
+        raw = read_json(path)
+        record = {key: raw.pop(key) for key in raw.keys() - REQUEST_KEYS}
+        evidence = parse_request(raw, kind, name)
+        if evidence.artifact_sha256 != artifact_sha256(repo, kind, name):
+            raise ValueError("the holdout evidence is for a different version of the artifact")
+        result = evaluate(evidence, previous, settings, now)
+        retirement = retirement_record(result)
+        if retirement:
+            result = {**result, "retirement": retirement}
+        # Plain dict equality would accept false as a score of 0.0.
+        if json.dumps(record, sort_keys=True) != json.dumps(retirement, sort_keys=True):
+            if retirement:
+                # The regression stands whether or not the record carries it. The change stays
+                # blocked until it does; the row still logs the retirement CI computed.
+                return {**row, **result, "action": "reject", "reason":
+                        "promoted skill regressed below the holdout threshold, but the ledger entry "
+                        "does not record this retirement; regenerate with request"}
+            raise ValueError("unexpected or missing retirement fields; regenerate with request")
+        return {**row, **result}
+    except (OSError, ValueError) as e:
+        return {**row, "reason": str(e)}
+
+
+def check(repo: Path, base: str, now: datetime) -> list[dict[str, Any]]:
+    settings = load_settings(repo, base)
+    targets, strays = changed(repo, base)
+    rows = [decide(repo, base, kind, name, settings, now) for kind, name in targets]
+    rows += [{
+        "timestamp": now.isoformat(timespec="seconds"), "kind": None, "skill_id": path,
+        "eval_score": None, "threshold": float(settings.threshold), "action": "reject",
+        "reason": "not part of a named skill, harness or promotion request",
+    } for path in strays]
+    return rows
+
+
+def summary(rows: Sequence[Mapping[str, Any]]) -> str:
+    lines = ["### RSI-2 promotions: PAWL holdout gate", "",
+             "| Kind | Name | Holdout score | Threshold | Action | Reason |", "|---|---|---|---|---|---|"]
+    for row in rows:
+        score = "n/a" if row["eval_score"] is None else f"{row['eval_score']:+.4f}"
+        cells = (row["kind"] or "n/a", row["skill_id"], score, f"{row['threshold']:+.4f}", row["action"], row["reason"])
+        lines.append("| " + " | ".join(" ".join(c.replace("|", "\\|").split()) for c in cells) + " |")
+    return "\n".join(lines) + "\n"
+
+
+def run_check(repo: Path, base: str) -> int:
+    rows = check(repo, base, datetime.now(timezone.utc))
+    if not rows:
+        print("no RSI-2 promotion in this change")
+        return 0
+    for row in rows:
+        print(json.dumps(row))
+    if target := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(target, "a", encoding="utf-8") as f:
+            f.write(summary(rows))
+    return int(any(row["action"] in ("reject", "hold") for row in rows))
+
+
+def run_request(repo: Path, kind: str, name: str, outcomes: Path) -> int:
+    if not NAME.fullmatch(name):
+        raise ValueError(f"name must match {NAME.pattern}, got {name!r}")
+    previous = promoted_skill(repo, "HEAD", kind, name)
+    request = {"schema": SCHEMA, "kind": kind, "name": name,
+               "artifact_sha256": artifact_sha256(repo, kind, name), "outcomes": read_jsonl(outcomes)}
+    evidence = parse_request(request, kind, name)
+    if previous:
+        result = evaluate(evidence, previous, load_settings(repo, "HEAD"), datetime.now(timezone.utc))
+        request.update(retirement_record(result))
+    path = request_path(repo, kind, name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(request, indent=2) + "\n", encoding="utf-8")
+    print(path.relative_to(repo))
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Gate RSI-2 promotions on their PAWL holdout score")
+    ap.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[1])
+    sub = ap.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("check", help="decide every promotion between --base and HEAD")
+    p.add_argument("--base", required=True, help="commit or ref the change is compared with")
+    p = sub.add_parser("request", help="write the evidence file for one artifact")
+    p.add_argument("--kind", required=True, choices=tuple(DIRS))
+    p.add_argument("--name", required=True)
+    p.add_argument("--outcomes", type=Path, required=True)
+    args = ap.parse_args(argv)
+    try:
+        if args.command == "check":
+            return run_check(args.repo, args.base)
+        return run_request(args.repo, args.kind, args.name, args.outcomes)
+    except (GateError, OSError, ValueError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

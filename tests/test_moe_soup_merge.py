@@ -234,3 +234,66 @@ def test_merged_model_dir_respects_the_umask(tmp_path):
     finally:
         os.umask(old_umask)
     assert out.stat().st_mode & 0o777 == 0o755
+
+
+@pytest.mark.parametrize("w", [0.0, 1.0, 0.5, 0.8, 0.3333333333333333, 1e-40])
+def test_tiled_bf16_matches_dense_arithmetic_bit_for_bit(w):
+    # Exercise every finite encoding (both signed zeros, subnormals, and the
+    # BF16 extrema), plus a short last tile and deliberate midpoint ties.
+    bits = torch.arange(1 << 16, dtype=torch.int32)
+    finite_bits = bits[(bits & 0x7F80) != 0x7F80].to(torch.int16)
+    size = 3 * msm._BF16_TILE + 37
+    x = finite_bits.repeat(2)[:size].view(torch.bfloat16)
+    y = finite_bits.flip((0,)).roll(71).repeat(2)[:size].view(torch.bfloat16)
+    x[:6] = torch.tensor([1.0, 1.0078125, -0.0, 0.0, 0.0, -0.0])
+    y[:6] = torch.tensor([1.0078125, 1.015625, -0.0, 0.0, -0.0, 0.0])
+    x[-1] = y[-1] = torch.finfo(torch.bfloat16).max
+    expected = (x.float() * w + y.float() * (1.0 - w)).bfloat16()
+    got = msm._merge_float(x, y, w, "weight")
+    assert torch.equal(got.view(torch.int16), expected.view(torch.int16))
+
+
+def test_tiled_bf16_weight_roundtrips_through_indexed_safetensors(tmp_path):
+    rng = torch.Generator().manual_seed(42)
+    x, y = [torch.randn((129, 513), generator=rng, dtype=torch.bfloat16) for _ in range(2)]
+    x64, y64 = [torch.randn(3, generator=rng, dtype=torch.float64) for _ in range(2)]
+    hq = _sharded_model_dir(tmp_path, "hq", {
+        "first.safetensors": {"step": torch.tensor(7), "w": x},
+        "second.safetensors": {"w64": x64},
+    })
+    broad = _sharded_model_dir(tmp_path, "broad", {
+        "other.safetensors": {"step": torch.tensor(7), "w": y, "w64": y64},
+    })
+    out = tmp_path / "out"
+    assert _invoke(hq, broad, out, 0.8) == 0
+    assert (out / "model.safetensors.index.json").read_bytes() == (
+        hq / "model.safetensors.index.json").read_bytes()
+    got = load_file(str(out / "first.safetensors"))
+    expected = (x.float() * 0.8 + y.float() * (1.0 - 0.8)).bfloat16()
+    assert torch.equal(got["w"].view(torch.int16), expected.view(torch.int16))
+    assert got["step"].item() == 7
+    got64 = load_file(str(out / "second.safetensors"))["w64"]
+    assert torch.equal(got64, x64 * 0.8 + y64 * (1.0 - 0.8))
+
+
+@pytest.mark.parametrize(("w", "bad_branch", "bad_value"), [
+    (0.0, "hq", float("inf")),
+    (1.0, "broad", -float("inf")),
+    (0.5, "broad", float("nan")),
+    (0.5, "hq", float("inf")),
+])
+def test_tiled_bf16_refuses_nonfinite_tail_without_publishing(tmp_path, w, bad_branch, bad_value):
+    dirs = {}
+    for branch in ("hq", "broad"):
+        weight = torch.ones(2 * msm._BF16_TILE + 1, dtype=torch.bfloat16)
+        if branch == bad_branch:
+            weight[-1] = bad_value
+        dirs[branch] = _sharded_model_dir(tmp_path, branch, {
+            "first.safetensors": {"step": torch.tensor(7)},
+            "last.safetensors": {"weight": weight},
+        })
+    out = tmp_path / "out"
+    with pytest.raises(SystemExit, match="weight: non-finite values"):
+        _invoke(dirs["hq"], dirs["broad"], out, w)
+    assert not out.exists()
+    assert not list(tmp_path.glob(".out.staging-*"))

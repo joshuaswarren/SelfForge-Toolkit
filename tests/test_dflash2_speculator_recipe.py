@@ -602,3 +602,10 @@ def test_recipe_without_omegaloop_keeps_yaml_clean():
     y = recipe.to_speculators_yaml_dict()
     assert "omegaloop" not in y["selfforge_extensions"]
     assert "omegaloop" not in recipe.to_dict()
+
+
+def test_omegaloop_demo_runs_and_matches_asd_parity(capsys):
+    assert d2.main(["--omegaloop", "--demo-loss"]) == 0
+    out = capsys.readouterr().out
+    assert "'asd_exact_match': True" in out
+    assert "'core_passes': 32" in out

@@ -33,6 +33,27 @@ export/promotion gates. CI runs ruff on `scripts/` and `tests/`, a
 byte-compare regeneration of the committed lxe corpus, and the pytest
 files Squeal selects for the diff — the full suite on pushes to `main`.
 
+See [Frontier SFT](docs/frontier-sft.md) for verified merged-PR query
+synthesis, multi-harness rollouts, and hint-isolated on-policy export.
+
+For direct hint distillation, use the same task JSONL and adapters with
+`selfforge.trajectory_sft`. Preview the four tool schemas before collection:
+
+```bash
+python3 -m selfforge.trajectory_sft plan tasks.jsonl --checkpoint student@revision
+python3 -m selfforge.trajectory_sft export tasks.jsonl --checkpoint student@revision \
+  --runner ./runner --verifier ./grader --teacher ./teacher > train.jsonl
+```
+
+The runner must support `search_files` with `apply_patch` and `find_text`
+with `edit_text`, alongside the two whole-file schemas. Omit `--teacher` to
+keep only unassisted passes. With `--teacher`, a failed check permits one
+fresh attempt with a diagnostic. The exporter keeps the verified assisted
+turns and removes only the diagnostic from the system message. It rejects
+held-out matches, hint fragments and explicit hint references. Review for
+paraphrases before training. Use `frontier_sft distill` instead if you need
+an independent, unassisted replay.
+
 ## What you need
 
 | Piece | 24 GB RTX 3090 | 32 GB Mac |
@@ -87,10 +108,22 @@ python3 scripts/train_qlora.py \
     --out runs/selfforge-9b-gen1 --merge
 ```
 
-Loads the base in 4-bit NF4, LoRA r=64 α=128 on the language-model
-linears only (vision tower + MTP head frozen), `paged_adamw_8bit`,
-seq 2048, grad-checkpointing. Peak VRAM ≈ 11–14 GiB. Writes
-`adapter/` and, with `--merge`, `merged/` (BF16 safetensors).
+Loads the base in 4-bit NF4, with LoRA r=64 α=128, `paged_adamw_8bit`,
+seq 2048, and grad-checkpointing. The default `--lora-mode auto` targets
+only the full-attention text projections declared by hybrid SSM/DeltaNet
+checkpoints. Recurrent blocks, MLPs, the vision tower and MTP heads stay
+frozen in that mode. Dense checkpoints retain the previous language-model
+linear scope; `--lora-mode all` explicitly requests that legacy scope.
+Writes `adapter/` and, with `--merge`, `merged/` (BF16 safetensors).
+
+To choose a rank before training, use [`python3 -m selfforge size-lora`](docs/lora-sizer.md).
+It measures supervised dataset bits under the base model and estimates the
+smallest rank that can store 95% of them. Multi-matrix adapters require joint
+calibration runs.
+
+For exact-answer tasks, use [multi-turn online RLVR](docs/verifiable-rlvr.md#multi-turn-online-rlvr)
+to sample and update the current adapter policy rather than training on
+recorded completions.
 
 **Delightful Policy Gradient** (Osband, arXiv:2603.14608) — optional
 gate on contrastive corpora:
@@ -138,6 +171,21 @@ scripts/train_mac.sh /path/to/base-heretic data/run/mlx runs/selfforge-9b-gen1
 
 Converts the HF checkpoint to MLX 4-bit on first run, then `mlx_lm.lora`
 (16 layers, iters 800, lr 1e-5) and fuses to `fused/`.
+
+**Hardware FP8 experiment — M6 Metal 4.1 or Blackwell:**
+
+```bash
+python3 scripts/fp8_training_recipe.py plan m6  # or blackwell
+python3 scripts/fp8_training_recipe.py gate m6 fp16.json fp8.json
+```
+
+The [recipe](scripts/fp8_training_recipe.py) plans a matched FP16 control
+and FP8 candidate; it does not launch a GPU kernel or change the trainers
+above. Use `DynamicBlockScaler` per operand to refresh scales before each
+cast. Record the same starting checkpoint, ordered batches, seed and held-out
+split in both receipts. The gate requires every scheduled validation loss
+to satisfy `FP8 − FP16 ≤ 0.03` nats, including the final step. See `--help`
+for the receipt fields.
 
 ### 4. Score, export, publish
 
@@ -225,6 +273,76 @@ and must pass; a protected ID cannot be marked as a `canary`, where failure is
 the expected result. The gate also refuses an entry that is older than 30 days
 or has no reason. The file formats are at the top of the script. No SelfForge
 suite runs this gate yet.
+
+**Fireworks promo expiry in the promotion gates (G43).** Fireworks' free
+serverless training promotion - free trainer tokens and free rollout sampling
+from an active run - stops at the 2027-01-07 00:00 UTC cutoff
+(`selfforge.fireworks_free.FIREWORKS_FREE_PROMO_END`, exclusive, the one
+`free_training_available()` already applies); from then on every Fireworks
+path bills at paid rates. Both gates that can let a release out consult the
+same clock and requirement text (`fireworks_free.PAID_FALLBACK_REQUIREMENT`):
+
+- `python -m selfforge.rsi gate` holds a candidate that would otherwise
+  promote (`promote: false`, exit 1) until it declares its paid fallback with
+  `--paid-fallback-usd 0`; anything else (`0.50`, `1e-999`, unstated) refuses.
+- `scripts/promote_flagship.py`, the step that releases into the flagship
+  repo, refuses the same way (exit 2, dry runs included, before any HF
+  access):
+
+```bash
+python3 scripts/promote_flagship.py --from-repo o/staging=new.gguf \
+    --paid-fallback-usd 0
+```
+
+The date is the UTC clock; there is no flag for it. A refusal logs a
+`REFUSED:` line stating that the release needs a $0 paid fallback; a declared
+$0 releases and logs that it did. `gen6_pipeline.py` passes the declaration
+through to its promote step with the same flag.
+
+The scheduled training-trigger rehearsal is wired but offline: the daily
+`G43 training trigger dry-run` workflow (or the same local command below)
+invokes `scripts/colab_g4_notebook.py`, the notebook driver for the
+`colab-g4` backend, and that driver rehearses `gen6_pipeline.py` without
+training or publishing. The runner also plans the exact
+`FiretitanServiceClient.create_lora_training_client` free-tier invocation,
+without opening a network connection, and asserts both sides of the cutoff:
+before it Fireworks is first and Colab G4 is the fallback; on or after
+2027-01-07 the free request is blocked, routing falls back to Colab G4, and
+the release dry run succeeds only through the declared exact-$0 fallback.
+It writes `g43-training-trigger-dryrun.json` and `.log` artifacts:
+
+```bash
+python3 scripts/g43_training_trigger_dryrun.py \
+    --artifact-dir data/run/g43-training-trigger
+```
+
+**RSI-2 promotion gate.** A pull request that adds or changes a skill in
+`rsi2/skills/<name>/` or a harness in `rsi2/harnesses/<name>/` must carry the
+outcomes of its live PAWL holdout: tasks that ran with it and tasks it was
+withheld from. CI recomputes the score, the smoothed success rate with it minus
+the rate without it, and fails when the score is below the threshold in
+`configs/rsi2-holdout-gate.json`. It also fails when an arm has too few
+outcomes, when they are too old, or when they are for a different version of the
+files. The job log and summary show the score of every promotion.
+
+```bash
+python3 scripts/rsi2_holdout_gate.py request --kind skill --name <name> --outcomes outcomes.jsonl
+python3 scripts/rsi2_holdout_gate.py check --base origin/main   # after committing
+```
+
+The outcomes format is at the top of the script. The request file is public, so
+use task IDs that reveal nothing.
+
+To re-evaluate a promoted skill, run `request` again with newer PAWL outcomes
+on the same skill files. If the score drops below threshold, commit the updated
+ledger entry at `rsi2/promotions/skills/<name>.json`. It records `status: retired`,
+the failing score, threshold and latest outcome time (UTC). CI verifies the
+retirement against the base commit and reports `retire`, not a promotion.
+A regression committed without that entry is rejected, and the row shows the
+retirement CI computed, so the pull request cannot carry the skill through as
+a promotion. Once merged, that skill ID is excluded from future requests, even
+if someone restores older passing evidence. A failing new version is rejected
+instead.
 
 **Gen-8.1 preflight.** `scripts/gen81_preflight.py` refuses a Gen-8.1 run that
 breaks a standing rule, before anything is allocated on a GPU. It reads only the
@@ -379,6 +497,20 @@ python3 scripts/gguf_delta_graft.py fetch-patch --target models/UD-Q4_K_XL/SHARD
 python3 scripts/gguf_delta_graft.py graft --target models/UD-Q4_K_XL/SHARD1.gguf --patch blk40.gguf
 ```
 
+For an experimental oQ3e/STQ-4-style alternative to uniform 4-bit on
+40-layer `qwen4exp`, use the merged BF16 GGUF. Only routed experts go
+below eight bits (Q3_K gate/up, Q4_K down). Attention and shared expert
+projections use Q8_0, routers F32, and the BF16 fallback protects
+Engram/PLE, token embeddings and the output head. This is a policy, not
+a measured quality or speed claim.
+
+```bash
+python3 scripts/gen_ad_tensor_types.py --gguf merged.gguf \
+    --recipe configs/mixed-precision-q3e.json --out q3e.txt
+llama-quantize --tensor-type-file q3e.txt merged.gguf q3e.gguf Q8_0
+python3 scripts/verify_export.py --base merged.gguf --export q3e.gguf
+```
+
 The tensor-type generator (`gen_ad_tensor_types.py`) understands an
 optional `mtp` recipe block for draft-attached sources: tensors past the
 trunk layer count or matching draft patterns route to dedicated MTP
@@ -403,6 +535,9 @@ licenses + provenance beside each tree):
   NVIDIA); see `docs/gguf-training.md`
 - `scripts/train_mac.sh` — mlx-lm LoRA (Apple Silicon)
 - `scripts/prepare_corpus.py` — corpus → train files + provenance
+- `scripts/distill_export.py` — verified 594B teacher-rollout traces →
+  SFT-ready JSONL in the SelfForge-12B / SelfForge-35B chat token formats
+  (G21); see `docs/distill-export.md`
 - `scripts/verify_model.py` — generation + 0/10 refusal gate
 - `scripts/eval_heldout.py` — frozen held-out + safety/format probes
 - `scripts/merge_adapter.py` — CPU adapter merge (no GPU needed); casts
@@ -415,7 +550,8 @@ licenses + provenance beside each tree):
   (temporary file, flush, SHA-256 against the published file, one rename,
   rollback), its download by byte range, and the cache check before a retrain; see
   `docs/wb338-gguf-delta-graft.md`
-- `scripts/promote_flagship.py` — promotes winning generation GGUF, LoRA GGUF, and MLX-4bit weights directly into flagship `joshuaswarren/SelfForge-35B` via server-side `CommitOperationCopy` (refuses to overwrite prior generations by default)
+- `scripts/promote_flagship.py` — promotes winning generation GGUF, LoRA GGUF, and MLX-4bit weights directly into flagship `joshuaswarren/SelfForge-35B` via server-side `CommitOperationCopy` (refuses to overwrite prior generations by default; from the 2027-01-07 UTC cutoff on, refuses a release unless `--paid-fallback-usd 0` declares a $0 paid fallback - the same check `selfforge.rsi gate` applies)
+- `scripts/g43_training_trigger_dryrun.py` — offline scheduled-trigger rehearsal for the Colab G4 notebook driver and Fireworks training client; writes JSON/text artifacts proving the 2027-01-07 UTC promo cutoff and exact-$0 fallback logic
 - `scripts/delight.py` — Delightful Policy Gradient gate, GRPO
   `group_advantages`, `pg_loss`, diagnostics, and trainer
 - `scripts/pedagogical_rl.py` — Pedagogical RL trajectory format, reward (`R * G_jump * G_leak`)
@@ -434,6 +570,9 @@ licenses + provenance beside each tree):
 - `scripts/speedup_coverage_reward.py` — whole-program ABBA wall-clock
   speedup-coverage reward (Dragstrip) with strict bit-exact / 0-ULP gate
   and process-group isolation
+- `scripts/kernel_spec_prover.py` — SMT-LIB/z3 kernel specification proof
+  runner with training/verification splits and a machine-checkable receipt;
+  see `docs/kernel-spec-proofs.md`
 - `scripts/artrl_rewriter.py` — ArtRL trace-guided task rewriter for
   zero-variance OptBench groups + decoupled blind RSI-Audit verifier +
   frozen held-out isolation
@@ -453,6 +592,14 @@ licenses + provenance beside each tree):
   `checkpoint_contamination_audit.py`, run with one document per `task_id`)
   adds the rate over clean tasks, and `optbench_apple_compare.py --audit`
   scores both runs on those tasks only.
+  The comparison includes a paired B-minus-A solve-rate delta on common tasks.
+  For three independent seeds per model, supply distinct receipts in matched
+  seed order (the receipts do not record the sampling seed):
+  `python3 scripts/optbench_apple_diagnostics.py three-seed c1.jsonl c2.jsonl c3.jsonl --baseline b1.jsonl b2.jsonl b3.jsonl`.
+  Per task, pass@1 is the fraction solved, Best@3 is any solve, and Worst@3
+  is all three. Rates and candidate-minus-baseline deltas have task-weighted
+  95% percentile CIs resampling whole families, not individual seeds.
+  Omit `--baseline` for candidate rates alone.
   `hodoscope-export trace.jsonl --out-dir DIR` turns `--trace-out` rows into
   [Hodoscope](https://github.com/AR-FORUM/hodoscope) trajectories for
   `hodoscope analyze DIR` (that step sends prompts and replies to the LLM and
@@ -540,7 +687,26 @@ licenses + provenance beside each tree):
   see `docs/repo-curriculum.md`
 - `scripts/general_replay_log.py`: picks general prompts from OASST2 and records
   the base model's own answers, as input for the replay curator
+- `scripts/rsi_trace_harvest.py`: local trace harvest for the three-model RSI loop
+  (`selfforge.rsi.MODELS`: 30B-Dense, 35B, 12B-Dense). Asks each model where it is served,
+  refuses a server that does not answer under an id naming its slug, and appends RSI-3
+  attempt rows that clear the local trace verifier without a verdict (the harvester runs no
+  verifier). `verify` passes only with more than zero rows per model and no finding; see
+  `docs/rsi-trace-harvest.md`
+- `scripts/trace_verifier.py`: local integrity verifier for RSI and Remnic traces: an RSI-3 row
+  verifies only with non-empty `prompt`/`source`, a verdict the loop writes, and a `pass` that
+  finished with `finish_reason: stop`; a Remnic `export --format json` verifies only when every
+  record matches the SHA-256 and size its manifest lists, with no wiped or empty record. Exit 0
+  verifies, 1 a mutated trace, 2 refused input
+- `scripts/clean_trace_loader.py`: zero-contamination trace loader (Inkling 2 Small): loads verified kernel, inference, RSI and Remnic traces and fails
+  a trace that shares an id, a rare 13-word window, or half of its windows with the training set.
+  RSI rows and Remnic exports clear `scripts/trace_verifier.py` first, so a mutated trace refuses
+  the load before the contamination check ever runs
 - `scripts/export_gguf.sh` — merged → Q4_K_M GGUF (gates included)
+- `tools/airgap_audit.py`: lists the call sites that can open an outbound
+  connection; `docs/airgap-audit.md` says what air-gapped mode does to each
+- `tools/airgap_log.py`: writes one egress log for SelfForge and its sibling
+  projects, with the evidence that each call site is blocked
 - `tests/` — pytest suite covering DPG, GSQ-RCO quantization, whole-program
   speedup-coverage grading, ArtRL + RSI-Audit, DPG A/B eval, and GGUF
   LoRA training

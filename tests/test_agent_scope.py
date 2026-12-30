@@ -444,3 +444,198 @@ def test_summarize_refuses_a_non_object_non_string_action():
     for bad in (5, None, ["ls"], 1.5):
         with pytest.raises(scope.Refused, match="object or a string"):
             scope.summarize(bad)
+
+
+# --- vectorized parity and numerical-conditioning edge cases ---------------------------
+
+
+def _naive_embed(texts: list[str], dim: int = scope.EMBED_DIM) -> torch.Tensor:
+    rows = torch.zeros(len(texts), dim, dtype=torch.float64)
+    for i, text in enumerate(texts):
+        for token in scope._tokenize(text):
+            j, sign = scope._slot(token, dim)
+            rows[i, j] += sign
+    return rows / rows.norm(dim=1, keepdim=True)
+
+
+def _naive_fps(points: torch.Tensor, weights: torch.Tensor) -> list[int]:
+    pts = points.to(torch.float64)
+    std = pts.std(dim=0, unbiased=False)
+    std = torch.where(std > 0, std, torch.ones_like(std))
+    plane = (pts - pts.mean(dim=0)) / std
+    order = [int(weights.argmax())]
+    nearest = (plane - plane[order[0]]).norm(dim=1)
+    while len(order) < plane.shape[0]:
+        score = weights * nearest
+        for done in order:
+            score[done] = -1.0
+        nxt = int(score.argmax())
+        order.append(nxt)
+        nearest = torch.minimum(nearest, (plane - plane[nxt]).norm(dim=1))
+    return order
+
+
+def test_embed_matches_naive_reference_with_duplicates_and_empty_first_index():
+    texts = [
+        "read kernel file",
+        "pytest runner check",
+        "read kernel file",
+        "grep router weights",
+        "pytest runner check",
+        "unique token alpha beta",
+    ]
+    got = scope.embed(texts, dim=64)
+    ref = _naive_embed(texts, dim=64)
+    assert torch.allclose(got, ref, atol=1e-15, rtol=0.0)
+    empty = scope.embed([], dim=32)
+    assert empty.shape == (0, 32) and empty.dtype == torch.float64
+    with pytest.raises(scope.Refused, match=r"action 1 produced an empty summary"):
+        scope.embed(["ok", "123", "ok", "456"])
+
+
+def test_project_gram_matches_svd_across_tall_wide_and_dedup():
+    rng = torch.Generator().manual_seed(17)
+    # Tall imbalanced (d < n, jittered)
+    base_v = torch.randn(4, 32, generator=rng, dtype=torch.float64)
+    scales = torch.tensor([10.0, 5.0, 2.0, 1.0], dtype=torch.float64)
+    tall = {
+        "a": (torch.randn(80, 4, generator=rng, dtype=torch.float64) * scales) @ base_v
+             + 0.05 * torch.randn(80, 32, generator=rng, dtype=torch.float64),
+        "b": (torch.randn(50, 4, generator=rng, dtype=torch.float64) * scales) @ base_v
+             + 0.05 * torch.randn(50, 32, generator=rng, dtype=torch.float64),
+    }
+    # Wide (n < d)
+    wide_v = torch.randn(4, 96, generator=rng, dtype=torch.float64)
+    wide = {
+        "a": (torch.randn(14, 4, generator=rng, dtype=torch.float64) * scales) @ wide_v
+             + 0.05 * torch.randn(14, 96, generator=rng, dtype=torch.float64),
+        "b": (torch.randn(12, 4, generator=rng, dtype=torch.float64) * scales) @ wide_v
+             + 0.05 * torch.randn(12, 96, generator=rng, dtype=torch.float64),
+    }
+    # Equal-sized repeated rows with distinct group frequencies (exercises weighted row compression)
+    proto = (torch.randn(8, 4, generator=rng, dtype=torch.float64) * scales) @ base_v
+    idx_a = torch.tensor([0] * 16 + [1] * 12 + [2] * 10 + [3] * 8 + [4] * 7 + [5] * 6 + [6] * 3 + [7] * 2)
+    idx_b = torch.tensor([0] * 4 + [1] * 6 + [2] * 8 + [3] * 10 + [4] * 12 + [5] * 10 + [6] * 8 + [7] * 6)
+    dedup = {"a": proto[idx_a], "b": proto[idx_b]}
+
+    for groups in (tall, wide, dedup):
+        got = scope.project(groups, seed=11)
+        fit = scope._balanced_fit_points(groups, seed=11)
+        mean = fit.mean(dim=0)
+        _, _, vh = torch.linalg.svd(fit - mean, full_matrices=False)
+        ref = {k: (v - mean) @ vh[:2].T for k, v in groups.items()}
+        signs = torch.where((ref["a"] * got["a"]).sum(0) < 0, -1.0, 1.0)
+        for k in groups:
+            assert torch.allclose(got[k] * signs, ref[k], atol=1e-11, rtol=1e-11)
+        # KDE density gaps are invariant to PCA axis sign flips
+        o_got, v_got = scope.review_order(got, "b")
+        o_ref, v_ref = scope.review_order(ref, "b")
+        assert torch.allclose(v_got, v_ref, atol=1e-12, rtol=1e-12)
+        assert o_got == o_ref
+
+
+def test_project_conditioning_and_svd_fallback_guards(monkeypatch):
+    # 1. Rank-1 (sigma_2 == 0) and nearly rank-1 (sigma_2 / sigma_1 = 1e-9)
+    u = torch.linspace(-1.0, 1.0, 40, dtype=torch.float64).unsqueeze(1)
+    v1 = torch.zeros(1, 24, dtype=torch.float64)
+    v1[0, 0] = 1.0
+    v2 = torch.zeros(1, 24, dtype=torch.float64)
+    v2[0, 1] = 1.0
+    rank1 = {"a": u[:20] @ v1, "b": u[20:] @ v1}
+    near_rank1 = {
+        "a": u[:20] @ v1 + 1e-9 * (u[:20] ** 2) @ v2,
+        "b": u[20:] @ v1 + 1e-9 * (u[20:] ** 2) @ v2,
+    }
+    # 2. Constant / zero centered matrix
+    zero = {"a": torch.ones(20, 24, dtype=torch.float64), "b": torch.ones(20, 24, dtype=torch.float64)}
+    # 3. Extreme scales (1e-150 and 1e+150) — max-abs scaling prevents Gram underflow/overflow
+    g = torch.Generator().manual_seed(3)
+    raw = torch.randn(30, 24, generator=g, dtype=torch.float64)
+    tiny = {"a": raw[:15] * 1e-150, "b": raw[15:] * 1e-150}
+    huge = {"a": raw[:15] * 1e150, "b": raw[15:] * 1e150}
+    # 4. Exact tied sigma_2 == sigma_3
+    eye = torch.eye(24, dtype=torch.float64)
+    tied = {"a": torch.vstack([eye[:12], -eye[:12]]), "b": torch.vstack([eye[12:], -eye[12:]])}
+
+    for groups in (rank1, near_rank1, zero, tiny, huge, tied):
+        out = scope.project(groups, seed=0)
+        for k, val in out.items():
+            assert val.shape == (groups[k].shape[0], 2)
+            assert torch.isfinite(val).all()
+
+    # 5. Injected LinAlgError in np.linalg.eigh triggers clean thin-SVD fallback
+    import numpy as np
+
+    def boom(_mat):
+        raise np.linalg.LinAlgError("injected failure")
+
+    monkeypatch.setattr(np.linalg, "eigh", boom)
+    out = scope.project({"a": raw[:15], "b": raw[15:]}, seed=0)
+    assert out["a"].shape == (15, 2) and torch.isfinite(out["a"]).all()
+
+
+def test_kde_batch_matches_scalar_across_dense_separated_duplicate_and_nonfinite():
+    g = torch.Generator().manual_seed(29)
+    # Dense overlapping + far-separated cluster beyond float64 exp cutoff
+    a = torch.randn(120, 2, generator=g, dtype=torch.float64)
+    b = torch.randn(100, 2, generator=g, dtype=torch.float64) + torch.tensor([1.0, -0.5], dtype=torch.float64)
+    far = torch.randn(60, 2, generator=g, dtype=torch.float64) * 0.2 + torch.tensor([200.0, 200.0], dtype=torch.float64)
+    # Heavily duplicated points
+    base_pts = torch.tensor([[0.0, 0.0], [1.0, 2.0], [-1.5, 0.5], [2.0, -1.0]], dtype=torch.float64)
+    dup_a = base_pts.repeat(25, 1)
+    dup_b = (base_pts + 0.3).repeat(20, 1)
+
+    for two_d, target in (
+        ({"a": a, "b": b, "far": far}, "a"),
+        ({"a": a, "b": b, "far": far}, "far"),
+        ({"a": dup_a, "b": dup_b}, "a"),
+        ({"a": torch.zeros(1, 2, dtype=torch.float64), "b": torch.ones(4, 2, dtype=torch.float64)}, "a"),
+    ):
+        gap = scope.density_gaps(two_d)[target]
+        pts = two_d[target]
+        scalar = torch.tensor([gap(p) for p in pts], dtype=torch.float64)
+        batched = gap.eval_batch(pts)
+        assert torch.allclose(batched, scalar, atol=1e-13, rtol=1e-12)
+
+    # Non-finite point must still produce NaN gap and be refused by gap_weight
+    bad = torch.tensor([[0.0, 0.0], [float("nan"), 1.0]], dtype=torch.float64)
+    with pytest.raises(scope.Refused, match="finite"):
+        scope.review_order({"a": bad, "b": torch.zeros(4, 2, dtype=torch.float64)}, "a")
+
+
+def test_fps_compacted_matches_direct_across_continuous_ties_duplicates_and_custom_weights():
+    g = torch.Generator().manual_seed(99)
+    # 1. Continuous 2D cloud with > 64 points (triggers active-array compaction)
+    two_d = {
+        "base": torch.randn(150, 2, generator=g, dtype=torch.float64),
+        "target": torch.randn(150, 2, generator=g, dtype=torch.float64) + torch.tensor([1.2, 0.8], dtype=torch.float64),
+    }
+    order, values = scope.review_order(two_d, "target")
+    ref_order = _naive_fps(two_d["target"], scope.gap_weight(values))
+    assert order == ref_order
+
+    # 2. Symmetric lattice with exact ties (verifies smallest-index tie-breaking)
+    lattice = torch.tensor(
+        [(float(i), float(j)) for i in range(4) for j in range(4)],
+        dtype=torch.float64,
+    )
+    ones = lambda v: torch.ones_like(v)  # noqa: E731
+    o_lat, _ = scope.review_order({"t": lattice, "o": lattice + 5.0}, "t", weight_fn=ones)
+    assert o_lat == _naive_fps(lattice, torch.ones(16, dtype=torch.float64))
+
+    # 3. Heavily duplicated coordinates (triggers zero-score early exit)
+    dups = torch.tensor([[0.0, 0.0], [3.0, 4.0], [-2.0, 1.0]], dtype=torch.float64).repeat(30, 1)
+    o_dup, v_dup = scope.review_order({"t": dups, "o": dups + 0.5}, "t")
+    assert o_dup == _naive_fps(dups, scope.gap_weight(v_dup))
+
+    # 4. Single-point target
+    one = torch.tensor([[1.0, 2.0]], dtype=torch.float64)
+    o_one, _ = scope.review_order({"t": one, "o": torch.zeros(3, 2, dtype=torch.float64)}, "t")
+    assert o_one == [0]
+
+    # 5. Negative / extreme-scale custom weight_fn triggers direct fallback cleanly
+    small = torch.tensor([[0.0, 0.0], [1.0, 0.0], [3.0, 1.0], [0.5, 2.0]], dtype=torch.float64)
+    neg_fn = lambda v: torch.tensor([0.5, -0.2, 0.3, 0.1], dtype=torch.float64)  # noqa: E731
+    o_neg, _ = scope.review_order({"t": small, "o": small + 4.0}, "t", weight_fn=neg_fn)
+    assert o_neg == _naive_fps(small, neg_fn(torch.zeros(4, dtype=torch.float64)))
+

@@ -1,0 +1,26 @@
+{
+  "coreglass_ref": "999d932ceb96cd61b7bad2afd5888afb57a6728f",
+  "lean_version": "Lean (version 4.5.0, commit 1a3021f98e55, Release)",
+  "ok": true,
+  "payload_sha256": "2e27b09aaae8de4f75567f0b2d921cf7383f500565095ff028cef2aa96fb5ef0",
+  "schema": "lean-kernel-proof-receipt/1",
+  "suite_sha256": "d6576e129fee901479a794c58eedd1a5c02e698112e641edeca4fca8bcefaff5",
+  "theorems": {
+    "01_kernel_arithmetic.lean": {
+      "kernel_add_assoc": "proved",
+      "kernel_add_comm": "proved",
+      "kernel_zero_add": "proved"
+    },
+    "02_bit_lanes.lean": {
+      "bitxor_assoc": "proved",
+      "bitxor_comm": "proved",
+      "bitxor_self": "proved",
+      "bitxor_zero": "proved"
+    },
+    "03_memory_bounds.lean": {
+      "clamp_index_in_bounds": "proved",
+      "clamp_index_zero_when_empty": "proved",
+      "wrap_index_in_bounds": "proved"
+    }
+  }
+}

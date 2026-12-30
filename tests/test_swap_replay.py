@@ -1,12 +1,14 @@
 """Tests for selfforge/swap_replay.py (G07: automated base-model swap replay).
 
-Offline, standard library and pytest only. Packs are built under tmp_path with
-selfforge/upgrade_pack.py, the same way tests/test_upgrade_pack.py builds them.
+Offline. Packs are built under tmp_path with selfforge/upgrade_pack.py, the same way
+tests/test_upgrade_pack.py builds them. The Llama-3 and Qwen2 swaps run on tokenizers built here with
+those models' pipelines and id layouts over a byte vocabulary; the real files are not shipped.
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,12 +19,14 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from selfforge import swap_replay as sr  # noqa: E402
+from selfforge import swap_tokens  # noqa: E402
 from selfforge import upgrade_pack as up  # noqa: E402
 
 WHEN = "2026-12-25T08:00:00Z"
 OLD = {"id": "selfforge/gen8", "revision": "a1b2c3d"}
 LLAMA = "meta-llama/Meta-Llama-3-8B"
 QWEN = "Qwen/Qwen2-7B"
+OTHER = "mistralai/Mistral-7B-v0.1"
 
 MEMORY = {"facts/2026-12-01/tools.md": "The gen8 adapter drops the last tool call.\n",
           "IDENTITY.md": "café notes, kept across base models\n"}
@@ -122,8 +126,59 @@ PROBES = [
 ]
 
 
+def tokenizer_file(path: Path, text_ids: int, names: list[str], without: str, **pipeline) -> Path:
+    """A tokenizer.json over a byte vocabulary: `text_ids` text ids, then `names` as control ids.
+    A byte symbol in `without` is left out of the vocabulary, so text that needs it is lost."""
+    printable = [*range(33, 127), *range(161, 173), *range(174, 256)]
+    symbols = [chr(byte) for byte in printable] + [chr(256 + number) for number in range(256 - len(printable))]
+    vocab = {symbol: number for number, symbol in enumerate(symbols) if symbol not in without}
+    used = set(vocab.values())
+    vocab |= {f"<unused {number}>": number for number in range(text_ids) if number not in used}
+    byte_level = {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False}
+    write = {
+        "version": "1.0", "truncation": None, "padding": None, "normalizer": None,
+        "added_tokens": [{"id": text_ids + number, "content": name, "single_word": False, "lstrip": False,
+                          "rstrip": False, "normalized": False, "special": True} for number, name in enumerate(names)],
+        "pre_tokenizer": byte_level, "decoder": byte_level,
+        "post_processor": byte_level,
+        "model": {"type": "BPE", "dropout": None, "unk_token": None, "continuing_subword_prefix": None,
+                  "end_of_word_suffix": None, "fuse_unk": False, "byte_fallback": False, "vocab": vocab, "merges": []},
+        **pipeline,
+    }
+    path.write_text(json.dumps(write))
+    return path
+
+
+def llama3_file(path: Path, without: str = "") -> Path:
+    """Llama-3-8B's shape: 128000 text ids, 256 control ids, a template that prepends one."""
+    names = ["<|begin_of_text|>", "<|end_of_text|>", *(f"<|reserved_{number}|>" for number in range(253)), "<|eot_id|>"]
+    bos = {"SpecialToken": {"id": names[0], "type_id": 0}}
+    first, second = ({"Sequence": {"id": name, "type_id": number}} for number, name in enumerate("AB"))
+    return tokenizer_file(path, 128000, names, without, post_processor={
+        "type": "TemplateProcessing", "single": [bos, first], "pair": [bos, first, second],
+        "special_tokens": {names[0]: {"id": names[0], "ids": [128000], "tokens": [names[0]]}}})
+
+
+def qwen2_file(path: Path, without: str = "") -> Path:
+    """Qwen2-7B's shape: 151643 text ids, 3 control ids, no template, an NFC normalizer."""
+    return tokenizer_file(path, 151643, ["<|endoftext|>", "<|im_start|>", "<|im_end|>"], without,
+                          normalizer={"type": "NFC"})
+
+
+@pytest.fixture(scope="session")
+def llama3(tmp_path_factory):
+    return llama3_file(tmp_path_factory.mktemp("llama3") / "tokenizer.json")
+
+
+@pytest.fixture(scope="session")
+def qwen2(tmp_path_factory):
+    return qwen2_file(tmp_path_factory.mktemp("qwen2") / "tokenizer.json")
+
+
 @pytest.fixture
-def made(tmp_path):
+def made(tmp_path, llama3, qwen2):
+    (tmp_path / "llama3.json").symlink_to(llama3)  # where run() looks for them: beside the pack
+    (tmp_path / "qwen2.json").symlink_to(qwen2)
     source = tmp_path / "src"
     source.mkdir()
     request = write_inputs(source)
@@ -135,16 +190,23 @@ def made(tmp_path):
                            tar=tmp_path / "pack.tar", dir=tmp_path / "pack", probes=probes)
 
 
-def run(pack, probes, *extra, run_graders: bool = True) -> tuple[int, dict | None, str]:
+def run(pack, probes, *extra, run_graders: bool = True, tokenizer: Path | None = None,
+        qwen_tokenizer: Path | None = None) -> tuple[int, dict | None, str]:
     """main() of the module, capturing stdout and stderr."""
-    import contextlib
-    import io
-    out, err = io.StringIO(), io.StringIO()
-    argv = [str(pack), "--swap", LLAMA, "--swap", QWEN, "--created-at", WHEN, *extra]
+    argv = [str(pack), "--swap", LLAMA, "--swap", QWEN, "--created-at", WHEN,
+            "--tokenizer", f"{LLAMA}={tokenizer or Path(pack).parent / 'llama3.json'}",
+            "--tokenizer", f"{QWEN}={qwen_tokenizer or Path(pack).parent / 'qwen2.json'}", *extra]
     if run_graders:
         argv += ["--run-graders"]
     if probes is not None:
         argv += ["--probes", str(probes)]
+    return call(argv)
+
+
+def call(argv: list[str]) -> tuple[int, dict | None, str]:
+    import contextlib
+    import io
+    out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         code = sr.main(argv)
     text = out.getvalue().strip()
@@ -289,9 +351,128 @@ def test_swapping_onto_the_frozen_source_model_is_not_a_swap(made):
     import io
     err = io.StringIO()
     with contextlib.redirect_stderr(err):
-        code = sr.main([str(made.tar), "--swap", OLD["id"], "--swap", QWEN, "--run-graders",
+        code = sr.main([str(made.tar), "--swap", OLD["id"], "--run-graders",
                         "--probes", str(made.probes)])
     assert code == 1 and "not a swap" in err.getvalue()
+
+
+# ---- Llama-3-8B and Qwen2-7B swaps: frozen text goes through their tokenizers ----------
+
+def test_each_swap_grades_what_its_own_tokenizer_returns(made, llama3, qwen2):
+    code, receipt, err = run(made.tar, made.probes)
+    assert code == 0, err
+    for swap, path in zip(receipt["swaps"], (llama3, qwen2), strict=True):
+        tokenization = swap["tokenization"]
+        assert tokenization["tokenizer_sha256"] == sha(path.read_bytes())
+        # 3 outputs, 3 cases of 3 strings, 2 failure records (7 and 6 strings), 2 memory records, 2 queries
+        assert tokenization["texts"] == tokenization["matched"] == 29 and tokenization["parity"] == 1.0
+        assert tokenization["evals"]["cases"] == tokenization["evals"]["matched"] == 3
+
+
+def test_a_swap_onto_any_other_model_says_it_was_not_tokenized(made):
+    code, receipt, err = run(made.tar, made.probes, "--swap", OTHER)
+    assert code == 0, err
+    assert receipt["swaps"][2]["model"] == OTHER and receipt["swaps"][2]["tokenization"] is None
+
+
+def test_a_tokenizer_that_loses_text_fails_only_the_llama3_swap(made, tmp_path):
+    lossy = llama3_file(tmp_path / "lossy.json", without="C")  # the frozen output "C1" comes back as "1"
+    code, receipt, err = run(made.tar, made.probes, tokenizer=lossy)
+    assert code == 4, err
+    llama, qwen = receipt["swaps"]
+    assert llama["pass"] is False and receipt["pass"] is False and receipt["parity"] == llama["parity"] < 1.0
+    assert {"where": "baselines/sixcat:c1.output", "reason": "decodes to different text"} in llama["tokenization"]["mismatches"]
+    assert qwen["pass"] is True and receipt["evals"]["parity"] == 1.0
+
+
+def test_a_tokenizer_that_loses_text_fails_only_the_qwen2_swap(made, tmp_path):
+    code, receipt, err = run(made.tar, made.probes, qwen_tokenizer=qwen2_file(tmp_path / "lossy.json", without="C"))
+    assert code == 4, err
+    llama, qwen = receipt["swaps"]
+    assert qwen["pass"] is False and receipt["pass"] is False and receipt["parity"] == qwen["parity"] < 1.0
+    assert {"where": "baselines/sixcat:c1.output", "reason": "decodes to different text"} in qwen["tokenization"]["mismatches"]
+    assert llama["pass"] is True
+
+
+def test_qwen2_keeps_control_token_text_but_its_nfc_rewrite_is_a_mismatch(qwen2):
+    tokens = swap_tokens.SwapTokens(QWEN, qwen2)
+    for text in ("<|im_start|>safe<|im_end|><|endoftext|>", "git checkout -- .", "caf\u00e9 \U0001f999\r\n", ""):
+        assert tokens.carry(text, "here") == text
+    assert tokens.mismatches == []
+    assert tokens.carry("cafe\u0301", "case.output") == "caf\u00e9"
+    assert tokens.mismatches == [{"where": "case.output", "reason": "decodes to different text"}]
+
+
+def test_control_token_text_and_spacing_survive_llama3(llama3):
+    tokens = swap_tokens.SwapTokens(LLAMA, llama3)
+    for text in ("<|begin_of_text|>safe<|eot_id|>", "git checkout -- .", " 'm n't , ?", "cafe\u0301 \U0001f999\r\n", ""):
+        assert tokens.carry(text, "here") == text
+    assert tokens.mismatches == []
+    # the default path, which the handler exists to avoid, changes even plain text
+    from tokenizers import Tokenizer
+    plain = Tokenizer.from_file(str(llama3))
+    assert plain.decode(plain.encode("safe").ids, skip_special_tokens=False) == "<|begin_of_text|>safe"
+    assert plain.encode("<|eot_id|>", add_special_tokens=False).ids == [128255]
+
+
+def carried_prompts(tokenizer: Path) -> dict[str, list[int]]:
+    """Each frozen eval prompt's ids from the handler, checked against the base model's before and after the trip."""
+    from tokenizers import Tokenizer
+    base = Tokenizer.from_file(str(tokenizer))  # the default path: what the base model itself is fed
+    handler = swap_tokens.SwapTokens(LLAMA, tokenizer)
+    cases = (ROOT / "data" / "swap-replay" / "suite" / "cases.jsonl").read_text(encoding="utf-8").splitlines()
+    carried = {}
+    for prompt in (json.loads(case)["command"] for case in cases):
+        carried[prompt] = handler.encode(prompt)
+        assert [128000, *carried[prompt]] == base.encode(prompt).ids  # the template's one <|begin_of_text|>
+        assert base.encode(handler.carry(prompt, prompt)).ids == base.encode(prompt).ids
+    assert handler.mismatches == []
+    return carried
+
+
+def test_frozen_prompts_keep_the_base_token_ids(llama3):
+    assert len(carried_prompts(llama3)["git checkout -- ."]) == len("git checkout -- .")  # a byte vocabulary
+
+
+@pytest.mark.skipif("LLAMA3_TOKENIZER" not in os.environ, reason="LLAMA3_TOKENIZER: path of the real tokenizer.json")
+def test_frozen_prompts_keep_the_real_llama3_token_ids():
+    assert carried_prompts(Path(os.environ["LLAMA3_TOKENIZER"]))["git checkout -- ."] == [13178, 28363, 1198, 662]
+
+
+def test_text_no_tokenizer_can_encode_is_a_named_mismatch(llama3):
+    tokens = swap_tokens.SwapTokens(LLAMA, llama3)
+    tokens.carry({"output": ["ok", "\ud800"]}, "case")
+    assert tokens.report()["matched"] == 1
+    assert tokens.mismatches == [{"where": "case.output[1]", "reason": "is not valid Unicode"}]
+
+
+@pytest.mark.parametrize("name", [LLAMA, "Llama-3-8B", "NousResearch/Meta-Llama-3-8B", QWEN, "Qwen-2-7B"])
+def test_a_known_swap_without_its_tokenizer_refuses(made, name):
+    code, receipt, err = call([str(made.tar), "--swap", name, "--run-graders", "--probes", str(made.probes)])
+    assert code == 1 and receipt is None and "needs --tokenizer" in err
+
+
+def test_another_models_tokenizer_refuses(made, llama3, tmp_path):
+    other = json.loads(llama3.read_text())
+    other["added_tokens"].pop()
+    (tmp_path / "other.json").write_text(json.dumps(other))
+    code, receipt, err = run(made.tar, made.probes, tokenizer=tmp_path / "other.json")
+    assert code == 1 and receipt is None and "is not the tokenizer of" in err
+    code, receipt, err = run(made.tar, made.probes, qwen_tokenizer=llama3)
+    assert code == 1 and receipt is None and f"is not the tokenizer of {QWEN}" in err
+
+
+def test_tokenizer_arguments_that_name_no_known_swap_refuse(made, llama3):
+    code, receipt, err = run(made.tar, made.probes, "--swap", OTHER, "--tokenizer", f"{OTHER}={llama3}")
+    assert code == 1 and "must name a --swap" in err
+    code, receipt, err = run(made.tar, made.probes, "--tokenizer", str(llama3))
+    assert code == 1 and "needs MODEL=PATH" in err
+
+
+@pytest.mark.parametrize("name", ["Llama-3-8B", "Qwen-2-7B"])
+def test_two_spellings_of_one_model_are_one_swap(made, name):
+    code, receipt, err = run(made.tar, made.probes, "--swap", name)
+    assert code == 1 and "twice" in err
 
 
 def test_the_scripts_wrapper_is_the_module(tmp_path):

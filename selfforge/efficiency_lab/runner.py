@@ -9,7 +9,6 @@ diagnostics (nightly consolidation log, halting histogram, clustering).
 """
 from __future__ import annotations
 
-import hashlib
 import math
 import random
 import time
@@ -25,7 +24,7 @@ from .clustering import select_budgeted
 from .credit import assign_coreglass_credit
 from .fast_weights import HoldoutGuard, NightlyConsolidator
 from .student import ToyStudent
-from .traces import VerifiedTrace, synthetic_pool, tokenize
+from .traces import VerifiedTrace, synthetic_pool, token_rows, trace_vectors
 
 SCHEMA = "selfforge-efficiency-lab/1"
 
@@ -118,33 +117,17 @@ def cell_seed(cfg: LabConfig, budget: int) -> int:
     return cfg.seed * 1_000_003 + int(budget) * 131
 
 
-def _tokens(traces: Sequence[VerifiedTrace], vocab: int, seq_len: int) -> torch.Tensor:
+def _tokens(traces: Sequence[VerifiedTrace], vocab: int, seq_len: int,
+            cache: dict | None = None) -> torch.Tensor:
     if not traces:
         return torch.zeros((0, seq_len), dtype=torch.long)
-    rows = []
-    for t in traces:
-        ids = list(t.token_ids) if t.token_ids else tokenize(t.completion or t.prompt, vocab)
-        if len(ids) < 2:
-            h = int(hashlib.sha256(t.id.encode()).hexdigest(), 16)
-            ids = [h % vocab, (h + 1) % vocab]
-        while len(ids) < seq_len:
-            ids = ids + ids[: seq_len - len(ids)]
-        rows.append(ids[:seq_len])
-    return torch.tensor(rows, dtype=torch.long)
+    return torch.tensor(token_rows(traces, vocab, seq_len, cache), dtype=torch.long)
 
 
-def _vectors(pool: Sequence[VerifiedTrace], dim: int = 32) -> torch.Tensor:
+def _vectors(pool: Sequence[VerifiedTrace], dim: int = 32,
+             cache: dict | None = None) -> torch.Tensor:
     """One vector per pool trace (indexed by pool index): a provided embedding, else a hashed bag of tokens."""
-    rows = []
-    for t in pool:
-        if t.embedding is not None:
-            rows.append(list(t.embedding))
-        else:
-            v = [0.0] * dim
-            for tok in tokenize(t.completion or t.op or t.id, dim):
-                v[tok] += 1.0
-            rows.append(v)
-    return torch.tensor(rows, dtype=torch.float32)
+    return torch.tensor(trace_vectors(pool, dim, cache), dtype=torch.float32)
 
 
 def simulation_holdout(cfg: LabConfig) -> tuple[HoldoutEval, list[VerifiedTrace]]:
@@ -171,8 +154,10 @@ def simulation_holdout(cfg: LabConfig) -> tuple[HoldoutEval, list[VerifiedTrace]
 # ---------------------------------------------------------------------------
 
 def run_arm(arm: Arm, budget: int, plans: dict[int, list[int]], pool: Sequence[VerifiedTrace], cfg: LabConfig,
-            student_factory: StudentFactory, holdout_eval: HoldoutEval) -> ArmResult:
+            student_factory: StudentFactory, holdout_eval: HoldoutEval,
+            token_cache: dict | None = None) -> ArmResult:
     t0 = time.monotonic()
+    token_cache = {} if token_cache is None else token_cache
     seed = cell_seed(cfg, budget)
     torch.manual_seed(seed)                                # identical initial weights for every arm
     student = student_factory(arm, seed)
@@ -182,7 +167,8 @@ def run_arm(arm: Arm, budget: int, plans: dict[int, list[int]], pool: Sequence[V
 
     clusters: dict[str, Any] | None = None
     if arm == Arm.LOOPED_CLUSTER:
-        sel = select_budgeted(plan, _vectors(pool), budget, max(1, min(cfg.clusters, budget)), seed=seed)
+        sel = select_budgeted(plan, _vectors(pool, cache=token_cache), budget,
+                              max(1, min(cfg.clusters, budget)), seed=seed)
         indices = list(sel["selection"])
         clusters = {k: v for k, v in sel.items() if k != "selection"}
     else:
@@ -204,7 +190,7 @@ def run_arm(arm: Arm, budget: int, plans: dict[int, list[int]], pool: Sequence[V
         for s in range(0, len(order), cfg.batch_size):
             chunk = order[s:s + cfg.batch_size]
             w = torch.tensor([weights[pos[i]] for i in chunk], dtype=torch.float32)
-            batches.append((chunk, _tokens([pool[i] for i in chunk], cfg.vocab, cfg.seq_len), w))
+            batches.append((chunk, _tokens([pool[i] for i in chunk], cfg.vocab, cfg.seq_len, token_cache), w))
     # every arm takes exactly steps_total steps; a plan that batches unevenly is padded by cycling
     while len(batches) < steps_total:
         batches.append(batches[len(batches) % max(1, len(batches))])
@@ -233,7 +219,7 @@ def run_arm(arm: Arm, budget: int, plans: dict[int, list[int]], pool: Sequence[V
         was = student.training
         student.eval()
         with torch.no_grad():
-            out = float(student.nll(_tokens([pool[i] for i in chunk_ids], cfg.vocab, cfg.seq_len)))
+            out = float(student.nll(_tokens([pool[i] for i in chunk_ids], cfg.vocab, cfg.seq_len, token_cache)))
         student.train(was)
         return out
 
@@ -273,7 +259,7 @@ def run_arm(arm: Arm, budget: int, plans: dict[int, list[int]], pool: Sequence[V
     student.eval()
     holdout = dict(holdout_eval(student))
     with torch.no_grad():
-        nll_train = float(student.nll(_tokens(traces, cfg.vocab, cfg.seq_len))) if traces else 0.0
+        nll_train = float(student.nll(_tokens(traces, cfg.vocab, cfg.seq_len, token_cache))) if traces else 0.0
     return ArmResult(
         arm=arm.value, budget=budget, traces_used=sorted(guard.consumed), steps=n_loss,
         tokens=sum(pool[i].tokens for i in guard.consumed), nll_train=nll_train, holdout=holdout,
@@ -318,7 +304,10 @@ def run_ablation(cfg: LabConfig, pool: Sequence[VerifiedTrace], student_factory:
     if holdout_eval is None:
         holdout_eval, _dev = simulation_holdout(cfg)
         note = note or "simulation: toy CPU student, dev = exp(-NLL) on unseen synthetic traces"
-    results = [run_arm(arm, b, plans, pool, cfg, student_factory, holdout_eval)
+    # one content-keyed cache across every arm x budget cell: each trace is
+    # tokenized and vectorized once per ablation instead of once per use
+    token_cache: dict = {}
+    results = [run_arm(arm, b, plans, pool, cfg, student_factory, holdout_eval, token_cache)
                for b in cfg.budgets for arm in cfg.arms]
     result = LabResult(schema=SCHEMA, config=cfg.to_dict(), pool_size=len(pool), results=results, note=note)
     result.metrics = {"score_key": score_key(result), "arms": sample_efficiency(result, score_key(result))}

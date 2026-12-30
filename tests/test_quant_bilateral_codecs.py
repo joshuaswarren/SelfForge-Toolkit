@@ -22,6 +22,44 @@ def test_mxfp8_ieee_style_grid_known_codes():
         qc.mxfp8_decode(replace(block, scales=np.array([255], dtype=np.uint8)))
 
 
+@pytest.mark.parametrize("tiled", [False, True])
+def test_fp8_every_rounding_boundary_and_adjacent_float64_values(tiled):
+    lower = np.arange(126)
+    exponent = lower >> 3
+    mantissa = lower & 7
+    grid = np.r_[np.ldexp(np.where(exponent, 8 + mantissa, mantissa),
+                          np.maximum(exponent, 1) - 10), 448.]
+    midpoint = (grid[:-1] + grid[1:]) / 2
+    magnitude = np.r_[grid, np.column_stack((
+        np.nextafter(midpoint, 0), midpoint, np.nextafter(midpoint, np.inf),
+    )).ravel(), 2.0**20]
+    rounded = np.r_[np.arange(127), np.column_stack((
+        lower, lower + (lower & 1), lower + 1,
+    )).ravel(), 126]
+    shape = (32, 32)
+    target = np.resize(np.r_[magnitude, -magnitude], shape)[:, ::-1]
+    expected = np.resize(np.r_[rounded, rounded | 128], shape)[:, ::-1]
+    if tiled:
+        original = qc.Blocks(shape, np.full(shape, 126, np.uint8), np.ones((1, 1), np.float32))
+        result = qc.block_fp8_encode(target, original=original)
+    else:
+        original = qc.Blocks(shape, np.full(shape, 126, np.uint8), np.full(32, 127, np.uint8))
+        result = qc.mxfp8_encode(target, original=original)
+    np.testing.assert_array_equal(result.codes, expected)
+    np.testing.assert_array_equal(result.scales, original.scales)
+
+
+def test_mxfp8_reencode_keeps_original_on_ties_and_preserves_underflow_sign():
+    old = np.tile(np.array([0x01, 0x02, 0x00, 0x80], dtype=np.uint8), (1, 8))
+    original = qc.Blocks((32,), old, np.array([127], dtype=np.uint8))
+    target = np.tile([3 * 2.0**-10, 3 * 2.0**-10, -0., 0.], 8)
+    np.testing.assert_array_equal(qc.mxfp8_encode(target, original=original).codes, old)
+    tiny = np.tile([-np.nextafter(0., 1.), np.nextafter(0., 1.), -0., 0.], 8)
+    large_scale = replace(original, codes=np.full_like(old, 126), scales=np.array([254], dtype=np.uint8))
+    result = qc.mxfp8_encode(tiny, original=large_scale)
+    np.testing.assert_array_equal(result.codes, np.tile([[0x80, 0x00, 0x80, 0x00]], (1, 8)))
+
+
 def test_mxfp8_scale_is_shared_and_error_handles_saturation():
     rng = np.random.default_rng(12)
     x = rng.normal(size=(11, 64)) * np.repeat(np.exp2(np.arange(-11, 11)), 32).reshape(11, 64)

@@ -1,0 +1,55 @@
+name: MAPLE + Uni-LaDiR vectorized DAG & ELBO benchmark
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/maple-ladir-benchmark.yml'
+      - 'scripts/maple_ladir.py'
+      - 'scripts/bench_maple_ladir_abba.py'
+      - 'tests/test_maple_ladir.py'
+
+permissions:
+  contents: read
+
+jobs:
+  maple-ladir-abba:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install CPU torch + verification dependencies
+        run: |
+          python -m pip install --only-binary=:all: --index-url https://download.pytorch.org/whl/cpu "torch>=2.6"
+          python -m pip install --only-binary=:all: pytest
+      - name: Verify MAPLE + Uni-LaDiR parity tests
+        env:
+          OMP_NUM_THREADS: '2'
+          OPENBLAS_NUM_THREADS: '2'
+        run: |
+          python -m pytest -q tests/test_maple_ladir.py
+      - name: Compare with the exact PR base
+        shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          OMP_NUM_THREADS: '2'
+          OPENBLAS_NUM_THREADS: '2'
+        run: |
+          git show "$PR_BASE_SHA:scripts/maple_ladir.py" > "$RUNNER_TEMP/maple_ladir_before.py"
+          python scripts/bench_maple_ladir_abba.py --baseline "$RUNNER_TEMP/maple_ladir_before.py" --rounds 5 --threads 2 | tee maple-ladir-abba.json
+          {
+            printf '### MAPLE + Uni-LaDiR vectorized DAG algebra & ELBO, matched CPU ABBA\n\n'
+            printf 'Base: `%s` · Tested tree: `%s`\n' "$PR_BASE_SHA" "$(git rev-parse HEAD)"
+            printf '\n```json\n'
+            cat maple-ladir-abba.json
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: maple-ladir-abba
+          path: maple-ladir-abba.json

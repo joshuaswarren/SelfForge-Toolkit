@@ -128,3 +128,37 @@ extractors the receipt uses. The stager fills in nothing the loop did not record
 The trace files harvested before this schema carry none of the four loop fields, so they yield
 no trajectories unless the journal supplies them: `data/receipts/gen7_r6_triton_verified_traces_all.jsonl`
 gives 0 of 56 on its own.
+
+For repeated harvests, use `--trajectory-target 300` with `--trajectory-out` pointing at
+the existing JSONL. Without a target the stager **replaces** that file. Target mode
+validates the prior rows, preserves them, and adds only new IDs up to the target. A
+replayed turn with different evidence is an error. Rerun with the same inputs and a
+higher target to include deferred turns. Use a dedicated output file: the lock coordinates
+incremental stagers, not other writers.
+
+The log and `trajectories.progress` in the manifest count the rows that pass validation
+on disk, not staged wins. Exit 1 means the target was not reached; valid additions are
+retained. Profile validation checks the SHA-256 format and finite counters, not the
+contents of an external report.
+
+## Count gate (`scripts/g08_harvest_count_gate.py`)
+
+Goal G08 is 500 verified `selfforge-rd-trajectory/1` rows. The committed receipt
+(`data/receipts/g08_rsi3_harvest_receipt.json`) records the measured count — 0 of 500,
+because the committed traces carry none of the four loop fields.
+
+```bash
+python3 scripts/g08_harvest_count_gate.py                 # honesty gate, runs in CI
+python3 scripts/g08_harvest_count_gate.py --require-target  # the 500-row goal gate
+python3 scripts/g08_harvest_count_gate.py --json
+```
+
+The gate re-runs the receipt's own `reproduce` command on the committed inputs in a
+scratch directory and compares every recorded number with the fresh output: the input
+SHA-256 and loop-field counts, the manifest SHA-256, staged wins, matched ABBA receipts
+and medians, bit parity, and the trajectory count read back through the schema validator.
+It exits 1 when the receipt disagrees with the recomputation, and 2 when the reproduce
+command is not `scripts/rsi3_stage_verified_wins.py` or names a path outside the checkout.
+CI runs the honesty gate on every push; `--require-target` exits 1 while the recomputed
+count is short of the target, so the goal gate stays open until the loop's turn journal
+(or traces re-harvested with the four loop fields in-band) closes 500 turns.

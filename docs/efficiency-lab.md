@@ -132,11 +132,74 @@ works. The size of the gap comes from the toy's settings. It says nothing about
 OptBench. The causal arm also reads more verdicts per trace (1.9 here against 1),
 which each report lists as `verdicts_used`.
 
+## Gen-8.2: three matched SFT arms (Joshua #16167)
+
+```sh
+python scripts/gen82_ablation.py --dry-run --output toy.json
+python scripts/gen82_ablation.py --dry-run --pool scored.jsonl --output slices.json
+python scripts/gen82_ablation.py --model Qwen/Qwen3-4B --pool scored.jsonl --output report.json
+```
+
+Without a pool, the dry run exercises the full comparison on synthetic tasks
+with random verifier ranks. These are not benchmark results. With a pool it
+returns only a validated manifest of trace IDs and counts. Use the same public
+`--trace-out` or RSI-3 logs as above, adding a finite `forward_verifier_score`
+(higher is better) to each row or the last attempt of each RSI-3 episode.
+Supply scores from a frozen verifier without using the holdouts. The CUDA run
+executes generated code via the existing graders; use an isolated machine.
+
+`--seed` fixes one nested order stratified by final outcome and single vs
+multiple attempts. The 100, 500 and 2,000 budgets count **all** verified
+traces, including failures. Each arm uses the same order, initializations
+(`--seeds 3`), and mean-one action weights for one pass of supervised training:
+
+- `outcome_only_sft` imitates every attempt in solved trajectories.
+- `causal_localization` imitates only individually verified passing steps.
+- `forward_verifier_ranked` weights the first arm by ascending verifier rank
+  among solved traces **inside the slice**, averaging ties. No extra candidates
+  are screened. Slices with indistinguishable training signals are refused.
+
+`solve_rate` is the fraction of held-out tasks solved by a majority of seeds.
+The report gives per-seed rates and all three pairwise exact two-sided McNemar
+tests per budget, with Bonferroni alpha across all comparisons (0.05/9 by default).
+
+## Gen-8.2: what to learn from a verified repair (Joshua #16167)
+
+```sh
+python scripts/gen82_recovery_ablation.py --dry-run --output toy.json
+python scripts/gen82_recovery_ablation.py --model Qwen/Qwen3-4B --output recovery.json
+```
+
+The dry run uses a binary-choice toy, not OptBench. The CUDA run samples
+from the **frozen starting checkpoint**, not an offline teacher log. Run it
+on an isolated machine: the graders execute generated code. `--seed` fixes
+the sampling seed and shuffles the public OptBench-v5 tasks once per pass.
+One trace is one clean draw plus, on failure, one retry with redacted
+verifier feedback. Failures and repeated draws count. Each arm gets the
+same first 100, 500, and 2,000 traces, without looking ahead or refilling.
+Use `--budgets 100` for a smaller run.
+
+| Arm | Supervised target | Context |
+| --- | --- | --- |
+| `causal_localization` | Only individually passing attempts | As sampled, including feedback for repairs |
+| `hint_stripped_distillation` | Same passing attempts | Original prompt only, no failed turn or hint; known hint echoes abort the run |
+| `on_policy_self_rejection` | Only passing **first** draws | Original prompt only |
+
+Each budget needs both first-try successes and successful repairs. The
+runner preserves masked attempt slots, normalizes weights to mean one,
+and reports verified attempts and accepted targets separately. It fits
+a fresh adapter per arm, budget and training seed (default three).
+Grading is greedy and unassisted. Solve rates use one majority vote per
+task; paired exact McNemar tests run separately on OptBench-v5h and
+OptBench-Apple held out, with Bonferroni correction across all pairs,
+budgets and benchmarks. No held-out score selects training examples.
+
 ## Tests
 
 ```sh
 pytest tests/test_efficiency_lab.py tests/test_sample_efficiency_ablation.py \
-    tests/test_ablation_lora_policy.py -q
+    tests/test_ablation_lora_policy.py tests/test_gen82_ablation.py \
+    tests/test_gen82_recovery_ablation.py -q
 ruff check scripts tests selfforge
 ```
 

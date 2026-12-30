@@ -55,8 +55,6 @@ def _ref_minhash_sig(shingles: frozenset) -> list:
 
 
 def test_minhash_sig_matches_reference_implementation():
-    """The incremental-step signature must be value-identical to the original
-    (h1 + i*h2) % p multiply-per-perm version."""
     docs = [
         " ".join(f"w{i}_{j}" for j in range(k)) for i, k in enumerate([3, 20, 120, 400])
     ]
@@ -64,6 +62,19 @@ def test_minhash_sig_matches_reference_implementation():
         shingles = pc.word_ngrams(doc, 5)
         assert pc.minhash_sig(shingles) == _ref_minhash_sig(shingles)
     assert pc.minhash_sig(frozenset()) == []
+
+
+def test_minhash_reduces_exact_multiples_and_max_hashes(monkeypatch):
+    p = pc._MH_PRIME
+    hashes = {
+        ("exact multiples",): (p, 3 * p),
+        ("wrap at permutation one",): (p - 1, 1),
+        ("max hash",): ((1 << 64) - 1, (1 << 64) - 1),
+        ("largest residues",): (p - 1, p - 1),
+    }
+    monkeypatch.setattr(pc, "_shingle_hash", hashes.__getitem__)
+    for shingles in [*(frozenset([key]) for key in hashes), frozenset(hashes)]:
+        assert pc.minhash_sig(shingles) == _ref_minhash_sig(shingles)
 
 
 def test_minhash_sigs_parallel_matches_serial():

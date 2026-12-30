@@ -141,7 +141,7 @@ def _coverage(expected: Sequence[str], items: Sequence[tuple[str, bool]]) -> dic
             "duplicates": dupes}
 
 
-def load_leg(leg: str, path: str | Path) -> dict[str, Any]:
+def load_leg(leg: str, path: str | Path, *, paired_rows: bool = False) -> dict[str, Any]:
     """Normalize one leg receipt into ``{items, aggregate, meta, coverage}``.
 
     ``items`` are (id, pass) pairs when the receipt carries per-item outcomes;
@@ -150,6 +150,14 @@ def load_leg(leg: str, path: str | Path) -> dict[str, Any]:
     if leg not in LEGS:
         raise ValueError(f"unknown leg {leg!r}; known: {', '.join(LEGS)}")
     data = _load_any(path)
+    if paired_rows:
+        if not isinstance(data, list) or len(data) != LEG_SIZES[leg]:
+            raise ValueError(f"{path}: need {LEG_SIZES[leg]} paired outcomes for {leg}")
+        for row in data:
+            if (not isinstance(row, dict) or set(row) != {"task_id", "solved"}
+                    or not isinstance(row["task_id"], str) or not row["task_id"].strip()
+                    or not isinstance(row["solved"], bool)):
+                raise ValueError(f"{path}: expected task_id and boolean solved only")
     if leg == LEG_V5H:
         import optbench_v5h as v5h
         expected = [t.task_id for t in v5h.load_tasks_v5h()]
@@ -159,18 +167,21 @@ def load_leg(leg: str, path: str | Path) -> dict[str, Any]:
         return {"items": items, "aggregate": None, "expected": expected,
                 "coverage": _coverage(expected, items), "meta": {}}
     if leg == LEG_CANARY:
+        expected = [f"canary-{i:02d}" for i in range(1, LEG_SIZES[leg] + 1)]
         if isinstance(data, Mapping) and "canary_pass" in data:
             n, passed = int(data.get("canary_n") or 0), int(data.get("canary_pass") or 0)
             if n != LEG_SIZES[LEG_CANARY]:
                 raise ValueError(f"{path}: canary_n={n} != {LEG_SIZES[LEG_CANARY]}")
-            return {"items": [], "aggregate": (passed, n), "expected": [f"canary-{i:02d}" for i in range(1, n + 1)],
+            return {"items": [], "aggregate": (passed, n), "expected": expected,
                     "coverage": {"ok": True, "answered": n, "expected": n, "missing": [], "unknown": [], "duplicates": 0},
                     "meta": {"canary_suite": data.get("canary_suite")}}
         items = _row_items(data, ("id", "canary_id", "task_id"), ("pass", "passed", "solved", "score"))
         if len(items) != LEG_SIZES[LEG_CANARY]:
             raise ValueError(f"{path}: expected {LEG_SIZES[LEG_CANARY]} canary rows, got {len(items)}")
-        return {"items": items, "aggregate": None, "expected": [rid for rid, _ in items],
-                "coverage": _coverage([rid for rid, _ in items], items), "meta": {}}
+        if not paired_rows:
+            expected = [rid for rid, _ in items]
+        return {"items": items, "aggregate": None, "expected": expected,
+                "coverage": _coverage(expected, items), "meta": {}}
     if leg == LEG_GENERAL:
         try:
             import bench_gen7_dense_vs_moe as h2h

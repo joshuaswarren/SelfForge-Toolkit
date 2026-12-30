@@ -472,6 +472,61 @@ def test_the_stager_is_unchanged_without_the_flag_and_repeatable_with_it(tmp_pat
     assert out.read_bytes() == b""  # a stale trajectory does not outlive its row
 
 
+def test_incremental_harvest_stops_at_target_and_replays_safely(tmp_path):
+    out = tmp_path / "trajectories.jsonl"
+    prior = [turn(trajectory_id=f"rsi1:old:{i}") for i in range(225)]
+    rd.write(out, prior)
+    batch = [harvested(trace_id=f"new-{i:03d}") for i in range(76)]
+    manifest, rows = stage(tmp_path, batch, trajectory_target=300)
+    assert rows[:225] == prior
+    assert len(rows) == 300 and rows[-1]["trajectory_id"] == "rsi3:new-074"
+    assert manifest["trajectories"]["progress"] == {
+        "previous": 225, "added": 75, "replayed": 0, "deferred": 1, "verified": 300, "target": 300,
+    }
+    before = out.read_bytes()
+    manifest, replay = stage(tmp_path, batch, trajectory_target=300)
+    assert replay == rows and out.read_bytes() == before
+    assert manifest["trajectories"]["emitted"] == 0
+    assert manifest["trajectories"]["progress"]["replayed"] == 75
+    _, resumed = stage(tmp_path, batch, trajectory_target=500)
+    assert len(resumed) == 301 and resumed[:-1] == rows
+    assert resumed[-1]["trajectory_id"] == "rsi3:new-075"
+
+
+def test_incremental_harvest_refuses_bad_baseline_or_changed_evidence(tmp_path):
+    out = tmp_path / "trajectories.jsonl"
+    out.write_text(json.dumps(dict(turn(), coreglass_profile={})) + "\n")
+    before = out.read_bytes()
+    with pytest.raises(rd.TrajectoryError, match="coreglass_profile"):
+        stage(tmp_path, [harvested()], trajectory_target=2)
+    assert out.read_bytes() == before
+
+    original = harvested()
+    changed = harvested(hypothesis="Different hypothesis")
+    stage(tmp_path, [original])
+    before = out.read_bytes()
+    for batch in ([changed], [original, changed]):
+        with pytest.raises(ValueError, match="conflicting trajectory_id"):
+            stage(tmp_path, batch, trajectory_target=2)
+        assert out.read_bytes() == before
+
+
+def test_incremental_cli_counts_only_profiled_turns_and_signals_shortfall(tmp_path, capsys):
+    traces = tmp_path / "traces.jsonl"
+    out = tmp_path / "trajectories.jsonl"
+    args = ["--traces", str(traces), "--out", str(tmp_path / "staged"),
+            "--trajectory-out", str(out), "--trajectory-target", "2"]
+    journal_file(traces, [harvested(trace_id="a"), harvested(trace_id="b", coreglass_profile=MISSING),
+                          harvested(trace_id="c", coreglass_profile=dict(PROFILE, counters={}))])
+    assert stager.main(args) == 1
+    assert "verified 1/2 trajectories with schema-valid Coreglass profiles" in capsys.readouterr().out
+    assert [row["trajectory_id"] for row in rd.load(out)] == ["rsi3:a"]
+    context = journal_file(tmp_path / "context.jsonl", [{"trace_id": "b", "coreglass_profile": PROFILE}])
+    assert stager.main([*args, "--loop-context", str(context)]) == 0
+    assert "verified 2/2" in capsys.readouterr().out
+    assert [row["trajectory_id"] for row in rd.load(out)] == ["rsi3:a", "rsi3:b"]
+
+
 # ---- RSI-3: the loop-context journal ------------------------------------------------
 
 

@@ -12,10 +12,12 @@
   `scripts/tool_call_bench.py` runs a cohort against an
   OpenAI-compatible endpoint and emits a receipt JSON + A/B matrix.
 - Layout: `tool_eval_bench/` is upstream `src/tool_eval_bench`
-  byte-identical at the pinned commit (the package root, not a repo
+  byte-identical at the pinned commit except for the local edits below
+  (the package root, not a repo
   mirror — upstream tests/, docs/, web app, and packaging live in the
   source repo).
-- Local edits: none.
+- Local edits: `compare_reports/_html.py` leaves out its CDN styles and
+  fonts when `SELFFORGE_AIRGAPPED=1` (see `docs/airgap-audit.md`).
 - Runtime deps (not vendored): `httpx>=0.28` (or the `httpx2` drop-in
   that transformers>=5.27 installs), `pyyaml>=6`, `rich>=14`.
   `scripts/tool_call_bench.py` imports the package lazily so unit

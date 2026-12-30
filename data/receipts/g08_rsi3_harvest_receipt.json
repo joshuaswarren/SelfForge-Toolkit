@@ -1,0 +1,117 @@
+{
+  "schema": "selfforge-g08-harvest-receipt/1",
+  "goal": "G08",
+  "timestamp_utc": "2026-12-29T08:01:52Z",
+  "commit": "6950c5f001bf3ab82a12aa47e61ec6a8ecb7f336",
+  "tool": "scripts/rsi3_stage_verified_wins.py",
+  "reproduce": "python3 scripts/rsi3_stage_verified_wins.py --traces data/receipts/gen7_r6_triton_verified_traces_all.jsonl --out staged --trajectory-out staged/trajectories.jsonl --trajectory-target 500",
+  "input_traces": {
+    "path": "data/receipts/gen7_r6_triton_verified_traces_all.jsonl",
+    "sha256": "a4d2a715e4126eda8a569e1ff95024132d6cc19b58bce169901ec374180a4999",
+    "rows": 56,
+    "rows_carrying_hypothesis": 0,
+    "rows_carrying_commit_sha": 0,
+    "rows_carrying_coreglass_profile": 0,
+    "rows_carrying_hardware_id": 0
+  },
+  "wins": {
+    "staged": 54,
+    "skipped_ties": 2,
+    "runs_executed": 0,
+    "patches_written": 108
+  },
+  "matched_abba": {
+    "receipt_schema": "selfforge-rsi3-abba-receipt/1",
+    "receipts": 54,
+    "abba_rounds": [
+      1
+    ],
+    "speedup_median": 5.3822,
+    "speedup_min": 1.4141,
+    "speedup_max": 40.666,
+    "speedup_vs_compiled_median": 2.7597,
+    "source": "harvested_trace (no reruns)",
+    "by_family": {
+      "flash_decode_gqa_fp8_kv": {
+        "n": 4,
+        "median": 6.063
+      },
+      "flash_gqa_nope_softcap": {
+        "n": 2,
+        "median": 10.1919
+      },
+      "flash_swa_gqa_softcap_d128": {
+        "n": 6,
+        "median": 24.8729
+      },
+      "fp8_e4m3_block128_dequant_gemv": {
+        "n": 2,
+        "median": 2.1673
+      },
+      "fused_qk_rmsnorm_partial_rope": {
+        "n": 3,
+        "median": 2.0615
+      },
+      "fused_qk_rmsnorm_rope_interleaved": {
+        "n": 1,
+        "median": 2.1452
+      },
+      "fused_qk_rmsnorm_rope_mt": {
+        "n": 2,
+        "median": 2.7602
+      },
+      "fused_rmsnorm_rope_kv_fp8_quant": {
+        "n": 1,
+        "median": 3.1555
+      },
+      "gdn_causal_conv1d_silu": {
+        "n": 4,
+        "median": 6.9274
+      },
+      "gdn_decode_step_fused": {
+        "n": 5,
+        "median": 2.898
+      },
+      "gdn_gated_delta_recurrence": {
+        "n": 7,
+        "median": 9.174
+      },
+      "int4_g128_dequant_gemv_asym": {
+        "n": 2,
+        "median": 2.6456
+      },
+      "moe_topk_group_limited_router": {
+        "n": 4,
+        "median": 8.323
+      },
+      "moe_topk_sigmoid_bias_router": {
+        "n": 6,
+        "median": 5.0889
+      },
+      "moe_topk_temp_zloss_router": {
+        "n": 5,
+        "median": 5.3542
+      }
+    }
+  },
+  "bit_parity": {
+    "ok": 54,
+    "of": 54
+  },
+  "trajectories": {
+    "schema": "selfforge-rd-trajectory/1",
+    "target": 500,
+    "verified": 0,
+    "previous": 0,
+    "added": 0,
+    "deferred": 0,
+    "skipped": 56,
+    "skipped_reasons": {
+      "missing_hypothesis+commit_sha+coreglass_profile+hardware_id": 56
+    },
+    "exit_code": 1,
+    "shortfall": 500
+  },
+  "manifest_sha256": "ada2d782afb56fcec7345996dff07295a26225e2a9d5405643eb33d04913736f",
+  "blocked_on": "No loop-context journal and no Coreglass report for the 56 harvested traces exists in the repository or its branch history, so 0 of 56 turns close the six-stage loop. The 500-turn target cannot be reached from committed inputs; it needs the RSI-3 loop's own turn journal (--loop-context) or traces re-harvested with hypothesis/commit_sha/coreglass_profile/hardware_id recorded in-band."
+}

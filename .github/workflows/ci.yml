@@ -60,6 +60,57 @@ jobs:
           tar -xzf /tmp/lxe-upstream.tar.gz -C /tmp/lxe-upstream --strip-components=1
           python3 scripts/build_lxe_pairs.py --src /tmp/lxe-upstream --check
 
+  # The Lean 4 kernel-proof benchmark Coreglass runs, from a pinned Coreglass
+  # commit and with the same pinned Lean archive as its lean-proof-bench.yml.
+  # When bumping the ref, update REQUIRED and COREGLASS_REF in
+  # scripts/lean_kernel_proof_gate.py, then regenerate and commit
+  # data/receipts/lean_kernel_proofs_receipt.json with --write.
+  lean4-kernel-proofs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: joshuaswarren/coreglass
+          ref: 999d932ceb96cd61b7bad2afd5888afb57a6728f
+          path: coreglass
+          persist-credentials: false
+      - name: install pinned Lean 4
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/lean4"
+          mkdir -p "$work"
+          if ! command -v zstd >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y zstd
+          fi
+          archive="$work/lean.tar.zst"
+          curl -fL --retry 2 -o "$archive" \
+            https://github.com/leanprover/lean4/releases/download/v4.5.0/lean-4.5.0-linux.tar.zst
+          echo "54d43593431452809096b24d3588b222feb20c1f77367fb69a7ed3a34569affb  $archive" | sha256sum -c -
+          tar --zstd -xf "$archive" -C "$work"
+          echo "$work/lean-4.5.0-linux/bin" >> "$GITHUB_PATH"
+      - name: run the Coreglass Lean 4 kernel-proof benchmark
+        run: python3 coreglass/tools/lean_proof_bench.py --out coreglass/out/lean-proof-evidence.json
+      - name: report pass/fail per kernel spec
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          python3 scripts/lean_kernel_proof_gate.py coreglass/out/lean-proof-evidence.json | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # The committed receipt must recompute from this run: a missing receipt,
+      # one pinned to an older ref or stale suite bytes, or one recording a
+      # failed/missing required theorem fails the job here — same pattern as
+      # the kernel spec proof verification step below.
+      - name: committed Lean 4 receipt must be current and regression-free
+        run: |
+          python3 scripts/lean_kernel_proof_gate.py --write coreglass/out/lean-proof-evidence.json --out /tmp/lean-kernel-proofs-receipt.json
+          python3 scripts/lean_kernel_proof_gate.py --check /tmp/lean-kernel-proofs-receipt.json
+          python3 scripts/lean_kernel_proof_gate.py --check data/receipts/lean_kernel_proofs_receipt.json --suite coreglass/proofs/lean
+
   python:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -99,7 +150,8 @@ jobs:
             python3 -m venv .venv
             # Exercise real tiny Qwen4 and Muse adapters without CUDA wheels or pretrained weights.
             .venv/bin/pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.6" torchvision
-            .venv/bin/pip install numpy pytest pyarrow pyyaml ruff==0.14.10 "transformers>=5.27.1" "peft>=0.22" gguf
+            # SciPy exercises the optional size-lora empirical calibration path.
+            .venv/bin/pip install numpy scipy pytest pyarrow pyyaml ruff==0.14.10 "transformers>=5.27.1" "peft>=0.22" gguf "z3-solver==5.5.0.0"
             # Left unpinned on purpose: tests/test_det_reduce.py runs the
             # kernel through TRITON_INTERPRET=1 on CPU, and tracking the
             # latest Triton is what catches compiler-semantics breaks like
@@ -112,6 +164,38 @@ jobs:
       - name: keep build dirs out of squeal's change list
         run: |
           { echo ".venv/"; echo "squeal-parts/"; echo "*.pyc"; echo ".pytest_cache/"; } >> .git/info/exclude
+
+      # Always runs, whatever pytest files Squeal selects. Blocks and counts
+      # every outbound attempt; one is enough to fail the job. Covers the
+      # Gen-5 fixture smoke, a dataset build with --offline, and real CPU
+      # inference on a tiny Qwen. The receipt lists the calls: none, or the
+      # job is red.
+      - name: airgap_audit_selfforge
+        id: airgap_audit_selfforge
+        run: |
+          if ! command -v strace >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends strace
+          fi
+          receipt="$RUNNER_TEMP/airgap-audit-selfforge.json"
+          status=0
+          python tools/ci_airgap_smoke.py --receipt "$receipt" bash -euc '
+            bash tests/test_gen5_train.sh
+            python scripts/fineenvs.py --offline --root tests/fixtures/fineenvs --out "$RUNNER_TEMP/fineenvs"
+            python -m pytest -q \
+              tests/test_sf_self_rewrite.py::test_hf_reads_and_samples_real_tiny_qwen_without_downloading
+          ' || status=$?
+          cat "$receipt"
+          exit "$status"
+      - name: upload the air-gap receipt
+        if: ${{ !cancelled() && steps.airgap_audit_selfforge.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: airgap-audit-selfforge
+          path: ${{ runner.temp }}/airgap-audit-selfforge.json
+          if-no-files-found: error
+      - name: air-gap counter tests
+        run: python -m pytest -q tests/test_ci_airgap_smoke.py tests/test_airgap_audit.py
 
       - name: impact-scoped pytest via squeal (pull_request)
         if: github.event_name == 'pull_request'
@@ -157,9 +241,23 @@ jobs:
         if: github.event_name != 'pull_request' || steps.squeal_gate.outputs.fallback == 'true'
         run: python -m pytest -q
 
-      # Host-runnable shell gates (stub rift, no GPU): squeal's python
-      # selection never sees .sh changes, so these always run.
-      - name: shell gates
+      # The proof gate always runs, including when squeal selected only a
+      # subset of pytest: the verification split is the release-facing SMT
+      # contract and the committed receipt must recompute from the checkout.
+      - name: kernel spec proof verification
         run: |
-          bash tests/test_cloudrift_gen5.sh
-          bash tests/test_gen5_train.sh
+          python scripts/kernel_spec_prover.py verify --split verification --out /tmp/kernel-spec-proof-receipt.json
+          python scripts/kernel_spec_prover.py check --receipt /tmp/kernel-spec-proof-receipt.json
+          python scripts/kernel_spec_prover.py check --receipt data/receipts/kernel_spec_proofs_receipt.json
+
+      # G08 count gate: the committed harvest receipt must recompute from the
+      # checkout and report the rd-trajectory/1 count the inputs actually close.
+      # It fails when the receipt was edited after the fact or its inputs moved;
+      # the 500-row target is reported here, and --require-target is the goal
+      # gate that is still short (0/500, recorded in the receipt).
+      - name: G08 harvest receipt must reproduce and count honestly
+        run: python scripts/g08_harvest_count_gate.py --receipt data/receipts/g08_rsi3_harvest_receipt.json
+
+      # Squeal's python selection never sees .sh changes.
+      - name: CloudRift launcher checks (stub rift, no GPU)
+        run: bash tests/test_cloudrift_gen5.sh

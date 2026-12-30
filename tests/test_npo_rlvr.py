@@ -238,9 +238,57 @@ def test_apply_anchor_swaps_and_restores_even_on_exception() -> None:
     assert torch.equal(anchor2.anchor["lora_A"], anchor.anchor["lora_A"])
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_apply_anchor_preserves_policy_storage_and_does_not_alias_state(dtype):
+    model = _DualBlockLoRAModel().to(dtype)
+    anchor = npo.LoRANesterovAnchor(model, state_dtype=torch.float32)
+    stored = anchor.anchor["lora_A"].clone()
+    policy = model.lora_A.detach()
+    with anchor.apply_anchor(model):
+        assert torch.equal(model.lora_A, stored.to(dtype))
+        assert model.lora_A.data_ptr() != policy.data_ptr()
+        model.lora_A.fill_(42)
+
+    assert model.lora_A.data_ptr() == policy.data_ptr()
+    assert torch.equal(anchor.anchor["lora_A"], stored)
+
+
 # ---------------------------------------------------------------------------
 # 4. Exact FP64/FP32 variance, covariance & tail-bucket conservation math
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_sampler_distribution_ignores_masked_values_and_keeps_empty_head(dtype: torch.dtype) -> None:
+    logp = torch.tensor([[0.25, 0.5], [-math.log(2), 1.0]], dtype=dtype)
+    valid = torch.tensor([[False, False], [True, False]])
+    top, tail, has_tail = npo.build_sampler_distribution(
+        logp, top_valid_mask=valid, compute_dtype=dtype
+    )
+    torch.testing.assert_close(top, torch.tensor([[0.0, 0.0], [0.5, 0.0]], dtype=dtype))
+    torch.testing.assert_close(tail, torch.tensor([1.0, 0.5], dtype=dtype))
+    assert has_tail.tolist() == [True, True]
+    inferred = npo.build_sampler_distribution(
+        logp.masked_fill(~valid, -math.inf), compute_dtype=dtype
+    )
+    for actual, expected in zip(inferred, (top, tail, has_tail)):
+        assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize(
+    ("logp", "valid", "message"),
+    [
+        (-math.inf, True, "non-finite values on valid"),
+        (math.nan, False, "contains NaN or"),
+        (math.inf, False, "contains NaN or"),
+        (0.001, True, "positive log-probability"),
+    ],
+)
+def test_sampler_distribution_keeps_validation(logp: float, valid: bool, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        npo.build_sampler_distribution(
+            torch.tensor([[logp]]), top_valid_mask=torch.tensor([[valid]])
+        )
 
 
 def test_tail_bucket_probability_conservation_and_exact_tail_log_ratio() -> None:

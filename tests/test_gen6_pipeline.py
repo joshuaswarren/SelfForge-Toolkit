@@ -4,7 +4,10 @@ Preflight checks are tested as pure functions (injected mounts / env /
 nvidia-smi stubs); the chain runner is exercised end-to-end with stub
 commands (true/false), stub receipt JSON, and fixture merged dirs.
 """
+from datetime import date
+from decimal import Decimal
 import json
+import shlex
 import sys
 from pathlib import Path
 
@@ -12,6 +15,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
 import gen6_pipeline as gp
+import promote_flagship as pf  # the G43 promo gate its promote step runs
 
 MOUNTS = """\
 proc /proc proc rw 0 0
@@ -403,3 +407,33 @@ def test_plan_promotes_winning_gguf_and_mlx_to_flagship_repo(tmp_path):
     assert "joshuaswarren/SelfForge-35B" in promo["cmd"]
     assert "--local-file" in promo["cmd"]
     assert "--local-mlx-dir" in promo["cmd"]
+
+
+def test_plan_passes_the_paid_fallback_to_the_promo_gate(tmp_path):
+    """G43: promote_flagship.py refuses a release after the Fireworks promo
+    without a $0 paid fallback, so the pipeline must be able to declare one."""
+    promoting = dict(upload=True, gguf=True, mlx=True, promote_flagship=True)
+    promo = next(s for s in gp.build_plan(_args(tmp_path, **promoting))
+                 if s["name"] == "promote_flagship")
+    assert "--paid-fallback-usd" not in promo["cmd"]
+    a = _args(tmp_path, **promoting, paid_fallback_usd=Decimal("0"))
+    promo = next(s for s in gp.build_plan(a) if s["name"] == "promote_flagship")
+    assert "--paid-fallback-usd 0" in promo["cmd"]
+
+
+@pytest.mark.parametrize("cost, expected", [("0.0", 0), ("0." + "0" * 323 + "1", 2)])
+def test_plan_forwards_the_paid_fallback_exactly_as_parsed(tmp_path, capsys, cost, expected):
+    """Run the planned promotion offline to check both CLI parsers and the gate."""
+    d = _full_stub_args(tmp_path, upload=True, gguf=True, dryrun=True, paid_fallback_usd=cost)
+    assert gp.main(_argv(d)) == 0
+    plan = capsys.readouterr().out.splitlines()
+    promo = next(line for line in plan if "promote_flagship.py" in line)
+    args = shlex.split(promo.split("promote_flagship.py ", 1)[1])
+    assert args[args.index("--paid-fallback-usd") + 1] == cost
+    assert pf.main(["--dryrun", *args], today=date(2027, 1, 8)) == expected
+
+
+def test_main_plans_flagship_promotion_by_default(tmp_path, capsys):
+    d = _full_stub_args(tmp_path, upload=True, gguf=True, dryrun=True)
+    assert gp.main(_argv(d)) == 0
+    assert "promote_flagship.py" in capsys.readouterr().out

@@ -168,7 +168,6 @@ _iter_tensor_bytes_new = g._iter_tensor_bytes
 
 
 def _run(path, old: bool):
-    g._NPZ_HANDLES.clear()
     g._scan_npz = _old_scan_npz if old else _scan_npz_new
     g._iter_tensor_bytes = _old_iter_tensor_bytes if old else _iter_tensor_bytes_new
     try:

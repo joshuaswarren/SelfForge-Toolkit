@@ -50,8 +50,8 @@ def test_eval_does_not_score_a_malformed_reply(monkeypatch, tmp_path, capsys):
 
     monkeypatch.setattr(ev.v5, "verify_apple_pair", unexpected_verify)
     out = tmp_path / "rows.jsonl"
-    with pytest.raises(SystemExit) as exc:
-        ev.main(["--endpoint", "http://unused.invalid/v1", "--model", "m", "--out", str(out)])
-    assert exc.value.code == 2
-    assert "chat reply must contain a choice object" in capsys.readouterr().err
+    rc = ev.main(["--endpoint", "http://unused.invalid/v1", "--model", "m", "--out", str(out)])
+    assert rc == 1
+    assert "chat reply must contain a choice object" in capsys.readouterr().out
+    assert not out.exists()
     assert not out.with_suffix(".summary.json").exists()

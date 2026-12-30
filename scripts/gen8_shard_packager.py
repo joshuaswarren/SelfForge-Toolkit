@@ -3,7 +3,7 @@
 
 Harvests verified RSI-3 kernel-trace rows (Apple Silicon Vulkan/Metal wins
 and NVIDIA CUDA wins, e.g. the RTX 5060 Ti harvest) and packages them into
-training shards. Every emitted row survives all three gates — nothing is
+training shards. Every emitted row survives all five gates — nothing is
 invented or backfilled:
 
   1. **OptBench-v5 schema** — a row claiming OptBench-v5 provenance
@@ -27,6 +27,8 @@ invented or backfilled:
      decides what is a win: only speedups measured against a compiled
      engine baseline count; eager-PyTorch wrappers and parity failures are
      rejected, unevidenced rows are ungradeable and dropped.
+  5. **Holdout hygiene** — reject OptBench-v5h and Apple held-out task
+     ids, text and reference code, including scored negatives.
 
 SFT shard rows keep the established ``messages`` chat shape; GRPO rows
 carry ``group_id`` + ``reward`` so ``gated_erl.group_relative_advantages``
@@ -59,6 +61,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import artrl_reward_rules as artrl  # noqa: E402
 import eval_integrity_gate as _integrity  # noqa: E402
+import gen8_dataset_hygiene as hygiene  # noqa: E402
 import optbench_v5 as v5  # noqa: E402
 import optbench_v5_hf as hf_export  # noqa: E402
 import rsi3_promote_wins as _promote  # noqa: E402
@@ -154,7 +157,7 @@ def classify_row(
     registry: dict | None = None,
     min_speedup: float = _grader.MIN_SPEEDUP,
 ) -> dict[str, Any]:
-    """Run all four gates over one trace row.
+    """Run the training gates over one trace row.
 
     Returns ``{"status": "masked"/"reject", "reason": ...}`` or
     ``{"status": "scored", "row": row, "grade": ..., "score": ...,
@@ -183,6 +186,9 @@ def classify_row(
         prov = optbench_v5_provenance(row)
     except ValueError as exc:
         return {"status": "reject", "reason": f"optbench_v5_schema: {exc}"}
+    hits = hygiene.contamination_hits(row, hygiene.heldout_benches())
+    if hits:
+        return {"status": "reject", "reason": "holdout contamination: " + ", ".join(h["bench"] for h in hits)}
     grade = _grader.grade_proposal(row, registry=registry,
                                    min_speedup=min_speedup)
     g = grade["grade"]

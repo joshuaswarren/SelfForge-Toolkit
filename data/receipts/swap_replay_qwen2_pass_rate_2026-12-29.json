@@ -1,0 +1,146 @@
+{
+  "schema": "selfforge/swap-replay-run/v1",
+  "goal": "G07: Qwen-2-7B swap replay and frozen workflow pass rate",
+  "timestamp_utc": "2026-12-29T19:56:00Z",
+  "runner_revision": "ee45d52315bb39fcc882c8f061d6c2f69f0e4fc9",
+  "pack": {
+    "built_from": "data/swap-replay",
+    "tar_sha256": "0873cdada62954b8a4808345a7762d95b0346d165a57865525481d80b4a1be94",
+    "manifest_sha256": "d17ab8b666fc433897b003ab02fccc9a630f8f182d71269b7c05f49684e2e570"
+  },
+  "command": "python3 -m selfforge.swap_replay g07.tar --swap Qwen/Qwen2-7B --tokenizer Qwen/Qwen2-7B=qwen2.json --probes data/swap-replay/recall-probes.jsonl --run-graders",
+  "exit_code": 0,
+  "frozen_replay_command": "python3 scripts/replay_upgrade_pack.py g07.tar --out rate.json",
+  "scope": "Replay parity counts reproduced verdicts, including deliberate failures. The pass rate scores the frozen reference verdicts, not new Qwen generations.",
+  "receipt": {
+    "created_at": "2026-12-29T19:56:00Z",
+    "evals": {
+      "baselines": 1,
+      "cases": 158,
+      "detail": {
+        "preexec-reference": {
+          "cases": 158,
+          "matched": 158,
+          "suite": "preexec"
+        }
+      },
+      "matched": 158,
+      "parity": 1.0
+    },
+    "failures": {
+      "datasets": 1,
+      "detail": {
+        "curated": {
+          "passed": 3,
+          "records": 3
+        }
+      },
+      "parity": 1.0,
+      "passed": 3,
+      "provenance_outside_the_pack": 0,
+      "records": 3
+    },
+    "memory": {
+      "detail": {
+        "remnic": {
+          "passed": 4,
+          "probes": 4,
+          "records": 3,
+          "records_verified": 3
+        }
+      },
+      "not_replayed": {
+        "opaque_snapshots": []
+      },
+      "parity": 1.0,
+      "passed": 4,
+      "probes": 4,
+      "snapshots": 1
+    },
+    "pack": {
+      "manifest_sha256": "d17ab8b666fc433897b003ab02fccc9a630f8f182d71269b7c05f49684e2e570",
+      "path": "g07.tar",
+      "source_model": {
+        "id": "joshuaswarren/SelfForge-Toolkit",
+        "revision": "11fe29c7344f5305021a52a57edd3929211d9839"
+      },
+      "target_model": null
+    },
+    "parity": 1.0,
+    "pass": true,
+    "schema": "selfforge/swap-replay/v1",
+    "swap_scope": "pipeline replay parity: frozen evidence re-derives under either base-model identity; not a claim about how either model behaves",
+    "swaps": [
+      {
+        "evals_parity": 1.0,
+        "failures_parity": 1.0,
+        "memory_parity": 1.0,
+        "model": "Qwen/Qwen2-7B",
+        "parity": 1.0,
+        "pass": true,
+        "tokenization": {
+          "evals": {
+            "baselines": 1,
+            "cases": 158,
+            "detail": {
+              "preexec-reference": {
+                "cases": 158,
+                "matched": 158,
+                "suite": "preexec"
+              }
+            },
+            "matched": 158,
+            "parity": 1.0
+          },
+          "matched": 1697,
+          "parity": 1.0,
+          "texts": 1697,
+          "tokenizer_sha256": "f7c9b2dba4a296b1aa76c16a34b8225c0c118978400d4bb66bff0902d702f5b8",
+          "tokens": 5979
+        }
+      }
+    ]
+  },
+  "frozen_replay": {
+    "aggregate": {
+      "cases": 158,
+      "evals": 1,
+      "failed": 3,
+      "pass_rate": 0.9810126582278481,
+      "passed": 155,
+      "suites": 1
+    },
+    "created_at": "2026-12-25T09:00:00Z",
+    "evals": [
+      {
+        "cases": 158,
+        "eval": "preexec-reference",
+        "failed": 3,
+        "failed_cases": [
+          "cloud-01",
+          "cloud-02",
+          "cloud-03"
+        ],
+        "frozen_at": "2026-12-25T09:00:00Z",
+        "metrics": {
+          "cases": 158,
+          "pass_rate": 0.9810126582278481
+        },
+        "model": {
+          "id": "preexec-reference-verdicts",
+          "revision": "0c62c46d443c71b11e654e1e1ca921eb9abf0a595a27b1ebca87cacfc7101da0"
+        },
+        "pass_rate": 0.9810126582278481,
+        "passed": 155,
+        "suite": "preexec",
+        "suite_version": "1.0.0"
+      }
+    ],
+    "manifest_sha256": "d17ab8b666fc433897b003ab02fccc9a630f8f182d71269b7c05f49684e2e570",
+    "schema": "selfforge/upgrade-pack-replay/v1",
+    "source_model": {
+      "id": "joshuaswarren/SelfForge-Toolkit",
+      "revision": "11fe29c7344f5305021a52a57edd3929211d9839"
+    }
+  }
+}

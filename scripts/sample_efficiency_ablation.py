@@ -52,6 +52,7 @@ from typing import Any, Protocol
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import gen8_dataset_hygiene as hygiene  # noqa: E402
 import winners_curse as wc  # noqa: E402
 
 SCHEMA = "selfforge-causal-sample-efficiency/3"
@@ -81,8 +82,12 @@ class Trace:
     task_id: str
     solved: bool
     steps: tuple[Step, ...]
+    forward_verifier_score: float | None = None
 
     def __post_init__(self) -> None:
+        score = self.forward_verifier_score
+        if score is not None and type(score) is not int and not (type(score) is float and math.isfinite(score)):
+            raise ValueError(f"{self.trace_id}: expected a finite forward_verifier_score")
         if not self.steps or (self.steps[-1].ok is True) != self.solved:
             raise ValueError(f"{self.trace_id}: solved must match the last step's verdict")
         if not self.solved and all(step.ok is not False for step in self.steps):
@@ -122,17 +127,11 @@ def heldout_tasks() -> dict[str, str]:
     return {task.task_id: benchmark for benchmark, task in _heldout()}
 
 
-def _flat(text: str) -> str:
-    return " ".join(text.split())
-
-
-def _trace(row: Mapping[str, Any], heldout_texts: set[str]) -> Trace:
+def _trace(row: Mapping[str, Any]) -> Trace:
     task_id = str(row["task_id"])
     messages = row["trace"]["prompt_messages"]
     turns = row["trace"]["turns_detail"]
-    text = _flat(" ".join([m["content"] for m in messages] + [t["response"] for t in turns]))
-    # The text match catches a held-out task that was given another ID.
-    if task_id.startswith(HELD_OUT_PREFIXES) or any(t in text for t in heldout_texts):
+    if task_id.startswith(HELD_OUT_PREFIXES) or hygiene.contamination_hits(row, hygiene.heldout_benches()):
         raise ValueError(f"{task_id}: held-out or private task in the training pool")
     if len(messages) != 2 * len(turns) - 1:
         raise ValueError(f"{task_id}: {len(messages)} messages do not fit {len(turns)} attempts")
@@ -143,6 +142,7 @@ def _trace(row: Mapping[str, Any], heldout_texts: set[str]) -> Trace:
         trace_id=hashlib.sha256(json.dumps([task_id, [t["response"] for t in turns]]).encode()).hexdigest()[:16],
         task_id=task_id,
         solved=row["trace"]["solved"],
+        forward_verifier_score=row.get("forward_verifier_score"),
         steps=tuple(
             Step(messages[: 2 * i + 1], turn["response"], turn["verdict"] == "pass")
             for i, turn in enumerate(turns)
@@ -170,6 +170,7 @@ def _rsi_episode(attempts: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None
         ]
     return {
         "task_id": attempts[0]["task_id"],
+        "forward_verifier_score": attempts[-1].get("forward_verifier_score"),
         "trace": {
             "prompt_messages": messages[:-2],
             "turns_detail": [{"response": a["source"], "verdict": a["verdict"]} for a in attempts],
@@ -193,17 +194,18 @@ def _rsi_episodes(log: Sequence[Mapping[str, Any]]) -> list[dict[str, Any] | Non
 
 def load_pool(path: str | Path) -> list[Trace]:
     """Distinct training traces from an RSI-3 attempt log or ``--trace-out`` JSONL."""
-    heldout_texts = {_flat(text) for _, t in _heldout() for text in (t.spec, t.ref_impl)}
     pool: dict[str, Trace] = {}
     try:
         rows = [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines() if line.strip()]
         if rows and "turn" in rows[0]:
             rows = _rsi_episodes(rows)
-        usable = [_trace(row, heldout_texts) for row in rows if row is not None]
+        usable = [_trace(row) for row in rows if row is not None]
     except (KeyError, TypeError) as exc:
         raise ValueError(f"{path}: neither an RSI-3 attempt log nor --trace-out rows with a trace ({exc!r})") from exc
     for trace in usable:
-        pool.setdefault(trace.trace_id, trace)
+        previous = pool.setdefault(trace.trace_id, trace)
+        if previous != trace and (previous.forward_verifier_score is not None or trace.forward_verifier_score is not None):
+            raise ValueError(f"{trace.trace_id}: conflicting copies of a scored trace")
     print(
         f"{path}: kept {len(pool)} of {len(rows)} traces "
         f"({len(usable) - len(pool)} duplicate, {len(rows) - len(usable)} unusable)",

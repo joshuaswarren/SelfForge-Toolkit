@@ -20,6 +20,7 @@ RECEIPTS = ROOT / "data" / "receipts"
 RECEIPT = RECEIPTS / "swap_live_replay_llama3_base_52755248292.json"
 QWEN_RECEIPT = RECEIPTS / "swap_live_replay_qwen2_52755248292.json"
 GATE_RECEIPT = RECEIPTS / "swap_replay_gate_52798309647.json"
+BASELINE_RECEIPT = RECEIPTS / "swap_replay_llama3_to_qwen2_2026-12-29.json"
 
 
 @pytest.fixture(scope="module")
@@ -34,24 +35,31 @@ def pack(tmp_path_factory):
 @pytest.fixture
 def judge(pack, tmp_path, capsys):
     """Run the script on the real receipt and a perfect offline replay, after `change(live, parity)`."""
-    def call(change=lambda live, parity: None, model=LLAMA, receipt=RECEIPT):
+    def call(change=lambda live, parity: None, model=LLAMA, receipt=RECEIPT, baseline=BASELINE_RECEIPT):
         tokenizer = tmp_path / "tokenizer.json"
         tokenizer.write_text("{}")
         live = json.loads(receipt.read_text())
         revision = live["model"]["revision"]
         live["tokenizer_sha256"] = hashlib.sha256(tokenizer.read_bytes()).hexdigest()
         parity = {"pack": {"manifest_sha256": upgrade_pack.verify_pack(pack).manifest["manifest_sha256"]},
-                  "swaps": [{"model": model, "pass": True, "parity": 1.0, "memory": {"passed": 4, "probes": 4},
+                  "swaps": [{"model": model, "pass": True, "parity": 1.0,
+                             "memory_parity": 1.0, "memory": {"passed": 4, "probes": 4, "parity": 1.0, "detail": {}},
                              "tokenization": {"evals": {"cases": 158, "passed": 158}}}]}
         change(live, parity)
         (tmp_path / "live.json").write_text(json.dumps(live))
         (tmp_path / "parity.json").write_text(json.dumps(parity))
         out = tmp_path / "verdict.json"
         out.unlink(missing_ok=True)
+        args = [str(tmp_path / "parity.json"), str(pack), "--model", model, "--revision", revision,
+                "--live", str(tmp_path / "live.json"), "--tokenizer", str(tokenizer),
+                "--run-graders", "--out", str(out)]
+        if baseline is not None:
+            baseline_path = baseline if isinstance(baseline, Path) else tmp_path / "baseline.json"
+            if not isinstance(baseline, Path):
+                baseline_path.write_text(json.dumps(baseline))
+            args += ["--baseline", str(baseline_path)]
         capsys.readouterr()
-        code = step.main([str(tmp_path / "parity.json"), str(pack), "--model", model, "--revision", revision,
-                          "--live", str(tmp_path / "live.json"), "--tokenizer", str(tokenizer),
-                          "--run-graders", "--out", str(out)])
+        code = step.main(args)
         printed = capsys.readouterr()
         return code, json.loads(out.read_text()) if out.exists() else None, printed.out + printed.err
     return call
@@ -60,7 +68,13 @@ def judge(pack, tmp_path, capsys):
 def test_the_committed_receipt_and_a_perfect_replay_pass(judge):
     code, result, text = judge()
     assert code == 0 and result["pass"] is True and result["live"]["mismatches"] == []
+    assert result["remnic_recall"] == {
+        "pass": True, "passed": 4, "total": 4, "pass_rate": 1.0, "parity": 1.0,
+        "baseline_passed": 4, "baseline_total": 4, "baseline_pass_rate": 1.0, "below_baseline": False,
+        "live_passed": 4, "live_total": 4, "live_pass_rate": 1.0, "failing": [],
+    }
     assert f"{LLAMA} swap parity verdict: PASS" in text
+    assert "Remnic memory recall: ok, 4/4 (100.00%), meets frozen baseline 4/4 (100.00%)" in text
     # The low live rate stays visible next to the pass.
     assert "not part of the verdict: 76/158 (48.10%), below the frozen baseline of 155/158" in text
 
@@ -68,7 +82,12 @@ def test_the_committed_receipt_and_a_perfect_replay_pass(judge):
 def test_the_committed_qwen2_receipt_passes_with_its_low_live_rate_visible(judge):
     code, result, text = judge(model=QWEN, receipt=QWEN_RECEIPT)
     assert code == 0 and result["pass"] is True and result["live"]["mismatches"] == []
+    assert result["remnic_recall"]["pass"] is True
+    assert (result["remnic_recall"]["passed"], result["remnic_recall"]["total"]) == (4, 4)
+    assert (result["remnic_recall"]["baseline_passed"], result["remnic_recall"]["baseline_total"]) == (4, 4)
+    assert result["remnic_recall"]["below_baseline"] is False
     assert f"{QWEN} swap parity verdict: PASS" in text
+    assert "Remnic memory recall: ok, 4/4 (100.00%), meets frozen baseline 4/4 (100.00%)" in text
     assert "not part of the verdict: 95/158 (60.13%), below the frozen baseline of 155/158" in text
 
 
@@ -139,6 +158,67 @@ def test_halves_that_do_not_belong_together_are_refused(judge, change, why):
     assert code == 1 and result is None and "refused" in text and why in text
 
 
+@pytest.mark.parametrize("model,receipt", [(LLAMA, RECEIPT), (QWEN, QWEN_RECEIPT)])
+def test_remnic_recall_below_frozen_baseline_fails_the_verdict(judge, model, receipt):
+    def drop_recall(live, parity):
+        # Even if both halves agree on 3/4 and swap.pass wasn't lowered, recall below frozen baseline fails.
+        parity["swaps"][0].update(memory_parity=0.75, memory={
+            "passed": 3, "probes": 4, "parity": 0.75,
+            "detail": {"remnic": {"failing": [{"probe": "runbook-offline", "expect": ["a.md"], "recalled": []}]}}})
+        live["pass_rates"]["remnic_recall"].update(passed=3, pass_rate=0.75, below_baseline=True)
+
+    code, result, text = judge(drop_recall, model=model, receipt=receipt)
+    assert code == 4 and result["pass"] is False and result["live"]["pass"] is True
+    recall = result["remnic_recall"]
+    assert recall["pass"] is False and recall["below_baseline"] is True
+    assert (recall["passed"], recall["total"], recall["baseline_passed"], recall["baseline_total"]) == (3, 4, 4, 4)
+    assert recall["failing"] == [{"snapshot": "remnic", "probe": "runbook-offline", "expect": ["a.md"], "recalled": []}]
+    assert "Remnic memory recall: FAIL, 3/4 (75.00%), below frozen baseline 4/4 (100.00%)" in text
+
+
+def test_tampered_live_recall_baseline_fails_the_verdict(judge):
+    def lower_live_baseline(live, _parity):
+        live["pass_rates"]["remnic_recall"]["baseline_passed"] = 3
+        live["pass_rates"]["remnic_recall"]["baseline_pass_rate"] = 0.75
+
+    code, result, text = judge(lower_live_baseline)
+    assert code == 4 and result["pass"] is False and result["live"]["pass"] is False
+    assert "pass_rates.remnic_recall.baseline" in text
+
+
+@pytest.mark.parametrize("change, baseline, why", [
+    (lambda _, parity: parity["swaps"][0].pop("memory"), BASELINE_RECEIPT, "memory"),
+    (lambda _, parity: parity["swaps"][0]["memory"].update(passed=0, probes=0, parity=0.0), BASELINE_RECEIPT, "invalid"),
+    (lambda _, parity: parity["swaps"][0]["memory"].update(passed=3, probes=4, parity=1.0), BASELINE_RECEIPT, "parity"),
+    (lambda _, parity: parity["swaps"][0]["memory"].update(passed=3, probes=3, parity=1.0), BASELINE_RECEIPT, "frozen baseline has 4"),
+    (lambda _, _p: None, {"swaps": [{"model": QWEN, "memory": {"passed": 4, "probes": 4}}]}, f"baseline swap onto {LLAMA}"),
+    (lambda live, _: live["pass_rates"]["remnic_recall"].update(passed=True), BASELINE_RECEIPT, "invalid field types"),
+])
+def test_invalid_recall_or_baseline_inputs_are_refused(judge, change, baseline, why):
+    code, result, text = judge(change, baseline=baseline)
+    assert code == 1 and result is None and "refused" in text and why in text
+
+
+def test_verdict_without_explicit_baseline_derives_full_probe_threshold(judge):
+    code, result, _ = judge(baseline=None)
+    assert code == 0 and result["pass"] is True and result["remnic_recall"]["pass"] is True
+    assert (result["remnic_recall"]["baseline_passed"], result["remnic_recall"]["baseline_total"]) == (4, 4)
+
+
+@pytest.mark.parametrize("model,receipt", [(LLAMA, RECEIPT), (QWEN, QWEN_RECEIPT)])
+def test_recorded_gate_receipt_passes_verdict_with_frozen_recall_baseline(pack, tmp_path, model, receipt):
+    tokenizer = tmp_path / "tokenizer.json"
+    tokenizer.write_text("{}")
+    live = json.loads(receipt.read_text())
+    live["tokenizer_sha256"] = hashlib.sha256(tokenizer.read_bytes()).hexdigest()
+    recorded = json.loads(GATE_RECEIPT.read_text())
+    baseline = json.loads(BASELINE_RECEIPT.read_text())
+    result = step.verdict(recorded, pack, live, model, live["model"]["revision"], tokenizer, baseline=baseline)
+    assert result["pass"] is True and result["remnic_recall"]["pass"] is True
+    assert (result["remnic_recall"]["passed"], result["remnic_recall"]["total"]) == (4, 4)
+    assert (result["remnic_recall"]["baseline_passed"], result["remnic_recall"]["baseline_total"]) == (4, 4)
+
+
 @pytest.mark.parametrize("model,path,step_id", [(LLAMA, RECEIPT, "verdict"), (QWEN, QWEN_RECEIPT, "verdict_qwen2")])
 def test_ci_runs_the_step_on_the_pinned_weights_and_does_not_mask_it(model, path, step_id):
     yaml = pytest.importorskip("yaml")
@@ -146,9 +226,13 @@ def test_ci_runs_the_step_on_the_pinned_weights_and_does_not_mask_it(model, path
     replay = yaml.safe_load((workflows / "swap-replay.yml").read_text())
     found = next(entry for entry in replay["jobs"]["replay"]["steps"] if entry.get("id") == step_id)
     receipt = path.relative_to(ROOT).as_posix()
+    baseline = BASELINE_RECEIPT.relative_to(ROOT).as_posix()
     assert f"--live {receipt}" in found["run"] and 'exit "$rc"' in found["run"]
+    assert f"--baseline {baseline}" in found["run"]
+    assert ".remnic_recall.passed" in found["run"] and ".remnic_recall.baseline_passed" in found["run"]
     assert not found.get("continue-on-error")
     assert receipt in replay[True]["pull_request"]["paths"]  # YAML 1.1 reads the key `on` as true
+    assert baseline in replay[True]["pull_request"]["paths"]
     live = yaml.safe_load((workflows / "swap-live-replay.yml").read_text())
     base = next(row for row in live["jobs"]["measure"]["strategy"]["matrix"]["include"] if row["model"] == model)
     assert f"--revision {base['sha256']}" in found["run"]

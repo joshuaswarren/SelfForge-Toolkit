@@ -144,18 +144,25 @@ the record. It refuses a run in which no record had a case to re-grade. Two of t
 records name a case; the third, `reference-baseline-drift`, is checked on its bytes and text only.
 A record passes when its frozen verdict reproduces, so this is not a model's score on those cases.
 
-The step `Assert Remnic memory recall under each swap` (`scripts/swap_recall_replay.py`) prints the
-recall pass rate of both swaps in the same log, summary and comment. It fails when any probe misses
-under either swap, and names the probe. The probes are a lexical lookup over the hand-written
-snapshot: the step checks that memories and queries survive a base-model swap, not that a model
-recalls them, and it does not run Remnic's own search.
+The step `Assert Remnic memory recall under each swap` (`scripts/swap_recall_replay.py`) validates
+each swap's Remnic memory recall against the frozen baseline
+(`data/receipts/swap_replay_llama3_to_qwen2_2026-12-29.json`) and prints the recall pass rate of both
+swaps in the same log, summary and comment. It refuses if the probe count drifts from the frozen
+baseline, and fails when any probe misses or falls below baseline under either swap, naming the
+probe. The probes are a lexical lookup over the hand-written snapshot: the step checks that memories
+and queries survive a base-model swap, not that a model recalls them, and it does not run Remnic's
+own search.
 
 Two steps named `Give one parity verdict for the … swap from the replay and the live receipt`
 (`scripts/swap_parity_verdict.py`), one for Llama-3-8B and one for Qwen2-7B, join this job's offline
-replay with that model's committed live receipt from run 52755248292. Each prints one PASS or FAIL in
-the log, summary and comment, and the job fails on FAIL. PASS needs both halves:
+replay with that model's committed live receipt from run 52755248292 and the frozen baseline
+`data/receipts/swap_replay_llama3_to_qwen2_2026-12-29.json`. Each writes a verdict receipt containing
+the offline eval, `remnic_recall`, and live metrics, prints one PASS or FAIL in the log, summary and
+comment, and fails the job on FAIL. PASS needs all three:
 
 - the swap is at parity and all its regraded evals pass;
+- the swap's Remnic memory recall meets the frozen baseline threshold (4/4) and matches the live
+  receipt's recall counts and baseline fields;
 - the receipt's counts re-derive from the pack: its listed misses still fail the pack's grader, and
   the remaining answers add up to the confusion matrix counted during the live run.
 

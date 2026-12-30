@@ -623,6 +623,13 @@ licenses + provenance beside each tree):
   verdicts; `data/receipts/g21_oracle_receipt.json` is the control batch's
   committed receipt (316 rollouts, 205 four-pass exported, 111 controls
   excluded), which every control-batch run must reproduce (`--check`)
+- `scripts/g21_rollout_gate.py` — the G21 rollout gate behind
+  `.github/workflows/g21-rollout-gate.yml`: fails unless every line of a
+  submitted `samples.jsonl` + `receipts.jsonl` batch (300+) from trusted local
+  workers has a matching `/2` receipt bound to it with a pass from all four
+  oracles and owners the same references confirm, with kernel evidence under
+  the task's threshold; it never executes an answer; `ci` runs its positive
+  and negative controls on every PR
 - `scripts/verify_model.py` — generation + 0/10 refusal gate
 - `scripts/eval_heldout.py` — frozen held-out + safety/format probes
 - `scripts/heldout_math.py` — frozen held-out math split (56 tasks across 8

@@ -1,0 +1,59 @@
+name: G21 rollout gate
+
+# Check a submitted capture against the local verifier's receipts, never a
+# generated substitute and never by executing an answer here. A producer can
+# also upload samples.jsonl + receipts.jsonl as g21-rollouts and call this
+# workflow with run_id: ${{ github.run_id }}. Keep private captures out of the
+# checkout. The receipts are selfforge-594b-rollout-receipt/2 rows from
+# scripts/verify_594b_rollouts.py; this gate re-derives every binding against the
+# committed references and requires a pass from all four oracles per rollout.
+on:
+  pull_request:
+    paths: ['data/g21/**']
+  push:
+    branches: [main]
+    paths: ['data/g21/**']
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Run containing the g21-rollouts artifact
+        type: string
+        required: true
+  workflow_call:
+    inputs:
+      run_id:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  g21-rollout-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      # Never overlay a partial artifact on top of a previous checked-in batch.
+      - uses: actions/download-artifact@v4
+        if: inputs.run_id != ''
+        with:
+          name: g21-rollouts
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/g21-rollouts
+      - name: Require four oracle passes for all 300+ sampled 594B rollouts
+        env:
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          batch=data/g21
+          if [[ -n "$RUN_ID" ]]; then batch="$RUNNER_TEMP/g21-rollouts"; fi
+          python3 scripts/g21_rollout_gate.py --samples "$batch/samples.jsonl" \
+            --receipts "$batch/receipts.jsonl" | tee -a "$GITHUB_STEP_SUMMARY"

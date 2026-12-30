@@ -457,29 +457,51 @@ def _rejected(receipt: dict[str, Any], reason: str) -> dict[str, Any]:
     return {**receipt, **_fail(reason), "oracles": {o: _fail(f"rollout rejected: {reason}") for o in ORACLES}}
 
 
+class Rejected(ValueError):
+    """A rollout the teacher verifier refuses, a repeat trace_id, or a payload no oracle can read."""
+
+    def __init__(self, reason: str, findings: Sequence[str] = ()):
+        super().__init__(reason)
+        self.findings = tuple(findings)
+
+
+def bind(trace: Mapping[str, Any], refs: References, seen: set[str]) -> tuple[Any, Any, str, dict[str, str]]:
+    """(teacher report, question, response, owners) of one sealed rollout; no oracle runs.
+
+    Raises :class:`Rejected` for a trace the teacher verifier refuses (its finding codes ride
+    along), a ``trace_id`` already seen, or a missing response. ``seen`` is updated in place.
+    """
+    report = teacher.verify_teacher_rollout(trace)
+    if not report.accepted:
+        raise Rejected("teacher verification failed", [f.code for f in report.findings])
+    if report.trace_id in seen:
+        raise Rejected("duplicate trace_id")
+    seen.add(report.trace_id)
+    messages = trace.get("messages")
+    if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
+        raise Rejected("invalid messages")
+    question = next((m.get("content") for m in messages if m.get("role") == "user"), None)
+    response = trace.get("response")
+    if not isinstance(response, str) or not response.strip():
+        raise Rejected("missing response")
+    owners = {o: owner for o in ORACLES if (owner := refs.owner(o, question)) is not None}
+    return report, question, response, owners
+
+
 def score(trace: Mapping[str, Any], number: int, digest: str, refs: References, seen: set[str],
           allow_kernel_execution: bool) -> dict[str, Any]:
     receipt: dict[str, Any] = {"schema": SCHEMA, "line": number, "input_sha256": digest}
     try:
-        report = teacher.verify_teacher_rollout(trace)
+        report, question, response, owners = bind(trace, refs, seen)
+        receipt.update(trace_id=report.trace_id, target=report.target, trace_sha256=trace["trace_sha256"])
+    except Rejected as exc:
+        report = teacher.verify_teacher_rollout(trace)  # the ids a refused rollout still carries
         receipt.update(trace_id=report.trace_id, target=report.target)
-        if not report.accepted:
-            receipt["findings"] = [f.code for f in report.findings]
-            return _rejected(receipt, "teacher verification failed")
-        if report.trace_id in seen:
-            return _rejected(receipt, "duplicate trace_id")
-        seen.add(report.trace_id)
-        receipt["trace_sha256"] = trace["trace_sha256"]
-        messages = trace.get("messages")
-        if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
-            raise ValueError("invalid messages")
-        question = next((m.get("content") for m in messages if m.get("role") == "user"), None)
-        response = trace.get("response")
-        if not isinstance(response, str) or not response.strip():
-            raise ValueError("missing response")
+        if exc.findings:
+            receipt["findings"] = list(exc.findings)
+        return _rejected(receipt, str(exc))
     except Exception as exc:  # one broken verifier must not lose the rest of the stream
-        reason = str(exc) if isinstance(exc, ValueError) else f"verifier error: {type(exc).__name__}"
-        return _rejected(receipt, reason)
+        return _rejected(receipt, f"verifier error: {type(exc).__name__}")
     try:
         kernel = kernel_oracle(question, response, trace, refs, receipt["target"], allow_kernel_execution)
         oracles = {"kernel": kernel, "inference": inference_oracle(question, response, refs),
@@ -487,7 +509,6 @@ def score(trace: Mapping[str, Any], number: int, digest: str, refs: References, 
                    "remnic": remnic_oracle(question, response, refs)}
     except Exception as exc:
         return _rejected(receipt, f"oracle error: {type(exc).__name__}")
-    owners = {o: owner for o in ORACLES if (owner := refs.owner(o, question)) is not None}
     failing = [o for o in ORACLES if oracles[o]["verdict"] != "pass"]
     receipt["owners"] = owners
     receipt["oracles"] = oracles

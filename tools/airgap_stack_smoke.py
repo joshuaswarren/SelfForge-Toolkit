@@ -27,6 +27,10 @@ Darkhorse is private. --without-darkhorse runs the other four, and the receipt
 then says INCOMPLETE, never PASS. --plant-outbound makes one swallowed attempt,
 to show that the run fails.
 
+--selfforge-receipt FILE adds the egress receipt of SelfForge's own audit
+(ci_airgap_smoke.py --receipt FILE) to SelfForge's row and to the total. The run
+fails if that file is missing, is not such a receipt, or did not pass.
+
 The receipt is read back after it is written. The run fails unless the file
 itself has `outbound_cloud_calls` equal to 0, in total and for each project run.
 
@@ -59,6 +63,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PARTS = Path(parts.__file__).resolve()
 COMPONENTS = ("selfforge", "neuralsplice", "remnic", "darkhorse", "coreglass")
 FLAGS = {**OFFLINE_FLAGS, "COREGLASS_AIR_GAPPED": "1"}
+EGRESS_SCHEMA = "selfforge-airgap-receipt/1"  # what ci_airgap_smoke.py writes
 TOKEN = "airgap-stack"  # for a server that only exists inside the namespace
 PASSED, STEP_FAILED, CANNOT_COUNT, OUTBOUND = 0, 1, 2, 3
 
@@ -290,6 +295,41 @@ def build_receipt(report: dict | None, revisions: dict[str, dict], error: str | 
     }
 
 
+def add_egress_receipt(code: int, receipt: dict, path: Path) -> int:
+    """Count SelfForge's own egress receipt in the stack's, and return the new exit code.
+
+    A receipt that is missing or has no count makes the counts null, not zero.
+    """
+    egress = calls = problem = None
+    try:
+        egress = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as why:
+        problem = f"cannot be read: {why}"
+    else:
+        if not isinstance(egress, dict) or egress.get("schema") != EGRESS_SCHEMA:
+            problem = f"is not a {EGRESS_SCHEMA}"
+        elif type(egress.get("outbound_cloud_calls")) is not int or egress["outbound_cloud_calls"] < 0:
+            problem = f"has no count: outbound_cloud_calls is {egress.get('outbound_cloud_calls')!r}"
+        else:
+            calls = egress["outbound_cloud_calls"]
+            if calls:
+                problem = f"counts {calls} outbound cloud calls"
+            elif egress.get("verdict") != "PASS":
+                problem = f"did not pass: verdict is {egress.get('verdict')!r}"
+    row = receipt["components"]["selfforge"]
+    row["egress_receipt"] = egress
+    for counted in (receipt, row):
+        before = counted["outbound_cloud_calls"]
+        counted["outbound_cloud_calls"] = None if before is None or calls is None else before + calls
+    if problem is None:
+        return code
+    row["verdict"] = receipt["verdict"] = "FAIL"
+    receipt["error"] = "; ".join(filter(None, (receipt["error"], f"selfforge: egress receipt {problem}")))
+    if calls:
+        return OUTBOUND
+    return code or (CANNOT_COUNT if calls is None else STEP_FAILED)
+
+
 def receipt_problem(path: Path, ran: Iterable[str]) -> str | None:
     """Why the receipt on disk does not show zero outbound calls, or None if it does."""
     receipt = json.loads(path.read_text(encoding="utf-8"))
@@ -307,6 +347,7 @@ def parse(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--repo", action="append", default=[], metavar="NAME=PATH")
     parser.add_argument("--receipt", type=Path, required=True)
+    parser.add_argument("--selfforge-receipt", type=Path, metavar="FILE")
     parser.add_argument("--without-darkhorse", action="store_true")
     parser.add_argument("--plant-outbound", action="store_true")
     parser.add_argument("--report", type=Path, help=argparse.SUPPRESS)
@@ -345,6 +386,9 @@ def main(argv: list[str]) -> int:
         except (OSError, RuntimeError, ValueError) as why:
             error = str(why)
     code, receipt = build_receipt(report, {name: revision(repo) for name, repo in args.repos.items()}, error)
+    if args.selfforge_receipt:
+        code = add_egress_receipt(code, receipt, args.selfforge_receipt)
+        error = receipt["error"]
     args.receipt.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     problem = receipt_problem(args.receipt, args.repos)
     if code == PASSED and problem:

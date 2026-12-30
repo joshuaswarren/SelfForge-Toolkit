@@ -14,6 +14,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 
 import airgap_stack_smoke as stack  # noqa: E402
+import ci_airgap_smoke as egress  # noqa: E402
 
 FOUR = tuple(name for name in stack.COMPONENTS if name != "darkhorse")
 
@@ -84,7 +85,7 @@ def put(value):
     return lambda row: row.update(outbound_cloud_calls=value)
 
 
-def run_main(tmp_path, monkeypatch, spoil=None, where=None):
+def run_main(tmp_path, monkeypatch, spoil=None, where=None, options=()):
     """main() on a clean isolated run, with `spoil` applied to the receipt it is about to write."""
     def isolated(command, **_):
         Path(command[command.index("--report") + 1]).write_text(json.dumps(report()))
@@ -103,7 +104,7 @@ def run_main(tmp_path, monkeypatch, spoil=None, where=None):
     monkeypatch.setattr(stack.subprocess, "run", isolated)
     path = tmp_path / "receipt.json"
     repos = [arg for name in stack.COMPONENTS[1:] for arg in ("--repo", f"{name}={tmp_path}")]
-    return stack.main(["--receipt", str(path), *repos]), json.loads(path.read_text())
+    return stack.main(["--receipt", str(path), *options, *repos]), json.loads(path.read_text())
 
 
 def test_a_clean_five_project_run_passes_on_the_receipt_it_wrote(tmp_path, monkeypatch):
@@ -123,6 +124,70 @@ def test_a_written_receipt_that_does_not_show_zero_calls_fails_the_run(tmp_path,
     code, receipt = run_main(tmp_path, monkeypatch, spoil, where)
     assert (code, receipt["verdict"]) == (2, "FAIL")
     assert receipt["error"] == f"{where or 'receipt'}: outbound_cloud_calls {why}"
+
+
+CALL = 'connect(3, {sa_family=AF_INET, sin_port=htons(443), sin_addr=inet_addr("192.0.2.1")}, 16) = -1 ENETUNREACH'
+
+
+def with_egress(tmp_path, monkeypatch, *result):
+    """main() given the egress receipt that ci_airgap_smoke.py writes for `result`, or a missing one."""
+    path = tmp_path / "egress.json"
+    if result:
+        egress.write_receipt(path, ["true"], *result)
+    return run_main(tmp_path, monkeypatch, options=("--selfforge-receipt", str(path)))
+
+
+def test_a_clean_selfforge_egress_receipt_is_kept_in_the_aggregate(tmp_path, monkeypatch):
+    code, receipt = with_egress(tmp_path, monkeypatch, 0, 0, [])
+    row = receipt["components"]["selfforge"]
+    assert (code, receipt["verdict"], receipt["outbound_cloud_calls"]) == (0, "PASS", 0)
+    assert (row["outbound_cloud_calls"], row["egress_receipt"]["verdict"]) == (0, "PASS")
+
+
+def test_a_missing_selfforge_egress_receipt_fails_the_run(tmp_path, monkeypatch):
+    code, receipt = with_egress(tmp_path, monkeypatch)
+    row = receipt["components"]["selfforge"]
+    assert (code, receipt["verdict"], row["verdict"]) == (2, "FAIL", "FAIL")
+    assert receipt["outbound_cloud_calls"] is row["outbound_cloud_calls"] is row["egress_receipt"] is None
+    assert receipt["error"].startswith("selfforge: egress receipt cannot be read")
+
+
+def test_calls_in_the_selfforge_egress_receipt_fail_the_run_and_are_added_up(tmp_path, monkeypatch):
+    code, receipt = with_egress(tmp_path, monkeypatch, 1, 0, [CALL, CALL])
+    row = receipt["components"]["selfforge"]
+    assert (code, receipt["verdict"], row["verdict"]) == (3, "FAIL", "FAIL")
+    assert (receipt["outbound_cloud_calls"], row["outbound_cloud_calls"]) == (2, 2)
+    assert receipt["components"]["remnic"]["outbound_cloud_calls"] == 0
+
+
+@pytest.mark.parametrize("result, code, calls", [
+    ((2, None, None, "no strace"), 2, None),  # could not be counted
+    ((1, 1, []), 1, 0),  # counted zero, but the audited command failed
+], ids=["uncounted", "command-failed"])
+def test_a_selfforge_audit_that_did_not_pass_fails_the_run(tmp_path, monkeypatch, result, code, calls):
+    got, receipt = with_egress(tmp_path, monkeypatch, *result)
+    assert (got, receipt["verdict"], receipt["outbound_cloud_calls"]) == (code, "FAIL", calls)
+
+
+@pytest.mark.parametrize("text", [
+    "", "[]", "{}", '{"schema": "other/1", "outbound_cloud_calls": 0, "verdict": "PASS"}',
+    '{"schema": "selfforge-airgap-receipt/1", "verdict": "PASS"}',
+    '{"schema": "selfforge-airgap-receipt/1", "outbound_cloud_calls": false, "verdict": "PASS"}',
+    '{"schema": "selfforge-airgap-receipt/1", "outbound_cloud_calls": -1, "verdict": "PASS"}',
+], ids=["empty", "list", "no-schema", "other-schema", "no-count", "false", "negative"])
+def test_a_file_that_is_not_a_counted_egress_receipt_fails_the_run(tmp_path, monkeypatch, text):
+    (tmp_path / "egress.json").write_text(text)
+    code, receipt = with_egress(tmp_path, monkeypatch)
+    assert (code, receipt["verdict"], receipt["outbound_cloud_calls"]) == (2, "FAIL", None)
+
+
+def test_a_clean_egress_receipt_does_not_hide_a_call_made_in_the_stack(tmp_path):
+    path = tmp_path / "egress.json"
+    egress.write_receipt(path, ["true"], 0, 0, [])
+    called = {"selfforge": {"verdict": "FAIL", "outbound": ["tcp 192.0.2.1:443"]}}
+    code, receipt = stack.build_receipt(report(**called), revisions())
+    assert stack.add_egress_receipt(code, receipt, path) == 3
+    assert (receipt["verdict"], receipt["components"]["selfforge"]["outbound_cloud_calls"]) == ("FAIL", 1)
 
 
 def test_a_run_that_cannot_start_still_writes_a_failing_receipt(tmp_path):

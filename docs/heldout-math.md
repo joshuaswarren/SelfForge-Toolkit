@@ -104,6 +104,34 @@ python3 scripts/gen8_dataset_hygiene.py \
     --out-dir hygiene/gen8-traces
 ```
 
+## Formal tasks: a kernel receipt is required
+
+An optional pinned Lean suite can be scored alongside the split with
+`--lean-suite`, never mixed into the 56-task denominator. Any task in it tagged
+`"verification": "formal_lan"` needs a passing Lean 4 kernel receipt from the
+run, not from a committed file:
+
+```bash
+python3 scripts/run_math_benchmark.py \
+    --responses replies.jsonl --lean-suite formal/suite.json --workspace /tmp/lean-ws
+```
+
+* A marked task whose rollout was graded and did not pass — a refused or wrong
+  proof, a `sorry`, or no reply at all — exits **44**, even when all 56 answered
+  tasks are correct. Scores are not allowed to average past it.
+* A marked task the grader could not decide (no `lake`, no workspace, a
+  timeout) exits **3**. Ungraded is not a pass, and it is not a fabricated zero.
+* `--require-formal` exits 44 unless at least one task is tagged, so a run that
+  checks nothing cannot go green.
+
+The report records `formal_receipts` (`n_required`, `refused`, `unresolved`)
+next to the `lean_gate` block. `python3 scripts/math_formal_receipt_gate.py`
+reproduces the CI control against the real kernel: the missing-receipt fixture
+(`tests/fixtures/math_suite_formal/responses_missing_receipt.jsonl`, both dummy
+theorems left `sorry`) must exit 44, and the real dummy proof must exit 0.
+Both replays answer all 56 scored tasks from the answer key, so the negative
+control isolates the receipt rule — it is a wiring control, not a measurement.
+
 ## Changing the split
 
 The split is frozen, not immutable: adding a task is a normal reviewable change,

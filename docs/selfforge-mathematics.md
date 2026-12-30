@@ -159,6 +159,25 @@ workspace, not a new way to install Lean.
   `tests/fixtures/math_suite_formal/` holds one marked task with a dummy
   proof; it shows the wiring works and says nothing about model capability.
 
+- The **56-task benchmark pipeline enforces the receipt too**, not only the
+  suite gate. `scripts/run_math_benchmark.py` grades the frozen split (and an
+  optional `--lean-suite`); a task tagged `formal_lan` whose rollout was
+  graded without a passing kernel receipt -- a refused proof, a wrong proof, a
+  `sorry`, or a rollout that was never supplied -- makes the run exit 44, even
+  when all 56 answered tasks are correct. A marked task it could not grade at
+  all exits 3: ungraded is not a pass, and it is not a fabricated zero. The
+  receipt per run is recorded as `formal_receipts` (`n_required`, `refused`,
+  `unresolved`) next to the `lean_gate` block, and `--require-formal` refuses a
+  run that checks no marked task, so a pipeline that quietly drops Lean cannot
+  go green. `scripts/math_formal_receipt_gate.py` is the CI control: on the
+  real kernel it drives the pipeline with
+  `tests/fixtures/math_suite_formal/responses_missing_receipt.jsonl` (both
+  theorems left `sorry`, every scored answer still right) and requires exit 44,
+  then with the real dummy proof and requires exit 0. Both controls run in the
+  `lean4-kernel-proofs` job, and `tests/test_math_formal_receipt_gate.py` pins
+  each exit code, the "ungraded is inconclusive" rule, and the pipeline that
+  checks nothing.
+
 To add a formal task: mark it, add its proof to `responses.jsonl`, run
 `python3 scripts/math_formal_gate.py --out-dir data/receipts/math_formal`
 with the pinned Lean 4.5.0 on `PATH`, and commit the receipt. That toolchain

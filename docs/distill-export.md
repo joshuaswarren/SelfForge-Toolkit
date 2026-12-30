@@ -12,14 +12,82 @@ CPU-only; no GPU, network service, or teacher checkpoint.
    identity, CUDA/Metal target, sparse-logit well-formedness, and both SHA-256
    receipts. Rows the verifier rejects are skipped and counted — the exporter
    audits, it never trusts a "verified" label.
-2. A verified trace still needs a renderable payload: `messages`
+2. **Oracle gate.** A verified trace is exported only when the local verifier's
+   receipt for it (`scripts/verify_594b_rollouts.py`, schema
+   `selfforge-594b-rollout-receipt/2`, bound to the exact trace by
+   `trace_sha256` and `trace_id`) shows an overall pass and a pass from each of
+   the four oracles: kernel, inference, rsi and remnic. A trace without such a
+   receipt is excluded and counted under `oracle.excluded`
+   (`no_oracle_receipt`, or `oracle_fail` with the failing oracles counted);
+   a batch with no receipts at all refuses the run (`--oracle-receipts` is
+   required). Every exported row carries the four passes it was admitted on
+   (`"oracles": {"kernel": "pass", ...}`).
+3. A verified trace still needs a renderable payload: `messages`
    (`[{"role", "content"}, ...]`), non-empty `response`, optional `reasoning`.
    All three are sealed by the trace's `trace_sha256` (the canonical digest
    covers every key except `trace_sha256`), so what is exported is exactly
    what was audited. A verified trace without a usable payload refuses the
    whole run (exit 44, strict JSON receipt) — that is a producer bug.
-3. `trace_id` values must be unique; zero verified traces or an empty family
-   refuse the run.
+4. `trace_id` values must be unique; zero verified traces, an empty family or
+   no four-pass rollout refuse the run.
+
+## The four oracles
+
+`scripts/verify_594b_rollouts.py` scores each sealed rollout against the four
+kinds of the zero-contamination trace loader (`scripts/clean_trace_loader.py`).
+A rollout passes only when a local reference owns its prompt and all four
+oracles pass; nothing the sampler says about itself is trusted.
+
+| oracle | owns the prompt when | passes when |
+|---|---|---|
+| kernel | it is an OptBench-v5 (CUDA), OptBench-Apple (Metal) or bugfix-gauntlet (unit) task, or the canonical prompt of a verified kernel trace | the answer passes the task's real tests and timing (`--allow-kernel-execution` for CUDA/Metal on an isolated GPU host; the gauntlet always runs in its sandbox), or is byte-identical to the verified kernel and cites that trace's own measurement; otherwise every ```python block parses |
+| inference | it is an inference pair's `prompt` | the answer carries every measurement the reference `response` carries; every lxe citation names a pair |
+| rsi | always | the attempt row shaped from the rollout clears `trace_verifier.rsi_findings` (verdict, `finish_reason: stop` on a pass), and a `verdict: pass` stamped on a kernel task agrees with what the kernel oracle measured |
+| remnic | it is a recall probe's query over a verified store | the store verifies against its manifest, the answer carries every expected record verbatim and no other; every cited memory path is in the store; no store, no pass |
+
+Receipts are unsigned: the CUDA/Metal workers stay trusted local hosts.
+
+## Run
+
+```sh
+python3 scripts/verify_594b_rollouts.py --inference pairs.jsonl --rsi attempts.jsonl \
+    --remnic memory/ --probes probes.jsonl batch.jsonl > receipts.jsonl   # exit 1 = some rollout failed
+python3 scripts/distill_export.py batch.jsonl --model both --out-dir out \
+    --oracle-receipts receipts.jsonl --receipt out/receipt.json
+```
+
+`--model` is `SelfForge-12B`, `SelfForge-35B` or `both`. Outputs are
+`distill-sft-12b.jsonl` / `distill-sft-35b.jsonl`; the receipt
+(`selfforge-distill-export/1`) records verified/rejected counts, rejection
+codes, the oracle gate (`admitted`, `excluded`, `failing` per oracle),
+per-family row counts, unrenderable counts and output digests.
+Exit 0 on success, 44 on refuse.
+
+A worked sample lives in `data/distill_export_sample/`: `verified-rollout-batch.jsonl`
+(4 rollouts a reference owns, over harvest prompts and a Remnic probe, plus 1
+corrupted trace), `inference-pairs.jsonl`, the `oracle-receipts.jsonl` the
+verifier gives them, both SFT files and `receipt.json` (4 admitted, 1 rejected
+by the teacher verifier, 1 unrenderable for 12B), with digests in `SHA256SUMS`.
+`tests/test_g21_rollout_batch.py` recomputes the receipts and the export.
+
+## CI receipt
+
+`.github/workflows/g21-oracle-receipt.yml` runs `scripts/g21_rollout_batch.py`:
+the committed kernel traces, harvest rows and Remnic snapshot are verified by
+`scripts/trace_verifier.py`, screened for zero contamination against the
+committed training corpora (only clean rows become references), then a batch of
+300+ 594B rollouts is scored against the four oracles and exported under the
+gate. Without `--samples` the batch is a deterministic control batch built over
+the clean references — positive controls (the references' own answers) must
+pass all four oracles and be exported, negative controls (a reversed patch, a
+mutated kernel, an answer without the reference's measurements, a truncated
+pass, the wrong memory, a prompt nothing owns) must fail the oracle they target
+and stay out of SFT. It is not Fireworks output. `data/receipts/g21_oracle_receipt.json`
+is that batch's committed receipt: 329 rollouts, 221 four-pass and exported,
+108 controls excluded, zero exported without four passes; `--check` recomputes
+it from the checkout. A captured batch gets the same receipt with
+`workflow_dispatch` (upload `samples.jsonl` as a `g21-rollouts` artifact and
+pass the run id); the capture and its SFT text are never uploaded.
 
 ## Token formats
 
@@ -44,23 +112,13 @@ separately without extra special tokens, concatenate their token IDs and
 mask all prompt labels with `-100`. Model ids and `model_type` come from
 `configs/five-domain.json`, never from a local copy.
 
-## Run
-
-```sh
-python3 scripts/teacher_rollout_verifier.py batch.jsonl        # audit first (exit 0 = all accepted)
-python3 scripts/distill_export.py batch.jsonl --model both --out-dir out --receipt out/receipt.json
-```
-
-`--model` is `SelfForge-12B`, `SelfForge-35B` or `both`. Outputs are
-`distill-sft-12b.jsonl` / `distill-sft-35b.jsonl`; the receipt
-(`selfforge-distill-export/1`) records verified/rejected counts, rejection
-codes, per-family row counts, unrenderable counts and output digests.
-Exit 0 on success, 44 on refuse. A worked sample (4 verified + 1 corrupted
-trace) lives in `data/distill_export_sample/` with its receipt and digests.
-
 ## Tests
 
 `tests/test_distill_export.py` — CPU-only tests cover both pinned token
 formats, gen8-hygiene byte-parity, Gemma input and label parity, corrupted and
-resealed-malformed trace filtering, payload refusals, duplicate ids, CLI exit
-codes and byte-determinism.
+resealed-malformed trace filtering, the oracle gate (no receipts, a missing or
+failing receipt, a receipt bound to another trace, four passes on every row),
+payload refusals, duplicate ids, CLI exit codes and byte-determinism.
+`tests/test_verify_594b_rollouts.py` — each oracle's pass and fail lines against
+real references, the all-four rule, bad input. `tests/test_g21_rollout_batch.py`
+— the control batch, the SFT gate and the committed receipts.

@@ -600,9 +600,29 @@ licenses + provenance beside each tree):
   kwargs for one `autoscientist.create` iteration, not proof of remote readiness.
   Confirm the dataset ID, schema and minimum effective size (1,000 SFT rows or 12,000 DPO
   pairs). DPO requires adapted `preference_pairs`; a raw upload can fall back to SFT.
-- `scripts/distill_export.py` — verified 594B teacher-rollout traces →
-  SFT-ready JSONL in the SelfForge-12B / SelfForge-35B chat token formats
-  (G21); see `docs/distill-export.md`
+- `scripts/distill_export.py` — 594B teacher-rollout traces → SFT-ready JSONL in
+  the SelfForge-12B / SelfForge-35B chat token formats (G21); exports only the
+  rollouts whose local verifier receipt shows a pass from each of the kernel,
+  inference, rsi and remnic oracles, and stamps those four passes on every row
+  (`--oracle-receipts` is required); see `docs/distill-export.md`
+- `scripts/verify_594b_rollouts.py` — the G21 local verifier: one
+  `selfforge-594b-rollout-receipt/2` per sealed 594B rollout with a pass/fail
+  line from each oracle. Kernel executes the answer against the OptBench-v5
+  (CUDA), OptBench-Apple (Metal) or bugfix-gauntlet (unit) task that owns the
+  prompt, or matches a verified kernel trace byte for byte; inference requires
+  every measurement of the reference pair; rsi runs the attempt row through
+  `trace_verifier.rsi_findings` and refuses a stamped pass the kernel contradicts;
+  remnic checks recall against a verified store. A rollout passes only with a
+  pass from all four and a local reference that owns its prompt.
+- `scripts/g21_rollout_batch.py` — the G21 oracle receipt behind
+  `.github/workflows/g21-oracle-receipt.yml`: screens the committed kernel,
+  inference, RSI and Remnic traces for zero contamination, scores a 300+ batch
+  of 594B rollouts (a captured `--samples` batch, or a deterministic control
+  batch over the clean references) against the four oracles, exports under the
+  SFT gate, and cross-checks the written SFT rows against the per-rollout
+  verdicts; `data/receipts/g21_oracle_receipt.json` is the control batch's
+  committed receipt (329 rollouts, 221 four-pass exported, 108 controls
+  excluded), which `--check` recomputes
 - `scripts/verify_model.py` — generation + 0/10 refusal gate
 - `scripts/eval_heldout.py` — frozen held-out + safety/format probes
 - `scripts/heldout_math.py` — frozen held-out math split (56 tasks across 8

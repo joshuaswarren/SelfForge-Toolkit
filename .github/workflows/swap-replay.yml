@@ -14,10 +14,13 @@ on:
       - 'tests/test_swap_replay.py'
       - 'tests/test_swap_replay_rates.py'
       - 'tests/test_swap_recall_replay.py'
+      - 'tests/test_swap_parity_verdict.py'
       - 'scripts/replay_upgrade_pack.py'
       - 'scripts/swap_replay_rates.py'
       - 'scripts/swap_recall_replay.py'
+      - 'scripts/swap_parity_verdict.py'
       - 'data/receipts/swap_replay_qwen2_pass_rate_2026-12-29.json'
+      - 'data/receipts/swap_live_replay_llama3_base_52755248292.json'
       - '.github/workflows/swap-replay.yml'
   push:
     branches: [main]
@@ -40,6 +43,7 @@ jobs:
       rate: ${{ steps.rate.outputs.summary }}
       qwen2: ${{ steps.qwen2.outputs.summary }}
       recall: ${{ steps.recall.outputs.summary }}
+      verdict: ${{ steps.verdict.outputs.summary }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -119,6 +123,25 @@ jobs:
             echo "summary=$summary" >> "$GITHUB_OUTPUT"
           fi
           exit "$rc"
+      - name: Give one parity verdict for the Llama-3-8B swap from the replay and the live receipt
+        id: verdict
+        if: ${{ !cancelled() && steps.parity.outputs.summary != '' }}
+        run: |
+          rc=0
+          # --revision is the weights digest swap-live-replay.yml pins for this model.
+          python3 scripts/swap_parity_verdict.py "$RUNNER_TEMP/parity.json" "$RUNNER_TEMP/g07.tar" \
+            --model meta-llama/Meta-Llama-3-8B \
+            --live data/receipts/swap_live_replay_llama3_base_52755248292.json \
+            --revision 2a19e7532fb544cfd164c65a1b045bb415e14924890a8abee0ec84644f66f61f \
+            --tokenizer "$RUNNER_TEMP/llama3.json" --run-graders \
+            --out "$RUNNER_TEMP/verdict.json" > "$RUNNER_TEMP/verdict.md" || rc=$?
+          # Exit 4 still carries the verdict. Never mask the gate failure.
+          if [[ $rc == 0 || $rc == 4 ]]; then
+            tee -a "$GITHUB_STEP_SUMMARY" < "$RUNNER_TEMP/verdict.md"
+            summary=$(jq -ce '[(if .pass then 1 else 0 end), .live.passed, .live.cases]' "$RUNNER_TEMP/verdict.json")
+            echo "summary=$summary" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$rc"
       - name: Check Llama-3 token ids and verify the gate rejects the historical 155/158 pack
         run: |
           python3 -m pip install pytest PyYAML
@@ -160,6 +183,7 @@ jobs:
           RATE: ${{ needs.replay.outputs.rate }}
           QWEN2: ${{ needs.replay.outputs.qwen2 }}
           RECALL: ${{ needs.replay.outputs.recall }}
+          VERDICT: ${{ needs.replay.outputs.verdict }}
         with:
           script: |
             function numbers(raw, length) {
@@ -174,6 +198,7 @@ jobs:
             const rate = numbers(process.env.RATE, 3)
             const qwen2 = numbers(process.env.QWEN2, 6)
             const recall = numbers(process.env.RECALL, 4)
+            const verdict = numbers(process.env.VERDICT, 3)
             const recalled = i => recall ? `${recall[i]}/${recall[i + 1]} (${percent(recall[i] / recall[i + 1])})` : 'unavailable'
             const percent = n => `${(100 * n).toFixed(2)}%`
             const share = i => `${qwen2[i]}/${qwen2[i + 1]} (${percent(qwen2[i] / qwen2[i + 1])})`
@@ -184,12 +209,13 @@ jobs:
               marker,
               `### Swap replay: ${process.env.RESULT} · [${pr.head.sha.slice(0, 8)}](${run})`,
               '',
+              `**Llama 3 8B swap parity verdict: ${verdict ? (verdict[0] ? 'PASS' : 'FAIL') : 'unavailable'}** (PASS needs both the offline replay and the live receipt to re-derive). Live pass rate, not part of the verdict: ${verdict ? `${verdict[1]}/${verdict[2]} (${percent(verdict[1] / verdict[2])})` : 'unavailable'}`,
               `Parity — Llama 3 8B: ${parity ? percent(parity[0]) : 'unavailable'} · Qwen2 7B: ${parity ? percent(parity[1]) : 'unavailable'}`,
               `Frozen gate reference (v2): ${rate ? `${rate[0]}/${rate[1]} (${percent(rate[2])})` : 'unavailable'}`,
               `Qwen2 7B frozen pass rates — workflow evals: ${qwen2 ? share(0) : 'unavailable'} · failure datasets: ${qwen2 ? share(2) : 'unavailable'} · Remnic recall: ${qwen2 ? share(4) : 'unavailable'}`,
               `Remnic memory recall under each swap — Llama 3 8B: ${recalled(0)} · Qwen2 7B: ${recalled(2)}`,
               '',
-              'Offline reference evidence only. Parity includes correctly reproduced failures; neither model ran.'
+              'Neither model ran in this job. The live pass rate comes from a committed receipt; every other line is offline reference evidence. Parity includes correctly reproduced failures.'
             ].join('\n')
             const issue = {...context.repo, issue_number: pr.number}
             for await (const {data} of github.paginate.iterator(github.rest.issues.listComments, {...issue, per_page: 100})) {

@@ -543,6 +543,9 @@ def _read_responses(path, suite_task_ids: set) -> tuple[list[str], dict]:
             refusals.append(f"{path}: line {ln} ({tid!r}) has no string "
                             f"response")
             continue
+        if r.get("error") is not None:
+            refusals.append(f"{path}: line {ln} ({tid!r}) records a generation error")
+            continue
         if tid in rows:
             refusals.append(f"{path}: line {ln} duplicates task_id {tid!r}")
             continue

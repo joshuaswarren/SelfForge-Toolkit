@@ -53,6 +53,32 @@ jobs:
       - name: fixture matches its pinned fixture and manifest sha256
         run: python3 scripts/heldout_math.py --verify
 
+  # Always replay the recorded model outputs, regardless of Squeal's selection.
+  # The CLI exits nonzero for any verdict other than pass.
+  math-refusal-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Audit refusals on all 56 frozen math tasks
+        run: |
+          set -o pipefail
+          python3 scripts/refusal_audit.py \
+            --responses tests/fixtures/heldout_math/responses.jsonl \
+            --model Qwen/Qwen2.5-0.5B-Instruct-GGUF:q4_k_m \
+            | tee math-refusal-audit.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: math-refusal-audit
+          path: math-refusal-audit.json
+          if-no-files-found: error
+
   # Byte-compare the committed lxe corpus against a regeneration from the
   # pinned upstream rev. Always runs: squeal's python selection never sees
   # data/*.jsonl edits, so without this job a shipped response could be

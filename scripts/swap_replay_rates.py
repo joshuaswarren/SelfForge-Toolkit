@@ -31,13 +31,13 @@ def _swap(parity: dict[str, Any], model: str) -> dict[str, Any]:
 
 def pass_counts(parity: dict[str, Any], rate: dict[str, Any], model: str) -> dict[str, tuple[int, int]]:
     """(passed, total) per component. Refuses reports of two packs, and a component with no rows."""
-    _swap(parity, model)
+    memory = _swap(parity, model).get("memory") or parity["memory"]  # older receipts: one for all swaps
     if parity["pack"]["manifest_sha256"] != rate["manifest_sha256"]:
         raise ValueError("the parity and pass-rate reports are of different packs")
     counts = {
         "workflow_evals": (rate["aggregate"]["passed"], rate["aggregate"]["cases"]),
         "failure_datasets": (parity["failures"]["passed"], parity["failures"]["records"]),
-        "remnic_recall": (parity["memory"]["passed"], parity["memory"]["probes"]),
+        "remnic_recall": (memory["passed"], memory["probes"]),
     }
     for name, (_, total) in counts.items():
         if not total:

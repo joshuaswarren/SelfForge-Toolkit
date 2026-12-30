@@ -1,0 +1,1 @@
+{"task_id": "lean/dummy", "response": "```lean\nnamespace Dummy\n\ndef double (n : Nat) : Nat := n + n\n\ntheorem double_two : double 2 = 4 := by\n  rfl\n\ntheorem double_eq (n : Nat) : double n = n + n := by\n  rfl\n\nend Dummy\n```\n"}

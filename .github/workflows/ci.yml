@@ -111,6 +111,22 @@ jobs:
           python3 scripts/lean_kernel_proof_gate.py --check /tmp/lean-kernel-proofs-receipt.json
           python3 scripts/lean_kernel_proof_gate.py --check data/receipts/lean_kernel_proofs_receipt.json --suite coreglass/proofs/lean
 
+      # Every math-suite task marked formal_lan is proved again here by the
+      # Lean kernel; no proof, a refused proof or a stale committed receipt
+      # fails the job. The tests then show the gate going red on sorry, wrong
+      # proofs and redefined statements, with the same real toolchain.
+      - name: formal_lan math tasks need a Lean 4 kernel receipt
+        if: ${{ !cancelled() }}
+        run: python3 scripts/math_formal_gate.py --out-dir "$RUNNER_TEMP/math-formal" --check-dir data/receipts/math_formal
+      - name: formal_lan gate tests against real Lean
+        if: ${{ !cancelled() }}
+        env:
+          MATH_FORMAL_REQUIRE_LEAN: "1"
+        run: |
+          python3 -m venv "$RUNNER_TEMP/formal-venv"
+          "$RUNNER_TEMP/formal-venv/bin/pip" install -q pytest
+          "$RUNNER_TEMP/formal-venv/bin/python" -m pytest -q tests/test_math_formal_gate.py
+
   python:
     runs-on: ubuntu-latest
     timeout-minutes: 30

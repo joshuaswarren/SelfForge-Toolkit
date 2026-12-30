@@ -1,0 +1,14 @@
+{
+  "schema": "selfforge-math-suite/1",
+  "suite": "g45-formal-dummy",
+  "tasks": [
+    {
+      "task_id": "lean/dummy",
+      "split": "heldout",
+      "verification": "formal_lan",
+      "challenge": "challenges/Dummy.lean",
+      "instruction": "instructions/dummy.md",
+      "challenge_sha256": "aced0fa5c89946868e02f4e667540ae7d9b5d58cfeac994b7f31b549a884c0e3"
+    }
+  ]
+}

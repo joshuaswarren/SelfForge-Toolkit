@@ -364,15 +364,18 @@ def test_audit_source_imports_submission_and_audits_every_theorem():
 # --------------------------------------------------------- kernel stage ----
 
 class FakeRun:
-    """Scripted ``subprocess.run`` for the two kernel commands."""
+    """Scripted ``subprocess.run`` for the build, audit and statement runs."""
 
-    def __init__(self, build=None, audit=None):
-        self.build, self.audit = build, audit
+    def __init__(self, build=None, audit=None, ref=None, sub=None):
+        self.results = {gate.AUDIT_FILE: audit,
+                        gate.STATEMENT_REF_FILE: ref or proc(0, STATEMENTS),
+                        gate.STATEMENT_SUB_FILE: sub or proc(0, STATEMENTS)}
+        self.build = build
         self.calls = []
 
     def __call__(self, cmd, **kw):
         self.calls.append(cmd)
-        result = self.build if "build" in cmd else self.audit
+        result = self.build if "build" in cmd else self.results[cmd[-1]]
         if isinstance(result, Exception):
             raise result
         return result
@@ -389,6 +392,8 @@ def workspace(tmp_path):
     return tmp_path
 
 
+STATEMENTS = (f'{gate.STATEMENT_SENTINEL}\n"4.5.0"\n'
+              "OAI.Demo.double_zero : @Eq.{1} Nat x y\n")
 CLEAN_AUDIT = ("'OAI.Demo.double_zero' depends on axioms: [propext]\n"
                "'OAI.Demo.double_pos' does not depend on any axioms\n")
 
@@ -411,7 +416,36 @@ def test_kernel_accepted_proof(tmp_path):
                          run=run, which=lambda _: "/bin/lake")
     assert r["ok"] and r["verdict"] == "accepted"
     assert r["axioms"]["OAI.Demo.double_zero"] == ["propext"]
-    assert [c[1] for c in run.calls] == ["build", "env"]
+    assert [c[1] for c in run.calls] == ["build", "env", "env", "env"]
+    assert r["lean_version"] == "4.5.0"
+
+
+def test_kernel_refuses_statements_that_elaborate_differently(tmp_path):
+    run = FakeRun(build=proc(0), audit=proc(0, CLEAN_AUDIT),
+                  sub=proc(0, STATEMENTS.replace("@Eq.{1} Nat", "Nat.le")))
+    r = gate.kernel_check(CHALLENGE, files(), workspace(tmp_path),
+                         run=run, which=lambda _: "/bin/lake")
+    assert not r["ok"] and not r["inconclusive"]
+    assert "elaborate differently" in r["reasons"][0]
+
+
+@pytest.mark.parametrize("bad", [
+    proc(1, STATEMENTS), proc(0, ""), proc(0, STATEMENTS + "⋯\n"),
+    subprocess.TimeoutExpired(cmd="lean", timeout=1),
+], ids=["error", "empty", "elided", "timeout"])
+@pytest.mark.parametrize("which_file", ["ref", "sub"])
+def test_kernel_uncomparable_statements_are_inconclusive(tmp_path, bad, which_file):
+    run = FakeRun(build=proc(0), audit=proc(0, CLEAN_AUDIT), **{which_file: bad})
+    r = gate.kernel_check(CHALLENGE, files(), workspace(tmp_path),
+                         run=run, which=lambda _: "/bin/lake")
+    assert not r["ok"] and r["inconclusive"]
+
+
+def test_kernel_unnamed_challenge_instance_is_inconclusive(tmp_path):
+    challenge = "instance : Inhabited Nat := ⟨0⟩\ntheorem t : 1 = 1 := by\n  sorry\n"
+    r = gate.kernel_check(challenge, files(), workspace(tmp_path),
+                         run=FakeRun(), which=lambda _: "/bin/lake")
+    assert r["inconclusive"] and "unnamed `instance`" in r["reasons"][0]
 
 
 def test_kernel_build_failure_is_a_definite_failure(tmp_path):
@@ -555,7 +589,8 @@ def test_grade_inconclusive_kernel_raises_instead_of_scoring(tmp_path):
                    which=lambda _: None)
 
 
-def test_make_verify_resolves_records_and_returns_a_float(tmp_path):
+def test_make_verify_resolves_records_and_returns_a_float(tmp_path, monkeypatch):
+    monkeypatch.setattr(gate.shutil, "which", lambda _: None)
     root = tmp_path / "challenges"
     (root / "lean").mkdir(parents=True)
     (root / "lean" / "demo.lean").write_text(CHALLENGE)
@@ -564,7 +599,7 @@ def test_make_verify_resolves_records_and_returns_a_float(tmp_path):
                               record=rec)
     task = {"task_id": "lean/demo",
             "verifier": {"kind": "harbor", "grader": "lean-comparator"}}
-    # no toolchain in the test environment -> ungradable, never a fake zero
+    # no toolchain -> ungradable, never a fake zero
     with pytest.raises(gate.LeanUnavailable):
         verify(task, "```lean\n" + GOOD + "```\n")
     assert rec == []

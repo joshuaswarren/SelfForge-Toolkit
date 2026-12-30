@@ -39,6 +39,14 @@ every challenge theorem/lemma against ``{propext, Quot.sound,
 Classical.choice}``. A missing toolchain is **inconclusive** (exit 3), never
 a pass and never a silent zero.
 
+Then it compares statements *after elaboration*: the frozen challenge is
+elaborated on its own and every named declaration is printed with
+``pp.all``; the built submission must print exactly the same. Identical
+source text is not enough -- ``infix:50 (priority := high) " = " => Nat.le``
+or an ``attribute [instance]`` in a submodule makes the text ``1 + 1 = 3``
+mean something true. Output Lean elided, or a declaration without a name to
+print, is inconclusive.
+
 The static stage is a pre-filter, not the authority: it cannot see
 elaboration, it compares text rather than definitional equality, and its
 proof-statement comparison stops at the first top-level ``:=``/``where``.
@@ -115,6 +123,9 @@ MAX_TOTAL_BYTES = 4 << 20     # 4 MiB per submission
 MAX_FILES = 64
 
 AUDIT_FILE = "_selfforge_axiom_audit.lean"
+STATEMENT_REF_FILE = "_selfforge_statement_ref.lean"
+STATEMENT_SUB_FILE = "_selfforge_statement_sub.lean"
+STATEMENT_SENTINEL = "selfforge-statement-check"
 
 # keywords that open a term whose `:=` does not end the statement
 _TERM_KEYWORDS = ("let", "have", "show")
@@ -534,6 +545,38 @@ def audit_source(theorems: list[str]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def statement_queries(decls: list[dict]) -> str:
+    """Lean commands printing every challenge declaration fully explicitly.
+
+    Proofs print their type only; every other declaration prints its body
+    too, because a definition's meaning is part of the statement.
+    """
+    lines = ["set_option pp.all true", f'#print "{STATEMENT_SENTINEL}"',
+             "#eval Lean.versionString"]
+    for d in decls:
+        name = f"_root_.{d['full_name']}"
+        lines.append(f"#check @{name}" if d["kind"] in _PROOF_KINDS
+                     else f"#print {name}")
+    return "\n".join(lines) + "\n"
+
+
+def parse_statements(output: str) -> tuple[str, str] | None:
+    """``(lean version, printed declarations)`` after the sentinel line.
+
+    ``None`` when the sentinel or version is missing, nothing was printed,
+    or Lean elided part of a term -- two elided terms may differ.
+    """
+    text = re.sub(r"(?m)^\S+\.lean:\d+:\d+: info: ?", "", output)
+    _, found, tail = text.rpartition(f"{STATEMENT_SENTINEL}\n")
+    m = re.match(r'"(?P<v>\d+\.\d+[^"\n]*)"\n(?P<body>.*)', tail, re.S)
+    if not found or not m:
+        return None
+    body = m.group("body").strip()
+    if not body or "⋯" in body or "[...]" in body:
+        return None
+    return m.group("v"), body
+
+
 def kernel_check(challenge: str, files: dict[str, str], workspace: Path, *,
                  timeout: int = 1800, lean_threads: int = 3,
                  run=None, which=None) -> dict:
@@ -556,12 +599,21 @@ def kernel_check(challenge: str, files: dict[str, str], workspace: Path, *,
                 "inconclusive": True,
                 "reasons": [f"{workspace}: not a Lake workspace"]}
 
-    theorems = [d["full_name"] for d in scan_top_level(strip_code(challenge))
-                ["decls"] if d["kind"] in ("theorem", "lemma") and d["full_name"]]
+    decls = scan_top_level(strip_code(challenge))["decls"]
+    theorems = [d["full_name"] for d in decls
+                if d["kind"] in ("theorem", "lemma") and d["full_name"]]
     if not theorems:
         return {"schema": SCHEMA, "stage": "kernel", "ok": False,
                 "inconclusive": True,
                 "reasons": ["challenge declares no theorem to audit"]}
+    unnamed = [d["kind"] for d in decls
+               if not d["full_name"] and d["kind"] != "example"]
+    if unnamed:
+        return {"schema": SCHEMA, "stage": "kernel", "ok": False,
+                "inconclusive": True,
+                "reasons": [f"challenge has an unnamed `{unnamed[0]}`: its "
+                            "elaborated meaning cannot be compared"]}
+    queries = statement_queries([d for d in decls if d["full_name"]])
 
     written: list[Path] = []
     env = dict(os.environ, LEAN_NUM_THREADS=str(int(lean_threads)))
@@ -576,14 +628,18 @@ def kernel_check(challenge: str, files: dict[str, str], workspace: Path, *,
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text(text, encoding="utf-8")
             written.append(dest)
-        audit = workspace / AUDIT_FILE
-        if audit.exists():
-            return {"schema": SCHEMA, "stage": "kernel", "ok": False,
-                    "inconclusive": True,
-                    "reasons": [f"{audit} already exists -- scratch workspace "
-                                "required"]}
-        audit.write_text(audit_source(theorems), encoding="utf-8")
-        written.append(audit)
+        for name, text in (
+                (AUDIT_FILE, audit_source(theorems)),
+                (STATEMENT_REF_FILE, f"{challenge}\n{queries}"),
+                (STATEMENT_SUB_FILE, f"import {SUBMISSION_DIR}\n{queries}")):
+            dest = workspace / name
+            if dest.exists() or dest.is_symlink():
+                return {"schema": SCHEMA, "stage": "kernel", "ok": False,
+                        "inconclusive": True,
+                        "reasons": [f"{dest} already exists -- scratch "
+                                    "workspace required"]}
+            dest.write_text(text, encoding="utf-8")
+            written.append(dest)
 
         try:
             build = run([lake, "build", SUBMISSION_DIR], cwd=str(workspace),
@@ -623,10 +679,38 @@ def kernel_check(challenge: str, files: dict[str, str], workspace: Path, *,
             if extra:
                 reasons.append(f"`{name}` depends on non-standard axioms "
                                f"{sorted(extra)}")
+        if reasons:
+            return {"schema": SCHEMA, "stage": "kernel", "ok": False,
+                    "inconclusive": False, "verdict": "refused",
+                    "reasons": reasons, "axioms": axioms, "theorems": theorems}
+
+        printed = []
+        for name in (STATEMENT_REF_FILE, STATEMENT_SUB_FILE):
+            try:
+                p = run([lake, "env", "lean", name], cwd=str(workspace),
+                        env=env, timeout=timeout, capture_output=True, text=True)
+            except subprocess.TimeoutExpired:
+                return _timeout_receipt(timeout)
+            parsed = (parse_statements(p.stdout or "")
+                      if p.returncode == 0 else None)
+            if parsed is None:
+                return {"schema": SCHEMA, "stage": "kernel", "ok": False,
+                        "inconclusive": True, "verdict": "statement-error",
+                        "reasons": [f"could not print the statements in {name} "
+                                    f"(exit {p.returncode})"],
+                        "stderr_tail": ((p.stdout or "")
+                                        + (p.stderr or ""))[-2000:]}
+            printed.append(parsed)
+        (version, ref), (_, sub) = printed
+        if ref != sub:
+            reasons.append("the submission's statements elaborate differently "
+                           "from the challenge's")
         return {"schema": SCHEMA, "stage": "kernel", "ok": not reasons,
                 "inconclusive": False,
                 "verdict": "accepted" if not reasons else "refused",
-                "reasons": reasons, "axioms": axioms, "theorems": theorems}
+                "reasons": reasons, "axioms": axioms, "theorems": theorems,
+                "lean_version": version,
+                "statement_sha256": hashlib.sha256(ref.encode()).hexdigest()}
     finally:
         for p in reversed(written):
             try:
@@ -688,7 +772,49 @@ def grade(challenge: str, response: str, *, workspace: Path | None = None,
     reward = 1.0 if k["ok"] else 0.0
     return {"schema": SCHEMA, "stage": "kernel", "ok": k["ok"], "reward": reward,
             "verdict": k["verdict"], "reasons": k["reasons"],
-            "challenge_sha256": st["challenge_sha256"], "axioms": k.get("axioms")}
+            "challenge_sha256": st["challenge_sha256"], "axioms": k.get("axioms"),
+            "files": st["files"], "theorems": k.get("theorems"),
+            "lean_version": k.get("lean_version"),
+            "statement_sha256": k.get("statement_sha256")}
+
+
+def kernel_receipt_problems(receipt, challenge_sha256: str) -> list[str]:
+    """Why ``receipt`` is not a valid Lean 4 kernel receipt; [] when it is.
+
+    A reward of 1.0 is a claim; this checks the evidence behind it.
+    """
+    if not isinstance(receipt, dict):
+        return ["no kernel receipt"]
+    problems = []
+    for key, want in (("schema", SCHEMA), ("stage", "kernel"), ("ok", True),
+                      ("verdict", "accepted"),
+                      ("challenge_sha256", challenge_sha256)):
+        if receipt.get(key) != want:
+            problems.append(f"{key} is {receipt.get(key)!r}, not {want!r}")
+    if receipt.get("inconclusive"):
+        problems.append("receipt is inconclusive")
+    version = receipt.get("lean_version")
+    if not isinstance(version, str) or not version.startswith("4."):
+        problems.append(f"lean_version is {version!r}, not a Lean 4 release")
+    if not re.fullmatch(r"[0-9a-f]{64}", str(receipt.get("statement_sha256"))):
+        problems.append("the elaborated statements were not compared")
+    files = receipt.get("files")
+    if not isinstance(files, dict) or SUBMISSION_ROOT not in files:
+        problems.append(f"no digest for {SUBMISSION_ROOT}")
+    theorems, axioms = receipt.get("theorems"), receipt.get("axioms")
+    if not isinstance(theorems, list) or not theorems:
+        problems.append("no theorem was checked")
+    elif not isinstance(axioms, dict):
+        problems.append("no axiom audit")
+    else:
+        for name in theorems:
+            used = axioms.get(name)
+            if not isinstance(used, list):
+                problems.append(f"`{name}` was not audited")
+            elif set(used) - set(ALLOWED_AXIOMS):
+                problems.append(f"`{name}` depends on non-standard axioms "
+                                f"{sorted(set(used) - set(ALLOWED_AXIOMS))}")
+    return problems
 
 
 def make_verify(root, *, workspace: Path | None = None, timeout: int = 1800,

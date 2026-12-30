@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""CI gate: every ``formal_lan`` math task needs a real Lean 4 kernel receipt.
+
+Finds every ``selfforge-math-suite/1`` manifest in the repository, and for
+each split holding a task with ``"verification": "formal_lan"`` runs
+``math_eval.py`` on the ``responses.jsonl`` next to the manifest in a fresh
+Lake workspace. Nothing is taken from a committed receipt: Lean checks each
+proof in this run, and ``--check-dir`` additionally requires the committed
+receipts to match what this run produced, byte for byte.
+
+A marked task with no recorded proof, a refused proof, or no Lean toolchain
+fails the gate. So does finding no marked task at all: a gate with nothing to
+check proves nothing.
+
+Exit codes: 0 pass, 44 refuse/fail, 3 inconclusive (e.g. no ``lake``).
+
+Usage:
+    python3 scripts/math_formal_gate.py --out-dir out \\
+        --check-dir data/receipts/math_formal
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import math_eval  # noqa: E402
+
+RESPONSES = "responses.jsonl"
+
+# No Mathlib: the pinned CI toolchain is bare Lean 4.
+LAKEFILE = """import Lake
+open Lake DSL
+
+package selfforge_math_eval
+
+lean_lib Submission
+"""
+
+
+def find_suites(root: Path) -> list[Path]:
+    """Every suite manifest git knows about or would add under ``root``."""
+    listed = subprocess.run(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard",
+         "--", "*.json"],
+        cwd=root, check=True, capture_output=True, text=True).stdout
+    paths = sorted({root / rel for rel in listed.split("\0") if rel})
+    return [p for p in paths if p.is_file()
+            and f'"{math_eval.SUITE_SCHEMA}"' in p.read_text(
+                encoding="utf-8", errors="replace")]
+
+
+def formal_splits(manifest: Path) -> list[str]:
+    """Splits of ``manifest`` that hold at least one formal task.
+
+    Raises ``ValueError`` on a manifest that is malformed in any way: a mark
+    that cannot be read must not be a mark that is skipped.
+    """
+    suite = json.loads(manifest.read_text(encoding="utf-8"))
+    refusals = math_eval.check_suite(suite, manifest.parent)
+    if refusals:
+        raise ValueError("; ".join(refusals))
+    return sorted({t["split"] for t in suite["tasks"]
+                   if t.get("verification") in math_eval.FORMAL_MARKS})
+
+
+def run_gate(root: Path, out_dir: Path, check_dir: Path | None = None) -> int:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    codes, produced = [], set()
+    for manifest in find_suites(root):
+        rel = manifest.relative_to(root)
+        try:
+            splits = formal_splits(manifest)
+        except ValueError as e:
+            print(f"[formal-gate] FAIL {rel}: {e}", file=sys.stderr)
+            codes.append(math_eval.REFUSE)
+            continue
+        for split in splits:
+            name = f"{'_'.join(rel.with_suffix('').parts)}.{split}.json"
+            produced.add(name)
+            out = out_dir / name
+            with tempfile.TemporaryDirectory(prefix="math-formal-") as tmp:
+                workspace = Path(tmp)
+                (workspace / "lakefile.lean").write_text(LAKEFILE,
+                                                         encoding="utf-8")
+                rc = math_eval.main([
+                    "--suite", str(manifest), "--split", split,
+                    "--responses", str(manifest.parent / RESPONSES),
+                    "--workspace", str(workspace), "--out", str(out)])
+            if rc == 0 and check_dir is not None:
+                committed = check_dir / name
+                if (not committed.is_file()
+                        or committed.read_bytes() != out.read_bytes()):
+                    print(f"[formal-gate] {committed} is missing or stale; "
+                          f"commit the receipt this run wrote to {out}",
+                          file=sys.stderr)
+                    rc = math_eval.REFUSE
+            print(f"[formal-gate] {'PASS' if rc == 0 else 'FAIL'} {rel} "
+                  f"split={split} exit={rc}")
+            codes.append(rc)
+    if check_dir is not None:
+        for p in sorted(check_dir.glob("*.json")):
+            if p.name not in produced:
+                print(f"[formal-gate] FAIL {p}: no formal task produces this "
+                      "receipt", file=sys.stderr)
+                codes.append(math_eval.REFUSE)
+    if not produced and not codes:
+        print("[formal-gate] FAIL: no task is marked formal_lan",
+              file=sys.stderr)
+        return math_eval.REFUSE
+    if math_eval.REFUSE in codes:
+        return math_eval.REFUSE
+    return max(codes)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--root", type=Path,
+                    default=Path(__file__).resolve().parent.parent)
+    ap.add_argument("--out-dir", type=Path, required=True,
+                    help="where this run's receipts are written")
+    ap.add_argument("--check-dir", type=Path,
+                    help="committed receipts that must match this run")
+    a = ap.parse_args(argv)
+    return run_gate(a.root.resolve(), a.out_dir, a.check_dir)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

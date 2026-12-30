@@ -30,6 +30,11 @@ on:
       - '.github/workflows/swap-replay.yml'
   push:
     branches: [main]
+    tags:
+      # A new base-model artifact tag (base-model/<name>) re-runs the two-model swap replay:
+      # a new base-model artifact must carry the Remnic recall parity verdict with it, not
+      # only changes to the replay inputs. GitHub does not apply `paths` to tag pushes.
+      - 'base-model/**'
     paths: *replay_paths
 
 permissions: {}
@@ -192,6 +197,39 @@ jobs:
             echo "summary=$summary" >> "$GITHUB_OUTPUT"
           fi
           exit "$rc"
+      # The verdict receipts exist only when their steps ran to completion; a refusal leaves
+      # nothing behind. This check runs even after a red step, so the failure names the verdict.
+      - name: Require a passing Remnic recall parity verdict from both swaps
+        id: verdict_gate
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          status=0
+          echo '### G07: Remnic recall parity verdict gate (both swaps must PASS)' > "$RUNNER_TEMP/verdict-gate.md"
+          for pair in "meta-llama/Meta-Llama-3-8B verdict.json" "Qwen/Qwen2-7B verdict-qwen2.json"; do
+            read -r model receipt <<< "$pair"
+            path="$RUNNER_TEMP/$receipt"
+            if [[ ! -f "$path" || ! -s "$path" ]]; then
+              echo "::error::$model: the Remnic recall parity verdict is missing — $path was not written (the verdict step was refused or never ran)"
+              echo "- $model: **MISSING** — no verdict receipt at $receipt." >> "$RUNNER_TEMP/verdict-gate.md"
+              status=1
+              continue
+            fi
+            jq -r '"- \(.model): verdict \(if .pass then "PASS" else "FAIL" end) — Remnic recall \(if .remnic_recall.pass then "PASS" else "FAIL" end), \(.remnic_recall.passed)/\(.remnic_recall.total) vs frozen baseline \(.remnic_recall.baseline_passed)/\(.remnic_recall.baseline_total)"' \
+              "$path" >> "$RUNNER_TEMP/verdict-gate.md" || status=1
+            # PASS needs the whole verdict, and the recall line itself must meet the frozen
+            # baseline it names: a receipt whose flags disagree with its numbers is not a PASS.
+            if ! jq -e --arg model "$model" '
+              .schema == "selfforge/swap-parity-verdict/v1" and .model == $model and .pass == true and
+              .remnic_recall.pass == true and .remnic_recall.below_baseline == false and
+              .remnic_recall.passed >= .remnic_recall.baseline_passed
+            ' "$path" > /dev/null; then
+              echo "::error::$model: the Remnic recall parity verdict is not a PASS — see $receipt"
+              status=1
+            fi
+          done
+          tee -a "$GITHUB_STEP_SUMMARY" < "$RUNNER_TEMP/verdict-gate.md"
+          exit "$status"
       - name: Check Llama-3 token ids and verify the gate rejects the historical 155/158 pack
         run: |
           python3 -m pip install pytest PyYAML

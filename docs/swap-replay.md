@@ -172,6 +172,20 @@ are printed next to the verdicts and do not decide them: PASS means the evidence
 either model matches the baseline. To use a newer live receipt, change its path in the step and in
 the workflow's `paths`.
 
+The step `Require a passing Remnic recall parity verdict from both swaps` is the check on those
+verdicts. It runs even after a red step, and fails the job when a verdict receipt is missing (a
+refusal leaves none behind) or is not a PASS: the receipt must be `selfforge/swap-parity-verdict/v1`
+for that model with `pass` and `remnic_recall.pass` both true, and its recall line must meet the
+frozen baseline it names — a receipt whose flags disagree with its numbers is not a PASS. Each swap
+gets one line in the log and summary.
+
+A push of a new base-model artifact tag (`base-model/<name>`, such as `base-model/qwen2-7b`) runs
+this whole job too: a new base-model artifact must carry the Remnic recall parity verdict with it,
+so the tag-triggered run replays the same two-model swap replay and fails when that verdict is
+missing or non-pass, exactly like any other run. GitHub does not evaluate `paths` filters on tag
+pushes, so the tag filter has its own list next to `branches`; `workflow_dispatch` still runs the
+job by hand.
+
 Each run uploads the artifact `g07-parity-verdict`: `parity.json` (both swaps, with their regraded
 pass rates), `verdict.json` (Llama-3-8B) and `verdict-qwen2.json`. It is uploaded on a parity or
 pass-rate miss too; a refused replay produces no report, so the job fails without one.

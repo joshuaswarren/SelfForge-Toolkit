@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -236,6 +238,103 @@ def test_ci_runs_the_step_on_the_pinned_weights_and_does_not_mask_it(model, path
     live = yaml.safe_load((workflows / "swap-live-replay.yml").read_text())
     base = next(row for row in live["jobs"]["measure"]["strategy"]["matrix"]["include"] if row["model"] == model)
     assert f"--revision {base['sha256']}" in found["run"]
+
+
+# --- CI wiring: the base-model artifact tag trigger and the Remnic recall verdict gate ---
+
+
+@pytest.fixture
+def verdict_gate():
+    """Run the workflow's verdict-gate step with bash, over receipts placed in RUNNER_TEMP."""
+    yaml = pytest.importorskip("yaml")
+    workflow = yaml.safe_load((ROOT / ".github/workflows/swap-replay.yml").read_text())
+    gate = next(step for step in workflow["jobs"]["replay"]["steps"] if step.get("id") == "verdict_gate")
+
+    def check(receipts: dict[str, object]) -> int:
+        temp = Path(os.environ.get("TMPDIR", "/tmp")) / f"g07-gate-{os.getpid()}"
+        temp.mkdir(exist_ok=True)
+        for name, receipt in receipts.items():
+            path = temp / name
+            if isinstance(receipt, str):  # malformed or empty on purpose
+                path.write_text(receipt)
+            elif receipt is not None:
+                path.write_text(json.dumps(receipt))
+        env = {**os.environ, "RUNNER_TEMP": str(temp), "GITHUB_STEP_SUMMARY": str(temp / "summary.md")}
+        try:
+            return subprocess.run(["bash", "-eo", "pipefail", "-c", gate["run"]], env=env).returncode
+        finally:
+            import shutil
+
+            shutil.rmtree(temp, ignore_errors=True)
+
+    return check
+
+
+def test_ci_runs_the_two_model_replay_on_a_new_base_model_artifact_tag():
+    """A push of a base-model/** tag runs the full two-model swap replay job.
+
+    `paths` cannot gate the tag push: GitHub does not evaluate path filters for tags, which is
+    exactly why the tag filter needs its own list next to `branches`.
+    """
+    yaml = pytest.importorskip("yaml")
+    workflow = yaml.safe_load((ROOT / ".github/workflows/swap-replay.yml").read_text())
+    push = workflow[True]["push"]  # YAML 1.1 reads the key `on` as true
+    assert push["tags"] == ["base-model/**"]
+    assert push["branches"] == ["main"]
+    assert workflow[True]["workflow_dispatch"] is None
+    assert workflow["jobs"]["replay"]["name"] == "g07/swap-replay-parity"
+    # The two-model replay, not a lighter variant: both swaps, both verdicts, the aggregate gate.
+    ids = [step.get("id") for step in workflow["jobs"]["replay"]["steps"]]
+    for wanted in ("parity", "recall", "verdict", "verdict_qwen2", "verdict_gate", "pass_rates"):
+        assert wanted in ids
+
+
+def test_ci_gate_requires_a_passing_remnic_recall_verdict_from_both_swaps(judge, verdict_gate, tmp_path):
+    """The gate accepts the real verdicts and fails a missing or non-pass Remnic recall verdict."""
+    assert judge()[0] == 0
+    llama = json.loads((tmp_path / "verdict.json").read_text())
+    code, qwen, _ = judge(model=QWEN, receipt=QWEN_RECEIPT)
+    assert code == 0 and llama["pass"] is True and qwen["pass"] is True
+    good = {"verdict.json": llama, "verdict-qwen2.json": qwen}
+    assert verdict_gate(good) == 0
+
+    def broken(how):
+        receipts = json.loads(json.dumps(good))
+        how(receipts)
+        return receipts
+
+    # Missing: a refusal or a red step leaves no receipt behind, and the check must still run.
+    assert verdict_gate({}) != 0
+    assert verdict_gate({"verdict-qwen2.json": qwen}) != 0
+    assert verdict_gate({"verdict.json": llama}) != 0
+    # Non-pass: a FAIL verdict, a recall line that misses or disagrees with its own numbers,
+    # receipts swapped between models, a foreign schema, and unparsable or empty files.
+    assert verdict_gate(broken(lambda rs: rs["verdict.json"].update(**{"pass": False}))) != 0
+    assert verdict_gate(broken(lambda rs: rs["verdict.json"]["remnic_recall"].update(**{"pass": False}))) != 0
+    assert verdict_gate(broken(lambda rs: rs["verdict.json"]["remnic_recall"].update(passed=3))) != 0
+    assert verdict_gate(broken(lambda rs: rs["verdict.json"]["remnic_recall"].update(below_baseline=True))) != 0
+    swapped = {"verdict.json": qwen, "verdict-qwen2.json": llama}
+    assert verdict_gate(swapped) != 0
+    assert verdict_gate(broken(lambda rs: rs["verdict-qwen2.json"].update(schema="selfforge/swap-parity-verdict/v0"))) != 0
+    assert verdict_gate({"verdict.json": "{not json", "verdict-qwen2.json": qwen}) != 0
+    assert verdict_gate({"verdict.json": "", "verdict-qwen2.json": qwen}) != 0
+
+
+def test_ci_gate_runs_after_a_red_step_and_reports_the_missing_verdict():
+    yaml = pytest.importorskip("yaml")
+    job = yaml.safe_load((ROOT / ".github/workflows/swap-replay.yml").read_text())["jobs"]["replay"]
+    ids = [step.get("id") for step in job["steps"]]
+    assert ids.index("verdict") < ids.index("verdict_qwen2") < ids.index("verdict_gate")
+    gate = next(step for step in job["steps"] if step.get("id") == "verdict_gate")
+    assert gate["if"] == "${{ !cancelled() }}"  # also runs when a verdict step already failed
+    assert not gate.get("continue-on-error")
+    assert '"meta-llama/Meta-Llama-3-8B verdict.json" "Qwen/Qwen2-7B verdict-qwen2.json"' in gate["run"]
+    assert 'path="$RUNNER_TEMP/$receipt"' in gate["run"]
+    assert "::error::" in gate["run"] and "is missing" in gate["run"] and "is not a PASS" in gate["run"]
+    # The verdict steps themselves never mask a failure either.
+    for step_id in ("verdict", "verdict_qwen2"):
+        found = next(step for step in job["steps"] if step.get("id") == step_id)
+        assert 'exit "$rc"' in found["run"] and not found.get("continue-on-error")
 
 
 def test_ci_uploads_both_verdicts_even_when_the_pass_rate_gate_fails():

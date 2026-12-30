@@ -27,9 +27,12 @@ Darkhorse is private. --without-darkhorse runs the other four, and the receipt
 then says INCOMPLETE, never PASS. --plant-outbound makes one swallowed attempt,
 to show that the run fails.
 
+The receipt is read back after it is written. The run fails unless the file
+itself has `outbound_cloud_calls` equal to 0, in total and for each project run.
+
 Exit codes: 0 every requested step passed and nothing tried to leave; 1 a step
-failed; 2 bad arguments, or attempts could not be counted; 3 something tried
-to leave.
+failed; 2 bad arguments, or attempts could not be counted, or the receipt does
+not show zero; 3 something tried to leave.
 """
 
 import argparse
@@ -46,7 +49,7 @@ import tempfile
 import time
 import types
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 import airgap_stack_parts as parts
@@ -287,6 +290,19 @@ def build_receipt(report: dict | None, revisions: dict[str, dict], error: str | 
     }
 
 
+def receipt_problem(path: Path, ran: Iterable[str]) -> str | None:
+    """Why the receipt on disk does not show zero outbound calls, or None if it does."""
+    receipt = json.loads(path.read_text(encoding="utf-8"))
+    rows = {"receipt": receipt, **{name: receipt.get("components", {}).get(name, {}) for name in ran}}
+    for where, row in rows.items():
+        if "outbound_cloud_calls" not in row:
+            return f"{where}: outbound_cloud_calls is missing"
+        calls = row["outbound_cloud_calls"]
+        if type(calls) is not int or calls != 0:  # type(): False == 0
+            return f"{where}: outbound_cloud_calls is {calls!r}, not 0"
+    return None
+
+
 def parse(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--repo", action="append", default=[], metavar="NAME=PATH")
@@ -330,7 +346,12 @@ def main(argv: list[str]) -> int:
             error = str(why)
     code, receipt = build_receipt(report, {name: revision(repo) for name, repo in args.repos.items()}, error)
     args.receipt.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-    count = "uncounted" if receipt["outbound_cloud_calls"] is None else receipt["outbound_cloud_calls"]
+    problem = receipt_problem(args.receipt, args.repos)
+    if code == PASSED and problem:
+        code, error = CANNOT_COUNT, problem
+        receipt |= {"verdict": "FAIL", "error": error}  # the kept file must not say PASS
+        args.receipt.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    count = "uncounted" if receipt.get("outbound_cloud_calls") is None else receipt["outbound_cloud_calls"]
     print(f"[airgap-stack] {receipt['verdict']}: outbound cloud calls: {count}" + (f"; {error}" if error else ""))
     return code
 

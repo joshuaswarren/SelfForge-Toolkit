@@ -206,7 +206,9 @@ python3 tools/airgap_stack_smoke.py --receipt receipt.json \
 Remnic's server and NeuralSplice's `splice-engine-door` must be built first. The
 receipt has one `verdict`, one `outbound_cloud_calls`, and the commit, verdict
 and calls of each project. The count is `null`, and the run fails, if attempts
-could not be counted.
+could not be counted. After writing the receipt the tool reads it back, and
+fails the run if `outbound_cloud_calls` is missing or not 0, in total or for any
+project that ran.
 
 Darkhorse is private, so the run of all five is in its own CI. The
 `airgap-stack-smoke` workflow here runs the other four, and its receipt says

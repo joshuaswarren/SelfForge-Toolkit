@@ -778,6 +778,8 @@ licenses + provenance beside each tree):
   connection; `docs/airgap-audit.md` says what air-gapped mode does to each
 - `tools/airgap_log.py`: writes one egress log for SelfForge and its sibling
   projects, with the evidence that each call site is blocked
+- `tools/airgap_verdict.py`: turns the five projects' egress receipts into one
+  pass/fail verdict
 - `tests/` — pytest suite covering DPG, GSQ-RCO quantization, whole-program
   speedup-coverage grading, ArtRL + RSI-Audit, DPG A/B eval, and GGUF
   LoRA training

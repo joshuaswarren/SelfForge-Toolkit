@@ -221,6 +221,32 @@ other four with SelfForge's egress receipt, and its own receipt says
 `INCOMPLETE`, not `PASS`. It runs daily and on pull requests that touch the smoke
 or the scripts it audits.
 
+## One verdict from the five receipts
+
+Each project also has its own egress audit, which reaches code the shared run
+does not. The `g16/airgap-verdict` job, in the same workflow, reads the five
+receipts and gives one `PASS` or `FAIL`, in the job summary and in the
+`airgap-verdict` artifact:
+
+```bash
+python3 tools/airgap_verdict.py RECEIPT_DIR --out verdict.json \
+  --recorded darkhorse=data/receipts/darkhorse_airgap.json
+```
+
+It fails if any receipt is missing, is of the wrong kind, has no count, counts a
+call, or says its audit did not pass.
+
+SelfForge, NeuralSplice, Remnic and Coreglass are audited in that workflow run.
+**Darkhorse is not:** its receipt is copied from a run of its private CI, and the
+verdict names that run and its date. The verdict fails when the copy is more than
+30 days old. To renew it, take `darkhorse.json` from the "print the egress
+receipts" step of a passing `airgap-stack-smoke` run in Darkhorse, and put its
+`schema`, `verdict`, `outbound_cloud_calls` and `commit` under `receipt` in
+`data/receipts/darkhorse_airgap.json`, with that run's `run_id` and start time.
+The other fields stay out because this repository is public.
+
+## Limits of the shared run
+
 What it does not show:
 
 - The model is random and tiny. This tests the wiring, not the answers.

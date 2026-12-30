@@ -1,0 +1,90 @@
+{
+  "schema": "selfforge-g08-verified-win-harvest/1",
+  "generated_from": "scripts/rsi3_stage_verified_wins.py over the RSI-3 trace pool, snapshot 2026-12-30T02:15Z (run on worker-j2; inputs copied read-only from spark:/mnt/offload/selfforge-rsi3-traces and jw16:scratch/wH4-rsi)",
+  "min_speedup": 1.02,
+  "runs_executed": 0,
+  "reproduce": "python3 scripts/rsi3_stage_verified_wins.py --traces apple-silicon-verified-traces.jsonl colab-l4-sm89-triton-verified-traces-r3-vs-compile.jsonl data/receipts/gen7_r6_triton_verified_traces_all.jsonl colab-l4-sm89-triton-verified-traces-v2.jsonl colab-l4-sm89-triton-verified-traces.jsonl verified-traces-tc.jsonl verified-traces.jsonl --out staged --trajectory-out staged/trajectories.jsonl --trajectory-target 500  # trace pool: spark:/mnt/offload/selfforge-rsi3-traces (hashes pinned above)",
+  "inputs": [
+    {
+      "file": "apple-silicon-verified-traces.jsonl",
+      "rows": 501,
+      "sha256": "c9bf31acc9abc2f63a9dfae976213c2400844f53cb6c9814aeef172a507fa601",
+      "staged": 501,
+      "note": "spark drain archive, rows through 2026-12-30T00:19:24Z"
+    },
+    {
+      "file": "colab-l4-sm89-triton-verified-traces-r3-vs-compile.jsonl",
+      "rows": 31,
+      "sha256": "2fa0af2d3050a956e747e2d11afbb4cf95815f8f0d886070e9ab4285b645fd2d",
+      "staged": 30
+    },
+    {
+      "file": "data/receipts/gen7_r6_triton_verified_traces_all.jsonl",
+      "rows": 56,
+      "sha256": "a4d2a715e4126eda8a569e1ff95024132d6cc19b58bce169901ec374180a4999",
+      "staged": 54,
+      "note": "committed in the repository"
+    },
+    {
+      "file": "colab-l4-sm89-triton-verified-traces-v2.jsonl",
+      "rows": 32,
+      "sha256": "f13d1e9bc3a26c0fe431308ed53e678a32060b40bfc8d09db030546acb9b6454",
+      "staged": 0
+    },
+    {
+      "file": "colab-l4-sm89-triton-verified-traces.jsonl",
+      "rows": 29,
+      "sha256": "7f2cd4261e5ca1ba91d84d88ab59ccf22b34852b8442942fb38828faadd363c7",
+      "staged": 0
+    },
+    {
+      "file": "verified-traces-tc.jsonl",
+      "rows": 219,
+      "sha256": "f8323697ee92754d4f0cbbaf3e8aa8b0d773f1ddb980e151662eb94327de904e",
+      "staged": 0,
+      "note": "jw16 live file, supersedes the frozen 85-row drain copy"
+    },
+    {
+      "file": "verified-traces.jsonl",
+      "rows": 2743,
+      "sha256": "ecf7892f0416bc66eddf1e600cfcd85d75fe8f1fce99aa8b093c416098301785",
+      "staged": 0,
+      "note": "spark drain archive, rows through 2026-12-30T01:40:19Z"
+    }
+  ],
+  "verified_wins": {
+    "staged": 585,
+    "unique_candidates": 585,
+    "skipped": 3026,
+    "speedup_vs_compiled_baseline": {
+      "min": 1.0205,
+      "median": 1.2601,
+      "max": 48.6139
+    },
+    "matched_abba_receipts": 585,
+    "growth_since_2026-12-29_batch": {
+      "apple_silicon_rows": "458 -> 501",
+      "verified_traces_rows": "2716 -> 2743",
+      "staged_wins": "542 -> 585"
+    }
+  },
+  "skipped_reasons": {
+    "grade=reject": 2964,
+    "missing_matched_abba_medians": 59,
+    "grade=tie": 3
+  },
+  "rd_trajectories": {
+    "schema": "selfforge-rd-trajectory/1",
+    "target": 500,
+    "verified": 0,
+    "emitted": 0,
+    "rows_evaluated": 3611,
+    "reason": "no harvested row records hypothesis, commit_sha, coreglass_profile or hardware_id",
+    "missing_field_breakdown": {
+      "missing_hypothesis+commit_sha+coreglass_profile+hardware_id": 3582,
+      "missing_trace_id+hypothesis+commit_sha+coreglass_profile+hardware_id": 29
+    },
+    "loop_context_journal": "none exists in the repository, its history, or the loop hosts (jw16, spark checked 2026-12-29); the live loops (apple-rsi3, wH4-rsi, gb10) write no hypothesis, no commit_sha, no coreglass_profile and no hardware_id in-band or out-of-band",
+    "unblock": "the loops themselves must record the four fields per turn, in-band or in a --loop-context journal keyed by trace_id: the hypothesis the turn tests, the commit the patch applies to, the Coreglass profile counters measured at turn time, and the hardware id. The stager deliberately fills in nothing the loop did not record, so historical rows cannot close the loop retroactively."
+  }
+}

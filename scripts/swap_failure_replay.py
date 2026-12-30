@@ -33,10 +33,10 @@ def replay(parity: dict[str, Any], models: list[str]) -> dict[str, Any]:
         if model not in swaps:
             raise ValueError(f"the parity report has no swap onto {model}")
         swap = swaps[model]
-        if not swap.get("failures"):
+        if not swap.get("failures") or not swap.get("tokenization"):
             raise ValueError(f"the parity report did not replay the failure datasets under {model}")
-        failures, memory = swap["failures"], parity["memory"]
-        evals = (swap["tokenization"] or {}).get("evals") or parity["evals"]
+        failures, memory = swap["failures"], swap["memory"]
+        evals = swap["tokenization"]["evals"]
         if not failures["regraded"]:
             raise ValueError(f"no failure record names a graded case under {model}")
         rates = {"workflow_evals": _rate("workflow_evals", evals["passed"], evals["cases"]),

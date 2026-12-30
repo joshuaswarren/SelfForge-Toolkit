@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from scripts.gen8_code_similarity import documents
+
 from .frontier_sources import COMMIT, REPO, check_names, reverse_queries, text
 from .reverse_query import check_public
 
@@ -45,11 +47,13 @@ def _validate_task(task):
     if not REPO.fullmatch(source.get("repo", "")) or not COMMIT.fullmatch(source.get("base_commit", "")):
         raise ValueError("task needs a repository and a pinned checkout commit")
     check_names(task.get("required_checks"))
+    _screen(task)
 
 
 def _schedule(tasks, checkpoint, samples):
     if not text(checkpoint) or type(samples) is not int or samples < 1:
         raise ValueError("checkpoint must be pinned by the runner and samples must be positive")
+    check_public(checkpoint)
     for i, task in enumerate(tasks):
         _validate_task(task)
         source = task["source"]
@@ -147,9 +151,11 @@ def _attempt(task, job, run, verify):
     # The grader sees the live workspace, but no other rollout can inherit it.
     with TemporaryDirectory(prefix="frontier-sft-") as directory:
         workspace = Path(directory)
-        turns = _turns(job, run(deepcopy(job), workspace))
+        # A runner can reuse its response buffer. Freeze the exact turns being graded.
+        turns = deepcopy(_turns(job, run(deepcopy(job), workspace)))
         if turns is None:
             return None
+        _screen(turns)
         results = verify(deepcopy({"task": task, "rollout": job, "turns": turns}), workspace)
     required = task["required_checks"]
     if _object_fields(results, set(required)) and all(type(v) is bool for v in results.values()):
@@ -172,7 +178,12 @@ def _strings(value):
         for child in value:
             yield from _strings(child)
     elif isinstance(value, str):
-        yield value
+        yield from documents(value)
+
+
+def _screen(record):
+    for field in _strings(record):
+        check_public(field)
 
 
 def _fingerprints(hint):
@@ -190,10 +201,16 @@ def _has_hint(row, hint):
     return any(phrase in field for field in normalized for phrase in denied)
 
 
+def _guided_job(job, hint, suffix=":hint"):
+    system, user = job["messages"]
+    guided = system | {"content": f"{system['content']}\n\n{HINT_MARKER}\n{hint}"}
+    return job | {"rollout_id": job["rollout_id"] + suffix, "messages": [guided, user]}
+
+
 def verify_hint_stripped(clean_job, attempt, hint=""):
     """Require the original clean context and reject all known hint fingerprints."""
     context = ("messages", "tools", "checkout", "checkpoint")
-    if any(attempt.request[key] != clean_job[key] for key in context):
+    if attempt.failed_checks or any(attempt.request[key] != clean_job[key] for key in context):
         return None
     row = {"messages": clean_job["messages"] + attempt.turns, "tools": clean_job["tools"]}
     return None if _has_hint(row, hint) else row
@@ -205,6 +222,7 @@ def _hint(task, original, teacher):
                               "instruction": "Give a short diagnostic hint, not the solution. "
                                              "Return one JSON string field: hint."}))
     if _object_fields(reply, {"hint"}) and text(reply["hint"]) and _words(reply["hint"]):
+        _screen(reply)
         return reply["hint"].strip()
     return None
 
@@ -213,10 +231,7 @@ def _recover(task, job, original, run, verify, teacher):
     hint = _hint(task, original, teacher)
     if hint is None:
         return None, "invalid_hint"
-    guidance = deepcopy(job)
-    guidance["rollout_id"] += ":1"
-    guidance["messages"][0]["content"] += f"\n\n{HINT_MARKER}\n{hint}"
-    guided = _attempt(task, guidance, run, verify)
+    guided = _attempt(task, _guided_job(job, hint, ":1"), run, verify)
     if guided is None or guided.failed_checks:
         return None, "guided_failed"
     # Never redact and reuse an assisted suffix: it can paraphrase the hint.

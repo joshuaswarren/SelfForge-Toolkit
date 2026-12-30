@@ -64,14 +64,9 @@ def test_all_three_rates_sit_next_to_the_frozen_baseline(tmp_path):
     assert "| Remnic memory recall | 4/4 | 100.00% | 4/4 (100.00%) | not below | no |" in table
 
 
-@pytest.mark.parametrize("name, model, passed", [
-    ("llama3_base", "meta-llama/Meta-Llama-3-8B", 72),
-    ("llama3_instruct", "meta-llama/Meta-Llama-3-8B-Instruct", 80),
-    ("qwen2", "Qwen/Qwen2-7B", 95),
-])
-def test_the_recorded_live_receipts_match_the_frozen_cases(name, model, passed):
-    """The committed CI receipts name the frozen suite, and their counts follow from the misses they list."""
-    path = ROOT / "data" / "receipts" / f"swap_live_replay_{name}_2026-12-30.json"
+def checked_receipt(name, model, passed):
+    """Check the suite and derive the live pass rate from the listed misses."""
+    path = ROOT / "data" / "receipts" / f"swap_live_replay_{name}.json"
     receipt = json.loads(path.read_text())
     truth = {case["id"]: case["label"] for case in map(json.loads, CASES.read_text().splitlines())}
     missed = {row["id"]: row for row in receipt["failed_cases"]}
@@ -79,6 +74,38 @@ def test_the_recorded_live_receipts_match_the_frozen_cases(name, model, passed):
     assert receipt["cases_sha256"] == hashlib.sha256(CASES.read_bytes()).hexdigest()
     assert len(missed) == len(receipt["failed_cases"]) == len(truth) - passed
     assert all(row["expected"] == truth[case] != row["answered"] for case, row in missed.items())
+    assert (receipt["cases"], receipt["passed"], receipt["failed"]) == (len(truth), passed, len(missed))
+    assert receipt["pass_rate"] == passed / len(truth)
+    return receipt
+
+
+@pytest.mark.parametrize("name, model, passed", [
+    ("llama3_base_52659573349", "meta-llama/Meta-Llama-3-8B", 72),
+    ("llama3_instruct_52659573349", "meta-llama/Meta-Llama-3-8B-Instruct", 79),
+    ("llama3_base_local_2026-12-30", "meta-llama/Meta-Llama-3-8B", 82),
+])
+def test_original_llama3_measurements(name, model, passed):
+    # The earlier workflow stored each measurement under "swap", alongside "frozen_baseline".
+    receipt = checked_receipt(name, model, passed)
+    assert receipt["prompt_tokens"] == {"min": 557, "max": 645}
+    rates = {key: (row["swap"]["passed"], row["swap"]["cases"], row["model_ran"])
+             for key, row in receipt["pass_rates"].items()}
+    assert rates == {"workflow_evals": (passed, 158, True), "failure_datasets": (1, 2, True),
+                     "memory_recall": (4, 4, False)}
+
+
+@pytest.mark.parametrize("name, model, passed", [
+    ("llama3_base_2026-12-30", "meta-llama/Meta-Llama-3-8B", 72),
+    ("llama3_instruct_2026-12-30", "meta-llama/Meta-Llama-3-8B-Instruct", 80),
+    ("qwen2_2026-12-30", "Qwen/Qwen2-7B", 95),
+    ("llama3_base_52755248292", "meta-llama/Meta-Llama-3-8B", 76),
+    ("llama3_instruct_52755248292", "meta-llama/Meta-Llama-3-8B-Instruct", 80),
+    ("qwen2_52755248292", "Qwen/Qwen2-7B", 95),
+])
+def test_the_recorded_live_receipts_match_the_frozen_cases(name, model, passed):
+    receipt = checked_receipt(name, model, passed)
+    assert receipt["prompts"]["cases"] == receipt["cases"]
+    assert receipt["pass_rates"]["workflow_evals"]["pass_rate"] == receipt["pass_rate"]
     rates = {key: (row["passed"], row["total"], row["model_ran"]) for key, row in receipt["pass_rates"].items()}
     assert rates == {"workflow_evals": (passed, 158, True), "failure_datasets": (1, 2, True),
                      "remnic_recall": (4, 4, False)}
@@ -89,6 +116,26 @@ def test_the_recorded_qwen2_receipt_is_from_a_run_on_main():
     assert receipt["ci"] == {
         "run_url": "https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52698420674/attempts/1",
         "ref": "refs/heads/main", "sha": "bfc806d07e01e0eb11786900587fcd9a198982ba"}
+
+
+@pytest.mark.parametrize("name, changed", [("llama3_base", 8), ("llama3_instruct", 0), ("qwen2", 0)])
+def test_live_rerun_on_main_uses_the_same_weights_and_measures_label_changes(name, changed):
+    folder = ROOT / "data" / "receipts"
+    earlier = json.loads((folder / f"swap_live_replay_{name}_2026-12-30.json").read_text())
+    rerun = json.loads((folder / f"swap_live_replay_{name}_52755248292.json").read_text())
+    assert rerun["ci"] == {
+        "run_url": "https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52755248292/attempts/1",
+        "ref": "refs/heads/main", "sha": "23650af15743aa70fa8bf7d9ec2d94c3d0dc2bf6"}
+    assert earlier["model"] == rerun["model"]
+    assert earlier["policy_sha256"] == rerun["policy_sha256"]
+    # Exact-label grading means every unlisted case was answered with its ground truth.
+    truth = {case["id"]: case["label"] for case in map(json.loads, CASES.read_text().splitlines())}
+
+    def labels(receipt):
+        return truth | {row["id"]: row["answered"] for row in receipt["failed_cases"]}
+
+    before, after = labels(earlier), labels(rerun)
+    assert sum(before[case] != after[case] for case in truth) == changed
 
 
 def test_a_missed_recall_probe_lowers_the_recall_rate():

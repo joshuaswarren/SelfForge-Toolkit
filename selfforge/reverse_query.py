@@ -33,9 +33,9 @@ PRIVATE_CONFIG = re.compile(
 
 
 def check_public(value: str) -> None:
-    """Reject known private data before sending it to a writer or emitting a task."""
+    """Reject known private data before passing it to an adapter or training."""
     if scan_text(value) or PRIVATE_CONFIG.search(value):
-        raise ValueError("private data in reverse-query input or output")
+        raise ValueError("private data in Frontier SFT query or trace")
 
 
 def _key(value: str) -> str:

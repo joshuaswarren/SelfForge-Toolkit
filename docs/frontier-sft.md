@@ -93,7 +93,12 @@ A rollout only passes if the independently configured grader returns exactly the
 
 ### Hint isolation and export gate
 
-For a genuinely failing clean rollout, `distill` asks the teacher for a diagnostic hint and runs a fresh assisted attempt. If that attempt passes, it schedules a fresh clean replay of the original job and grades that replay independently. Only the clean replay can be exported. The implementation never removes a hint and then reuses any assistant/tool turn from the guided run: those turns could paraphrase or encode the guidance. This transfers the teacher's signal through **which tasks get another clean attempt**, not through direct imitation of a hinted trajectory. If the student can't solve the task unaided, there is no training row.
+Both exporters keep passing first attempts (`accepted`). Only a valid grade with at least one failed check triggers a diagnostic hint and a fresh assisted attempt. The grader checks the assisted attempt in its own workspace. The export policy determines what happens if it passes:
+
+- **Clean replay (`frontier_sft distill`):** run and independently grade a fresh, unassisted replay. Export only the passing replay (`recovered`). No assisted turns enter training.
+- **Hint/context distillation ([`trajectory_sft export --teacher`](../README.md#verification-suite)):** require the exact original request with only the retry ID and injected system suffix changed. Pair the original clean prompt and tools with the verified retry's unchanged assistant and tool turns (`distilled`). There is no third attempt. This is not on-policy: review samples for reasoning that depends on the removed context.
+
+The toolkit screens task text, hints and turns for known private data before forwarding them. A match aborts the export without printing the trace. Use only approved, de-identified inputs; screening cannot detect every disclosure.
 
 The final gate requires the exact original clean context and scans the entire row, including tool schemas, arguments and results, for the teacher marker and normalized four-word fragments of the hint (the whole hint if shorter). A hit drops the entire row; no redaction can turn a failed row into a pass. This is a backstop, not a semantic or encoded-secret detector. Zero hint leakage depends on isolation: each attempt starts in a different workspace, the clean replay receives no teacher text or guided artifacts, and adapters must not share mutable caches, state, remote sessions or working trees between attempts. Keep grader/teacher outputs and logs outside both the model context and the training corpus.
 

@@ -187,6 +187,17 @@ def test_reject_keeps_only_exact_verified_rollouts_and_preserves_tools():
                     for job, turns in seen.values()]
 
 
+def test_runner_reusing_its_buffer_cannot_change_a_previously_graded_trace():
+    turns = [ANSWER.copy()]
+
+    def run(job, _):
+        turns[0]["content"] = job["rollout_id"]
+        return rollout_response(job, turns)
+
+    rows, _ = export([TASK], "student@v1", 1, run, lambda *_: PASSED)
+    assert [row["messages"][-1]["content"] for row in rows] == ["0:0:0", "0:0:1"]
+
+
 @pytest.mark.parametrize("round_trip", [False, True])
 def test_qlora_renders_each_rollout_with_its_own_tools(round_trip):
     class Tokenizer:

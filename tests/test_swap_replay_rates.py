@@ -91,3 +91,10 @@ def test_reports_that_cannot_be_compared_are_refused(run):
     parity["memory"].update(passed=0, probes=0)
     code, _, printed = call()
     assert code == 1 and "remnic_recall has nothing to score" in printed.err
+
+
+def test_recall_is_read_from_the_swaps_own_replay(run):
+    parity, _, call = run
+    parity["swaps"][0]["memory"] = {**parity["memory"], "passed": 3}
+    code, result, _ = call()
+    assert code == 4 and result["rates"]["remnic_recall"]["passed"] == 3

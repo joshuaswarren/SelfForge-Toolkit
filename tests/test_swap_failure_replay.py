@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 import test_swap_replay as base
-from test_swap_replay import LLAMA, QWEN, llama3, made, qwen2  # noqa: F401 - pytest fixtures
+from test_swap_replay import LLAMA, OTHER, QWEN, llama3, made, qwen2  # noqa: F401 - pytest fixtures
 
 pytest.importorskip("tokenizers")
 
@@ -80,10 +80,20 @@ def test_a_record_whose_text_is_lost_fails(made, check, tmp_path):  # noqa: F811
     assert result["swaps"][1]["failing"] == [] and "does not survive" in printed.out
 
 
+def test_each_row_reports_that_swaps_recall_without_gating_on_it(made, check, tmp_path):  # noqa: F811
+    lossy = base.qwen2_file(tmp_path / "lossy.json", without="T")  # damages tools.md, not a failure record
+    _, receipt, _ = base.run(made.tar, made.probes, qwen_tokenizer=lossy)
+    code, result, _ = check(receipt)
+    assert code == 0
+    assert [swap["rates"]["remnic_recall"]["passed"] for swap in result["swaps"]] == [2, 1]
+
+
 def test_a_replay_that_asserts_nothing_is_refused(made, check):  # noqa: F811
-    receipt = base.run(made.tar, made.probes)[1]
+    receipt = base.run(made.tar, made.probes, "--swap", OTHER)[1]
     code, result, printed = check(receipt, LLAMA, "Qwen/Qwen2-72B")
     assert code == 1 and result is None and "no swap onto Qwen/Qwen2-72B" in printed.err
+    code, _, printed = check(receipt, OTHER)  # not tokenized
+    assert code == 1 and f"did not replay the failure datasets under {OTHER}" in printed.err
     receipt["swaps"][1]["failures"]["regraded"] = 0
     code, _, printed = check(receipt)
     assert code == 1 and f"no failure record names a graded case under {QWEN}" in printed.err

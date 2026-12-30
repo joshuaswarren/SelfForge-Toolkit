@@ -47,10 +47,9 @@ class _Rejected(Exception):
 
 def _contaminated(record):
     for field in frontier._strings(record):
-        for doc in documents(field):
-            compact = "".join(frontier._words(doc))
-            if any(marker in compact for marker in _RESERVED):
-                return True
+        compact = "".join(frontier._words(field))
+        if any(marker in compact for marker in _RESERVED):
+            return True
     return bool(hygiene.contamination_hits(record, hygiene.heldout_benches()))
 
 
@@ -113,20 +112,8 @@ def plan(tasks, checkpoint, samples=1):
     return [job for _, job in _schedule(tasks, checkpoint, samples)]
 
 
-def _suffix(hint):
-    return f"\n\n{frontier.HINT_MARKER}\n{hint}"
-
-
 def _attempt(task, job, run, verify, hint=""):
-    rollout = job
-    if hint:
-        system, user = job["messages"]
-        guided = system | {"content": system["content"] + _suffix(hint)}
-        rollout = job | {"rollout_id": job["rollout_id"] + ":hint", "messages": [guided, user]}
-
-    def sample(request, workspace):
-        # A Python runner may reuse its response buffers on the next draw.
-        return deepcopy(run(request, workspace))
+    rollout = frontier._guided_job(job, hint) if hint else job
 
     def grade(request, workspace):
         turns = request["turns"]
@@ -140,7 +127,7 @@ def _attempt(task, job, run, verify, hint=""):
             raise _Rejected("hint_leak")
         return verify(request, workspace)
 
-    attempt = frontier._attempt(task, rollout, sample, grade)
+    attempt = frontier._attempt(task, rollout, run, grade)
     if attempt is None:
         raise _Rejected("invalid_rollout")
     return attempt
@@ -165,10 +152,10 @@ def _collect(task, job, run, verify, teacher, hints):
 
 def _strip_at_sft(job, attempt, hint, hints):
     if hint:
-        # Remove only our exact system suffix. Never redact student turns or tool results.
-        system, user = attempt.request["messages"]
-        stripped = system | {"content": system["content"].removesuffix(_suffix(hint))}
-        attempt = replace(attempt, request=attempt.request | {"messages": [stripped, user]})
+        # A missing suffix is not proof of a clean retry. Match the whole request first.
+        if attempt.request != frontier._guided_job(job, hint):
+            return None
+        attempt = replace(attempt, request=job)
     row = frontier.verify_hint_stripped(job, attempt, hint)
     if row is None or not hints:
         return row

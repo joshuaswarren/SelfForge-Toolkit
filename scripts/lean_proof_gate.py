@@ -31,8 +31,10 @@ Stages
    ``Submission.lean`` -- ``open``/``variable``/``universe``/``export``
    *and* the commands that can re-elaborate untouched text
    (``notation``/``infix``/``infixl``/``infixr``/``prefix``/``postfix``/
-   ``attribute``/``deriving``, with or without ``local``/``scoped``). No
-   submodule may declare an ``instance`` or any of those elaboration
+   ``attribute``/``deriving``, with or without ``local``/``scoped`` or an
+   ``@[…]`` attribute prefix -- ``@[inherit_doc] infix …`` is valid Lean that
+   a keyword-anchored scan otherwise never sees). No submodule may declare an
+   ``instance`` or any of those elaboration
    commands: they are in scope for the challenge statements. Helper lemmas
    in ``Submission/**`` stay legal -- that is what the multi-module layout
    is for.
@@ -145,9 +147,14 @@ _MODS = r"(?:@\[[^\]]*\]\s+|(?:private|protected|noncomputable|partial|unsafe|no
 _ELAB_CONTEXT = ("notation", "infix", "infixl", "infixr", "prefix", "postfix",
                  "attribute", "deriving")
 _CTX_KINDS = ("open", "variable", "universe", "export") + _ELAB_CONTEXT
+# A context command may carry an attribute prefix (`@[inherit_doc] infix:50
+# " = " => Nat.le`, valid Lean), so the scan must skip one; anchored on the
+# bare keyword it sees neither a context line nor a declaration, and the
+# override before the challenge statements goes unrefused.
+_CTX_PREFIX = r"(?:@\[[^\]]*\]\s+|(?:local|scoped)\s+)*"
 _TOP_RE = re.compile(
     r"^[ \t]*(?P<kw>namespace|end|section|mutual)\b(?P<ns>[^\n]*)$"
-    r"|^[ \t]*(?:(?:local|scoped)\s+)?(?P<ctx>" + "|".join(_CTX_KINDS) + r")\b"
+    r"|^[ \t]*" + _CTX_PREFIX + r"(?P<ctx>" + "|".join(_CTX_KINDS) + r")\b"
     r"(?P<ctxrest>[^\n]*)$"
     r"|^[ \t]*(?P<mods>" + _MODS + r")(?P<kind>" + "|".join(_DECL_KINDS) + r")\b"
     r"(?P<tail>[^\n]*)",

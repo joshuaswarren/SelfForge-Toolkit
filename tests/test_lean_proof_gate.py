@@ -214,6 +214,11 @@ ELAB_VECTORS = [
     'scoped notation "++" => Nat.add',
     "attribute [instance] myInst",
     "deriving instance Foo for Bar",
+    # an attribute prefix hides the command from a keyword-anchored scan; the
+    # first is the `=` override that reached `accepted` on #576's first head
+    '@[inherit_doc] infix:50 (priority := high) " = " => Nat.le',
+    '@[simp] notation:50 a " + " b => 0',
+    '@[simp] local notation "++" => Nat.add',
 ]
 
 
@@ -240,9 +245,29 @@ def test_elaboration_command_the_challenge_itself_declares_is_allowed():
     assert gate.static_gate(ch, {"Submission.lean": sub})["ok"]
 
 
+def test_an_attribute_prefixed_declaration_is_still_a_declaration():
+    """The attribute prefix must not swallow declarations: `@[simp] theorem`
+    after the statements is a legal helper the scanner still reads as a proof,
+    not a context line -- and an attribute on the challenge's own theorem
+    stays what it was, a changed statement."""
+    ch = "import Mathlib\n\ntheorem t : 1 + 1 = 2 := by\n  sorry\n"
+    sub = ("import Mathlib\n\ntheorem t : 1 + 1 = 2 := by\n  decide\n\n"
+           "@[simp] theorem helper : True := trivial\n")
+    r = gate.static_gate(ch, {"Submission.lean": sub})
+    assert r["ok"], r["reasons"]
+    scan = gate.scan_top_level(gate.strip_code(sub))
+    assert [(d["kind"], d["name"]) for d in scan["decls"]] == [("theorem", "t"),
+                                                               ("theorem", "helper")]
+    assert scan["context"] == []
+    tampered = sub.replace("import Mathlib\n\ntheorem t", "import Mathlib\n\n@[simp] theorem t")
+    assert gate.static_gate(ch, {"Submission.lean": tampered})["reasons"] == [
+        "`t` statement differs from the challenge"]
+
+
 @pytest.mark.parametrize("vector", ['infix:50 " = " => Nat.le',
                                     "attribute [instance] myInst",
-                                    'notation:50 a " + " b => 0'])
+                                    'notation:50 a " + " b => 0',
+                                    '@[inherit_doc] infix:50 (priority := high) " = " => Nat.le'])
 def test_elaboration_command_in_a_submodule_is_refused(vector):
     ch = "import Mathlib\n\ntheorem t : 1 + 1 = 2 := by\n  sorry\n"
     sub = ("import Mathlib\nimport Submission.Mod\n\n"

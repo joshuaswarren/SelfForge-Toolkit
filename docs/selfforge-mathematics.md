@@ -115,8 +115,9 @@ workspace, not a new way to install Lean.
   the theorems true for the wrong reason); no new declaration or
   elaboration context before the statements -- including the commands that
   can re-elaborate untouched text (`notation`/`infix`/`prefix`/`postfix`/
-  `attribute`/`deriving`, with or without `local`/`scoped`); no `instance`
-  and no such command in a submodule.
+  `attribute`/`deriving`, with or without `local`/`scoped` or an `@[…]`
+  attribute prefix, which a keyword-anchored scan otherwise never sees); no
+  `instance` and no such command in a submodule.
   Fail-closed by construction: a missing toolchain, a dirty workspace, a
   timeout, an audit error or unparseable audit output is **inconclusive**
   (exit 3), never a pass and never a silent zero. `make_verify()` is the

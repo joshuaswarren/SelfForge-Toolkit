@@ -10,22 +10,9 @@ name: airgap-stack-smoke
 # Each project's own egress audit runs here too, and g16/airgap-verdict turns the
 # five receipts into one PASS or FAIL (tools/airgap_verdict.py). Darkhorse's is
 # the one recorded in data/receipts/darkhorse_airgap.json from its own CI.
-# Apart from ci.yml, because a change in another project must not fail an
-# unrelated pull request here.
+# Every PR needs fresh receipts and a verdict, regardless of which files changed.
 on:
   pull_request:
-    paths:
-      - tools/airgap_stack_smoke.py
-      - tools/airgap_stack_parts.py
-      - tools/ci_airgap_smoke.py
-      - tools/airgap_verdict.py
-      - data/receipts/darkhorse_airgap.json
-      - scripts/sf_rewrite_backends.py
-      - scripts/sf_self_rewrite.py
-      - scripts/fineenvs.py
-      - scripts/gen5_rl_dryrun.py
-      - tests/test_gen5_train.sh
-      - .github/workflows/airgap-stack-smoke.yml
   schedule:
     - cron: "37 9 * * *"
   workflow_dispatch:
@@ -182,16 +169,17 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      # No artifact means no receipts, and the next step fails on each by name.
+      # Keep live receipts outside the checkout. If the download fails, the
+      # verdict still runs and reports each missing receipt by name.
       - uses: actions/download-artifact@v4
         continue-on-error: true
         with:
           name: egress-receipts
-          path: egress-receipts
+          path: ${{ runner.temp }}/egress-receipts
       - name: combined verdict for all five components
         run: |
           set -o pipefail
-          python tools/airgap_verdict.py egress-receipts --out airgap-verdict.json \
+          python tools/airgap_verdict.py "$RUNNER_TEMP/egress-receipts" --out airgap-verdict.json \
             --recorded darkhorse=data/receipts/darkhorse_airgap.json | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}

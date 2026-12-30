@@ -218,15 +218,15 @@ missing, has no count, counts a call, or did not pass.
 Darkhorse is private, so the run of all five is in its own CI. The
 `g16/five-component-smoke` job here (workflow `airgap-stack-smoke`) runs the
 other four with SelfForge's egress receipt, and its own receipt says
-`INCOMPLETE`, not `PASS`. It runs daily and on pull requests that touch the smoke
-or the scripts it audits.
+`INCOMPLETE`, not `PASS`. It runs daily and on every pull request.
 
 ## One verdict from the five receipts
 
 Each project also has its own egress audit, which reaches code the shared run
-does not. The `g16/airgap-verdict` job, in the same workflow, reads the five
-receipts and gives one `PASS` or `FAIL`, in the job summary and in the
-`airgap-verdict` artifact:
+does not. On every pull request, the `g16/airgap-verdict` check reads the five
+receipts even if the smoke job failed. The script's exit status sets the check
+result. The job summary and the `airgap-verdict` artifact show the overall
+`PASS` or `FAIL` and each project's result:
 
 ```bash
 python3 tools/airgap_verdict.py RECEIPT_DIR --out verdict.json \

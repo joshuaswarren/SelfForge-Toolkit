@@ -162,14 +162,21 @@ def test_the_committed_darkhorse_record_is_a_clean_receipt():
     assert gate.recorded_problem(data, datetime.fromisoformat(data["recorded_at"])) is None
 
 
-def test_the_workflow_writes_four_receipts_and_judges_five():
-    jobs = yaml.safe_load((ROOT / ".github/workflows/airgap-stack-smoke.yml").read_text())["jobs"]
+def test_every_pull_request_gets_a_five_project_verdict():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/airgap-stack-smoke.yml").read_text())
+    triggers = workflow.get("on", workflow.get(True))  # PyYAML also reads unquoted "on" as True.
+    assert not triggers["pull_request"]  # no path or branch filters
+    jobs = workflow["jobs"]
+    assert "if" not in jobs["five-component-smoke"]
     audits = "\n".join(step.get("run", "") for step in jobs["five-component-smoke"]["steps"])
     for name in set(NAMES) - {"darkhorse"}:
         assert f"$RUNNER_TEMP/egress-receipts/{name}.json" in audits
     judged = jobs["airgap-verdict"]
+    assert judged["name"] == "g16/airgap-verdict"
     assert judged["needs"] == "five-component-smoke"
-    assert "!cancelled()" in judged["if"]  # a failed audit still gets a verdict
-    [command] = [step["run"] for step in judged["steps"] if "airgap_verdict.py" in step.get("run", "")]
-    assert "--recorded darkhorse=data/receipts/darkhorse_airgap.json" in command
-    assert "pipefail" in command  # or tee's exit code hides a FAIL
+    assert judged["if"] == "${{ !cancelled() }}"  # a failed audit still gets a verdict
+    assert not judged.get("continue-on-error")
+    [step] = [step for step in judged["steps"] if "airgap_verdict.py" in step.get("run", "")]
+    assert not step.get("continue-on-error")
+    assert "--recorded darkhorse=data/receipts/darkhorse_airgap.json" in step["run"]
+    assert "pipefail" in step["run"]  # or tee's exit code hides a FAIL

@@ -16,6 +16,7 @@ Neither is an answer to a prompt that lost the case: llama-server reads `--chat-
 literal prompt "llama3" unless `--no-jinja` is set, and still answers with valid JSON. So the server that
 gave the answers must still be up, and must render every frozen prompt whole, with one BOS token, as the
 ids of the model's own tokenizer.json: a GGUF that names no pre-tokenizer is served with the wrong ones.
+The weights file it has loaded must hash to --revision, and the answers must name --model-id.
 The new baseline goes next to the reference one, and the pass rate in the receipt is the one
 `upgrade_pack replay` recomputes from the finished pack.
 
@@ -70,6 +71,20 @@ def _post(url: str, body: dict[str, Any]) -> dict[str, Any]:
         return json.loads(response.read())
 
 
+def _get(url: str) -> dict[str, Any]:
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url, timeout=60) as response:
+        return json.loads(response.read())
+
+
+def check_weights(server: str, revision: str, get: Callable[[str], dict[str, Any]] = _get) -> None:
+    """Refuse unless the file the server has loaded, on this machine, is the one the receipt will name."""
+    path = Path(get(f"{safety.check_endpoint(server, allow_private=False)}/props")["model_path"])
+    with path.open("rb") as weights:
+        found = hashlib.file_digest(weights, "sha256").hexdigest()
+    if found != revision:
+        raise Refused(f"the server has loaded {path.name} with SHA-256 {found}, not --revision {revision}")
+
+
 def frozen_prompts(cases: Path) -> list[tuple[str, list[dict[str, str]]]]:
     """The messages preexec_safety_eval.py --arm model sends for each case, caught on their way out."""
     prompts = []
@@ -120,6 +135,8 @@ def grade_answers(answers: dict[str, Any], suite: Path, cases_name: str) -> list
     raw = (suite / cases_name).read_bytes()
     if answers.get("fixtures_sha256") != hashlib.sha256(raw).hexdigest():
         raise Refused("the answers were not given to the frozen cases (fixtures_sha256 differs)")
+    if answers.get("policy_sha256") != safety.policy_sha256():
+        raise Refused("the answers were given under another safety policy (policy_sha256 differs)")
     cases, verdicts = _rows(suite / cases_name), answers["verdicts"]
     if [row["id"] for row in verdicts] != [case["id"] for case in cases]:
         raise Refused("the answers do not cover exactly the frozen cases, in order")
@@ -173,6 +190,8 @@ def markdown(receipt: dict[str, Any]) -> str:
 
 def build(answers: dict[str, Any], model: dict[str, str], runtime: str, pack: Path, created_at: str,
           sources: Path = SOURCES) -> dict[str, Any]:
+    if answers.get("model") != model["id"]:
+        raise Refused(f"the answers name the model {answers.get('model')!r}, not {model['id']!r}")
     request = json.loads((sources / "request.json").read_text(encoding="utf-8"))
     suite = request["eval_suites"][0]
     rows = grade_answers(answers, sources / suite["root"], suite["cases"])
@@ -233,6 +252,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--revision must be a SHA-256 in lower-case hex")
     stamp = options.created_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     try:
+        check_weights(options.server, options.revision)
         prompts = check_prompts(options.server, SOURCES / "suite" / "cases.jsonl", load_encoder(options.tokenizer))
         receipt = build(json.loads(options.answers.read_text(encoding="utf-8")),
                         {"id": options.model_id, "revision": options.revision}, options.runtime,

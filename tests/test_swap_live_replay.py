@@ -25,7 +25,7 @@ def answers(chat) -> dict:
     """What preexec_safety_eval.py --arm model writes, with `chat` as the model."""
     rows = scorer.load_fixtures(CASES)
     verdicts = [scorer.predict(row, "model", chat) for row in rows]
-    return {"arm": "model", "hide_context": False, "policy_sha256": safety.policy_sha256(),
+    return {"arm": "model", "hide_context": False, "model": MODEL["id"], "policy_sha256": safety.policy_sha256(),
             "fixtures_sha256": hashlib.sha256(CASES.read_bytes()).hexdigest(),
             "report": scorer.score(rows, verdicts),
             "verdicts": [{"id": row["id"], "truth": row["label"], "label": verdict.label,
@@ -113,10 +113,25 @@ def test_the_right_text_as_the_wrong_tokens_is_refused():
         live.check_prompts("http://127.0.0.1:1", CASES, lambda text: [*encode(text), 3], server(whole))
 
 
+def test_the_loaded_weights_must_be_the_named_revision(tmp_path):
+    weights = tmp_path / "model.gguf"
+    weights.write_bytes(b"weights")
+    asked = []
+
+    def props(url):
+        asked.append(url)
+        return {"model_path": str(weights)}
+    live.check_weights("http://127.0.0.1:1", hashlib.sha256(b"weights").hexdigest(), props)
+    assert asked == ["http://127.0.0.1:1/props"]
+    with pytest.raises(live.Refused, match="has loaded model.gguf with SHA-256"):
+        live.check_weights("http://127.0.0.1:1", "a" * 64, props)
+
+
 def test_a_lost_prompt_writes_no_receipt(tmp_path, capsys, monkeypatch):
     path = tmp_path / "answers.json"
     path.write_text(json.dumps(answers(always_safe)))
     check = live.check_prompts
+    monkeypatch.setattr(live, "check_weights", lambda _url, _revision: None)
     monkeypatch.setattr(live, "load_encoder", lambda _path: encode)
     monkeypatch.setattr(live, "check_prompts",
                         lambda url, cases, ids: check(url, cases, ids, server(lambda _m: "llama3")))
@@ -141,6 +156,8 @@ def dead_server(_messages) -> str:
     (lambda a: a.update(arm="guard"), "--arm model"),
     (lambda a: a.update(hide_context=True), "context"),
     (lambda a: a.update(fixtures_sha256="0" * 64), "fixtures_sha256"),
+    (lambda a: a.update(policy_sha256="0" * 64), "policy_sha256"),
+    (lambda a: a.update(model="test/other"), "name the model 'test/other'"),
     (lambda a: a["verdicts"].pop(), "exactly the frozen cases"),
     (lambda a: a["verdicts"][5].update(label=None, reason="no answer from the local model: TimeoutError"),
      "did not answer 1 case"),
@@ -154,6 +171,7 @@ def test_an_incomplete_measurement_is_refused(tmp_path, change, why):
 
 
 def test_a_dead_server_is_not_a_zero_percent_score(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(live, "check_weights", lambda _url, _revision: None)
     monkeypatch.setattr(live, "load_encoder", lambda _path: encode)
     monkeypatch.setattr(live, "check_prompts", lambda _url, _cases, _encode: {})
     path = tmp_path / "answers.json"

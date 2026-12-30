@@ -6,9 +6,17 @@ name: Swap live replay
 on:
   workflow_dispatch:
   pull_request:
-    paths:
+    paths: &measurement
+      - 'data/swap-replay/**'
+      - 'scripts/preexec_safety.py'
+      - 'scripts/preexec_safety_eval.py'
       - 'scripts/swap_live_replay.py'
+      - 'selfforge/swap_replay.py'
+      - 'selfforge/upgrade_pack.py'
       - '.github/workflows/swap-live-replay.yml'
+  push:
+    branches: [main]
+    paths: *measurement
 
 permissions:
   contents: read

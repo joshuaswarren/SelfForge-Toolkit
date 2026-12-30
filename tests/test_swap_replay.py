@@ -9,6 +9,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -265,7 +267,6 @@ def test_a_result_row_without_a_recorded_output_refuses(made):
 
 
 def test_a_suite_without_a_grader_refuses(made):
-    import shutil
     shutil.rmtree(made.dir / "evals" / "sixcat" / "graders")
     reseal(made.dir)
     code, receipt, err = run(made.dir, made.probes)
@@ -369,6 +370,33 @@ def test_each_swap_grades_what_its_own_tokenizer_returns(made, llama3, qwen2):
         assert tokenization["evals"]["cases"] == tokenization["evals"]["matched"] == 3
         assert tokenization["evals"]["passed"] == 2
         assert tokenization["evals"]["pass_rate"] == 2 / 3
+
+
+@pytest.mark.skipif(not shutil.which("jq") or not shutil.which("bash"), reason="workflow uses bash and jq")
+def test_ci_requires_a_perfect_pass_rate_from_each_swap(tmp_path):
+    yaml = pytest.importorskip("yaml")
+    workflow = yaml.safe_load((ROOT / ".github/workflows/swap-replay.yml").read_text())
+    job = workflow["jobs"]["replay"]
+    assert job["name"] == "g07/swap-replay-parity"
+    gate = next(step for step in job["steps"] if step.get("id") == "pass_rates")
+    assert not gate.get("continue-on-error")
+
+    def check(*swaps):
+        receipt = {"evals": {"cases": 3}, "swaps": swaps}
+        (tmp_path / "parity.json").write_text(json.dumps(receipt))
+        env = {**os.environ, "RUNNER_TEMP": str(tmp_path), "GITHUB_STEP_SUMMARY": str(tmp_path / "summary")}
+        return subprocess.run(["bash", "-eo", "pipefail", "-c", gate["run"]], env=env).returncode
+
+    def swap(model, passed):
+        # Even the negative controls have perfect parity with their frozen verdicts.
+        evals = {"passed": passed, "cases": 3, "pass_rate": passed / 3}
+        return {"model": model, "pass": True, "parity": 1, "tokenization": {"evals": evals}}
+
+    assert check(swap(LLAMA, 3), swap(QWEN, 3)) == 0
+    assert check(swap(LLAMA, 2), swap(QWEN, 3)) != 0
+    assert check(swap(LLAMA, 3), swap(QWEN, 2)) != 0
+    assert check(swap(LLAMA, 3)) != 0
+    assert check(swap(QWEN, 3), swap(QWEN, 3)) != 0
 
 
 def test_a_swap_onto_any_other_model_says_it_was_not_tokenized(made):

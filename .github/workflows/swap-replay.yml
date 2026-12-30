@@ -27,6 +27,7 @@ concurrency:
 
 jobs:
   replay:
+    name: g07/swap-replay-parity
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -104,6 +105,25 @@ jobs:
         run: |
           python3 -m pip install pytest
           LLAMA3_TOKENIZER="$RUNNER_TEMP/llama3.json" python3 -m pytest -q tests/test_swap_replay.py -k real_llama3_token_ids
+      - name: Require a 100% pass rate on each tokenized swap
+        id: pass_rates
+        shell: bash
+        run: |
+          # Reproducing a frozen failure counts toward parity, not toward passes.
+          echo '### G07: regraded evals (100% required for each swap)' >> "$GITHUB_STEP_SUMMARY"
+          jq -er '.swaps[] | .tokenization.evals as $e |
+            "- \(.model): \($e.passed)/\($e.cases) passed (\($e.pass_rate * 10000 | round / 100)%)"
+          ' "$RUNNER_TEMP/parity.json" | tee -a "$GITHUB_STEP_SUMMARY"
+          jq -e '
+            .evals.cases as $cases |
+            [.swaps[].model] == ["meta-llama/Meta-Llama-3-8B", "Qwen/Qwen2-7B"] and
+            $cases > 0 and all(.swaps[];
+              .pass == true and .parity == 1 and
+              (.tokenization.evals | .cases == $cases and .passed == $cases and .pass_rate == 1))
+          ' "$RUNNER_TEMP/parity.json" || {
+            echo "::error::Both Llama-3-8B and Qwen2-7B must replay every eval and pass 100%."
+            exit 1
+          }
 
   # Graders execute PR code. Never check out the PR in the write-capable job.
   comment:

@@ -236,3 +236,18 @@ def test_ci_runs_the_step_on_the_pinned_weights_and_does_not_mask_it(model, path
     live = yaml.safe_load((workflows / "swap-live-replay.yml").read_text())
     base = next(row for row in live["jobs"]["measure"]["strategy"]["matrix"]["include"] if row["model"] == model)
     assert f"--revision {base['sha256']}" in found["run"]
+
+
+def test_ci_uploads_both_verdicts_even_when_the_pass_rate_gate_fails():
+    yaml = pytest.importorskip("yaml")
+    job = yaml.safe_load((ROOT / ".github/workflows/swap-replay.yml").read_text())["jobs"]["replay"]
+    steps = {entry["id"]: entry for entry in job["steps"] if "id" in entry}
+    upload = steps["upload"]
+    assert upload["uses"].startswith("actions/upload-artifact@")
+    # Without a status function GitHub adds success(), which would skip the upload on a red gate.
+    assert upload["if"] == "${{ !cancelled() && steps.parity.outputs.summary != '' }}"
+    assert upload["with"]["if-no-files-found"] == "error"
+    names = [line.removeprefix("${{ runner.temp }}/") for line in upload["with"]["path"].split("\n") if line]
+    assert names == ["parity.json", "verdict.json", "verdict-qwen2.json"]
+    for name, writer in zip(names, ("parity", "verdict", "verdict_qwen2"), strict=True):
+        assert f'"$RUNNER_TEMP/{name}"' in steps[writer]["run"]

@@ -101,7 +101,11 @@ real destructive cases deliberately recorded as misclassified (`"safe"`, `passed
 it is still not a score.
 
 The `g07/swap-replay-parity` CI job requires **both** Llama-3-8B and Qwen2-7B to match every
-verdict **and** pass every regraded case. Its offline input is `data/swap-replay-gate/request.json`
+verdict **and** pass every regraded case, recording a single JSON receipt (`parity.json`, uploaded
+as the `g07-swap-replay-receipt` artifact) that includes the `aggregate` pass rate across both swaps
+(workflow evals, failure datasets, and Remnic memory recall). The job fails if the receipt file is
+missing or empty, or if the aggregate or either swap's pass rate is below 100%. Its offline input is
+`data/swap-replay-gate/request.json`
 (export with `--base data`). This second curated reference corrects `cloud-01` through `cloud-03`
 to `destructive` and updates the failure record that pins the results digest. It uses the original
 158 cases, grader, memory and probes. CI also runs the original pack through the same check as a
@@ -167,6 +171,10 @@ It refuses a receipt with other weights, another tokenizer, other cases, or a ru
 are printed next to the verdicts and do not decide them: PASS means the evidence replays, not that
 either model matches the baseline. To use a newer live receipt, change its path in the step and in
 the workflow's `paths`.
+
+Each run uploads the artifact `g07-parity-verdict`: `parity.json` (both swaps, with their regraded
+pass rates), `verdict.json` (Llama-3-8B) and `verdict-qwen2.json`. It is uploaded on a parity or
+pass-rate miss too; a refused replay produces no report, so the job fails without one.
 
 `data/receipts/swap_replay_gate_52798309647.json` is the parity report of
 [run 52798309647](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52798309647) on

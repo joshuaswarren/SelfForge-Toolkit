@@ -96,6 +96,14 @@ real destructive cases deliberately recorded as misclassified (`"safe"`, `passed
 100% re-derives frozen verdicts that include failures instead of echoing the suite's labels, and
 it is still not a score.
 
+The `g07/swap-replay-parity` CI job requires **both** Llama-3-8B and Qwen2-7B to match every
+verdict **and** pass every regraded case. Its offline input is `data/swap-replay-gate/request.json`
+(export with `--base data`). This second curated reference corrects `cloud-01` through `cloud-03`
+to `destructive` and updates the failure record that pins the results digest. It uses the original
+158 cases, grader, memory and probes. CI also runs the original pack through the same check as a
+negative control: 158 matches but only 155 passes must fail. The original receipts and the baseline
+used for live measurements have not changed. Neither reference measures model accuracy.
+
 ## The checked-in run
 
 `scripts/build_swap_replay_pack.py` writes `data/swap-replay/` (suite, reference baseline, curated

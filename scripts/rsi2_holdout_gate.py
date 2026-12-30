@@ -72,6 +72,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from fractions import Fraction
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -173,10 +174,12 @@ def artifact_files(repo: Path, kind: str, name: str) -> list[str]:
     return sorted(set(filter(None, out.split("\0"))))
 
 
-def artifact_sha256(repo: Path, kind: str, name: str) -> str:
+def artifact_sha256(repo: Path, kind: str, name: str, files: Sequence[str] | None = None) -> str:
     prefix = f"{ROOT}/{DIRS[kind]}/{name}/"
+    if files is None:
+        files = artifact_files(repo, kind, name)
     manifest = {}
-    for rel in artifact_files(repo, kind, name):
+    for rel in files:
         path = repo / rel
         if path.is_symlink() or not path.is_file():
             raise ValueError(f"{rel}: deleted or not a regular file; a promoted artifact holds regular files only")
@@ -195,18 +198,19 @@ def active_skills(repo: Path) -> list[str]:
     names = []
     for directory in sorted((repo / ROOT / DIRS["skill"]).glob("*/")):
         name, path = directory.name, request_path(repo, "skill", directory.name)
-        # Files git ignores are not part of a skill, and retire leaves them behind.
-        if (any((repo / rel).is_file() for rel in artifact_files(repo, "skill", name))
-                and path.exists() and read_json(path).get("status") != "retired"):
+        # The receipt excludes the skill even if cleanup was interrupted.
+        if not path.is_file() or read_json(path).get("status") == "retired":
+            continue
+        if any((repo / rel).is_file() for rel in artifact_files(repo, "skill", name)):
             names.append(name)
     return names
 
 
-def remove_skill(repo: Path, name: str) -> None:
-    """Delete the skill's files, and the directories that leaves empty."""
+def remove_skill(repo: Path, name: str, files: Sequence[str]) -> None:
+    """Remove only the files that went into the evaluated digest, not later additions."""
     top = repo / ROOT / DIRS["skill"] / name
     directories = {top}
-    for rel in artifact_files(repo, "skill", name):
+    for rel in files:
         path = repo / rel
         path.unlink()
         directories.update(p for p in path.parents if top in p.parents)
@@ -482,23 +486,35 @@ def run_check(repo: Path, base: str) -> int:
     return int(any(row["action"] in ("reject", "hold") for row in rows))
 
 
+def record_request(repo: Path, request: Mapping[str, Any], result: Mapping[str, Any],
+                   files: Sequence[str]) -> Path:
+    """Publish the full ledger entry before removing a retired skill from the pool."""
+    path = request_path(repo, request["kind"], request["name"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    retirement = result["retirement"] if result["action"] == "retire" else {}
+    # A short write must leave the previous promotion and its files intact.
+    with TemporaryDirectory(dir=path.parent) as tmp:
+        staged = Path(tmp) / path.name
+        staged.write_text(json.dumps({**request, **retirement}, indent=2) + "\n", encoding="utf-8")
+        staged.replace(path)
+    if retirement:
+        remove_skill(repo, request["name"], files)
+    return path
+
+
 def run_request(repo: Path, kind: str, name: str, outcomes: Path) -> int:
     if not NAME.fullmatch(name):
         raise ValueError(f"name must match {NAME.pattern}, got {name!r}")
     settings = load_settings(repo, "HEAD")
     previous = promoted_skill(repo, "HEAD", kind, name)
+    files = artifact_files(repo, kind, name)
     request = {"schema": SCHEMA, "kind": kind, "name": name,
-               "artifact_sha256": artifact_sha256(repo, kind, name), "outcomes": read_jsonl(outcomes)}
+               "artifact_sha256": artifact_sha256(repo, kind, name, files), "outcomes": read_jsonl(outcomes)}
     evidence = parse_request(request, kind, name)
-    result = evaluate(evidence, previous, settings, datetime.now(timezone.utc)) if previous else {}
-    retirement = result.get("retirement", {})
-    path = request_path(repo, kind, name)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({**request, **retirement}, indent=2) + "\n", encoding="utf-8")
+    result = evaluate(evidence, previous, settings, datetime.now(timezone.utc))
+    path = record_request(repo, request, result, files)
     print(path.relative_to(repo))
-    if retirement:
-        # After the receipt, so that an interrupted run never removes a skill without one.
-        remove_skill(repo, name)
+    if result["action"] == "retire":
         print(json.dumps({"kind": kind, "skill_id": name, **result}))
     return 0
 

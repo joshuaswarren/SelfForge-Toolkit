@@ -113,6 +113,31 @@ def test_a_passing_promotion_proceeds_and_logs_its_score(repo, capsys, monkeypat
     assert f"| {kind} | triage | +0.3636 | +0.0500 | promote |" in (tmp_path / "summary.md").read_text()
 
 
+def test_pawl_retirement_writes_the_receipt_and_removes_only_evaluated_files(tmp_path):
+    files = ["rsi2/skills/triage/BODY.md"]
+    body = write(tmp_path, files[0], "do the thing\n")
+    promoted = {"schema": gate.SCHEMA, "kind": "skill", "name": "triage",
+                "artifact_sha256": gate.artifact_sha256(tmp_path, "skill", "triage", files),
+                "outcomes": outcomes((8, 8), (2, 8), age_days=1)}
+    ledger = write(tmp_path, "rsi2/promotions/skills/triage.json", json.dumps(promoted))
+    failed = {**promoted, "outcomes": outcomes((3, 8), (7, 8))}
+    result = gate.evaluate(gate.parse_request(failed, "skill", "triage"),
+                           gate.parse_request(promoted, "skill", "triage"),
+                           gate.parse_settings(json.dumps(SETTINGS), gate.CONFIG), datetime.now(timezone.utc))
+    assert result["action"] == "retire"
+
+    # A file created after evaluation wasn't part of the promoted skill.
+    notes = write(tmp_path, "rsi2/skills/triage/notes.txt", "local work\n")
+    gate.record_request(tmp_path, failed, result, files)
+    assert json.loads(ledger.read_text()) == {
+        **failed, "status": "retired", "eval_score": -0.4, "threshold": 0.05,
+        "timestamp": failed["outcomes"][0]["at"],
+    }
+    assert not body.exists()
+    assert notes.read_text() == "local work\n"
+    assert gate.active_skills(tmp_path) == []
+
+
 def test_regression_retires_the_promoted_skill_across_cycles(repo, capsys):
     promote(repo, outcomes((11, 18), (10, 18), age_days=1))  # exactly at threshold
     assert run(repo, capsys)[0] == 0
@@ -159,24 +184,30 @@ def active(repo, capsys):
     return capsys.readouterr().out.splitlines()
 
 
-def test_the_gate_removes_a_regressed_skill_from_the_active_pool_and_emits_a_receipt(repo, capsys):
+def test_cli_retirement_removes_skill_from_active_listing_even_in_a_fresh_clone(repo, capsys):
+    def cli(checkout, *args):
+        return subprocess.check_output(
+            [sys.executable, gate.__file__, "--repo", str(checkout), *args], text=True
+        ).splitlines()
+
     write(repo, "rsi2/skills/triage/steps/one.md", "nested\n")
     promote(repo, outcomes((8, 8), (2, 8), age_days=1))
     promote(repo, outcomes((8, 8), (2, 8), age_days=1), name="healthy")
     git(repo, "tag", "promoted")
-    assert active(repo, capsys) == ["healthy", "triage"]
+    assert cli(repo, "active") == ["healthy", "triage"]
 
     failed = outcomes((3, 8), (7, 8))
-    write(repo.parent, "outcomes.jsonl", "".join(json.dumps(r) + "\n" for r in failed))
-    assert request(repo) == 0
-    receipt = json.loads(capsys.readouterr().out.splitlines()[-1])
+    source = write(repo.parent, "outcomes.jsonl", "".join(json.dumps(r) + "\n" for r in failed))
+    path, line = cli(repo, "request", "--kind", "skill", "--name", "triage", "--outcomes", str(source))
+    assert Path(path) == Path("rsi2/promotions/skills/triage.json")
+    receipt = json.loads(line)
     expected = {"status": "retired", "eval_score": -0.4, "threshold": 0.05, "timestamp": failed[0]["at"]}
     assert (receipt["skill_id"], receipt["action"], receipt["retirement"]) == ("triage", "retire", expected)
     ledger = json.loads(gate.request_path(repo, "skill", "triage").read_text())
     assert {key: ledger[key] for key in expected} == expected
 
     # Gone for a consumer that asks the gate and for one that lists the directory.
-    assert active(repo, capsys) == ["healthy"]
+    assert cli(repo, "active") == ["healthy"]
     assert [p.name for p in (repo / "rsi2/skills").iterdir()] == ["healthy"]
 
     commit(repo)
@@ -185,7 +216,8 @@ def test_the_gate_removes_a_regressed_skill_from_the_active_pool_and_emits_a_rec
     assert run(repo, capsys, base="HEAD") == (0, [])
     clone = repo.parent / "clone"
     git(repo, "clone", "-q", str(repo), str(clone))
-    assert active(clone, capsys) == ["healthy"]
+    assert cli(clone, "active") == ["healthy"]
+    assert json.loads((clone / path).read_text()) == ledger
 
 
 @pytest.mark.parametrize("treatment,age", [((8, 8), 0), ((3, 7), 0), ((3, 8), 20)])
@@ -200,10 +232,16 @@ def test_a_failed_receipt_write_leaves_the_skill_in_place(repo, capsys, monkeypa
     promote(repo, outcomes((8, 8), (2, 8), age_days=1))
     write(repo.parent, "outcomes.jsonl", "".join(json.dumps(r) + "\n" for r in outcomes((3, 8), (7, 8))))
 
-    def full_disk(*args, **kwargs):
+    ledger = gate.request_path(repo, "skill", "triage")
+    previous = ledger.read_bytes()
+
+    def full_disk(path, *args, **kwargs):
+        path.write_bytes(b'{"schema":')
         raise OSError("disk full")
+
     monkeypatch.setattr(Path, "write_text", full_disk)
     assert request(repo) == 2
+    assert ledger.read_bytes() == previous
     assert active(repo, capsys) == ["triage"]
 
 

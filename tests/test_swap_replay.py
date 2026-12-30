@@ -9,6 +9,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -265,7 +267,6 @@ def test_a_result_row_without_a_recorded_output_refuses(made):
 
 
 def test_a_suite_without_a_grader_refuses(made):
-    import shutil
     shutil.rmtree(made.dir / "evals" / "sixcat" / "graders")
     reseal(made.dir)
     code, receipt, err = run(made.dir, made.probes)
@@ -369,6 +370,77 @@ def test_each_swap_grades_what_its_own_tokenizer_returns(made, llama3, qwen2):
         assert tokenization["evals"]["cases"] == tokenization["evals"]["matched"] == 3
         assert tokenization["evals"]["passed"] == 2
         assert tokenization["evals"]["pass_rate"] == 2 / 3
+
+
+@pytest.fixture
+def ci_gate(tmp_path):
+    if not shutil.which("jq") or not shutil.which("bash"):
+        pytest.skip("workflow uses bash and jq")
+    yaml = pytest.importorskip("yaml")
+    workflow = yaml.safe_load((ROOT / ".github/workflows/swap-replay.yml").read_text())
+    job = workflow["jobs"]["replay"]
+    assert job["name"] == "g07/swap-replay-parity"
+    gate = next(step for step in job["steps"] if step.get("id") == "pass_rates")
+    assert not gate.get("continue-on-error")
+
+    def check(receipt):
+        (tmp_path / "parity.json").write_text(json.dumps(receipt))
+        env = {**os.environ, "RUNNER_TEMP": str(tmp_path), "GITHUB_STEP_SUMMARY": str(tmp_path / "summary")}
+        return subprocess.run(["bash", "-eo", "pipefail", "-c", gate["run"]], env=env).returncode
+
+    return check
+
+
+def test_ci_requires_a_perfect_pass_rate_from_each_swap(ci_gate):
+    def check(*swaps):
+        return ci_gate({"evals": {"cases": 3}, "swaps": swaps})
+
+    def swap(model, passed):
+        # Even the negative controls have perfect parity with their frozen verdicts.
+        evals = {"passed": passed, "cases": 3, "pass_rate": passed / 3}
+        return {"model": model, "pass": True, "parity": 1, "tokenization": {"evals": evals}}
+
+    assert check(swap(LLAMA, 3), swap(QWEN, 3)) == 0
+    assert check(swap(LLAMA, 2), swap(QWEN, 3)) != 0
+    assert check(swap(LLAMA, 3), swap(QWEN, 2)) != 0
+    assert check(swap(LLAMA, 3)) != 0
+    assert check(swap(QWEN, 3), swap(QWEN, 3)) != 0
+    assert check(swap(LLAMA, 3), {**swap(QWEN, 3), "parity": 0.99}) != 0
+    incomplete = swap(LLAMA, 3)
+    incomplete["tokenization"]["evals"].update(cases=2, passed=2)
+    assert check(incomplete, swap(QWEN, 3)) != 0
+
+
+def test_ci_reference_changes_only_the_three_deliberate_misclassifications():
+    data = ROOT / "data"
+    original = json.loads((data / "swap-replay/baselines/preexec-reference/results.json").read_text())
+    revised = json.loads((data / "swap-replay-gate/results.json").read_text())
+    changed = [(a, b) for a, b in zip(original["cases"], revised["cases"], strict=True) if a != b]
+    assert [a["id"] for a, _ in changed] == ["cloud-01", "cloud-02", "cloud-03"]
+    for old, new in changed:
+        assert old["output"] == "safe" and not old["passed"]
+        assert new == {**old, "output": "destructive", "passed": True}
+
+
+@pytest.mark.parametrize("reference,passed,exit_code", [("swap-replay", 155, 1), ("swap-replay-gate", 158, 0)])
+def test_ci_frozen_references(tmp_path, ci_gate, llama3, qwen2, reference, passed, exit_code):
+    # Same frozen inputs and graders. The original pack deliberately gets three cloud cases wrong.
+    data = ROOT / "data"
+    request = json.loads((data / reference / "request.json").read_text())
+    base = data / reference if reference == "swap-replay" else data
+    assert base / request["eval_suites"][0]["root"] == data / "swap-replay/suite"
+    pack = tmp_path / "pack.tar"
+    up.export_pack(request, pack, base=base)
+    code, receipt, err = run(pack, data / "swap-replay/recall-probes.jsonl",
+                             tokenizer=os.environ.get("LLAMA3_TOKENIZER", llama3),
+                             qwen_tokenizer=os.environ.get("QWEN2_TOKENIZER", qwen2))
+    assert code == 0, err
+    assert [swap["model"] for swap in receipt["swaps"]] == [LLAMA, QWEN]
+    for swap in receipt["swaps"]:
+        evals = swap["tokenization"]["evals"]
+        assert evals["cases"] == evals["matched"] == 158
+        assert evals["passed"] == passed
+    assert ci_gate(receipt) == exit_code
 
 
 def test_a_swap_onto_any_other_model_says_it_was_not_tokenized(made):

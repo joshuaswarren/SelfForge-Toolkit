@@ -6,6 +6,7 @@ on:
       # Model selectors use several keys and filenames across recipes.
       - 'configs/**'
       - 'data/swap-replay/**'
+      - 'data/swap-replay-gate/**'
       - 'specs/base_model_upgrade_pack.schema.json'
       - 'selfforge/swap_replay.py'
       - 'selfforge/swap_tokens.py'
@@ -29,6 +30,7 @@ concurrency:
 
 jobs:
   replay:
+    name: g07/swap-replay-parity
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -45,12 +47,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Export checked-in reference evidence
+      - name: Export the frozen gate reference (same suite, grader, and memory as the negative control)
         id: pack
         run: |
-          python3 -m selfforge.upgrade_pack export --base data/swap-replay \
-            --request data/swap-replay/request.json --out "$RUNNER_TEMP/g07.tar" \
-            --created-at 2026-12-25T09:00:00Z
+          python3 -m selfforge.upgrade_pack export --base data \
+            --request data/swap-replay-gate/request.json --out "$RUNNER_TEMP/g07.tar"
       - name: Fetch the Llama-3-8B tokenizer (public mirror, pinned)
         run: |
           python3 -m pip install 'tokenizers==0.23.3'
@@ -118,10 +119,30 @@ jobs:
             echo "summary=$summary" >> "$GITHUB_OUTPUT"
           fi
           exit "$rc"
-      - name: Check frozen prompts keep the real Llama-3-8B token ids
+      - name: Check Llama-3 token ids and verify the gate rejects the historical 155/158 pack
         run: |
-          python3 -m pip install pytest
-          LLAMA3_TOKENIZER="$RUNNER_TEMP/llama3.json" python3 -m pytest -q tests/test_swap_replay.py -k real_llama3_token_ids
+          python3 -m pip install pytest PyYAML
+          LLAMA3_TOKENIZER="$RUNNER_TEMP/llama3.json" QWEN2_TOKENIZER="$RUNNER_TEMP/qwen2.json" \
+            python3 -m pytest -q tests/test_swap_replay.py -k 'real_llama3_token_ids or test_ci_'
+      - name: Require a 100% pass rate on each tokenized swap
+        id: pass_rates
+        shell: bash
+        run: |
+          # Reproducing a frozen failure counts toward parity, not toward passes.
+          echo '### G07: regraded evals (100% required for each swap)' >> "$GITHUB_STEP_SUMMARY"
+          jq -er '.swaps[] | .tokenization.evals as $e |
+            "- \(.model): \($e.passed)/\($e.cases) passed (\($e.pass_rate * 10000 | round / 100)%)"
+          ' "$RUNNER_TEMP/parity.json" | tee -a "$GITHUB_STEP_SUMMARY"
+          jq -e '
+            .evals.cases as $cases |
+            [.swaps[].model] == ["meta-llama/Meta-Llama-3-8B", "Qwen/Qwen2-7B"] and
+            $cases > 0 and all(.swaps[];
+              .pass == true and .parity == 1 and
+              (.tokenization.evals | .cases == $cases and .passed == $cases and .pass_rate == 1))
+          ' "$RUNNER_TEMP/parity.json" || {
+            echo "::error::Both Llama-3-8B and Qwen2-7B must replay every eval and pass 100%."
+            exit 1
+          }
 
   # Graders execute PR code. Never check out the PR in the write-capable job.
   comment:
@@ -164,7 +185,7 @@ jobs:
               `### Swap replay: ${process.env.RESULT} · [${pr.head.sha.slice(0, 8)}](${run})`,
               '',
               `Parity — Llama 3 8B: ${parity ? percent(parity[0]) : 'unavailable'} · Qwen2 7B: ${parity ? percent(parity[1]) : 'unavailable'}`,
-              `Frozen pass rate: ${rate ? `${rate[0]}/${rate[1]} (${percent(rate[2])})` : 'unavailable'}`,
+              `Frozen gate reference (v2): ${rate ? `${rate[0]}/${rate[1]} (${percent(rate[2])})` : 'unavailable'}`,
               `Qwen2 7B frozen pass rates — workflow evals: ${qwen2 ? share(0) : 'unavailable'} · failure datasets: ${qwen2 ? share(2) : 'unavailable'} · Remnic recall: ${qwen2 ? share(4) : 'unavailable'}`,
               `Remnic memory recall under each swap — Llama 3 8B: ${recalled(0)} · Qwen2 7B: ${recalled(2)}`,
               '',

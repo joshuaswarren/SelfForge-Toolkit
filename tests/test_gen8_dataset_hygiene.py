@@ -330,6 +330,29 @@ def test_every_held_out_prompt_is_caught_under_another_id(tmp_path, nested):
     assert rep["counts"]["contaminated"] == 62
 
 
+def test_heldout_math_is_protected_and_clean_prompts_are_not_flagged(tmp_path):
+    """The frozen math split is firewall surface: its statements leak, but the
+    answer-only line ``to_prompt`` appends must not flag unrelated traces, and
+    every task id collides by name."""
+    import heldout_math as hmath
+    tasks = hmath.load_heldout_math()
+    benches = hy.heldout_benches()
+    leaked = _prompt_rows([t.statement for t in tasks], nested=False)
+    rep = hy.run_hygiene([_traces(tmp_path, leaked)], benches, near_dedup=False)
+    assert rep["counts"]["contaminated"] == len(tasks)
+
+    # an id collision alone is enough, even with the statement rewritten
+    rows = [{"task_id": t.task_id, "prompt": f"rewritten {i} differently"}
+            for i, t in enumerate(tasks[:3])]
+    rep = hy.run_hygiene([_traces(tmp_path, rows)], benches, near_dedup=False)
+    assert rep["counts"]["contaminated"] == 3
+
+    clean = _prompt_rows(["What is the capital of France?", "Refactor the pagination helper"],
+                         nested=False)
+    rep = hy.run_hygiene([_traces(tmp_path, clean)], benches, near_dedup=False)
+    assert rep["counts"]["contaminated"] == 0
+
+
 def test_held_out_code_in_an_eval_trace_reply_is_caught(tmp_path):
     """Replies sit under ``trace``; escaped newlines used to hide multi-line code."""
     import optbench_apple_heldout as ah

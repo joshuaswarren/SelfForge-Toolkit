@@ -29,7 +29,9 @@ What the replay re-derives, per component kind:
   `output`; the grader's verdict on it, given the suite's case, must equal the frozen `passed`.
   A case without a recorded output, or a suite without exactly one grader, refuses the run.
 - failure datasets — every record re-digests to what the manifest froze; in-pack provenance
-  re-verifies against the re-read file bytes; a record naming a suite case still resolves.
+  re-verifies against the re-read file bytes; a record naming a suite case still resolves, and that
+  case must re-grade to its frozen verdict. Each swap replays the records itself: under a tokenizer a
+  record also has to come back unchanged, and its case is graded on what that tokenizer returns.
 - memory recall — for every Remnic snapshot (format remnic-export-json/1), every record re-verifies
   against the snapshot's own manifest, and every recall probe re-runs: a record is recalled when
   every token of the query is a substring of its path or content; the recalled paths must equal
@@ -135,9 +137,11 @@ def _grader_bytes(tree: dict[str, bytes], extra: dict[str, bytes], files: dict[s
 
 
 def replay_evals(report: up.Report, tree: dict[str, bytes], extra: dict[str, bytes],
-                 run_graders: bool, tokens: swap_tokens.SwapTokens | None = None) -> dict[str, Any]:
+                 run_graders: bool, held: dict[tuple[str, str], bool],
+                 tokens: swap_tokens.SwapTokens | None = None) -> dict[str, Any]:
     """Re-grade every frozen recorded output and compare with the frozen verdict, per baseline.
-    With `tokens`, the grader sees the output and the case as that tokenizer returns them."""
+    With `tokens`, the grader sees the output and the case as that tokenizer returns them.
+    Fills `held`: (suite, case) -> whether every baseline's verdict on that case re-derived."""
     if not run_graders:
         raise SwapError("re-grading imports the grader modules the pack ships, which runs pack code "
                         "with the caller's rights; pass --run-graders to allow it")
@@ -168,6 +172,7 @@ def replay_evals(report: up.Report, tree: dict[str, bytes], extra: dict[str, byt
                 raise SwapError(f"{grader_path}: grade() returned {type(verdict).__name__}, not bool")
             cases_checked += 1
             passed_total += verdict  # A reproduced failure is a match, not a pass.
+            held[suite, case] = held.get((suite, case), True) and verdict == row["passed"]
             if verdict == row["passed"]:
                 cases_matched += 1
             else:
@@ -181,10 +186,12 @@ def replay_evals(report: up.Report, tree: dict[str, bytes], extra: dict[str, byt
             "parity": matched_total / cases_total if cases_total else None, "detail": baselines_out}
 
 
-def replay_failures(report: up.Report, tree: dict[str, bytes]) -> dict[str, Any]:
-    """Re-derive every frozen failure record: digest, in-pack provenance, suite case resolution."""
+def replay_failures(report: up.Report, tree: dict[str, bytes], held: dict[tuple[str, str], bool],
+                    tokens: swap_tokens.SwapTokens | None = None) -> dict[str, Any]:
+    """Re-derive every frozen failure record: digest, in-pack provenance, suite case resolution, and the
+    verdict on the case it names (`held`, from replay_evals). With `tokens`, its text must survive too."""
     datasets_out: dict[str, Any] = {}
-    records_total = passed_total = 0
+    records_total = passed_total = regraded = 0
     external = 0
     for dataset in sorted(report.manifest["failure_datasets"], key=lambda entry: entry["id"]):
         root = f"failures/{dataset['id']}/"
@@ -206,6 +213,15 @@ def replay_failures(report: up.Report, tree: dict[str, bytes]) -> dict[str, Any]
                     reasons.append(f"provenance SHA-256 is not that of {provenance['source']!r}")
             if "suite" in record and record["case_id"] not in report.suites.get(record["suite"], {}):
                 reasons.append("names a suite or case the pack does not hold")
+            elif "suite" in record and (record["suite"], record["case_id"]) in held:
+                regraded += 1
+                if not held[record["suite"], record["case_id"]]:
+                    reasons.append(f"case {record['case_id']!r} no longer re-grades to its frozen verdict")
+            if tokens is not None:
+                before = len(tokens.mismatches)
+                tokens.carry(record, f"failures/{dataset['id']}:{name}")
+                if len(tokens.mismatches) > before:
+                    reasons.append("its text does not survive the swap model's tokenizer")
             if reasons:
                 failing.append({"record": name, "reasons": reasons})
             else:
@@ -214,7 +230,7 @@ def replay_failures(report: up.Report, tree: dict[str, bytes]) -> dict[str, Any]
         passed_total += passed
         datasets_out[dataset["id"]] = {"records": checked, "passed": passed,
                                        **({"failing": failing[:20]} if failing else {})}
-    return {"datasets": len(datasets_out), "records": records_total, "passed": passed_total,
+    return {"datasets": len(datasets_out), "records": records_total, "passed": passed_total, "regraded": regraded,
             "parity": passed_total / records_total if records_total else None, "detail": datasets_out,
             "provenance_outside_the_pack": external}
 
@@ -310,14 +326,12 @@ def replay_memory(report: up.Report, tree: dict[str, bytes], probes: list[dict[s
 
 def replay_tokens(report: up.Report, tree: dict[str, bytes], extra: dict[str, bytes],
                   probes: list[dict[str, Any]] | None, tokens: swap_tokens.SwapTokens) -> dict[str, Any]:
-    """Carry the pack's frozen text through the swap model's tokenizer; replay evals and memory recall on it."""
-    evals = replay_evals(report, tree, extra, True, tokens) if report.manifest["baselines"] else None
-    for dataset in report.manifest["failure_datasets"]:
-        path = f"failures/{dataset['id']}/records.jsonl"
-        for name, record in up._parse_failures(tree[path], path).items():
-            tokens.carry(record, f"failures/{dataset['id']}:{name}")
+    """Replay evals, failure records and memory recall through the swap model's tokenizer."""
+    held: dict[tuple[str, str], bool] = {}
+    evals = replay_evals(report, tree, extra, True, held, tokens) if report.manifest["baselines"] else None
+    failures = replay_failures(report, tree, held, tokens) if report.manifest["failure_datasets"] else None
     memory = replay_memory(report, tree, probes, tokens)
-    return {**tokens.report(), "evals": evals, "memory": memory}
+    return {**tokens.report(), "evals": evals, "failures": failures, "memory": memory}
 
 
 def replay_pack(pack: Path | str, swaps: list[str], probes_path: Path | str | None = None,
@@ -341,24 +355,27 @@ def replay_pack(pack: Path | str, swaps: list[str], probes_path: Path | str | No
     probes = parse_probes(Path(probes_path).read_bytes(), str(probes_path)) if probes_path else None
     listed = {entry["path"]: entry for entry in report.manifest["files"]}
     extra = _pack_members(Path(pack), listed) if report.manifest["baselines"] and run_graders else {}
-    evals = replay_evals(report, tree, extra, run_graders) if report.manifest["baselines"] else {
+    held: dict[tuple[str, str], bool] = {}
+    evals = replay_evals(report, tree, extra, run_graders, held) if report.manifest["baselines"] else {
         "baselines": 0, "cases": 0, "matched": 0, "passed": 0, "pass_rate": None, "parity": None, "detail": {}}
-    failures = replay_failures(report, tree) if report.manifest["failure_datasets"] else {
-        "datasets": 0, "records": 0, "passed": 0, "parity": None, "detail": {}}
+    failures = replay_failures(report, tree, held) if report.manifest["failure_datasets"] else {
+        "datasets": 0, "records": 0, "passed": 0, "regraded": 0, "parity": None, "detail": {}}
     memory = replay_memory(report, tree, probes)
     if not any(part["parity"] is not None for part in (evals, failures, memory)):
         raise SwapError("the pack holds nothing the replay can check")
 
     def swap(model: str) -> dict[str, Any]:
-        tokenization, swap_evals, swap_memory = None, evals, memory
+        tokenization, swap_evals, swap_failures, swap_memory = None, evals, failures, memory
         if model in tokenizers:
             tokenization = replay_tokens(report, tree, extra, probes, swap_tokens.SwapTokens(model, tokenizers[model]))
             swap_evals = tokenization["evals"] or evals
+            swap_failures = tokenization.pop("failures") or failures
             swap_memory = tokenization.pop("memory")
-        parity = min(part["parity"] for part in (swap_evals, failures, swap_memory, tokenization)
+        parity = min(part["parity"] for part in (swap_evals, swap_failures, swap_memory, tokenization)
                      if part is not None and part["parity"] is not None)
-        return {"model": model, "evals_parity": swap_evals["parity"], "failures_parity": failures["parity"],
-                "memory_parity": swap_memory["parity"], "memory": swap_memory, "tokenization": tokenization,
+        return {"model": model, "evals_parity": swap_evals["parity"], "failures_parity": swap_failures["parity"],
+                "memory_parity": swap_memory["parity"], "failures": swap_failures, "memory": swap_memory,
+                "tokenization": tokenization,
                 "parity": parity, "pass": parity == 1.0}
 
     outcomes = [swap(model) for model in swaps]

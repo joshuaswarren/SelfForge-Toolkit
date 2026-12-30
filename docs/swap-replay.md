@@ -146,6 +146,20 @@ under either swap, and names the probe. The probes are a lexical lookup over the
 snapshot: the step checks that memories and queries survive a base-model swap, not that a model
 recalls them, and it does not run Remnic's own search.
 
+The step `Give one parity verdict for the Llama-3-8B swap from the replay and the live receipt`
+(`scripts/swap_parity_verdict.py`) joins this job's offline replay with the committed live receipt
+`data/receipts/swap_live_replay_llama3_base_52755248292.json`. It prints one PASS or FAIL in the
+log, summary and comment, and the job fails on FAIL. PASS needs both halves:
+
+- the swap is at parity and all its regraded evals pass;
+- the receipt's counts re-derive from the pack: its listed misses still fail the pack's grader, and
+  the remaining answers add up to the confusion matrix counted during the live run.
+
+It refuses a receipt with other weights, another tokenizer, other cases, or a run that was not on
+`main`. The live pass rate (76/158, below the baseline's 155/158) is printed next to the verdict and
+does not decide it: PASS means the evidence replays, not that Llama-3-8B matches the baseline. To
+use a newer live receipt, change its path in the step and in the workflow's `paths`.
+
 Parity is not the pass rate. `data/receipts/swap_replay_pass_rate_2026-12-29.json`, written by the
 last command below, records the frozen pass rate of the same pack: 155/158 (98.10%), with the three
 deliberate failures named.

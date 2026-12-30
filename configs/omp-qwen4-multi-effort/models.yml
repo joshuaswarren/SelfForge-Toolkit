@@ -1,0 +1,21 @@
+# Oh My Pi provider for one Qwen4 adapter trained at low, high and xhigh.
+# Merge into ~/.omp/agent/models.yml. Serve command: docs/gated-erl-gen7.md.
+providers:
+  qwen4-vllm:
+    type: vllm  # sends the effort as chat_template_kwargs.reasoning_effort, as in training
+    baseUrl: http://127.0.0.1:8000/v1
+    api: openai-completions
+    auth: none
+    models:
+      - id: qwen4-omp
+        name: Qwen4-35B-A3B multi-effort adapter
+        reasoning: true
+        thinking:
+          mode: effort
+          efforts: [low, high, xhigh]
+          defaultLevel: high
+        input: [text]
+        contextWindow: 262144
+        maxTokens: 65536
+        compat:
+          replayReasoningContent: true  # each turn sees its earlier reasoning, as in training

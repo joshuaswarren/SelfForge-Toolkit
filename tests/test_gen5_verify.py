@@ -63,7 +63,8 @@ def test_grade_task_external_verifier_needs_callable():
 def test_run_heldout_scores_and_verdict():
     tasks = [_task("h/1", answer="yes"), _task("h/2", answer="no"),
              _task("t/1", split="train", answer="x")]
-    gen = lambda t: {"h/1": "yes!", "h/2": "maybe", "t/1": "x"}[t["task_id"]]
+    def gen(t):
+        return {"h/1": "yes!", "h/2": "maybe", "t/1": "x"}[t["task_id"]]
     rec = gv.run_heldout(tasks, gen, min_score=0.4)
     assert rec["schema"] == "gen5-verify/1"
     assert rec["n_tasks"] == 2          # held-out only
@@ -105,6 +106,38 @@ def test_run_heldout_generate_error_is_data_not_crash():
 def test_run_heldout_rejects_no_heldout():
     with pytest.raises(ValueError, match="heldout"):
         gv.run_heldout([_task("t/1", split="train")], lambda t: "x")
+
+
+@pytest.mark.parametrize("bad", [0.0, -0.5, float("-inf"), float("nan"),
+                                 float("inf"), 1.5, "0.8", None, True])
+def test_run_heldout_refuses_a_vacuous_or_impossible_min_score(bad):
+    # min_score <= 0 makes score >= min_score vacuous: every run passed,
+    # including one that graded nothing right. nan always fails; > 1 can
+    # never pass. The gate must name the bad knob, not certify or hard-fail.
+    tasks = [_task("h/1", answer="yes")]
+    with pytest.raises(ValueError, match="min_score"):
+        gv.run_heldout(tasks, lambda t: "yes", min_score=bad)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), 2.0, -0.5])
+def test_out_of_range_grader_reward_is_an_error_not_a_score(bad):
+    # reward >= 1.0 is the pass bar: a grader returning inf or 2.0 counted
+    # as a solved task. Outside [0, 1] is a broken grader - an error row
+    # blocks the verdict (n_errors must be 0), never a silent pass.
+    task = _task("h/1", verifier_extra={"kind": "lean"})
+    with pytest.raises(ValueError, match="reward"):
+        gv.grade_task(task, "proof", verify=lambda t, r: bad)
+    rec = gv.run_heldout([task], lambda t: "proof",
+                         verify=lambda t, r: bad)
+    assert rec["n_errors"] == 1
+    assert rec["verdict"] == "FAIL"
+
+
+def test_grade_task_still_accepts_valid_rewards():
+    task = _task("h/1", verifier_extra={"kind": "lean"})
+    for reward in (0.0, 0.5, 1.0, 1, True):
+        assert gv.grade_task(task, "proof", verify=lambda t, r, v=reward: v) \
+            == float(reward)
 
 
 # ---------------- receipt file round-trip ----------------

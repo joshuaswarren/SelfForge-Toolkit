@@ -1,0 +1,11 @@
+{
+  "id": "py-token-ledger",
+  "lang": "python",
+  "title": "Sliding-window token ledger counts an expired entry",
+  "symptom": "The token ledger over-counts: a token recorded exactly at the window boundary is still counted when it should have expired. `python3 -m unittest discover -s tests` fails in test_window_boundary_expires (expected 1 live token, got 2) and test_ledger_debits_only_live.",
+  "repro": "cd . && python3 -m unittest discover -s tests",
+  "grade": "python3 -m unittest discover -s tests",
+  "protected": ["tests/"],
+  "requires": ["python3"],
+  "timeout_s": 60
+}

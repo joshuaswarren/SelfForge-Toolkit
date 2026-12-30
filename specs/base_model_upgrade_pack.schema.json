@@ -1,0 +1,161 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/joshuaswarren/SelfForge-Toolkit/blob/main/specs/base_model_upgrade_pack.schema.json",
+  "title": "BaseModelUpgradePack manifest, version 1",
+  "description": "manifest.json of a pack: what a team carries from one base model to the next. Eval suites, the baselines frozen on them, the failures and regressions curated so far, and memory snapshots. selfforge/upgrade_pack.py reads this file and enforces every keyword in it; it refuses a schema that uses a keyword it does not enforce. What a schema cannot say (hashes, counts, references between components, the contents of the files) is in that module's docstring.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "created_at",
+    "source_model",
+    "eval_suites",
+    "baselines",
+    "failure_datasets",
+    "memory_snapshots",
+    "files",
+    "manifest_sha256"
+  ],
+  "properties": {
+    "schema": {
+      "description": "A reader refuses any other value. A change that an old reader would misread gets a new value.",
+      "const": "selfforge/base-model-upgrade-pack/v1"
+    },
+    "created_at": {"$ref": "#/$defs/timestamp"},
+    "description": {"type": "string", "maxLength": 2000},
+    "source_model": {
+      "description": "The base model the baselines, failures and memory were gathered on.",
+      "$ref": "#/$defs/model"
+    },
+    "target_model": {
+      "description": "The base model the pack is meant for, when it is known.",
+      "$ref": "#/$defs/model"
+    },
+    "eval_suites": {"type": "array", "items": {"$ref": "#/$defs/eval_suite"}},
+    "baselines": {"type": "array", "items": {"$ref": "#/$defs/baseline"}},
+    "failure_datasets": {"type": "array", "items": {"$ref": "#/$defs/failure_dataset"}},
+    "memory_snapshots": {"type": "array", "items": {"$ref": "#/$defs/memory_snapshot"}},
+    "files": {
+      "description": "Every file of the pack except manifest.json, in rising order of path. A pack with a file that is not listed, or without one that is, is refused.",
+      "type": "array",
+      "minItems": 1,
+      "items": {"$ref": "#/$defs/file"}
+    },
+    "manifest_sha256": {
+      "description": "SHA-256 of this manifest without this key, as JSON with sorted keys, no spaces, and UTF-8. It shows an edit that forgot to update it. It is not a signature: whoever can rewrite the pack can rewrite it too.",
+      "$ref": "#/$defs/sha256"
+    }
+  },
+  "$defs": {
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "id": {
+      "description": "Names a component and its directory in the pack.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    },
+    "path": {
+      "description": "Forward slashes, no leading slash. A segment is letters, digits, dot, underscore or hyphen, and is not . or .. (the lookahead in the pattern).",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 240,
+      "pattern": "^(?!\\.{1,2}(/|$))[A-Za-z0-9._-]+(/(?!\\.{1,2}(/|$))[A-Za-z0-9._-]+)*$"
+    },
+    "timestamp": {
+      "description": "UTC, to the second.",
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "model": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "revision"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1, "maxLength": 200},
+        "revision": {
+          "description": "What pins the weights: a commit, a tag, a digest.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      }
+    },
+    "file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sha256", "bytes"],
+      "properties": {
+        "path": {"$ref": "#/$defs/path"},
+        "sha256": {"$ref": "#/$defs/sha256"},
+        "bytes": {"type": "integer", "minimum": 0}
+      }
+    },
+    "eval_suite": {
+      "description": "A directory evals/<id>/ carried as it is. One of its files lists the cases: JSON Lines, one object per line, each with its own string id.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "version", "cases_path", "cases", "case_ids_sha256", "content_sha256"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "version": {"type": "string", "minLength": 1, "maxLength": 100},
+        "description": {"type": "string", "maxLength": 2000},
+        "cases_path": {"description": "Under evals/<id>/.", "$ref": "#/$defs/path"},
+        "cases": {"type": "integer", "minimum": 1},
+        "case_ids_sha256": {"description": "Of the sorted case ids.", "$ref": "#/$defs/sha256"},
+        "content_sha256": {
+          "description": "Of the path, SHA-256 and size of every file under evals/<id>/. A baseline names it.",
+          "$ref": "#/$defs/sha256"
+        }
+      }
+    },
+    "baseline": {
+      "description": "baselines/<id>/results.json: what one model scored on one suite of this pack. It holds a result for every case of that suite and for no other.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "suite", "suite_content_sha256", "model", "frozen_at", "cases", "passed", "content_sha256"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "description": {"type": "string", "maxLength": 2000},
+        "suite": {"description": "An eval suite of this pack.", "$ref": "#/$defs/id"},
+        "suite_content_sha256": {
+          "description": "content_sha256 of that suite when the baseline was frozen. A pack where they differ is refused.",
+          "$ref": "#/$defs/sha256"
+        },
+        "model": {"$ref": "#/$defs/model"},
+        "frozen_at": {"$ref": "#/$defs/timestamp"},
+        "cases": {"type": "integer", "minimum": 1},
+        "passed": {"type": "integer", "minimum": 0},
+        "content_sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "failure_dataset": {
+      "description": "failures/<id>/records.jsonl: one curated failure or regression per line, each with the SHA-256 of what it was taken from.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "records", "record_ids_sha256", "content_sha256"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "description": {"type": "string", "maxLength": 2000},
+        "records": {"type": "integer", "minimum": 1},
+        "record_ids_sha256": {"description": "Of the sorted record ids.", "$ref": "#/$defs/sha256"},
+        "content_sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "memory_snapshot": {
+      "description": "A directory memory/<id>/. With format remnic-export-json/1 it is what Remnic's `export --format json` writes (manifest.json and bundle.json), and the hashes inside it are checked too. With format opaque the files are carried and only the hashes of this manifest are checked.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "format", "content_sha256"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "description": {"type": "string", "maxLength": 2000},
+        "format": {"enum": ["remnic-export-json/1", "opaque"]},
+        "records": {
+          "description": "Memory records in the snapshot. Required for remnic-export-json/1, absent for opaque.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "content_sha256": {"$ref": "#/$defs/sha256"}
+      }
+    }
+  }
+}

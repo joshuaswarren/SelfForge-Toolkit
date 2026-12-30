@@ -125,7 +125,6 @@ def gpu_launch_command(argv: list[str], req_gb: int = 38) -> list[str]:
     containers) are not Spark and must not be blocked by a Spark guard; the
     CPU-fallback scan above still applies everywhere.
     """
-    import shutil
 
     assert_no_cpu_fallback(argv)
     wrapper = shutil.which("spark_eval.sh") or str(Path.home() / ".local/bin/spark_eval.sh")

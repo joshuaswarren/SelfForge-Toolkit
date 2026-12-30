@@ -11,7 +11,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 from delight import (DelightConfig, delight, delight_diagnostics, dg_gate,
                      dg_pg_loss, dg_weights, per_example_logp, pg_loss,
-                     rollout_keep_mask, surprisal)
+                     rollout_keep_mask)
 
 torch.manual_seed(0)
 

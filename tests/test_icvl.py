@@ -236,3 +236,40 @@ def test_one_late_bug_is_charged_to_its_token_not_the_whole_rollout():
     # GRPO gives every token of the failed rollout the same advantage.
     grpo, _ = delight.group_advantages(torch.tensor([[0.0, 1.0]]))
     assert grpo[0, 0] < 0
+
+
+# ---------------- negative controls ----------------
+
+def test_a_critic_that_memorized_the_return_gives_zero_advantage():
+    # The paper's Table-2 failure mode, made functional: if the critic can
+    # see the target's own reward (the leak critic_prompt refuses) it reads
+    # V(s_t) = return at every token -- every delta is then zero and no
+    # token gets credit. A memorizing critic teaches nothing.
+    mask = torch.tensor([[1, 1, 1, 1]], dtype=torch.bool)
+    for r in (0.0, 0.4, 1.0):
+        adv = icvl.token_advantages(torch.full((1, 4), r),
+                                    torch.tensor([r]), mask)
+        assert adv.abs().sum().item() == 0.0
+
+
+def test_a_flat_critic_concentrates_the_whole_residual_on_the_last_token():
+    # An uninformative critic (V constant) cannot fabricate token-level
+    # credit: every interior delta is zero and the last token is charged
+    # reward - V -- exactly the GRPO-style outcome, no more.
+    v = torch.full((2, 5), 0.3)
+    r = torch.tensor([1.0, 0.0])
+    mask = torch.tensor([[1, 1, 1, 1, 1], [1, 1, 1, 0, 0]],
+                        dtype=torch.bool)
+    adv = icvl.token_advantages(v, r, mask)
+    assert torch.allclose(adv[0], torch.tensor([0., 0., 0., 0., 0.7]))
+    assert torch.allclose(adv[1], torch.tensor([0., 0., -0.3, 0., 0.]))
+
+
+def test_zero_advantages_drive_no_policy_update():
+    # Composed control: zero advantages through the pg loss must give zero
+    # gradient -- neither ICVL nor the loss should invent a signal.
+    adv = torch.zeros(1, 4)
+    mask = torch.ones(1, 4, dtype=torch.bool)
+    logp = torch.zeros(1, 4, requires_grad=True)
+    delight.pg_loss(logp, adv, keep_mask=mask).backward()
+    assert logp.grad.abs().sum() == 0

@@ -1,0 +1,11 @@
+Derivative weights: joshuaswarren/Nemotron-Labs-Cascade-3-30B-A3B-Heretic-Abliterated
+
+Upstream: nvidia/Nemotron-Labs-Cascade-3-30B-A3B
+Upstream license: Open Model Data & Weights License Agreement (OpenMDW) version 1.1
+Full agreement: https://openmdw.ai/license/1-1/
+
+NVIDIA copyright and attribution from the upstream Nemotron model card are retained.
+This derivative was produced via Heretic abliteration (SelfForge-Toolkit). See README.md.
+
+Redistribution of these weights must comply with OpenMDW 1.1 as it applies to the
+upstream NVIDIA release. This notice does not replace the OpenMDW 1.1 text.

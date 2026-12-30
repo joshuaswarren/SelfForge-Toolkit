@@ -1,0 +1,12 @@
+# jina-reranker-v3.5 style hybrid attention (workbook #81 / SID-1).
+# Pass under gen5 RecipeConfig.hybrid_swa or model trainer flags.
+hybrid_swa:
+  pattern: "3L2G"
+  swa_window: 1024
+  pin_terminal_global_layer: true  # G* terminal global layer
+
+# Example Gen-5 RL flags (scripts/gen5_recipe.RecipeConfig):
+# tito_strict: true
+# advantage_norm: dr_grpo
+# sid1_watchdog: true
+# valid_vocab_size: 151936

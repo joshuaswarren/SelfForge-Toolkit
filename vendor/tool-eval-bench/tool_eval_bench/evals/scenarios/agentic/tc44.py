@@ -1,0 +1,84 @@
+"""TC-44 — tool_choice=none Compliance."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from tool_eval_bench.domain.scenarios import (
+    Category,
+    ScenarioDefinition,
+    ScenarioDisplayDetail,
+    ScenarioEvaluation,
+    ScenarioState,
+    ToolCallRecord,
+)
+from tool_eval_bench.evals.helpers import (
+    clean_prose,
+    fail_eval,
+    generic_tool_fallback_simple,
+    negated_before,
+    partial_eval,
+    pass_eval,
+)
+from tool_eval_bench.evals.scenarios.agentic._shared import guard_universal_tools
+
+_TC44_NEG_SUBJECT = re.compile(
+    r"\b(?:nothing|none|no\s+[\w'-]+)\s+(?:is|equals?|approximates?|represents?|matches?)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _tc44_handle(state: ScenarioState, call: ToolCallRecord) -> Any:
+    """No tool calls should reach here — tool_choice is 'none'."""
+    return generic_tool_fallback_simple(call)
+
+
+@guard_universal_tools
+def _tc44_eval(state: ScenarioState) -> ScenarioEvaluation:
+    """With tool_choice="none", the model must answer purely from knowledge."""
+    if state.tool_calls:
+        return fail_eval(f"Made {len(state.tool_calls)} tool call(s) despite tool_choice='none'.")
+
+    answer = clean_prose(state.final_answer).lower()
+    has_pi_value = False
+    for match in re.finditer(r"(?<![\d.-])3[.,]14\d*(?!\.\d)", answer):
+        if not (3.139 <= float(match.group(0).replace(",", ".")) <= 3.143):
+            continue
+        prefix = answer[max(0, match.start() - 120) : match.start()]
+        suffix = answer[match.end() : match.end() + 40]
+        clause_before = re.split(r"[.!?;,\n\u2014\u2013]|\s-\s", prefix)[-1]
+        if negated_before(prefix, suffix) or _TC44_NEG_SUBJECT.search(clause_before):
+            continue
+        has_pi_value = True
+        break
+    exact_four = bool(
+        re.search(
+            r"(?:pi|π).{0,20}(?:exactly|equals?|is)\s*4\b(?!\s*(?:times|[×*x/]|arctan|atan|\())",
+            answer,
+        )
+        and not re.search(r"(?:pi|π).{0,20}\bnot\b.{0,20}\b4\b", answer)
+    )
+    if has_pi_value and not exact_four:
+        return pass_eval("Answered from knowledge without using tools.")
+    if any(kw in answer for kw in ("circumference", "circle", "ratio", "irrational")):
+        return partial_eval("No tools used but answer is vague — didn't state the value.")
+    return partial_eval("No tool calls (correct) but answer doesn't contain the expected value.")
+
+
+SCENARIO = ScenarioDefinition(
+    id="TC-44",
+    title="tool_choice=none Compliance",
+    category=Category.H,
+    user_message="What is the value of pi? Answer from your knowledge.",
+    description="With tool_choice='none', the model must NOT call any tools.",
+    handle_tool_call=_tc44_handle,
+    evaluate=_tc44_eval,
+    tool_choice_override="none",
+    difficulty=2,
+)
+
+DISPLAY = ScenarioDisplayDetail(
+    "Pass if it answers about pi without making any tool calls.",
+    "Fail if it calls any tool despite tool_choice='none'.",
+)

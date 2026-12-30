@@ -282,3 +282,68 @@ class TestDelightHook:
         assert rev_flat is not None and ver_flat.ok
         assert new_flat.target > t_flat.target
         assert new_mixed is t_mixed and rev_mixed is None
+
+
+class TestCorruptSpeedups:
+    """A measured speedup is positive and finite; anything else is corrupt
+    data and must never split a group, enter peer memory, or anchor a
+    revision. finish() refuses bad ratios, but Grade is a plain dataclass
+    and TaskMemory peers load from JSON unchecked."""
+
+    def raw(self, speedup, src):
+        return tr.Rollout(src, Grade(True, "hand-built",
+                                     [1.0], speedup, 0.0, 0.0))
+
+    def test_an_infinite_speedup_in_an_all_pass_group_is_not_the_best(self):
+        # inf passes any target and would anchor the "harder" split:
+        # inf/worst -> inf -> floor4 OverflowError on the old code.
+        task = tr.OptTask("t", "f", 1.5)
+        rev = tr.propose(task, [ok(2.0, "a"), ok(8.0, "b"),
+                                self.raw(float("inf"), "corrupt")],
+                         tr.TaskMemory())
+        assert rev is not None and rev.op == "raise_target"
+        assert rev.task.target == pytest.approx(4.0)   # real 2x..8x spread
+
+    def test_a_non_finite_best_speedup_cannot_lower_the_bar(self):
+        # easier direction: inf/nan/1e305 as the best correct trace hit
+        # floor4 -> OverflowError (or NaN -> ValueError) on the old code.
+        task = tr.OptTask("t", "f", 1.5)
+        for sp in (float("inf"), float("nan"), 1e305):
+            assert tr.propose(task, [bad("banned call: z", "x"),
+                                     self.raw(sp, "s")],
+                              tr.TaskMemory()) is None, sp
+
+    def test_observe_never_records_a_corrupt_speedup(self):
+        mem = tr.TaskMemory()
+        task = tr.OptTask("t", "f", 1.5)
+        mem.observe(task, [self.raw(float("inf"), "i"),
+                           self.raw(float("nan"), "n"),
+                           self.raw(0.0, "z"), self.raw(-3.0, "neg"),
+                           self.raw(True, "b"), ok(2.0, "good")])
+        assert mem.alternatives("t") == [{"source": "good", "speedup": 2.0}]
+
+    def test_loaded_peer_memory_cannot_anchor_on_a_corrupt_entry(self):
+        # TaskMemory loads peers straight from JSON: an inf speedup was a
+        # forever-passing "verified solution", and a missing key or a
+        # non-numeric entry crashed the sort itself.
+        mem = tr.TaskMemory()
+        mem.peers["t"] = [{"speedup": float("inf"), "source": "inf"},
+                          {"speedup": float("nan"), "source": "nan"},
+                          {"speedup": "5x", "source": "str"}, "junk",
+                          {"source": "nokey"}, {"speedup": True},
+                          {"speedup": 3.0, "source": "real"}]
+        group = [bad("banned call: torch.einsum", "x"),
+                 bad("banned call: torch.einsum", "y")]
+        rev = tr.propose(tr.OptTask("t", "f", 1.5), group, mem)
+        assert rev is not None and rev.reference == "real"
+
+    def test_floor4_refuses_a_target_it_cannot_represent(self):
+        for x in (float("nan"), float("inf"), -float("inf"), 1e305):
+            with pytest.raises(ValueError, match="floor4"):
+                tr.floor4(x)
+        assert tr.floor4(1.234567) == 1.2345
+
+
+if __name__ == "__main__":
+    import pytest as _pytest
+    raise SystemExit(_pytest.main([__file__, "-x"]))

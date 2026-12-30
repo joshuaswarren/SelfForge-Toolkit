@@ -1,0 +1,12 @@
+target-version = "py311"
+
+[lint]
+# Ruff's default gate (E4, E7, E9, F): pyflakes + the real pycodestyle
+# errors. Style-only pycodestyle rules stay out of the gate.
+select = ["E4", "E7", "E9", "F"]
+
+[lint.per-file-ignores]
+# Tests and benches bootstrap `scripts/` onto sys.path before importing
+# the module under test - the pattern is deliberate.
+"tests/**" = ["E402"]
+"scripts/bench_*.py" = ["E402"]

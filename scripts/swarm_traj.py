@@ -183,7 +183,7 @@ def quality_problems(member: dict, session: dict) -> list[str]:
     agreements, unverified answer changes, context overflow."""
     problems = set()
     events = [e for e in member.get("events", []) if isinstance(e, dict)]
-    calls, results = {}, set()
+    calls = {}
     prev = None  # (tool, canonical args) of the last tool_call
     streak = 0
     for e in events:

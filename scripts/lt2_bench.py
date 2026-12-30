@@ -12,12 +12,17 @@ import torch
 from lt2 import LoopedTransformerHybrid
 
 
+FIXED_PARAM_BUDGET = 1_434_344  # stem + one tied block + head; loops add compute only
+
+
 def bench_loop_count(n_loops, device, iters, warmup,
                      batch=8, seq_len=128, vocab=1000, d_model=256, n_heads=4):
     torch.manual_seed(0)
     model = LoopedTransformerHybrid(vocab, d_model, n_heads, n_loops).to(device)
     tokens = torch.randint(0, vocab, (batch, seq_len), device=device)
     params = sum(p.numel() for p in model.parameters())
+    if params != FIXED_PARAM_BUDGET:
+        raise SystemExit(f"param budget drift: expected {FIXED_PARAM_BUDGET:,}, got {params:,}")
     times = []
     for i in range(warmup + iters):
         if device.startswith("cuda"):
@@ -41,6 +46,7 @@ def main():
     ap.add_argument("--warmup", type=int, default=3)
     args = ap.parse_args()
 
+    print(f"fixed params={FIXED_PARAM_BUDGET:,} (d_model=256, vocab=1000, tied core)")
     print(f"{'loops':>5} {'params':>12} {'fwd+bwd ms (median)':>20}")
     for n_loops in (int(s) for s in args.loops.split(",")):
         params, ms = bench_loop_count(n_loops, args.device, args.iters, args.warmup)

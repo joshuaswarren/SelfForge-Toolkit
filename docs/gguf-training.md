@@ -60,6 +60,14 @@ the 9B.
 
 Things to watch in the log:
 
+- `cache check: hashing 2 shards`. The run stops here when a shard on disk
+  is from before Qwen's MTP update of 2026-12-07, or is damaged.
+  [`docs/wb338-gguf-delta-graft.md`](wb338-gguf-delta-graft.md) has the
+  594 MB fix; `--skip-cache-check` trains on the file as it is.
+- `row N is malformed`, `line N is not JSON`, or a missing shard of a local
+  `--model` directory. The run stops here too, before the 36 GB are read.
+  Numbers that train nothing (`--epochs 0`, `--lr 0`, `--max-steps 0`) are
+  refused with exit status 2.
 - `N/M conversations fit 1024 tokens`. A conversation longer than
   `--seq-len` is dropped whole, never truncated. If N is far below M,
   raise `--seq-len` (more VRAM) or shorten the corpus.
@@ -74,11 +82,23 @@ Things to watch in the log:
 | Setting | Value | Why |
 |---|---|---|
 | Load | `gguf_packed=True`, `offload_layers="auto"` | packed blocks, no 16-bit copy; VRAM first, then system RAM, then SSD |
-| LoRA targets | `q_proj k_proj v_proj o_proj in_proj_qkv in_proj_z out_proj` | attention + Gated DeltaNet; routed experts, vision tower and engram table stay frozen |
-| LoRA | r 16, alpha 16, dropout 0 | Unsloth Qwen4 recipe (`--lora-r`, `--lora-alpha` override) |
+| LoRA targets | `q_proj k_proj v_proj o_proj` in checkpoint-declared full-attention layers | Gated DeltaNet, routed experts, vision tower and engram table stay frozen |
+| LoRA | r 32, alpha 64, dropout 0 | default WB #125 recipe; `--lora-mode all` restores r 16 / alpha 16 and the legacy attention + Gated DeltaNet scope |
 | Batch | 1, gradient accumulation 4, `--seq-len 1024` | Unsloth's recommended first run |
 | Optimizer | `adamw_8bit`, lr 2e-4, warmup 5, weight decay 0.001 | Unsloth Qwen4 recipe |
 | Export | `save_method="lora"`, `q8_0` | adapter only; the base GGUF is never rewritten |
+
+## Going on in Gen-7
+
+The default `--lora-mode attention` matches the Gen-7 `qwen4_lora` preset:
+rank 32, alpha 64, on the full-attention projections. `gen7_qwen4.load`
+takes `OUT/adapter` of such a run as the policy to go on from. It refuses
+an adapter trained with legacy `--lora-mode all`, which has another rank
+and targets other layers.
+`tests/test_wb330_338_cross_module.py` checks this on a tiny Qwen4 with
+Unsloth replaced by a stand-in. On the real model the module names that
+Unsloth saves have not been compared; `load` refuses names it does not
+expect.
 
 ## Published measurements, by VRAM class
 
@@ -106,6 +126,32 @@ LoRA trained on a 2-bit file "mostly fixes that file's rounding error".
 
 If VRAM runs out: lower `--seq-len`, or use the smaller quant. If steps are
 slow: more system RAM keeps layers off the SSD.
+
+## Measuring your own card
+
+`scripts/bench_gguf_packed_lora.py` wall-clocks the same packed-GGUF +
+attention-LoRA path on your hardware and writes a `bench-gguf-packed/1`
+receipt — load seconds, LoRA-attach seconds, per-step times, peak VRAM and
+RSS. GPU identity is read from `torch`, not from a flag, so a receipt is
+self-describing.
+
+```bash
+# the 16 GB profile (seq_len 1024, grad_accum 4, 12 steps)
+python3 scripts/bench_gguf_packed_lora.py --gpu-profile 16gb \
+    --corpus data/run/train.jsonl --out runs/bench-16gb
+
+# the 128 GB profile (seq_len 2048)
+python3 scripts/bench_gguf_packed_lora.py --gpu-profile 128gb \
+    --corpus data/run/train.jsonl --out runs/bench-128gb
+
+# what it would do, without a GPU or any unsloth install
+python3 scripts/bench_gguf_packed_lora.py --plan --gpu-profile 16gb
+```
+
+License rule: the script calls the stock `unsloth` PyPI package's public
+`FastLanguageModel` API only — the same call surface
+`train_gguf_unsloth.py` uses. Nothing is vendored from unsloth-zoo
+(LGPL-3.0); `--install` runs the unmodified `pip install` line.
 
 ## Limits
 

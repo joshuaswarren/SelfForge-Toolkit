@@ -1,0 +1,5 @@
+--- a/config.txt
++++ b/config.txt
+@@ -1 +1 @@
+-mode = broken
++mode = fixed

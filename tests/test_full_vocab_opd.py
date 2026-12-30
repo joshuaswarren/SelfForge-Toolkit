@@ -41,6 +41,7 @@ from full_vocab_opd import (
     blockwise_opd_loss,
     blockwise_opd_per_token_loss,
     blockwise_per_example_logp,
+    blockwise_target_logp,
     chunk_hidden_packet,
     deserialize_hidden_packet,
     extract_lm_head,
@@ -538,6 +539,57 @@ class _GuardedCausalLM(nn.Module):
 
 
 class TestGen5DPGFusion:
+    @pytest.mark.parametrize("case", ["product-rounding", "bias-rounding"])
+    @pytest.mark.parametrize("softcap", [None, 2.0])
+    def test_bfloat16_target_logp_uses_its_normalizer_tile(self, case, softcap, monkeypatch):
+        import full_vocab_opd as opd
+
+        if case == "product-rounding":
+            # The linear projection computes 129*129 - 16640 = 1. A BF16
+            # elementwise product rounds 16641 to 16640 before the sum.
+            h = [129, 1]
+            row = [129, -16640]
+            bias = None
+        else:
+            # The biased projection rounds 1 + 2^-8 to 1 in BF16. Adding
+            # the target bias after casting to FP32 would skip that rounding.
+            h = [1, 1]
+            row = [1, 0]
+            bias = torch.tensor([2**-8, 0, 2**-8, 0, 2**-8], dtype=torch.bfloat16)
+        hidden = torch.tensor([[h] * 5], dtype=torch.bfloat16)
+        weight = torch.tensor([row, [0, 0], row, [0, 0], row], dtype=torch.bfloat16)
+        labels = torch.tensor([[-100, 0, -100, 2, 4]])
+        config = OPDConfig(token_chunk_size=2, vocab_tile_size=2, tile_projection=True,
+                           student_temperature=1.3, student_softcap=softcap)
+
+        raw = nn.functional.linear(hidden[:, :-1], weight, bias).float()
+        if softcap is not None:
+            raw = softcap * torch.tanh(raw / softcap)
+        dense = torch.log_softmax(raw / config.student_temperature, dim=-1)
+        want = dense.gather(-1, labels[:, 1:].clamp_min(0).unsqueeze(-1)).squeeze(-1)
+        want = want.masked_fill(labels[:, 1:] == -100, 0.0)
+
+        projected_widths = []
+        project = opd._project_chunk
+
+        def track_projection(h_chunk, w_chunk, b_chunk):
+            projected_widths.append(w_chunk.shape[0])
+            return project(h_chunk, w_chunk, b_chunk)
+
+        monkeypatch.setattr(opd, "_project_chunk", track_projection)
+        got = blockwise_target_logp(hidden, labels, weight, bias, config=config)
+        torch.testing.assert_close(got, want, atol=1e-6, rtol=1e-6)
+        assert projected_widths == [2, 2, 1] * 2  # one sweep per active chunk, no full-vocabulary tensor
+
+    @pytest.mark.parametrize("label", [-1, 5])
+    def test_tiled_target_logp_refuses_out_of_vocab_labels(self, label):
+        config = OPDConfig(vocab_tile_size=2, tile_projection=True)
+        with pytest.raises(ValueError, match="active labels.*student vocabulary"):
+            blockwise_target_logp(
+                torch.ones((1, 2, 2)), torch.tensor([[-100, label]]),
+                torch.ones((5, 2)), config=config,
+            )
+
     def test_blockwise_per_example_logp_matches_delight_exact(self):
         g = torch.Generator().manual_seed(314)
         bsz, seq, d, v = 3, 8, 12, 71
@@ -713,3 +765,133 @@ class TestGen5DPGFusion:
         assert cfg.tile_projection is True
         assert cfg.student_temperature == 1.5 and cfg.teacher_temperature == 1.5
         assert cfg.student_softcap == 30.0 and cfg.teacher_softcap == 30.0
+
+
+def test_config_refuses_nonfinite_temperatures():
+    with pytest.raises(ValueError, match="student_temperature"):
+        OPDConfig(student_temperature=float("nan")).validate()
+    with pytest.raises(ValueError, match="student_temperature"):
+        OPDConfig(student_temperature=float("inf")).validate()
+    with pytest.raises(ValueError, match="teacher_temperature"):
+        OPDConfig(teacher_temperature=float("nan")).validate()
+
+
+def test_config_refuses_nonfinite_softcaps():
+    with pytest.raises(ValueError, match="student_softcap"):
+        OPDConfig(student_softcap=float("nan")).validate()
+    with pytest.raises(ValueError, match="teacher_softcap"):
+        OPDConfig(teacher_softcap=float("inf")).validate()
+    assert OPDConfig(student_softcap=None).validate() is None
+
+
+def test_head_ref_from_dict_refuses_bad_scaling():
+    good = {"vocab_size": 8, "hidden_size": 4, "has_bias": False,
+            "head_sha256": "ab" * 32}
+    with pytest.raises(ValueError, match="temperature"):
+        LMHeadRef.from_dict({**good, "temperature": 0.0})
+    with pytest.raises(ValueError, match="temperature"):
+        LMHeadRef.from_dict({**good, "temperature": float("nan")})
+    with pytest.raises(ValueError, match="softcap"):
+        LMHeadRef.from_dict({**good, "softcap": -2.0})
+    ref = LMHeadRef.from_dict({**good, "temperature": 0.7, "softcap": 2.0})
+    assert ref.temperature == 0.7 and ref.softcap == 2.0
+    assert LMHeadRef.from_dict(good).softcap is None
+
+
+@pytest.mark.parametrize("divergence", ["reverse_kl", "forward_kl", "jsd"])
+@pytest.mark.parametrize("tile_projection", [False, True])
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_shared_lm_head_fused_projection_exact_parity(
+    divergence: str, tile_projection: bool, with_bias: bool
+):
+    """Shared frozen LM head (student_weight is teacher_weight) matches naive exactly."""
+    h_s0, h_t0, w0, b0, _, _ = _make_problem(
+        n=17, v=127, d_s=16, d_t=16, with_bias=with_bias, seed=31415
+    )
+    cfg = OPDConfig(
+        divergence=divergence,
+        jsd_beta=0.3,
+        token_chunk_size=5,
+        vocab_tile_size=29,
+        tile_projection=tile_projection,
+        student_temperature=1.15,
+        teacher_temperature=0.9,
+        student_softcap=18.0,
+        teacher_softcap=20.0,
+    )
+    tok_w = torch.linspace(0.4, 1.6, h_s0.shape[0])
+
+    h_ref = h_s0.clone().requires_grad_(True)
+    w_ref = w0.clone().requires_grad_(True)
+    b_ref = b0.clone().requires_grad_(True) if b0 is not None else None
+    per_ref = naive_full_vocab_opd_per_token_loss(
+        h_ref, h_t0, w_ref, w_ref.detach(),
+        student_bias=b_ref, teacher_bias=b_ref.detach() if b_ref is not None else None,
+        config=cfg,
+    )
+    (per_ref * tok_w).mean().backward()
+
+    h_blk = h_s0.clone().requires_grad_(True)
+    w_blk = w0.clone().requires_grad_(True)
+    b_blk = b0.clone().requires_grad_(True) if b0 is not None else None
+    per_blk = blockwise_opd_per_token_loss(
+        h_blk, h_t0, w_blk, w_blk.detach(),
+        student_bias=b_blk, teacher_bias=b_blk.detach() if b_blk is not None else None,
+        config=cfg,
+    )
+    (per_blk * tok_w).mean().backward()
+
+    assert (per_blk - per_ref).abs().max().item() < 1e-5
+    assert (h_blk.grad - h_ref.grad).abs().max().item() < 1e-5
+    assert (w_blk.grad - w_ref.grad).abs().max().item() < 1e-5
+    if with_bias:
+        assert (b_blk.grad - b_ref.grad).abs().max().item() < 1e-5
+
+
+@pytest.mark.parametrize("divergence", ["reverse_kl", "forward_kl"])
+@pytest.mark.parametrize("tile_projection", [False, True])
+def test_single_pass_online_kl_shift_invariance_across_opposing_tile_maxima(
+    divergence: str, tile_projection: bool
+):
+    """Opposing +/-200 maxima across tiles remain finite and match naive float64 exactly."""
+    w_s = torch.eye(16, dtype=torch.float64)
+    w_t = torch.eye(16, dtype=torch.float64)
+    h_s0 = torch.zeros((4, 16), dtype=torch.float64)
+    h_t0 = torch.zeros((4, 16), dtype=torch.float64)
+    # Row 0: student peaks in tile 0 (+200), teacher peaks in tile 3 (+200)
+    h_s0[0, 1] = 200.0
+    h_s0[0, 14] = -200.0
+    h_t0[0, 1] = -200.0
+    h_t0[0, 14] = 200.0
+    # Row 1: reverse ordering across tiles
+    h_s0[1, 1] = -200.0
+    h_s0[1, 14] = 200.0
+    h_t0[1, 1] = 200.0
+    h_t0[1, 14] = -200.0
+    # Row 2: large uniform offset (+1e5 on student, -1e5 on teacher)
+    h_s0[2] = 1e5 + torch.linspace(-2.0, 2.0, 16, dtype=torch.float64)
+    h_t0[2] = -1e5 + torch.linspace(2.0, -2.0, 16, dtype=torch.float64)
+    # Row 3: identical distributions
+    h_s0[3] = torch.linspace(-3.0, 3.0, 16, dtype=torch.float64)
+    h_t0[3] = h_s0[3].clone()
+
+    cfg = OPDConfig(
+        divergence=divergence,
+        token_chunk_size=2,
+        vocab_tile_size=4,
+        tile_projection=tile_projection,
+    )
+    h_ref = h_s0.clone().requires_grad_(True)
+    k_ref = naive_full_vocab_opd_per_token_loss(h_ref, h_t0, w_s, w_t, config=cfg)
+    k_ref.mean().backward()
+
+    h_blk = h_s0.clone().requires_grad_(True)
+    k_blk = blockwise_opd_per_token_loss(h_blk, h_t0, w_s, w_t, config=cfg)
+    k_blk.mean().backward()
+
+    assert torch.isfinite(k_blk).all()
+    assert torch.isfinite(h_blk.grad).all()
+    assert (k_blk - k_ref).abs().max().item() < 1e-10
+    assert (h_blk.grad - h_ref.grad).abs().max().item() < 1e-10
+    assert abs(k_blk[3].item()) < 1e-12
+

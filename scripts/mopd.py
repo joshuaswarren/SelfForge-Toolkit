@@ -29,9 +29,20 @@ Three pieces:
 
 Reference: Multi-Teacher On-Policy Distillation (@zainhas); GRPO group
 advantages reuse ``scripts/rl_fixes.py`` and ``scripts/delight.py``.
+
+Merge-Guided MOPD helpers (arXiv:2612.28478):
+  * ``gate_proxy_shift`` / ``proxy_shift_logits`` — the domain proxy shift
+    ``z_Q,d = z_Ed + rho_d (z_M - z_B)`` with the automatic Step-0 held-out
+    gate ``rho_d = 0.5`` iff ``M >= 0.90 * E_d`` else ``0.0``.
+  * ``stop_loss`` — zero-extra-forward-pass 3-way prefix stop loss ``L_stop``
+    over ``(k_think, k_eos, continue)`` read from the sampled-token logits.
+  * ``selective_downweight`` — 0.5x negative-advantage down-weighting on
+    verifier-passing content tokens (``J = 1`` and ``A_t < 0``).
+  * ``merge_guided_mopd_loss`` — weighted sampled-token loss + ``L_stop``.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 import torch
@@ -42,6 +53,73 @@ except ImportError:  # pragma: no cover - direct module import path
     fixed_log_softmax = None
 
 ADV_CLIP = 5.0
+
+
+class TeacherDriftError(RuntimeError):
+    """A MOPD teacher moved after the frozen-teacher pin (WB #276)."""
+
+
+class FrozenTeacherGuard:
+    """Frozen-teacher invariant for the MOPD teacher roster (WB #276).
+
+    The credit-assignment contract needs every teacher to be the same
+    function for the whole distillation. ``nn.Module`` teachers get the
+    static check — eval mode and zero ``requires_grad`` params, at bind
+    and at every ``verify()``. Callable teachers (remote heads, captured
+    logp providers) get the dynamic check: a fixed probe run must be
+    bitwise deterministic, and ``verify()`` re-runs it demanding
+    ``torch.equal`` against the bound reference — a swapped checkpoint or
+    a stochastic forward is caught before it rewrites a single advantage.
+    """
+
+    def __init__(self, teachers, probe_input: torch.Tensor) -> None:
+        if not teachers:
+            raise ValueError("teachers must be non-empty")
+        self._teachers = list(teachers)
+        self._probe = probe_input
+        self._refs = []
+        for i, t in enumerate(self._teachers):
+            self._check_module(t, i)
+            self._refs.append(self._deterministic_probe(t, i))
+
+    @staticmethod
+    def _check_module(t, i: int) -> None:
+        if not isinstance(t, torch.nn.Module):
+            return
+        if t.training:
+            raise ValueError(f"teacher[{i}] must be in eval mode")
+        bad = [n for n, p in t.named_parameters() if p.requires_grad]
+        if bad:
+            raise ValueError(
+                f"teacher[{i}] has requires_grad params: {bad[:4]}")
+
+    def _deterministic_probe(self, t, i: int) -> torch.Tensor:
+        with torch.no_grad():
+            # Copy the first output before the second call: a teacher may hand back the same
+            # buffer every time, and an alias would make this check and verify() compare it
+            # with itself.
+            a = torch.as_tensor(t(self._probe)).clone()
+            b = torch.as_tensor(t(self._probe))
+        if a.shape != b.shape:
+            raise ValueError(f"teacher[{i}] probe shape instability")
+        if not torch.equal(a, b):
+            raise ValueError(
+                f"teacher[{i}] is not deterministic on the probe — "
+                "a stochastic teacher cannot anchor credit assignment")
+        return a.detach()
+
+    def verify(self) -> None:
+        """Re-pin modules and re-run probes; raise TeacherDriftError on drift."""
+        for i, t in enumerate(self._teachers):
+            try:
+                self._check_module(t, i)
+            except ValueError as e:
+                raise TeacherDriftError(str(e)) from e
+            with torch.no_grad():
+                now = torch.as_tensor(t(self._probe))
+            if now.shape != self._refs[i].shape or not torch.equal(now, self._refs[i]):
+                raise TeacherDriftError(
+                    f"teacher[{i}] drifted: probe output changed since bind")
 
 
 def per_token_logp(logits: torch.Tensor, labels: torch.Tensor,
@@ -142,6 +220,218 @@ def mopd_loss(student_logp: torch.Tensor,
         denom = mask.sum().clamp(min=1)
         return term.sum() / denom
     return term.mean()
+
+
+# --------------------------------------------------------------------------
+# Merge-Guided MOPD (arXiv:2612.28478): domain proxy-shift gating, 3-way
+# prefix stopping correction, and selective negative-advantage down-weighting.
+# --------------------------------------------------------------------------
+
+DEFAULT_PROXY_SHIFT = 0.5
+DEFAULT_PROXY_SHIFT_RATIO = 0.90
+DEFAULT_NEG_ADV_FACTOR = 0.5
+
+
+@dataclass(frozen=True)
+class ProxyShiftGate:
+    """Step-0 held-out verdict for one domain's proxy shift weight ``rho_d``."""
+    rho: float
+    merged: float
+    expert: float
+    ratio: float
+    passed: bool
+
+
+def gate_proxy_shift(merged_heldout: float,
+                     expert_heldout: float,
+                     *,
+                     ratio: float = DEFAULT_PROXY_SHIFT_RATIO,
+                     on_value: float = DEFAULT_PROXY_SHIFT,
+                     off_value: float = 0.0) -> ProxyShiftGate:
+    """Automatic Step-0 held-out gate for the domain proxy shift ``rho_d``.
+
+    ``rho_d = 0.5`` iff ``M >= 0.90 * E_d`` else ``0.0``, where ``M`` is the
+    merged model's held-out score in domain ``d`` and ``E_d`` the domain
+    expert's (Section 4.1 / Section 5.1 defaults of arXiv:2612.28478).
+    Evaluated once at Step 0 from held-out scores, so no distillation step is
+    spent choosing the shift. Non-finite scores or a non-positive expert score
+    fail closed (``off_value``).
+    """
+    m = float(merged_heldout)
+    e = float(expert_heldout)
+    r = float(ratio)
+    if not (math.isfinite(m) and math.isfinite(e) and math.isfinite(r)) or e <= 0.0:
+        return ProxyShiftGate(float(off_value), m, e, r, False)
+    passed = m >= r * e
+    return ProxyShiftGate(
+        float(on_value) if passed else float(off_value), m, e, r, passed)
+
+
+def proxy_shift_logits(expert_logits: torch.Tensor,
+                       merged_logits: torch.Tensor,
+                       base_logits: torch.Tensor,
+                       rho: float) -> torch.Tensor:
+    """Domain-specific proxy logits ``z_Q,d = z_Ed + rho_d * (z_M - z_B)``.
+
+    Section 4.1: a fraction ``rho_d`` of the merged model's logit change over
+    the shared base is added to the domain expert's logits; ``rho_d = 0``
+    reduces to the plain domain expert.
+    """
+    return expert_logits + float(rho) * (merged_logits - base_logits)
+
+
+def three_way_stop_probs(logits: torch.Tensor,
+                         *,
+                         think_id: int,
+                         eos_id: int) -> torch.Tensor:
+    """Three-way stopping distribution ``(k_think, k_eos, continue)``.
+
+    ``logits`` is ``[..., V]``; returns ``[..., 3]`` holding
+    ``(p(k_think), p(k_eos), 1 - P_stop)`` (Section 4.2 of arXiv:2612.28478).
+    """
+    logp = torch.log_softmax(logits.float(), dim=-1)
+    p_think = logp[..., think_id].exp()
+    p_eos = logp[..., eos_id].exp()
+    p_cont = (1.0 - p_think - p_eos).clamp(min=0.0)
+    return torch.stack((p_think, p_eos, p_cont), dim=-1)
+
+
+def _three_way_stop_logprobs(student_logits: torch.Tensor,
+                             *,
+                             think_id: int,
+                             eos_id: int) -> torch.Tensor:
+    """Log of the student's three-way stopping distribution ``[..., 3]``."""
+    logp = torch.log_softmax(student_logits.float(), dim=-1)
+    l_think = logp[..., think_id]
+    l_eos = logp[..., eos_id]
+    p_stop = (l_think.exp() + l_eos.exp()).clamp(min=0.0)
+    l_cont = torch.log((1.0 - p_stop).clamp(min=1e-12))
+    return torch.stack((l_think, l_eos, l_cont), dim=-1)
+
+
+def _masked_row_mean(term: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
+    """``(1/|B|) sum_i (1/T_i) sum_t term[i,t] * mask[i,t]`` (plain mean if None)."""
+    if mask is None:
+        return term.mean()
+    m = mask.to(term.dtype)
+    row_t = m.sum(dim=1).clamp(min=1.0)
+    return (term * m).sum(dim=1).div(row_t).mean()
+
+
+def stop_loss(student_logits: torch.Tensor,
+              teacher_stop_probs: torch.Tensor | None = None,
+              *,
+              think_id: int,
+              eos_id: int,
+              teacher_logits: torch.Tensor | None = None,
+              mask: torch.Tensor | None = None) -> torch.Tensor:
+    """Zero-extra-forward-pass 3-way prefix stop loss ``L_stop`` (Section 4.2).
+
+    ``L_stop(theta) = (1/|B|) sum_i (1/T_i) sum_t KL( pbar_E(h_it) || pbar_theta(h_it) )``
+    over the three-way stopping distribution
+    ``pbar = (p(k_think), p(k_eos), 1 - P_stop)`` at every valid prefix. The
+    student side is read from ``student_logits`` - the logits of the
+    sampled-token forward pass - so no extra forward pass is needed. The
+    teacher three-way distribution comes either precomputed
+    (``teacher_stop_probs`` ``[B, T, 3]``, e.g. the domain expert's or the
+    probe teacher ``q_d`` which preserves the expert's stop probabilities) or
+    from ``teacher_logits`` at the same positions. ``mask`` ``[B, T]`` marks
+    valid prefixes; truncated rollouts are included (their sampled-token
+    advantages are zero, but their stop supervision still counts).
+    """
+    if teacher_stop_probs is None:
+        if teacher_logits is None:
+            raise ValueError("stop_loss needs teacher_stop_probs or teacher_logits")
+        teacher_stop_probs = three_way_stop_probs(
+            teacher_logits, think_id=think_id, eos_id=eos_id)
+    t_probs = teacher_stop_probs.detach().to(torch.float32).clamp(min=0.0)
+    if t_probs.dim() != 3 or t_probs.shape[-1] != 3:
+        raise ValueError("teacher_stop_probs must have shape [B, T, 3]")
+    s_logp = _three_way_stop_logprobs(
+        student_logits, think_id=think_id, eos_id=eos_id)
+    if s_logp.shape[:2] != t_probs.shape[:2]:
+        raise ValueError(
+            f"student_logits {tuple(s_logp.shape[:2])} and teacher_stop_probs "
+            f"{tuple(t_probs.shape[:2])} disagree on [B, T]")
+    t_logp = torch.log(t_probs.clamp(min=1e-12))
+    kl = (t_probs * (t_logp - s_logp)).sum(dim=-1)
+    return _masked_row_mean(kl, mask)
+
+
+def selective_downweight(advantages: torch.Tensor,
+                         *,
+                         verified: torch.Tensor,
+                         content_mask: torch.Tensor,
+                         factor: float = DEFAULT_NEG_ADV_FACTOR
+                         ) -> tuple[torch.Tensor, torch.Tensor]:
+    """0.5x negative-advantage down-weighting on verifier-passing responses.
+
+    Section 4.3: ``w_it = factor`` (0.5) iff the response passes verification
+    (``J_d(x_i, y_i) = 1``), the sampled token is a content token (not in
+    ``{k_think, k_eos}``) and ``A_it < 0``; otherwise ``w_it = 1``. Signs are
+    preserved and the token-level teacher signal is retained. Returns
+    ``(weighted_advantages, weights)``.
+    """
+    adv = torch.as_tensor(advantages)
+    ver = torch.as_tensor(verified, dtype=torch.bool).reshape(-1)
+    cm = torch.as_tensor(content_mask, dtype=torch.bool)
+    if adv.dim() != 2:
+        raise ValueError("advantages must be [B, T]")
+    if ver.numel() != adv.shape[0]:
+        raise ValueError(
+            f"verified has {ver.numel()} entries for {adv.shape[0]} rows")
+    if cm.shape != adv.shape:
+        raise ValueError(
+            f"content_mask {tuple(cm.shape)} must match advantages {tuple(adv.shape)}")
+    down = ver.to(adv.device).unsqueeze(1) & cm.to(adv.device) & (adv < 0)
+    weights = torch.where(
+        down, torch.full_like(adv, float(factor)), torch.ones_like(adv))
+    return adv * weights, weights
+
+
+def merge_guided_mopd_loss(student_logp: torch.Tensor,
+                           teacher_logp: torch.Tensor,
+                           audits: list[TeacherAudit],
+                           *,
+                           teacher_names: list[str] | None = None,
+                           weights: torch.Tensor | None = None,
+                           mask: torch.Tensor | None = None,
+                           clip: float = ADV_CLIP,
+                           student_logits: torch.Tensor,
+                           think_id: int,
+                           eos_id: int,
+                           teacher_stop_probs: torch.Tensor | None = None,
+                           teacher_logits: torch.Tensor | None = None,
+                           stop_mask: torch.Tensor | None = None,
+                           verified: torch.Tensor | None = None,
+                           content_mask: torch.Tensor | None = None,
+                           factor: float = DEFAULT_NEG_ADV_FACTOR) -> torch.Tensor:
+    """Merge-Guided MOPD objective (Section 4.3)::
+
+        L_MG(theta) = -(1/|B|) sum_i (1/T_i) sum_t A~_it log p_theta(y_it|h_it)
+                      + L_stop(theta)
+
+    ``A~_it = w_it A_it`` applies the verifier-passing negative-advantage
+    down-weighting (:func:`selective_downweight`) and ``L_stop`` is the 3-way
+    prefix stop loss read from the same ``student_logits`` forward pass
+    (:func:`stop_loss`). ``student_logits`` must align with ``student_logp``
+    position for position. ``audits`` stays mandatory (the reward-hack gate
+    applies unchanged). ``verified`` and ``content_mask`` are given together;
+    omitting both leaves the plain advantages.
+    """
+    require_clean_audits(audits, teacher_logp.shape[0], teacher_names)
+    adv = mopd_advantages(teacher_logp, student_logp, weights, clip)
+    if verified is not None or content_mask is not None:
+        if verified is None or content_mask is None:
+            raise ValueError("verified and content_mask must be given together")
+        adv, _w = selective_downweight(
+            adv, verified=verified, content_mask=content_mask, factor=factor)
+    sampled = _masked_row_mean(-(adv.detach() * student_logp), mask)
+    stop = stop_loss(
+        student_logits, teacher_stop_probs,
+        think_id=think_id, eos_id=eos_id,
+        teacher_logits=teacher_logits, mask=stop_mask)
+    return sampled + stop
 
 
 # --------------------------------------------------------------------------

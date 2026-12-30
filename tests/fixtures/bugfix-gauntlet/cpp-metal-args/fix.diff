@@ -1,0 +1,11 @@
+--- a/src/check.cpp
++++ b/src/check.cpp
+@@ -8,7 +8,7 @@
+   std::vector<int> sorted = indices;
+   std::sort(sorted.begin(), sorted.end());
+   for (size_t i = 0; i < sorted.size(); ++i) {
+-    if (sorted[i] != static_cast<int>(i) + 1) return false;
++    if (sorted[i] != static_cast<int>(i)) return false;
+   }
+   return true;
+ }

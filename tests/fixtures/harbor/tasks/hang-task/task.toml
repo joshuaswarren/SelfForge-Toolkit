@@ -1,0 +1,7 @@
+schema_version = "1.4"
+[task]
+name = "fixture/hang-task"
+[verifier]
+timeout_sec = 3
+[environment]
+memory_mb = 256

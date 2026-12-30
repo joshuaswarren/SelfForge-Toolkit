@@ -1,0 +1,33 @@
+{
+  "schema": "selfforge-rsi-trace-harvest/1",
+  "command": "verify",
+  "ok": true,
+  "files": {
+    "data/rsi_trace_harvest_sample/traces.jsonl": "8f36a03eee1ace04eb062fcf65d0393ea6f93077054a6e4d6db8c9349ad6e617"
+  },
+  "models": {
+    "30B-Dense": {
+      "rows": 6,
+      "finish_reasons": {
+        "stop": 6
+      }
+    },
+    "35B": {
+      "rows": 5,
+      "finish_reasons": {
+        "length": 3,
+        "stop": 2
+      }
+    },
+    "12B-Dense": {
+      "rows": 6,
+      "finish_reasons": {
+        "length": 2,
+        "stop": 4
+      }
+    }
+  },
+  "unattributed_rows": 0,
+  "findings": [],
+  "missing": []
+}

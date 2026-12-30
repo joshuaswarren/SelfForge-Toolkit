@@ -17,6 +17,13 @@
 #                   and the eval stage serves it instead of g5/merged.
 #   SF_VERIFY_MIN   held-out score gate (default 0.8)
 #   SF_RUN_NAME     run label for receipts
+#   SF_REPLAY_POOL  optional path ON THE VM to a general/coding replay pool
+#                   (.jsonl or dir of them). When set, the dataset stage uses
+#                   gen6_dataset.py and enforces the replay anchor floor —
+#                   the plain gen5 recipe has no anchor and caused the
+#                   Gen-5 general-coding forgetting regression.
+#   SF_REPLAY_FRAC  replay anchor share when SF_REPLAY_POOL is set
+#                   (default 0.30, the Gen-6 floor)
 #
 # Stages write under $RUN (default /root/gen5-run). A stage that fails
 # aborts the run; the launcher terminates the VM either way.
@@ -73,6 +80,11 @@ except (ValueError, OSError):
     AutoTokenizer.from_pretrained(m, subfolder="tokenizer-compat")
 print("tokenizer preflight ok:", m)' || die "tokenizer preflight failed for $SF_MODEL"
 
+# Corpus produced by the dataset stage: gen6 layout when a replay pool is
+# configured, legacy gen5 layout otherwise.
+CORPUS_SRC=data/gen5
+[ -n "${SF_REPLAY_POOL:-}" ] && CORPUS_SRC=data/gen6
+
 mkdir -p "$RUN"
 RECEIPT=$RUN/receipt.json
 printf '{"run":"%s","git_sha":"%s","model":"%s","gpus":%s,"stages":"%s","started":"%s"}\n' \
@@ -84,10 +96,27 @@ if stage_on dataset; then
   log "stage dataset: FineEnvs 4-harness fetch"
   "$VENV/bin/python" scripts/fineenvs.py \
     --root /root/fineenvs-src --out data/fineenvs
-  "$VENV/bin/python" scripts/gen5_dataset.py \
-    --fineenvs data/fineenvs --out data/gen5 --base "$SF_MODEL"
+  if [ -n "${SF_REPLAY_POOL:-}" ]; then
+    awk -v f="${SF_REPLAY_FRAC:-0.30}" \
+      'BEGIN{exit !(f+0==f && f>=0.30 && f<1.0)}' \
+      || die "SF_REPLAY_FRAC must be a finite fraction in [0.30,1.0): ${SF_REPLAY_FRAC:-0.30}"
+    log "dataset: gen6_dataset pool=$SF_REPLAY_POOL frac=${SF_REPLAY_FRAC:-0.30}"
+    "$VENV/bin/python" scripts/gen6_dataset.py \
+      --fineenvs data/fineenvs --replay "$SF_REPLAY_POOL" \
+      --replay-frac "${SF_REPLAY_FRAC:-0.30}" \
+      --out "$CORPUS_SRC" --base "$SF_MODEL"
+  else
+    "$VENV/bin/python" scripts/gen5_dataset.py \
+      --fineenvs data/fineenvs --out "$CORPUS_SRC" --base "$SF_MODEL"
+  fi
   "$VENV/bin/python" scripts/prepare_corpus.py \
-    --corpus data/gen5/train.jsonl --out data/corpus
+    --corpus "$CORPUS_SRC/train.jsonl" --out data/corpus
+  if [ -n "${SF_REPLAY_POOL:-}" ]; then
+    "$VENV/bin/python" scripts/sft_overfit_guard.py check-corpus \
+      data/corpus/train.jsonl \
+      --min-replay-frac "${SF_REPLAY_FRAC:-0.30}" --strict \
+      || die "prepared corpus replay anchor below floor ${SF_REPLAY_FRAC:-0.30}"
+  fi
   wc -l data/corpus/train.jsonl data/fineenvs/tasks.jsonl | tee "$RUN/dataset.counts"
 fi
 
@@ -150,7 +179,7 @@ if stage_on eval; then
     --tasks data/fineenvs/tasks.jsonl \
     --endpoint http://127.0.0.1:8100/v1 --model "$SERVE" \
     --audit data/corpus/train.jsonl \
-    --audit data/gen5/rl_prompts.jsonl \
+    --audit "$CORPUS_SRC/rl_prompts.jsonl" \
     --audit data/fineenvs/trajectories.jsonl \
     --min-score "$SF_VERIFY_MIN" --out "$RUN/verify.json"
   kill $VLLM_PID 2>/dev/null || true

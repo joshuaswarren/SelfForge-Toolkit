@@ -113,6 +113,33 @@ def as_dict(assignments):
     return {name: qt for name, qt, _ in assignments}
 
 
+def test_mixed_precision_only_compresses_routed_experts_below_eight_bits(tmp_path):
+    recipe = json.loads((ROOT / "configs/mixed-precision-q3e.json").read_text())
+    tensors = src_tensors(layers=40, with_ple=False) + [
+        (name, "BF16", (256, 256)) for name in (
+            "per_layer_token_embd.weight", "blk.0.engram.weight", "lm_head.weight",
+            "blk.0.unknown.weight", "blk.40.ffn_up_exps.weight",
+        )]
+    got = as_dict(run_assign(tmp_path, tensors, recipe))
+    expected = {
+        f"blk.{i}.ffn_{proj}_exps.weight": qt
+        for i in range(40)
+        for proj, qt in (("gate", "Q3_K"), ("up", "Q3_K"), ("down", "Q4_K"))
+    }
+    assert got.keys() == {name for name, _, _ in tensors}
+    assert {n: t for n, t in got.items() if t not in {"BF16", "F32", "Q8_0"}} == expected
+    for gate in ("ffn_gate_inp", "ffn_gate_inp_shexp"):
+        assert got[f"blk.0.{gate}.weight"] == "F32"
+    for name in ("token_embd", "output", "per_layer_token_embd", "ple_key", "ple_value",
+                 "blk.0.engram", "lm_head"):
+        assert got[f"{name}.weight"] == "BF16"
+
+
+def test_native_integer_hash_buffers_never_get_quantizer_overrides(tmp_path):
+    ts = src_tensors() + [("ple.hash_primes", "I64", (8,))]
+    assert "ple.hash_primes" not in as_dict(run_assign(tmp_path, ts))
+
+
 def test_protections_win_over_default(tmp_path):
     got = as_dict(run_assign(tmp_path, src_tensors()))
     assert got["blk.0.ffn_gate_inp.weight"] == "F32"
@@ -267,3 +294,80 @@ def test_dump_types_reports_true_names(tmp_path):
     assert "1  Q8_0" in out.stdout
     assert "1  Q4_K" in out.stdout
     assert "1  type-42" in out.stdout
+
+
+def mtp_tensors(layers=40, draft_layers=3):
+    """Full-coverage trunk + a 31-tensor MTP draft head (3*9 + 4 heads)."""
+    ts = src_tensors(layers=layers)
+    for i in range(draft_layers):
+        base = layers + i
+        ts += [(f"blk.{base}.attn_norm.weight", "F32", (64,)),
+               (f"blk.{base}.attn_q.weight", "F16", (64, 64)),
+               (f"blk.{base}.attn_k.weight", "F16", (64, 64)),
+               (f"blk.{base}.attn_v.weight", "F16", (64, 64)),
+               (f"blk.{base}.attn_output.weight", "F16", (64, 64)),
+               (f"blk.{base}.ffn_norm.weight", "F32", (64,)),
+               (f"blk.{base}.ffn_gate.weight", "F16", (64, 64)),
+               (f"blk.{base}.ffn_up.weight", "F16", (64, 64)),
+               (f"blk.{base}.ffn_down.weight", "F16", (64, 64))]
+    ts += [("mtp.hidden_norm.weight", "F32", (64,)),
+           ("mtp.hidden_projection.weight", "BF16", (64, 64)),
+           ("mtp.token_embd.weight", "F16", (2048, 100)),
+           ("mtp.output.weight", "F16", (2048, 100))]
+    return ts
+
+
+def mtp_recipe(count=31):
+    r = json.loads(RECIPE_PATH.read_text(encoding="utf-8"))
+    r["mtp"]["expected_count"] = count
+    return r
+
+
+def test_mtp_head_routes_to_mtp_rules_not_trunk_bands(tmp_path):
+    got = as_dict(run_assign(tmp_path, mtp_tensors(), recipe=mtp_recipe()))
+    # draft projections take the protective MTP default, never an expert band
+    assert got["blk.40.attn_q.weight"] == "Q8_0"
+    assert got["blk.42.ffn_down.weight"] == "Q8_0"
+    # draft norms stay full-rank via the mtp rules
+    assert got["blk.40.attn_norm.weight"] == "F32"
+    assert got["blk.41.ffn_norm.weight"] == "F32"
+    # pattern-matched head modules hit their dedicated rules
+    assert got["mtp.hidden_projection.weight"] == "BF16"
+    assert got["mtp.hidden_norm.weight"] == "F32"
+    # trunk tensors unaffected
+    assert got["blk.0.ffn_gate_inp.weight"] == "F32"
+    assert got["blk.0.attn_q.weight"] == "Q8_0"
+
+
+def test_mtp_expected_count_enforced(tmp_path):
+    # recipe declares 31, source carries exactly 31 -> ok
+    run_assign(tmp_path, mtp_tensors(), recipe=mtp_recipe(31))
+
+
+def test_mtp_expected_count_mismatch_fails(tmp_path):
+    with pytest.raises(SystemExit, match="MTP/draft tensors"):
+        run_assign(tmp_path, mtp_tensors(), recipe=mtp_recipe(30))
+
+
+def test_mtp_attached_source_fails_nomtp_recipe(tmp_path):
+    # shipping recipe declares expected_count 0: an MTP source must fail loud
+    with pytest.raises(SystemExit, match="MTP/draft tensors"):
+        run_assign(tmp_path, mtp_tensors())
+
+
+def test_mtp_draft_inventory_is_31_tensors():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "d2_inv", ROOT / "scripts" / "dflash2_speculator_recipe.py")
+    try:
+        d2 = importlib.util.module_from_spec(spec)
+        sys.modules["d2_inv"] = d2  # dataclass __module__ lookup needs this
+        spec.loader.exec_module(d2)
+    except ModuleNotFoundError:
+        pytest.skip("torch not installed")
+    names = d2.mtp_draft_tensor_names()
+    assert len(names) == d2.MTP_DRAFT_TENSOR_COUNT == 31
+    assert len(set(names)) == 31
+    assert "mtp.hidden_projection.weight" in names
+    assert "mtp.0.attn_q.weight" in names
+    assert "mtp.2.ffn_down.weight" in names

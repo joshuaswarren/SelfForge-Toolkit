@@ -1,0 +1,34 @@
+{
+  "pytest": [
+    {
+      "name": "suite",
+      "include": [
+        "tests/test_*.py"
+      ],
+      "exclude": [
+        "tests/fixtures/**",
+        "**/__pycache__/**",
+        "**/.*/**",
+        "**/*.egg/**",
+        "**/_darcs/**",
+        "**/build/**",
+        "**/CVS/**",
+        "**/dist/**",
+        "**/node_modules/**",
+        "**/venv/**"
+      ],
+      "python": ".venv"
+    }
+  ],
+  "checks": [
+    {
+      "name": "python",
+      "at": "manual",
+      "runner": "pytest",
+      "description": "tests/test_*.py; CI runs `squeal run python --base origin/main`"
+    }
+  ],
+  "shared": {
+    "ref": "refs/squeal"
+  }
+}

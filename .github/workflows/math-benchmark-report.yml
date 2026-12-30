@@ -1,0 +1,54 @@
+name: Math benchmark report
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  math-benchmark-report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      LLAMA_CPP: b13806
+      LLAMA_CPP_SHA256: 284cf63e51ecf187b53662d83f95478803eac79069d29b5d096141b1c444a529
+      MODEL: Qwen2.5-0.5B-Instruct-Q4_K_M
+      REVISION: 41ba88dbac95fed2528c92514c131d73eb5a174b
+      MODEL_SHA256: 6eb923e7d26e9cea28811e1a8e852009b21242fb157b26149d3b188f3a8c8653
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Fetch and verify llama.cpp and the CPU baseline
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o llama.tar.gz \
+            "https://github.com/ggml-org/llama.cpp/releases/download/$LLAMA_CPP/llama-$LLAMA_CPP-bin-ubuntu-x64.tar.gz"
+          echo "$LLAMA_CPP_SHA256  llama.tar.gz" | sha256sum -c -
+          tar -xzf llama.tar.gz
+          curl -fsSL --retry 3 -o model.gguf \
+            "https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/$REVISION/$MODEL.gguf"
+          echo "$MODEL_SHA256  model.gguf" | sha256sum -c -
+      - name: Run the full frozen split
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/llama-$LLAMA_CPP/llama-server" -m "$RUNNER_TEMP/model.gguf" \
+            --host 127.0.0.1 --port 8080 --alias "$MODEL" --gpu-layers 0 \
+            --ctx-size 2048 --threads 2 --parallel 1 --no-cache-prompt &
+          server=$!
+          trap 'kill "$server"' EXIT
+          curl -fsS --retry-connrefused --retry 60 --retry-delay 1 http://127.0.0.1:8080/health
+          python3 scripts/run_math_benchmark.py --endpoint http://127.0.0.1:8080/v1 --model "$MODEL"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: math-benchmark-report
+          path: benchmark_report.json
+          if-no-files-found: error

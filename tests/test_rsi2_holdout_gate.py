@@ -153,6 +153,113 @@ def test_regression_retires_the_promoted_skill_across_cycles(repo, capsys):
     assert rows[-1]["action"] == "reject" and "retired" in rows[-1]["reason"]
 
 
+def active(repo, capsys):
+    capsys.readouterr()
+    assert gate.main(["--repo", str(repo), "active"]) == 0
+    return capsys.readouterr().out.splitlines()
+
+
+def test_the_gate_removes_a_regressed_skill_from_the_active_pool_and_emits_a_receipt(repo, capsys):
+    write(repo, "rsi2/skills/triage/steps/one.md", "nested\n")
+    promote(repo, outcomes((8, 8), (2, 8), age_days=1))
+    promote(repo, outcomes((8, 8), (2, 8), age_days=1), name="healthy")
+    git(repo, "tag", "promoted")
+    assert active(repo, capsys) == ["healthy", "triage"]
+
+    failed = outcomes((3, 8), (7, 8))
+    write(repo.parent, "outcomes.jsonl", "".join(json.dumps(r) + "\n" for r in failed))
+    assert request(repo) == 0
+    receipt = json.loads(capsys.readouterr().out.splitlines()[-1])
+    expected = {"status": "retired", "eval_score": -0.4, "threshold": 0.05, "timestamp": failed[0]["at"]}
+    assert (receipt["skill_id"], receipt["action"], receipt["retirement"]) == ("triage", "retire", expected)
+    ledger = json.loads(gate.request_path(repo, "skill", "triage").read_text())
+    assert {key: ledger[key] for key in expected} == expected
+
+    # Gone for a consumer that asks the gate and for one that lists the directory.
+    assert active(repo, capsys) == ["healthy"]
+    assert [p.name for p in (repo / "rsi2/skills").iterdir()] == ["healthy"]
+
+    commit(repo)
+    code, [row] = run(repo, capsys, base="promoted")
+    assert (code, row["skill_id"], row["action"], row["retirement"]) == (0, "triage", "retire", expected)
+    assert run(repo, capsys, base="HEAD") == (0, [])
+    clone = repo.parent / "clone"
+    git(repo, "clone", "-q", str(repo), str(clone))
+    assert active(clone, capsys) == ["healthy"]
+
+
+@pytest.mark.parametrize("treatment,age", [((8, 8), 0), ((3, 7), 0), ((3, 8), 20)])
+def test_a_skill_that_passes_or_is_held_stays_in_the_active_pool(repo, capsys, treatment, age):
+    promote(repo, outcomes((8, 8), (2, 8), age_days=30))
+    promote(repo, outcomes(treatment, (5, 8), age_days=age))
+    assert active(repo, capsys) == ["triage"]
+    assert (repo / "rsi2/skills/triage/BODY.md").exists()
+
+
+def test_a_failed_receipt_write_leaves_the_skill_in_place(repo, capsys, monkeypatch):
+    promote(repo, outcomes((8, 8), (2, 8), age_days=1))
+    write(repo.parent, "outcomes.jsonl", "".join(json.dumps(r) + "\n" for r in outcomes((3, 8), (7, 8))))
+
+    def full_disk(*args, **kwargs):
+        raise OSError("disk full")
+    monkeypatch.setattr(Path, "write_text", full_disk)
+    assert request(repo) == 2
+    assert active(repo, capsys) == ["triage"]
+
+
+def test_retiring_keeps_files_git_ignores_but_not_the_skill(repo, capsys):
+    write(repo, ".gitignore", "*.log\n")
+    promote(repo, outcomes((8, 8), (2, 8), age_days=1))
+    log = write(repo, "rsi2/skills/triage/run.log", "mine\n")
+    promote(repo, outcomes((3, 8), (7, 8)))
+    assert log.read_text() == "mine\n"
+    assert active(repo, capsys) == []
+
+
+def test_a_receipt_without_the_removal_is_blocked_until_the_files_go(repo, capsys):
+    promote(repo, outcomes((8, 8), (2, 8), age_days=1))
+    git(repo, "tag", "promoted")
+    promote(repo, outcomes((3, 8), (7, 8)))
+    git(repo, "checkout", "promoted", "--", "rsi2/skills/triage")
+    commit(repo)
+    git(repo, "tag", "landed")
+    assert active(repo, capsys) == []  # the receipt alone takes it out of the pool
+    for base in ("promoted", "landed"):  # in the pull request, and once it is on main
+        code, [row] = run(repo, capsys, base=base)
+        assert (code, row["action"]) == (1, "reject")
+        assert "delete rsi2/skills/triage/" in row["reason"]
+
+    git(repo, "rm", "-rq", "rsi2/skills/triage")
+    commit(repo)
+    assert run(repo, capsys, base="promoted")[0] == 0
+    code, [row] = run(repo, capsys, base="landed")
+    assert (code, row["action"]) == (0, "remove")
+
+
+def test_deleting_only_the_files_of_an_active_skill_is_not_a_retirement(repo, capsys):
+    write(repo, ".gitignore", "*.log\n")
+    promote(repo, outcomes((8, 8), (2, 8)))
+    git(repo, "tag", "promoted")
+    write(repo, "rsi2/skills/triage/run.log", "left behind\n")
+    git(repo, "rm", "-rq", "rsi2/skills/triage")
+    commit(repo)
+    assert active(repo, capsys) == []
+    code, [row] = run(repo, capsys, base="promoted")
+    assert (code, row["action"]) == (1, "reject")
+
+
+def test_a_retired_skill_cannot_be_put_back(repo, capsys):
+    promote(repo, outcomes((8, 8), (2, 8), age_days=1))
+    git(repo, "tag", "promoted")
+    promote(repo, outcomes((3, 8), (7, 8)))
+    git(repo, "tag", "retired")
+    git(repo, "checkout", "promoted", "--", "rsi2/skills/triage")
+    commit(repo)
+    code, [row] = run(repo, capsys, base="retired")
+    assert (code, row["action"]) == (1, "reject")
+    assert "retired" in row["reason"]
+
+
 def test_a_pull_request_with_an_unrecorded_regression_is_blocked_and_logs_the_retirement(
         repo, origin, capsys, monkeypatch, tmp_path):
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary.md"))
@@ -547,6 +654,7 @@ def test_an_untouched_retirement_requires_a_real_regression_and_receipt(
 def test_a_local_receipt_cannot_retire_a_skill_with_no_committed_ledger(repo, capsys):
     promote(repo, outcomes((8, 8), (2, 8), age_days=1))
     promote(repo, outcomes((3, 8), (7, 8)))
+    git(repo, "checkout", "HEAD^", "--", "rsi2/skills/triage")
     git(repo, "rm", "--cached", "rsi2/promotions/skills/triage.json")
     git(repo, "commit", "-qm", "leave the receipt only in the working tree")
     code, [row] = run(repo, capsys, base="HEAD")

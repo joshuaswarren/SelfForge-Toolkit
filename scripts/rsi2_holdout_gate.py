@@ -13,8 +13,9 @@ success rate with it minus the success rate without it, each smoothed as
 recomputes it from the per-task outcomes; a request cannot state its own score.
 
     promote   score >= threshold
-    retire    a newer holdout falls below threshold for the promoted skill and the
-              record carries that retirement; the row repeats it under ``retirement``
+    retire    a newer holdout falls below threshold for the promoted skill, the record
+              carries that retirement and the skill's files are gone; the row repeats
+              the record under ``retirement``
     reject    any other score < threshold, or the evidence is missing, malformed or
               for other bytes than the ones being promoted; also a regression whose
               record lacks that retirement, which the row still shows under ``retirement``
@@ -29,7 +30,9 @@ commit, so a pull request cannot lower the bar it is judged by. A threshold it
 raises applies to it at once.
 
 The committed promotion files are the ledger. Run ``request`` again on the
-promoted skill with new outcomes to record a regression. CI verifies the
+promoted skill with new outcomes to re-evaluate it. If it regressed, ``request``
+retires it: it writes the receipt to the ledger, deletes the files in
+rsi2/skills/<name>/ and prints the receipt. Commit both. CI verifies the
 retirement against the base commit; it does not write to the repository. A
 regression whose record lacks the retirement is rejected, so a pull request
 cannot carry a regressed skill through as a promotion; its row shows the
@@ -46,6 +49,9 @@ add up to, which bytes they are for and how old they claim to be.
 
     # what CI runs
     python3 scripts/rsi2_holdout_gate.py check --base origin/main
+
+    # the active pool: skills in the checkout with a ledger entry that is not retired
+    python3 scripts/rsi2_holdout_gate.py active
 
 ``check`` prints one JSON row per promotion, with the columns of Remnic's
 retirement log (timestamp, skill_id, eval_score, threshold, action), and adds
@@ -173,7 +179,7 @@ def artifact_sha256(repo: Path, kind: str, name: str) -> str:
     for rel in artifact_files(repo, kind, name):
         path = repo / rel
         if path.is_symlink() or not path.is_file():
-            raise ValueError(f"{rel}: a promoted artifact holds regular files only")
+            raise ValueError(f"{rel}: deleted or not a regular file; a promoted artifact holds regular files only")
         manifest[rel.removeprefix(prefix)] = hashlib.sha256(path.read_bytes()).hexdigest()
     if not manifest:
         raise ValueError(f"{prefix} has no files")
@@ -182,6 +188,31 @@ def artifact_sha256(repo: Path, kind: str, name: str) -> str:
 
 def request_path(repo: Path, kind: str, name: str) -> Path:
     return repo / ROOT / "promotions" / DIRS[kind] / f"{name}.json"
+
+
+def active_skills(repo: Path) -> list[str]:
+    """The active pool: skills with files in the checkout and a ledger entry that is not retired."""
+    names = []
+    for directory in sorted((repo / ROOT / DIRS["skill"]).glob("*/")):
+        name, path = directory.name, request_path(repo, "skill", directory.name)
+        # Files git ignores are not part of a skill, and retire leaves them behind.
+        if (any((repo / rel).is_file() for rel in artifact_files(repo, "skill", name))
+                and path.exists() and read_json(path).get("status") != "retired"):
+            names.append(name)
+    return names
+
+
+def remove_skill(repo: Path, name: str) -> None:
+    """Delete the skill's files, and the directories that leaves empty."""
+    top = repo / ROOT / DIRS["skill"] / name
+    directories = {top}
+    for rel in artifact_files(repo, "skill", name):
+        path = repo / rel
+        path.unlink()
+        directories.update(p for p in path.parents if top in p.parents)
+    for directory in sorted(directories, key=lambda p: len(p.parts), reverse=True):
+        if not any(directory.iterdir()):
+            directory.rmdir()
 
 
 def parse_outcome(row: Any, n: int) -> tuple[str, str, bool, datetime]:
@@ -336,9 +367,16 @@ def read_ledger(repo: Path, kind: str, name: str) -> tuple[dict[str, Any], Evide
     raw = read_json(path)
     record = {key: raw.pop(key) for key in raw.keys() - REQUEST_KEYS}
     evidence = parse_request(raw, kind, name)
-    if evidence.artifact_sha256 != artifact_sha256(repo, kind, name):
+    # A retired skill has no files left to hash; its receipt is tied to the promoted version
+    # by previously_passed.
+    removed = record.get("status") == "retired" and not artifact_files(repo, kind, name)
+    if not removed and evidence.artifact_sha256 != artifact_sha256(repo, kind, name):
         raise ValueError("the holdout evidence is for a different version of the artifact")
     return record, evidence
+
+
+def still_active(name: str) -> str:
+    return f"skill is retired but still in the active pool; delete {ROOT}/{DIRS['skill']}/{name}/"
 
 
 def valid_retirement(repo: Path, name: str, record: Mapping[str, Any], evidence: Evidence) -> bool:
@@ -360,9 +398,11 @@ def audit(repo: Path, name: str, settings: Settings, now: datetime) -> dict[str,
     try:
         record, evidence = read_ledger(repo, "skill", name)
         if record:
-            if valid_retirement(repo, name, record, evidence):
-                return None
-            return {**row, "reason": "invalid retirement receipt for this skill"}
+            if not valid_retirement(repo, name, record, evidence):
+                return {**row, "reason": "invalid retirement receipt for this skill"}
+            if artifact_files(repo, "skill", name):
+                return {**row, "reason": still_active(name)}
+            return None
     except (OSError, ValueError) as e:
         return {**row, "reason": f"active skill: {e}"}
     if shortfall := sample_shortfall(evidence, settings):
@@ -377,9 +417,16 @@ def audit(repo: Path, name: str, settings: Settings, now: datetime) -> dict[str,
 
 def decide(repo: Path, base: str, kind: str, name: str, settings: Settings, now: datetime) -> dict[str, Any]:
     row = reject_row(kind, name, settings, now)
+    path = request_path(repo, kind, name)
     try:
+        if (kind == "skill" and path.exists() and not artifact_files(repo, kind, name)
+                and not git(repo, "diff", "--name-only", f"{base}...HEAD", "--",
+                            path.relative_to(repo).as_posix())):
+            # Only the files went. That is how a skill that was retired in place leaves the pool.
+            return audit(repo, name, settings, now) or {
+                **row, "action": "remove", "reason": "files of a retired skill removed"}
         previous = promoted_skill(repo, base, kind, name)
-        if not artifact_files(repo, kind, name) and not request_path(repo, kind, name).exists():
+        if not artifact_files(repo, kind, name) and not path.exists():
             return {**row, "action": "remove", "reason": "artifact removed; nothing to promote"}
         record, evidence = read_ledger(repo, kind, name)
         result = evaluate(evidence, previous, settings, now)
@@ -392,6 +439,8 @@ def decide(repo: Path, base: str, kind: str, name: str, settings: Settings, now:
                         "promoted skill regressed below the holdout threshold, but the ledger entry "
                         "does not record this retirement; regenerate with request"}
             raise ValueError("unexpected or missing retirement fields; regenerate with request")
+        if retirement and artifact_files(repo, kind, name):
+            return {**row, **result, "action": "reject", "reason": still_active(name)}
         return {**row, **result}
     except (OSError, ValueError) as e:
         return {**row, "reason": str(e)}
@@ -441,13 +490,22 @@ def run_request(repo: Path, kind: str, name: str, outcomes: Path) -> int:
     request = {"schema": SCHEMA, "kind": kind, "name": name,
                "artifact_sha256": artifact_sha256(repo, kind, name), "outcomes": read_jsonl(outcomes)}
     evidence = parse_request(request, kind, name)
-    if previous:
-        result = evaluate(evidence, previous, settings, datetime.now(timezone.utc))
-        request.update(result.get("retirement", {}))
+    result = evaluate(evidence, previous, settings, datetime.now(timezone.utc)) if previous else {}
+    retirement = result.get("retirement", {})
     path = request_path(repo, kind, name)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(request, indent=2) + "\n", encoding="utf-8")
+    path.write_text(json.dumps({**request, **retirement}, indent=2) + "\n", encoding="utf-8")
     print(path.relative_to(repo))
+    if retirement:
+        # After the receipt, so that an interrupted run never removes a skill without one.
+        remove_skill(repo, name)
+        print(json.dumps({"kind": kind, "skill_id": name, **result}))
+    return 0
+
+
+def run_active(repo: Path) -> int:
+    for name in active_skills(repo):
+        print(name)
     return 0
 
 
@@ -457,7 +515,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="command", required=True)
     p = sub.add_parser("check", help="decide every promotion between --base and HEAD")
     p.add_argument("--base", required=True, help="commit or ref the change is compared with")
-    p = sub.add_parser("request", help="write the evidence file for one artifact")
+    sub.add_parser("active", help="list the active skill pool")
+    p = sub.add_parser("request", help="write the evidence file for one artifact; retire a skill that regressed")
     p.add_argument("--kind", required=True, choices=tuple(DIRS))
     p.add_argument("--name", required=True)
     p.add_argument("--outcomes", type=Path, required=True)
@@ -465,6 +524,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.command == "check":
             return run_check(args.repo, args.base)
+        if args.command == "active":
+            return run_active(args.repo)
         return run_request(args.repo, args.kind, args.name, args.outcomes)
     except (GateError, OSError, ValueError) as e:
         print(f"error: {e}", file=sys.stderr)

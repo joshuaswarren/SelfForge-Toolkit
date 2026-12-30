@@ -140,7 +140,7 @@ def replay_evals(report: up.Report, tree: dict[str, bytes], extra: dict[str, byt
         raise SwapError("re-grading imports the grader modules the pack ships, which runs pack code "
                         "with the caller's rights; pass --run-graders to allow it")
     baselines_out: dict[str, Any] = {}
-    cases_total = matched_total = 0
+    cases_total = matched_total = passed_total = 0
     for entry in sorted(report.manifest["baselines"], key=lambda entry: entry["id"]):
         baseline, suite = entry["id"], entry["suite"]
         grader_path, grader_raw = _grader_bytes(tree, extra, report.files["eval_suites"][suite], suite)
@@ -165,6 +165,7 @@ def replay_evals(report: up.Report, tree: dict[str, bytes], extra: dict[str, byt
             if not isinstance(verdict, bool):
                 raise SwapError(f"{grader_path}: grade() returned {type(verdict).__name__}, not bool")
             cases_checked += 1
+            passed_total += verdict  # A reproduced failure is a match, not a pass.
             if verdict == row["passed"]:
                 cases_matched += 1
             else:
@@ -174,6 +175,7 @@ def replay_evals(report: up.Report, tree: dict[str, bytes], extra: dict[str, byt
         baselines_out[baseline] = {"suite": suite, "cases": cases_checked, "matched": cases_matched,
                                    **({"mismatches": mismatches[:20]} if mismatches else {})}
     return {"baselines": len(baselines_out), "cases": cases_total, "matched": matched_total,
+            "passed": passed_total, "pass_rate": passed_total / cases_total if cases_total else None,
             "parity": matched_total / cases_total if cases_total else None, "detail": baselines_out}
 
 
@@ -331,7 +333,7 @@ def replay_pack(pack: Path | str, swaps: list[str], probes_path: Path | str | No
     listed = {entry["path"]: entry for entry in report.manifest["files"]}
     extra = _pack_members(Path(pack), listed) if report.manifest["baselines"] and run_graders else {}
     evals = replay_evals(report, tree, extra, run_graders) if report.manifest["baselines"] else {
-        "baselines": 0, "cases": 0, "matched": 0, "parity": None, "detail": {}}
+        "baselines": 0, "cases": 0, "matched": 0, "passed": 0, "pass_rate": None, "parity": None, "detail": {}}
     failures = replay_failures(report, tree) if report.manifest["failure_datasets"] else {
         "datasets": 0, "records": 0, "passed": 0, "parity": None, "detail": {}}
     memory = replay_memory(report, tree, probes)

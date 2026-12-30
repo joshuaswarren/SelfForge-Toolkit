@@ -367,6 +367,8 @@ def test_each_swap_grades_what_its_own_tokenizer_returns(made, llama3, qwen2):
         # 3 outputs, 3 cases of 3 strings, 2 failure records (7 and 6 strings), 2 memory records, 2 queries
         assert tokenization["texts"] == tokenization["matched"] == 29 and tokenization["parity"] == 1.0
         assert tokenization["evals"]["cases"] == tokenization["evals"]["matched"] == 3
+        assert tokenization["evals"]["passed"] == 2
+        assert tokenization["evals"]["pass_rate"] == 2 / 3
 
 
 def test_a_swap_onto_any_other_model_says_it_was_not_tokenized(made):

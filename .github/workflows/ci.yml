@@ -35,6 +35,24 @@ jobs:
       - run: pip install ruff==0.14.10
       - run: ruff check scripts tests selfforge
 
+  # Byte-compare the committed held-out math fixture against its two pins.
+  # Always runs: squeal's python selection never sees data/*.json edits, so
+  # without this job a fixture answer could be edited without the loader's
+  # pins moving, quietly redefining the benchmark a candidate is scored on.
+  # Stdlib only, so nothing to install.
+  heldout-math:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: fixture matches its pinned fixture and manifest sha256
+        run: python3 scripts/heldout_math.py --verify
+
   # Byte-compare the committed lxe corpus against a regeneration from the
   # pinned upstream rev. Always runs: squeal's python selection never sees
   # data/*.jsonl edits, so without this job a shipped response could be
@@ -183,9 +201,9 @@ jobs:
 
       # Always runs, whatever pytest files Squeal selects. Blocks and counts
       # every outbound attempt; one is enough to fail the job. Covers the
-      # Gen-5 fixture smoke, a dataset build with --offline, and real CPU
-      # inference on a tiny Qwen. The receipt lists the calls: none, or the
-      # job is red.
+      # Gen-5 fixture smoke, a dataset build with --offline, real CPU
+      # inference on a tiny Qwen, and the G21 free-only 594B training window
+      # (including TOML-only changes). Any outbound call fails the job.
       - name: airgap_audit_selfforge
         id: airgap_audit_selfforge
         run: |
@@ -199,6 +217,7 @@ jobs:
             bash tests/test_gen5_train.sh
             python scripts/fineenvs.py --offline --root tests/fixtures/fineenvs --out "$RUNNER_TEMP/fineenvs"
             python -m pytest -q \
+              tests/test_fireworks_free.py \
               tests/test_sf_self_rewrite.py::test_hf_reads_and_samples_real_tiny_qwen_without_downloading
           ' || status=$?
           cat "$receipt"
@@ -265,6 +284,14 @@ jobs:
           python scripts/kernel_spec_prover.py verify --split verification --out /tmp/kernel-spec-proof-receipt.json
           python scripts/kernel_spec_prover.py check --receipt /tmp/kernel-spec-proof-receipt.json
           python scripts/kernel_spec_prover.py check --receipt data/receipts/kernel_spec_proofs_receipt.json
+
+      # G08 count gate: the committed harvest receipt must recompute from the
+      # checkout and report the rd-trajectory/1 count the inputs actually close.
+      # It fails when the receipt was edited after the fact or its inputs moved;
+      # the 500-row target is reported here, and --require-target is the goal
+      # gate that is still short (0/500, recorded in the receipt).
+      - name: G08 harvest receipt must reproduce and count honestly
+        run: python scripts/g08_harvest_count_gate.py --receipt data/receipts/g08_rsi3_harvest_receipt.json
 
       # Squeal's python selection never sees .sh changes.
       - name: CloudRift launcher checks (stub rift, no GPU)

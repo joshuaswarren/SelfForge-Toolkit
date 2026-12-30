@@ -45,6 +45,17 @@ def build_command(args: argparse.Namespace) -> list[str]:
         cmd.append("--no-gguf")
     if args.paid_fallback_usd is not None:
         cmd += ["--paid-fallback-usd", args.paid_fallback_usd]
+    # G43: the promotion gate's evidence reaches the pipeline unchanged; the
+    # pipeline's own parsers (and the gate) decide what is valid.
+    for flag, name in (
+        ("--release-receipt", "release_receipt"),
+        ("--incumbent-score", "incumbent_score"),
+        ("--release-model", "release_model"),
+        ("--release-tag", "release_tag"),
+    ):
+        value = getattr(args, name, None)
+        if value is not None:
+            cmd += [flag, str(value)]
     if args.dry_run:
         cmd.append("--dryrun")
     return cmd
@@ -71,6 +82,16 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="run the pipeline's dry-run rehearsal without training or publishing",
     )
+    # The G43 promotion gate: a real run cannot promote into the flagship repo
+    # without the candidate's receipt and the three facts the gate compares.
+    parser.add_argument(
+        "--release-receipt",
+        type=Path,
+        help="candidate receipt (model, candidate_score, coding_canary, prefix_leaks) for the promotion gate",
+    )
+    parser.add_argument("--incumbent-score", help="pinned generation's Combined-157 score to beat")
+    parser.add_argument("--release-model", help="candidate model family the receipt names")
+    parser.add_argument("--release-tag", help="release tag the pipeline creates on the flagship repo")
     args = parser.parse_args(argv)
     cmd = build_command(args)
     print(f"[colab-g4] notebook invoking training pipeline: {shlex.join(cmd)}")

@@ -24,6 +24,15 @@ SOURCE = {"repo": "example/kernels", "pr": 37, "merge_commit": MERGE,
 TASK = {"source": SOURCE, "query": QUERY, "required_checks": MANIFEST["required_checks"]}
 PASSED = {"correctness": True, "performance": True}
 ANSWER = {"role": "assistant", "content": "The scan now preserves integer parity."}
+DIFF = """diff --git a/src/scan.comp b/src/scan.comp
+--- a/src/scan.comp
++++ b/src/scan.comp
+@@ -1 +1 @@
+-scan_rows();
++scan_interleaved_rows();
+"""
+ORACLES = {"correctness": "Integer outputs match the scalar reference on uneven rows.",
+           "performance": "Interleaved inputs finish faster than the baseline."}
 
 
 def github(args):
@@ -31,8 +40,10 @@ def github(args):
         return json.dumps({"state": "MERGED", "mergeCommit": {"oid": MERGE},
                            "statusCheckRollup": [{"name": "parity", "conclusion": "SUCCESS"}],
                            "files": [{"path": "src/scan.comp"}]})
-    if args[:2] == ["pr", "diff"]:
-        return "diff --git a/src/scan.comp b/src/scan.comp\n+new scan implementation\n"
+    if args[0] == "api" and "/compare/" in args[1]:
+        assert args[1:] == [f"repos/example/kernels/compare/{BASE}...{MERGE}",
+                            "-H", "Accept: application/vnd.github.diff"]
+        return DIFF
     if args[0] == "api" and "/git/commits/" in args[1]:
         return json.dumps({"parents": [{"sha": BASE}]})
     assert args[0] == "api" and args[1].endswith(f"contents/src/scan.comp?ref={MERGE}")
@@ -46,13 +57,31 @@ def test_reverse_queries_uses_seeds_and_verified_artifacts_without_exporting_the
         seen.append(request)
         return {"query": QUERY}
 
-    rows, stats = reverse_queries([MANIFEST, {**MANIFEST, "path": "src/scan.comp"}],
-                                  SEEDS, generate, github)
-    assert rows == [TASK, {**TASK, "source": {**SOURCE, "path": "src/scan.comp"}}]
+    rows, stats = reverse_queries([MANIFEST | {"test_oracles": ORACLES}], SEEDS, generate, github)
+    assert rows == [TASK]
     assert seen[0]["seed_prompts"] == SEEDS
-    assert "diff --git" in seen[0]["deliverable"]
-    assert seen[1]["deliverable"] == "void scan() {}"
-    assert stats == {"queries": 2, "median_words": len(QUERY.split())}
+    assert seen[0]["deliverable"] == DIFF
+    assert seen[0]["test_oracles"] == list(ORACLES.values())
+    assert "correctness" not in json.dumps(seen) and MERGE not in json.dumps(seen)
+    assert stats == {"queries": 1, "median_words": len(QUERY.split())}
+
+
+def test_changed_file_remains_supported_without_oracles():
+    def generate(request):
+        assert request["deliverable"] == "void scan() {}"
+        assert "test_oracles" not in request
+        return {"query": QUERY}
+
+    rows, _ = reverse_queries([MANIFEST | {"path": "src/scan.comp"}], SEEDS, generate, github)
+    assert rows == [{**TASK, "source": {**SOURCE, "path": "src/scan.comp"}}]
+
+
+def test_merged_source_still_requires_a_well_formed_diff():
+    def fetch(args):
+        return DIFF.split("+scan_")[0] if "/compare/" in args[1] else github(args)
+
+    with pytest.raises(ValueError, match="diff"):
+        reverse_queries([MANIFEST], SEEDS, pytest.fail, fetch)
 
 
 def test_bundled_manifest_accepts_cancelled_rerun_after_success():
@@ -67,12 +96,28 @@ def test_bundled_manifest_accepts_cancelled_rerun_after_success():
                 checks.append({"name": "verify", "conclusion": "CANCELLED"})
             return json.dumps(json.loads(github(args)) | {
                 "statusCheckRollup": checks, "files": [{"path": spec.get("path")}]})
-        if args[0] == "api" and "/contents/" in args[1]:
+        if "/contents/" in args[1]:
             return "verified source"
+        if "/compare/" in args[1]:
+            return DIFF.replace("scan", "decode" if "neuralsplice" in args[1] else "coopmat")
         return github(args)
 
-    rows, _ = reverse_queries(manifest, SEEDS, lambda _: {"query": QUERY}, fetch)
+    prompts = iter([
+        "Scanning interleaved rows is slower than expected on the GPU. Can we speed it up without "
+        "changing the integer results, even for uneven row lengths?",
+        "Can we stop enabling cooperative matrices by default on older Intel GPUs? Newer devices with "
+        "native support should still use the fast path as they do today.",
+        "Our fixed-stride decode step is getting expensive. Can you make it faster without changing "
+        "the page table or the summary values we return for each batch?",
+    ])
+
+    def generate(request):
+        assert len(request["test_oracles"]) == 2
+        return {"query": next(prompts)}
+
+    rows, stats = reverse_queries(manifest, SEEDS, generate, fetch)
     assert [row["source"]["pr"] for row in rows] == [2942, 12109, 545]
+    assert stats == {"queries": 3, "median_words": 26}
 
 
 @pytest.mark.parametrize("conclusions", [["CANCELLED"], ["SUCCESS", "FAILURE"], ["SUCCESS", None]])
@@ -185,6 +230,17 @@ def test_reject_keeps_only_exact_verified_rollouts_and_preserves_tools():
     assert counts == {"accepted": 2}
     assert rows == [{"messages": job["messages"] + turns, "tools": job["tools"]}
                     for job, turns in seen.values()]
+
+
+def test_runner_reusing_its_buffer_cannot_change_a_previously_graded_trace():
+    turns = [ANSWER.copy()]
+
+    def run(job, _):
+        turns[0]["content"] = job["rollout_id"]
+        return rollout_response(job, turns)
+
+    rows, _ = export([TASK], "student@v1", 1, run, lambda *_: PASSED)
+    assert [row["messages"][-1]["content"] for row in rows] == ["0:0:0", "0:0:1"]
 
 
 @pytest.mark.parametrize("round_trip", [False, True])
@@ -410,17 +466,20 @@ def test_cli_synthesis_outputs_clean_tasks_and_median(tmp_path, monkeypatch, cap
     import os
 
     manifest, seeds = tmp_path / "manifest.json", tmp_path / "seeds.json"
-    manifest.write_text(json.dumps([MANIFEST]))
+    manifest.write_text(json.dumps([MANIFEST | {"test_oracles": ORACLES}]))
     seeds.write_text(json.dumps(SEEDS))
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
     _executable(tmp_path / "gh",
                 "import sys\n"
-                f"replies = {{'view': {github(['pr', 'view'])!r}, 'diff': {github(['pr', 'diff'])!r}, "
+                f"replies = {{'view': {github(['pr', 'view'])!r}, 'diff': {DIFF!r}, "
                 f"'api': {github(['api', '/git/commits/'])!r}}}\n"
-                "print(replies[sys.argv[2] if sys.argv[1] == 'pr' else 'api'])\n")
+                "print(replies['diff' if '/compare/' in sys.argv[2] else "
+                "sys.argv[2] if sys.argv[1] == 'pr' else 'api'])\n")
     adapter = _executable(tmp_path / "generator",
                           "import json, sys\n"
-                          f"assert json.load(sys.stdin)['seed_prompts'] == {SEEDS!r}\n"
+                          "request = json.load(sys.stdin)\n"
+                          f"assert request['seed_prompts'] == {SEEDS!r}\n"
+                          f"assert request['test_oracles'] == {list(ORACLES.values())!r}\n"
                           f"print(json.dumps({dict(query=QUERY)!r}))\n")
     assert main(["synthesize", str(manifest), "--seeds", str(seeds), "--generator", adapter]) == 0
     out, err = capsys.readouterr()

@@ -47,8 +47,9 @@ def guided(job):
     return frontier.HINT_MARKER in job["messages"][0]["content"]
 
 
-def test_plan_diversifies_the_actual_edit_contract_per_task_without_sharing_prompts_or_schemas():
-    diff = {"repo": "example/queue", "base_commit": "c" * 40, "kind": "config_diff",
+@pytest.mark.parametrize("kind", ["config_diff", "systems_patch"])
+def test_plan_diversifies_the_actual_edit_contract_per_task_without_sharing_prompts_or_schemas(kind):
+    diff = {"repo": "example/queue", "base_commit": "c" * 40, "kind": kind,
             "source_check": "fixture", "sha256": "d" * 64}
     tasks = [TASK, TASK | {"source": diff, "query": "Change the default retention period."}]
     jobs = sft.plan(tasks, CHECKPOINT, 2)
@@ -160,15 +161,80 @@ def test_verified_repair_keeps_the_assisted_calls_and_answer_but_only_the_origin
     assert all(secret not in json.dumps(rows) for secret in [HINT, frontier.HINT_MARKER, "Failed first try."])
 
 
+def test_only_the_exact_graded_retry_can_be_stripped():
+    job = sft.plan([TASK], CHECKPOINT)[0]
+    assisted = deepcopy(job)
+    assisted["rollout_id"] += ":hint"
+    turns = receipt(assisted)["turns"]
+
+    def strip(failures):
+        return sft._strip_at_sft(job, frontier.Attempt(assisted, turns, failures), HINT, {HINT})
+
+    assert strip([]) is None  # Missing the injected suffix, not an assisted attempt.
+    assisted["messages"][0]["content"] += f"\n\n{frontier.HINT_MARKER}\n{HINT}"
+    assert strip([]) == {"messages": job["messages"] + turns, "tools": job["tools"]}
+    assert strip(["integration"]) is None
+    assisted["rollout_id"] += ":other"
+    assert strip([]) is None
+
+
+def test_oracle_grades_exact_workspace_bytes_not_the_success_claim():
+    jobs = sft.plan([TASK], CHECKPOINT)
+    expected = b"queue=3,5\n"
+    attempts = []
+
+    def runner(job, workspace):
+        # All four harnesses claim success. One passes unaided, one on retry,
+        # and two repairs differ from the oracle by a single byte.
+        edit = job["tools"][-2]["function"]["name"]
+        outputs = {"write_file": expected, "apply_patch": expected,
+                   "replace_text": expected.rstrip(), "edit_text": b"queue=3,6\n"}
+        result = outputs[edit] if guided(job) or edit == "write_file" else b"queue=\n"
+        (workspace / "queue").write_bytes(result)
+        response = receipt(job, result=result.decode())
+        attempts.append((job, deepcopy(response["turns"])))
+        return response
+
+    def verify(request, workspace):
+        assert (request["rollout"], request["turns"]) == attempts[-1]
+        result = (workspace / "queue").read_bytes()
+        return {"integration": result == expected, "unit": result.startswith(b"queue=")}
+
+    rows, counts = sft.export([TASK], CHECKPOINT, 1, runner, verify, teacher)
+    assert counts == {"accepted": 1, "distilled": 1, "guided_failed": 2}
+    assert len(attempts) == 7
+    assert rows == [{"messages": job["messages"] + receipt(job, result=expected.decode())["turns"],
+                     "tools": job["tools"]} for job in jobs[:2]]
+
+
+@pytest.mark.parametrize("where", ["task", "hint", "tool"])
+def test_private_data_stops_before_the_next_adapter_without_echoing_it(where):
+    private = "CANARY-synthetic"
+    task = TASK | {"query": private} if where == "task" else TASK
+
+    def runner(job, workspace):
+        assert private not in json.dumps(job)
+        return receipt(job, result=private if where == "tool" else "updated")
+
+    def verify(request, workspace):
+        assert private not in json.dumps(request)
+        return FAIL
+
+    with pytest.raises(ValueError, match="private") as exc:
+        sft.export([task], CHECKPOINT, 1, runner, verify, lambda _: {"hint": private})
+    assert private not in str(exc.value)
+
+
 @pytest.mark.parametrize("grade", [None, {}, [True, True], {"unit": True}, PASS | {"extra": True},
-                                   PASS | {"integration": 1}, PASS | {"integration": "pass"}, PASS | {"unit": None}])
+                                   {"unit": True, "Integration": True}, PASS | {"integration": 1},
+                                   PASS | {"integration": "true"}, PASS | {"integration": "pass"}, PASS | {"unit": None}])
 @pytest.mark.parametrize("retry", [False, True])
 def test_malformed_grades_never_trigger_a_repair_or_release_a_row(grade, retry):
     def verify(request, workspace):
         return FAIL if retry and not guided(request["rollout"]) else grade
 
     rows, counts = sft.export([TASK], CHECKPOINT, 1, run, verify, teacher if retry else pytest.fail)
-    assert not rows and sum(counts.values()) == 4
+    assert not rows and counts == {"invalid_rollout": 4}
 
 
 @pytest.mark.parametrize("repair", [None, teacher])

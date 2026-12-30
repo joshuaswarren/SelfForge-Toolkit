@@ -151,9 +151,18 @@ jobs:
       # the kernel spec proof verification step below.
       - name: committed Lean 4 receipt must be current and regression-free
         run: |
-          python3 scripts/lean_kernel_proof_gate.py --write coreglass/out/lean-proof-evidence.json --out /tmp/lean-kernel-proofs-receipt.json
-          python3 scripts/lean_kernel_proof_gate.py --check /tmp/lean-kernel-proofs-receipt.json
+          python3 scripts/lean_kernel_proof_gate.py --write coreglass/out/lean-proof-evidence.json --out coreglass/out/lean-kernel-proofs-receipt.json
+          python3 scripts/lean_kernel_proof_gate.py --check coreglass/out/lean-kernel-proofs-receipt.json
           python3 scripts/lean_kernel_proof_gate.py --check data/receipts/lean_kernel_proofs_receipt.json --suite coreglass/proofs/lean
+      - name: upload the Lean 4 kernel-proof benchmark output
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: lean4-kernel-proof-benchmark
+          path: |
+            coreglass/out/lean-proof-evidence.json
+            coreglass/out/lean-kernel-proofs-receipt.json
+          if-no-files-found: error
 
       # Every math-suite task marked formal_lan is proved again here by the
       # Lean kernel; no proof, a refused proof or a stale committed receipt

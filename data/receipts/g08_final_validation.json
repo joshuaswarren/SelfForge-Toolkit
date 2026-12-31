@@ -4,22 +4,22 @@
     "keep/None": 53,
     "revert/None": 59,
     "revert/no_gain": 153,
-    "revert/parity_mismatch": 202
+    "revert/parity_mismatch": 203
   },
   "hardware_counts": {
-    "jw16-linux-m1max-vulkan": 379,
+    "jw16-linux-m1max-vulkan": 380,
     "jw16-linux-rtx5060ti-cuda": 88
   },
-  "input_rows": 761,
+  "input_rows": 764,
   "ok": false,
   "parity_counts": {
-    "False": 202,
+    "False": 203,
     "True": 265
   },
   "problems": [
-    "trajectory count 467 != 500"
+    "trajectory count 468 != 500"
   ],
   "schema": "g08-final-validation/1",
   "target": 500,
-  "trajectory_count": 467
+  "trajectory_count": 468
 }

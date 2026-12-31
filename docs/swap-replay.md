@@ -180,6 +180,16 @@ Each run uploads the artifact `g07-parity-verdict`: `parity.json` (both swaps, w
 pass rates), `verdict.json` (Llama-3-8B) and `verdict-qwen2.json`. It is uploaded on a parity or
 pass-rate miss too; a refused replay produces no report, so the job fails without one.
 
+`data/upgrade-pack-manifest.json` records the verified base-model drop replays. Its first entry is
+the `base-model/qwen2-7b` tag run [52850884126](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52850884126):
+receipt [`data/receipts/swap_replay_base_model_tag_52850884126.json`](../data/receipts/swap_replay_base_model_tag_52850884126.json),
+receipt file SHA-256 `dcdd6c12ecfee6f3930699ce2adc9478036bac7488d0f4749bfcb8b4ec6805d9`, canonical
+replay-verdict SHA-256 `8436da79a0a97baac7bf42a54d4db187f878652a7969441db0d1acea7da7ba49`, the
+gate pack manifest SHA-256 it replayed
+(`720196e0a44ee5aee9a00a0fa671e977d4f02984663ed29ce8f1d4867ca10a95`), and aggregate pass rate
+`1.0` (330/330 across Llama-3-8B and Qwen2-7B). `tests/test_swap_parity_verdict.py` pins the entry
+to the receipt and the freshly exported gate pack.
+
 `data/receipts/swap_replay_gate_52798309647.json` is the parity report of
 [run 52798309647](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52798309647) on
 `main` at `cb195553`, copied from its log. One command replayed the gate pack under both swaps, exit 0:

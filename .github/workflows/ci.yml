@@ -272,7 +272,7 @@ jobs:
       # against real references, the SFT gate that admits only four-pass rollouts,
       # the committed control-batch receipt reproducing, and the submitted-batch gate.
       - name: G21 four-oracle verifier, SFT gate and receipt gate controls
-        run: python -m pytest -q tests/test_verify_594b_rollouts.py tests/test_distill_export.py tests/test_g21_rollout_batch.py tests/test_g21_rollout_gate.py
+        run: python -m pytest -q tests/test_verify_594b_rollouts.py tests/test_distill_export.py tests/test_g21_rollout_batch.py tests/test_g21_rollout_gate.py tests/test_g21_sampler_batch.py
 
       - name: impact-scoped pytest via squeal (pull_request)
         if: github.event_name == 'pull_request'

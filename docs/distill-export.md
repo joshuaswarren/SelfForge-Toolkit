@@ -93,6 +93,25 @@ batch gets the same receipt with `workflow_dispatch` (upload `samples.jsonl` as
 a `g21-rollouts` artifact and pass the run id); the capture and its SFT text
 are never uploaded.
 
+## Sampler gate
+
+`scripts/g21_sampler_batch.py` wires the Fireworks 594B free-tier rollout
+budget (`tools/fireworks_sampler.py`: at most 300 requests per session, none at
+or after 2027-01-07 00:00 UTC) to the local verifier gate. It builds 300
+requests over the prompts the clean kernel, inference, RSI and Remnic
+references own, drives the sampler session with a local replay sampler command
+(`--emit-answers`: the references' own answers; no Fireworks client, no API
+key), grades the sampler's stdout with `scripts/verify_594b_rollouts.py` and
+checks every rollout with `scripts/g21_rollout_gate.py` — all 300 must pass all
+four oracles. Only then is `rollouts.jsonl` written, beside `receipts.jsonl`
+and `receipt.json`; the receipt records `paid_api_calls: 0` and the sampler
+session (`used: 300` of `max_rollouts: 300`).
+
+`.github/workflows/g21-fireworks-sampler.yml` runs that pipeline in CI under
+the outbound-network counter (`tools/ci_airgap_smoke.py --receipt`): the run
+must report zero outbound cloud calls, and the committed
+`data/receipts/g21_sampler_receipt.json` must reproduce (`--check`).
+
 ## Token formats
 
 * **SelfForge-12B** (`google/gemma-4-12B-it`, `gemma4_unified`): `<bos>` plus
@@ -126,3 +145,6 @@ payload refusals, duplicate ids, CLI exit codes and byte-determinism.
 `tests/test_verify_594b_rollouts.py` — each oracle's pass and fail lines against
 real references, the all-four rule, bad input. `tests/test_g21_rollout_batch.py`
 — the control batch, the SFT gate and the committed receipts.
+`tests/test_g21_sampler_batch.py` — the sampler gate: 300 verified rollouts,
+`paid_api_calls: 0`, the 300-request session, refused exports when an oracle
+fails, and the committed receipt reproducing.

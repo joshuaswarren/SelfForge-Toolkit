@@ -1,0 +1,88 @@
+name: G21 Fireworks sampler gate
+
+# Runs the Fireworks 594B free-tier sampler budget (tools/fireworks_sampler.py: at most 300
+# requests per session, none at or after 2027-01-07 00:00 UTC) over 300 prompts owned by the
+# kernel, inference, RSI and Remnic references, with a local replay sampler command. Every
+# rollout is graded by the local verifier (scripts/verify_594b_rollouts.py) and must pass the
+# four-oracle gate (scripts/g21_rollout_gate.py) before rollouts.jsonl is exported. The run
+# sits under the outbound-network counter: zero outbound calls, and `paid_api_calls: 0` in
+# the run receipt. No API key, GPU or teacher checkpoint is used.
+on:
+  pull_request:
+    paths:
+      - scripts/g21_sampler_batch.py
+      - scripts/g21_rollout_batch.py
+      - scripts/g21_rollout_gate.py
+      - scripts/verify_594b_rollouts.py
+      - selfforge/teacher_rollout_verifier.py
+      - selfforge/distill_export.py
+      - tools/fireworks_sampler.py
+      - tools/ci_airgap_smoke.py
+      - data/receipts/g21_sampler_receipt.json
+      - .github/workflows/g21-fireworks-sampler.yml
+  push:
+    branches: [main]
+    paths:
+      - scripts/g21_sampler_batch.py
+      - scripts/g21_rollout_batch.py
+      - scripts/g21_rollout_gate.py
+      - scripts/verify_594b_rollouts.py
+      - selfforge/teacher_rollout_verifier.py
+      - selfforge/distill_export.py
+      - tools/fireworks_sampler.py
+      - tools/ci_airgap_smoke.py
+      - data/receipts/g21_sampler_receipt.json
+      - .github/workflows/g21-fireworks-sampler.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sampler-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: install strace for the outbound-call counter
+        run: |
+          if ! command -v strace >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends strace
+          fi
+      - name: run the 300-request Fireworks sampler through the local verifier gate
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/g21-sampler"
+          python tools/ci_airgap_smoke.py --receipt "$RUNNER_TEMP/g21-airgap.json" \
+            python3 scripts/g21_sampler_batch.py --out-dir "$out" \
+              --check data/receipts/g21_sampler_receipt.json
+          python3 - "$out" "$RUNNER_TEMP/g21-airgap.json" <<'PY'
+          import json, sys
+          from pathlib import Path
+          out, airgap_path = Path(sys.argv[1]), Path(sys.argv[2])
+          receipt = json.loads((out / "receipt.json").read_text())
+          airgap = json.loads(airgap_path.read_text())
+          assert receipt["ok"] and receipt["paid_api_calls"] == 0, receipt
+          assert airgap["verdict"] == "PASS" and airgap["outbound_cloud_calls"] == 0, airgap
+          assert receipt["gate"]["verified"] >= 300, receipt["gate"]
+          rows = (out / "rollouts.jsonl").read_text().splitlines()
+          assert len(rows) >= 300, len(rows)
+          print(f"G21 sampler gate: {len(rows)} rollouts exported, paid_api_calls=0, outbound_cloud_calls=0")
+          PY
+      - name: upload the gated rollouts and run receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: g21-fireworks-sampler-gate
+          path: |
+            ${{ runner.temp }}/g21-sampler/rollouts.jsonl
+            ${{ runner.temp }}/g21-sampler/receipts.jsonl
+            ${{ runner.temp }}/g21-sampler/receipt.json
+            ${{ runner.temp }}/g21-airgap.json
+          if-no-files-found: error
+          retention-days: 7

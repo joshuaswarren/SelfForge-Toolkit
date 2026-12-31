@@ -1,0 +1,101 @@
+{
+  "export": {
+    "receipts": {
+      "path": "receipts.jsonl",
+      "rows": 300,
+      "sha256": "3ae32672ed511603921f9e681099b0611eaff7686534ecf690da193a5b7a293c"
+    },
+    "rollouts": {
+      "path": "rollouts.jsonl",
+      "rows": 300,
+      "sha256": "240f2ad9db056e9e06054ccbc261796a9f351920a9b160ebc25f39a23a1cde3b"
+    }
+  },
+  "gate": {
+    "by_verifier": {
+      "parse": 64,
+      "verified-trace": 236
+    },
+    "verified": 300
+  },
+  "ok": true,
+  "paid_api_calls": 0,
+  "references": {
+    "inference": {
+      "boilerplate_rows": 0,
+      "clean": 6,
+      "file": "data/rsi_trace_harvest_sample/traces.jsonl",
+      "overlapping": 0,
+      "rows": 6,
+      "sha256": "8f36a03eee1ace04eb062fcf65d0393ea6f93077054a6e4d6db8c9349ad6e617",
+      "unscreened": 0
+    },
+    "kernel_traces": {
+      "boilerplate_rows": 0,
+      "clean": 53,
+      "file": "data/receipts/g08_harvest_inputs.jsonl",
+      "overlapping": 4,
+      "rows": 60,
+      "sha256": "b463d1a368cc907b6bdc09ae74c95aa6bbb690f417b10c4ac3f90bb2c1c8d78c",
+      "unscreened": 0,
+      "verified": 57
+    },
+    "remnic": {
+      "boilerplate_rows": 0,
+      "clean": 3,
+      "dir": "data/swap-replay/memory",
+      "overlapping": 0,
+      "probes": 4,
+      "records": 3,
+      "sha256": "131af13fef4ab1dc9c55e3ba69c10d6cc4461f1dc4bef0a04e8e9eab860999d9",
+      "unscreened": 0
+    },
+    "rsi": {
+      "boilerplate_rows": 0,
+      "clean": 17,
+      "file": "data/rsi_trace_harvest_sample/traces.jsonl",
+      "overlapping": 0,
+      "rows": 17,
+      "sha256": "8f36a03eee1ace04eb062fcf65d0393ea6f93077054a6e4d6db8c9349ad6e617",
+      "unscreened": 0
+    },
+    "trace_verifier": {
+      "ok": true,
+      "remnic_records": 3,
+      "rsi_rows": 17
+    },
+    "train": {
+      "distinct_texts": 942,
+      "files": {
+        "data/applesilicon_m5m6_specialist_pairs.jsonl": "0ebc49d34877b9c88df36bd2a6078224a483e294298785b20a10afbb38349129",
+        "data/kernelbench_cuda_corpus.jsonl": "f095de7ff3d1f4966c32719b4f655198fc4599ba5d4f75b61d4bdf5945452643",
+        "data/lxe_inference_techniques_pairs.jsonl": "f825beb45f84d2ec6615d937aa4cbca76bd78a0e13a25a2f95621eba79aead08"
+      },
+      "hashes": 426186,
+      "rows": 947,
+      "sha256": "270de30fc01d773eb48de2025c8e69bba17ac30a4efe639c6d9a5a5fa52e0b47"
+    }
+  },
+  "sampler": {
+    "distinct_prompts": 63,
+    "families": {
+      "inference": 6,
+      "kernel": 53,
+      "remnic": 4,
+      "rsi": 6
+    },
+    "local": true,
+    "requests": 300,
+    "session": {
+      "expired": false,
+      "expires_at": "2027-01-07T00:00:00Z",
+      "max_rollouts": 300,
+      "remaining": 0,
+      "teacher": "accounts/fireworks/models/inkling-2-small-594b",
+      "used": 300
+    },
+    "teacher": "accounts/fireworks/models/inkling-2-small-594b",
+    "tool": "tools/fireworks_sampler.py"
+  },
+  "schema": "selfforge-g21-fireworks-sampler/1"
+}

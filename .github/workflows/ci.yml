@@ -269,8 +269,8 @@ jobs:
 
       # Keep the positive and negative controls independent of Squeal. The
       # separate g21-rollout-gate workflow checks actual submitted batches.
-      - name: G21 local verifier and rollout receipt gate controls
-        run: python -m pytest -q tests/test_verify_594b_rollouts.py tests/test_g21_rollout_gate.py
+      - name: G21 local verifier, rollout receipt gate and SFT artifact controls
+        run: python -m pytest -q tests/test_verify_594b_rollouts.py tests/test_g21_rollout_gate.py tests/test_g21_sft_artifact.py
 
       - name: impact-scoped pytest via squeal (pull_request)
         if: github.event_name == 'pull_request'

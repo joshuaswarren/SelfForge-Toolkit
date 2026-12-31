@@ -138,17 +138,38 @@ statuses and verdict — **from a fresh kernel run**, so a receipt edited after 
 fails even when its editor repairs the seal. Timestamps, timings and compiler prose are
 metadata and are excluded from the comparison.
 
+The receipt's own `manifest_path` and `split_filter` are evidence, not instructions:
+`check` recomputes against the manifest and split given on the command line (the full
+committed suite by default) and reports a receipt that names another manifest or a
+narrower split as a finding. Otherwise a re-sealed receipt could aim the check at a
+weaker slice of the suite.
+
 A row is `proved` only when all of these hold:
 
-1. the file declares the required theorem, audits its axioms and prints its type;
+1. the file declares the required theorem, audits its axioms exactly once and prints its
+   type exactly once;
 2. Lean exits 0;
 3. the type Lean prints matches the statement the manifest pins (whitespace-insensitive);
-4. every axiom the theorem depends on is in `{propext, Quot.sound, Classical.choice}`.
+4. every axiom the theorem depends on is in `{propext, Quot.sound, Classical.choice}`;
+5. the kernel printed exactly one axiom report and one statement per theorem — a
+   duplicated report fails rather than letting whichever line came first win.
 
-Anything else is `failed`, `refused` or `error` — `sorry`, `admit`, `axiom`, `opaque`,
-`unsafe`, `partial`, `implemented_by`, `extern`, `native_decide` and `import` are refused
-statically, before the kernel runs. A missing Lean binary is **inconclusive** (exit 3),
-never a pass; a toolchain that is not the pinned version fails the run.
+Anything else is `failed`, `refused` or `error`. Refused statically, before the kernel
+runs: `sorry`, `admit`, `axiom`, `opaque`, `unsafe`, `partial`, `implemented_by`,
+`extern`, `native_decide`, `import`; anything that can print during elaboration (`IO`,
+`eval`, `dbgTrace`, `dbg_trace`, `trace`, `logInfo`, `macro`, `macro_rules`, `syntax`,
+`elab`, `elab_rules`, `run_cmd`, `initialize`) and the `#eval`, `#reduce`, `#whnf`,
+`#synth` and `#guard_msgs` directives — otherwise a file could `#eval IO.println` the
+exact reports this runner parses; and any `#print`/`#check` that is not
+`#print axioms <required theorem>` / `#check @<required theorem>`. The scan blanks
+comments, string literals and character literals (so `'"'` cannot smuggle a construct
+past it) and treats an unterminated comment or string as a refusal. A missing Lean
+binary is **inconclusive** (exit 3), never a pass; a toolchain that is not the pinned
+version fails the run.
+
+The manifest is the reviewable source of truth, exactly like `specs/kernel/manifest.json`
+for the SMT track: weakening a pinned statement there and regenerating the receipt is a
+reviewable diff, not something the runner can detect on its own.
 
 ### Coverage and the one deliberate gap
 

@@ -51,14 +51,16 @@ if mode == "fail":
     sys.exit(1)
 if mode == "silent":
     sys.exit(0)
-for name in names:
-    if mode == "sorry":
-        print(f"'{name}' depends on axioms: [sorryAx]")
-    elif mode == "extra-axiom":
-        print(f"'{name}' depends on axioms: [propext, Lean.ofReduceBool]")
-    else:
-        print(f"'{name}' does not depend on any axioms")
-    print(f"{name} : {statement}")
+repeats = 2 if mode == "duplicate" else 1
+for _ in range(repeats):
+    for name in names:
+        if mode == "sorry":
+            print(f"'{name}' depends on axioms: [sorryAx]")
+        elif mode == "extra-axiom":
+            print(f"'{name}' depends on axioms: [propext, Lean.ofReduceBool]")
+        else:
+            print(f"'{name}' does not depend on any axioms")
+        print(f"{name} : {statement}")
 sys.exit(0)
 '''
 
@@ -205,32 +207,103 @@ def test_unterminated_block_comment_is_refused(tmp_path):
     assert "unterminated block comment" in row["detail"]
 
 
+def test_unterminated_string_is_refused(tmp_path):
+    source = 'def label : String := "oops\n' + GOOD_SOURCE.format(name="relu_zero_preserving")
+    manifest = write_suite(tmp_path, source=source)
+    row = lksp.verify_spec(entry_for(manifest), manifest.parent, "/bin/false")
+
+    assert row["status"] == "refused"
+    assert "unterminated string literal" in row["detail"]
+
+
+FORGED_SOURCE = """def relu (x : Nat) : Nat := if x = 0 then 0 else x
+
+#eval IO.println "'relu_zero_preserving' does not depend on any axioms"
+#eval IO.println "relu_zero_preserving : relu 0 = 0"
+
+theorem relu_zero_preserving : True := trivial
+
+#print axioms relu_zero_preserving
+#check @relu_zero_preserving
+"""
+
+
+def test_forged_kernel_output_is_refused(tmp_path):
+    """`#eval` can print lines the parsers would otherwise trust."""
+    manifest = write_suite(tmp_path, source=FORGED_SOURCE)
+    row = lksp.verify_spec(entry_for(manifest), manifest.parent, fake_lean(tmp_path))
+
+    assert row["status"] == "refused"
+    assert row["pass"] is False
+    assert "banned" in row["detail"]
+
+
+def test_a_character_literal_cannot_hide_a_banned_construct(tmp_path):
+    source = (
+        "def quote : Char := '\"'\n"
+        + GOOD_SOURCE.format(name="relu_zero_preserving").replace(":= by decide", ":= by sorry")
+    )
+    manifest = write_suite(tmp_path, source=source)
+    row = lksp.verify_spec(entry_for(manifest), manifest.parent, "/bin/false")
+
+    assert row["status"] == "refused"
+    assert "sorry" in row["detail"]
+
+
+def test_a_character_literal_alone_is_harmless(tmp_path):
+    source = "def quote : Char := '\"'\n" + GOOD_SOURCE.format(name="relu_zero_preserving")
+    manifest = write_suite(tmp_path, source=source)
+    row = lksp.verify_spec(entry_for(manifest), manifest.parent, fake_lean(tmp_path))
+
+    assert row["status"] == "proved"
+
+
+def test_duplicate_audit_directives_are_refused(tmp_path):
+    source = GOOD_SOURCE.format(name="relu_zero_preserving") + "#print axioms relu_zero_preserving\n"
+    manifest = write_suite(tmp_path, source=source)
+    row = lksp.verify_spec(entry_for(manifest), manifest.parent, "/bin/false")
+
+    assert row["status"] == "refused"
+    assert "exactly one is required" in row["detail"]
+
+
+def test_auditing_a_theorem_the_manifest_does_not_name_is_refused(tmp_path):
+    source = GOOD_SOURCE.format(name="relu_zero_preserving") + "#check @relu\n"
+    manifest = write_suite(tmp_path, source=source)
+    row = lksp.verify_spec(entry_for(manifest), manifest.parent, "/bin/false")
+
+    assert row["status"] == "refused"
+    assert "unexpected directive" in row["detail"]
+
+
 # --- report parsing ----------------------------------------------------------
 
 
-def test_parse_axiom_report_reads_both_shapes():
+def test_parse_axiom_report_reads_both_shapes_and_keeps_duplicates():
     output = (
         "'a' does not depend on any axioms\n"
         "'b' depends on axioms: [propext, Quot.sound]\n"
         "file.lean:3:0: information: 'c' depends on axioms: [sorryAx]\n"
+        "'a' depends on axioms: [sorryAx]\n"
     )
     assert lksp.parse_axiom_report(output) == {
-        "a": [],
-        "b": ["propext", "Quot.sound"],
-        "c": ["sorryAx"],
+        "a": [[], ["sorryAx"]],
+        "b": [["propext", "Quot.sound"]],
+        "c": [["sorryAx"]],
     }
 
 
-def test_parse_check_report_joins_wrapped_types():
+def test_parse_check_report_joins_wrapped_types_and_keeps_duplicates():
     output = (
         "foo : ∀ (a b : Nat),\n"
         "  a < b →\n"
         "    a + 1 ≤ b\n"
         "bar : True\n"
+        "foo : True\n"
     )
     assert lksp.parse_check_report(output) == {
-        "foo": "∀ (a b : Nat), a < b → a + 1 ≤ b",
-        "bar": "True",
+        "foo": ["∀ (a b : Nat), a < b → a + 1 ≤ b", "True"],
+        "bar": ["True"],
     }
 
 
@@ -296,6 +369,16 @@ def test_a_silent_kernel_leaves_the_theorem_missing(tmp_path, monkeypatch):
 
     assert row["status"] == "failed"
     assert row["theorems"]["relu_zero_preserving"]["status"] == "missing"
+
+
+def test_duplicate_kernel_reports_fail_the_row(tmp_path, monkeypatch):
+    monkeypatch.setenv("FAKE_LEAN_MODE", "duplicate")
+    manifest = write_suite(tmp_path)
+    row = lksp.verify_spec(entry_for(manifest), manifest.parent, fake_lean(tmp_path))
+
+    assert row["status"] == "failed"
+    assert row["pass"] is False
+    assert "exactly one of each is required" in row["detail"]
 
 
 def test_a_proof_of_a_weaker_statement_fails_the_row(tmp_path, monkeypatch):
@@ -393,7 +476,7 @@ def test_a_fresh_receipt_machine_checks(tmp_path):
 
     receipt_path = tmp_path / "receipt.json"
     lksp.write_json(receipt_path, receipt)
-    report = lksp.check_receipt(receipt_path, root=tmp_path, lean=lean)
+    report = lksp.check_receipt(receipt_path, manifest_path=manifest, root=tmp_path, lean=lean)
 
     assert report["schema"] == lksp.CHECK_SCHEMA
     assert report["verdict"] == "PASS"
@@ -411,7 +494,7 @@ def test_an_edited_receipt_fails_even_with_a_repaired_seal(tmp_path):
     receipt_path = tmp_path / "receipt.json"
     lksp.write_json(receipt_path, lksp.with_payload_digest(receipt))
 
-    report = lksp.check_receipt(receipt_path, root=tmp_path, lean=lean)
+    report = lksp.check_receipt(receipt_path, manifest_path=manifest, root=tmp_path, lean=lean)
 
     assert report["verdict"] == "FAIL"
     assert any("sha256" in finding for finding in report["findings"])
@@ -426,7 +509,7 @@ def test_a_broken_seal_fails_the_check(tmp_path):
     receipt_path = tmp_path / "receipt.json"
     lksp.write_json(receipt_path, receipt)
 
-    report = lksp.check_receipt(receipt_path, root=tmp_path, lean=lean)
+    report = lksp.check_receipt(receipt_path, manifest_path=manifest, root=tmp_path, lean=lean)
 
     assert report["verdict"] == "FAIL"
     assert any("payload_sha256 mismatch" in finding for finding in report["findings"])
@@ -440,7 +523,7 @@ def test_a_proof_regression_after_the_receipt_fails_the_check(tmp_path, monkeypa
     lksp.write_json(receipt_path, receipt)
 
     monkeypatch.setenv("FAKE_LEAN_MODE", "sorry")
-    report = lksp.check_receipt(receipt_path, root=tmp_path, lean=lean)
+    report = lksp.check_receipt(receipt_path, manifest_path=manifest, root=tmp_path, lean=lean)
 
     assert report["verdict"] == "FAIL"
     assert any("theorems" in finding for finding in report["findings"])
@@ -455,10 +538,41 @@ def test_stale_suite_bytes_fail_the_check(tmp_path):
 
     proof = tmp_path / "relu_zero_preserving.lean"
     proof.write_text(proof.read_text(encoding="utf-8") + "\n-- touched\n", encoding="utf-8")
-    report = lksp.check_receipt(receipt_path, root=tmp_path, lean=lean)
+    report = lksp.check_receipt(receipt_path, manifest_path=manifest, root=tmp_path, lean=lean)
 
     assert report["verdict"] == "FAIL"
     assert any("sha256" in finding for finding in report["findings"])
+
+
+def test_a_receipt_cannot_narrow_the_check_to_one_split(tmp_path):
+    """A re-sealed receipt must not be able to point the check at a weaker slice."""
+    lean = fake_lean(tmp_path)
+    manifest = write_suite(tmp_path)
+    receipt = lksp.verify_manifest(manifest, root=tmp_path, lean=lean)
+    receipt["split_filter"] = "training"
+    receipt_path = tmp_path / "receipt.json"
+    lksp.write_json(receipt_path, lksp.with_payload_digest(receipt))
+
+    report = lksp.check_receipt(receipt_path, manifest_path=manifest, root=tmp_path, lean=lean)
+
+    assert report["verdict"] == "FAIL"
+    assert any(finding.startswith("split_filter") for finding in report["findings"])
+
+
+def test_a_receipt_cannot_redirect_the_check_to_another_manifest(tmp_path):
+    lean = fake_lean(tmp_path)
+    manifest = write_suite(tmp_path)
+    receipt = lksp.verify_manifest(manifest, root=tmp_path, lean=lean)
+    other = tmp_path / "elsewhere.json"
+    other.write_text(manifest.read_text(encoding="utf-8"), encoding="utf-8")
+    receipt["manifest_path"] = "elsewhere.json"
+    receipt_path = tmp_path / "receipt.json"
+    lksp.write_json(receipt_path, lksp.with_payload_digest(receipt))
+
+    report = lksp.check_receipt(receipt_path, manifest_path=manifest, root=tmp_path, lean=lean)
+
+    assert report["verdict"] == "FAIL"
+    assert any(finding.startswith("manifest_path") for finding in report["findings"])
 
 
 def test_main_reports_exit_codes(tmp_path, capsys):
@@ -468,11 +582,15 @@ def test_main_reports_exit_codes(tmp_path, capsys):
 
     assert lksp.main(["--lean", lean, "verify", "--manifest", str(manifest), "--out", str(out)]) == 0
     capsys.readouterr()
-    assert lksp.main(["--lean", lean, "check", "--receipt", str(out)]) == 0
+    assert lksp.main(
+        ["--lean", lean, "check", "--receipt", str(out), "--manifest", str(manifest)]
+    ) == 0
     capsys.readouterr()
 
     missing = tmp_path / "absent.json"
-    assert lksp.main(["--lean", lean, "check", "--receipt", str(missing)]) == 2
+    assert lksp.main(
+        ["--lean", lean, "check", "--receipt", str(missing), "--manifest", str(manifest)]
+    ) == 2
 
 
 def test_main_is_inconclusive_without_a_toolchain(tmp_path, capsys, monkeypatch):
@@ -551,3 +669,18 @@ def test_the_real_kernel_rejects_a_sorry_and_a_weakened_statement(tmp_path):
     wrong_row = lksp.verify_spec(entry_for(manifest), manifest.parent, lean)
     assert wrong_row["status"] == "failed"
     assert wrong_row["pass"] is False
+
+    # With a real toolchain this file compiles and prints exactly the reports a
+    # clean proof would; the runner must still refuse it rather than parse them.
+    forged = (
+        source.replace(
+            "theorem relu_zero_preserving : relu 0 = 0 := by decide",
+            "theorem relu_zero_preserving : True := trivial",
+        )
+        + "#eval IO.println \"'relu_zero_preserving' does not depend on any axioms\"\n"
+        + "#eval IO.println \"relu_zero_preserving : relu 0 = 0\"\n"
+    )
+    manifest = write_suite(tmp_path, source=forged)
+    forged_row = lksp.verify_spec(entry_for(manifest), manifest.parent, lean)
+    assert forged_row["status"] == "refused"
+    assert forged_row["pass"] is False

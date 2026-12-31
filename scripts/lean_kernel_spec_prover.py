@@ -67,7 +67,25 @@ BANNED_TOKENS = (
     "extern",
     "native_decide",
     "import",
+    # Anything that can print during elaboration would let a file forge the
+    # `#print axioms` / `#check` output this runner parses.
+    "IO",
+    "eval",
+    "dbgTrace",
+    "dbg_trace",
+    "trace",
+    "logInfo",
+    "macro",
+    "macro_rules",
+    "syntax",
+    "elab",
+    "elab_rules",
+    "run_cmd",
+    "initialize",
 )
+
+# Directives that evaluate or reduce terms, and so can emit forged reports.
+BANNED_DIRECTIVES = ("eval", "reduce", "whnf", "synth", "guard_msgs")
 
 SPEC_COMPARE_KEYS = (
     "id",
@@ -107,6 +125,9 @@ _CHECK_LINE_RE = re.compile(
 )
 _LEAN_VERSION_RE = re.compile(r"version\s+(\d+\.\d+\.\d+)")
 _TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_'.]*")
+_IDENT_CHAR_RE = re.compile(r"[A-Za-z0-9_']")
+_CHAR_LITERAL_RE = re.compile(r"'(?:\\.|[^'\\\n])'")
+_DIRECTIVE_RE = re.compile(r"#[ \t]*([A-Za-z_][A-Za-z0-9_']*)[ \t]*([^\n]*)")
 
 
 class ManifestError(ValueError):
@@ -178,11 +199,14 @@ def _resolve_spec_path(manifest_dir: Path, rel: str) -> Path:
 
 
 def _strip_lean_comments(source: str) -> str:
-    """Blank out Lean comments and string literals, keeping offsets stable.
+    """Blank out Lean comments and literals, keeping offsets stable.
 
-    ``--`` line comments, nested ``/- -/`` block comments and ``"..."`` string
-    literals are replaced by spaces so the banned-token scan cannot be dodged by
-    a comment and cannot be tripped by prose that mentions ``sorry``.
+    ``--`` line comments, nested ``/- -/`` block comments, ``"..."`` string
+    literals and ``'c'`` character literals are replaced by spaces so the
+    banned-token scan cannot be dodged by a comment and cannot be tripped by
+    prose that mentions ``sorry``. Character literals matter: ``'"'`` would
+    otherwise open a fake string and hide whatever follows it. An unterminated
+    comment or string is a hard error rather than a silent partial scan.
     """
     out = list(source)
     i = 0
@@ -191,6 +215,13 @@ def _strip_lean_comments(source: str) -> str:
     while i < n:
         ch = source[i]
         nxt = source[i + 1] if i + 1 < n else ""
+        if ch == "'" and not (i and _IDENT_CHAR_RE.match(source[i - 1])):
+            literal = _CHAR_LITERAL_RE.match(source, i)
+            if literal is not None:
+                for index in range(i, literal.end()):
+                    out[index] = " "
+                i = literal.end()
+                continue
         if block_depth:
             if ch == "/" and nxt == "-":
                 block_depth += 1
@@ -219,6 +250,7 @@ def _strip_lean_comments(source: str) -> str:
         if ch == '"':
             out[i] = " "
             i += 1
+            closed = False
             while i < n:
                 if source[i] == "\\" and i + 1 < n:
                     out[i] = out[i + 1] = " "
@@ -227,10 +259,13 @@ def _strip_lean_comments(source: str) -> str:
                 if source[i] == '"':
                     out[i] = " "
                     i += 1
+                    closed = True
                     break
                 if source[i] != "\n":
                     out[i] = " "
                 i += 1
+            if not closed:
+                raise SpecFormatError("unterminated string literal")
             continue
         i += 1
     if block_depth:
@@ -252,6 +287,33 @@ def validate_lean_source(source: str, theorems: list[str]) -> None:
     banned = sorted(tokens & set(BANNED_TOKENS))
     if banned:
         raise SpecFormatError(f"banned construct(s) in proof file: {', '.join(banned)}")
+
+    # Only the two audit directives this runner parses may appear, and only for
+    # a required theorem: anything else could print a line the parsers mistake
+    # for a kernel report.
+    audits: dict[str, int] = {}
+    checks: dict[str, int] = {}
+    for match in _DIRECTIVE_RE.finditer(code):
+        directive, argument = match.group(1), match.group(2).strip()
+        if directive in BANNED_DIRECTIVES:
+            raise SpecFormatError(f"banned directive in proof file: #{directive}")
+        if directive == "print":
+            audit = re.fullmatch(r"axioms[ \t]+([A-Za-z_][A-Za-z0-9_'.]*)", argument)
+            if audit is None or audit.group(1) not in theorems:
+                raise SpecFormatError(
+                    f"unexpected directive '#print {argument}' — only "
+                    "'#print axioms <required theorem>' is allowed"
+                )
+            audits[audit.group(1)] = audits.get(audit.group(1), 0) + 1
+        elif directive == "check":
+            checked = re.fullmatch(r"@([A-Za-z_][A-Za-z0-9_'.]*)", argument)
+            if checked is None or checked.group(1) not in theorems:
+                raise SpecFormatError(
+                    f"unexpected directive '#check {argument}' — only "
+                    "'#check @<required theorem>' is allowed"
+                )
+            checks[checked.group(1)] = checks.get(checked.group(1), 0) + 1
+
     for name in theorems:
         decl = re.search(
             rf"^[ \t]*(?:@\[[^\]]*\][ \t]*)?(?:private[ \t]+|protected[ \t]+)?(?:theorem|lemma)[ \t]+{re.escape(name)}\b",
@@ -260,12 +322,18 @@ def validate_lean_source(source: str, theorems: list[str]) -> None:
         )
         if decl is None:
             raise SpecFormatError(f"required theorem {name!r} is not declared as a theorem or lemma")
-        audit = re.search(rf"#print[ \t]+axioms[ \t]+{re.escape(name)}\b", code)
-        if audit is None:
+        if audits.get(name, 0) == 0:
             raise SpecFormatError(f"required theorem {name!r} has no '#print axioms' audit")
-        checked = re.search(rf"#check[ \t]+@{re.escape(name)}\b", code)
-        if checked is None:
+        if audits[name] > 1:
+            raise SpecFormatError(
+                f"required theorem {name!r} has {audits[name]} '#print axioms' audits; exactly one is required"
+            )
+        if checks.get(name, 0) == 0:
             raise SpecFormatError(f"required theorem {name!r} has no '#check @{name}' statement print")
+        if checks[name] > 1:
+            raise SpecFormatError(
+                f"required theorem {name!r} has {checks[name]} '#check @{name}' prints; exactly one is required"
+            )
 
 
 def load_manifest(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -380,25 +448,30 @@ def lean_version(lean: str) -> str:
     return proc.stdout.strip().splitlines()[0] if proc.stdout.strip() else ""
 
 
-def parse_axiom_report(output: str) -> dict[str, list[str]]:
-    """Map theorem name -> the axioms its `#print axioms` audit reported."""
-    report: dict[str, list[str]] = {}
+def parse_axiom_report(output: str) -> dict[str, list[list[str]]]:
+    """Map theorem name -> every axiom list its `#print axioms` audit reported.
+
+    Every occurrence is kept: a name reported twice is ambiguous, and the
+    caller fails it rather than trusting whichever line came first.
+    """
+    report: dict[str, list[list[str]]] = {}
     for match in _AXIOM_REPORT_RE.finditer(output):
         name = match.group(1)
         raw = match.group(2)
         axioms = [] if raw is None else [item.strip() for item in raw.split(",") if item.strip()]
-        report.setdefault(name, axioms)
+        report.setdefault(name, []).append(axioms)
     return report
 
 
-def parse_check_report(output: str) -> dict[str, str]:
-    """Map theorem name -> the type its `#check @name` printed.
+def parse_check_report(output: str) -> dict[str, list[str]]:
+    """Map theorem name -> every type its `#check @name` printed.
 
     Only unindented lines start a new message; indented lines continue the
-    previous type, which is how Lean wraps a long signature.
+    previous type, which is how Lean wraps a long signature. Every occurrence
+    is kept so a duplicated report fails instead of silently winning.
     """
     lines = output.splitlines()
-    report: dict[str, str] = {}
+    report: dict[str, list[str]] = {}
     index = 0
     while index < len(lines):
         match = _CHECK_LINE_RE.match(lines[index])
@@ -410,7 +483,7 @@ def parse_check_report(output: str) -> dict[str, str]:
         while index < len(lines) and lines[index][:1] in (" ", "\t") and lines[index].strip():
             parts.append(lines[index].strip())
             index += 1
-        report.setdefault(match.group(1), " ".join(part for part in parts if part))
+        report.setdefault(match.group(1), []).append(" ".join(part for part in parts if part))
     return report
 
 
@@ -478,20 +551,29 @@ def verify_spec(entry: dict[str, Any], manifest_dir: Path, lean: str) -> dict[st
         return row
 
     output = f"{proc.stdout}\n{proc.stderr}"
-    report = parse_axiom_report(output)
+    reports = parse_axiom_report(output)
     printed = parse_check_report(output)
     detail = ""
     for item in entry["theorems"]:
         name = item["name"]
         pinned = item["statement"]
-        measured = printed.get(name, "")
         record = row["theorems"][name]
+        axiom_reports = reports.get(name, [])
+        statements = printed.get(name, [])
+        measured = statements[0] if len(statements) == 1 else ""
         record["kernel_statement"] = measured
-        if name not in report:
+        if len(axiom_reports) > 1 or len(statements) > 1:
+            record["status"] = "failed"
+            detail = detail or (
+                f"{name} produced {len(axiom_reports)} axiom report(s) and "
+                f"{len(statements)} statement print(s); exactly one of each is required"
+            )
+            continue
+        if not axiom_reports:
             record["status"] = "missing"
             detail = detail or f"no '#print axioms' report for {name}"
             continue
-        record["axioms"] = report[name]
+        record["axioms"] = axiom_reports[0]
         if not measured:
             record["status"] = "missing"
             detail = detail or f"no '#check @{name}' statement was printed"
@@ -612,6 +694,7 @@ def check_receipt(
     receipt_path: str | Path = DEFAULT_RECEIPT,
     *,
     manifest_path: str | Path | None = None,
+    split: str | None = None,
     root: str | Path = REPO_ROOT,
     lean: str | None = None,
 ) -> dict[str, Any]:
@@ -619,6 +702,12 @@ def check_receipt(
 
     Timestamps, timings and compiler prose are metadata and are deliberately
     excluded from the comparison; everything a proof depends on is not.
+
+    The receipt's own ``manifest_path`` and ``split_filter`` are evidence, not
+    instructions: the recomputation targets the manifest and split given by the
+    caller (the full committed suite by default), and a receipt that names a
+    different manifest or a narrower split is reported as a finding. Otherwise
+    an edited, re-sealed receipt could point the check at a weaker suite.
     """
     root_path = Path(root).resolve()
     receipt_file = _repo_path(receipt_path, root_path).resolve()
@@ -637,15 +726,15 @@ def check_receipt(
         findings.append(
             f"payload_sha256 mismatch: receipt={recorded_digest!r} recomputed={actual_digest!r}"
         )
+    if split is not None and split not in SPLITS:
+        raise ManifestError(f"split filter must be one of {sorted(SPLITS)}")
 
-    manifest_ref = manifest_path if manifest_path is not None else stored.get("manifest_path")
-    if not isinstance(manifest_ref, (str, Path)) or not manifest_ref:
-        raise ManifestError("receipt does not name a manifest_path")
+    manifest_ref = manifest_path if manifest_path is not None else DEFAULT_MANIFEST
     manifest_file = _repo_path(manifest_ref, root_path).resolve()
     fresh = verify_manifest(
         manifest_file,
         root=root_path,
-        split=stored.get("split_filter"),
+        split=split,
         lean=lean,
     )
 
@@ -706,7 +795,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     check = sub.add_parser("check", help="recompute and validate an existing receipt")
     check.add_argument("--receipt", type=Path, default=DEFAULT_RECEIPT)
-    check.add_argument("--manifest", type=Path, default=None)
+    check.add_argument("--manifest", type=Path, default=None,
+                       help="manifest to recompute against (default: the committed suite)")
+    check.add_argument("--split", choices=sorted(SPLITS), default=None,
+                       help="split to recompute; must match the receipt's split_filter")
     check.add_argument("--lean", default=argparse.SUPPRESS, help="path to the pinned Lean binary")
     check.add_argument("--out", type=Path, default=None,
                        help="optionally write the lean-kernel-spec-proof-check/1 report")
@@ -732,7 +824,9 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(summary, sort_keys=True))
             return 0 if receipt["verdict"] == "PASS" else 1
 
-        report = check_receipt(args.receipt, manifest_path=args.manifest, lean=args.lean)
+        report = check_receipt(
+            args.receipt, manifest_path=args.manifest, split=args.split, lean=args.lean
+        )
         if args.out is not None:
             write_json(_repo_path(args.out, REPO_ROOT).resolve(), report)
         print(json.dumps(report, indent=2, sort_keys=True))

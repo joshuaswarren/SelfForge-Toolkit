@@ -552,6 +552,8 @@ jobs:
       # The unit-test oracle needs user namespaces, which the runner image
       # restricts; without them its real tests cannot run. Only for this step.
       - name: G21 local verifier, sampler export and rollout receipt gate controls
+        env:
+          GAUNTLET_REQUIRE_SANDBOX: "1"   # fail, not skip, if the sandbox is missing
         run: |
           key=kernel.apparmor_restrict_unprivileged_userns
           before=$(sysctl -n "$key")

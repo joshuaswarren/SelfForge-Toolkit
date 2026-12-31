@@ -131,7 +131,7 @@ def test_replay_exports_only_what_the_real_unit_tests_pass(tmp_path):
     # Without this control the abort above could be a sandbox that grades nothing.
     captured.write_text(json.dumps(unit_rollout()))
     proc = replay()
-    if proc.returncode and not os.environ.get("GITHUB_ACTIONS"):
+    if proc.returncode and not os.environ.get("GAUNTLET_REQUIRE_SANDBOX"):
         pytest.skip(f"this host cannot run the gauntlet sandbox: {proc.stderr}")
     assert proc.returncode == 0, proc.stderr
     assert "tests fail" in failed["reason"]

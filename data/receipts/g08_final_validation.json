@@ -1,25 +1,25 @@
 {
-  "abba_receipt_rows": 49,
+  "abba_receipt_rows": 50,
   "decision_counts": {
-    "keep/None": 49,
+    "keep/None": 50,
     "revert/None": 58,
-    "revert/no_gain": 146,
+    "revert/no_gain": 148,
     "revert/parity_mismatch": 197
   },
   "hardware_counts": {
-    "jw16-linux-m1max-vulkan": 367,
+    "jw16-linux-m1max-vulkan": 370,
     "jw16-linux-rtx5060ti-cuda": 83
   },
-  "input_rows": 734,
+  "input_rows": 738,
   "ok": false,
   "parity_counts": {
     "False": 197,
-    "True": 253
+    "True": 256
   },
   "problems": [
-    "trajectory count 450 != 500"
+    "trajectory count 453 != 500"
   ],
   "schema": "g08-final-validation/1",
   "target": 500,
-  "trajectory_count": 450
+  "trajectory_count": 453
 }

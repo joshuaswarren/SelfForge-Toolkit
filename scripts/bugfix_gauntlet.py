@@ -281,7 +281,8 @@ def sandbox_grade_argv(task: Task, workdir: Path, root: Path) -> list[str]:
         ' mount --bind "$work" work;'
         ' mount -t tmpfs -o nosuid,nodev tmpfs tmp;'
         ' mount -t proc proc proc;'
-        ' exec /usr/sbin/chroot "$root" /usr/bin/env -i ' + env +
+        # /usr/sbin/chroot on Debian, /usr/bin/chroot on Ubuntu 26.04.
+        ' PATH="$PATH:/usr/sbin:/usr/bin"; exec chroot "$root" /usr/bin/env -i ' + env +
         ' prlimit ' + limits +
         ' /bin/sh -c "cd /work && $cmd"'
     )

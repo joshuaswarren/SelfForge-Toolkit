@@ -269,8 +269,19 @@ jobs:
 
       # Keep the positive and negative controls independent of Squeal. The
       # separate g21-rollout-gate workflow checks actual submitted batches.
-      - name: G21 local verifier and rollout receipt gate controls
-        run: python -m pytest -q tests/test_verify_594b_rollouts.py tests/test_g21_rollout_gate.py
+      - name: G21 local verifier, rollout receipt gate and distill export controls
+        run: python -m pytest -q tests/test_verify_594b_rollouts.py tests/test_g21_rollout_gate.py tests/test_distill_export.py
+
+      # The committed sample artifact must reproduce from its own sources, so a
+      # stale fixture cannot pass as a four-oracle export.
+      - name: G21 distill export sample verifies against its sources
+        run: |
+          python scripts/distill_export.py \
+            data/distill_export_sample/verified-rollout-batch.jsonl \
+            --model both \
+            --oracle-receipts data/distill_export_sample/oracle-receipts.jsonl \
+            --verify data/distill_export_sample
+          (cd data/distill_export_sample && sha256sum -c SHA256SUMS)
 
       - name: impact-scoped pytest via squeal (pull_request)
         if: github.event_name == 'pull_request'

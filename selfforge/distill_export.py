@@ -36,24 +36,51 @@ an unusable payload (missing/empty response, malformed messages, duplicate
 A verified trace whose prompt roles a family cannot render (e.g. ``system``
 under ``gemma4_unified``) is counted per family as ``unrenderable``.
 
+Oracle gate: 594B "wins" reach SFT only as verified wins. A rollout is exported
+only when the local verifier's receipt for it
+(``scripts/verify_594b_rollouts.py``, schema
+``selfforge-594b-rollout-receipt/2``) shows an overall pass *and* a pass from
+each of the four oracles — kernel, inference, rsi and remnic — for the exact
+trace, bound by ``trace_sha256`` and ``input_sha256``. A missing receipt, a
+kernel-only ``/1`` receipt, a receipt for another trace, or any failing oracle
+keeps the rollout out of SFT; a batch with no four-pass rollout refuses the run.
+
+Every exported row records the source rollout's line digest (``input_sha256``)
+and sealed-trace digest (``trace_sha256``), so each SFT row traces back to the
+exact byte line it was distilled from. The output directory carries a
+``SHA256SUMS`` file, and ``--verify`` rebuilds the artifact from its sources and
+refuses any difference.
+
 Usage::
 
-    python3 -m selfforge.distill_export batch.jsonl --model both --out-dir out
-    python3 scripts/distill_export.py batch.jsonl --model SelfForge-12B --json
+    python3 -m selfforge.distill_export batch.jsonl --model both --out-dir out \\
+        --oracle-receipts receipts.jsonl
+    python3 scripts/distill_export.py batch.jsonl --model SelfForge-12B --json \\
+        --oracle-receipts receipts.jsonl
+    python3 scripts/distill_export.py batch.jsonl --model both \\
+        --oracle-receipts receipts.jsonl --verify out
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import os
+import re
 import sys
+import tempfile
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 from selfforge.teacher_rollout_verifier import verify_teacher_rollout
 
 SCHEMA = "selfforge-distill-export/1"
 REFUSE = 44  # same refuse convention as gen8_data_template_hygiene / sft_overfit_guard
+# The local verifier's per-rollout receipt (scripts/verify_594b_rollouts.py). A
+# rollout reaches SFT only with a pass from every one of these four oracles.
+RECEIPT_SCHEMA = "selfforge-594b-rollout-receipt/2"
+ORACLES = ("kernel", "inference", "rsi", "remnic")
+_SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 
 # --- Qwen3.5/4 (SelfForge-35B) chat tokens, pinned to gen8 hygiene ---------
 IM_START = "<|im_start|>"
@@ -206,6 +233,85 @@ def load_batch(path: Path) -> list[dict[str, Any]]:
     return traces
 
 
+# ---------------------------------------------------------------------------
+# Four-oracle receipt gate
+# ---------------------------------------------------------------------------
+
+def load_receipts(path: Path) -> list[dict[str, Any]]:
+    """Load the local verifier's JSONL receipts, refusing duplicate keys."""
+    receipts: list[dict[str, Any]] = []
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line, object_pairs_hook=_no_duplicate_keys)
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise DistillExportError(f"{path}: receipt line {number} is not strict JSON: {exc}") from exc
+        if not isinstance(row, dict):
+            raise DistillExportError(f"{path}: receipt line {number} is not a JSON object")
+        receipts.append(row)
+    return receipts
+
+
+def four_pass_oracles(receipt: Mapping[str, Any] | None) -> dict[str, str] | None:
+    """The per-oracle verdicts of a four-pass receipt, else ``None``.
+
+    A receipt admits a rollout only when it is the local verifier's ``/2``
+    schema, its overall ``verdict`` is ``pass``, and every one of the four
+    oracles reports ``pass``. A kernel-only ``/1`` receipt, a resealed but
+    unreceipted rollout, and a receipt whose oracles are merely present all fail
+    here, because presence is not a pass.
+    """
+    if not isinstance(receipt, Mapping):
+        return None
+    if receipt.get("schema") != RECEIPT_SCHEMA or receipt.get("verdict") != "pass":
+        return None
+    oracles = receipt.get("oracles")
+    if not isinstance(oracles, Mapping):
+        return None
+    verdicts: dict[str, str] = {}
+    for name in ORACLES:
+        line = oracles.get(name)
+        verdict = line.get("verdict") if isinstance(line, Mapping) else None
+        if verdict != "pass":
+            return None
+        verdicts[name] = "pass"
+    return verdicts
+
+
+def failing_oracles(receipt: Mapping[str, Any] | None) -> list[str]:
+    """Why a receipt is not a four-pass one: each oracle that did not pass, or
+    ``verdict`` when all four did but the verifier still refused the rollout
+    (no local reference owned its prompt)."""
+    oracles = receipt.get("oracles") if isinstance(receipt, Mapping) else None
+    if not isinstance(oracles, Mapping):
+        return list(ORACLES)
+    failed = [
+        name for name in ORACLES
+        if not isinstance(oracles.get(name), Mapping) or oracles[name].get("verdict") != "pass"
+    ]
+    return failed or ["verdict"]
+
+
+def oracle_index(receipts: Iterable[Mapping[str, Any]]) -> dict[str, Mapping[str, Any]]:
+    """Receipts keyed by the ``trace_sha256`` they are bound to.
+
+    Two receipts for one trace digest are ambiguous about which verdict applies,
+    so that refuses the run rather than picking one. A receipt without a
+    ``trace_sha256`` binds to nothing (the teacher verifier rejected that
+    rollout), so it cannot admit anything.
+    """
+    index: dict[str, Mapping[str, Any]] = {}
+    for receipt in receipts:
+        digest = receipt.get("trace_sha256")
+        if not isinstance(digest, str):
+            continue
+        if digest in index:
+            raise DistillExportError(f"duplicate oracle receipt for trace_sha256 {digest}")
+        index[digest] = receipt
+    return index
+
+
 def _payload_problem(trace: dict[str, Any]) -> str | None:
     """A verified trace still needs a renderable SFT payload; one problem
     string or ``None`` when the payload is usable."""
@@ -226,8 +332,15 @@ def _payload_problem(trace: dict[str, Any]) -> str | None:
     return None
 
 
-def export_row(trace: dict[str, Any], family: str, config: dict[str, str]) -> dict[str, Any]:
-    """Render one verified trace as an answer-only SFT row for ``family``."""
+def export_row(trace: dict[str, Any], family: str, config: dict[str, str],
+               oracles: Mapping[str, str] | None = None,
+               input_sha256: str | None = None) -> dict[str, Any]:
+    """Render one verified, four-pass trace as an answer-only SFT row for ``family``.
+
+    ``oracles`` is the four-pass verdict map the row was admitted on and
+    ``input_sha256`` the digest of the source rollout line, so the SFT row keeps
+    the provenance of the win it distills.
+    """
     messages = trace["messages"]
     final = {"role": "assistant", "content": trace["response"]}
     if isinstance(trace.get("reasoning"), str) and family == "SelfForge-35B":
@@ -262,6 +375,8 @@ def export_row(trace: dict[str, Any], family: str, config: dict[str, str]) -> di
         "teacher": trace.get("teacher", {}).get("model"),
         "target": target,
         "trace_sha256": trace.get("trace_sha256"),
+        "input_sha256": input_sha256,
+        "oracles": dict(oracles) if oracles else {},
         "text": prompt + completion,
         "prompt": prompt,
         "completion": completion,
@@ -272,23 +387,55 @@ def export_row(trace: dict[str, Any], family: str, config: dict[str, str]) -> di
 # Batch export
 # ---------------------------------------------------------------------------
 
-def export_batch(traces: Sequence[dict[str, Any]], families: Sequence[str]) -> dict[str, Any]:
-    """Re-verify every row and render the accepted traces.
+def _receipt_digests(receipt: Mapping[str, Any]) -> tuple[str, str] | None:
+    """The ``(trace_sha256, input_sha256)`` a receipt is bound to, when both are
+    well-formed digests; otherwise ``None``. A rollout line digest is what ties
+    an SFT row back to one exact line of the source batch."""
+    values = (receipt.get("trace_sha256"), receipt.get("input_sha256"))
+    if not all(isinstance(value, str) and _SHA256_RE.fullmatch(value) for value in values):
+        return None
+    return values[0], values[1]
+
+
+def export_batch(traces: Sequence[dict[str, Any]], families: Sequence[str], *,
+                 oracle_receipts: Sequence[Mapping[str, Any]] | None = None,
+                 source_digests: Sequence[str] | None = None) -> dict[str, Any]:
+    """Re-verify every row, keep only the four-oracle wins, and render those.
 
     Returns a receipt dict with the rendered rows attached per family under
-    ``"rows"``. Raises :class:`DistillExportError` (refuse, exit 44) when a
-    verified trace has an unusable payload, ``trace_id`` values repeat, or no
-    requested family receives any row.
+    ``"rows"``. A verified trace reaches SFT only with a local-verifier receipt
+    that passes all four oracles for it; anything else is excluded and counted.
+
+    ``source_digests`` are the SHA-256 of each batch line, in order. When given,
+    each admitted receipt's ``input_sha256`` must equal the digest of the line
+    it is exported for, so a receipt for a different line cannot admit this one.
+
+    Raises :class:`DistillExportError` (refuse, exit 44) when no receipts are
+    given, an admitted trace has an unusable payload, ``trace_id`` values
+    repeat, no rollout passed all four oracles, or no requested family receives
+    any row. Those are producer bugs, not data to skip.
     """
+    if oracle_receipts is None:
+        raise DistillExportError(
+            "no oracle receipts: a rollout reaches SFT only with a pass from each of "
+            + ", ".join(ORACLES)
+            + " (scripts/verify_594b_rollouts.py)"
+        )
+    if source_digests is not None and len(source_digests) != len(traces):
+        raise DistillExportError("source digests do not line up with the batch rows")
+    index = oracle_index(oracle_receipts)
     config_by_family = _families()
     verified = 0
     rejected = 0
     rejection_codes: dict[str, int] = {}
+    excluded: dict[str, int] = {}
+    failing: dict[str, int] = {}
+    admitted = 0
     unrenderable: dict[str, dict[str, int]] = {family: {} for family in families}
     rows: dict[str, list[dict[str, Any]]] = {family: [] for family in families}
     seen_ids: set[str] = set()
 
-    for index, trace in enumerate(traces):
+    for index_, trace in enumerate(traces):
         report = verify_teacher_rollout(trace)
         if not report.accepted:
             rejected += 1
@@ -298,28 +445,59 @@ def export_batch(traces: Sequence[dict[str, Any]], families: Sequence[str]) -> d
         verified += 1
         trace_id = trace.get("trace_id")
         if isinstance(trace_id, str) and trace_id in seen_ids:
-            raise DistillExportError(f"line {index}: duplicate trace_id {trace_id!r}")
+            raise DistillExportError(f"line {index_}: duplicate trace_id {trace_id!r}")
         if isinstance(trace_id, str):
             seen_ids.add(trace_id)
+
+        trace_digest = trace.get("trace_sha256")
+        receipt = index.get(trace_digest) if isinstance(trace_digest, str) else None
+        digests = _receipt_digests(receipt) if receipt is not None else None
+        if digests is None:
+            # Nothing is bound to this rollout: no receipt names its trace, or
+            # the one that does carries no usable digests. Either way it cannot
+            # admit a win, and no oracle evidence exists to attribute.
+            excluded["no_oracle_receipt"] = excluded.get("no_oracle_receipt", 0) + 1
+            continue
+        oracles = four_pass_oracles(receipt)
+        if oracles is None:
+            excluded["oracle_fail"] = excluded.get("oracle_fail", 0) + 1
+            for name in failing_oracles(receipt):
+                failing[name] = failing.get(name, 0) + 1
+            continue
+        if source_digests is not None and digests[1] != source_digests[index_]:
+            raise DistillExportError(
+                f"line {index_ + 1}: oracle receipt input_sha256 {digests[1]} "
+                f"does not match the source rollout line {source_digests[index_]}"
+            )
+
         problem = _payload_problem(trace)
         if problem is not None:
-            raise DistillExportError(f"line {index}: verified trace {trace_id!r}: {problem}")
+            raise DistillExportError(f"line {index_}: verified trace {trace_id!r}: {problem}")
 
+        admitted += 1
         rendered_anywhere = False
         for family in families:
             try:
-                rows[family].append(export_row(trace, family, config_by_family[family]))
+                rows[family].append(export_row(
+                    trace, family, config_by_family[family],
+                    oracles=oracles, input_sha256=digests[1],
+                ))
                 rendered_anywhere = True
             except DistillExportError as exc:
                 code = "gemma4_unsupported_role" if "cannot render role" in str(exc) else "render"
                 unrenderable[family][code] = unrenderable[family].get(code, 0) + 1
         if not rendered_anywhere:
-            raise DistillExportError(f"line {index}: trace {trace_id!r} rendered for no family")
+            raise DistillExportError(f"line {index_}: trace {trace_id!r} rendered for no family")
 
     if verified == 0:
         raise DistillExportError(
             f"no verified rollout traces: {rejected} rejected "
             f"({', '.join(sorted(rejection_codes)) or 'no findings recorded'})"
+        )
+    if admitted == 0:
+        raise DistillExportError(
+            f"no rollout passed all four oracles: {verified} verified, "
+            f"{', '.join(f'{count} {code}' for code, count in sorted(excluded.items()))}"
         )
     empty = [family for family in families if not rows[family]]
     if empty:
@@ -334,6 +512,14 @@ def export_batch(traces: Sequence[dict[str, Any]], families: Sequence[str]) -> d
             "rejected_verifier": rejected,
             "rejection_codes": dict(sorted(rejection_codes.items())),
         },
+        "oracle": {
+            "schema": RECEIPT_SCHEMA,
+            "oracles": list(ORACLES),
+            "receipts": sum(1 for receipt in oracle_receipts if _receipt_digests(receipt)),
+            "admitted": admitted,
+            "excluded": dict(sorted(excluded.items())),
+            "failing": dict(sorted(failing.items())),
+        },
         "answer_only": True,
         "unrenderable": {family: counts for family, counts in unrenderable.items() if counts},
         "families": {family: {"rows": rows[family]} for family in families},
@@ -344,24 +530,78 @@ def _family_slug(family: str) -> str:
     return family.rsplit("-", 1)[-1].lower()
 
 
+def source_digests(batch: Path) -> list[str]:
+    """SHA-256 of every non-blank source rollout line, in source order."""
+    return [
+        hashlib.sha256(line.rstrip(b"\r\n")).hexdigest()
+        for line in batch.read_bytes().splitlines()
+        if line.strip()
+    ]
+
+
 def write_outputs(receipt: dict[str, Any], families: Sequence[str], out_dir: Path) -> dict[str, Any]:
-    """Write one SFT JSONL per family plus digests into the receipt."""
+    """Write one SFT JSONL per family, ``receipt.json`` and ``SHA256SUMS``.
+
+    Paths recorded in the receipt are file names, never absolute paths, so the
+    same source batch always produces the same artifact bytes and ``--verify``
+    can compare a rebuild with what was published. ``SHA256SUMS`` is sorted and
+    ``sha256sum -c``-readable, so integrity can be checked without the sources.
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
     for family in families:
-        lines = [
-            json.dumps(row, ensure_ascii=False, sort_keys=True)
-            for row in receipt["families"][family]["rows"]
-        ]
-        payload = "".join(line + "\n" for line in lines)
+        rows = receipt["families"][family]["rows"]
+        payload = "".join(
+            json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in rows
+        )
         name = f"distill-sft-{_family_slug(family)}.jsonl"
-        path = out_dir / name
-        path.write_text(payload, encoding="utf-8")
+        (out_dir / name).write_text(payload, encoding="utf-8")
         receipt["families"][family].update({
-            "out": str(path),
+            "file": name,
             "sha256": hashlib.sha256(payload.encode("utf-8")).hexdigest(),
-            "rows": len(lines),
+            "rows": len(rows),
+            # Repeated samples of one prompt can agree; report it rather than
+            # let the row count imply more distinct distillation data than exists.
+            "distinct_texts": len({row["text"] for row in rows}),
         })
+    (out_dir / "receipt.json").write_text(
+        json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    write_sums(out_dir, artifact_files(families))
     return receipt
+
+
+def write_sums(out_dir: Path, names: Sequence[str]) -> None:
+    """Write ``SHA256SUMS`` over ``names`` in ``out_dir``, sorted by name."""
+    entries = []
+    for name in sorted(names):
+        digest = hashlib.sha256((out_dir / name).read_bytes()).hexdigest()
+        entries.append(f"{digest}  {name}\n")
+    (out_dir / "SHA256SUMS").write_text("".join(entries), encoding="utf-8")
+
+
+def artifact_files(families: Sequence[str]) -> list[str]:
+    """Every file a complete artifact holds, ready for ``sha256sum -c``."""
+    return sorted([f"distill-sft-{_family_slug(family)}.jsonl" for family in families]
+                  + ["receipt.json"])
+
+
+def compare_artifact(expected: Path, actual: Path, families: Sequence[str]) -> None:
+    """Refuse unless ``actual`` holds exactly the rebuilt artifact, byte for byte.
+
+    Only the artifact's own files are compared, so an artifact directory may
+    also hold the source batch and receipts. The bytes come from a rebuild over
+    the source batch, so a row edited in place with recomputed digests still
+    fails here.
+    """
+    names = artifact_files(families)
+    missing = [name for name in names if not (actual / name).is_file()]
+    if missing:
+        raise DistillExportError(f"artifact is missing {', '.join(missing)}")
+    changed = [
+        name for name in names
+        if (expected / name).read_bytes() != (actual / name).read_bytes()
+    ]
+    if changed:
+        raise DistillExportError(f"artifact does not match its source rollouts: {', '.join(changed)}")
 
 
 # ---------------------------------------------------------------------------
@@ -372,10 +612,34 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("batch", type=Path, help="teacher-rollout batch (JSON or JSONL)")
     parser.add_argument("--model", required=True, choices=("SelfForge-12B", "SelfForge-35B", "both"))
-    parser.add_argument("--out-dir", type=Path, default=Path("."), help="output directory")
-    parser.add_argument("--receipt", type=Path, help="write the strict JSON receipt here")
+    parser.add_argument("--oracle-receipts", type=Path,
+                        help="scripts/verify_594b_rollouts.py output; only four-pass rollouts are exported")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--out-dir", type=Path, default=Path("."),
+                      help="output directory (default: .)")
+    mode.add_argument("--verify", type=Path, metavar="DIR",
+                      help="rebuild from the batch and receipts, then compare every byte with DIR")
+    parser.add_argument("--receipt", type=Path, help="also write the strict JSON receipt here")
     parser.add_argument("--json", action="store_true", help="print the receipt to stdout")
     return parser
+
+
+def _refusal(message: str, args: argparse.Namespace) -> int:
+    print(f"distill_export: {message}", file=sys.stderr)
+    refusal = {
+        "schema": SCHEMA,
+        "ok": False,
+        "error": message,
+        "refuse": REFUSE,
+    }
+    # A refusal is recorded only where the caller asked for it: writing into a
+    # default ``--out-dir`` would litter the working tree on every bad batch.
+    if args.receipt is not None:
+        args.receipt.parent.mkdir(parents=True, exist_ok=True)
+        args.receipt.write_text(json.dumps(refusal, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    if args.json:
+        print(json.dumps(refusal, sort_keys=True))
+    return REFUSE
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -383,25 +647,31 @@ def main(argv: Sequence[str] | None = None) -> int:
     families = ["SelfForge-12B", "SelfForge-35B"] if args.model == "both" else [args.model]
     try:
         traces = load_batch(args.batch)
-        receipt = export_batch(traces, families)
-        receipt = write_outputs(receipt, families, args.out_dir)
+        receipts = None if args.oracle_receipts is None else load_receipts(args.oracle_receipts)
+        receipt = export_batch(
+            traces, families,
+            oracle_receipts=receipts,
+            source_digests=source_digests(args.batch),
+        )
+        # Stage the artifact beside its destination, then publish it whole.
+        parent = (args.verify or args.out_dir).parent
+        parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=parent) as tmp:
+            stage = Path(tmp) / "artifact"
+            receipt = write_outputs(receipt, families, stage)
+            if args.verify is not None:
+                compare_artifact(stage, args.verify, families)
+            else:
+                # Publish file by file with an atomic replace, so a re-run over
+                # an existing artifact directory swaps each file whole.
+                args.out_dir.mkdir(parents=True, exist_ok=True)
+                for name in [*artifact_files(families), "SHA256SUMS"]:
+                    os.replace(stage / name, args.out_dir / name)
     except (OSError, ValueError) as exc:
-        print(f"distill_export: {exc}", file=sys.stderr)
-        refusal = {
-            "schema": SCHEMA,
-            "ok": False,
-            "error": str(exc),
-            "refuse": REFUSE,
-        }
-        if args.receipt is not None:
-            args.receipt.parent.mkdir(parents=True, exist_ok=True)
-            args.receipt.write_text(json.dumps(refusal, indent=2, sort_keys=True) + "\n")
-        if args.json:
-            print(json.dumps(refusal, sort_keys=True))
-        return REFUSE
+        return _refusal(str(exc), args)
     if args.receipt is not None:
         args.receipt.parent.mkdir(parents=True, exist_ok=True)
-        args.receipt.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+        args.receipt.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     if args.json:
         print(json.dumps(receipt, sort_keys=True))
     return 0

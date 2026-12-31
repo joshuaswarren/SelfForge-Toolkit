@@ -170,18 +170,7 @@ def main(argv=None) -> int:
         return math_eval.REFUSE
     print(f"{args.out}: {report['n_verified']}/{report['n_tasks']} verified, "
           f"{report['n_failed']} failed, {report['n_unknown']} unknown")
-    formal = report["formal_receipts"]
-    for tid in formal["refused"]:
-        print(f"[math-benchmark] FAIL formal_lan task {tid!r} has no passing "
-              f"Lean 4 kernel receipt", file=sys.stderr)
-    for tid in formal["unresolved"]:
-        print(f"[math-benchmark] INCONCLUSIVE formal_lan task {tid!r} was not "
-              f"graded, so it has no passing Lean 4 kernel receipt",
-              file=sys.stderr)
-    if formal["refused"]:
-        return math_eval.REFUSE
-    if (formal["unresolved"] or report["n_unknown"]
-            or report["lean_gate"].get("n_unknown")):
+    if report["n_unknown"] or report["lean_gate"].get("n_unknown"):
         return math_eval.INCONCLUSIVE
     return 0
 

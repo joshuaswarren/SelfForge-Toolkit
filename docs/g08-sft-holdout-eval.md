@@ -90,6 +90,27 @@ train tasks carry both a measured keep and a measured parity-fail - 77 pairs,
 each pair differing by a whole kernel rather than by the micro-edits the
 pools discriminate on.
 
+## Determinism across platforms (why the checksum gate is honest)
+
+The receipt pins every student as a sha256 over its saved weights and CI
+reproduces the bytes exactly. That only works because the training path is
+free of platform-varying float behaviour:
+
+- float reductions use `math.fsum` (exactly rounded) rather than `sum()` -
+  python 3.12 silently switched `sum()` to Neumaier compensated summation,
+  which changed every float accumulation by ULPs and broke cross-version
+  reproducibility of the first receipt;
+- every intermediate in the SGD loop - the standardized inputs, the logit,
+  the sigmoid output, the weight updates - is quantized to a fixed number of
+  decimal digits, so the only libm-dependent operation left (`math.exp`)
+  cannot amplify a one-ULP drift across 300 epochs;
+- `random.Random(7)` shuffling, canonical-token hashing, and integer-count
+  features are exact by construction.
+
+The students trained on python 3.11 and on python 3.12 (the CI runner, and a
+python-build-standalone 3.12.7 testbed) come out bit-identical; the stdlib
+`verify --no-regrade` step in CI depends on it.
+
 ## What the measurement showed, and the honest limit
 
 The verdict supervision is real but does not separate the arms on the

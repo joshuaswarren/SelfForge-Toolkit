@@ -55,10 +55,12 @@
     "l2": 0.0001,
     "lr": 0.5,
     "quantize_digits": 12,
-    "shuffle_seed": 7
+    "shuffle_seed": 7,
+    "sigmoid_digits": 6,
+    "step_digits": 9
    },
    "kind": "logistic-delta-parity-gate/1",
-   "sha256": "72c54c0e7d35522cb8285ed8e368f8609ed7f397d1702e905eca627adace5b20"
+   "sha256": "9238f6bcd5b622678e57585a8ac13d4dae849a790d8ef140332660d3ddd1c97d"
   },
   "static_pair": {
    "hyperparameters": {
@@ -74,10 +76,12 @@
     "l2": 0.0001,
     "lr": 0.5,
     "quantize_digits": 12,
-    "shuffle_seed": 7
+    "shuffle_seed": 7,
+    "sigmoid_digits": 6,
+    "step_digits": 9
    },
    "kind": "logistic-delta-parity-gate/1",
-   "sha256": "4577e195559e0ad6a789eeb3ab0ffb936114705d761587d8af4d372520a79020"
+   "sha256": "253bafe7726b29ac4b548c95bbfa5cae05bfe17f849dba12c4cb50145e779ee5"
   }
  },
  "per_task": [
@@ -86,7 +90,7 @@
    "picks": {
     "shuffled": {
      "picked": "semantic:scale_drop",
-     "score": 2.203390842
+     "score": 2.203390442
     },
     "static_pair": {
      "picked": "semantic:order_reverse",
@@ -94,7 +98,7 @@
     },
     "trajectory": {
      "picked": "semantic:scale_drop",
-     "score": 4.471827374
+     "score": 4.47182675
     }
    },
    "pool": 7,
@@ -102,7 +106,7 @@
    "shuffled": {
     "picked": "semantic:scale_drop",
     "reason": "uniform: max_abs_err=2.535e+01 > tol=1e-05",
-    "score": 2.203390842,
+    "score": 2.203390442,
     "verdict": "fail"
    },
    "static_pair": {
@@ -115,7 +119,7 @@
    "trajectory": {
     "picked": "semantic:scale_drop",
     "reason": "uniform: max_abs_err=2.535e+01 > tol=1e-05",
-    "score": 4.471827374,
+    "score": 4.47182675,
     "verdict": "fail"
    }
   },
@@ -124,7 +128,7 @@
    "picks": {
     "shuffled": {
      "picked": "semantic:scale_drop",
-     "score": 2.203390842
+     "score": 2.203390442
     },
     "static_pair": {
      "picked": "semantic:order_reverse",
@@ -132,7 +136,7 @@
     },
     "trajectory": {
      "picked": "semantic:scale_drop",
-     "score": 4.471827374
+     "score": 4.47182675
     }
    },
    "pool": 7,
@@ -140,7 +144,7 @@
    "shuffled": {
     "picked": "semantic:scale_drop",
     "reason": "uniform: max_abs_err=2.910e+01 > tol=1e-05",
-    "score": 2.203390842,
+    "score": 2.203390442,
     "verdict": "fail"
    },
    "static_pair": {
@@ -153,7 +157,7 @@
    "trajectory": {
     "picked": "semantic:scale_drop",
     "reason": "uniform: max_abs_err=2.910e+01 > tol=1e-05",
-    "score": 4.471827374,
+    "score": 4.47182675,
     "verdict": "fail"
    }
   },
@@ -162,7 +166,7 @@
    "picks": {
     "shuffled": {
      "picked": "semantic:scale_drop",
-     "score": 2.203390842
+     "score": 2.203390442
     },
     "static_pair": {
      "picked": "semantic:order_reverse",
@@ -170,7 +174,7 @@
     },
     "trajectory": {
      "picked": "semantic:scale_drop",
-     "score": 4.471827374
+     "score": 4.47182675
     }
    },
    "pool": 7,
@@ -178,7 +182,7 @@
    "shuffled": {
     "picked": "semantic:scale_drop",
     "reason": "uniform: max_abs_err=1.988e+01 > tol=1e-05",
-    "score": 2.203390842,
+    "score": 2.203390442,
     "verdict": "fail"
    },
    "static_pair": {
@@ -191,7 +195,7 @@
    "trajectory": {
     "picked": "semantic:scale_drop",
     "reason": "uniform: max_abs_err=1.988e+01 > tol=1e-05",
-    "score": 4.471827374,
+    "score": 4.47182675,
     "verdict": "fail"
    }
   },
@@ -200,7 +204,7 @@
    "picks": {
     "shuffled": {
      "picked": "semantic:scale_drop",
-     "score": 2.203390842
+     "score": 2.203390442
     },
     "static_pair": {
      "picked": "semantic:order_reverse",
@@ -208,7 +212,7 @@
     },
     "trajectory": {
      "picked": "semantic:scale_drop",
-     "score": 4.471827374
+     "score": 4.47182675
     }
    },
    "pool": 7,
@@ -216,7 +220,7 @@
    "shuffled": {
     "picked": "semantic:scale_drop",
     "reason": "uniform: max_abs_err=4.560e+01 > tol=1e-05",
-    "score": 2.203390842,
+    "score": 2.203390442,
     "verdict": "fail"
    },
    "static_pair": {
@@ -229,7 +233,7 @@
    "trajectory": {
     "picked": "semantic:scale_drop",
     "reason": "uniform: max_abs_err=4.560e+01 > tol=1e-05",
-    "score": 4.471827374,
+    "score": 4.47182675,
     "verdict": "fail"
    }
   },
@@ -238,7 +242,7 @@
    "picks": {
     "shuffled": {
      "picked": "semantic:scale_drop",
-     "score": 2.203390842
+     "score": 2.203390442
     },
     "static_pair": {
      "picked": "semantic:order_reverse",
@@ -246,7 +250,7 @@
     },
     "trajectory": {
      "picked": "semantic:scale_drop",
-     "score": 4.471827374
+     "score": 4.47182675
     }
    },
    "pool": 7,
@@ -254,7 +258,7 @@
    "shuffled": {
     "picked": "semantic:scale_drop",
     "reason": "uniform: max_abs_err=3.337e+01 > tol=1e-05",
-    "score": 2.203390842,
+    "score": 2.203390442,
     "verdict": "fail"
    },
    "static_pair": {
@@ -267,7 +271,7 @@
    "trajectory": {
     "picked": "semantic:scale_drop",
     "reason": "uniform: max_abs_err=3.337e+01 > tol=1e-05",
-    "score": 4.471827374,
+    "score": 4.47182675,
     "verdict": "fail"
    }
   },
@@ -276,7 +280,7 @@
    "picks": {
     "shuffled": {
      "picked": "semantic:scale_drop",
-     "score": 2.203390842
+     "score": 2.203390442
     },
     "static_pair": {
      "picked": "semantic:order_reverse",
@@ -284,7 +288,7 @@
     },
     "trajectory": {
      "picked": "semantic:scale_drop",
-     "score": 4.471827374
+     "score": 4.47182675
     }
    },
    "pool": 7,
@@ -292,7 +296,7 @@
    "shuffled": {
     "picked": "semantic:scale_drop",
     "reason": "uniform: max_abs_err=1.850e+01 > tol=1e-05",
-    "score": 2.203390842,
+    "score": 2.203390442,
     "verdict": "fail"
    },
    "static_pair": {
@@ -305,7 +309,7 @@
    "trajectory": {
     "picked": "semantic:scale_drop",
     "reason": "uniform: max_abs_err=1.850e+01 > tol=1e-05",
-    "score": 4.471827374,
+    "score": 4.47182675,
     "verdict": "fail"
    }
   },
@@ -314,7 +318,7 @@
    "picks": {
     "shuffled": {
      "picked": "semantic:bound_shift_up",
-     "score": 2.011296182
+     "score": 2.011295826
     },
     "static_pair": {
      "picked": "semantic:exp_neg_flip",
@@ -322,7 +326,7 @@
     },
     "trajectory": {
      "picked": "cosmetic:noop_after_def",
-     "score": 3.98114169
+     "score": 3.98114116
     }
    },
    "pool": 6,
@@ -330,7 +334,7 @@
    "shuffled": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 4096 is out of bounds for dimension 1 with size 4096",
-    "score": 2.011296182,
+    "score": 2.011295826,
     "verdict": "fail"
    },
    "static_pair": {
@@ -343,7 +347,7 @@
    "trajectory": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 3.98114169,
+    "score": 3.98114116,
     "verdict": "pass"
    }
   },
@@ -352,7 +356,7 @@
    "picks": {
     "shuffled": {
      "picked": "semantic:bound_shift_up",
-     "score": 2.011296182
+     "score": 2.011295826
     },
     "static_pair": {
      "picked": "semantic:exp_neg_flip",
@@ -360,7 +364,7 @@
     },
     "trajectory": {
      "picked": "cosmetic:noop_after_def",
-     "score": 3.98114169
+     "score": 3.98114116
     }
    },
    "pool": 6,
@@ -368,7 +372,7 @@
    "shuffled": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 4096 is out of bounds for dimension 1 with size 4096",
-    "score": 2.011296182,
+    "score": 2.011295826,
     "verdict": "fail"
    },
    "static_pair": {
@@ -381,7 +385,7 @@
    "trajectory": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 3.98114169,
+    "score": 3.98114116,
     "verdict": "pass"
    }
   },
@@ -390,7 +394,7 @@
    "picks": {
     "shuffled": {
      "picked": "semantic:bound_shift_up",
-     "score": 2.011296182
+     "score": 2.011295826
     },
     "static_pair": {
      "picked": "semantic:exp_neg_flip",
@@ -398,7 +402,7 @@
     },
     "trajectory": {
      "picked": "cosmetic:noop_after_def",
-     "score": 3.98114169
+     "score": 3.98114116
     }
    },
    "pool": 6,
@@ -406,7 +410,7 @@
    "shuffled": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 2048 is out of bounds for dimension 1 with size 2048",
-    "score": 2.011296182,
+    "score": 2.011295826,
     "verdict": "fail"
    },
    "static_pair": {
@@ -419,7 +423,7 @@
    "trajectory": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 3.98114169,
+    "score": 3.98114116,
     "verdict": "pass"
    }
   },
@@ -428,7 +432,7 @@
    "picks": {
     "shuffled": {
      "picked": "semantic:bound_shift_up",
-     "score": 2.011296182
+     "score": 2.011295826
     },
     "static_pair": {
      "picked": "semantic:exp_neg_flip",
@@ -436,7 +440,7 @@
     },
     "trajectory": {
      "picked": "cosmetic:noop_after_def",
-     "score": 3.98114169
+     "score": 3.98114116
     }
    },
    "pool": 6,
@@ -444,7 +448,7 @@
    "shuffled": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 6144 is out of bounds for dimension 1 with size 6144",
-    "score": 2.011296182,
+    "score": 2.011295826,
     "verdict": "fail"
    },
    "static_pair": {
@@ -457,7 +461,7 @@
    "trajectory": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 3.98114169,
+    "score": 3.98114116,
     "verdict": "pass"
    }
   },
@@ -466,7 +470,7 @@
    "picks": {
     "shuffled": {
      "picked": "semantic:bound_shift_up",
-     "score": 2.011296182
+     "score": 2.011295826
     },
     "static_pair": {
      "picked": "semantic:exp_neg_flip",
@@ -474,7 +478,7 @@
     },
     "trajectory": {
      "picked": "cosmetic:noop_after_def",
-     "score": 3.98114169
+     "score": 3.98114116
     }
    },
    "pool": 6,
@@ -482,7 +486,7 @@
    "shuffled": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 8192 is out of bounds for dimension 1 with size 8192",
-    "score": 2.011296182,
+    "score": 2.011295826,
     "verdict": "fail"
    },
    "static_pair": {
@@ -495,7 +499,7 @@
    "trajectory": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 3.98114169,
+    "score": 3.98114116,
     "verdict": "pass"
    }
   },
@@ -504,7 +508,7 @@
    "picks": {
     "shuffled": {
      "picked": "semantic:bound_shift_up",
-     "score": 2.011296182
+     "score": 2.011295826
     },
     "static_pair": {
      "picked": "semantic:exp_neg_flip",
@@ -512,7 +516,7 @@
     },
     "trajectory": {
      "picked": "cosmetic:noop_after_def",
-     "score": 3.98114169
+     "score": 3.98114116
     }
    },
    "pool": 6,
@@ -520,7 +524,7 @@
    "shuffled": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 3074 is out of bounds for dimension 1 with size 3074",
-    "score": 2.011296182,
+    "score": 2.011295826,
     "verdict": "fail"
    },
    "static_pair": {
@@ -533,7 +537,7 @@
    "trajectory": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 3.98114169,
+    "score": 3.98114116,
     "verdict": "pass"
    }
   },
@@ -542,7 +546,7 @@
    "picks": {
     "shuffled": {
      "picked": "semantic:bound_shift_up",
-     "score": 2.146739051
+     "score": 2.146738675
     },
     "static_pair": {
      "picked": "semantic:order_reverse",
@@ -550,7 +554,7 @@
     },
     "trajectory": {
      "picked": "semantic:bound_shift_up",
-     "score": 3.985467306
+     "score": 3.985466722
     }
    },
    "pool": 6,
@@ -558,7 +562,7 @@
    "shuffled": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 2 is out of bounds for dimension 0 with size 2",
-    "score": 2.146739051,
+    "score": 2.146738675,
     "verdict": "fail"
    },
    "static_pair": {
@@ -571,7 +575,7 @@
    "trajectory": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 2 is out of bounds for dimension 0 with size 2",
-    "score": 3.985467306,
+    "score": 3.985466722,
     "verdict": "fail"
    }
   },
@@ -580,7 +584,7 @@
    "picks": {
     "shuffled": {
      "picked": "semantic:bound_shift_up",
-     "score": 2.146739051
+     "score": 2.146738675
     },
     "static_pair": {
      "picked": "semantic:order_reverse",
@@ -588,7 +592,7 @@
     },
     "trajectory": {
      "picked": "semantic:bound_shift_up",
-     "score": 3.985467306
+     "score": 3.985466722
     }
    },
    "pool": 6,
@@ -596,7 +600,7 @@
    "shuffled": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 4 is out of bounds for dimension 0 with size 4",
-    "score": 2.146739051,
+    "score": 2.146738675,
     "verdict": "fail"
    },
    "static_pair": {
@@ -609,7 +613,7 @@
    "trajectory": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 4 is out of bounds for dimension 0 with size 4",
-    "score": 3.985467306,
+    "score": 3.985466722,
     "verdict": "fail"
    }
   },
@@ -618,7 +622,7 @@
    "picks": {
     "shuffled": {
      "picked": "semantic:bound_shift_up",
-     "score": 2.146739051
+     "score": 2.146738675
     },
     "static_pair": {
      "picked": "semantic:order_reverse",
@@ -626,7 +630,7 @@
     },
     "trajectory": {
      "picked": "semantic:bound_shift_up",
-     "score": 3.985467306
+     "score": 3.985466722
     }
    },
    "pool": 6,
@@ -634,7 +638,7 @@
    "shuffled": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 8 is out of bounds for dimension 0 with size 8",
-    "score": 2.146739051,
+    "score": 2.146738675,
     "verdict": "fail"
    },
    "static_pair": {
@@ -647,7 +651,7 @@
    "trajectory": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 8 is out of bounds for dimension 0 with size 8",
-    "score": 3.985467306,
+    "score": 3.985466722,
     "verdict": "fail"
    }
   },
@@ -656,7 +660,7 @@
    "picks": {
     "shuffled": {
      "picked": "semantic:bound_shift_up",
-     "score": 2.146739051
+     "score": 2.146738675
     },
     "static_pair": {
      "picked": "semantic:order_reverse",
@@ -664,7 +668,7 @@
     },
     "trajectory": {
      "picked": "semantic:bound_shift_up",
-     "score": 3.985467306
+     "score": 3.985466722
     }
    },
    "pool": 6,
@@ -672,7 +676,7 @@
    "shuffled": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 16 is out of bounds for dimension 0 with size 16",
-    "score": 2.146739051,
+    "score": 2.146738675,
     "verdict": "fail"
    },
    "static_pair": {
@@ -685,7 +689,7 @@
    "trajectory": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 16 is out of bounds for dimension 0 with size 16",
-    "score": 3.985467306,
+    "score": 3.985466722,
     "verdict": "fail"
    }
   },
@@ -694,7 +698,7 @@
    "picks": {
     "shuffled": {
      "picked": "semantic:bound_shift_up",
-     "score": 2.146739051
+     "score": 2.146738675
     },
     "static_pair": {
      "picked": "semantic:order_reverse",
@@ -702,7 +706,7 @@
     },
     "trajectory": {
      "picked": "semantic:bound_shift_up",
-     "score": 3.985467306
+     "score": 3.985466722
     }
    },
    "pool": 6,
@@ -710,7 +714,7 @@
    "shuffled": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 8 is out of bounds for dimension 0 with size 8",
-    "score": 2.146739051,
+    "score": 2.146738675,
     "verdict": "fail"
    },
    "static_pair": {
@@ -723,7 +727,7 @@
    "trajectory": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 8 is out of bounds for dimension 0 with size 8",
-    "score": 3.985467306,
+    "score": 3.985466722,
     "verdict": "fail"
    }
   },
@@ -732,7 +736,7 @@
    "picks": {
     "shuffled": {
      "picked": "semantic:bound_shift_up",
-     "score": 2.146739051
+     "score": 2.146738675
     },
     "static_pair": {
      "picked": "semantic:order_reverse",
@@ -740,7 +744,7 @@
     },
     "trajectory": {
      "picked": "semantic:bound_shift_up",
-     "score": 3.985467306
+     "score": 3.985466722
     }
    },
    "pool": 6,
@@ -748,7 +752,7 @@
    "shuffled": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 5 is out of bounds for dimension 0 with size 5",
-    "score": 2.146739051,
+    "score": 2.146738675,
     "verdict": "fail"
    },
    "static_pair": {
@@ -761,7 +765,7 @@
    "trajectory": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 5 is out of bounds for dimension 0 with size 5",
-    "score": 3.985467306,
+    "score": 3.985466722,
     "verdict": "fail"
    }
   },
@@ -770,7 +774,7 @@
    "picks": {
     "shuffled": {
      "picked": "cosmetic:noop_after_def",
-     "score": 1.871049475
+     "score": 1.871049157
     },
     "static_pair": {
      "picked": "cosmetic:noop_after_def",
@@ -778,7 +782,7 @@
     },
     "trajectory": {
      "picked": "cosmetic:noop_after_def",
-     "score": 3.653896435
+     "score": 3.653895958
     }
    },
    "pool": 5,
@@ -786,7 +790,7 @@
    "shuffled": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 1.871049475,
+    "score": 1.871049157,
     "verdict": "pass"
    },
    "static_pair": {
@@ -799,7 +803,7 @@
    "trajectory": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 3.653896435,
+    "score": 3.653895958,
     "verdict": "pass"
    }
   },
@@ -808,7 +812,7 @@
    "picks": {
     "shuffled": {
      "picked": "cosmetic:noop_after_def",
-     "score": 1.871049475
+     "score": 1.871049157
     },
     "static_pair": {
      "picked": "cosmetic:noop_after_def",
@@ -816,7 +820,7 @@
     },
     "trajectory": {
      "picked": "cosmetic:noop_after_def",
-     "score": 3.653896435
+     "score": 3.653895958
     }
    },
    "pool": 5,
@@ -824,7 +828,7 @@
    "shuffled": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 1.871049475,
+    "score": 1.871049157,
     "verdict": "pass"
    },
    "static_pair": {
@@ -837,7 +841,7 @@
    "trajectory": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 3.653896435,
+    "score": 3.653895958,
     "verdict": "pass"
    }
   },
@@ -846,7 +850,7 @@
    "picks": {
     "shuffled": {
      "picked": "cosmetic:noop_after_def",
-     "score": 1.871049475
+     "score": 1.871049157
     },
     "static_pair": {
      "picked": "cosmetic:noop_after_def",
@@ -854,7 +858,7 @@
     },
     "trajectory": {
      "picked": "cosmetic:noop_after_def",
-     "score": 3.653896435
+     "score": 3.653895958
     }
    },
    "pool": 5,
@@ -862,7 +866,7 @@
    "shuffled": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 1.871049475,
+    "score": 1.871049157,
     "verdict": "pass"
    },
    "static_pair": {
@@ -875,7 +879,7 @@
    "trajectory": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 3.653896435,
+    "score": 3.653895958,
     "verdict": "pass"
    }
   },
@@ -884,7 +888,7 @@
    "picks": {
     "shuffled": {
      "picked": "cosmetic:noop_after_def",
-     "score": 1.871049475
+     "score": 1.871049157
     },
     "static_pair": {
      "picked": "cosmetic:noop_after_def",
@@ -892,7 +896,7 @@
     },
     "trajectory": {
      "picked": "cosmetic:noop_after_def",
-     "score": 3.653896435
+     "score": 3.653895958
     }
    },
    "pool": 5,
@@ -900,7 +904,7 @@
    "shuffled": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 1.871049475,
+    "score": 1.871049157,
     "verdict": "pass"
    },
    "static_pair": {
@@ -913,7 +917,7 @@
    "trajectory": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 3.653896435,
+    "score": 3.653895958,
     "verdict": "pass"
    }
   },
@@ -922,7 +926,7 @@
    "picks": {
     "shuffled": {
      "picked": "cosmetic:noop_after_def",
-     "score": 1.871049475
+     "score": 1.871049157
     },
     "static_pair": {
      "picked": "cosmetic:noop_after_def",
@@ -930,7 +934,7 @@
     },
     "trajectory": {
      "picked": "cosmetic:noop_after_def",
-     "score": 3.653896435
+     "score": 3.653895958
     }
    },
    "pool": 5,
@@ -938,7 +942,7 @@
    "shuffled": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 1.871049475,
+    "score": 1.871049157,
     "verdict": "pass"
    },
    "static_pair": {
@@ -951,7 +955,7 @@
    "trajectory": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 3.653896435,
+    "score": 3.653895958,
     "verdict": "pass"
    }
   },
@@ -960,7 +964,7 @@
    "picks": {
     "shuffled": {
      "picked": "cosmetic:noop_after_def",
-     "score": 1.871049475
+     "score": 1.871049157
     },
     "static_pair": {
      "picked": "cosmetic:noop_after_def",
@@ -968,7 +972,7 @@
     },
     "trajectory": {
      "picked": "cosmetic:noop_after_def",
-     "score": 3.653896435
+     "score": 3.653895958
     }
    },
    "pool": 5,
@@ -976,7 +980,7 @@
    "shuffled": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 1.871049475,
+    "score": 1.871049157,
     "verdict": "pass"
    },
    "static_pair": {
@@ -989,7 +993,7 @@
    "trajectory": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 3.653896435,
+    "score": 3.653895958,
     "verdict": "pass"
    }
   },
@@ -998,7 +1002,7 @@
    "picks": {
     "shuffled": {
      "picked": "semantic:bound_shift_up",
-     "score": 2.146739051
+     "score": 2.146738675
     },
     "static_pair": {
      "picked": "semantic:clamp_drop",
@@ -1006,7 +1010,7 @@
     },
     "trajectory": {
      "picked": "semantic:bound_shift_up",
-     "score": 3.985467306
+     "score": 3.985466722
     }
    },
    "pool": 5,
@@ -1014,7 +1018,7 @@
    "shuffled": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 16 is out of bounds for dimension 1 with size 16",
-    "score": 2.146739051,
+    "score": 2.146738675,
     "verdict": "fail"
    },
    "static_pair": {
@@ -1027,7 +1031,7 @@
    "trajectory": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 16 is out of bounds for dimension 1 with size 16",
-    "score": 3.985467306,
+    "score": 3.985466722,
     "verdict": "fail"
    }
   },
@@ -1036,7 +1040,7 @@
    "picks": {
     "shuffled": {
      "picked": "semantic:bound_shift_up",
-     "score": 2.146739051
+     "score": 2.146738675
     },
     "static_pair": {
      "picked": "semantic:clamp_drop",
@@ -1044,7 +1048,7 @@
     },
     "trajectory": {
      "picked": "semantic:bound_shift_up",
-     "score": 3.985467306
+     "score": 3.985466722
     }
    },
    "pool": 5,
@@ -1052,7 +1056,7 @@
    "shuffled": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 32 is out of bounds for dimension 1 with size 32",
-    "score": 2.146739051,
+    "score": 2.146738675,
     "verdict": "fail"
    },
    "static_pair": {
@@ -1065,7 +1069,7 @@
    "trajectory": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 32 is out of bounds for dimension 1 with size 32",
-    "score": 3.985467306,
+    "score": 3.985466722,
     "verdict": "fail"
    }
   },
@@ -1074,7 +1078,7 @@
    "picks": {
     "shuffled": {
      "picked": "semantic:bound_shift_up",
-     "score": 2.146739051
+     "score": 2.146738675
     },
     "static_pair": {
      "picked": "semantic:clamp_drop",
@@ -1082,7 +1086,7 @@
     },
     "trajectory": {
      "picked": "semantic:bound_shift_up",
-     "score": 3.985467306
+     "score": 3.985466722
     }
    },
    "pool": 5,
@@ -1090,7 +1094,7 @@
    "shuffled": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 64 is out of bounds for dimension 1 with size 64",
-    "score": 2.146739051,
+    "score": 2.146738675,
     "verdict": "fail"
    },
    "static_pair": {
@@ -1103,7 +1107,7 @@
    "trajectory": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 64 is out of bounds for dimension 1 with size 64",
-    "score": 3.985467306,
+    "score": 3.985466722,
     "verdict": "fail"
    }
   },
@@ -1112,7 +1116,7 @@
    "picks": {
     "shuffled": {
      "picked": "semantic:bound_shift_up",
-     "score": 2.146739051
+     "score": 2.146738675
     },
     "static_pair": {
      "picked": "semantic:clamp_drop",
@@ -1120,7 +1124,7 @@
     },
     "trajectory": {
      "picked": "semantic:bound_shift_up",
-     "score": 3.985467306
+     "score": 3.985466722
     }
    },
    "pool": 5,
@@ -1128,7 +1132,7 @@
    "shuffled": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 128 is out of bounds for dimension 1 with size 128",
-    "score": 2.146739051,
+    "score": 2.146738675,
     "verdict": "fail"
    },
    "static_pair": {
@@ -1141,7 +1145,7 @@
    "trajectory": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 128 is out of bounds for dimension 1 with size 128",
-    "score": 3.985467306,
+    "score": 3.985466722,
     "verdict": "fail"
    }
   },
@@ -1150,7 +1154,7 @@
    "picks": {
     "shuffled": {
      "picked": "semantic:bound_shift_up",
-     "score": 2.146739051
+     "score": 2.146738675
     },
     "static_pair": {
      "picked": "semantic:clamp_drop",
@@ -1158,7 +1162,7 @@
     },
     "trajectory": {
      "picked": "semantic:bound_shift_up",
-     "score": 3.985467306
+     "score": 3.985466722
     }
    },
    "pool": 5,
@@ -1166,7 +1170,7 @@
    "shuffled": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 256 is out of bounds for dimension 1 with size 256",
-    "score": 2.146739051,
+    "score": 2.146738675,
     "verdict": "fail"
    },
    "static_pair": {
@@ -1179,7 +1183,7 @@
    "trajectory": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 256 is out of bounds for dimension 1 with size 256",
-    "score": 3.985467306,
+    "score": 3.985466722,
     "verdict": "fail"
    }
   },
@@ -1188,7 +1192,7 @@
    "picks": {
     "shuffled": {
      "picked": "semantic:bound_shift_up",
-     "score": 2.146739051
+     "score": 2.146738675
     },
     "static_pair": {
      "picked": "semantic:clamp_drop",
@@ -1196,7 +1200,7 @@
     },
     "trajectory": {
      "picked": "semantic:bound_shift_up",
-     "score": 3.985467306
+     "score": 3.985466722
     }
    },
    "pool": 5,
@@ -1204,7 +1208,7 @@
    "shuffled": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 37 is out of bounds for dimension 1 with size 37",
-    "score": 2.146739051,
+    "score": 2.146738675,
     "verdict": "fail"
    },
    "static_pair": {
@@ -1217,7 +1221,7 @@
    "trajectory": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 37 is out of bounds for dimension 1 with size 37",
-    "score": 3.985467306,
+    "score": 3.985466722,
     "verdict": "fail"
    }
   },
@@ -1226,7 +1230,7 @@
    "picks": {
     "shuffled": {
      "picked": "semantic:bound_shift_up",
-     "score": 1.802350255
+     "score": 1.802349981
     },
     "static_pair": {
      "picked": "cosmetic:noop_after_def",
@@ -1234,7 +1238,7 @@
     },
     "trajectory": {
      "picked": "cosmetic:noop_after_def",
-     "score": 3.095533212
+     "score": 3.095532829
     }
    },
    "pool": 5,
@@ -1242,7 +1246,7 @@
    "shuffled": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 16 is out of bounds for dimension 0 with size 16",
-    "score": 1.802350255,
+    "score": 1.802349981,
     "verdict": "fail"
    },
    "static_pair": {
@@ -1255,7 +1259,7 @@
    "trajectory": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 3.095533212,
+    "score": 3.095532829,
     "verdict": "pass"
    }
   },
@@ -1264,7 +1268,7 @@
    "picks": {
     "shuffled": {
      "picked": "semantic:bound_shift_up",
-     "score": 1.802350255
+     "score": 1.802349981
     },
     "static_pair": {
      "picked": "cosmetic:noop_after_def",
@@ -1272,7 +1276,7 @@
     },
     "trajectory": {
      "picked": "cosmetic:noop_after_def",
-     "score": 3.095533212
+     "score": 3.095532829
     }
    },
    "pool": 5,
@@ -1280,7 +1284,7 @@
    "shuffled": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 64 is out of bounds for dimension 0 with size 64",
-    "score": 1.802350255,
+    "score": 1.802349981,
     "verdict": "fail"
    },
    "static_pair": {
@@ -1293,7 +1297,7 @@
    "trajectory": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 3.095533212,
+    "score": 3.095532829,
     "verdict": "pass"
    }
   },
@@ -1302,7 +1306,7 @@
    "picks": {
     "shuffled": {
      "picked": "semantic:bound_shift_up",
-     "score": 1.802350255
+     "score": 1.802349981
     },
     "static_pair": {
      "picked": "cosmetic:noop_after_def",
@@ -1310,7 +1314,7 @@
     },
     "trajectory": {
      "picked": "cosmetic:noop_after_def",
-     "score": 3.095533212
+     "score": 3.095532829
     }
    },
    "pool": 5,
@@ -1318,7 +1322,7 @@
    "shuffled": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 256 is out of bounds for dimension 0 with size 256",
-    "score": 1.802350255,
+    "score": 1.802349981,
     "verdict": "fail"
    },
    "static_pair": {
@@ -1331,7 +1335,7 @@
    "trajectory": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 3.095533212,
+    "score": 3.095532829,
     "verdict": "pass"
    }
   },
@@ -1340,7 +1344,7 @@
    "picks": {
     "shuffled": {
      "picked": "semantic:bound_shift_up",
-     "score": 1.802350255
+     "score": 1.802349981
     },
     "static_pair": {
      "picked": "cosmetic:noop_after_def",
@@ -1348,7 +1352,7 @@
     },
     "trajectory": {
      "picked": "cosmetic:noop_after_def",
-     "score": 3.095533212
+     "score": 3.095532829
     }
    },
    "pool": 5,
@@ -1356,7 +1360,7 @@
    "shuffled": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 1024 is out of bounds for dimension 0 with size 1024",
-    "score": 1.802350255,
+    "score": 1.802349981,
     "verdict": "fail"
    },
    "static_pair": {
@@ -1369,7 +1373,7 @@
    "trajectory": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 3.095533212,
+    "score": 3.095532829,
     "verdict": "pass"
    }
   },
@@ -1378,7 +1382,7 @@
    "picks": {
     "shuffled": {
      "picked": "semantic:bound_shift_up",
-     "score": 1.802350255
+     "score": 1.802349981
     },
     "static_pair": {
      "picked": "cosmetic:noop_after_def",
@@ -1386,7 +1390,7 @@
     },
     "trajectory": {
      "picked": "cosmetic:noop_after_def",
-     "score": 3.095533212
+     "score": 3.095532829
     }
    },
    "pool": 5,
@@ -1394,7 +1398,7 @@
    "shuffled": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 512 is out of bounds for dimension 0 with size 512",
-    "score": 1.802350255,
+    "score": 1.802349981,
     "verdict": "fail"
    },
    "static_pair": {
@@ -1407,7 +1411,7 @@
    "trajectory": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 3.095533212,
+    "score": 3.095532829,
     "verdict": "pass"
    }
   },
@@ -1416,7 +1420,7 @@
    "picks": {
     "shuffled": {
      "picked": "semantic:bound_shift_up",
-     "score": 1.802350255
+     "score": 1.802349981
     },
     "static_pair": {
      "picked": "cosmetic:noop_after_def",
@@ -1424,7 +1428,7 @@
     },
     "trajectory": {
      "picked": "cosmetic:noop_after_def",
-     "score": 3.095533212
+     "score": 3.095532829
     }
    },
    "pool": 5,
@@ -1432,7 +1436,7 @@
    "shuffled": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 137 is out of bounds for dimension 0 with size 137",
-    "score": 1.802350255,
+    "score": 1.802349981,
     "verdict": "fail"
    },
    "static_pair": {
@@ -1445,7 +1449,7 @@
    "trajectory": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 3.095533212,
+    "score": 3.095532829,
     "verdict": "pass"
    }
   },
@@ -1454,7 +1458,7 @@
    "picks": {
     "shuffled": {
      "picked": "semantic:bound_shift_up",
-     "score": 1.932405659
+     "score": 1.932405347
     },
     "static_pair": {
      "picked": "cosmetic:noop_after_def",
@@ -1462,7 +1466,7 @@
     },
     "trajectory": {
      "picked": "semantic:bound_shift_up",
-     "score": 3.245911546
+     "score": 3.245911069
     }
    },
    "pool": 7,
@@ -1470,7 +1474,7 @@
    "shuffled": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 128 is out of bounds for dimension 0 with size 128",
-    "score": 1.932405659,
+    "score": 1.932405347,
     "verdict": "fail"
    },
    "static_pair": {
@@ -1483,7 +1487,7 @@
    "trajectory": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 128 is out of bounds for dimension 0 with size 128",
-    "score": 3.245911546,
+    "score": 3.245911069,
     "verdict": "fail"
    }
   },
@@ -1492,7 +1496,7 @@
    "picks": {
     "shuffled": {
      "picked": "semantic:bound_shift_up",
-     "score": 1.932405659
+     "score": 1.932405347
     },
     "static_pair": {
      "picked": "cosmetic:noop_after_def",
@@ -1500,7 +1504,7 @@
     },
     "trajectory": {
      "picked": "semantic:bound_shift_up",
-     "score": 3.245911546
+     "score": 3.245911069
     }
    },
    "pool": 7,
@@ -1508,7 +1512,7 @@
    "shuffled": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 256 is out of bounds for dimension 0 with size 256",
-    "score": 1.932405659,
+    "score": 1.932405347,
     "verdict": "fail"
    },
    "static_pair": {
@@ -1521,7 +1525,7 @@
    "trajectory": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 256 is out of bounds for dimension 0 with size 256",
-    "score": 3.245911546,
+    "score": 3.245911069,
     "verdict": "fail"
    }
   },
@@ -1530,7 +1534,7 @@
    "picks": {
     "shuffled": {
      "picked": "semantic:bound_shift_up",
-     "score": 1.932405659
+     "score": 1.932405347
     },
     "static_pair": {
      "picked": "cosmetic:noop_after_def",
@@ -1538,7 +1542,7 @@
     },
     "trajectory": {
      "picked": "semantic:bound_shift_up",
-     "score": 3.245911546
+     "score": 3.245911069
     }
    },
    "pool": 7,
@@ -1546,7 +1550,7 @@
    "shuffled": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 512 is out of bounds for dimension 0 with size 512",
-    "score": 1.932405659,
+    "score": 1.932405347,
     "verdict": "fail"
    },
    "static_pair": {
@@ -1559,7 +1563,7 @@
    "trajectory": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 512 is out of bounds for dimension 0 with size 512",
-    "score": 3.245911546,
+    "score": 3.245911069,
     "verdict": "fail"
    }
   },
@@ -1568,7 +1572,7 @@
    "picks": {
     "shuffled": {
      "picked": "semantic:bound_shift_up",
-     "score": 1.932405659
+     "score": 1.932405347
     },
     "static_pair": {
      "picked": "cosmetic:noop_after_def",
@@ -1576,7 +1580,7 @@
     },
     "trajectory": {
      "picked": "semantic:bound_shift_up",
-     "score": 3.245911546
+     "score": 3.245911069
     }
    },
    "pool": 7,
@@ -1584,7 +1588,7 @@
    "shuffled": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 1024 is out of bounds for dimension 0 with size 1024",
-    "score": 1.932405659,
+    "score": 1.932405347,
     "verdict": "fail"
    },
    "static_pair": {
@@ -1597,7 +1601,7 @@
    "trajectory": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 1024 is out of bounds for dimension 0 with size 1024",
-    "score": 3.245911546,
+    "score": 3.245911069,
     "verdict": "fail"
    }
   },
@@ -1606,7 +1610,7 @@
    "picks": {
     "shuffled": {
      "picked": "semantic:bound_shift_up",
-     "score": 1.932405659
+     "score": 1.932405347
     },
     "static_pair": {
      "picked": "cosmetic:noop_after_def",
@@ -1614,7 +1618,7 @@
     },
     "trajectory": {
      "picked": "semantic:bound_shift_up",
-     "score": 3.245911546
+     "score": 3.245911069
     }
    },
    "pool": 7,
@@ -1622,7 +1626,7 @@
    "shuffled": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 768 is out of bounds for dimension 0 with size 768",
-    "score": 1.932405659,
+    "score": 1.932405347,
     "verdict": "fail"
    },
    "static_pair": {
@@ -1635,7 +1639,7 @@
    "trajectory": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 768 is out of bounds for dimension 0 with size 768",
-    "score": 3.245911546,
+    "score": 3.245911069,
     "verdict": "fail"
    }
   },
@@ -1644,7 +1648,7 @@
    "picks": {
     "shuffled": {
      "picked": "semantic:bound_shift_up",
-     "score": 1.932405659
+     "score": 1.932405347
     },
     "static_pair": {
      "picked": "cosmetic:noop_after_def",
@@ -1652,7 +1656,7 @@
     },
     "trajectory": {
      "picked": "semantic:bound_shift_up",
-     "score": 3.245911546
+     "score": 3.245911069
     }
    },
    "pool": 7,
@@ -1660,7 +1664,7 @@
    "shuffled": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 130 is out of bounds for dimension 0 with size 130",
-    "score": 1.932405659,
+    "score": 1.932405347,
     "verdict": "fail"
    },
    "static_pair": {
@@ -1673,7 +1677,7 @@
    "trajectory": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 130 is out of bounds for dimension 0 with size 130",
-    "score": 3.245911546,
+    "score": 3.245911069,
     "verdict": "fail"
    }
   }
@@ -1744,5 +1748,5 @@
   }
  },
  "schema": "selfforge-g08-sft-holdout-eval/1",
- "timestamp_utc": "2026-12-31T10:48:20Z"
+ "timestamp_utc": "2026-12-31T11:24:20Z"
 }

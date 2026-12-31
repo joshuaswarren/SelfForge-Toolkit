@@ -5,6 +5,7 @@ Run: python3 -m pytest tests/test_g08_sft_holdout_eval.py -q
 from __future__ import annotations
 
 import json
+import random
 import sys
 from pathlib import Path
 
@@ -346,3 +347,26 @@ def test_verify_recomputes_and_rejects_tampering(tmp_path, monkeypatch):
     finally:
         ev.STATIC_SCORER = saved_static
         ev.rd.load = saved_load
+
+
+def test_train_reproduces_committed_checksums(tmp_path):
+    """The committed students are byte-reproducible: retrain from the
+    committed 500-row artifact and compare against data/receipts/
+    g08_sft_models/SHA256SUMS. Guards the cross-version determinism regime
+    (math.fsum reductions + quantized SGD loop): any float-behaviour drift
+    - e.g. a python release changing sum() - fails here before CI does."""
+    rows = ev.rd.load(ev.ARTIFACT_DEFAULT)
+    assert len(rows) == ev.REQUIRED_ROWS
+    labels = [1.0 if row["bit_parity"]["ok"] else 0.0 for row in rows]
+    traj = ev.train_trajectory_student([ev._feat_of_row(row) for row in rows], labels)
+    shuffled = labels[:]
+    random.Random(0).shuffle(shuffled)
+    shuf = ev.train_trajectory_student([ev._feat_of_row(row) for row in rows], shuffled)
+    lm = ev.train_lm(rows)
+    sums = {}
+    for line in (ev.ROOT / "data/receipts/g08_sft_models/SHA256SUMS").read_text().splitlines():
+        digest, name = line.split()
+        sums[name] = digest
+    assert ev.sha256_bytes(ev.json_bytes(traj)) == sums["trajectory.json"]
+    assert ev.sha256_bytes(ev.json_bytes(shuf)) == sums["shuffled.json"]
+    assert ev.sha256_bytes(ev.json_bytes(lm)) == sums["static_pair.json"]

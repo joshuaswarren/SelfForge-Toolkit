@@ -320,12 +320,19 @@ def render_corpus(rows: Sequence[Mapping[str, Any]], arm: str) -> bytes:
 # students
 # ---------------------------------------------------------------------------
 
-TRAJ_HYPER = {"epochs": 300, "lr": 0.5, "l2": 1e-4, "shuffle_seed": 7, "quantize_digits": 12}
+TRAJ_HYPER = {"epochs": 300, "lr": 0.5, "l2": 1e-4, "shuffle_seed": 7,
+              "quantize_digits": 12, "step_digits": 9, "sigmoid_digits": 6}
 LM_ALPHA = 0.5
 
 
 def train_trajectory_student(feats: Sequence[Mapping[str, float]], labels: Sequence[float]) -> dict[str, Any]:
-    """Logistic parity gate over delta features. Sparse SGD; deterministic."""
+    """Logistic parity gate over delta features. Sparse SGD; deterministic.
+
+    Every intermediate is quantized at ``step_digits`` so the training
+    trajectory is identical across libm builds: a one-ULP ``math.exp`` drift
+    cannot survive rounding, let alone amplify through 300 epochs. The saved
+    weights are therefore byte-reproducible on any platform, which the
+    receipt's checksum gate relies on."""
     keys: set[str] = set()
     for feat in feats:
         keys |= set(feat)
@@ -335,10 +342,17 @@ def train_trajectory_student(feats: Sequence[Mapping[str, float]], labels: Seque
     stds = [0.0] * len(ordered)
     for i, key in enumerate(ordered):
         vals = [float(feat.get(key, 0.0)) for feat in feats]
-        mean = sum(vals) / len(vals)
-        var = sum((v - mean) ** 2 for v in vals) / len(vals)
+        # math.fsum: exactly rounded, so the reduction is identical across
+        # python versions (3.12 switched sum() to Neumaier summation, which
+        # silently changed every float reduction by ULPs) and across orders
+        mean = math.fsum(vals) / len(vals)
+        var = math.fsum((v - mean) * (v - mean) for v in vals) / len(vals)
         means[i] = mean
         stds[i] = math.sqrt(var) or 1.0
+    step = int(TRAJ_HYPER.get("step_digits", 9))
+    sig = int(TRAJ_HYPER.get("sigmoid_digits", 6))
+    means = [_q(m) for m in means]
+    stds = [_q(s) for s in stds]
     weight = [0.0] * len(ordered)
     bias = 0.0
     order = list(range(len(feats)))
@@ -348,17 +362,15 @@ def train_trajectory_student(feats: Sequence[Mapping[str, float]], labels: Seque
     for _ in range(epochs):
         for n in order:
             feat = feats[n]
-            z = bias
+            z = math.fsum([bias] + [weight[index[key]] * _q((value - means[index[key]]) / stds[index[key]], step)
+                                    for key, value in feat.items()])
+            p = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, _q(z, step)))))
+            d = _q(p, sig) - labels[n]
+            bias = _q(bias - lr * d / len(feats))
             for key, value in feat.items():
                 j = index[key]
-                z += weight[j] * ((value - means[j]) / stds[j])
-            p = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, z))))
-            d = p - labels[n]
-            bias -= lr * d / len(feats)
-            for key, value in feat.items():
-                j = index[key]
-                xn = (value - means[j]) / stds[j]
-                weight[j] -= lr * (d * xn / len(feats) + l2 * weight[j])
+                xn = _q((value - means[j]) / stds[j], step)
+                weight[j] = _q(weight[j] - lr * (d * xn / len(feats) + l2 * weight[j]))
     model = {
         "schema": SCHEMA_MODEL,
         "arm": "trajectory",
@@ -382,12 +394,9 @@ def load_trajectory_student(model: Mapping[str, Any]) -> Callable[[Mapping[str, 
     index = {k: i for i, k in enumerate(model["feature_keys"])}
 
     def score(feat: Mapping[str, float]) -> float:
-        z = float(bias)
-        for key, value in feat.items():
-            j = index.get(key)
-            if j is None:
-                continue
-            z += weight[j] * ((value - means[j]) / stds[j])
+        z = math.fsum([float(bias)] + [weight[j] * ((value - means[j]) / stds[j])
+                                       for key, value in feat.items()
+                                       if (j := index.get(key)) is not None])
         return _q(z, 9)
 
     return score
@@ -942,12 +951,15 @@ def verify(receipt_path: Path, *, require_gain: bool = False, regrade: bool = Tr
         for p in problems:
             print(f"  - {p}", file=sys.stderr)
         return 1
-    res = raw["results"]
-    print(
-        f"g08-sft-holdout-eval verified: "
-        f"trajectory {res['trajectory']['solve_rate']:.3f} vs static_pair {res['static_pair']['solve_rate']:.3f} "
-        f"(gain {res['gain_pp']:+.2f} pp, 95% CI {res['bootstrap_ci_pp'][0]:+.2f}..{res['bootstrap_ci_pp'][1]:+.2f})"
-    )
+    res = raw.get("results") or {}
+    if res.get("trajectory"):
+        print(
+            f"g08-sft-holdout-eval verified: "
+            f"trajectory {res['trajectory']['solve_rate']:.3f} vs static_pair {res['static_pair']['solve_rate']:.3f} "
+            f"(gain {res['gain_pp']:+.2f} pp, 95% CI {res['bootstrap_ci_pp'][0]:+.2f}..{res['bootstrap_ci_pp'][1]:+.2f})"
+        )
+    else:
+        print("g08-sft-holdout-eval verified: integrity only (receipt carries no graded results)")
     return 0
 
 

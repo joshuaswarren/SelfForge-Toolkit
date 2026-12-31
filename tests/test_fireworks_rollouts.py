@@ -35,7 +35,8 @@ def test_dry_run_writes_300_distinct_verified_examples_per_student(tmp_path):
     assert set(receipt["families"]) == {"SelfForge-12B", "SelfForge-35B"}
     sources = [trace for request in rollouts._DRY_RUN for trace in rollouts._synthetic_rollout(request)]
     for family, output in receipt["families"].items():
-        data = Path(output["out"]).read_bytes()
+        # ``out`` is artifact-relative, so resolve it against the artifact.
+        data = (out / output["out"]).read_bytes()
         assert hashlib.sha256(data).hexdigest() == output["sha256"]
         rows = [json.loads(line) for line in data.splitlines()]
         assert len(rows) == output["rows"] == 300

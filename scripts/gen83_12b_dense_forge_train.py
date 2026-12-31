@@ -159,28 +159,38 @@ def main() -> int:
     log(f"loaded base on {gpu_name}")
 
     # ---- 4. tokenize with assistant-only masking -------------------------
+    # Gemma-4's template renders add_generation_prompt=True with an empty thinking
+    # channel appended, so a prompt-prefix render is never a prefix of the full
+    # render. Instead, locate the last assistant turn exactly: its content plus the
+    # turn closure sits at the very end of the full render, so the boundary is
+    # (length - len(tail)) whenever that tail matches byte-for-byte; otherwise fall
+    # back to a last-occurrence subsequence search, else train on all tokens and
+    # record the degraded mode.
     seq_len = int(config["training"]["seq_len"])
     masking_modes: set[str] = set()
+    TURN_CLOSE = "<turn|>\n"
+
+    def tail_boundary(full_ids: list[int], answer: str) -> tuple[int, str]:
+        tail_ids = tokenizer(str(answer) + TURN_CLOSE, add_special_tokens=False).input_ids
+        boundary = len(full_ids) - len(tail_ids)
+        if boundary >= 1 and full_ids[boundary:] == tail_ids:
+            return boundary, "assistant_tail"
+        for start in range(len(full_ids) - len(tail_ids), 0, -1):
+            if full_ids[start:start + len(tail_ids)] == tail_ids:
+                return start, "assistant_span_search"
+        return 0, "full_text"
 
     def encode(row: dict) -> dict:
         messages = row["messages"]
         full_text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
-        prompt_text = tokenizer.apply_chat_template(messages[:-1], tokenize=False, add_generation_prompt=True)
         full_ids = tokenizer(full_text, add_special_tokens=False).input_ids
-        prompt_ids = tokenizer(prompt_text, add_special_tokens=False).input_ids
-        mode = "assistant_prefix"
-        if full_ids[:len(prompt_ids)] != prompt_ids:
-            # Template without a clean prompt prefix: train on all tokens instead of
-            # silently mislabeling, and record the degraded mode in the receipt.
-            prompt_ids = []
-            mode = "full_text"
-        masking_modes.add(mode)
         if len(full_ids) > seq_len:  # keep the tail (the assistant answer), drop old context
             overflow = len(full_ids) - seq_len
             full_ids = full_ids[overflow:]
-            prompt_ids = prompt_ids[max(0, len(prompt_ids) - overflow):]
+        boundary, mode = tail_boundary(full_ids, messages[-1]["content"])
+        masking_modes.add(mode)
         labels = list(full_ids)
-        for index in range(min(len(prompt_ids), len(labels))):
+        for index in range(min(boundary, len(labels))):
             labels[index] = -100
         return {"input_ids": full_ids, "labels": labels,
                 "n_train_tokens": sum(1 for label in labels if label != -100)}

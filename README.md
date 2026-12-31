@@ -619,6 +619,12 @@ licenses + provenance beside each tree):
   that refuses mutation: a byte pin on the committed fixture and a content pin
   on the task table, frozen rows, canonical answers only, and deterministic
   rational grading with no judge model; see `docs/heldout-math.md`
+- `scripts/run_math_benchmark.py` — runs that split once and writes
+  `benchmark_report.json`; a task tagged `verification: formal_lan` must carry
+  a passing Lean 4 kernel receipt, so a refused/missing proof refuses the run
+  (exit 44) and an ungraded one is inconclusive (exit 3) even when every scored
+  answer is right. `scripts/math_formal_receipt_gate.py` runs the CI red/green
+  controls for that rule against the real kernel
 - `scripts/merge_adapter.py` — CPU adapter merge (no GPU needed); casts
   floating-point tensors only, integer buffers pass through bit-exact
 - `scripts/residual_pair_fusion.py` — fuses an RL LoRA into the fp16 low-rank

@@ -622,6 +622,9 @@ licenses + provenance beside each tree):
   Small (594B) rollouts: one `selfforge-594b-rollout-receipt/1` JSONL row
   per sample, verified by the local OptBench-v5 (CUDA), OptBench-Apple
   (Metal) or bugfix-gauntlet (unit) oracle that owns the prompt
+- `scripts/fireworks_rollouts.py` — sampled 594B rollouts → SFT JSONL, only
+  if every unit passes that local verifier (`selfforge/rollout_gate.py`);
+  otherwise exit 44 and `<out-dir>.abort.json` names the failed oracle
 - `scripts/g21_rollout_gate.py` — the G21 rollout gate behind
   `.github/workflows/g21-rollout-gate.yml`: fails unless every line of a
   submitted `samples.jsonl` + `receipts.jsonl` batch (300+ rollouts) has

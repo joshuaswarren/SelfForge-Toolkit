@@ -177,6 +177,28 @@ graded every line with one local verifier must not present a batch as
 four-oracle verified, which is the check `distill_export.py --oracle-receipts`
 exists to make.
 
+## From the sampler
+
+`scripts/fireworks_rollouts.py` exports captured sampler output directly, and
+also requires a correct answer, not just intact digests:
+
+```sh
+python3 scripts/fireworks_rollouts.py --rollouts a.jsonl b.jsonl --out-dir runs/sft
+```
+
+`selfforge/rollout_gate.py` passes each unit to `scripts/verify_594b_rollouts.py`
+before the next one is read. The first unit without a pass aborts the run: exit
+44, no output directory, and `runs/sft.abort.json`
+(`selfforge-594b-export-abort/1`) with the reason, the number of units passed
+before it and the verifier's receipt for the failed unit. A later run to the
+same directory removes that file first. On success, `receipt.json` names the
+gate as the prescreened oracle (`oracle.prescreened`) and counts the passes
+per oracle under `sampler.oracle`.
+
+CUDA and Metal units need `--allow-kernel-execution` on an isolated host with
+that device, so one run cannot mix the two backends. `--dry-run` uses synthetic
+offset arithmetic, graded by recomputing each offset.
+
 ## Tests
 
 `tests/test_distill_export.py` — CPU-only tests cover both pinned token

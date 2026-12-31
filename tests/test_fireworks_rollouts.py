@@ -2,17 +2,40 @@
 import hashlib
 from itertools import islice
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 
 import pytest
 
-from selfforge import distill_export, fireworks_rollouts as rollouts
+from selfforge import distill_export, fireworks_rollouts as rollouts, rollout_gate
 from selfforge import teacher_rollout_verifier as verifier
 
 ROOT = Path(__file__).resolve().parents[1]
 SAMPLE = ROOT / "data/distill_export_sample/verified-rollout-batch.jsonl"
+local = rollout_gate.local
+
+
+def pass_all(lines, **_):
+    """An oracle double: the SAMPLE prompts belong to no local benchmark task."""
+    for line in lines:
+        yield {"input_sha256": hashlib.sha256(line.rstrip(b"\n")).hexdigest(),
+               "target": json.loads(line)["target"]["backend"], "verifier": "double", "verdict": "pass"}
+
+
+def unit_rollout(edit=lambda fix: fix):
+    """One sealed synthetic 594B rollout answering a real local unit-test task."""
+    task = next(t for t in local.gauntlet.load_tasks(local.gauntlet.DEFAULT_TASKS) if t.id == "py-token-ledger")
+    return verifier.seal_teacher_rollout({
+        "schema": verifier.SCHEMA, "trace_id": "synthetic-unit",
+        "teacher": {"model": verifier.INKLING_2_SMALL_594B_MODEL,
+                    "parameter_count": verifier.TEACHER_PARAMETER_COUNT},
+        "target": {"backend": "cuda", "arch": "sm_89"},
+        "vocab_size": 100, "tokens": [8], "logits": [{"indices": [8], "values": [1.0]}],
+        "messages": [{"role": "user", "content": local.gauntlet.build_prompt(task)}],
+        "response": edit(task.fix.read_text()),
+    })
 
 
 def test_dry_run_writes_300_distinct_verified_examples_per_student(tmp_path):
@@ -27,6 +50,12 @@ def test_dry_run_writes_300_distinct_verified_examples_per_student(tmp_path):
     assert receipt["sampler"] == {
         "dry_run": True, "rollouts": 3, "units_per_rollout": [100, 100, 100],
         "targets": {"cuda": 200, "metal": 100},
+        "oracle": {"passed": 300, "by_verifier": {"synthetic-offset": 300}},
+    }
+    assert receipt["oracle"] == {
+        "schema": distill_export.RECEIPT_SCHEMA, "oracles": list(distill_export.ORACLES),
+        "receipts": 0, "prescreened": rollouts.PRESCREENED_ORACLE,
+        "admitted": 300, "excluded": {}, "failing": {},
     }
     assert receipt["ok"] and receipt["answer_only"] and not receipt["unrenderable"]
     assert receipt["batch"] == {
@@ -52,8 +81,101 @@ def test_dry_run_writes_300_distinct_verified_examples_per_student(tmp_path):
             assert row["text"] == row["prompt"] + row["completion"]
 
 
+def test_failed_oracle_aborts_the_export_with_a_named_receipt(monkeypatch, tmp_path, capsys):
+    sample = rollouts._synthetic_rollout
+    asked = []
+
+    def one_wrong_answer(request):
+        for trace in sample(request):
+            asked.append(trace["trace_id"])
+            if trace["trace_id"] == "synthetic-594b-apple-m4-max-007":
+                # Resealed: every digest is valid, only the answer is wrong.
+                trace = verifier.seal_teacher_rollout(trace | {"response": "0"})
+                assert verifier.verify_teacher_rollout(trace).accepted
+            yield trace
+
+    out, abort = tmp_path / "sft", tmp_path / "sft.abort.json"
+    monkeypatch.setattr(rollouts, "_synthetic_rollout", one_wrong_answer)
+    assert rollouts.main(["--dry-run", "--out-dir", str(out)]) == distill_export.REFUSE
+    assert list(tmp_path.iterdir()) == [abort]
+    receipt = json.loads(abort.read_text())
+    assert receipt["schema"] == rollout_gate.ABORT_SCHEMA and receipt["ok"] is False
+    assert receipt["reason"] == "expected offset 8256"
+    assert receipt["passed_before_abort"] == 107 and len(asked) == 108
+    assert receipt["failed"]["trace_id"] == asked[-1] == "synthetic-594b-apple-m4-max-007"
+    assert receipt["failed"]["verifier"] == "synthetic-offset" and receipt["failed"]["verdict"] == "fail"
+    captured = capsys.readouterr()
+    assert str(abort) in captured.err and not captured.out
+
+    # The aborted run does not block a retry, whose success clears the receipt.
+    monkeypatch.setattr(rollouts, "_synthetic_rollout", sample)
+    assert rollouts.main(["--dry-run", "--out-dir", str(out)]) == 0
+    assert list(tmp_path.iterdir()) == [out]
+
+
+def test_replay_exports_only_what_the_real_unit_tests_pass(tmp_path):
+    captured, out = tmp_path / "rollout.jsonl", tmp_path / "sft"
+
+    def replay():
+        return subprocess.run(
+            [sys.executable, str(ROOT / "scripts/fireworks_rollouts.py"),
+             "--rollouts", str(captured), "--out-dir", str(out)],
+            cwd=tmp_path, capture_output=True, text=True, timeout=90)
+
+    captured.write_text(json.dumps(unit_rollout(lambda fix: fix.replace("t > cutoff", "t < cutoff"))))
+    assert replay().returncode == distill_export.REFUSE
+    assert not out.exists()
+    failed = json.loads((tmp_path / "sft.abort.json").read_text())["failed"]
+    assert (failed["task_id"], failed["verifier"], failed["verdict"]) == ("py-token-ledger", "unit", "fail")
+
+    # Without this control the abort above could be a sandbox that grades nothing.
+    captured.write_text(json.dumps(unit_rollout()))
+    proc = replay()
+    if proc.returncode and not os.environ.get("GITHUB_ACTIONS"):
+        pytest.skip(f"this host cannot run the gauntlet sandbox: {proc.stderr}")
+    assert proc.returncode == 0, proc.stderr
+    assert "tests fail" in failed["reason"]
+    receipt = json.loads(proc.stdout)
+    assert receipt["sampler"]["oracle"] == {"passed": 1, "by_verifier": {"unit": 1}}
+    assert receipt["oracle"]["prescreened"] == rollouts.PRESCREENED_ORACLE
+
+
+@pytest.mark.parametrize("allow", [False, True])
+def test_kernels_run_only_when_allowed(allow, monkeypatch, tmp_path):
+    task = local.v5.load_tasks_v5()[0]
+    trace = unit_rollout() | {"messages": [{"role": "user", "content": local.v5.task_prompt_v5(task)}],
+                              "response": "def forward(x): return x"}
+    captured, out = tmp_path / "rollout.jsonl", tmp_path / "sft"
+    captured.write_text(json.dumps(verifier.seal_teacher_rollout(trace)))
+    monkeypatch.setattr(local.v5, "verify_v5_pair", lambda *a, **k: (
+        {"verdict": "pass", "speedup": 2.5, "max_abs_err": 0.0} if allow else pytest.fail("must not run")))
+    argv = ["--rollouts", str(captured), "--out-dir", str(out)]
+    if allow:
+        assert rollouts.main([*argv, "--allow-kernel-execution"]) == 0
+        receipt = json.loads((out / "receipt.json").read_text())
+        assert receipt["sampler"]["oracle"]["by_verifier"] == {"cuda": 1}
+        assert receipt["oracle"]["prescreened"] == rollouts.PRESCREENED_ORACLE
+    else:
+        assert rollouts.main(argv) == distill_export.REFUSE
+        assert "--allow-kernel-execution" in json.loads((tmp_path / "sft.abort.json").read_text())["reason"]
+
+
+@pytest.mark.parametrize(("oracle", "reason"), [
+    (lambda lines: iter(()), None),  # never read the input: nothing was graded
+    (lambda lines: (row for _ in lines for row in ()), "no receipt"),
+    (lambda lines: ({"verdict": "pass", "input_sha256": "0" * 64} for _ in lines), "does not match"),
+    (lambda lines: ({"input_sha256": hashlib.sha256(line.rstrip(b"\n")).hexdigest()} for line in lines),
+     "no passing verdict"),
+])
+def test_an_oracle_that_does_not_grade_each_unit_exports_nothing(oracle, reason, tmp_path):
+    with pytest.raises(ValueError, match=reason):
+        rollouts.sample_and_export([0], lambda _: verifier.load_traces(SAMPLE)[:1], tmp_path, oracle=oracle)
+    assert not list(tmp_path.iterdir())
+
+
 def test_sampler_stops_at_first_bad_logit_before_export(tmp_path):
-    clean, *_, corrupt = verifier.load_traces(SAMPLE)
+    *_, corrupt = verifier.load_traces(SAMPLE)
+    clean = next(rollouts._synthetic_rollout(rollouts._DRY_RUN[0]))
 
     def sample(request):
         assert request == "first"
@@ -61,12 +183,19 @@ def test_sampler_stops_at_first_bad_logit_before_export(tmp_path):
         yield corrupt
         pytest.fail("sampler resumed after a failed verification")
 
-    with pytest.raises(ValueError, match="logits_sha256_mismatch"):
-        rollouts.sample_and_export(["first", "second"], sample, tmp_path)
+    def oracle(lines):
+        # A double for the first unit only; the real verifier grades the corrupt one.
+        lines = iter(lines)
+        yield from pass_all([next(lines)])
+        yield from local.receipts(lines)
+
+    with pytest.raises(rollout_gate.ExportAborted, match="logits_sha256_mismatch"):
+        rollouts.sample_and_export(["first", "second"], sample, tmp_path, oracle=oracle)
     assert not list(tmp_path.iterdir())
 
 
-def test_replay_preserves_original_receipts_and_never_reseals(tmp_path):
+def test_replay_preserves_original_receipts_and_never_reseals(monkeypatch, tmp_path):
+    monkeypatch.setattr(local, "receipts", pass_all)
     cuda, _, metal, *_ = verifier.load_traces(SAMPLE)
     first, second = tmp_path / "first.jsonl", tmp_path / "second.jsonl"
     first.write_text(json.dumps(cuda))
@@ -93,7 +222,8 @@ def test_replay_preserves_original_receipts_and_never_reseals(tmp_path):
 def test_no_partial_exports(indices, error, tmp_path):
     traces = verifier.load_traces(SAMPLE)
     with pytest.raises(ValueError, match=error):
-        rollouts.sample_and_export(indices, lambda i: [] if i is None else [traces[i]], tmp_path)
+        rollouts.sample_and_export(indices, lambda i: [] if i is None else [traces[i]], tmp_path,
+                                   oracle=pass_all)
     assert not list(tmp_path.iterdir())
 
 

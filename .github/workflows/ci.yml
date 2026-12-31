@@ -180,6 +180,26 @@ jobs:
           "$RUNNER_TEMP/formal-venv/bin/pip" install -q pytest
           "$RUNNER_TEMP/formal-venv/bin/python" -m pytest -q tests/test_math_formal_gate.py
 
+      # The 56-task benchmark pipeline itself has to go red for a marked task
+      # with no passing kernel receipt. Two controls on the real kernel: the
+      # missing-receipt fixture (all `sorry`, every scored answer still right)
+      # must exit 44, and the real dummy proof must exit 0 -- a pipeline that
+      # always fails is not a gate either. The tests then pin the same
+      # behaviour per exit code and cover the run that checks nothing at all.
+      - name: formal_lan task with no receipt fails the 56-task pipeline
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          python3 scripts/math_formal_receipt_gate.py | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: 56-task pipeline receipt gate tests against real Lean
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/receipt-venv"
+          "$RUNNER_TEMP/receipt-venv/bin/pip" install -q pytest
+          MATH_FORMAL_REQUIRE_LEAN=1 \
+            "$RUNNER_TEMP/receipt-venv/bin/python" -m pytest -q \
+            tests/test_math_formal_receipt_gate.py tests/test_run_math_benchmark.py
+
   python:
     runs-on: ubuntu-latest
     timeout-minutes: 30

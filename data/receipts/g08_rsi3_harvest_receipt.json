@@ -4,18 +4,18 @@
   "ok": 102
  },
  "closed_by": "Turns of the live Apple Silicon Vulkan and CUDA RSI-3 loops on a 16-inch M1 Max MacBook Pro verifier host, stamped in-band by scripts/rsi3_loop_fields.py. Keeps and dead ends both close; pre-schema rows and turns without parity evidence, a patch, or matched medians are skipped honestly rather than backfilled. The stager re-runs no measurements.",
- "commit": "ad8241c864809524045aff8887a1e187243334f7",
+ "commit": "2867b983d92831e9a58c07985501daa1a686e2d2",
  "goal": "G08",
  "input_traces": {
   "path": "data/receipts/g08_harvest_inputs.jsonl",
-  "rows": 727,
-  "rows_carrying_commit_sha": 671,
-  "rows_carrying_coreglass_profile": 671,
-  "rows_carrying_hardware_id": 671,
-  "rows_carrying_hypothesis": 671,
-  "sha256": "ecb7532ebfdc95670c02aa510e1267484979edace988bd42392af203361c25b4"
+  "rows": 731,
+  "rows_carrying_commit_sha": 675,
+  "rows_carrying_coreglass_profile": 675,
+  "rows_carrying_hardware_id": 675,
+  "rows_carrying_hypothesis": 675,
+  "sha256": "37c3f0863953645f11d5ca99e06db772fd0dc50ae60429fe8dbb4f5cde77324c"
  },
- "manifest_sha256": "ee33783a87db7b2964d9ca15cc307713efb7ef41fd8625c763267f05952242cb",
+ "manifest_sha256": "590076eed6d46126195bf7a9f4de31e99e65189c5513cfbad566975034609892",
  "matched_abba": {
   "abba_rounds": [
    1,
@@ -111,18 +111,18 @@
  },
  "reproduce": "python3 scripts/rsi3_stage_verified_wins.py --traces data/receipts/g08_harvest_inputs.jsonl --out staged --trajectory-out staged/trajectories.jsonl --trajectory-target 500",
  "schema": "selfforge-g08-harvest-receipt/1",
- "timestamp_utc": "2026-12-31T00:14:52Z",
+ "timestamp_utc": "2026-12-31T00:19:00Z",
  "tool": "scripts/rsi3_stage_verified_wins.py",
  "trajectories": {
-  "added": 444,
+  "added": 448,
   "artifact_path": "data/receipts/g08_rsi3_trajectories.jsonl",
-  "artifact_sha256": "d8dc4e884668addcc8927c6d3838c45eda43e1e719f6c9291ca899ebb45960e2",
+  "artifact_sha256": "df4a375712def61f6bc76263f5e893c5b2f6ae4be75e64524b93bc24ff4cdb60",
   "deferred": 0,
   "exit_code": 1,
   "previous": 0,
   "semantic_audit_first_problems": [],
   "semantic_audit_problem_count": 0,
-  "shortfall": 56,
+  "shortfall": 52,
   "skipped": 283,
   "skipped_reasons": {
    "decision_keep_but_grade=reject": 4,
@@ -132,12 +132,12 @@
    "patch_missing": 60
   },
   "target": 500,
-  "verified": 444
+  "verified": 448
  },
  "wins": {
   "patches_written": 204,
   "runs_executed": 0,
-  "skipped_ties": 152,
+  "skipped_ties": 153,
   "staged": 102
  }
 }

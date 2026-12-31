@@ -1,0 +1,192 @@
+{
+  "created_utc": "2026-12-31T10:07:00Z",
+  "lean": {
+    "archive_sha256": "54d43593431452809096b24d3588b222feb20c1f77367fb69a7ed3a34569affb",
+    "pinned": "4.5.0",
+    "version": "Lean (version 4.5.0, commit 1a3021f98e55, Release)"
+  },
+  "manifest_path": "specs/kernel/lean/manifest.json",
+  "manifest_sha256": "c51b462b3d762f8e912939ec4ad0b94b5698eccc91d030dadfff36915b48ff42",
+  "n_failed": 0,
+  "n_passed": 6,
+  "n_specs": 6,
+  "n_theorems": 8,
+  "n_theorems_proved": 8,
+  "payload_sha256": "cc66fd2631de9dbaa843a071b08ad73afc58040d4b0d37cb9d4c749bdbe1714e",
+  "schema": "lean-kernel-spec-proof-verify/1",
+  "specs": [
+    {
+      "bytes": 1185,
+      "detail": "",
+      "elapsed_ms": 141.302,
+      "id": "relu-zero-preserving",
+      "pass": true,
+      "path": "relu_zero_preserving.lean",
+      "property": "The signed 32-bit ReLU kernel maps zero to zero.",
+      "sha256": "8da87544d1eb79cb9053aa3acea1ac851bbf52e901457c2be0ae49811391d058",
+      "smt_spec": "../relu_zero_preserving.smt2",
+      "split": "training",
+      "status": "proved",
+      "theorems": {
+        "relu_zero_preserving": {
+          "axioms": [],
+          "kernel_statement": "relu 0 = 0",
+          "statement": "relu 0 = 0",
+          "status": "proved"
+        }
+      },
+      "timeout_ms": 120000
+    },
+    {
+      "bytes": 1300,
+      "detail": "",
+      "elapsed_ms": 122.468,
+      "id": "bitwise-mux-zero-mask",
+      "pass": true,
+      "path": "bitwise_mux_zero_mask.lean",
+      "property": "A bitwise mux with an all-zero mask selects its false-path operand.",
+      "sha256": "2ddae76596a7a437224f589988de899eace20cbb1865f0eddd5d2b6843a73a40",
+      "smt_spec": "../bitwise_mux_zero_mask.smt2",
+      "split": "training",
+      "status": "proved",
+      "theorems": {
+        "bitwise_mux_zero_mask": {
+          "axioms": [
+            "Quot.sound"
+          ],
+          "kernel_statement": "\u2200 (a b : Word), bitwiseMux a b zeroMask = b",
+          "statement": "\u2200 (a b : Word), bitwiseMux a b zeroMask = b",
+          "status": "proved"
+        }
+      },
+      "timeout_ms": 120000
+    },
+    {
+      "bytes": 1751,
+      "detail": "",
+      "elapsed_ms": 139.823,
+      "id": "relu-nonnegative",
+      "pass": true,
+      "path": "relu_nonnegative.lean",
+      "property": "The signed 32-bit ReLU kernel never returns a negative value.",
+      "sha256": "2057c745c439a422535b98836b0dff6818525cab5ed4c342cc114fc47633066e",
+      "smt_spec": "../relu_nonnegative.smt2",
+      "split": "verification",
+      "status": "proved",
+      "theorems": {
+        "relu_in_word_range": {
+          "axioms": [],
+          "kernel_statement": "\u2200 (x : Nat), x < wordModulus \u2192 relu x < wordModulus",
+          "statement": "\u2200 (x : Nat), x < wordModulus \u2192 relu x < wordModulus",
+          "status": "proved"
+        },
+        "relu_nonnegative": {
+          "axioms": [],
+          "kernel_statement": "\u2200 (x : Nat), signedLt (relu x) 0 = false",
+          "statement": "\u2200 (x : Nat), signedLt (relu x) 0 = false",
+          "status": "proved"
+        }
+      },
+      "timeout_ms": 120000
+    },
+    {
+      "bytes": 2680,
+      "detail": "",
+      "elapsed_ms": 195.562,
+      "id": "clamp-s32-bounds",
+      "pass": true,
+      "path": "clamp_s32_bounds.lean",
+      "property": "Signed clamp to [-5, 7] never returns outside that interval.",
+      "sha256": "a451129995fe28f8cda50ad1dadf2d0534e8fb1ffd1bb9f4fe9624ac7f985b7d",
+      "smt_spec": "../clamp_s32_bounds.smt2",
+      "split": "verification",
+      "status": "proved",
+      "theorems": {
+        "clamp_s32_bounds": {
+          "axioms": [
+            "propext"
+          ],
+          "kernel_statement": "\u2200 (x : Nat), signedLt (clampS32 x) lowerBound = false \u2227 signedLt upperBound (clampS32 x) = false",
+          "statement": "\u2200 (x : Nat), signedLt (clampS32 x) lowerBound = false \u2227 signedLt upperBound (clampS32 x) = false",
+          "status": "proved"
+        },
+        "clamp_s32_in_word_range": {
+          "axioms": [
+            "propext"
+          ],
+          "kernel_statement": "\u2200 (x : Nat), x < wordModulus \u2192 clampS32 x < wordModulus",
+          "statement": "\u2200 (x : Nat), x < wordModulus \u2192 clampS32 x < wordModulus",
+          "status": "proved"
+        }
+      },
+      "timeout_ms": 120000
+    },
+    {
+      "bytes": 2046,
+      "detail": "",
+      "elapsed_ms": 112.659,
+      "id": "bitwise-mux-select",
+      "pass": true,
+      "path": "bitwise_mux_select.lean",
+      "property": "For all-zero/all-one masks, the bitwise mux selects the false/true operand.",
+      "sha256": "2360e2b646ab332753676af6939681c2a77b88f530a84ea8069b9061daa90bcc",
+      "smt_spec": "../bitwise_mux_select.smt2",
+      "split": "verification",
+      "status": "proved",
+      "theorems": {
+        "bitwise_mux_select": {
+          "axioms": [
+            "Quot.sound"
+          ],
+          "kernel_statement": "\u2200 (a b m : Word), m = zeroMask \u2228 m = onesMask \u2192 m = zeroMask \u2227 bitwiseMux a b m = b \u2228 m = onesMask \u2227 bitwiseMux a b m = a",
+          "statement": "\u2200 (a b m : Word), m = zeroMask \u2228 m = onesMask \u2192 m = zeroMask \u2227 bitwiseMux a b m = b \u2228 m = onesMask \u2227 bitwiseMux a b m = a",
+          "status": "proved"
+        }
+      },
+      "timeout_ms": 120000
+    },
+    {
+      "bytes": 1250,
+      "detail": "",
+      "elapsed_ms": 119.732,
+      "id": "uavg-widened-no-overflow",
+      "pass": true,
+      "path": "uavg_widened_no_overflow.lean",
+      "property": "The widened exact-average sum of two 32-bit words fits in 33 bits; bit-exact equality with the fast path stays z3-verified.",
+      "sha256": "1fcc3bba8555d14172d2a27d6172360b188e19b60107f979db50e868fe8aa0f7",
+      "smt_spec": "../uavg_exact_no_overflow.smt2",
+      "split": "verification",
+      "status": "proved",
+      "theorems": {
+        "uavg_widened_sum_no_overflow": {
+          "axioms": [],
+          "kernel_statement": "\u2200 (a b : Nat), a < wordModulus \u2192 b < wordModulus \u2192 a + b < widenedModulus",
+          "statement": "\u2200 (a b : Nat), a < wordModulus \u2192 b < wordModulus \u2192 a + b < widenedModulus",
+          "status": "proved"
+        }
+      },
+      "timeout_ms": 120000
+    }
+  ],
+  "split_filter": null,
+  "splits": {
+    "training": {
+      "passed": 2,
+      "specs": 2,
+      "theorems": 2,
+      "theorems_proved": 2
+    },
+    "verification": {
+      "passed": 4,
+      "specs": 4,
+      "theorems": 6,
+      "theorems_proved": 6
+    }
+  },
+  "track": "selfforge-lean-kernel-spec-proofs",
+  "verdict": "PASS",
+  "verifier": {
+    "path": "scripts/lean_kernel_spec_prover.py",
+    "sha256": "593aa199172f0b1d94a1a1d258b332358547b4a7a1d6ce4e462308a2daf5b7d6"
+  }
+}

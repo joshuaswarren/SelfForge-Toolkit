@@ -200,6 +200,58 @@ jobs:
             "$RUNNER_TEMP/receipt-venv/bin/python" -m pytest -q \
             tests/test_math_formal_receipt_gate.py tests/test_run_math_benchmark.py
 
+  # SelfForge's own Lean 4 kernel-spec track: specs/kernel/lean is proved by the
+  # pinned toolchain, the run writes a machine-checkable receipt, and the
+  # committed receipt must recompute from that same run. A PR that weakens a
+  # proof, edits a receipt, or lets the suite drift from the manifest fails
+  # here. Bumping Lean means updating lean.version and lean.archive_sha256 in
+  # specs/kernel/lean/manifest.json, the sha256 below, and regenerating
+  # data/receipts/lean_kernel_spec_proofs_receipt.json in the same change.
+  lean4-kernel-spec-proofs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: install pinned Lean 4
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/lean4"
+          mkdir -p "$work"
+          if ! command -v zstd >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y zstd
+          fi
+          archive="$work/lean.tar.zst"
+          curl -fL --retry 2 -o "$archive" \
+            https://github.com/leanprover/lean4/releases/download/v4.5.0/lean-4.5.0-linux.tar.zst
+          echo "54d43593431452809096b24d3588b222feb20c1f77367fb69a7ed3a34569affb  $archive" | sha256sum -c -
+          tar --zstd -xf "$archive" -C "$work"
+          echo "$work/lean-4.5.0-linux/bin" >> "$GITHUB_PATH"
+      - name: prove the kernel-spec suite and write this run's receipt
+        run: python3 scripts/lean_kernel_spec_prover.py verify --out "$RUNNER_TEMP/lean-kernel-spec-receipt.json"
+      - name: this run's receipt must machine-check
+        run: python3 scripts/lean_kernel_spec_prover.py check --receipt "$RUNNER_TEMP/lean-kernel-spec-receipt.json"
+      - name: committed kernel-spec receipt must be current
+        run: python3 scripts/lean_kernel_spec_prover.py check --receipt data/receipts/lean_kernel_spec_proofs_receipt.json
+      - name: upload the kernel-spec receipt
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: lean-kernel-spec-proofs-receipt
+          path: ${{ runner.temp }}/lean-kernel-spec-receipt.json
+      # The gate's own tests run against the real toolchain: sorry, wrong
+      # proofs and weakened statements must go red here, not only in CI.
+      - name: kernel-spec gate tests against real Lean
+        if: ${{ !cancelled() }}
+        env:
+          LEAN_KERNEL_SPEC_REQUIRE_LEAN: "1"
+        run: |
+          python3 -m venv "$RUNNER_TEMP/kernel-spec-venv"
+          "$RUNNER_TEMP/kernel-spec-venv/bin/pip" install -q pytest
+          "$RUNNER_TEMP/kernel-spec-venv/bin/python" -m pytest -q tests/test_lean_kernel_spec_prover.py
+
   python:
     runs-on: ubuntu-latest
     timeout-minutes: 30

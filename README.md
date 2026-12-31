@@ -659,6 +659,10 @@ licenses + provenance beside each tree):
 - `scripts/kernel_spec_prover.py` — SMT-LIB/z3 kernel specification proof
   runner with training/verification splits and a machine-checkable receipt;
   see `docs/kernel-spec-proofs.md`
+- `scripts/lean_kernel_spec_prover.py` — Lean 4 counterpart of the same
+  kernel-spec track (`specs/kernel/lean/`): proves the contracts with the
+  pinned Lean kernel, pins each theorem's statement, and gates every PR on a
+  machine-checkable receipt; see `docs/kernel-spec-proofs.md`
 - `scripts/artrl_rewriter.py` — ArtRL trace-guided task rewriter for
   zero-variance OptBench groups + decoupled blind RSI-Audit verifier +
   frozen held-out isolation

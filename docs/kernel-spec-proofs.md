@@ -107,6 +107,74 @@ Bumping the pinned Coreglass ref means updating `REQUIRED` and `COREGLASS_REF`
 in `scripts/lean_kernel_proof_gate.py`, rerunning the benchmark and committing
 the regenerated receipt in the same change.
 
+## Lean 4 kernel-spec proof track (SelfForge suite)
+
+`specs/kernel/lean/` is the Lean 4 half of the same track: the kernel contracts
+re-proved by the Lean kernel, with the same training/verification split, the same
+machine-checkable-receipt discipline, and a CI job that gates every PR on it
+(`lean4-kernel-spec-proofs` in `.github/workflows/ci.yml`).
+
+`specs/kernel/lean/manifest.json` (schema `lean-kernel-spec-proof-manifest/1`) pins the
+Lean version and archive SHA-256 and names, per proof file, its split, its required
+theorems **and the exact statement each theorem must prove**, plus the `.smt2`
+obligation it mirrors (`smt_spec`, which must exist). Every proof file is standalone —
+no `import`, no Lake workspace — so the pinned toolchain alone checks it and the runner
+hashes exactly the bytes it compiles. Signed 32-bit words are modelled as `Nat` below
+`2 ^ 32` with a two's-complement `signedLt`; bitwise words as `Fin 32 → Bool`.
+
+### Run it
+
+```sh
+python3 scripts/lean_kernel_spec_prover.py verify \
+  --out data/receipts/lean_kernel_spec_proofs_receipt.json
+python3 scripts/lean_kernel_spec_prover.py check \
+  --receipt data/receipts/lean_kernel_spec_proofs_receipt.json
+```
+
+`verify` compiles every selected proof file, audits `#print axioms` for each required
+theorem and writes a `lean-kernel-spec-proof-verify/1` receipt. `check` recomputes that
+receipt — canonical `payload_sha256`, manifest hash, per-file hashes, per-theorem
+statuses and verdict — **from a fresh kernel run**, so a receipt edited after the fact
+fails even when its editor repairs the seal. Timestamps, timings and compiler prose are
+metadata and are excluded from the comparison.
+
+A row is `proved` only when all of these hold:
+
+1. the file declares the required theorem, audits its axioms and prints its type;
+2. Lean exits 0;
+3. the type Lean prints matches the statement the manifest pins (whitespace-insensitive);
+4. every axiom the theorem depends on is in `{propext, Quot.sound, Classical.choice}`.
+
+Anything else is `failed`, `refused` or `error` — `sorry`, `admit`, `axiom`, `opaque`,
+`unsafe`, `partial`, `implemented_by`, `extern`, `native_decide` and `import` are refused
+statically, before the kernel runs. A missing Lean binary is **inconclusive** (exit 3),
+never a pass; a toolchain that is not the pinned version fails the run.
+
+### Coverage and the one deliberate gap
+
+Five of the six SMT obligations are re-proved in Lean: `relu-zero-preserving`,
+`bitwise-mux-zero-mask` (training) and `relu-nonnegative`, `clamp-s32-bounds`,
+`bitwise-mux-select` (verification), the last two with an added word-range obligation.
+`uavg-exact-no-overflow` is only partly covered: `uavg_widened_no_overflow.lean` proves
+the widening premise (two 32-bit words sum inside 33 bits), while bit-exact equality with
+the fast `(a & b) + ((a ^ b) >> 1)` path stays z3-verified, because the pinned core-only
+toolchain ships no bit-vector library. Closing that gap means pinning a toolchain with
+`BitVec` and regenerating the receipt — not weakening the obligation.
+
+### Add a Lean proof
+
+1. Add a `.lean` file under `specs/kernel/lean/` with no imports, and end it with
+   `#print axioms <thm>` and `#check @<thm>` for every required theorem.
+2. Add it to `specs/kernel/lean/manifest.json` with a unique id, split, the theorem
+   names and their pinned statements, and the `smt_spec` it mirrors.
+3. Run `verify` with the pinned Lean on PATH, then commit the regenerated
+   `data/receipts/lean_kernel_spec_proofs_receipt.json` in the same change.
+4. Run `check` on the committed receipt; CI re-runs both and fails on any drift.
+
+The receipt seals the runner's own SHA-256 (`verifier.sha256`) alongside the manifest and
+proof bytes, so editing `scripts/lean_kernel_spec_prover.py` also means regenerating the
+receipt in the same change — the same rule as bumping the pinned Lean.
+
 ## Training use
 
 Training rows may cite a proof id and receive a binary reward only after this runner
@@ -123,3 +191,6 @@ alone is not evidence that the generated kernel binary is correct.
 2. Add it to `specs/kernel/manifest.json` with a unique id, split and expected status.
 3. Run `verify`, inspect the failing/passing row, then commit the updated receipt.
 4. Run `check` in the same job and keep its exit status in CI or the local run log.
+
+For the Lean 4 half of the track, follow "Add a Lean proof" above: the receipt is
+regenerated from a real kernel run and committed with the proof.

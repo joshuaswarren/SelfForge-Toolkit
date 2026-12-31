@@ -25,6 +25,9 @@ from typing import Any, TypeVar
 from . import distill_export, teacher_rollout_verifier as verifier
 
 Request = TypeVar("Request")
+# Named as the preset oracle in the export receipt, so a sampler export is never
+# mistaken for a four-oracle (kernel/inference/rsi/remnic) gated dataset.
+PRESCREENED_ORACLE = "selfforge.fireworks_rollouts.teacher_verifier"
 Trace = dict[str, Any]
 
 
@@ -58,8 +61,13 @@ def sample_and_export(
         sizes.append(len(traces) - start)
 
     # The exporter independently re-verifies the exact traces, including the
-    # messages and responses covered by the sampler's original digests.
-    receipt = distill_export.export_batch(traces, families)
+    # messages and responses covered by the sampler's original digests. The
+    # sampler is its own oracle here: every unit was graded by the teacher
+    # verifier above before it was kept, which is recorded on the receipt
+    # rather than dressed up as four local-oracle passes it never produced.
+    receipt = distill_export.export_batch(
+        traces, families, prescreened=PRESCREENED_ORACLE,
+    )
     if receipt["batch"]["verified"] != len(traces) or receipt["unrenderable"]:
         raise ValueError("not all sampled units verified and rendered for every requested model")
     receipt["sampler"] = {
@@ -103,13 +111,13 @@ def _synthetic_rollout(request: tuple[str, str, int]) -> Iterator[Trace]:
         })
 
 
-def _check_dry_run(receipt: dict[str, Any]) -> None:
+def _check_dry_run(receipt: dict[str, Any], out_dir: Path) -> None:
     """Check the files on disk, not just the exporter's in-memory counts."""
     sampler = receipt["sampler"]
     if sampler["rollouts"] != 3 or set(sampler["targets"]) != {"cuda", "metal"}:
         raise ValueError("dry-run requires three rollouts covering CUDA and Metal")
     for family, output in receipt["families"].items():
-        data = Path(output["out"]).read_bytes()
+        data = (out_dir / output["out"]).read_bytes()
         if hashlib.sha256(data).hexdigest() != output["sha256"]:
             raise ValueError(f"{family}: SFT file does not match export receipt")
         rows = [json.loads(line) for line in data.splitlines()]
@@ -140,7 +148,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             stage = Path(tmp)
             if args.dry_run:
                 receipt = sample_and_export(_DRY_RUN, _synthetic_rollout, stage, families=families)
-                _check_dry_run(receipt)
+                _check_dry_run(receipt, stage)
             else:
                 receipt = sample_and_export(
                     args.rollouts, verifier.load_traces, stage, families=families

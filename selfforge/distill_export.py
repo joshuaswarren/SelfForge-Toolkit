@@ -399,7 +399,8 @@ def _receipt_digests(receipt: Mapping[str, Any]) -> tuple[str, str] | None:
 
 def export_batch(traces: Sequence[dict[str, Any]], families: Sequence[str], *,
                  oracle_receipts: Sequence[Mapping[str, Any]] | None = None,
-                 source_digests: Sequence[str] | None = None) -> dict[str, Any]:
+                 source_digests: Sequence[str] | None = None,
+                 prescreened: str | None = None) -> dict[str, Any]:
     """Re-verify every row, keep only the four-oracle wins, and render those.
 
     Returns a receipt dict with the rendered rows attached per family under
@@ -410,12 +411,20 @@ def export_batch(traces: Sequence[dict[str, Any]], families: Sequence[str], *,
     each admitted receipt's ``input_sha256`` must equal the digest of the line
     it is exported for, so a receipt for a different line cannot admit this one.
 
+    ``prescreened`` is the one escape from the four-oracle gate, for a caller
+    that already ran the per-unit oracle itself and says so by name. It must
+    match a non-empty string, is recorded in the receipt under
+    ``oracle.prescreened``, and the rows carry no ``oracles`` passes because
+    none were produced. It is not a way to export a plain batch silently.
+
     Raises :class:`DistillExportError` (refuse, exit 44) when no receipts are
     given, an admitted trace has an unusable payload, ``trace_id`` values
     repeat, no rollout passed all four oracles, or no requested family receives
     any row. Those are producer bugs, not data to skip.
     """
-    if oracle_receipts is None:
+    if prescreened is not None and (not isinstance(prescreened, str) or not prescreened.strip()):
+        raise DistillExportError("prescreened must name the oracle that graded the batch")
+    if oracle_receipts is None and prescreened is None:
         raise DistillExportError(
             "no oracle receipts: a rollout reaches SFT only with a pass from each of "
             + ", ".join(ORACLES)
@@ -423,7 +432,7 @@ def export_batch(traces: Sequence[dict[str, Any]], families: Sequence[str], *,
         )
     if source_digests is not None and len(source_digests) != len(traces):
         raise DistillExportError("source digests do not line up with the batch rows")
-    index = oracle_index(oracle_receipts)
+    index = oracle_index(oracle_receipts or ())
     config_by_family = _families()
     verified = 0
     rejected = 0
@@ -449,26 +458,30 @@ def export_batch(traces: Sequence[dict[str, Any]], families: Sequence[str], *,
         if isinstance(trace_id, str):
             seen_ids.add(trace_id)
 
-        trace_digest = trace.get("trace_sha256")
-        receipt = index.get(trace_digest) if isinstance(trace_digest, str) else None
-        digests = _receipt_digests(receipt) if receipt is not None else None
-        if digests is None:
-            # Nothing is bound to this rollout: no receipt names its trace, or
-            # the one that does carries no usable digests. Either way it cannot
-            # admit a win, and no oracle evidence exists to attribute.
-            excluded["no_oracle_receipt"] = excluded.get("no_oracle_receipt", 0) + 1
-            continue
-        oracles = four_pass_oracles(receipt)
-        if oracles is None:
-            excluded["oracle_fail"] = excluded.get("oracle_fail", 0) + 1
-            for name in failing_oracles(receipt):
-                failing[name] = failing.get(name, 0) + 1
-            continue
-        if source_digests is not None and digests[1] != source_digests[index_]:
-            raise DistillExportError(
-                f"line {index_ + 1}: oracle receipt input_sha256 {digests[1]} "
-                f"does not match the source rollout line {source_digests[index_]}"
-            )
+        oracles: dict[str, str] | None = None
+        input_digest: str | None = None
+        if prescreened is None:
+            trace_digest = trace.get("trace_sha256")
+            receipt = index.get(trace_digest) if isinstance(trace_digest, str) else None
+            digests = _receipt_digests(receipt) if receipt is not None else None
+            if digests is None:
+                # Nothing is bound to this rollout: no receipt names its trace,
+                # or the one that does carries no usable digests. Either way it
+                # cannot admit a win, and no oracle evidence exists to attribute.
+                excluded["no_oracle_receipt"] = excluded.get("no_oracle_receipt", 0) + 1
+                continue
+            oracles = four_pass_oracles(receipt)
+            if oracles is None:
+                excluded["oracle_fail"] = excluded.get("oracle_fail", 0) + 1
+                for name in failing_oracles(receipt):
+                    failing[name] = failing.get(name, 0) + 1
+                continue
+            if source_digests is not None and digests[1] != source_digests[index_]:
+                raise DistillExportError(
+                    f"line {index_ + 1}: oracle receipt input_sha256 {digests[1]} "
+                    f"does not match the source rollout line {source_digests[index_]}"
+                )
+            input_digest = digests[1]
 
         problem = _payload_problem(trace)
         if problem is not None:
@@ -480,7 +493,7 @@ def export_batch(traces: Sequence[dict[str, Any]], families: Sequence[str], *,
             try:
                 rows[family].append(export_row(
                     trace, family, config_by_family[family],
-                    oracles=oracles, input_sha256=digests[1],
+                    oracles=oracles, input_sha256=input_digest,
                 ))
                 rendered_anywhere = True
             except DistillExportError as exc:
@@ -498,6 +511,7 @@ def export_batch(traces: Sequence[dict[str, Any]], families: Sequence[str], *,
         raise DistillExportError(
             f"no rollout passed all four oracles: {verified} verified, "
             f"{', '.join(f'{count} {code}' for code, count in sorted(excluded.items()))}"
+            if prescreened is None else "no verified rollout traces"
         )
     empty = [family for family in families if not rows[family]]
     if empty:
@@ -515,7 +529,8 @@ def export_batch(traces: Sequence[dict[str, Any]], families: Sequence[str], *,
         "oracle": {
             "schema": RECEIPT_SCHEMA,
             "oracles": list(ORACLES),
-            "receipts": sum(1 for receipt in oracle_receipts if _receipt_digests(receipt)),
+            "receipts": sum(1 for receipt in (oracle_receipts or ()) if _receipt_digests(receipt)),
+            "prescreened": prescreened,
             "admitted": admitted,
             "excluded": dict(sorted(excluded.items())),
             "failing": dict(sorted(failing.items())),
@@ -556,7 +571,11 @@ def write_outputs(receipt: dict[str, Any], families: Sequence[str], out_dir: Pat
         name = f"distill-sft-{_family_slug(family)}.jsonl"
         (out_dir / name).write_text(payload, encoding="utf-8")
         receipt["families"][family].update({
+            # Both keys hold the artifact-relative name, so the receipt bytes
+            # never depend on where the artifact was built. A caller that reads
+            # the files back joins this with the directory it asked for.
             "file": name,
+            "out": name,
             "sha256": hashlib.sha256(payload.encode("utf-8")).hexdigest(),
             "rows": len(rows),
             # Repeated samples of one prompt can agree; report it rather than

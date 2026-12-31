@@ -23,6 +23,13 @@ four oracles. The exporter will not export anything else.
    `input_sha256` (the exact source line), and the line digest is checked
    against the batch, so a receipt for one line cannot admit another.
 
+   The one escape is `prescreened`: a caller that already graded every unit
+   with its own oracle (the 594B sampler does, unit by unit, before keeping it)
+   passes the oracle's name. It is recorded under `oracle.prescreened`, the rows
+   carry no `oracles` passes because none were produced, and an empty name is
+   refused. It exists so that prescreened data is labelled, not so a plain batch
+   can skip the gate — `scripts/distill_export.py` never sets it.
+
    Anything short of that is excluded and counted under `oracle.excluded`
    (`no_oracle_receipt` when there is no receipt for the trace, `oracle_fail`
    when a receipt exists but is not a four-pass one), with the failing oracles

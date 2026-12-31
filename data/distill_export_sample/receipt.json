@@ -13,12 +13,14 @@
     "SelfForge-12B": {
       "distinct_texts": 3,
       "file": "distill-sft-12b.jsonl",
+      "out": "distill-sft-12b.jsonl",
       "rows": 3,
       "sha256": "d7c2f0d64ef5f00365cd77d4fc95db286b7cd22cca7151c9cf0e421f4a5605b3"
     },
     "SelfForge-35B": {
       "distinct_texts": 4,
       "file": "distill-sft-35b.jsonl",
+      "out": "distill-sft-35b.jsonl",
       "rows": 4,
       "sha256": "9fef1bda0197aa22ddaf9d67a01efef00f97cbbe136331e48f05cea7b21e31e2"
     }
@@ -34,6 +36,7 @@
       "rsi",
       "remnic"
     ],
+    "prescreened": null,
     "receipts": 4,
     "schema": "selfforge-594b-rollout-receipt/2"
   },

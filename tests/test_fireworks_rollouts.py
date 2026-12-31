@@ -99,9 +99,10 @@ def test_no_partial_exports(indices, error, tmp_path):
 def test_dry_run_checks_the_written_files_before_publication(monkeypatch, tmp_path, capsys):
     write = distill_export.write_outputs
 
-    def truncated(*args):
-        receipt = write(*args)
-        Path(receipt["families"]["SelfForge-35B"]["out"]).write_bytes(b"")
+    def truncated(receipt, families, out_dir):
+        receipt = write(receipt, families, out_dir)
+        # ``out`` is artifact-relative, so truncate the file where it landed.
+        (Path(out_dir) / receipt["families"]["SelfForge-35B"]["out"]).write_bytes(b"")
         return receipt
 
     monkeypatch.setattr(distill_export, "write_outputs", truncated)

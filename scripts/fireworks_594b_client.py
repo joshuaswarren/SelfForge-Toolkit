@@ -465,7 +465,10 @@ def main(argv: list[str] | None = None) -> int:
 
     api_key = os.environ.get(args.api_key_env, "")
     if not api_key:
-        print(f"error: {args.api_key_env} is not set", file=sys.stderr)
+        # Static message: the env-var *name* flows out of os.environ.get and
+        # CodeQL rightly refuses any credential-adjacent string in a sink.
+        print("error: the Fireworks API key env var is not set; export it "
+              "or point --api-key-env at the right name", file=sys.stderr)
         return 2
     prompts = ([args.prompt] if args.prompt
                else _read_prompts(args.prompts) if args.prompts else [])

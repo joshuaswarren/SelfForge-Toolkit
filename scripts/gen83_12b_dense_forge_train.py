@@ -318,7 +318,7 @@ def main() -> int:
     with torch.no_grad():
         output_ids = reloaded.generate(
             input_ids=prompt_ids, max_new_tokens=MAX_NEW_TOKENS, do_sample=False,
-            eos_token_id=tokenizer.eos_token_id, pad_token_id=tokenizer.pad_token_id,
+            pad_token_id=tokenizer.pad_token_id,
         )
     gen_seconds = time.time() - t_gen
     new_ids = output_ids[0][prompt_ids.shape[1]:].tolist()

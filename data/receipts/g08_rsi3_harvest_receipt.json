@@ -1,21 +1,21 @@
 {
  "bit_parity": {
-  "of": 110,
-  "ok": 110
+  "of": 111,
+  "ok": 111
  },
  "closed_by": "Turns of the live Apple Silicon Vulkan and CUDA RSI-3 loops on a 16-inch M1 Max MacBook Pro verifier host, stamped in-band by scripts/rsi3_loop_fields.py. Keeps and dead ends both close; pre-schema rows and turns without parity evidence, a patch, or matched medians are skipped honestly rather than backfilled. The stager re-runs no measurements.",
- "commit": "ecb93b64c728348b80ae52a662500f99316767bd",
+ "commit": "1bb919f063b3988590768211b972e1172484d355",
  "goal": "G08",
  "input_traces": {
   "path": "data/receipts/g08_harvest_inputs.jsonl",
-  "rows": 910,
-  "rows_carrying_commit_sha": 854,
-  "rows_carrying_coreglass_profile": 854,
-  "rows_carrying_hardware_id": 854,
-  "rows_carrying_hypothesis": 854,
-  "sha256": "f425eaacdc1fcb1e44fb6d3d0c33b5156685c0db12da1cc1b856df73ddb13cf0"
+  "rows": 914,
+  "rows_carrying_commit_sha": 858,
+  "rows_carrying_coreglass_profile": 858,
+  "rows_carrying_hardware_id": 858,
+  "rows_carrying_hypothesis": 858,
+  "sha256": "04951e4663bf523310e6ff4e9a004442ca4b153875f056f2dddde1646644ee35"
  },
- "manifest_sha256": "5c8d80763b3b9b602d5fcab57c1275db856f538243ee46e6c8276b9cf3019652",
+ "manifest_sha256": "52b5835149b934c2a3c5583a0d7c60f3d3d0594ada9cbc9870507286e96d7761",
  "matched_abba": {
   "abba_rounds": [
    1,
@@ -24,8 +24,8 @@
   ],
   "by_family": {
    "dequantize_g64": {
-    "median": 1.2855,
-    "n": 19
+    "median": 1.2852,
+    "n": 20
    },
    "flash_decode_gqa_fp8_kv": {
     "median": 6.063,
@@ -108,41 +108,41 @@
     "n": 1
    }
   },
-  "receipts": 110,
+  "receipts": 111,
   "speedup_max": 40.666,
-  "speedup_median": 1.3079,
+  "speedup_median": 1.305,
   "speedup_min": 1.02,
-  "speedup_vs_compiled_median": 1.2852
+  "speedup_vs_compiled_median": 1.2849
  },
  "reproduce": "python3 scripts/rsi3_stage_verified_wins.py --traces data/receipts/g08_harvest_inputs.jsonl --out staged --trajectory-out staged/trajectories.jsonl --trajectory-target 500",
  "schema": "selfforge-g08-harvest-receipt/1",
- "timestamp_utc": "2026-12-31T02:23:47Z",
+ "timestamp_utc": "2026-12-31T02:27:58Z",
  "tool": "scripts/rsi3_stage_verified_wins.py",
  "trajectories": {
-  "added": 494,
+  "added": 497,
   "artifact_path": "data/receipts/g08_rsi3_trajectories.jsonl",
-  "artifact_sha256": "fe56b87fcdafd7e34cd67a4ef2fbb81e507dbd33f1d1b3dfbe81820a6d176149",
+  "artifact_sha256": "2231a6b95a755e277f7082c666a04e9775207af422946772e4a9bf7d1dd40706",
   "deferred": 0,
   "exit_code": 1,
   "previous": 0,
   "semantic_audit_first_problems": [],
   "semantic_audit_problem_count": 0,
-  "shortfall": 6,
-  "skipped": 416,
+  "shortfall": 3,
+  "skipped": 417,
   "skipped_reasons": {
-   "decision_keep_but_grade=reject": 4,
+   "decision_keep_but_grade=reject": 5,
    "invalid: bit_parity: needs both digests or max_abs_err": 182,
    "invalid: patch.diff: must be non-empty UTF-8 text": 5,
    "missing_hypothesis+commit_sha+coreglass_profile+hardware_id": 56,
    "patch_missing": 169
   },
   "target": 500,
-  "verified": 494
+  "verified": 497
  },
  "wins": {
-  "patches_written": 220,
+  "patches_written": 222,
   "runs_executed": 0,
-  "skipped_ties": 166,
-  "staged": 110
+  "skipped_ties": 167,
+  "staged": 111
  }
 }

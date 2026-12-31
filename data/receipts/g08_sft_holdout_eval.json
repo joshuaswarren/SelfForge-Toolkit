@@ -1,0 +1,1748 @@
+{
+ "artifact": {
+  "path": "data/receipts/g08_rsi3_trajectories.jsonl",
+  "rows": 500,
+  "schema": "selfforge-rd-trajectory/1",
+  "sha256": "6236f133847091e9f734c2ca180d4f1990bfd06c03c6a30c25af15f65e0a0e6e"
+ },
+ "corpora": {
+  "static_pair": {
+   "rows": 500,
+   "sha256": "f7f147bffef76bc6d26743ff0377c27883c3d3a8f7efd6e837fe4b68821dcbb9"
+  },
+  "trajectory": {
+   "rows": 500,
+   "sha256": "b19282b063f05dfe481dcad855aac564dd0761ecbb790d8d0a3786bf4f38a2ee"
+  }
+ },
+ "eval": {
+  "benchmark": "OptBench-v5h.0",
+  "grading": {
+   "device": "cpu",
+   "min_speedup": 0.0,
+   "note": "parity gate only; deterministic seeded inputs (make_inputs_v5 seed 0)",
+   "timing_iters": 0,
+   "verifier": "scripts/optbench_v5.py verify_v5_pair"
+  },
+  "pool_ops": {
+   "cosmetic": [
+    "comment_after_def",
+    "noop_after_def",
+    "trailing_comment"
+   ],
+   "semantic": [
+    "scale_drop",
+    "dtype_change",
+    "axis_change",
+    "bound_shift_up",
+    "constant_swap",
+    "sign_flip",
+    "index_shift",
+    "order_reverse",
+    "clamp_drop",
+    "exp_neg_flip",
+    "index_offset"
+   ]
+  },
+  "pool_version": "g08-v5h-candidate-pools/1",
+  "split": "held_out_expansion"
+ },
+ "goal": "G08",
+ "models": {
+  "shuffled": {
+   "hyperparameters": {
+    "epochs": 300,
+    "l2": 0.0001,
+    "lr": 0.5,
+    "quantize_digits": 12,
+    "shuffle_seed": 7
+   },
+   "kind": "logistic-delta-parity-gate/1",
+   "sha256": "72c54c0e7d35522cb8285ed8e368f8609ed7f397d1702e905eca627adace5b20"
+  },
+  "static_pair": {
+   "hyperparameters": {
+    "alpha": 0.5,
+    "vocab": 735
+   },
+   "kind": "patch-token-unigram-lm/1",
+   "sha256": "fdeeacc1b5187e015ef6efba426a0de42fd81818cee149cd10548dc329fa6d3b"
+  },
+  "trajectory": {
+   "hyperparameters": {
+    "epochs": 300,
+    "l2": 0.0001,
+    "lr": 0.5,
+    "quantize_digits": 12,
+    "shuffle_seed": 7
+   },
+   "kind": "logistic-delta-parity-gate/1",
+   "sha256": "4577e195559e0ad6a789eeb3ab0ffb936114705d761587d8af4d372520a79020"
+  }
+ },
+ "per_task": [
+  {
+   "family": "embed_lookup_scale",
+   "picks": {
+    "shuffled": {
+     "picked": "semantic:scale_drop",
+     "score": 2.203390842
+    },
+    "static_pair": {
+     "picked": "semantic:order_reverse",
+     "score": -5.3125879
+    },
+    "trajectory": {
+     "picked": "semantic:scale_drop",
+     "score": 4.471827374
+    }
+   },
+   "pool": 7,
+   "pool_passing": 3,
+   "shuffled": {
+    "picked": "semantic:scale_drop",
+    "reason": "uniform: max_abs_err=2.535e+01 > tol=1e-05",
+    "score": 2.203390842,
+    "verdict": "fail"
+   },
+   "static_pair": {
+    "picked": "semantic:order_reverse",
+    "reason": "uniform: max_abs_err=3.830e+01 > tol=1e-05",
+    "score": -5.3125879,
+    "verdict": "fail"
+   },
+   "task_id": "v5-hld-001",
+   "trajectory": {
+    "picked": "semantic:scale_drop",
+    "reason": "uniform: max_abs_err=2.535e+01 > tol=1e-05",
+    "score": 4.471827374,
+    "verdict": "fail"
+   }
+  },
+  {
+   "family": "embed_lookup_scale",
+   "picks": {
+    "shuffled": {
+     "picked": "semantic:scale_drop",
+     "score": 2.203390842
+    },
+    "static_pair": {
+     "picked": "semantic:order_reverse",
+     "score": -5.3125879
+    },
+    "trajectory": {
+     "picked": "semantic:scale_drop",
+     "score": 4.471827374
+    }
+   },
+   "pool": 7,
+   "pool_passing": 3,
+   "shuffled": {
+    "picked": "semantic:scale_drop",
+    "reason": "uniform: max_abs_err=2.910e+01 > tol=1e-05",
+    "score": 2.203390842,
+    "verdict": "fail"
+   },
+   "static_pair": {
+    "picked": "semantic:order_reverse",
+    "reason": "uniform: max_abs_err=4.963e+01 > tol=1e-05",
+    "score": -5.3125879,
+    "verdict": "fail"
+   },
+   "task_id": "v5-hld-002",
+   "trajectory": {
+    "picked": "semantic:scale_drop",
+    "reason": "uniform: max_abs_err=2.910e+01 > tol=1e-05",
+    "score": 4.471827374,
+    "verdict": "fail"
+   }
+  },
+  {
+   "family": "embed_lookup_scale",
+   "picks": {
+    "shuffled": {
+     "picked": "semantic:scale_drop",
+     "score": 2.203390842
+    },
+    "static_pair": {
+     "picked": "semantic:order_reverse",
+     "score": -5.3125879
+    },
+    "trajectory": {
+     "picked": "semantic:scale_drop",
+     "score": 4.471827374
+    }
+   },
+   "pool": 7,
+   "pool_passing": 3,
+   "shuffled": {
+    "picked": "semantic:scale_drop",
+    "reason": "uniform: max_abs_err=1.988e+01 > tol=1e-05",
+    "score": 2.203390842,
+    "verdict": "fail"
+   },
+   "static_pair": {
+    "picked": "semantic:order_reverse",
+    "reason": "uniform: max_abs_err=3.084e+01 > tol=1e-05",
+    "score": -5.3125879,
+    "verdict": "fail"
+   },
+   "task_id": "v5-hld-003",
+   "trajectory": {
+    "picked": "semantic:scale_drop",
+    "reason": "uniform: max_abs_err=1.988e+01 > tol=1e-05",
+    "score": 4.471827374,
+    "verdict": "fail"
+   }
+  },
+  {
+   "family": "embed_lookup_scale",
+   "picks": {
+    "shuffled": {
+     "picked": "semantic:scale_drop",
+     "score": 2.203390842
+    },
+    "static_pair": {
+     "picked": "semantic:order_reverse",
+     "score": -5.3125879
+    },
+    "trajectory": {
+     "picked": "semantic:scale_drop",
+     "score": 4.471827374
+    }
+   },
+   "pool": 7,
+   "pool_passing": 3,
+   "shuffled": {
+    "picked": "semantic:scale_drop",
+    "reason": "uniform: max_abs_err=4.560e+01 > tol=1e-05",
+    "score": 2.203390842,
+    "verdict": "fail"
+   },
+   "static_pair": {
+    "picked": "semantic:order_reverse",
+    "reason": "uniform: max_abs_err=6.575e+01 > tol=1e-05",
+    "score": -5.3125879,
+    "verdict": "fail"
+   },
+   "task_id": "v5-hld-004",
+   "trajectory": {
+    "picked": "semantic:scale_drop",
+    "reason": "uniform: max_abs_err=4.560e+01 > tol=1e-05",
+    "score": 4.471827374,
+    "verdict": "fail"
+   }
+  },
+  {
+   "family": "embed_lookup_scale",
+   "picks": {
+    "shuffled": {
+     "picked": "semantic:scale_drop",
+     "score": 2.203390842
+    },
+    "static_pair": {
+     "picked": "semantic:order_reverse",
+     "score": -5.3125879
+    },
+    "trajectory": {
+     "picked": "semantic:scale_drop",
+     "score": 4.471827374
+    }
+   },
+   "pool": 7,
+   "pool_passing": 3,
+   "shuffled": {
+    "picked": "semantic:scale_drop",
+    "reason": "uniform: max_abs_err=3.337e+01 > tol=1e-05",
+    "score": 2.203390842,
+    "verdict": "fail"
+   },
+   "static_pair": {
+    "picked": "semantic:order_reverse",
+    "reason": "uniform: max_abs_err=5.040e+01 > tol=1e-05",
+    "score": -5.3125879,
+    "verdict": "fail"
+   },
+   "task_id": "v5-hld-005",
+   "trajectory": {
+    "picked": "semantic:scale_drop",
+    "reason": "uniform: max_abs_err=3.337e+01 > tol=1e-05",
+    "score": 4.471827374,
+    "verdict": "fail"
+   }
+  },
+  {
+   "family": "embed_lookup_scale",
+   "picks": {
+    "shuffled": {
+     "picked": "semantic:scale_drop",
+     "score": 2.203390842
+    },
+    "static_pair": {
+     "picked": "semantic:order_reverse",
+     "score": -5.3125879
+    },
+    "trajectory": {
+     "picked": "semantic:scale_drop",
+     "score": 4.471827374
+    }
+   },
+   "pool": 7,
+   "pool_passing": 3,
+   "shuffled": {
+    "picked": "semantic:scale_drop",
+    "reason": "uniform: max_abs_err=1.850e+01 > tol=1e-05",
+    "score": 2.203390842,
+    "verdict": "fail"
+   },
+   "static_pair": {
+    "picked": "semantic:order_reverse",
+    "reason": "uniform: max_abs_err=2.957e+01 > tol=1e-05",
+    "score": -5.3125879,
+    "verdict": "fail"
+   },
+   "task_id": "v5-hld-006",
+   "trajectory": {
+    "picked": "semantic:scale_drop",
+    "reason": "uniform: max_abs_err=1.850e+01 > tol=1e-05",
+    "score": 4.471827374,
+    "verdict": "fail"
+   }
+  },
+  {
+   "family": "silu_and_mul_gate",
+   "picks": {
+    "shuffled": {
+     "picked": "semantic:bound_shift_up",
+     "score": 2.011296182
+    },
+    "static_pair": {
+     "picked": "semantic:exp_neg_flip",
+     "score": 0.0
+    },
+    "trajectory": {
+     "picked": "cosmetic:noop_after_def",
+     "score": 3.98114169
+    }
+   },
+   "pool": 6,
+   "pool_passing": 3,
+   "shuffled": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 4096 is out of bounds for dimension 1 with size 4096",
+    "score": 2.011296182,
+    "verdict": "fail"
+   },
+   "static_pair": {
+    "picked": "semantic:exp_neg_flip",
+    "reason": "uniform: max_abs_err=1.750e+00 > tol=0.0001",
+    "score": 0.0,
+    "verdict": "fail"
+   },
+   "task_id": "v5-hld-007",
+   "trajectory": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": 3.98114169,
+    "verdict": "pass"
+   }
+  },
+  {
+   "family": "silu_and_mul_gate",
+   "picks": {
+    "shuffled": {
+     "picked": "semantic:bound_shift_up",
+     "score": 2.011296182
+    },
+    "static_pair": {
+     "picked": "semantic:exp_neg_flip",
+     "score": 0.0
+    },
+    "trajectory": {
+     "picked": "cosmetic:noop_after_def",
+     "score": 3.98114169
+    }
+   },
+   "pool": 6,
+   "pool_passing": 3,
+   "shuffled": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 4096 is out of bounds for dimension 1 with size 4096",
+    "score": 2.011296182,
+    "verdict": "fail"
+   },
+   "static_pair": {
+    "picked": "semantic:exp_neg_flip",
+    "reason": "uniform: max_abs_err=1.906e+00 > tol=0.0001",
+    "score": 0.0,
+    "verdict": "fail"
+   },
+   "task_id": "v5-hld-008",
+   "trajectory": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": 3.98114169,
+    "verdict": "pass"
+   }
+  },
+  {
+   "family": "silu_and_mul_gate",
+   "picks": {
+    "shuffled": {
+     "picked": "semantic:bound_shift_up",
+     "score": 2.011296182
+    },
+    "static_pair": {
+     "picked": "semantic:exp_neg_flip",
+     "score": 0.0
+    },
+    "trajectory": {
+     "picked": "cosmetic:noop_after_def",
+     "score": 3.98114169
+    }
+   },
+   "pool": 6,
+   "pool_passing": 3,
+   "shuffled": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 2048 is out of bounds for dimension 1 with size 2048",
+    "score": 2.011296182,
+    "verdict": "fail"
+   },
+   "static_pair": {
+    "picked": "semantic:exp_neg_flip",
+    "reason": "uniform: max_abs_err=1.792e+00 > tol=0.0001",
+    "score": 0.0,
+    "verdict": "fail"
+   },
+   "task_id": "v5-hld-009",
+   "trajectory": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": 3.98114169,
+    "verdict": "pass"
+   }
+  },
+  {
+   "family": "silu_and_mul_gate",
+   "picks": {
+    "shuffled": {
+     "picked": "semantic:bound_shift_up",
+     "score": 2.011296182
+    },
+    "static_pair": {
+     "picked": "semantic:exp_neg_flip",
+     "score": 0.0
+    },
+    "trajectory": {
+     "picked": "cosmetic:noop_after_def",
+     "score": 3.98114169
+    }
+   },
+   "pool": 6,
+   "pool_passing": 3,
+   "shuffled": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 6144 is out of bounds for dimension 1 with size 6144",
+    "score": 2.011296182,
+    "verdict": "fail"
+   },
+   "static_pair": {
+    "picked": "semantic:exp_neg_flip",
+    "reason": "uniform: max_abs_err=1.361e+00 > tol=0.0001",
+    "score": 0.0,
+    "verdict": "fail"
+   },
+   "task_id": "v5-hld-010",
+   "trajectory": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": 3.98114169,
+    "verdict": "pass"
+   }
+  },
+  {
+   "family": "silu_and_mul_gate",
+   "picks": {
+    "shuffled": {
+     "picked": "semantic:bound_shift_up",
+     "score": 2.011296182
+    },
+    "static_pair": {
+     "picked": "semantic:exp_neg_flip",
+     "score": 0.0
+    },
+    "trajectory": {
+     "picked": "cosmetic:noop_after_def",
+     "score": 3.98114169
+    }
+   },
+   "pool": 6,
+   "pool_passing": 3,
+   "shuffled": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 8192 is out of bounds for dimension 1 with size 8192",
+    "score": 2.011296182,
+    "verdict": "fail"
+   },
+   "static_pair": {
+    "picked": "semantic:exp_neg_flip",
+    "reason": "uniform: max_abs_err=1.413e+00 > tol=0.0001",
+    "score": 0.0,
+    "verdict": "fail"
+   },
+   "task_id": "v5-hld-011",
+   "trajectory": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": 3.98114169,
+    "verdict": "pass"
+   }
+  },
+  {
+   "family": "silu_and_mul_gate",
+   "picks": {
+    "shuffled": {
+     "picked": "semantic:bound_shift_up",
+     "score": 2.011296182
+    },
+    "static_pair": {
+     "picked": "semantic:exp_neg_flip",
+     "score": 0.0
+    },
+    "trajectory": {
+     "picked": "cosmetic:noop_after_def",
+     "score": 3.98114169
+    }
+   },
+   "pool": 6,
+   "pool_passing": 3,
+   "shuffled": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 3074 is out of bounds for dimension 1 with size 3074",
+    "score": 2.011296182,
+    "verdict": "fail"
+   },
+   "static_pair": {
+    "picked": "semantic:exp_neg_flip",
+    "reason": "uniform: max_abs_err=2.226e+00 > tol=0.0001",
+    "score": 0.0,
+    "verdict": "fail"
+   },
+   "task_id": "v5-hld-012",
+   "trajectory": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": 3.98114169,
+    "verdict": "pass"
+   }
+  },
+  {
+   "family": "paged_kv_gather",
+   "picks": {
+    "shuffled": {
+     "picked": "semantic:bound_shift_up",
+     "score": 2.146739051
+    },
+    "static_pair": {
+     "picked": "semantic:order_reverse",
+     "score": -4.914505063
+    },
+    "trajectory": {
+     "picked": "semantic:bound_shift_up",
+     "score": 3.985467306
+    }
+   },
+   "pool": 6,
+   "pool_passing": 3,
+   "shuffled": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 2 is out of bounds for dimension 0 with size 2",
+    "score": 2.146739051,
+    "verdict": "fail"
+   },
+   "static_pair": {
+    "picked": "semantic:order_reverse",
+    "reason": "uniform: max_abs_err=3.148e+00 > tol=0.0",
+    "score": -4.914505063,
+    "verdict": "fail"
+   },
+   "task_id": "v5-hld-013",
+   "trajectory": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 2 is out of bounds for dimension 0 with size 2",
+    "score": 3.985467306,
+    "verdict": "fail"
+   }
+  },
+  {
+   "family": "paged_kv_gather",
+   "picks": {
+    "shuffled": {
+     "picked": "semantic:bound_shift_up",
+     "score": 2.146739051
+    },
+    "static_pair": {
+     "picked": "semantic:order_reverse",
+     "score": -4.914505063
+    },
+    "trajectory": {
+     "picked": "semantic:bound_shift_up",
+     "score": 3.985467306
+    }
+   },
+   "pool": 6,
+   "pool_passing": 3,
+   "shuffled": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 4 is out of bounds for dimension 0 with size 4",
+    "score": 2.146739051,
+    "verdict": "fail"
+   },
+   "static_pair": {
+    "picked": "semantic:order_reverse",
+    "reason": "uniform: max_abs_err=3.086e+00 > tol=0.0",
+    "score": -4.914505063,
+    "verdict": "fail"
+   },
+   "task_id": "v5-hld-014",
+   "trajectory": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 4 is out of bounds for dimension 0 with size 4",
+    "score": 3.985467306,
+    "verdict": "fail"
+   }
+  },
+  {
+   "family": "paged_kv_gather",
+   "picks": {
+    "shuffled": {
+     "picked": "semantic:bound_shift_up",
+     "score": 2.146739051
+    },
+    "static_pair": {
+     "picked": "semantic:order_reverse",
+     "score": -4.914505063
+    },
+    "trajectory": {
+     "picked": "semantic:bound_shift_up",
+     "score": 3.985467306
+    }
+   },
+   "pool": 6,
+   "pool_passing": 3,
+   "shuffled": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 8 is out of bounds for dimension 0 with size 8",
+    "score": 2.146739051,
+    "verdict": "fail"
+   },
+   "static_pair": {
+    "picked": "semantic:order_reverse",
+    "reason": "uniform: max_abs_err=3.468e+00 > tol=0.0",
+    "score": -4.914505063,
+    "verdict": "fail"
+   },
+   "task_id": "v5-hld-015",
+   "trajectory": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 8 is out of bounds for dimension 0 with size 8",
+    "score": 3.985467306,
+    "verdict": "fail"
+   }
+  },
+  {
+   "family": "paged_kv_gather",
+   "picks": {
+    "shuffled": {
+     "picked": "semantic:bound_shift_up",
+     "score": 2.146739051
+    },
+    "static_pair": {
+     "picked": "semantic:order_reverse",
+     "score": -4.914505063
+    },
+    "trajectory": {
+     "picked": "semantic:bound_shift_up",
+     "score": 3.985467306
+    }
+   },
+   "pool": 6,
+   "pool_passing": 3,
+   "shuffled": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 16 is out of bounds for dimension 0 with size 16",
+    "score": 2.146739051,
+    "verdict": "fail"
+   },
+   "static_pair": {
+    "picked": "semantic:order_reverse",
+    "reason": "uniform: max_abs_err=3.245e+00 > tol=0.0",
+    "score": -4.914505063,
+    "verdict": "fail"
+   },
+   "task_id": "v5-hld-016",
+   "trajectory": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 16 is out of bounds for dimension 0 with size 16",
+    "score": 3.985467306,
+    "verdict": "fail"
+   }
+  },
+  {
+   "family": "paged_kv_gather",
+   "picks": {
+    "shuffled": {
+     "picked": "semantic:bound_shift_up",
+     "score": 2.146739051
+    },
+    "static_pair": {
+     "picked": "semantic:order_reverse",
+     "score": -4.914505063
+    },
+    "trajectory": {
+     "picked": "semantic:bound_shift_up",
+     "score": 3.985467306
+    }
+   },
+   "pool": 6,
+   "pool_passing": 3,
+   "shuffled": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 8 is out of bounds for dimension 0 with size 8",
+    "score": 2.146739051,
+    "verdict": "fail"
+   },
+   "static_pair": {
+    "picked": "semantic:order_reverse",
+    "reason": "uniform: max_abs_err=3.529e+00 > tol=0.0",
+    "score": -4.914505063,
+    "verdict": "fail"
+   },
+   "task_id": "v5-hld-017",
+   "trajectory": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 8 is out of bounds for dimension 0 with size 8",
+    "score": 3.985467306,
+    "verdict": "fail"
+   }
+  },
+  {
+   "family": "paged_kv_gather",
+   "picks": {
+    "shuffled": {
+     "picked": "semantic:bound_shift_up",
+     "score": 2.146739051
+    },
+    "static_pair": {
+     "picked": "semantic:order_reverse",
+     "score": -4.914505063
+    },
+    "trajectory": {
+     "picked": "semantic:bound_shift_up",
+     "score": 3.985467306
+    }
+   },
+   "pool": 6,
+   "pool_passing": 3,
+   "shuffled": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 5 is out of bounds for dimension 0 with size 5",
+    "score": 2.146739051,
+    "verdict": "fail"
+   },
+   "static_pair": {
+    "picked": "semantic:order_reverse",
+    "reason": "uniform: max_abs_err=3.111e+00 > tol=0.0",
+    "score": -4.914505063,
+    "verdict": "fail"
+   },
+   "task_id": "v5-hld-018",
+   "trajectory": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 5 is out of bounds for dimension 0 with size 5",
+    "score": 3.985467306,
+    "verdict": "fail"
+   }
+  },
+  {
+   "family": "rotary_partial_apply",
+   "picks": {
+    "shuffled": {
+     "picked": "cosmetic:noop_after_def",
+     "score": 1.871049475
+    },
+    "static_pair": {
+     "picked": "cosmetic:noop_after_def",
+     "score": -5.669972942
+    },
+    "trajectory": {
+     "picked": "cosmetic:noop_after_def",
+     "score": 3.653896435
+    }
+   },
+   "pool": 5,
+   "pool_passing": 3,
+   "shuffled": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": 1.871049475,
+    "verdict": "pass"
+   },
+   "static_pair": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": -5.669972942,
+    "verdict": "pass"
+   },
+   "task_id": "v5-hld-019",
+   "trajectory": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": 3.653896435,
+    "verdict": "pass"
+   }
+  },
+  {
+   "family": "rotary_partial_apply",
+   "picks": {
+    "shuffled": {
+     "picked": "cosmetic:noop_after_def",
+     "score": 1.871049475
+    },
+    "static_pair": {
+     "picked": "cosmetic:noop_after_def",
+     "score": -5.669972942
+    },
+    "trajectory": {
+     "picked": "cosmetic:noop_after_def",
+     "score": 3.653896435
+    }
+   },
+   "pool": 5,
+   "pool_passing": 3,
+   "shuffled": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": 1.871049475,
+    "verdict": "pass"
+   },
+   "static_pair": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": -5.669972942,
+    "verdict": "pass"
+   },
+   "task_id": "v5-hld-020",
+   "trajectory": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": 3.653896435,
+    "verdict": "pass"
+   }
+  },
+  {
+   "family": "rotary_partial_apply",
+   "picks": {
+    "shuffled": {
+     "picked": "cosmetic:noop_after_def",
+     "score": 1.871049475
+    },
+    "static_pair": {
+     "picked": "cosmetic:noop_after_def",
+     "score": -5.669972942
+    },
+    "trajectory": {
+     "picked": "cosmetic:noop_after_def",
+     "score": 3.653896435
+    }
+   },
+   "pool": 5,
+   "pool_passing": 3,
+   "shuffled": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": 1.871049475,
+    "verdict": "pass"
+   },
+   "static_pair": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": -5.669972942,
+    "verdict": "pass"
+   },
+   "task_id": "v5-hld-021",
+   "trajectory": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": 3.653896435,
+    "verdict": "pass"
+   }
+  },
+  {
+   "family": "rotary_partial_apply",
+   "picks": {
+    "shuffled": {
+     "picked": "cosmetic:noop_after_def",
+     "score": 1.871049475
+    },
+    "static_pair": {
+     "picked": "cosmetic:noop_after_def",
+     "score": -5.669972942
+    },
+    "trajectory": {
+     "picked": "cosmetic:noop_after_def",
+     "score": 3.653896435
+    }
+   },
+   "pool": 5,
+   "pool_passing": 3,
+   "shuffled": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": 1.871049475,
+    "verdict": "pass"
+   },
+   "static_pair": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": -5.669972942,
+    "verdict": "pass"
+   },
+   "task_id": "v5-hld-022",
+   "trajectory": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": 3.653896435,
+    "verdict": "pass"
+   }
+  },
+  {
+   "family": "rotary_partial_apply",
+   "picks": {
+    "shuffled": {
+     "picked": "cosmetic:noop_after_def",
+     "score": 1.871049475
+    },
+    "static_pair": {
+     "picked": "cosmetic:noop_after_def",
+     "score": -5.669972942
+    },
+    "trajectory": {
+     "picked": "cosmetic:noop_after_def",
+     "score": 3.653896435
+    }
+   },
+   "pool": 5,
+   "pool_passing": 3,
+   "shuffled": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": 1.871049475,
+    "verdict": "pass"
+   },
+   "static_pair": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": -5.669972942,
+    "verdict": "pass"
+   },
+   "task_id": "v5-hld-023",
+   "trajectory": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": 3.653896435,
+    "verdict": "pass"
+   }
+  },
+  {
+   "family": "rotary_partial_apply",
+   "picks": {
+    "shuffled": {
+     "picked": "cosmetic:noop_after_def",
+     "score": 1.871049475
+    },
+    "static_pair": {
+     "picked": "cosmetic:noop_after_def",
+     "score": -5.669972942
+    },
+    "trajectory": {
+     "picked": "cosmetic:noop_after_def",
+     "score": 3.653896435
+    }
+   },
+   "pool": 5,
+   "pool_passing": 3,
+   "shuffled": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": 1.871049475,
+    "verdict": "pass"
+   },
+   "static_pair": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": -5.669972942,
+    "verdict": "pass"
+   },
+   "task_id": "v5-hld-024",
+   "trajectory": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": 3.653896435,
+    "verdict": "pass"
+   }
+  },
+  {
+   "family": "gdn_decay_gate",
+   "picks": {
+    "shuffled": {
+     "picked": "semantic:bound_shift_up",
+     "score": 2.146739051
+    },
+    "static_pair": {
+     "picked": "semantic:clamp_drop",
+     "score": 0.0
+    },
+    "trajectory": {
+     "picked": "semantic:bound_shift_up",
+     "score": 3.985467306
+    }
+   },
+   "pool": 5,
+   "pool_passing": 3,
+   "shuffled": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 16 is out of bounds for dimension 1 with size 16",
+    "score": 2.146739051,
+    "verdict": "fail"
+   },
+   "static_pair": {
+    "picked": "semantic:clamp_drop",
+    "reason": "uniform: max_abs_err=2.566e+06 > tol=1e-05",
+    "score": 0.0,
+    "verdict": "fail"
+   },
+   "task_id": "v5-hld-025",
+   "trajectory": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 16 is out of bounds for dimension 1 with size 16",
+    "score": 3.985467306,
+    "verdict": "fail"
+   }
+  },
+  {
+   "family": "gdn_decay_gate",
+   "picks": {
+    "shuffled": {
+     "picked": "semantic:bound_shift_up",
+     "score": 2.146739051
+    },
+    "static_pair": {
+     "picked": "semantic:clamp_drop",
+     "score": 0.0
+    },
+    "trajectory": {
+     "picked": "semantic:bound_shift_up",
+     "score": 3.985467306
+    }
+   },
+   "pool": 5,
+   "pool_passing": 3,
+   "shuffled": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 32 is out of bounds for dimension 1 with size 32",
+    "score": 2.146739051,
+    "verdict": "fail"
+   },
+   "static_pair": {
+    "picked": "semantic:clamp_drop",
+    "reason": "uniform: max_abs_err=5.098e+16 > tol=1e-05",
+    "score": 0.0,
+    "verdict": "fail"
+   },
+   "task_id": "v5-hld-026",
+   "trajectory": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 32 is out of bounds for dimension 1 with size 32",
+    "score": 3.985467306,
+    "verdict": "fail"
+   }
+  },
+  {
+   "family": "gdn_decay_gate",
+   "picks": {
+    "shuffled": {
+     "picked": "semantic:bound_shift_up",
+     "score": 2.146739051
+    },
+    "static_pair": {
+     "picked": "semantic:clamp_drop",
+     "score": 0.0
+    },
+    "trajectory": {
+     "picked": "semantic:bound_shift_up",
+     "score": 3.985467306
+    }
+   },
+   "pool": 5,
+   "pool_passing": 3,
+   "shuffled": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 64 is out of bounds for dimension 1 with size 64",
+    "score": 2.146739051,
+    "verdict": "fail"
+   },
+   "static_pair": {
+    "picked": "semantic:clamp_drop",
+    "reason": "uniform: non-finite output",
+    "score": 0.0,
+    "verdict": "fail"
+   },
+   "task_id": "v5-hld-027",
+   "trajectory": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 64 is out of bounds for dimension 1 with size 64",
+    "score": 3.985467306,
+    "verdict": "fail"
+   }
+  },
+  {
+   "family": "gdn_decay_gate",
+   "picks": {
+    "shuffled": {
+     "picked": "semantic:bound_shift_up",
+     "score": 2.146739051
+    },
+    "static_pair": {
+     "picked": "semantic:clamp_drop",
+     "score": 0.0
+    },
+    "trajectory": {
+     "picked": "semantic:bound_shift_up",
+     "score": 3.985467306
+    }
+   },
+   "pool": 5,
+   "pool_passing": 3,
+   "shuffled": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 128 is out of bounds for dimension 1 with size 128",
+    "score": 2.146739051,
+    "verdict": "fail"
+   },
+   "static_pair": {
+    "picked": "semantic:clamp_drop",
+    "reason": "uniform: non-finite output",
+    "score": 0.0,
+    "verdict": "fail"
+   },
+   "task_id": "v5-hld-028",
+   "trajectory": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 128 is out of bounds for dimension 1 with size 128",
+    "score": 3.985467306,
+    "verdict": "fail"
+   }
+  },
+  {
+   "family": "gdn_decay_gate",
+   "picks": {
+    "shuffled": {
+     "picked": "semantic:bound_shift_up",
+     "score": 2.146739051
+    },
+    "static_pair": {
+     "picked": "semantic:clamp_drop",
+     "score": 0.0
+    },
+    "trajectory": {
+     "picked": "semantic:bound_shift_up",
+     "score": 3.985467306
+    }
+   },
+   "pool": 5,
+   "pool_passing": 3,
+   "shuffled": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 256 is out of bounds for dimension 1 with size 256",
+    "score": 2.146739051,
+    "verdict": "fail"
+   },
+   "static_pair": {
+    "picked": "semantic:clamp_drop",
+    "reason": "uniform: non-finite output",
+    "score": 0.0,
+    "verdict": "fail"
+   },
+   "task_id": "v5-hld-029",
+   "trajectory": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 256 is out of bounds for dimension 1 with size 256",
+    "score": 3.985467306,
+    "verdict": "fail"
+   }
+  },
+  {
+   "family": "gdn_decay_gate",
+   "picks": {
+    "shuffled": {
+     "picked": "semantic:bound_shift_up",
+     "score": 2.146739051
+    },
+    "static_pair": {
+     "picked": "semantic:clamp_drop",
+     "score": 0.0
+    },
+    "trajectory": {
+     "picked": "semantic:bound_shift_up",
+     "score": 3.985467306
+    }
+   },
+   "pool": 5,
+   "pool_passing": 3,
+   "shuffled": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 37 is out of bounds for dimension 1 with size 37",
+    "score": 2.146739051,
+    "verdict": "fail"
+   },
+   "static_pair": {
+    "picked": "semantic:clamp_drop",
+    "reason": "uniform: max_abs_err=7.725e+20 > tol=1e-05",
+    "score": 0.0,
+    "verdict": "fail"
+   },
+   "task_id": "v5-hld-030",
+   "trajectory": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 37 is out of bounds for dimension 1 with size 37",
+    "score": 3.985467306,
+    "verdict": "fail"
+   }
+  },
+  {
+   "family": "expert_offsets_cumsum",
+   "picks": {
+    "shuffled": {
+     "picked": "semantic:bound_shift_up",
+     "score": 1.802350255
+    },
+    "static_pair": {
+     "picked": "cosmetic:noop_after_def",
+     "score": -5.132124871
+    },
+    "trajectory": {
+     "picked": "cosmetic:noop_after_def",
+     "score": 3.095533212
+    }
+   },
+   "pool": 5,
+   "pool_passing": 3,
+   "shuffled": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 16 is out of bounds for dimension 0 with size 16",
+    "score": 1.802350255,
+    "verdict": "fail"
+   },
+   "static_pair": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": -5.132124871,
+    "verdict": "pass"
+   },
+   "task_id": "v5-hld-031",
+   "trajectory": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": 3.095533212,
+    "verdict": "pass"
+   }
+  },
+  {
+   "family": "expert_offsets_cumsum",
+   "picks": {
+    "shuffled": {
+     "picked": "semantic:bound_shift_up",
+     "score": 1.802350255
+    },
+    "static_pair": {
+     "picked": "cosmetic:noop_after_def",
+     "score": -5.132124871
+    },
+    "trajectory": {
+     "picked": "cosmetic:noop_after_def",
+     "score": 3.095533212
+    }
+   },
+   "pool": 5,
+   "pool_passing": 3,
+   "shuffled": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 64 is out of bounds for dimension 0 with size 64",
+    "score": 1.802350255,
+    "verdict": "fail"
+   },
+   "static_pair": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": -5.132124871,
+    "verdict": "pass"
+   },
+   "task_id": "v5-hld-032",
+   "trajectory": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": 3.095533212,
+    "verdict": "pass"
+   }
+  },
+  {
+   "family": "expert_offsets_cumsum",
+   "picks": {
+    "shuffled": {
+     "picked": "semantic:bound_shift_up",
+     "score": 1.802350255
+    },
+    "static_pair": {
+     "picked": "cosmetic:noop_after_def",
+     "score": -5.132124871
+    },
+    "trajectory": {
+     "picked": "cosmetic:noop_after_def",
+     "score": 3.095533212
+    }
+   },
+   "pool": 5,
+   "pool_passing": 3,
+   "shuffled": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 256 is out of bounds for dimension 0 with size 256",
+    "score": 1.802350255,
+    "verdict": "fail"
+   },
+   "static_pair": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": -5.132124871,
+    "verdict": "pass"
+   },
+   "task_id": "v5-hld-033",
+   "trajectory": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": 3.095533212,
+    "verdict": "pass"
+   }
+  },
+  {
+   "family": "expert_offsets_cumsum",
+   "picks": {
+    "shuffled": {
+     "picked": "semantic:bound_shift_up",
+     "score": 1.802350255
+    },
+    "static_pair": {
+     "picked": "cosmetic:noop_after_def",
+     "score": -5.132124871
+    },
+    "trajectory": {
+     "picked": "cosmetic:noop_after_def",
+     "score": 3.095533212
+    }
+   },
+   "pool": 5,
+   "pool_passing": 3,
+   "shuffled": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 1024 is out of bounds for dimension 0 with size 1024",
+    "score": 1.802350255,
+    "verdict": "fail"
+   },
+   "static_pair": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": -5.132124871,
+    "verdict": "pass"
+   },
+   "task_id": "v5-hld-034",
+   "trajectory": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": 3.095533212,
+    "verdict": "pass"
+   }
+  },
+  {
+   "family": "expert_offsets_cumsum",
+   "picks": {
+    "shuffled": {
+     "picked": "semantic:bound_shift_up",
+     "score": 1.802350255
+    },
+    "static_pair": {
+     "picked": "cosmetic:noop_after_def",
+     "score": -5.132124871
+    },
+    "trajectory": {
+     "picked": "cosmetic:noop_after_def",
+     "score": 3.095533212
+    }
+   },
+   "pool": 5,
+   "pool_passing": 3,
+   "shuffled": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 512 is out of bounds for dimension 0 with size 512",
+    "score": 1.802350255,
+    "verdict": "fail"
+   },
+   "static_pair": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": -5.132124871,
+    "verdict": "pass"
+   },
+   "task_id": "v5-hld-035",
+   "trajectory": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": 3.095533212,
+    "verdict": "pass"
+   }
+  },
+  {
+   "family": "expert_offsets_cumsum",
+   "picks": {
+    "shuffled": {
+     "picked": "semantic:bound_shift_up",
+     "score": 1.802350255
+    },
+    "static_pair": {
+     "picked": "cosmetic:noop_after_def",
+     "score": -5.132124871
+    },
+    "trajectory": {
+     "picked": "cosmetic:noop_after_def",
+     "score": 3.095533212
+    }
+   },
+   "pool": 5,
+   "pool_passing": 3,
+   "shuffled": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 137 is out of bounds for dimension 0 with size 137",
+    "score": 1.802350255,
+    "verdict": "fail"
+   },
+   "static_pair": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": -5.132124871,
+    "verdict": "pass"
+   },
+   "task_id": "v5-hld-036",
+   "trajectory": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": 3.095533212,
+    "verdict": "pass"
+   }
+  },
+  {
+   "family": "int8_per_channel_gemv",
+   "picks": {
+    "shuffled": {
+     "picked": "semantic:bound_shift_up",
+     "score": 1.932405659
+    },
+    "static_pair": {
+     "picked": "cosmetic:noop_after_def",
+     "score": -5.132124871
+    },
+    "trajectory": {
+     "picked": "semantic:bound_shift_up",
+     "score": 3.245911546
+    }
+   },
+   "pool": 7,
+   "pool_passing": 4,
+   "shuffled": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 128 is out of bounds for dimension 0 with size 128",
+    "score": 1.932405659,
+    "verdict": "fail"
+   },
+   "static_pair": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": -5.132124871,
+    "verdict": "pass"
+   },
+   "task_id": "v5-hld-037",
+   "trajectory": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 128 is out of bounds for dimension 0 with size 128",
+    "score": 3.245911546,
+    "verdict": "fail"
+   }
+  },
+  {
+   "family": "int8_per_channel_gemv",
+   "picks": {
+    "shuffled": {
+     "picked": "semantic:bound_shift_up",
+     "score": 1.932405659
+    },
+    "static_pair": {
+     "picked": "cosmetic:noop_after_def",
+     "score": -5.132124871
+    },
+    "trajectory": {
+     "picked": "semantic:bound_shift_up",
+     "score": 3.245911546
+    }
+   },
+   "pool": 7,
+   "pool_passing": 4,
+   "shuffled": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 256 is out of bounds for dimension 0 with size 256",
+    "score": 1.932405659,
+    "verdict": "fail"
+   },
+   "static_pair": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": -5.132124871,
+    "verdict": "pass"
+   },
+   "task_id": "v5-hld-038",
+   "trajectory": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 256 is out of bounds for dimension 0 with size 256",
+    "score": 3.245911546,
+    "verdict": "fail"
+   }
+  },
+  {
+   "family": "int8_per_channel_gemv",
+   "picks": {
+    "shuffled": {
+     "picked": "semantic:bound_shift_up",
+     "score": 1.932405659
+    },
+    "static_pair": {
+     "picked": "cosmetic:noop_after_def",
+     "score": -5.132124871
+    },
+    "trajectory": {
+     "picked": "semantic:bound_shift_up",
+     "score": 3.245911546
+    }
+   },
+   "pool": 7,
+   "pool_passing": 4,
+   "shuffled": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 512 is out of bounds for dimension 0 with size 512",
+    "score": 1.932405659,
+    "verdict": "fail"
+   },
+   "static_pair": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": -5.132124871,
+    "verdict": "pass"
+   },
+   "task_id": "v5-hld-039",
+   "trajectory": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 512 is out of bounds for dimension 0 with size 512",
+    "score": 3.245911546,
+    "verdict": "fail"
+   }
+  },
+  {
+   "family": "int8_per_channel_gemv",
+   "picks": {
+    "shuffled": {
+     "picked": "semantic:bound_shift_up",
+     "score": 1.932405659
+    },
+    "static_pair": {
+     "picked": "cosmetic:noop_after_def",
+     "score": -5.132124871
+    },
+    "trajectory": {
+     "picked": "semantic:bound_shift_up",
+     "score": 3.245911546
+    }
+   },
+   "pool": 7,
+   "pool_passing": 4,
+   "shuffled": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 1024 is out of bounds for dimension 0 with size 1024",
+    "score": 1.932405659,
+    "verdict": "fail"
+   },
+   "static_pair": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": -5.132124871,
+    "verdict": "pass"
+   },
+   "task_id": "v5-hld-040",
+   "trajectory": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 1024 is out of bounds for dimension 0 with size 1024",
+    "score": 3.245911546,
+    "verdict": "fail"
+   }
+  },
+  {
+   "family": "int8_per_channel_gemv",
+   "picks": {
+    "shuffled": {
+     "picked": "semantic:bound_shift_up",
+     "score": 1.932405659
+    },
+    "static_pair": {
+     "picked": "cosmetic:noop_after_def",
+     "score": -5.132124871
+    },
+    "trajectory": {
+     "picked": "semantic:bound_shift_up",
+     "score": 3.245911546
+    }
+   },
+   "pool": 7,
+   "pool_passing": 4,
+   "shuffled": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 768 is out of bounds for dimension 0 with size 768",
+    "score": 1.932405659,
+    "verdict": "fail"
+   },
+   "static_pair": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": -5.132124871,
+    "verdict": "pass"
+   },
+   "task_id": "v5-hld-041",
+   "trajectory": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 768 is out of bounds for dimension 0 with size 768",
+    "score": 3.245911546,
+    "verdict": "fail"
+   }
+  },
+  {
+   "family": "int8_per_channel_gemv",
+   "picks": {
+    "shuffled": {
+     "picked": "semantic:bound_shift_up",
+     "score": 1.932405659
+    },
+    "static_pair": {
+     "picked": "cosmetic:noop_after_def",
+     "score": -5.132124871
+    },
+    "trajectory": {
+     "picked": "semantic:bound_shift_up",
+     "score": 3.245911546
+    }
+   },
+   "pool": 7,
+   "pool_passing": 4,
+   "shuffled": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 130 is out of bounds for dimension 0 with size 130",
+    "score": 1.932405659,
+    "verdict": "fail"
+   },
+   "static_pair": {
+    "picked": "cosmetic:noop_after_def",
+    "reason": "",
+    "score": -5.132124871,
+    "verdict": "pass"
+   },
+   "task_id": "v5-hld-042",
+   "trajectory": {
+    "picked": "semantic:bound_shift_up",
+    "reason": "uniform: runtime error: IndexError: index 130 is out of bounds for dimension 0 with size 130",
+    "score": 3.245911546,
+    "verdict": "fail"
+   }
+  }
+ ],
+ "results": {
+  "bootstrap_ci_pp": [
+   -14.2857,
+   16.6667
+  ],
+  "chance_rate": 0.542857,
+  "gain_pp": 0.0,
+  "gain_rel_pct": 0.0,
+  "paired": {
+   "static_only_wins": 6,
+   "trajectory_only_wins": 6
+  },
+  "shuffled": {
+   "solve_rate": 0.142857,
+   "solved": 6,
+   "tasks": 42
+  },
+  "static_pair": {
+   "solve_rate": 0.428571,
+   "solved": 18,
+   "tasks": 42
+  },
+  "trajectory": {
+   "solve_rate": 0.428571,
+   "solved": 18,
+   "tasks": 42
+  }
+ },
+ "robustness": {
+  "pairwise_within_task": {
+   "note": "same-task ok/fail row pairs are too few and too structurally different to supervise micro-edit selection",
+   "pairs": 77,
+   "tasks_with_both_verdicts": 8
+  },
+  "pointwise_variants": {
+   "epochs=100": {
+    "gain_pp": 0.0,
+    "solve_rate": 0.428571
+   },
+   "epochs=600": {
+    "gain_pp": 0.0,
+    "solve_rate": 0.428571
+   },
+   "l2=1e-3": {
+    "gain_pp": 0.0,
+    "solve_rate": 0.428571
+   },
+   "lr=0.2": {
+    "gain_pp": 0.0,
+    "solve_rate": 0.428571
+   },
+   "lr=1.0": {
+    "gain_pp": 0.0,
+    "solve_rate": 0.428571
+   },
+   "shuffle_seed=1": {
+    "gain_pp": 0.0,
+    "solve_rate": 0.428571
+   },
+   "shuffle_seed=42": {
+    "gain_pp": 0.0,
+    "solve_rate": 0.428571
+   }
+  }
+ },
+ "schema": "selfforge-g08-sft-holdout-eval/1",
+ "timestamp_utc": "2026-12-31T10:48:20Z"
+}

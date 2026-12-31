@@ -4,18 +4,18 @@
   "ok": 110
  },
  "closed_by": "Turns of the live Apple Silicon Vulkan and CUDA RSI-3 loops on a 16-inch M1 Max MacBook Pro verifier host, stamped in-band by scripts/rsi3_loop_fields.py. Keeps and dead ends both close; pre-schema rows and turns without parity evidence, a patch, or matched medians are skipped honestly rather than backfilled. The stager re-runs no measurements.",
- "commit": "0b28cd3581251e41b102bdbf7b8d1da688673a69",
+ "commit": "ecb93b64c728348b80ae52a662500f99316767bd",
  "goal": "G08",
  "input_traces": {
   "path": "data/receipts/g08_harvest_inputs.jsonl",
-  "rows": 906,
-  "rows_carrying_commit_sha": 850,
-  "rows_carrying_coreglass_profile": 850,
-  "rows_carrying_hardware_id": 850,
-  "rows_carrying_hypothesis": 850,
-  "sha256": "a7edebc6ad71d00113b8114c663cb2cf88220392ac64a5484fbb7a3e8f2eef15"
+  "rows": 910,
+  "rows_carrying_commit_sha": 854,
+  "rows_carrying_coreglass_profile": 854,
+  "rows_carrying_hardware_id": 854,
+  "rows_carrying_hypothesis": 854,
+  "sha256": "f425eaacdc1fcb1e44fb6d3d0c33b5156685c0db12da1cc1b856df73ddb13cf0"
  },
- "manifest_sha256": "2b32aa57fc5711f1ec220a55bc1925a1a67e898479f2cb55eda80dc37a958b16",
+ "manifest_sha256": "5c8d80763b3b9b602d5fcab57c1275db856f538243ee46e6c8276b9cf3019652",
  "matched_abba": {
   "abba_rounds": [
    1,
@@ -116,28 +116,28 @@
  },
  "reproduce": "python3 scripts/rsi3_stage_verified_wins.py --traces data/receipts/g08_harvest_inputs.jsonl --out staged --trajectory-out staged/trajectories.jsonl --trajectory-target 500",
  "schema": "selfforge-g08-harvest-receipt/1",
- "timestamp_utc": "2026-12-31T02:19:35Z",
+ "timestamp_utc": "2026-12-31T02:23:47Z",
  "tool": "scripts/rsi3_stage_verified_wins.py",
  "trajectories": {
-  "added": 492,
+  "added": 494,
   "artifact_path": "data/receipts/g08_rsi3_trajectories.jsonl",
-  "artifact_sha256": "a308a010657daebbc8e3daa044177f206ac51a8220919b337d636dae33c60ba6",
+  "artifact_sha256": "fe56b87fcdafd7e34cd67a4ef2fbb81e507dbd33f1d1b3dfbe81820a6d176149",
   "deferred": 0,
   "exit_code": 1,
   "previous": 0,
   "semantic_audit_first_problems": [],
   "semantic_audit_problem_count": 0,
-  "shortfall": 8,
-  "skipped": 414,
+  "shortfall": 6,
+  "skipped": 416,
   "skipped_reasons": {
    "decision_keep_but_grade=reject": 4,
-   "invalid: bit_parity: needs both digests or max_abs_err": 180,
+   "invalid: bit_parity: needs both digests or max_abs_err": 182,
    "invalid: patch.diff: must be non-empty UTF-8 text": 5,
    "missing_hypothesis+commit_sha+coreglass_profile+hardware_id": 56,
    "patch_missing": 169
   },
   "target": 500,
-  "verified": 492
+  "verified": 494
  },
  "wins": {
   "patches_written": 220,

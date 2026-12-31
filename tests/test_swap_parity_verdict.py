@@ -20,6 +20,8 @@ RECEIPTS = ROOT / "data" / "receipts"
 RECEIPT = RECEIPTS / "swap_live_replay_llama3_base_52755248292.json"
 QWEN_RECEIPT = RECEIPTS / "swap_live_replay_qwen2_52755248292.json"
 GATE_RECEIPT = RECEIPTS / "swap_replay_gate_52798309647.json"
+BASE_MODEL_TAG_RECEIPT = RECEIPTS / "swap_replay_base_model_tag_52850884126.json"
+UPGRADE_PACK_MANIFEST = ROOT / "data" / "upgrade-pack-manifest.json"
 BASELINE_RECEIPT = RECEIPTS / "swap_replay_llama3_to_qwen2_2026-12-29.json"
 
 
@@ -100,6 +102,40 @@ def test_the_recorded_main_run_replayed_the_gate_pack_at_100_percent_on_both_swa
         assert swap["parity"] == 1 and evals["passed"] == evals["cases"] == 158
         assert swap["failures"]["passed"] == swap["failures"]["records"] == 3
         assert swap["memory"]["passed"] == swap["memory"]["probes"] == 4
+
+
+def test_the_recorded_base_model_tag_run_replayed_the_gate_pack_at_100_percent_on_both_swaps(pack):
+    """Run 52850884126: the first run the base-model/** tag trigger fired (tag base-model/qwen2-7b)."""
+    recorded = json.loads(BASE_MODEL_TAG_RECEIPT.read_text())
+    assert recorded["pack"]["manifest_sha256"] == upgrade_pack.verify_pack(pack).manifest["manifest_sha256"]
+    assert recorded["pass"] is True and [swap["model"] for swap in recorded["swaps"]] == [LLAMA, QWEN]
+    assert (recorded["aggregate"]["passed"], recorded["aggregate"]["total"],
+            recorded["aggregate"]["pass_rate"]) == (330, 330, 1.0)
+    for swap in recorded["swaps"]:
+        evals = swap["tokenization"]["evals"]
+        assert swap["parity"] == 1 and evals["passed"] == evals["cases"] == 158
+        assert swap["failures"]["passed"] == swap["failures"]["records"] == 3
+        remnic = swap["memory"]["detail"]["remnic"]
+        assert remnic["passed"] == remnic["probes"] == 4 and remnic["records_verified"] == 3
+
+
+def test_the_upgrade_pack_manifest_records_the_base_model_tag_run_at_100_percent(pack):
+    manifest = json.loads(UPGRADE_PACK_MANIFEST.read_text())
+    assert manifest["schema"] == "selfforge/upgrade-pack-manifest/v1"
+    entry = next(e for e in manifest["entries"] if e["base_model_tag"] == "base-model/qwen2-7b")
+    receipt_bytes = BASE_MODEL_TAG_RECEIPT.read_bytes()
+    recorded = json.loads(receipt_bytes)
+    canonical = json.dumps(recorded, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    assert entry["receipt"] == "data/receipts/swap_replay_base_model_tag_52850884126.json"
+    assert entry["receipt_sha256"] == hashlib.sha256(receipt_bytes).hexdigest()
+    assert entry["verdict_sha256"] == hashlib.sha256(canonical).hexdigest()
+    assert entry["pack_manifest_sha256"] == recorded["pack"]["manifest_sha256"]
+    assert entry["pack_manifest_sha256"] == upgrade_pack.verify_pack(pack).manifest["manifest_sha256"]
+    assert entry["swaps"] == [swap["model"] for swap in recorded["swaps"]] == [LLAMA, QWEN]
+    assert (entry["pass_rate"], entry["passed"], entry["total"]) == (1.0, 330, 330)
+    assert (entry["pass_rate"], entry["passed"], entry["total"]) == (
+        recorded["aggregate"]["pass_rate"], recorded["aggregate"]["passed"], recorded["aggregate"]["total"])
+    assert entry["run_id"] == 52850884126
 
 
 def test_an_offline_miss_fails_the_verdict(judge):

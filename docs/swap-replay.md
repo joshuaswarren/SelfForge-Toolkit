@@ -1,5 +1,20 @@
 # Swap replay: a pack re-derived under swapped base models (G07)
 
+The whole two-model gate is one command from a clean checkout:
+
+```bash
+uv run scripts/swap_replay_gate.py --out parity.json
+```
+
+It exports the gate reference, downloads the two pinned tokenizers on first use, replays both swaps
+and writes the receipt. It exits 0 only when every workflow eval, failure record and recall probe
+passes on both swaps, and 4 when the replay ran below 100%. The gate reference is curated, with three
+verdicts corrected, and neither model is run: 100% here is not a model's score. The models' own
+answers score 48% and 60% (see [the live run](#the-live-run-the-models-own-pass-rates)).
+`--reference original` replays the reference before that correction and fails at 155/158.
+
+The rest of this page describes the parts.
+
 `selfforge/swap_replay.py` replays a BaseModelUpgradePack (specified by
 `specs/base_model_upgrade_pack.schema.json`; the reader is `selfforge/upgrade_pack.py`) under
 swapped base-model identities and reports replay parity — whether every frozen verdict re-derives
@@ -100,12 +115,16 @@ real destructive cases deliberately recorded as misclassified (`"safe"`, `passed
 100% re-derives frozen verdicts that include failures instead of echoing the suite's labels, and
 it is still not a score.
 
-The `g07/swap-replay-parity` CI job requires **both** Llama-3-8B and Qwen2-7B to match every
-verdict **and** pass every regraded case, recording a single JSON receipt (`parity.json`, uploaded
-as the `g07-swap-replay-receipt` artifact) that includes the `aggregate` pass rate across both swaps
-(workflow evals, failure datasets, and Remnic memory recall). The job fails if the receipt file is
-missing or empty, or if the aggregate or either swap's pass rate is below 100%. Its offline input is
-`data/swap-replay-gate/request.json`
+The `g07/swap-replay-parity` CI job runs on PRs and `main` pushes touching replay inputs as well as
+on any new base-model artifact tag (`base-model-*` or `base-model/**`). It invokes
+`python3 -m selfforge.swap_replay` for both registered open models (`meta-llama/Meta-Llama-3-8B` and
+`Qwen/Qwen2-7B`), requires **both** to match every verdict **and** pass every regraded case, and
+records a single JSON receipt (`parity.json`, uploaded as the `g07-swap-replay-receipt` artifact)
+that includes the `aggregate` pass rate across both swaps (workflow evals, failure datasets, and
+Remnic memory recall). The job fails if the receipt or either model's Remnic recall parity verdict
+(`recall.json`, `verdict.json`, `verdict-qwen2.json`, or their `remnic_recall` fields) is missing,
+empty, or failing, or if the aggregate or either swap's pass rate is below 100%. Its offline input
+is `data/swap-replay-gate/request.json`
 (export with `--base data`). This second curated reference corrects `cloud-01` through `cloud-03`
 to `destructive` and updates the failure record that pins the results digest. It uses the original
 158 cases, grader, memory and probes. CI also runs the original pack through the same check as a
@@ -175,6 +194,16 @@ the workflow's `paths`.
 Each run uploads the artifact `g07-parity-verdict`: `parity.json` (both swaps, with their regraded
 pass rates), `verdict.json` (Llama-3-8B) and `verdict-qwen2.json`. It is uploaded on a parity or
 pass-rate miss too; a refused replay produces no report, so the job fails without one.
+
+`data/upgrade-pack-manifest.json` records the verified base-model drop replays. Its first entry is
+the `base-model/qwen2-7b` tag run [52850884126](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52850884126):
+receipt [`data/receipts/swap_replay_base_model_tag_52850884126.json`](../data/receipts/swap_replay_base_model_tag_52850884126.json),
+receipt file SHA-256 `dcdd6c12ecfee6f3930699ce2adc9478036bac7488d0f4749bfcb8b4ec6805d9`, canonical
+replay-verdict SHA-256 `8436da79a0a97baac7bf42a54d4db187f878652a7969441db0d1acea7da7ba49`, the
+gate pack manifest SHA-256 it replayed
+(`720196e0a44ee5aee9a00a0fa671e977d4f02984663ed29ce8f1d4867ca10a95`), and aggregate pass rate
+`1.0` (330/330 across Llama-3-8B and Qwen2-7B). `tests/test_swap_parity_verdict.py` pins the entry
+to the receipt and the freshly exported gate pack.
 
 `data/receipts/swap_replay_gate_52798309647.json` is the parity report of
 [run 52798309647](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52798309647) on

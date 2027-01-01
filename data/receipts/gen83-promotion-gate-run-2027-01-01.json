@@ -1,0 +1,120 @@
+{
+  "schema": "gen83-promotion-gate-run/1",
+  "goal": "G54",
+  "date": "2027-01-01",
+  "decision": "pending",
+  "promoted": false,
+  "summary": "Gen-8.3 promotion gate landed and verified, but no eval evidence exists in the tree: no data/receipts/gen83/* or data/receipts/gen82/* bundles, no GPU/torch in this host, and the only real 35B-A3B artifact (Forge adapter dh-57db786d, base Qwen/Qwen4-35B-A3B) was never evaluated. The gate correctly reports pending/vacuous (exit 0), not a promotion. Landing this receipt plus the gate does NOT promote Gen-8.3.",
+  "base_commit": "034027e8fcf7220cb07954ace20b82d266a4f21f",
+  "base_origin_main": "475ab3650ebcb8de45fea3396c01f7d15e5006d3",
+  "gate": {
+    "negative_control": {
+      "exit": 0,
+      "cases_passed": 11,
+      "cases": [
+        "honest: promote",
+        "optbench-v4-tie: hold",
+        "optbench-v5h-tie: hold",
+        "optbench-v4-regression: hold",
+        "canary-47: hold",
+        "canary-holds-without-a-publishing-change: hold",
+        "general-4: hold",
+        "prefix-leak: hold",
+        "baseline-missing: hold",
+        "receipt-missing: hold",
+        "vacuous: pending"
+      ]
+    },
+    "check": {
+      "command": "python3 scripts/gen83_ci_gate.py check --base origin/main",
+      "exit": 0,
+      "stderr": "gen83_ci_gate: no Gen-8.3 promotion evidence in the tree and the publishing surface is untouched",
+      "rows": [
+        {
+          "family": "12B-Dense",
+          "state": "unevaluated",
+          "decision": "hold",
+          "reasons": [
+            "no candidate receipt at the pinned path data/receipts/gen83/12b-dense/receipt.json"
+          ],
+          "optbench": {},
+          "floors": {},
+          "prefix_leaks": null,
+          "artifact_sha256": null,
+          "receipt_sha256": null
+        },
+        {
+          "family": "30B-Dense",
+          "state": "unevaluated",
+          "decision": "hold",
+          "reasons": [
+            "no candidate receipt at the pinned path data/receipts/gen83/30b-dense/receipt.json"
+          ],
+          "optbench": {},
+          "floors": {},
+          "prefix_leaks": null,
+          "artifact_sha256": null,
+          "receipt_sha256": null
+        },
+        {
+          "family": "35B-A3B",
+          "state": "unevaluated",
+          "decision": "hold",
+          "reasons": [
+            "no candidate receipt at the pinned path data/receipts/gen83/35b-a3b/receipt.json"
+          ],
+          "optbench": {},
+          "floors": {},
+          "prefix_leaks": null,
+          "artifact_sha256": null,
+          "receipt_sha256": null
+        }
+      ]
+    },
+    "tests": {
+      "command": "python3 -m pytest tests/test_gen83_ci_gate.py tests/test_gen83_compare_and_promote.py -q",
+      "result": "46 passed"
+    }
+  },
+  "policy": {
+    "min_optbench_delta_passes": 1,
+    "min_coding_canary_50": 48,
+    "min_general_5": 5,
+    "max_prefix_leaks": 0
+  },
+  "evidence_files": {
+    "scripts/gen83_ci_gate.py": {
+      "sha256": "b203caa88ea191f7a74c33811419093421233971dc123fdb7bbff850d237f42c",
+      "source": "origin/g54/gen83-promotion-ci d67490ac65a0064d0acb59bb53c6871f2d791453"
+    },
+    "configs/gen83-promotion-ci.json": {
+      "sha256": "7a1cd5b8612a4d18986e73166b4d291655692a810fb603d7af6611e3edd30e55",
+      "source": "origin/g54/gen83-promotion-ci d67490ac65a0064d0acb59bb53c6871f2d791453"
+    },
+    "docs/gen83-promotion-ci.md": {
+      "sha256": "0ede68c66a84900466260f3f8e1d9ad4a5587802d09e03294a911c448eed2fcf",
+      "source": "origin/g54/gen83-promotion-ci d67490ac65a0064d0acb59bb53c6871f2d791453"
+    },
+    ".github/workflows/gen83-promotion-gate.yml": {
+      "sha256": "f1c075ca83c477bdafb758ab3e2e3b0f8ad9a5ae26bce1be21504834f00841e7",
+      "source": "origin/g54/gen83-promotion-ci d67490ac65a0064d0acb59bb53c6871f2d791453"
+    },
+    "tests/test_gen83_ci_gate.py": {
+      "sha256": "a99a8d3c243686aa259278775e188a40b1cf216167c5fdd863ecf01c93ceef03",
+      "source": "origin/g54/gen83-promotion-ci d67490ac65a0064d0acb59bb53c6871f2d791453"
+    }
+  },
+  "35b_a3b_candidate_artifact": {
+    "source": "origin/g54/gen83-35b-a3b-forge-run ec6a6e69a8da1d6a1b5a37c9fa6a2578074cc827",
+    "base_repo": "Qwen/Qwen4-35B-A3B",
+    "base_revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+    "adapter_model_safetensors_sha256": "ac7eedc81d350155cc7ce0148cfa599de9446f25075d10a1216b81eb11770bf9",
+    "checkpoint_tar_sha256": "092caca1c5310f61d9648d417f84681e9b402d4fe5744008f4f6bf30e9991bb1",
+    "evaluated": false
+  },
+  "blocking_missing_evidence": [
+    "data/receipts/gen83/35b-a3b/receipt.json (gen83-eval-receipt/1, generation 8.3, full-157 bundle)",
+    "data/receipts/gen82/35b-a3b/receipt.json (generation 8.2, OptBench legs)",
+    "candidate + baseline bundles for 12B-Dense and 30B-Dense (batch promotion requires all three)"
+  ]
+}

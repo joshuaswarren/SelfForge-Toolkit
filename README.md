@@ -605,6 +605,10 @@ licenses + provenance beside each tree):
   formats; a rollout is exported only with a passing receipt from all four
   oracles, and every row carries its source line's SHA-256 (G21); see
   `docs/distill-export.md`
+- `scripts/g21_sft_artifact.py` — the strict builder for a full captured
+  batch: gates on `scripts/g21_rollout_gate.py` (300+ rollouts, a passing
+  local receipt per line), then requires every rollout to render for both
+  students, and writes an artifact bound to both source files (G21)
 - `scripts/verify_594b_rollouts.py` — offline grades for captured Inkling 2
   Small (594B) rollouts: one `selfforge-594b-rollout-receipt/1` JSONL row
   per sample, verified by the local OptBench-v5 (CUDA), OptBench-Apple
@@ -614,13 +618,25 @@ licenses + provenance beside each tree):
   submitted `samples.jsonl` + `receipts.jsonl` batch (300+ rollouts) has
   a matching local CUDA, Metal or unit pass; `ci` runs its positive and
   negative controls on every PR
+- `scripts/g21_sft_artifact.py` — turns a batch that clears that gate into
+  SelfForge-12B and SelfForge-35B SFT files with `SHA256SUMS` and a receipt
+  that lists every source rollout hash; `--verify` rebuilds and compares
 - `scripts/verify_model.py` — generation + 0/10 refusal gate
+- `scripts/fireworks_594b_client.py` — Fireworks 594B rollout sampling with
+  hard $0 free-tier quota tracking and a session receipt at 300+ rollouts
+  (`docs/fireworks-594b-sampling.md`)
 - `scripts/eval_heldout.py` — frozen held-out + safety/format probes
 - `scripts/heldout_math.py` — frozen held-out math split (56 tasks across 8
   domains, each a statement with its exact expected result) behind a loader
   that refuses mutation: a byte pin on the committed fixture and a content pin
   on the task table, frozen rows, canonical answers only, and deterministic
   rational grading with no judge model; see `docs/heldout-math.md`
+- `scripts/run_math_benchmark.py` — runs that split once and writes
+  `benchmark_report.json`; a task tagged `verification: formal_lan` must carry
+  a passing Lean 4 kernel receipt, so a refused/missing proof refuses the run
+  (exit 44) and an ungraded one is inconclusive (exit 3) even when every scored
+  answer is right. `scripts/math_formal_receipt_gate.py` runs the CI red/green
+  controls for that rule against the real kernel
 - `scripts/merge_adapter.py` — CPU adapter merge (no GPU needed); casts
   floating-point tensors only, integer buffers pass through bit-exact
 - `scripts/residual_pair_fusion.py` — fuses an RL LoRA into the fp16 low-rank
@@ -655,6 +671,10 @@ licenses + provenance beside each tree):
 - `scripts/kernel_spec_prover.py` — SMT-LIB/z3 kernel specification proof
   runner with training/verification splits and a machine-checkable receipt;
   see `docs/kernel-spec-proofs.md`
+- `scripts/lean_kernel_spec_prover.py` — Lean 4 counterpart of the same
+  kernel-spec track (`specs/kernel/lean/`): proves the contracts with the
+  pinned Lean kernel, pins each theorem's statement, and gates every PR on a
+  machine-checkable receipt; see `docs/kernel-spec-proofs.md`
 - `scripts/artrl_rewriter.py` — ArtRL trace-guided task rewriter for
   zero-variance OptBench groups + decoupled blind RSI-Audit verifier +
   frozen held-out isolation
@@ -736,8 +756,20 @@ licenses + provenance beside each tree):
   parity, matched ABBA, keep/revert decision) with hardware id, commit SHA,
   before/after medians and a dead-end tag. The decision is derived from the
   measurements. Recorded by `campaign_state.py trajectory` (RSI-1) and
-  `rsi3_stage_verified_wins.py --trajectory-out` (RSI-3); see
+  `rsi3_stage_verified_wins.py --trajectory-out` (RSI-3); the G08 count gate
+  byte-recomputes the committed artifact and audits every row back to its
+  harvested evidence (`scripts/g08_final_evidence_audit.py`); see
   `docs/rd-trajectory.md`
+- `scripts/g08_sft_holdout_eval.py`: what did the trajectory SFT artifact
+  (525 rows at this harvest) buy over mining the same turns as static code
+  pairs? Both corpora render
+  from the same rows (the trajectory arm carries the measured verdicts, the
+  static-pair arm carries nothing verdict-shaped); each trains a checksummed
+  student and both are scored on the frozen OptBench-v5h holdout by selecting
+  among deterministic candidate pools graded live by the real `verify_v5_pair`
+  parity gate, with a shuffled-verdict control and full hyperparameter
+  robustness probes in the receipt. The >= 5 pp goal gate is wired and
+  honestly short so far; see `docs/g08-sft-holdout-eval.md`
 - `scripts/sample_efficiency_ablation.py`: does step-level credit need fewer
   verified traces than outcome reward? Same three budgets, scored by solve rate
   on the OptBench-v5h and OptBench-Apple held-out tasks, with a shuffled-credit

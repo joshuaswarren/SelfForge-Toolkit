@@ -7,7 +7,21 @@ Stdlib-only, deterministic, CPU-only; no GPU, network service, or teacher
 checkpoint.
 
 A *win* here is narrow: a rollout the local verifier scored as a pass on all
-four oracles. The exporter will not export anything else.
+four oracles (`kernel`, `inference`, `rsi`, `remnic`). The `distill_export.py`
+CLI will not export anything else. The two callers that already grade their own
+units — the Fireworks sampler and the strict builder — say so through
+`prescreened` and are labelled that way on the receipt.
+
+Two entry points share this exporter:
+
+* `scripts/distill_export.py` — the four-oracle CLI, bound to per-rollout
+  `selfforge-594b-rollout-receipt/2` receipts.
+* `scripts/g21_sft_artifact.py` — the strict builder for a full captured batch:
+  it clears `scripts/g21_rollout_gate.py` (300+ rollouts, a passing local
+  verifier receipt for every line) and then requires every rollout to render
+  for both students.
+
+Neither writes a file on refusal, and both produce a checksummed artifact.
 
 ## Fail-closed pipeline
 
@@ -127,6 +141,33 @@ A worked sample lives in `data/distill_export_sample/`: 5 traces, 4 four-pass
 wins (one of which Gemma cannot render) and 1 corrupted control that has no
 receipt, with `oracle-receipts.jsonl`, the receipt and `SHA256SUMS`. Each SFT
 row's `input_sha256` matches the digest of the source line it came from.
+
+## Source-bound artifact
+
+`distill_export.py` skips rejected rows and does not record its source file.
+To train from a full captured batch, use the strict builder:
+
+```sh
+python3 scripts/g21_sft_artifact.py --samples samples.jsonl --receipts receipts.jsonl --out-dir out
+python3 scripts/g21_sft_artifact.py --samples samples.jsonl --receipts receipts.jsonl --verify out
+(cd out && sha256sum -c SHA256SUMS)
+```
+
+The batch must clear `scripts/g21_rollout_gate.py` (300+ rollouts, a local pass
+for every line) and every rollout must render for both students; otherwise
+nothing is written and the exit code is 44. `receipt.json`
+(`selfforge-g21-sft-artifact/1`) records the SHA-256 of both source files, each
+rollout's `input_sha256` and `trace_sha256` in source order, and each SFT file's
+digest, row count and `distinct_texts`. `--verify` rebuilds the artifact from
+the source files and compares every byte. `sha256sum -c` checks integrity only.
+Receipts are unsigned, so neither check proves who sampled or graded a rollout.
+
+The builder prescreens: it does not run the four oracles, so its export receipt
+records `prescreened: scripts.g21_rollout_gate.local_verifier` under `oracle`
+and its rows carry no `oracles` passes. That is deliberate — a builder that
+graded every line with one local verifier must not present a batch as
+four-oracle verified, which is the check `distill_export.py --oracle-receipts`
+exists to make.
 
 ## Tests
 

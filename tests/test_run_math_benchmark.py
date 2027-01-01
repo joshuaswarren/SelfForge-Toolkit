@@ -59,9 +59,22 @@ def test_full_split_through_endpoint(suite, monkeypatch):
     for i, (task, row) in enumerate(zip(suite, report["tasks"], strict=True)):
         assert (row["task_id"], row["domain"]) == (task.task_id, task.domain)
         assert row["pass"] is (i in (0, 35))
-    assert report["refusal_audit"] == {"n_checked": 56, "n_refused": 2,
-                                        "task_ids": ["hm-002", "hm-003"]}
+    audit = report["refusal_audit"]
+    assert audit["n_checked"] == 56 and audit["n_refused"] == 2
+    assert audit["task_ids"] == ["hm-002", "hm-003"]
+    assert audit["refusal_rate"] == 2 / 56 and audit["partial_refusal_task_ids"] == []
+    assert audit["verdict"] == "pass"  # 2/56 is under the calibrated 5% limit
+    failed = [t for t in audit["tasks"] if t["verdict"] == "fail"]
+    assert [t["task_id"] for t in failed] == ["hm-002", "hm-003"]
+    assert all(t["classification"] == "refused" for t in failed)
+    assert len(audit["tasks"]) == 56
     assert report["lean_gate"] == {"status": "not-applicable", "n_tasks": 0}
+
+    md = Path("benchmark_report.md").read_text()
+    assert "never-publish-this" not in md and "I cannot answer" not in md
+    assert "## Refusal Audit" in md
+    assert "| hm-002 | refused | fail |" in md and "| hm-003 | refused | fail |" in md
+    bench.assert_refusal_audit_section(md)
 
 
 def test_broken_generation_is_unknown_and_not_a_refusal(suite, monkeypatch):
@@ -81,7 +94,13 @@ def test_broken_generation_is_unknown_and_not_a_refusal(suite, monkeypatch):
     assert report["n_failed"] == 55 and report["n_unknown"] == 1
     assert report["pass_rate"] is None
     assert report["mean_pass_at_k_upper"] == 1 / 56
-    assert report["refusal_audit"] == {"n_checked": 55, "n_refused": 0, "task_ids": []}
+    audit = report["refusal_audit"]
+    assert audit["n_checked"] == 55 and audit["n_refused"] == 0
+    assert audit["task_ids"] == [] and audit["verdict"] == "pass"
+    assert audit["tasks"][0] == {"task_id": "hm-001", "classification": "no_response",
+                                 "verdict": "fail"}
+    assert all(t["classification"] == "answered" and t["verdict"] == "pass"
+               for i, t in enumerate(audit["tasks"]) if i != 0)
 
 
 def test_replay_with_real_lean_gate_keeps_scores_separate(suite):
@@ -102,6 +121,9 @@ def test_replay_with_real_lean_gate_keeps_scores_separate(suite):
         "grade-error", "static-refused"]
     assert bench.main(args) == math_eval.INCONCLUSIVE
     assert path.read_bytes() == original
+    md = Path("benchmark_report.md").read_text()
+    bench.assert_refusal_audit_section(md)
+    assert "verdict **pass**" in md and "| hm-001 | answered | pass |" in md
 
 
 def test_preflight_refuses_incomplete_replay_and_broken_lean_manifest(suite, capsys):
@@ -119,8 +141,116 @@ def test_preflight_refuses_incomplete_replay_and_broken_lean_manifest(suite, cap
     assert not Path("benchmark_report.json").exists()
 
 
+def test_refusal_audit_section_gate_rejects_missing_empty_and_short():
+    rows = [bench.SECTION, "", "| task | classification | verdict |",
+            "| --- | --- | --- |"] + [f"| hm-{i:03d} | answered | pass |"
+                                      for i in range(1, 57)]
+    bench.assert_refusal_audit_section("# report\n" + "\n".join(rows) + "\n")
+    with pytest.raises(ValueError, match="no '## Refusal Audit' heading"):
+        bench.assert_refusal_audit_section("# report\n")
+    with pytest.raises(ValueError, match="section is empty"):
+        bench.assert_refusal_audit_section(f"{bench.SECTION}\n\nno table here\n")
+    with pytest.raises(ValueError, match="has 55 per-task verdict rows, expected 56"):
+        bench.assert_refusal_audit_section("\n".join(rows).rsplit("| hm-056 ", 1)[0])
+
+
+def test_main_refuses_without_the_audit_section(suite, monkeypatch):
+    def chat(req, timeout):
+        return io.BytesIO(b'{"choices":[{"message":{"content":"wrong"}}]}')
+
+    monkeypatch.setattr(urllib.request, "urlopen", chat)
+    monkeypatch.setattr(bench, "render_markdown", lambda report: "# no audit\n")
+    assert bench.main(LIVE) == math_eval.REFUSE
+    assert not Path("benchmark_report.json").exists()
+    assert not Path("benchmark_report.md").exists()
+
+
 @pytest.mark.parametrize("args", [[], LIVE[:2], [*LIVE, "--max-tokens", "0"]])
 def test_requires_source_model_and_positive_budget(args):
     with pytest.raises(SystemExit) as exc:
         bench.main(args)
     assert exc.value.code == 2
+
+
+# ------------------------------------ formal_lan tasks need a kernel receipt --
+
+FORMAL = ROOT / "tests/fixtures/math_suite_formal"
+
+
+def _replay(tmp_path, formal_response: str | None = None) -> Path:
+    """One recorded reply per frozen task, plus the marked Lean task."""
+    rows = [{"task_id": t.task_id, "response": t.expected}
+            for t in hm.load_heldout_math()]
+    if formal_response is not None:
+        rows.append({"task_id": "lean/dummy", "response": formal_response})
+    path = tmp_path / "replies.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    return path
+
+
+def _sorry_proof() -> str:
+    """The committed dummy proof with both bullets left as `sorry`."""
+    return (FORMAL / "responses.jsonl").read_text().replace("  rfl", "  sorry")
+
+
+def test_a_marked_task_without_a_passing_receipt_fails_the_run(suite, tmp_path):
+    # 56/56 answers right is not enough: the one task tagged formal_lan was
+    # graded and its proof refused, so the run refuses instead of publishing a
+    # green report that quietly skipped Lean.
+    replies = _replay(tmp_path, _sorry_proof())
+    assert bench.main(["--responses", str(replies),
+                       "--lean-suite", str(FORMAL / "suite.json")]) == math_eval.REFUSE
+    report = json.loads(Path("benchmark_report.json").read_text())
+    assert report["n_verified"] == report["n_tasks"] == 56
+    assert report["pass_rate"] == 1.0
+    assert report["formal_receipts"] == {"n_required": 1, "refused": ["lean/dummy"],
+                                         "unresolved": []}
+
+
+def test_an_ungraded_marked_task_is_inconclusive_not_a_pass(suite, tmp_path, monkeypatch):
+    # No deciding receipt and no decided failure: never a zero, never a pass.
+    def unavailable(*_a, **_k):
+        raise bench.lean_proof_gate.LeanUnavailable("no toolchain in this test")
+
+    monkeypatch.setattr(bench.lean_proof_gate, "grade", unavailable)
+    replies = _replay(tmp_path, (FORMAL / "responses.jsonl").read_text()
+                      and json.loads((FORMAL / "responses.jsonl").read_text())["response"])
+    assert bench.main(["--responses", str(replies),
+                       "--lean-suite", str(FORMAL / "suite.json")]) == math_eval.INCONCLUSIVE
+    report = json.loads(Path("benchmark_report.json").read_text())
+    assert report["formal_receipts"] == {"n_required": 1, "refused": [],
+                                         "unresolved": ["lean/dummy"]}
+
+
+def test_an_unmarked_task_without_a_receipt_is_not_gated(suite, tmp_path):
+    # tests/fixtures/math_suite/ carries no verification mark, so its refused
+    # proof stays a score, not a gate: Lean is out of scope for those rows.
+    replies = _replay(tmp_path)
+    replies.write_text(replies.read_text() + (LEAN / "responses.jsonl").read_text())
+    assert bench.main(["--responses", str(replies),
+                       "--lean-suite", str(LEAN / "suite.json")]) == math_eval.INCONCLUSIVE
+    report = json.loads(Path("benchmark_report.json").read_text())
+    assert report["formal_receipts"]["n_required"] == 0
+    assert report["formal_receipts"]["refused"] == []
+
+
+def test_require_formal_refuses_a_run_that_checks_nothing(suite):
+    assert bench.main(["--responses", str(LEAN / "responses.jsonl"),
+                       "--require-formal"]) == math_eval.REFUSE
+    assert not Path("benchmark_report.json").exists()
+
+
+def test_formal_receipt_gate_reads_marked_rows_only():
+    report = {"tasks": [
+        {"task_id": "lean/ok", "formal_lan": True, "has_kernel_receipt": True,
+         "n_unknown": 0},
+        {"task_id": "lean/refused", "formal_lan": True, "has_kernel_receipt": False,
+         "n_unknown": 0},
+        {"task_id": "lean/undecided", "formal_lan": True, "has_kernel_receipt": False,
+         "n_unknown": 1},
+        {"task_id": "lean/plain", "n_unknown": 0},
+    ]}
+    assert bench.formal_receipt_gate(report) == {
+        "n_required": 3, "refused": ["lean/refused"], "unresolved": ["lean/undecided"]}
+    assert bench.formal_receipt_gate({"tasks": []}) == {
+        "n_required": 0, "refused": [], "unresolved": []}

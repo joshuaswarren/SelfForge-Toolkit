@@ -1,0 +1,39 @@
+{
+  "schema": "selfforge/swap-parity-verdict/v1",
+  "model": "Qwen/Qwen2-7B",
+  "pass": true,
+  "offline": {
+    "pass": true,
+    "parity": 1.0,
+    "passed": 158,
+    "cases": 158
+  },
+  "remnic_recall": {
+    "pass": true,
+    "passed": 4,
+    "total": 4,
+    "pass_rate": 1.0,
+    "parity": 1.0,
+    "baseline_passed": 4,
+    "baseline_total": 4,
+    "baseline_pass_rate": 1.0,
+    "below_baseline": false,
+    "live_passed": 4,
+    "live_total": 4,
+    "live_pass_rate": 1.0,
+    "failing": []
+  },
+  "live": {
+    "pass": true,
+    "mismatches": [],
+    "passed": 95,
+    "cases": 158,
+    "pass_rate": 0.6012658227848101,
+    "baseline_passed": 155,
+    "below_baseline": true,
+    "weights_sha256": "07131a575483df7708c2f3035539c7638d8805a2feb76e6d10cb440f448b3fff",
+    "run_url": "https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52755248292/attempts/1"
+  },
+  "pack_manifest_sha256": "720196e0a44ee5aee9a00a0fa671e977d4f02984663ed29ce8f1d4867ca10a95",
+  "scope": "Replay parity: the frozen and the live verdicts both re-derive from the pack. It does not mean the model matches the frozen baseline."
+}

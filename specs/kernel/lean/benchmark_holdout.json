@@ -1,0 +1,15 @@
+{
+  "coreglass_ref": "999d932ceb96cd61b7bad2afd5888afb57a6728f",
+  "statements": {
+    "bitxor_assoc": "∀ (a b c : Bit), bitXor (bitXor a b) c = bitXor a (bitXor b c)",
+    "bitxor_comm": "∀ (a b : Bit), bitXor a b = bitXor b a",
+    "bitxor_self": "∀ (a : Bit), bitXor a a = zero",
+    "bitxor_zero": "∀ (a : Bit), bitXor a zero = a",
+    "clamp_index_in_bounds": "∀ (i n : Nat), 0 < n → clampIndex i n < n",
+    "clamp_index_zero_when_empty": "∀ (i : Nat), clampIndex i 0 = 0",
+    "kernel_add_assoc": "∀ (a b c : Nat), a + b + c = a + (b + c)",
+    "kernel_add_comm": "∀ (a b : Nat), a + b = b + a",
+    "kernel_zero_add": "∀ (n : Nat), 0 + n = n",
+    "wrap_index_in_bounds": "∀ (i n : Nat), 0 < n → wrapIndex i n < n"
+  }
+}

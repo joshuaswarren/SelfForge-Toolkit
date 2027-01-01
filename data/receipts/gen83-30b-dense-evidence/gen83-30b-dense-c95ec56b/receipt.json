@@ -1,0 +1,9 @@
+{
+  "schema": "gen83-eval-receipt/1",
+  "family": "30B-Dense",
+  "generation": "8.3",
+  "artifact_sha256": "c95ec56befa379d9dfb063d67dc1cc384ec5354d2208ca46420b47e1cd7b7ed0",
+  "eval_summary": "eval/summary.json",
+  "corpus_sha256": "939c157dbf3c59920a170c277baf75757cd4755b8b19627421fd720e8c63a7f0",
+  "holdout": "holdout.json"
+}

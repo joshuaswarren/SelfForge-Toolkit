@@ -1,0 +1,110 @@
+{
+  "schema": "gen83-promotion-gate/1",
+  "decision": "hold",
+  "models": {
+    "12B-Dense": {
+      "decision": "hold",
+      "reasons": [
+        "missing Gen-8.3 receipt",
+        "missing Gen-8.2 receipt"
+      ],
+      "candidate": null,
+      "baseline": null,
+      "contamination_audit": null,
+      "floors": {},
+      "comparisons": {}
+    },
+    "30B-Dense": {
+      "decision": "hold",
+      "reasons": [
+        "coding_canary_50: 47/50 below 48/50"
+      ],
+      "candidate": {
+        "artifact_sha256": "c95ec56befa379d9dfb063d67dc1cc384ec5354d2208ca46420b47e1cd7b7ed0",
+        "receipt_sha256": "7cc3a62933e05a999fd190339d6076a0787e0e17ffefeb5d1be0333a567b7102",
+        "summary_sha256": "5580ae119f0b6b34222fdaa38615da18949fe0563c00659d8637e5b6f0f9f5de",
+        "rows_sha256": {
+          "general_5": "81ad469d02945adf69f9f39de2051e678b401d7e75f721c705073a6f32f585ba",
+          "coding_canary_50": "f8904a08ac990684bfaf397c2a5ae036f7c92109ef6bd3e67274e83178d04916",
+          "optbench_v4": "82cd731b2bb68fe7098e641a17b8bea5b9b5b648ad42c8a09c1f6db91eb02c63",
+          "optbench_v5h": "08ac458d08da3b9656f0622cc46e5bdb2e0fe4bbd8598f7112ac8f4d1a0df742"
+        }
+      },
+      "baseline": {
+        "artifact_sha256": "3cb5b42e9280c21b5078b28ec5550cb8803c7a2ec68f9c0a90cbc59a087eea34",
+        "receipt_sha256": "a0b9f2ea192a5c8c02839a6517ba45ad91785df7dd43e9a9befb75926444b5a9",
+        "summary_sha256": "0f3f81e0a330db7442d65b1376e869f558c20bc7c7775cc9452060e739909d1f",
+        "rows_sha256": {
+          "optbench_v4": "89281f87b9f1553650797de0d6662ad3ec046c57eaab4fe10f3699a77ec31188",
+          "optbench_v5h": "39cc48198aed8eab7cea613176379378338136c4e51ccb1f7ce7b9bf15ec872c"
+        }
+      },
+      "contamination_audit": {
+        "receipt_sha256": "7fec0cdfe973840e5e0654fb9e5f486a4a36828ce64d776ed606eac9866d77bf",
+        "corpus_sha256": "939c157dbf3c59920a170c277baf75757cd4755b8b19627421fd720e8c63a7f0",
+        "rows_scanned": 87,
+        "contaminated": 0
+      },
+      "floors": {
+        "general_5": {
+          "passed": 5,
+          "total": 5,
+          "min_passed": 5,
+          "ok": true
+        },
+        "coding_canary_50": {
+          "passed": 47,
+          "total": 50,
+          "min_passed": 48,
+          "ok": false
+        }
+      },
+      "comparisons": {
+        "optbench_v4": {
+          "n_paired": 60,
+          "candidate_passed": 51,
+          "baseline_passed": 51,
+          "candidate_only": 2,
+          "baseline_only": 2,
+          "both_passed": 49,
+          "neither_passed": 7,
+          "delta_passes": 0,
+          "delta_percentage_points": 0.0,
+          "mcnemar_p_two_sided_exact": 1.0
+        },
+        "optbench_v5h": {
+          "n_paired": 42,
+          "candidate_passed": 42,
+          "baseline_passed": 41,
+          "candidate_only": 1,
+          "baseline_only": 0,
+          "both_passed": 41,
+          "neither_passed": 0,
+          "delta_passes": 1,
+          "delta_percentage_points": 2.380952380952381,
+          "mcnemar_p_two_sided_exact": 1.0
+        }
+      }
+    },
+    "35B-A3B": {
+      "decision": "hold",
+      "reasons": [
+        "missing Gen-8.3 receipt",
+        "missing Gen-8.2 receipt"
+      ],
+      "candidate": null,
+      "baseline": null,
+      "contamination_audit": null,
+      "floors": {},
+      "comparisons": {}
+    }
+  },
+  "policy": {
+    "max_contaminated_rows": 0,
+    "min_passed": {
+      "general_5": 5,
+      "coding_canary_50": 48
+    },
+    "min_optbench_delta_passes": 0
+  }
+}

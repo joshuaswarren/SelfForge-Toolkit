@@ -236,9 +236,17 @@ jobs:
           assert pipeline["verdict"] == "pass", pipeline["verdict"]
           assert [s["exit"] for s in pipeline["stages"].values()] == [0, 0, 0, 0], pipeline["stages"]
           # A green pipeline that kernel-checked nothing would be the exact
-          # fail-open this goal exists to close.
-          assert pipeline["lean_kernel_verification"]["n_kernel_checked"] >= 1
+          # fail-open this goal exists to close, and a partial sweep must not
+          # read as a clean one: every formal task, not just one, must be
+          # accepted by Lean.
+          lean = pipeline["lean_kernel_verification"]
+          assert lean["n_kernel_checked"] == lean["n_formal_tasks"] >= 1, lean
+          assert lean["n_refused"] == 0 and lean["n_unknown"] == 0, lean
           assert pipeline["refusal_audit"]["verdict"] == "pass"
+          # The body is written before the runner decides 44/3, so cite the
+          # verdict next to it rather than letting a populated body speak.
+          assert pipeline["benchmark_report_verdict"] == "pass", pipeline
+          assert pipeline["benchmark_report"]["split"] == "heldout"
           PY
       - name: pipeline tests against real Lean
         if: ${{ !cancelled() }}

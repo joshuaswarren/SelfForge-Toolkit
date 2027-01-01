@@ -55,16 +55,38 @@ def test_references_are_verified_then_screened_for_contamination(small):
     refs, report = small
     k, i, r, m = report["kernel_traces"], report["inference"], report["rsi"], report["remnic"]
     assert report["trace_verifier"] == {"ok": True, "rsi_rows": 17, "remnic_records": 3}
-    assert (k["rows"], k["verified"], k["clean"], k["overlapping"]) == (60, 57, 53, 4)  # 4 share a Triton idiom
+    # 112 verified kernel rows: 4 share a Triton idiom with the training corpora and 51 repeat a prompt
+    # (a task's verified tuning candidates share one canonical prompt), leaving 57 distinct prompts.
+    assert (k["rows"], k["verified"], k["clean"], k["overlapping"], k["prompts"]) == (923, 112, 108, 4, 57)
     assert (i["rows"], i["clean"], i["overlapping"]) == (6, 6, 0)
     assert (r["rows"], r["clean"], r["overlapping"]) == (17, 17, 0)
     assert (m["records"], m["clean"], m["probes"], m["overlapping"]) == (3, 3, 4, 0)
-    assert len(refs.traces) == k["clean"] and len(refs.pairs) == i["clean"] and len(refs.rsi) == 6
+    assert len(refs.traces) == k["prompts"] and len(refs.pairs) == i["clean"] and len(refs.rsi) == 6
     assert len(refs.store.probes) == m["probes"]
     assert report["train"]["rows"] == 947 and sorted(report["train"]["files"]) == [
         "data/applesilicon_m5m6_specialist_pairs.jsonl", "data/kernelbench_cuda_corpus.jsonl",
         "data/lxe_inference_techniques_pairs.jsonl"]
     assert len(report["train"]["sha256"]) == 64 and not any(p.startswith("/") for p in report["train"]["files"])
+
+
+def kernel_row(trace_id: str, speedup: float, **extra):
+    row = {"schema": "selfforge-apple-rsi3-trace/1", "op": "softmax_f32", "shapes": {"N": 4},
+           "baseline_source": "kernel void base() {}", "task_id": "t1",
+           "candidate_source": "kernel void " + trace_id + "() {}", "speedup_vs_prod": speedup,
+           "trace_id": trace_id}
+    return {**row, **extra}
+
+
+def test_ambiguous_kernel_prompts_take_the_fastest_verified_candidate():
+    slow = kernel_row("c1", 1.02, candidate_source="kernel void slow() {}")
+    fast = kernel_row("c2", 1.30, candidate_source="kernel void fast() {}")
+    tie = kernel_row("c3", 1.30, candidate_source="kernel void tie() {}")
+    for rows in ([slow, fast, tie], [tie, fast, slow]):
+        traces = batch.kernel_references(rows)
+        assert len(traces) == 1
+        chosen = next(iter(traces.values()))
+        assert chosen.trace_id == "c3"  # highest speedup, newest timestamp, then trace_id
+        assert chosen.code == "kernel void tie() {}"
 
 
 def test_a_training_set_that_holds_the_traces_leaves_no_clean_references():

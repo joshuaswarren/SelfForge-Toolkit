@@ -621,8 +621,10 @@ licenses + provenance beside each tree):
   batch over the clean references) against the four oracles, exports under the
   SFT gate, and cross-checks the written SFT rows against the per-rollout
   verdicts; `data/receipts/g21_oracle_receipt.json` is the control batch's
-  committed receipt (316 rollouts, 205 four-pass exported, 111 controls
-  excluded), which every control-batch run must reproduce (`--check`)
+  committed receipt (322 rollouts, 209 four-pass exported, 113 controls
+  excluded), which every control-batch run must reproduce (`--check`); several
+  verified candidates of one kernel task share a prompt, and the fastest
+  measured one is that prompt's kernel reference
 - `scripts/g21_rollout_gate.py` — the G21 rollout gate behind
   `.github/workflows/g21-rollout-gate.yml`: fails unless every line of a
   submitted `samples.jsonl` + `receipts.jsonl` batch (300+) from trusted local

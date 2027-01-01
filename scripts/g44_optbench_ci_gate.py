@@ -83,6 +83,8 @@ def load_config(text: str, where: str) -> dict[str, Any]:
             "lora_targets": _check_targets(entry.get("lora_targets"), f"{where}: candidates.{variant}.lora_targets"),
         }
     data["candidates"] = candidates
+    pinned_paths = [data["baseline"], *(c["receipt"] for c in candidates.values())]
+    promote._require(len(set(pinned_paths)) == len(pinned_paths), f"{where}: receipt paths must be distinct")
 
     policy = data.get("policy")
     promote._require(isinstance(policy, dict), f"{where}: policy must be an object")
@@ -114,6 +116,37 @@ def effective_min_score(base_cfg: dict[str, Any] | None, own_cfg: dict[str, Any]
     return max(layers)
 
 
+def _pinned_baseline_sha(repo: Path, base: str, pinned: dict[str, Any] | None) -> str | None:
+    if pinned is None or not ci._resolves(repo, base):
+        return None
+    rel = pinned["baseline"]
+    if not ci.git(repo, "ls-tree", "--name-only", base, "--", rel).strip():
+        return None
+    try:
+        receipt = promote._object(ci.git(repo, "show", f"{base}:{rel}"))
+        return promote._digest(receipt.get("artifact_sha256"), "pinned baseline artifact")
+    except (ValueError, ci.GateError):
+        return None
+
+
+def _check_bundle_containment(path: Path, summary_rel: Any) -> None:
+    promote._require(
+        isinstance(summary_rel, str) and ".." not in Path(summary_rel).parts,
+        "eval_summary must stay inside the receipt directory",
+    )
+    receipt_dir = path.parent.resolve()
+    summary_path = path.parent / summary_rel
+    promote._require(
+        path.resolve().is_relative_to(receipt_dir) and summary_path.resolve().is_relative_to(receipt_dir),
+        "eval_summary must stay inside the receipt directory",
+    )
+    for suite in promote.EXPECTED:
+        promote._require(
+            summary_path.with_name(f"{suite}.jsonl").resolve().is_relative_to(receipt_dir),
+            f"{suite} rows must stay inside the receipt directory",
+        )
+
+
 def evaluate_receipt(
     name: str,
     path: Path,
@@ -121,7 +154,7 @@ def evaluate_receipt(
     min_score: int,
     lora_rank: int | None = None,
     lora_targets: tuple[str, ...] | list[str] | None = None,
-    disallow_artifact_sha256: str | None = None,
+    disallow_artifact_sha256s: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Validate one full-157 receipt bundle and enforce the combined score floor."""
     reasons: list[str] = []
@@ -142,14 +175,14 @@ def evaluate_receipt(
         run = promote.load_eval_run(path)
         artifact_sha = run.evidence["artifact_sha256"]
         receipt_sha = run.evidence["receipt_sha256"]
-        summary_rel = run.receipt.get("eval_summary")
         promote._require(
-            isinstance(summary_rel, str) and ".." not in Path(summary_rel).parts,
-            "eval_summary must stay inside the receipt directory",
+            run.receipt.get("schema") == promote.INPUT_SCHEMA,
+            f"expected schema {promote.INPUT_SCHEMA}, got {run.receipt.get('schema')!r}",
         )
+        _check_bundle_containment(path, run.receipt.get("eval_summary"))
         promote._require(run.receipt.get("family") == FAMILY, f"expected family {FAMILY}, got {run.receipt.get('family')!r}")
-        if disallow_artifact_sha256 and artifact_sha == disallow_artifact_sha256:
-            raise ValueError("candidate artifact_sha256 must differ from the Gen-8.2 baseline")
+        if disallow_artifact_sha256s and artifact_sha in disallow_artifact_sha256s:
+            raise ValueError(f"candidate artifact_sha256 must differ from {disallow_artifact_sha256s[artifact_sha]}")
         if lora_rank is not None:
             got_rank = run.receipt.get("lora_rank")
             promote._require(type(got_rank) is int and got_rank == lora_rank,
@@ -214,6 +247,13 @@ def run_check(repo: Path, base: str) -> int:
     touched = ci.changed_paths(repo, base)
 
     baseline_row = evaluate_receipt("baseline", repo / own["baseline"], min_score=DEFAULT_MIN_COMBINED_157)
+    disallowed_shas: dict[str, str] = {}
+    if baseline_row["artifact_sha256"]:
+        disallowed_shas[baseline_row["artifact_sha256"]] = "the Gen-8.2 baseline"
+    if pinned and pinned["baseline"] != own["baseline"]:
+        pinned_sha = _pinned_baseline_sha(repo, base, pinned)
+        if pinned_sha and pinned_sha not in disallowed_shas:
+            disallowed_shas[pinned_sha] = "the pinned Gen-8.2 baseline"
     rows: list[dict[str, Any]] = [baseline_row]
     for variant in REQUIRED_VARIANTS:
         spec = own["candidates"][variant]
@@ -222,11 +262,14 @@ def run_check(repo: Path, base: str) -> int:
         pinned_rel = pinned["candidates"][variant]["receipt"] if pinned else receipt_rel
         retargeted = pinned_rel != receipt_rel
         if receipt_path.is_file():
-            rows.append(evaluate_receipt(
+            row = evaluate_receipt(
                 variant, receipt_path, min_score=min_score,
                 lora_rank=spec["lora_rank"], lora_targets=spec["lora_targets"],
-                disallow_artifact_sha256=baseline_row["artifact_sha256"],
-            ))
+                disallow_artifact_sha256s=disallowed_shas,
+            )
+            if row["artifact_sha256"] and row["artifact_sha256"] not in disallowed_shas:
+                disallowed_shas[row["artifact_sha256"]] = variant
+            rows.append(row)
         elif _variant_touched(touched, receipt_rel) or retargeted:
             reason = (
                 f"retargeted {variant} from {pinned_rel} to missing {receipt_rel}"
@@ -323,13 +366,15 @@ def negative_control() -> int:
         checks: list[tuple[str, bool, str, dict[str, Any]]] = []
 
         def run_case(name: str, receipt_path: Path, *, want_pass: bool, want_reason: str = "",
-                     rank: int | None = 6, targets: tuple[str, ...] | None = REQUIRED_TARGETS) -> None:
+                     rank: int | None = 6, targets: tuple[str, ...] | None = REQUIRED_TARGETS,
+                     disallow: dict[str, str] | None = None) -> None:
             row = evaluate_receipt(name, receipt_path, min_score=DEFAULT_MIN_COMBINED_157,
-                                   lora_rank=rank, lora_targets=targets)
+                                   lora_rank=rank, lora_targets=targets,
+                                   disallow_artifact_sha256s=disallow)
             checks.append((name, want_pass, want_reason, row))
 
-        run_case("honest-133", _bundle(root / "h133", combined=133, lora_rank=6, lora_targets=list(REQUIRED_TARGETS)),
-                 want_pass=True)
+        h133 = _bundle(root / "h133", combined=133, lora_rank=6, lora_targets=list(REQUIRED_TARGETS))
+        run_case("honest-133", h133, want_pass=True)
         run_case("honest-134", _bundle(root / "h134", combined=134, lora_rank=8, lora_targets=list(REQUIRED_TARGETS)),
                  want_pass=True, rank=8)
         run_case("score-132", _bundle(root / "s132", combined=132, lora_rank=6, lora_targets=list(REQUIRED_TARGETS)),
@@ -341,6 +386,22 @@ def negative_control() -> int:
         summary[COMBINED]["passed"] = 133
         summary_file.write_text(json.dumps(summary) + "\n", encoding="utf-8")
         run_case("tampered-summary", tampered, want_pass=False, want_reason="combined_157")
+
+        wrong_schema = _bundle(root / "schema", combined=140, lora_rank=6, lora_targets=list(REQUIRED_TARGETS))
+        schema_doc = json.loads(wrong_schema.read_text(encoding="utf-8"))
+        schema_doc["schema"] = "other/1"
+        wrong_schema.write_text(json.dumps(schema_doc) + "\n", encoding="utf-8")
+        run_case("wrong-schema", wrong_schema, want_pass=False, want_reason=promote.INPUT_SCHEMA)
+
+        symlinked = _bundle(root / "symlink", combined=133, lora_rank=6, lora_targets=list(REQUIRED_TARGETS))
+        sym_summary = symlinked.parent / "eval" / "summary.json"
+        sym_summary.unlink()
+        sym_summary.symlink_to(h133.parent / "eval" / "summary.json")
+        run_case("symlink-escape", symlinked, want_pass=False, want_reason="inside the receipt directory")
+
+        h133_sha = json.loads(h133.read_text(encoding="utf-8"))["artifact_sha256"]
+        run_case("duplicate-artifact-sha", h133, want_pass=False, want_reason="artifact_sha256 must differ",
+                 disallow={h133_sha: "12b-qo-r6"})
 
         run_case("wrong-family", _bundle(root / "fam", combined=140, family="30B-Dense",
                                          lora_rank=6, lora_targets=list(REQUIRED_TARGETS)),

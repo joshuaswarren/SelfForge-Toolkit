@@ -250,8 +250,95 @@ def test_broken_or_missing_config_exits_2(tmp_path, monkeypatch, capsys):
 def test_negative_control_catches_every_planted_violation(capsys):
     assert gate.main(["negative-control"]) == 0
     lines = capsys.readouterr().out.splitlines()
-    assert sum(line.startswith("ok ") for line in lines) >= 9
+    assert sum(line.startswith("ok ") for line in lines) >= 12
     assert not [line for line in lines if line.startswith("FAIL ")]
+
+
+def test_candidates_cannot_share_artifact_sha256(repo, capsys):
+    land_candidate(repo, "12b-qo-r6", combined=134)
+    land_candidate(repo, "12b-qo-r8", combined=134)
+    r6 = json.loads((repo / "data/receipts/g44/12b-qo-r6/receipt.json").read_text(encoding="utf-8"))
+    r8_path = repo / "data/receipts/g44/12b-qo-r8/receipt.json"
+    r8 = json.loads(r8_path.read_text(encoding="utf-8"))
+    r8["artifact_sha256"] = r6["artifact_sha256"]
+    r8_path.write_text(json.dumps(r8) + "\n", encoding="utf-8")
+    commit(repo)
+
+    assert gate.main(["check", "--base", "base", "--repo", str(repo)]) == 1
+    parsed = {row["name"]: row for row in rows(capsys)}
+    assert parsed["12b-qo-r6"]["decision"] == "pass"
+    assert parsed["12b-qo-r8"]["decision"] == "fail"
+    assert "artifact_sha256 must differ" in "; ".join(parsed["12b-qo-r8"]["reasons"])
+
+
+def test_symlinked_eval_summary_or_suite_escaping_receipt_dir_fails(repo, capsys):
+    land_candidate(repo, "12b-qo-r6", combined=133)
+    r6_eval = repo / "data/receipts/g44/12b-qo-r6/eval"
+    summary_link = r6_eval / "summary.json"
+    summary_link.unlink()
+    summary_link.symlink_to(repo / "data/receipts/gen83-12b-dense-evidence/gen82-12b-dense/eval/summary.json")
+
+    land_candidate(repo, "12b-qo-r8", combined=133)
+    r8_suite = repo / "data/receipts/g44/12b-qo-r8/eval/optbench_v4.jsonl"
+    r8_suite.unlink()
+    r8_suite.symlink_to(repo / "data/receipts/gen83-12b-dense-evidence/gen82-12b-dense/eval/optbench_v4.jsonl")
+    commit(repo)
+
+    assert gate.main(["check", "--base", "base", "--repo", str(repo)]) == 1
+    parsed = {row["name"]: row for row in rows(capsys)}
+    assert parsed["12b-qo-r6"]["decision"] == "fail"
+    assert "inside the receipt directory" in "; ".join(parsed["12b-qo-r6"]["reasons"])
+    assert parsed["12b-qo-r8"]["decision"] == "fail"
+    assert "inside the receipt directory" in "; ".join(parsed["12b-qo-r8"]["reasons"])
+
+
+def test_wrong_or_missing_receipt_schema_fails(repo, capsys):
+    land_candidate(repo, "12b-qo-r6", combined=135)
+    r6_path = repo / "data/receipts/g44/12b-qo-r6/receipt.json"
+    r6 = json.loads(r6_path.read_text(encoding="utf-8"))
+    r6["schema"] = "wrong-schema/1"
+    r6_path.write_text(json.dumps(r6) + "\n", encoding="utf-8")
+    commit(repo)
+
+    assert gate.main(["check", "--base", "base", "--repo", str(repo)]) == 1
+    parsed = {row["name"]: row for row in rows(capsys)}
+    assert parsed["12b-qo-r6"]["decision"] == "fail"
+    assert "gen83-eval-receipt/1" in "; ".join(parsed["12b-qo-r6"]["reasons"])
+
+
+def test_config_cannot_alias_candidate_or_baseline_receipt_paths(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    bad = tmp_path / "alias"
+    bad.mkdir()
+    git(bad, "init", "-q")
+    cfg = json.loads(CONFIG_SOURCE.read_text(encoding="utf-8"))
+    cfg["candidates"]["12b-qo-r8"]["receipt"] = cfg["candidates"]["12b-qo-r6"]["receipt"]
+    write(bad, gate.CONFIG, cfg)
+    commit(bad)
+    assert gate.main(["check", "--repo", str(bad)]) == 2
+    capsys.readouterr()
+
+
+def test_baseline_retarget_cannot_launder_pinned_baseline_artifact_digest(repo, capsys):
+    orig_base = json.loads(
+        (repo / "data/receipts/gen83-12b-dense-evidence/gen82-12b-dense/receipt.json").read_text(encoding="utf-8")
+    )
+    gate._bundle(repo / "data/receipts/alt-baseline", combined=133)
+    cfg = json.loads((repo / gate.CONFIG).read_text(encoding="utf-8"))
+    cfg["baseline"] = "data/receipts/alt-baseline/receipt.json"
+    write(repo, gate.CONFIG, cfg)
+    land_candidate(repo, "12b-qo-r6", combined=133)
+    r6_path = repo / "data/receipts/g44/12b-qo-r6/receipt.json"
+    r6 = json.loads(r6_path.read_text(encoding="utf-8"))
+    r6["artifact_sha256"] = orig_base["artifact_sha256"]
+    r6_path.write_text(json.dumps(r6) + "\n", encoding="utf-8")
+    commit(repo)
+
+    assert gate.main(["check", "--base", "base", "--repo", str(repo)]) == 1
+    parsed = {row["name"]: row for row in rows(capsys)}
+    assert parsed["12b-qo-r6"]["decision"] == "fail"
+    assert "artifact_sha256 must differ" in "; ".join(parsed["12b-qo-r6"]["reasons"])
 
 
 def test_workflow_file_structure_and_safety():

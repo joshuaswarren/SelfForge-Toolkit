@@ -253,6 +253,23 @@ def test_a_stage_that_crashes_is_recorded_as_a_refusal(tmp_path, monkeypatch):
     assert report["verdict"] == "refuse"
 
 
+def test_both_reports_land_in_the_out_dir_not_the_cwd(tmp_path, monkeypatch):
+    """``run_math_benchmark`` also renders markdown, defaulting it to a *relative*
+    path. The pipeline must send it to ``--out-dir`` too, or a run scatters a
+    third artifact into whatever directory the caller happened to be in.
+    """
+    work = tmp_path / "cwd"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    out = tmp_path / "out" / "benchmark_report.json"
+    pipe.stage_report(REPLAY, None, None, out, 256)
+    assert (tmp_path / "out" / "benchmark_report.json").is_file()
+    assert (tmp_path / "out" / "benchmark_report.md").is_file()
+    assert not (work / "benchmark_report.md").exists(), \
+        "the markdown report leaked into the working directory"
+    assert not (work / "benchmark_report.json").exists()
+
+
 def test_missing_benchmark_report_is_a_refusal_not_a_zero(tmp_path, monkeypatch):
     monkeypatch.setattr(pipe.bench, "main", lambda argv: math_eval.REFUSE)
     out = tmp_path / "benchmark_report.json"

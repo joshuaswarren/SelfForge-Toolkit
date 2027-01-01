@@ -192,13 +192,20 @@ def stage_report(responses: Path | None, endpoint: str | None,
                  model: str | None, out: Path, max_tokens: int) -> dict:
     """Score the frozen split once and write the benchmark report."""
     out.parent.mkdir(parents=True, exist_ok=True)
-    if out.exists():
-        # A report left over from an earlier run is not this run's evidence.
-        out.unlink()
+    # ``run_math_benchmark`` also renders a markdown report, and its --md-out
+    # default is the relative path ``benchmark_report.md``. Left alone that
+    # lands in whatever directory the caller happened to be in -- not the
+    # --out-dir the user asked for, and not inside the receipt set this run
+    # claims to have produced.
+    md_out = out.with_suffix(".md")
+    for path in (out, md_out):
+        if path.exists():
+            # A report left over from an earlier run is not this run's evidence.
+            path.unlink()
     argv = (["--responses", str(responses)] if responses is not None
             else ["--endpoint", endpoint, "--model", model])
     code = bench.main([*argv, "--max-tokens", str(max_tokens),
-                       "--out", str(out)])
+                       "--out", str(out), "--md-out", str(md_out)])
     if code not in _RANK:
         raise ValueError(f"run_math_benchmark returned {code!r}")
     if not out.is_file():
@@ -207,6 +214,7 @@ def stage_report(responses: Path | None, endpoint: str | None,
         return _stage("report", REFUSE, error="no benchmark_report.json written")
     report = json.loads(out.read_text(encoding="utf-8"))
     return _stage("report", code, path=out.name,
+                  markdown=md_out.name if md_out.is_file() else None,
                   n_tasks=report["n_tasks"], n_verified=report["n_verified"],
                   n_failed=report["n_failed"], n_unknown=report["n_unknown"],
                   refusal_audit=report.get("refusal_audit"),

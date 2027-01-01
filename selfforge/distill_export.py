@@ -29,6 +29,14 @@ the canonical digest covers every key except ``trace_sha256``):
 * ``reasoning`` — optional teacher reasoning, rendered in the final turn's
   think block for Qwen4.
 
+Oracle gate: a trace is exported only when its receipt from the local verifier
+(``scripts/verify_594b_rollouts.py``, schema ``selfforge-594b-rollout-receipt/2``,
+bound to the trace by ``trace_sha256``) shows a pass from each of the four
+oracles — kernel, inference, rsi and remnic — and an overall pass. A trace
+without such a receipt is excluded and counted; a batch with no receipts at all
+refuses the run. Every exported row carries the four oracle verdicts it was
+admitted on.
+
 Fail-closed policy: rows the verifier rejects are skipped and counted (the
 exporter audits, it does not trust a "verified" label); a verified trace with
 an unusable payload (missing/empty response, malformed messages, duplicate
@@ -38,8 +46,10 @@ under ``gemma4_unified``) is counted per family as ``unrenderable``.
 
 Usage::
 
-    python3 -m selfforge.distill_export batch.jsonl --model both --out-dir out
-    python3 scripts/distill_export.py batch.jsonl --model SelfForge-12B --json
+    python3 -m selfforge.distill_export batch.jsonl --model both --out-dir out \
+        --oracle-receipts receipts.jsonl
+    python3 scripts/distill_export.py batch.jsonl --model SelfForge-12B --json \
+        --oracle-receipts receipts.jsonl
 """
 from __future__ import annotations
 
@@ -48,12 +58,16 @@ import hashlib
 import json
 import sys
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 from selfforge.teacher_rollout_verifier import verify_teacher_rollout
 
 SCHEMA = "selfforge-distill-export/1"
 REFUSE = 44  # same refuse convention as gen8_data_template_hygiene / sft_overfit_guard
+# The local verifier's per-rollout receipt (scripts/verify_594b_rollouts.py): a
+# rollout reaches SFT only with a pass from every one of these four oracles.
+RECEIPT_SCHEMA = "selfforge-594b-rollout-receipt/2"
+ORACLES = ("kernel", "inference", "rsi", "remnic")
 
 # --- Qwen3.5/4 (SelfForge-35B) chat tokens, pinned to gen8 hygiene ---------
 IM_START = "<|im_start|>"
@@ -226,7 +240,55 @@ def _payload_problem(trace: dict[str, Any]) -> str | None:
     return None
 
 
-def export_row(trace: dict[str, Any], family: str, config: dict[str, str]) -> dict[str, Any]:
+def four_pass(receipt: Any) -> bool:
+    """True only for a local-verifier receipt whose four oracle lines and overall verdict all pass."""
+    oracles = receipt.get("oracles") if isinstance(receipt, dict) else None
+    return (isinstance(receipt, dict) and receipt.get("schema") == RECEIPT_SCHEMA
+            and receipt.get("verdict") == "pass" and isinstance(oracles, dict)
+            and all(isinstance(oracles.get(o), dict) and oracles[o].get("verdict") == "pass" for o in ORACLES))
+
+
+def failing_oracles(receipt: Any) -> list[str]:
+    """Why a receipt is not a four-pass one: each oracle that did not pass, or ``verdict`` when they all
+    did but the verifier still refused the rollout (no reference owns its prompt)."""
+    oracles = receipt.get("oracles") if isinstance(receipt, dict) else None
+    if not isinstance(oracles, dict):
+        return list(ORACLES)
+    failed = [o for o in ORACLES if not isinstance(oracles.get(o), dict) or oracles[o].get("verdict") != "pass"]
+    return failed or ["verdict"]
+
+
+def load_receipts(path: Path) -> list[dict[str, Any]]:
+    """Load the local verifier's JSONL receipts, refusing duplicate keys and anything but objects."""
+    receipts: list[dict[str, Any]] = []
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line, object_pairs_hook=_no_duplicate_keys)
+        except json.JSONDecodeError as exc:
+            raise DistillExportError(f"{path}: line {number} is not strict JSON: {exc}") from exc
+        if not isinstance(row, dict):
+            raise DistillExportError(f"{path}: line {number} is not a JSON object")
+        receipts.append(row)
+    return receipts
+
+
+def oracle_index(receipts: Sequence[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Receipts by the ``trace_sha256`` they are bound to; a digest that appears twice refuses the run."""
+    index: dict[str, dict[str, Any]] = {}
+    for receipt in receipts:
+        digest = receipt.get("trace_sha256")
+        if not isinstance(digest, str):
+            continue  # a receipt for a rollout the teacher verifier rejected binds to nothing
+        if digest in index:
+            raise DistillExportError(f"duplicate oracle receipt for trace_sha256 {digest}")
+        index[digest] = receipt
+    return index
+
+
+def export_row(trace: dict[str, Any], family: str, config: dict[str, str],
+               oracles: Mapping[str, str] | None = None) -> dict[str, Any]:
     """Render one verified trace as an answer-only SFT row for ``family``."""
     messages = trace["messages"]
     final = {"role": "assistant", "content": trace["response"]}
@@ -255,6 +317,7 @@ def export_row(trace: dict[str, Any], family: str, config: dict[str, str]) -> di
     target = trace.get("target")
     return {
         "trace_id": trace.get("trace_id"),
+        "oracles": dict(oracles) if oracles else {},
         "family": family,
         "model": config["model"],
         "model_type": config["model_type"],
@@ -272,14 +335,21 @@ def export_row(trace: dict[str, Any], family: str, config: dict[str, str]) -> di
 # Batch export
 # ---------------------------------------------------------------------------
 
-def export_batch(traces: Sequence[dict[str, Any]], families: Sequence[str]) -> dict[str, Any]:
-    """Re-verify every row and render the accepted traces.
+def export_batch(traces: Sequence[dict[str, Any]], families: Sequence[str], *,
+                 oracle_receipts: Sequence[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Re-verify every row, keep only the rollouts with four oracle passes, and render those.
 
     Returns a receipt dict with the rendered rows attached per family under
-    ``"rows"``. Raises :class:`DistillExportError` (refuse, exit 44) when a
-    verified trace has an unusable payload, ``trace_id`` values repeat, or no
-    requested family receives any row.
+    ``"rows"`` and the oracle gate counted under ``"oracle"``. Raises
+    :class:`DistillExportError` (refuse, exit 44) when no oracle receipts are
+    given, a verified trace has an unusable payload, ``trace_id`` values repeat,
+    no requested family receives any row, or no rollout passed all four oracles.
     """
+    if oracle_receipts is None:
+        raise DistillExportError(
+            "no oracle receipts: a rollout reaches SFT only with a pass from each of "
+            + ", ".join(ORACLES))
+    index = oracle_index(oracle_receipts)
     config_by_family = _families()
     verified = 0
     rejected = 0
@@ -287,8 +357,11 @@ def export_batch(traces: Sequence[dict[str, Any]], families: Sequence[str]) -> d
     unrenderable: dict[str, dict[str, int]] = {family: {} for family in families}
     rows: dict[str, list[dict[str, Any]]] = {family: [] for family in families}
     seen_ids: set[str] = set()
+    admitted = 0
+    excluded: dict[str, int] = {}
+    failing: dict[str, int] = {}
 
-    for index, trace in enumerate(traces):
+    for index_, trace in enumerate(traces):
         report = verify_teacher_rollout(trace)
         if not report.accepted:
             rejected += 1
@@ -298,29 +371,47 @@ def export_batch(traces: Sequence[dict[str, Any]], families: Sequence[str]) -> d
         verified += 1
         trace_id = trace.get("trace_id")
         if isinstance(trace_id, str) and trace_id in seen_ids:
-            raise DistillExportError(f"line {index}: duplicate trace_id {trace_id!r}")
+            raise DistillExportError(f"line {index_}: duplicate trace_id {trace_id!r}")
         if isinstance(trace_id, str):
             seen_ids.add(trace_id)
         problem = _payload_problem(trace)
         if problem is not None:
-            raise DistillExportError(f"line {index}: verified trace {trace_id!r}: {problem}")
+            raise DistillExportError(f"line {index_}: verified trace {trace_id!r}: {problem}")
+
+        # The oracle gate: the receipt is bound to this exact trace by its sealed
+        # digest, and must show a pass from every oracle. Anything else stays out.
+        receipt = index.get(trace.get("trace_sha256")) if isinstance(trace.get("trace_sha256"), str) else None
+        if receipt is None or receipt.get("trace_id") != trace_id:
+            excluded["no_oracle_receipt"] = excluded.get("no_oracle_receipt", 0) + 1
+            continue
+        if not four_pass(receipt):
+            excluded["oracle_fail"] = excluded.get("oracle_fail", 0) + 1
+            for oracle in failing_oracles(receipt):
+                failing[oracle] = failing.get(oracle, 0) + 1
+            continue
+        admitted += 1
+        verdicts = {oracle: "pass" for oracle in ORACLES}
 
         rendered_anywhere = False
         for family in families:
             try:
-                rows[family].append(export_row(trace, family, config_by_family[family]))
+                rows[family].append(export_row(trace, family, config_by_family[family], verdicts))
                 rendered_anywhere = True
             except DistillExportError as exc:
                 code = "gemma4_unsupported_role" if "cannot render role" in str(exc) else "render"
                 unrenderable[family][code] = unrenderable[family].get(code, 0) + 1
         if not rendered_anywhere:
-            raise DistillExportError(f"line {index}: trace {trace_id!r} rendered for no family")
+            raise DistillExportError(f"line {index_}: trace {trace_id!r} rendered for no family")
 
     if verified == 0:
         raise DistillExportError(
             f"no verified rollout traces: {rejected} rejected "
             f"({', '.join(sorted(rejection_codes)) or 'no findings recorded'})"
         )
+    if admitted == 0:
+        raise DistillExportError(
+            f"no rollout passed all four oracles: {verified} verified, "
+            f"{', '.join(f'{v} {k}' for k, v in sorted(excluded.items()))}")
     empty = [family for family in families if not rows[family]]
     if empty:
         raise DistillExportError(f"no exportable rows for {', '.join(empty)}")
@@ -333,6 +424,14 @@ def export_batch(traces: Sequence[dict[str, Any]], families: Sequence[str]) -> d
             "verified": verified,
             "rejected_verifier": rejected,
             "rejection_codes": dict(sorted(rejection_codes.items())),
+        },
+        "oracle": {
+            "schema": RECEIPT_SCHEMA,
+            "oracles": list(ORACLES),
+            "receipts": len(oracle_receipts),
+            "admitted": admitted,
+            "excluded": dict(sorted(excluded.items())),
+            "failing": dict(sorted(failing.items())),
         },
         "answer_only": True,
         "unrenderable": {family: counts for family, counts in unrenderable.items() if counts},
@@ -374,6 +473,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--model", required=True, choices=("SelfForge-12B", "SelfForge-35B", "both"))
     parser.add_argument("--out-dir", type=Path, default=Path("."), help="output directory")
     parser.add_argument("--receipt", type=Path, help="write the strict JSON receipt here")
+    parser.add_argument("--oracle-receipts", type=Path, required=True,
+                        help="scripts/verify_594b_rollouts.py output; only four-pass rollouts are exported")
     parser.add_argument("--json", action="store_true", help="print the receipt to stdout")
     return parser
 
@@ -383,7 +484,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     families = ["SelfForge-12B", "SelfForge-35B"] if args.model == "both" else [args.model]
     try:
         traces = load_batch(args.batch)
-        receipt = export_batch(traces, families)
+        oracle_receipts = load_receipts(args.oracle_receipts)
+        receipt = export_batch(traces, families, oracle_receipts=oracle_receipts)
         receipt = write_outputs(receipt, families, args.out_dir)
     except (OSError, ValueError) as exc:
         print(f"distill_export: {exc}", file=sys.stderr)

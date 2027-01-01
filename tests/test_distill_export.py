@@ -16,10 +16,15 @@ import pytest
 
 from selfforge.distill_export import (
     GEMMA_EMPTY_THOUGHT,
+    ORACLES,
+    RECEIPT_SCHEMA,
     REFUSE,
     SCHEMA,
     export_batch,
+    failing_oracles,
+    four_pass,
     load_batch,
+    load_receipts,
     main,
     render_gemma4,
     render_qwen4,
@@ -67,6 +72,23 @@ def valid_trace(trace_id: str = "teacher-0001", *, target: str = "cuda",
 
 def write_batch(path: Path, traces: list[dict]) -> Path:
     path.write_text("".join(json.dumps(t) + "\n" for t in traces), encoding="utf-8")
+    return path
+
+
+def passes(traces: list[dict], **override) -> list[dict]:
+    """Four-pass oracle receipts bound to each sealed trace by its digest."""
+    return [{"schema": RECEIPT_SCHEMA, "verdict": "pass", "trace_id": t["trace_id"],
+             "trace_sha256": t["trace_sha256"], "oracles": {o: {"verdict": "pass"} for o in ORACLES}, **override}
+            for t in traces]
+
+
+def export(traces: list[dict], families: list[str], receipts: list[dict] | None = None) -> dict:
+    """export_batch with four-pass receipts for every trace unless the test says otherwise."""
+    return export_batch(traces, families, oracle_receipts=passes(traces) if receipts is None else receipts)
+
+
+def write_receipts(path: Path, receipts: list[dict]) -> Path:
+    path.write_text("".join(json.dumps(r) + "\n" for r in receipts), encoding="utf-8")
     return path
 
 
@@ -127,7 +149,7 @@ def test_qwen4_renderer_matches_gen8_hygiene():
 # ---------------------------------------------------------------------------
 
 def test_export_produces_answer_only_rows_for_both_families():
-    receipt = export_batch([valid_trace()], ["SelfForge-12B", "SelfForge-35B"])
+    receipt = export([valid_trace()], ["SelfForge-12B", "SelfForge-35B"])
     assert receipt["ok"] and receipt["batch"] == {
         "traces": 1, "verified": 1, "rejected_verifier": 0, "rejection_codes": {}}
     twelve, thirty_five = (receipt["families"][f]["rows"][0] for f in
@@ -152,7 +174,7 @@ def test_gemma_export_matches_answer_only_inputs_and_labels(response):
     from test_answer_only_training import Gemma4Tokenizer
 
     trace = valid_trace(response=response)
-    receipt = export_batch([trace], ["SelfForge-12B"])
+    receipt = export([trace], ["SelfForge-12B"])
     [row] = receipt["families"]["SelfForge-12B"]["rows"]
     messages = [*trace["messages"], {"role": "assistant", "content": response}]
     tokenizer = Gemma4Tokenizer()
@@ -166,7 +188,7 @@ def test_gemma_export_matches_answer_only_inputs_and_labels(response):
 
 
 def test_qwen_reasoning_lands_in_the_completion():
-    receipt = export_batch([valid_trace(reasoning="capacity first")], ["SelfForge-35B"])
+    receipt = export([valid_trace(reasoning="capacity first")], ["SelfForge-35B"])
     [row] = receipt["families"]["SelfForge-35B"]["rows"]
     assert row["completion"].startswith(f"capacity first</think>\n\n{RESPONSE}<|im_end|>\n")
 
@@ -177,8 +199,8 @@ def test_rejected_and_resealed_malformed_traces_are_skipped_and_counted():
     resealed_bad = valid_trace("teacher-semantic")
     resealed_bad["logits"][1]["indices"] = [12, 88, 88290]  # sampled id missing
     resealed_bad = seal_teacher_rollout(resealed_bad)
-    receipt = export_batch([corrupted, resealed_bad, valid_trace("teacher-ok")],
-                           ["SelfForge-12B"])
+    receipt = export_batch([corrupted, resealed_bad, valid_trace("teacher-ok")], ["SelfForge-12B"],
+                           oracle_receipts=passes([valid_trace("teacher-ok")]))
     assert receipt["batch"]["verified"] == 1
     assert receipt["batch"]["rejected_verifier"] == 2
     # The unresealed corruption fails both receipts; the resealed semantic
@@ -192,7 +214,7 @@ def test_system_prompt_is_unrenderable_for_gemma_but_exported_for_qwen():
     plain = valid_trace("teacher-plain")
     with_system = valid_trace(
         "teacher-system", messages=[{"role": "system", "content": "be terse"}, *PROMPT])
-    receipt = export_batch([plain, with_system], ["SelfForge-12B", "SelfForge-35B"])
+    receipt = export([plain, with_system], ["SelfForge-12B", "SelfForge-35B"])
     assert receipt["ok"]
     assert receipt["unrenderable"] == {"SelfForge-12B": {"gemma4_unsupported_role": 1}}
     assert len(receipt["families"]["SelfForge-12B"]["rows"]) == 1
@@ -213,15 +235,19 @@ def test_verified_trace_without_usable_payload_refuses(mutation, tmp_path):
     trace = seal_teacher_rollout(trace)
     receipt_path = tmp_path / "receipt.json"
     batch = write_batch(tmp_path / "batch.jsonl", [trace])
-    assert main([str(batch), "--model", "SelfForge-12B", "--receipt", str(receipt_path)]) == REFUSE
+    receipts = write_receipts(tmp_path / "receipts.jsonl", passes([trace]))
+    assert main([str(batch), "--model", "SelfForge-12B", "--receipt", str(receipt_path),
+                 "--oracle-receipts", str(receipts)]) == REFUSE
     refusal = json.loads(receipt_path.read_text())
     assert refusal["schema"] == SCHEMA and refusal["ok"] is False and refusal["refuse"] == REFUSE
 
 
 def test_duplicate_trace_id_refuses(tmp_path):
-    batch = write_batch(tmp_path / "batch.jsonl", [valid_trace(), valid_trace()])
+    twins = [valid_trace("dup"), valid_trace("dup", response=RESPONSE + " Again.")]
+    assert twins[0]["trace_sha256"] != twins[1]["trace_sha256"]
+    batch = write_batch(tmp_path / "batch.jsonl", twins)
     with pytest.raises(ValueError, match="duplicate trace_id"):
-        export_batch(load_batch(batch), ["SelfForge-12B"])
+        export(load_batch(batch), ["SelfForge-12B"])
 
 
 def test_batch_without_any_verified_trace_refuses(tmp_path):
@@ -230,7 +256,7 @@ def test_batch_without_any_verified_trace_refuses(tmp_path):
     trace["logits"] = [{"indices": [400, 1523], "values": [1.25, 8.5]}]
     batch = write_batch(tmp_path / "batch.jsonl", [seal_teacher_rollout(trace)])
     with pytest.raises(ValueError, match="no verified rollout traces"):
-        export_batch(load_batch(batch), ["SelfForge-12B"])
+        export(load_batch(batch), ["SelfForge-12B"])
 
 
 def test_duplicate_json_key_refuses(tmp_path):
@@ -238,6 +264,59 @@ def test_duplicate_json_key_refuses(tmp_path):
     path.write_text('{"schema": "x", "schema": "y"}\n', encoding="utf-8")
     with pytest.raises(ValueError, match="duplicate JSON key"):
         load_batch(path)
+
+
+# ---------------------------------------------------------------------------
+# Oracle gate
+# ---------------------------------------------------------------------------
+
+def test_no_oracle_receipts_refuses_the_export(tmp_path):
+    traces = [valid_trace()]
+    with pytest.raises(ValueError, match="no oracle receipts"):
+        export_batch(traces, ["SelfForge-12B"])
+    batch = write_batch(tmp_path / "batch.jsonl", traces)
+    with pytest.raises(SystemExit):  # --oracle-receipts is required
+        main([str(batch), "--model", "SelfForge-12B"])
+
+
+def test_only_rollouts_with_four_oracle_passes_are_exported():
+    admitted, unowned, failed, unreceipted = (valid_trace(name) for name in "abcd")
+    [unowned_receipt, failed_receipt] = passes([unowned, failed])
+    receipts = passes([admitted]) + [
+        {**unowned_receipt, "verdict": "fail"},  # four passes, but no reference owns the prompt
+        {**failed_receipt, "oracles": {**failed_receipt["oracles"], "kernel": {"verdict": "fail"}}},
+    ]
+    receipt = export_batch([admitted, unowned, failed, unreceipted], ["SelfForge-12B", "SelfForge-35B"],
+                           oracle_receipts=receipts)
+    assert receipt["oracle"] == {
+        "schema": RECEIPT_SCHEMA, "oracles": list(ORACLES), "receipts": 3, "admitted": 1,
+        "excluded": {"no_oracle_receipt": 1, "oracle_fail": 2}, "failing": {"kernel": 1, "verdict": 1}}
+    assert receipt["batch"] == {"traces": 4, "verified": 4, "rejected_verifier": 0, "rejection_codes": {}}
+    for family in ("SelfForge-12B", "SelfForge-35B"):
+        [row] = receipt["families"][family]["rows"]
+        assert row["trace_id"] == "a" and row["oracles"] == {o: "pass" for o in ORACLES}
+
+
+def test_a_receipt_bound_to_another_trace_admits_nothing():
+    with pytest.raises(ValueError, match="no rollout passed all four oracles"):
+        export_batch([valid_trace("x")], ["SelfForge-12B"], oracle_receipts=passes([valid_trace("y")]))
+
+
+def test_four_pass_needs_the_schema_the_verdict_and_every_oracle():
+    [receipt] = passes([valid_trace()])
+    assert four_pass(receipt)
+    for mutation in ({"schema": "selfforge-594b-rollout-receipt/1"}, {"verdict": "fail"}, {"oracles": {}},
+                     {"oracles": {o: {"verdict": "pass"} for o in ORACLES[:3]}}):
+        assert not four_pass({**receipt, **mutation})
+    assert failing_oracles({**receipt, "verdict": "fail"}) == ["verdict"]
+    assert failing_oracles({**receipt, "oracles": {**receipt["oracles"], "rsi": {"verdict": "fail"}}}) == ["rsi"]
+
+
+def test_duplicate_receipts_for_one_trace_refuse(tmp_path):
+    trace = valid_trace()
+    with pytest.raises(ValueError, match="duplicate oracle receipt"):
+        export_batch([trace], ["SelfForge-12B"], oracle_receipts=passes([trace]) * 2)
+    assert len(load_receipts(write_receipts(tmp_path / "r.jsonl", passes([trace])))) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -251,8 +330,9 @@ def test_cli_writes_sft_jsonl_and_receipt_for_both_models(tmp_path):
     ])
     out_dir = tmp_path / "out"
     receipt_path = tmp_path / "receipt.json"
+    receipts = write_receipts(tmp_path / "receipts.jsonl", passes(load_batch(batch)))
     code = main([str(batch), "--model", "both", "--out-dir", str(out_dir),
-                 "--receipt", str(receipt_path)])
+                 "--receipt", str(receipt_path), "--oracle-receipts", str(receipts)])
     assert code == 0
     receipt = json.loads(receipt_path.read_text())
     assert receipt["schema"] == SCHEMA and receipt["ok"]
@@ -265,7 +345,9 @@ def test_cli_writes_sft_jsonl_and_receipt_for_both_models(tmp_path):
         for line in data.splitlines():
             row = json.loads(line)
             assert row["family"] == family and row["completion"]
+            assert row["oracles"] == {o: "pass" for o in ORACLES}
         assert entry["sha256"]
+    assert receipt["oracle"]["admitted"] == 2 and receipt["oracle"]["excluded"] == {}
     twelve = [json.loads(line) for line in
               (out_dir / "distill-sft-12b.jsonl").read_text(encoding="utf-8").splitlines()]
     assert twelve[1]["trace_sha256"] != twelve[0]["trace_sha256"]
@@ -276,8 +358,10 @@ def test_cli_export_is_deterministic(tmp_path):
     digests = set()
     for run in range(2):
         out_dir = tmp_path / f"run{run}"
-        code = main([str(write_batch(tmp_path / f"batch{run}.jsonl", traces)),
-                     "--model", "both", "--out-dir", str(out_dir)])
+        batch = write_batch(tmp_path / f"batch{run}.jsonl", traces)
+        receipts = write_receipts(tmp_path / f"receipts{run}.jsonl", passes(traces))
+        code = main([str(batch), "--model", "both", "--out-dir", str(out_dir),
+                     "--oracle-receipts", str(receipts)])
         assert code == 0
         for slug in ("12b", "35b"):
             digests.add((slug, (out_dir / f"distill-sft-{slug}.jsonl").read_bytes()))
@@ -288,9 +372,10 @@ def test_scripts_wrapper_exits_44_on_an_unusable_batch(tmp_path):
     trace = valid_trace()
     del trace["response"]
     batch = write_batch(tmp_path / "batch.jsonl", [trace])
+    receipts = write_receipts(tmp_path / "receipts.jsonl", passes([trace]))
     result = subprocess.run(
         [sys.executable, str(ROOT / "scripts" / "distill_export.py"), str(batch),
-         "--model", "SelfForge-35B", "--json"],
+         "--model", "SelfForge-35B", "--json", "--oracle-receipts", str(receipts)],
         capture_output=True, text=True, cwd=ROOT,
     )
     assert result.returncode == REFUSE

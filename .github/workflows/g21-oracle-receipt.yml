@@ -1,0 +1,116 @@
+name: G21 oracle receipt
+
+# Scores a batch of 300+ Inkling 2 Small (594B) rollouts against the kernel,
+# inference, RSI and Remnic oracles (scripts/verify_594b_rollouts.py) and
+# publishes the receipt: one pass/fail line per rollout per oracle, and the SFT
+# export that admits only the rollouts with all four passes. The committed
+# control batch runs on every trigger and the committed receipt must reproduce
+# from the checkout; it is built from the committed verified zero-contamination
+# traces and is not Fireworks output. workflow_dispatch with run_id scores a
+# captured `g21-rollouts` artifact (samples.jsonl) instead and uploads receipts
+# only: a capture and its SFT text stay private.
+on:
+  pull_request:
+    paths:
+      - scripts/verify_594b_rollouts.py
+      - scripts/g21_rollout_batch.py
+      - scripts/clean_trace_loader.py
+      - scripts/trace_verifier.py
+      - selfforge/distill_export.py
+      - selfforge/swap_replay.py
+      - selfforge/teacher_rollout_verifier.py
+      - scripts/bugfix_gauntlet.py
+      - .github/workflows/g21-oracle-receipt.yml
+      - data/receipts/g08_harvest_inputs.jsonl
+      - data/receipts/g21_oracle_receipt.json
+      - data/rsi_trace_harvest_sample/**
+      - data/swap-replay/memory/**
+      - data/swap-replay/recall-probes.jsonl
+      - data/lxe_inference_techniques_pairs.jsonl
+      - data/applesilicon_m5m6_specialist_pairs.jsonl
+      - data/kernelbench_cuda_corpus.jsonl
+      - tests/fixtures/bugfix-gauntlet/**
+  push:
+    branches: [main]
+    paths:
+      - scripts/verify_594b_rollouts.py
+      - scripts/g21_rollout_batch.py
+      - scripts/clean_trace_loader.py
+      - scripts/trace_verifier.py
+      - selfforge/distill_export.py
+      - selfforge/swap_replay.py
+      - selfforge/teacher_rollout_verifier.py
+      - scripts/bugfix_gauntlet.py
+      - .github/workflows/g21-oracle-receipt.yml
+      - data/receipts/g08_harvest_inputs.jsonl
+      - data/receipts/g21_oracle_receipt.json
+      - data/rsi_trace_harvest_sample/**
+      - data/swap-replay/memory/**
+      - data/swap-replay/recall-probes.jsonl
+      - data/lxe_inference_techniques_pairs.jsonl
+      - data/applesilicon_m5m6_specialist_pairs.jsonl
+      - data/kernelbench_cuda_corpus.jsonl
+      - tests/fixtures/bugfix-gauntlet/**
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: run holding a g21-rollouts artifact (samples.jsonl); empty scores the control batch
+        type: string
+        required: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  receipt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: fetch the captured batch (workflow_dispatch with a run_id)
+        if: github.event_name == 'workflow_dispatch' && inputs.run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: g21-rollouts
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/g21-rollouts
+      # Stdlib only. The control batch does not execute the gauntlet (hosted
+      # runners cannot create user namespaces), so this job needs no toolchain.
+      - name: score 300+ 594B rollouts against the kernel, inference, RSI and Remnic oracles
+        env:
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          args=(--artifact-dir "$RUNNER_TEMP/g21-receipt")
+          if [[ -n "$RUN_ID" ]]; then
+            args+=(--samples "$RUNNER_TEMP/g21-rollouts/samples.jsonl")
+          else
+            args+=(--check data/receipts/g21_oracle_receipt.json)  # the control batch must reproduce the committed receipt
+          fi
+          python3 scripts/g21_rollout_batch.py "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: upload the receipt
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: g21-oracle-receipt
+          path: |
+            ${{ runner.temp }}/g21-receipt/receipt.json
+            ${{ runner.temp }}/g21-receipt/receipts.jsonl
+          if-no-files-found: error
+          retention-days: 14
+      # Only the control batch's samples are public; a capture is never uploaded.
+      - name: upload the control batch
+        if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.run_id == '') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: g21-oracle-control-batch
+          path: ${{ runner.temp }}/g21-receipt/samples.jsonl
+          if-no-files-found: error
+          retention-days: 14

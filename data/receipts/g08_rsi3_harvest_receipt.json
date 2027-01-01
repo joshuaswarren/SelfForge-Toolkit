@@ -1,27 +1,32 @@
 {
   "bit_parity": {
-    "of": 55,
-    "ok": 55
+    "of": 177,
+    "ok": 177
   },
-  "closed_by": "Turns of the live Apple Silicon Vulkan RSI-3 loop on jw16-linux (selfforge-apple-rsi3.service), stamped in-band by scripts/rsi3_loop_fields.py: commit_sha proven against the git-tracked harness (097fbf0), a real measured coreglass capture of the verifier host, hardware jw16-linux-m1max-vulkan. Keeps and dead ends both close; a turn whose parity claim carries no evidence (no digests, no max_abs_err) is skipped honestly; the pre-schema pool carries none of the four loop fields and is skipped, never backfilled. The 500-row target is loop runtime: the live loop closed 3 turns in its first hour in-band (~51 apple wins/day before instrumentation).",
-  "commit": "c57f68f3c0a87e0f6e76b37c66fb0a223630edef",
+  "closed_by": "Turns of the two live RSI-3 loops on jw16-linux, stamped in-band at turn time by scripts/rsi3_loop_fields.py (commit_sha proven against each loop's git-tracked harness, report_sha256 of a real measured coreglass capture, hardware_id of the verifier host): the Apple Silicon Vulkan loop (selfforge-apple-rsi3.service, jw16-linux-m1max-vulkan, harness 097fbf03d028, capture coreglass-capture-jw16-m1max.json) and the CUDA loop (run_jw16_rsi.py on the RTX 5060 Ti verifier, jw16-linux-rtx5060ti-cuda, harness a911a84e567a). Rows pulled read-only from the loops' spools on jw16 on 2026-12-31 and consolidated with the previous 60-row harvest into g08_harvest_inputs.jsonl; 2527 of 2583 rows carry all four loop fields. Staged with zero reruns - every number copied verbatim from the harvested rows; the count grew 3 -> 500, the G08 target, with 790 further closed turns deferred beyond the target.",
+  "commit": "034027e8fcf7220cb07954ace20b82d266a4f21f",
   "goal": "G08",
   "input_traces": {
     "path": "data/receipts/g08_harvest_inputs.jsonl",
-    "rows": 60,
-    "rows_carrying_commit_sha": 4,
-    "rows_carrying_coreglass_profile": 4,
-    "rows_carrying_hardware_id": 4,
-    "rows_carrying_hypothesis": 4,
-    "sha256": "b463d1a368cc907b6bdc09ae74c95aa6bbb690f417b10c4ac3f90bb2c1c8d78c"
+    "rows": 2583,
+    "rows_carrying_commit_sha": 2527,
+    "rows_carrying_coreglass_profile": 2527,
+    "rows_carrying_hardware_id": 2527,
+    "rows_carrying_hypothesis": 2527,
+    "sha256": "dea4e60a3f58435ee80484972348e77e6d950ff399b42a748e92e4ce9d8e30b2"
   },
-  "manifest_sha256": "13701ce9c4a99f4cf8a550bd4a4eadc8311ef0be6c007bbc7d3cd2188953ae8c",
+  "manifest_sha256": "3b4e770de5ce9b8b75d45b5dffa70b20a44ecdc61aee6793dda187183fde1667",
   "matched_abba": {
     "abba_rounds": [
       1,
-      4
+      4,
+      15
     ],
     "by_family": {
+      "dequantize_g64": {
+        "median": 1.2855,
+        "n": 39
+      },
       "flash_decode_gqa_fp8_kv": {
         "median": 6.063,
         "n": 4
@@ -66,9 +71,21 @@
         "median": 9.174,
         "n": 7
       },
+      "gelu_tanh": {
+        "median": 1.027,
+        "n": 12
+      },
+      "gemv": {
+        "median": 1.0255,
+        "n": 3
+      },
       "int4_g128_dequant_gemv_asym": {
         "median": 2.6456,
         "n": 2
+      },
+      "layernorm": {
+        "median": 1.0273,
+        "n": 7
       },
       "moe_topk_group_limited_router": {
         "median": 8.323,
@@ -82,42 +99,58 @@
         "median": 5.3542,
         "n": 5
       },
+      "rmsnorm": {
+        "median": 1.0772,
+        "n": 4
+      },
+      "rope": {
+        "median": 1.0658,
+        "n": 10
+      },
       "softmax": {
-        "median": 1.2679,
-        "n": 1
+        "median": 1.259,
+        "n": 42
+      },
+      "topk8": {
+        "median": 1.1908,
+        "n": 4
+      },
+      "vec_dot": {
+        "median": 1.052,
+        "n": 2
       }
     },
-    "receipt_schema": "selfforge-rsi3-abba-receipt/1",
-    "receipts": 55,
-    "source": "harvested_trace (no reruns)",
+    "receipts": 177,
     "speedup_max": 40.666,
-    "speedup_median": 5.3542,
-    "speedup_min": 1.2679,
-    "speedup_vs_compiled_median": 2.6905
+    "speedup_median": 1.2809,
+    "speedup_min": 1.02,
+    "speedup_vs_compiled_median": 1.2709
   },
   "reproduce": "python3 scripts/rsi3_stage_verified_wins.py --traces data/receipts/g08_harvest_inputs.jsonl --out staged --trajectory-out staged/trajectories.jsonl --trajectory-target 500",
   "schema": "selfforge-g08-harvest-receipt/1",
-  "timestamp_utc": "2026-12-30T02:45:57Z",
+  "timestamp_utc": "2027-01-01T04:43:27Z",
   "tool": "scripts/rsi3_stage_verified_wins.py",
   "trajectories": {
-    "added": 3,
-    "deferred": 0,
-    "exit_code": 1,
+    "added": 500,
+    "deferred": 790,
+    "exit_code": 0,
     "previous": 0,
-    "schema": "selfforge-rd-trajectory/1",
-    "shortfall": 497,
-    "skipped": 57,
+    "shortfall": 0,
+    "skipped": 1293,
     "skipped_reasons": {
-      "invalid: bit_parity: needs both digests or max_abs_err": 1,
-      "missing_hypothesis+commit_sha+coreglass_profile+hardware_id": 56
+      "decision_keep_but_grade=reject": 32,
+      "invalid: bit_parity: needs both digests or max_abs_err": 647,
+      "invalid: patch.diff: must be non-empty UTF-8 text": 9,
+      "missing_hypothesis+commit_sha+coreglass_profile+hardware_id": 56,
+      "patch_missing": 549
     },
     "target": 500,
-    "verified": 3
+    "verified": 500
   },
   "wins": {
-    "patches_written": 110,
+    "patches_written": 354,
     "runs_executed": 0,
-    "skipped_ties": 2,
-    "staged": 55
+    "skipped_ties": 350,
+    "staged": 177
   }
 }

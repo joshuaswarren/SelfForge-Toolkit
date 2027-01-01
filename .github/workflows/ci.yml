@@ -144,6 +144,12 @@ jobs:
         run: |
           set -o pipefail
           python3 scripts/lean_kernel_proof_gate.py coreglass/out/lean-proof-evidence.json | tee -a "$GITHUB_STEP_SUMMARY"
+      # The SFT exporter's held-out index is hand-committed, so a transcription
+      # drift would silently disable leakage rejection for that one problem.
+      # Regenerate each required theorem's type from this exact checkout with
+      # the pinned kernel and fail on any drift.
+      - name: the SFT holdout index must match the pinned Coreglass kernel output
+        run: python3 scripts/check_benchmark_holdout.py --suite coreglass/proofs/lean
 
       # The committed receipt must recompute from this run: a missing receipt,
       # one pinned to an older ref or stale suite bytes, or one recording a
@@ -251,6 +257,43 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/kernel-spec-venv"
           "$RUNNER_TEMP/kernel-spec-venv/bin/pip" install -q pytest
           "$RUNNER_TEMP/kernel-spec-venv/bin/python" -m pytest -q tests/test_lean_kernel_spec_prover.py
+          "$RUNNER_TEMP/kernel-spec-venv/bin/python" -m pytest -q tests/test_export_lean_spec_sft.py
+          "$RUNNER_TEMP/kernel-spec-venv/bin/python" -m pytest -q tests/test_check_benchmark_holdout.py
+
+      # The SFT export is offline and deterministic: the same small fixture is
+      # exported twice and the byte checksums must agree, while only proofs the
+      # pinned kernel accepts may appear in the output.
+      - name: export the Lean proof SFT fixture twice and compare checksums
+        run: |
+          set -euo pipefail
+          first="$RUNNER_TEMP/lean-sft-first.jsonl"
+          second="$RUNNER_TEMP/lean-sft-second.jsonl"
+          python3 scripts/export_lean_spec_sft.py \
+            --manifest tests/fixtures/lean_sft_export/accepted/manifest.json --out "$first"
+          python3 scripts/export_lean_spec_sft.py \
+            --manifest tests/fixtures/lean_sft_export/accepted/manifest.json --out "$second"
+          sha256sum "$first" "$second"
+          test "$(sha256sum < "$first")" = "$(sha256sum < "$second")"
+          test "$(wc -l < "$first")" -eq 1
+
+      # The goal product: the repository's own kernel-spec suite exported as
+      # the deduplicated SFT dataset. The command fails the job if nothing
+      # qualifies, and the dataset plus its checksum summary are uploaded as
+      # build artifacts so a merged run publishes exactly what was checked.
+      - name: export the canonical kernel-spec SFT dataset
+        run: |
+          set -euo pipefail
+          python3 scripts/export_lean_spec_sft.py \
+            --out "$RUNNER_TEMP/lean-spec-sft.jsonl" | tee "$RUNNER_TEMP/lean-spec-sft-summary.json"
+      - name: upload the canonical kernel-spec SFT dataset
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: lean-spec-sft-dataset
+          path: |
+            ${{ runner.temp }}/lean-spec-sft.jsonl
+            ${{ runner.temp }}/lean-spec-sft-summary.json
+          if-no-files-found: error
 
   python:
     runs-on: ubuntu-latest

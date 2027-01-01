@@ -196,6 +196,74 @@ The receipt seals the runner's own SHA-256 (`verifier.sha256`) alongside the man
 proof bytes, so editing `scripts/lean_kernel_spec_prover.py` also means regenerating the
 receipt in the same change — the same rule as bumping the pinned Lean.
 
+## Exporting kernel-checked proofs as an SFT dataset
+
+`scripts/export_lean_spec_sft.py` is the one offline command that turns reviewed
+Lean 4 proof files into chat SFT rows (`lean-spec-sft/1`):
+
+```sh
+python3 scripts/export_lean_spec_sft.py \
+  --out /tmp/lean-spec-sft.jsonl
+```
+
+It runs no network, no Lake and no elan shim: `--lean` must resolve to an
+installed Lean release whose `lean --version` is exactly the pinned build
+(`Lean (version 4.5.0, commit 1a3021f98e55, Release)`), and each proof is
+re-elaborated in a fresh directory with `-t0` (trust level 0, so the kernel
+re-checks every proof term rather than trusting the elaborator), strict
+warnings and a scrubbed environment. The default manifest is the repository's
+kernel-spec suite; `--manifest` selects another reviewed manifest. The command
+writes only accepted training proofs and prints a JSON summary with their count,
+the dataset checksum, and the rejected entries. It exits 1 if no rows qualify.
+
+Every exported row carries:
+
+* `source_sha256` — SHA-256 of the exact proof bytes the kernel accepted (the
+  same bytes as the row's assistant completion);
+* `lean_version` — the pinned toolchain version string;
+* `proof_receipt_sha256` — SHA-256 of the canonical per-row proof receipt,
+  which binds the proof id, source hash, toolchain, verifier hash, exporter
+  hash, holdout-index hash, candidate-manifest hash, kernel status, measured
+  kernel statements and axiom lists. Editing any of those inputs changes every
+  receipt that follows.
+
+A candidate is refused or rejected when it:
+
+* fails to compile or proves a statement different from the manifest pin;
+* uses `sorry`, `admit`, an unapproved axiom (`native_decide`/`sorryAx`/user
+  axioms — only `propext`, `Quot.sound`, `Classical.choice` may appear), an
+  instance/attribute/deriving clause (which silently reinterpret the
+  identifiers a pinned statement uses), or any printer or syntax change the
+  verifier's reports depend on;
+* duplicates an earlier row by source bytes, proved statement, or proof
+  identity (id, file stem, theorem names, SMT spec);
+* names or states any problem in the held-out Lean proof benchmark split —
+  the pinned Coreglass suite (`specs/kernel/lean/benchmark_holdout.json`,
+  statement-level, not just file-level) or the SelfForge `verification` split —
+  or is itself split `verification`.
+
+Text matching only catches verbatim copies, so after the kernel accepts a
+proof the exporter appends one `example : (S) = (C) := rfl` per
+(held-out statement, candidate statement) pair — and per earlier-row pair, for
+deduplication — and lets the pinned kernel decide definitional equality in the
+candidate's own environment. Alpha-renamed binders and whitespace agree there,
+so a renamed restatement of a benchmark problem or of an earlier row is
+rejected too; a holdout statement naming an identifier the candidate never
+defines simply fails to elaborate and is not a match.
+
+The held-out index itself is guarded against transcription drift:
+`scripts/check_benchmark_holdout.py` regenerates every required theorem's type
+from the pinned Coreglass checkout with the pinned kernel (`#check @name`,
+`--fix` rewrites the index) and the `lean4-kernel-proofs` CI job fails on any
+drift between the committed `benchmark_holdout.json` and that output.
+
+The export is byte-deterministic: the `lean4-kernel-spec-proofs` CI job exports
+the committed fixture twice and fails unless the two checksums agree, then
+exports the repository's own kernel-spec suite and uploads the dataset and its
+checksum summary as the `lean-spec-sft-dataset` artifact.
+`tests/test_export_lean_spec_sft.py` and `tests/test_check_benchmark_holdout.py`
+exercise every rejection class above against the real pinned kernel.
+
 ## Training use
 
 Training rows may cite a proof id and receive a binary reward only after this runner

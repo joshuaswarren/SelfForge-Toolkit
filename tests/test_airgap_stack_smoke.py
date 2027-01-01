@@ -152,7 +152,7 @@ def test_a_missing_selfforge_egress_receipt_fails_the_run(tmp_path, monkeypatch)
     row = receipt["components"]["selfforge"]
     assert (code, receipt["verdict"], row["verdict"]) == (2, "FAIL", "FAIL")
     assert receipt["outbound_cloud_calls"] is row["outbound_cloud_calls"] is row["egress_receipt"] is None
-    assert receipt["error"].startswith("selfforge: egress receipt cannot be read")
+    assert receipt["error"].startswith("selfforge: egress receipt: no receipt at")
 
 
 def test_calls_in_the_selfforge_egress_receipt_fail_the_run_and_are_added_up(tmp_path, monkeypatch):
@@ -191,6 +191,47 @@ def test_a_clean_egress_receipt_does_not_hide_a_call_made_in_the_stack(tmp_path)
     code, receipt = stack.build_receipt(report(**called), revisions())
     assert stack.add_egress_receipt(code, receipt, path) == 3
     assert (receipt["verdict"], receipt["components"]["selfforge"]["outbound_cloud_calls"]) == ("FAIL", 1)
+
+
+def with_remnic_egress(tmp_path, monkeypatch, **changed):
+    """main() given the receipt Remnic's airgap-smoke.mjs writes for a clean run, with `changed` applied."""
+    path = tmp_path / "remnic.json"
+    path.write_text(json.dumps({"schema": "remnic.airgap-egress-receipt", "schemaVersion": 1, "result": "pass",
+                                "outboundCalls": 0, "commit": "c" * 40, **changed}))
+    return run_main(tmp_path, monkeypatch, options=("--remnic-receipt", str(path)))
+
+
+def test_a_clean_remnic_egress_receipt_is_kept_in_the_aggregate(tmp_path, monkeypatch):
+    code, receipt = with_remnic_egress(tmp_path, monkeypatch)
+    row = receipt["components"]["remnic"]
+    assert (code, receipt["verdict"], receipt["outbound_cloud_calls"]) == (0, "PASS", 0)
+    assert (row["verdict"], row["outbound_cloud_calls"], row["egress_receipt"]["result"]) == ("PASS", 0, "pass")
+
+
+def test_a_missing_remnic_egress_receipt_fails_the_run(tmp_path, monkeypatch):
+    code, receipt = run_main(tmp_path, monkeypatch, options=("--remnic-receipt", str(tmp_path / "none.json")))
+    row = receipt["components"]["remnic"]
+    assert (code, receipt["verdict"], row["verdict"]) == (2, "FAIL", "FAIL")
+    assert receipt["outbound_cloud_calls"] is row["outbound_cloud_calls"] is row["egress_receipt"] is None
+    assert receipt["components"]["selfforge"]["outbound_cloud_calls"] == 0
+    assert receipt["error"].startswith("remnic: egress receipt: no receipt at")
+
+
+@pytest.mark.parametrize("changed, code, calls, reason", [
+    ({"result": "fail", "outboundCalls": 2}, 3, 2, "2 outbound call(s)"),
+    ({"result": "fail"}, 1, 0, "its audit did not pass"),
+    ({"result": "unproven", "outboundCalls": None}, 2, None, "no count"),
+    ({"schema": "selfforge-airgap-receipt/1"}, 2, None, "schema is"),
+    ({"commit": "e" * 40}, 2, None, "but the smoke tested"),
+    ({"commit": "c" * 40 + "-dirty"}, 2, None, "but the smoke tested"),
+    ({"commit": None}, 2, None, "but the smoke tested"),
+], ids=["outbound", "failed", "uncounted", "other-schema", "other-commit", "dirty", "no-commit"])
+def test_a_bad_remnic_egress_receipt_fails_the_run(tmp_path, monkeypatch, changed, code, calls, reason):
+    got, receipt = with_remnic_egress(tmp_path, monkeypatch, **changed)
+    row = receipt["components"]["remnic"]
+    assert (got, receipt["verdict"], row["verdict"]) == (code, "FAIL", "FAIL")
+    assert receipt["outbound_cloud_calls"] == row["outbound_cloud_calls"] == calls
+    assert receipt["error"].startswith("remnic: egress receipt: ") and reason in receipt["error"]
 
 
 def test_the_public_smoke_requires_a_darkhorse_record(tmp_path, capsys):

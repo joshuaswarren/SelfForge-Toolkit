@@ -196,6 +196,50 @@ The receipt seals the runner's own SHA-256 (`verifier.sha256`) alongside the man
 proof bytes, so editing `scripts/lean_kernel_spec_prover.py` also means regenerating the
 receipt in the same change — the same rule as bumping the pinned Lean.
 
+## Exporting kernel-checked proofs as an SFT dataset
+
+`scripts/export_lean_spec_sft.py` is the one offline command that turns reviewed
+Lean 4 proof files into chat SFT rows (`lean-spec-sft/1`):
+
+```sh
+python3 scripts/export_lean_spec_sft.py \
+  --manifest tests/fixtures/lean_sft_export/accepted/manifest.json \
+  --out /tmp/lean-spec-sft.jsonl
+```
+
+It runs no network, no Lake and no elan shim: `--lean` must resolve to an
+installed Lean release whose `lean --version` is exactly the pinned build
+(`Lean (version 4.5.0, commit 1a3021f98e55, Release)`), and each proof is
+re-elaborated in a fresh directory with `-t0` (trust level 0, so the kernel
+re-checks every proof term rather than trusting the elaborator), strict
+warnings and a scrubbed environment. Only rows the kernel accepts are written;
+anything else lands in the run's `rejected` report and the output stays empty.
+
+Every exported row carries:
+
+* `source_sha256` — SHA-256 of the exact proof bytes the kernel accepted (the
+  same bytes as the row's assistant completion);
+* `lean_version` — the pinned toolchain version string;
+* `proof_receipt_sha256` — SHA-256 of the canonical per-row proof receipt,
+  which binds the proof id, source hash, toolchain, verifier hash, kernel
+  status, measured kernel statements and axiom lists.
+
+A candidate is refused or rejected when it:
+
+* fails to compile or proves a statement different from the manifest pin;
+* uses `sorry`, `admit`, an unapproved axiom (`native_decide`/`sorryAx`/user
+  axioms — only `propext`, `Quot.sound`, `Classical.choice` may appear);
+* duplicates an earlier row by source bytes or proved statement;
+* names or states any problem in the held-out Lean proof benchmark split —
+  the pinned Coreglass suite (`specs/kernel/lean/benchmark_holdout.json`,
+  statement-level, not just file-level) or the SelfForge `verification` split —
+  or is itself split `verification`.
+
+The export is byte-deterministic: the `lean4-kernel-spec-proofs` CI job exports
+the committed fixture twice and fails unless the two checksums agree, and
+`tests/test_export_lean_spec_sft.py` exercises every rejection class above
+against the real pinned kernel.
+
 ## Training use
 
 Training rows may cite a proof id and receive a binary reward only after this runner

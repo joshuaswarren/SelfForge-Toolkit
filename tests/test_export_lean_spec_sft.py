@@ -1,0 +1,204 @@
+"""Tests for the offline Lean 4 kernel-spec SFT exporter.
+
+These tests run the real pinned Lean 4.5.0 kernel. They fail instead of
+skipping when ``LEAN_KERNEL_SPEC_REQUIRE_LEAN=1``, which is how CI proves the
+kernel-backed acceptance and rejection paths are live.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "scripts"))
+
+import export_lean_spec_sft as exporter  # noqa: E402
+
+LEAN = os.environ.get("LEAN_KERNEL_SPEC_LEAN") or shutil.which("lean")
+REQUIRE = os.environ.get("LEAN_KERNEL_SPEC_REQUIRE_LEAN") == "1"
+if LEAN is None and REQUIRE:
+    pytest.fail("LEAN_KERNEL_SPEC_REQUIRE_LEAN=1 but no Lean toolchain is on PATH")
+pytestmark = pytest.mark.skipif(LEAN is None, reason="no Lean toolchain on PATH")
+FIXTURE = REPO / "tests/fixtures/lean_sft_export/accepted"
+
+
+def sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def run_export(manifest: Path, out: Path) -> dict:
+    result = exporter.export(manifest, out, LEAN)
+    assert out.is_file()
+    return result
+
+
+@pytest.fixture
+def fixture_suite(tmp_path: Path) -> Path:
+    suite = tmp_path / "suite"
+    shutil.copytree(FIXTURE, suite)
+    return suite
+
+
+def rows(out: Path) -> list[dict]:
+    return [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
+
+
+def test_export_accepts_kernel_checked_proof_and_records_provenance(fixture_suite, tmp_path):
+    out = tmp_path / "rows.jsonl"
+    result = run_export(fixture_suite / "manifest.json", out)
+
+    assert result["rows"] == 1
+    assert result["sha256"] == sha256(out)
+    row = rows(out)[0]
+    assert row["schema"] == "lean-spec-sft/1"
+    assert row["split"] == "training"
+    assert row["source_sha256"] == sha256(fixture_suite / "add_zero.lean")
+    assert row["lean_version"] == exporter.LEAN_BUILD
+    assert row["proof_receipt"]["source_sha256"] == row["source_sha256"]
+    assert row["proof_receipt"]["toolchain"]["version"] == row["lean_version"]
+    assert row["proof_receipt"]["status"] == "proved"
+    canonical = json.dumps(row["proof_receipt"], ensure_ascii=False, sort_keys=True,
+                           separators=(",", ":")).encode()
+    assert hashlib.sha256(canonical).hexdigest() == row["proof_receipt_sha256"]
+    answer = row["messages"][-1]
+    assert answer["role"] == "assistant"
+    assert answer["content"] == (fixture_suite / "add_zero.lean").read_text(encoding="utf-8")
+
+
+def test_two_exports_produce_the_same_checksum(fixture_suite, tmp_path):
+    first, second = tmp_path / "first.jsonl", tmp_path / "second.jsonl"
+    one = run_export(fixture_suite / "manifest.json", first)
+    two = run_export(fixture_suite / "manifest.json", second)
+    assert one["sha256"] == two["sha256"]
+    assert first.read_bytes() == second.read_bytes()
+
+
+def test_failing_proof_is_rejected(fixture_suite, tmp_path):
+    source = fixture_suite / "add_zero.lean"
+    broken = source.read_text(encoding="utf-8").replace("exact congrArg Nat.succ ih", "rfl")
+    source.write_text(broken, encoding="utf-8")
+    out = tmp_path / "rows.jsonl"
+    result = run_export(fixture_suite / "manifest.json", out)
+    assert result["rows"] == 0
+    assert result["rejected"] and result["rejected"][0]["reason"] == "failed"
+
+
+def test_sorry_proof_is_rejected_before_kernel(fixture_suite, tmp_path):
+    source = fixture_suite / "add_zero.lean"
+    source.write_text(source.read_text(encoding="utf-8").replace(
+        "induction n with\n  | zero => rfl\n  | succ n ih => exact congrArg Nat.succ ih", "sorry"),
+        encoding="utf-8")
+    out = tmp_path / "rows.jsonl"
+    result = run_export(fixture_suite / "manifest.json", out)
+    assert result["rows"] == 0
+    assert result["rejected"][0]["reason"] == "refused"
+    assert "sorry" in result["rejected"][0]["detail"]
+
+
+def test_unapproved_axiom_is_rejected(fixture_suite, tmp_path):
+    # `native_decide` is refused statically; if it somehow reached the kernel it
+    # would introduce Lean.ofReduceBool, outside the approved axiom set.
+    bad = """theorem exploit : 0 = 0 := by
+  native_decide
+
+#print axioms exploit
+#check @exploit
+"""
+    proof_path = fixture_suite / "native-decide-exploit.lean"
+    proof_path.write_text(bad, encoding="utf-8")
+    manifest_path = fixture_suite / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    proof = manifest["proofs"][0]
+    proof["id"] = "native-decide-exploit"
+    proof["path"] = proof_path.name
+    proof["theorems"] = [{"name": "exploit", "statement": "0 = 0"}]
+    manifest["proofs"] = [proof]
+    manifest_path.write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+
+    out = tmp_path / "rows.jsonl"
+    result = run_export(manifest_path, out)
+    assert result["rows"] == 0
+    rejection = result["rejected"][0]
+    assert rejection["reason"] == "refused"
+    assert "native_decide" in rejection.get("detail", "")
+
+
+def test_duplicate_is_rejected(fixture_suite, tmp_path):
+    manifest_path = fixture_suite / "manifest.json"
+    shutil.copyfile(fixture_suite / "add_zero.lean", fixture_suite / "copy.lean")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    copy = manifest["proofs"][0].copy()
+    copy["id"] = "a-copy"
+    copy["path"] = "copy.lean"
+    manifest["proofs"].append(copy)
+    manifest_path.write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    out = tmp_path / "rows.jsonl"
+    result = run_export(manifest_path, out)
+    assert result["rows"] == 1
+    assert any(rejection["reason"] == "duplicate" for rejection in result["rejected"])
+
+
+def test_verification_split_is_rejected(fixture_suite, tmp_path):
+    manifest_path = fixture_suite / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["proofs"][0]["split"] = "verification"
+    manifest_path.write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    out = tmp_path / "rows.jsonl"
+    result = run_export(manifest_path, out)
+    assert result["rows"] == 0
+    assert result["rejected"][0]["reason"] == "held_out"
+
+
+@pytest.mark.parametrize(
+    ("proof_id", "theorem", "statement"),
+    [
+        ("kernel-zero-add", "kernel_zero_add", "∀ (n : Nat), 0 + n = n"),
+        ("bitxor-comm", "bitxor_comm", "∀ (a b : Bit), bitXor a b = bitXor b a"),
+        ("clamp-index", "clamp_index_zero_when_empty", "∀ (i : Nat), clampIndex i 0 = 0"),
+        # Statement-only collision: a renamed theorem over a benchmark statement
+        # is still the held-out problem.
+        ("renamed-novel", "my_zero_add", "∀ (n : Nat), 0 + n = n"),
+        # Name-only collision: the benchmark theorem name is reserved outright.
+        ("named-novel", "kernel_zero_add", "∀ (n : Nat), n + 0 = n"),
+    ],
+)
+def test_coreglass_benchmark_problems_are_rejected(fixture_suite, tmp_path,
+                                                   proof_id, theorem, statement):
+    # The exporter must reject a candidate that names or states a pinned
+    # Coreglass benchmark problem, even when the proof bytes are novel. The
+    # held-out check runs before the kernel, so any well-formed file works as
+    # the candidate's source.
+    manifest_path = fixture_suite / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    proof = manifest["proofs"][0]
+    proof["id"] = proof_id
+    proof["theorems"] = [{"name": theorem, "statement": statement}]
+    manifest["proofs"] = [proof]
+    manifest_path.write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    out = tmp_path / "rows.jsonl"
+    result = run_export(manifest_path, out)
+    assert result["rows"] == 0
+    assert result["rejected"][0]["reason"] == "held_out"
+
+
+def test_missing_installation_fails_closed(fixture_suite, tmp_path):
+    with pytest.raises(exporter.verifier.LeanUnavailable):
+        exporter.export(fixture_suite / "manifest.json", tmp_path / "rows.jsonl",
+                        str(REPO / "bin/nonexistent"))
+    assert not (tmp_path / "rows.jsonl").exists()
+
+
+def test_elan_shim_is_refused(fixture_suite, tmp_path, monkeypatch):
+    elan = shutil.which("elan")
+    if elan is None:
+        pytest.skip("elan is not installed on this host")
+    monkeypatch.setenv("PATH", str(Path(elan).parent))
+    with pytest.raises(exporter.verifier.LeanUnavailable):
+        exporter.export(fixture_suite / "manifest.json", tmp_path / "rows.jsonl")
+    assert not (tmp_path / "rows.jsonl").exists()

@@ -251,6 +251,23 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/kernel-spec-venv"
           "$RUNNER_TEMP/kernel-spec-venv/bin/pip" install -q pytest
           "$RUNNER_TEMP/kernel-spec-venv/bin/python" -m pytest -q tests/test_lean_kernel_spec_prover.py
+          "$RUNNER_TEMP/kernel-spec-venv/bin/python" -m pytest -q tests/test_export_lean_spec_sft.py
+
+      # The SFT export is offline and deterministic: the same small fixture is
+      # exported twice and the byte checksums must agree, while only proofs the
+      # pinned kernel accepts may appear in the output.
+      - name: export the Lean proof SFT fixture twice and compare checksums
+        run: |
+          set -euo pipefail
+          first="$RUNNER_TEMP/lean-sft-first.jsonl"
+          second="$RUNNER_TEMP/lean-sft-second.jsonl"
+          python3 scripts/export_lean_spec_sft.py \
+            --manifest tests/fixtures/lean_sft_export/accepted/manifest.json --out "$first"
+          python3 scripts/export_lean_spec_sft.py \
+            --manifest tests/fixtures/lean_sft_export/accepted/manifest.json --out "$second"
+          sha256sum "$first" "$second"
+          test "$(sha256sum < "$first")" = "$(sha256sum < "$second")"
+          test "$(wc -l < "$first")" -eq 1
 
   python:
     runs-on: ubuntu-latest

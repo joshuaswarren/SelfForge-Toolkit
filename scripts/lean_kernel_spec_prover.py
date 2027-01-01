@@ -492,8 +492,14 @@ def normalize_statement(statement: str) -> str:
     return re.sub(r"\s+", "", statement)
 
 
-def verify_spec(entry: dict[str, Any], manifest_dir: Path, lean: str) -> dict[str, Any]:
-    """Compile one Lean proof file and audit its required theorems."""
+def verify_spec(
+    entry: dict[str, Any], manifest_dir: Path, lean: str, *, isolated: bool = False,
+) -> dict[str, Any]:
+    """Compile one Lean proof file and audit its required theorems.
+
+    The exporter opts into a fresh working directory, no inherited Lean search
+    paths, and strict kernel/warning flags. It stages the exact bytes it exports.
+    """
     started = time.perf_counter()
     names = [item["name"] for item in entry["theorems"]]
     row: dict[str, Any] = {
@@ -531,11 +537,21 @@ def verify_spec(entry: dict[str, Any], manifest_dir: Path, lean: str) -> dict[st
         row["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 3)
         return row
 
+    command = [lean, str(spec_path)]
+    env = None
+    cwd = None
+    if isolated:
+        command = [lean, "-t0", "-DwarningAsError=true", spec_path.name]
+        env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"}
+        cwd = spec_path.parent
     try:
         proc = subprocess.run(
-            [lean, str(spec_path)],
+            command,
+            cwd=cwd,
+            env=env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=entry["timeout_ms"] / 1000,
             check=False,
         )

@@ -634,6 +634,13 @@ licenses + provenance beside each tree):
   Small (594B) rollouts: one `selfforge-594b-rollout-receipt/1` JSONL row
   per sample, verified by the local OptBench-v5 (CUDA), OptBench-Apple
   (Metal) or bugfix-gauntlet (unit) oracle that owns the prompt
+- `tools/rollout_capture/grade_local.py` — builds the committed offline
+  evidence receipt: 12 sealed synthetic sample rollouts replayed through
+  the local unit oracle (6 pass / 6 fail / 0 error, both verdicts present,
+  deterministic and byte-stable) into
+  `data/receipts/g21_local_verifier_receipt/` (G21); the gauntlet grade
+  sandbox now binds host dirs recursively, so hosts that mount toolchains
+  under /opt grade instead of fail (`docs/g21-local-verifier-receipt.md`)
 - `scripts/fireworks_rollouts.py` — sampled 594B rollouts → SFT JSONL, only
   if every unit passes that local verifier (`selfforge/rollout_gate.py`);
   otherwise exit 44 and `<out-dir>.abort.json` names the failed oracle

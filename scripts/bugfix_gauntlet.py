@@ -259,11 +259,16 @@ def sandbox_grade_argv(task: Task, workdir: Path, root: Path) -> list[str]:
            + "".join(f" {k}={v}" for k, v in extra_env.items()))
     limits = (f"--cpu={task.timeout_s} --nproc={GRADE_NPROC}"
               f" --nofile={GRADE_NOFILE}")
+    # Hosts that mount toolchains under /usr, /opt or the extra bind dirs
+    # (e.g. a shared fleet-toolchains bind under /opt) need recursive binds:
+    # a plain bind of a directory with mounted children fails EINVAL on
+    # shared-subtree sources and silently drops the children on others.
     bind_setup = "".join(
-        f' mkdir -p ".{b}"; mount --bind -o ro "{b}" ".{b}";'
+        f' mkdir -p ".{b}"; mount --rbind -o ro "{b}" ".{b}";'
         for b in extra_binds)
     inner = (
         'set -eu; root="$1"; work="$2"; cmd="$3";'
+        ' mount --make-rprivate /;'  # cut peer-group propagation into the sandbox
         ' mount -t tmpfs -o nosuid,nodev tmpfs "$root";'
         ' cd "$root";'
         ' mkdir -p usr work tmp proc dev;'
@@ -272,10 +277,10 @@ def sandbox_grade_argv(task: Task, workdir: Path, root: Path) -> list[str]:
         ' done;'
         ' ln -s usr/bin bin; ln -s usr/sbin sbin;'
         ' ln -s usr/lib lib; ln -s usr/lib64 lib64 2>/dev/null || true;'
-        ' mount --bind -o ro /usr usr;'
-        ' if [ -d /opt ]; then mkdir -p opt; mount --bind -o ro /opt opt; fi;'
+        ' mount --rbind -o ro /usr usr;'
+        ' if [ -d /opt ]; then mkdir -p opt; mount --rbind -o ro /opt opt; fi;'
         ' if [ -d /etc/alternatives ]; then'
-        '   mkdir -p etc/alternatives; mount --bind -o ro /etc/alternatives etc/alternatives;'
+        '   mkdir -p etc/alternatives; mount --rbind -o ro /etc/alternatives etc/alternatives;'
         ' fi;'
         + bind_setup +
         ' mount --bind "$work" work;'

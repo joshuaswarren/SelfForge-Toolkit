@@ -252,7 +252,12 @@ def test_sandbox_argv_shape(tasks, tmp_path):
     for flag in ("--net", "--mount", "--pid", "--user", "--ipc", "--uts"):
         assert flag in argv
     script = argv[argv.index("-c") + 1]
-    assert "--bind -o ro /usr" in script
+    # Recursive binds: hosts that mount toolchains under /usr or /opt need
+    # --rbind (plain bind of a shared-subtree source fails EINVAL and drops
+    # the mounted children), and the namespace is made private first.
+    assert "mount --make-rprivate /;" in script
+    assert "--rbind -o ro /usr" in script
+    assert "mount --rbind -o ro /opt opt" in script
     assert 'mount --bind "$work" work' in script
     assert "env -i" in script and "prlimit" in script
     assert "chroot" in script
@@ -264,7 +269,7 @@ def test_sandbox_argv_shape(tasks, tmp_path):
     assert "for d in null zero full random urandom" in script
     assert '[ -e "/dev/$d" ] && { touch "dev/$d";' in script
     assert 'mount --bind "/dev/$d" "dev/$d"; } || true;' in script
-    assert "mount --bind -o ro /etc/alternatives" in script
+    assert "mount --rbind -o ro /etc/alternatives" in script
 
 
 def _sandbox_path_dirs(argv):
@@ -284,7 +289,7 @@ def test_sandbox_path_pins_selected_toolchain(tasks, tmp_path, monkeypatch):
     dirs = _sandbox_path_dirs(argv)
     assert dirs.index("/home/u/.toolchains/bin") < dirs.index("/usr/bin")
     script = argv[argv.index("-c") + 1]
-    assert 'mount --bind -o ro "/home/u/.toolchains/bin"' in script
+    assert 'mount --rbind -o ro "/home/u/.toolchains/bin"' in script
 
 
 def test_sandbox_path_covers_bound_tool_dirs(tasks, tmp_path, monkeypatch):
@@ -309,7 +314,7 @@ def test_sandbox_path_covered_dir_skips_extra_bind(tasks, tmp_path,
     argv = g.sandbox_grade_argv(tasks["rust-ring-cache"],
                                 tmp_path / "wd", tmp_path / "root")
     script = argv[argv.index("-c") + 1]
-    assert 'mount --bind -o ro "/usr/local/cargo/bin"' not in script
+    assert 'mount --rbind -o ro "/usr/local/cargo/bin"' not in script
     dirs = _sandbox_path_dirs(argv)
     assert "/usr/local/cargo/bin" in dirs
 
@@ -330,7 +335,7 @@ def test_sandbox_binds_whole_install_root(tasks, tmp_path, monkeypatch):
     dirs = _sandbox_path_dirs(argv)
     assert str(root / "bin") in dirs
     script = argv[argv.index("-c") + 1]
-    assert f'mount --bind -o ro "{root}"' in script
+    assert f'mount --rbind -o ro "{root}"' in script
 
 
 def test_sandbox_binds_bin_dir_without_lib(tasks, tmp_path, monkeypatch):
@@ -344,5 +349,5 @@ def test_sandbox_binds_bin_dir_without_lib(tasks, tmp_path, monkeypatch):
     argv = g.sandbox_grade_argv(tasks["py-token-ledger"],
                                 tmp_path / "wd", tmp_path / "root")
     script = argv[argv.index("-c") + 1]
-    assert f'mount --bind -o ro "{bindir}"' in script
-    assert f'mount --bind -o ro "{bindir.parent}"' not in script
+    assert f'mount --rbind -o ro "{bindir}"' in script
+    assert f'mount --rbind -o ro "{bindir.parent}"' not in script

@@ -5,6 +5,8 @@ Run: python3 -m pytest tests/test_g08_harvest_count_gate.py -q
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -52,6 +54,16 @@ def record(repo: Path, rows: list[dict], *, target: int = 2) -> tuple[Path, dict
     command = ("python3 scripts/rsi3_stage_verified_wins.py --traces data/traces.jsonl "
                "--out staged --trajectory-out staged/trajectories.jsonl "
                f"--trajectory-target {target}")
+    # Materialize the artifact the receipt describes, just as the harvest finalizer
+    # does. The gate separately recomputes it in scratch and binds the bytes.
+    subprocess.run(
+        [sys.executable, "scripts/rsi3_stage_verified_wins.py", "--traces", "data/traces.jsonl",
+         "--out", "staged", "--trajectory-out", "staged/trajectories.jsonl",
+         "--trajectory-target", str(target)],
+        cwd=repo, check=False, capture_output=True, text=True)
+    artifact = repo / gate.TRAJECTORY_ARTIFACT
+    artifact.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(repo / "staged" / "trajectories.jsonl", artifact)
     receipt = {"schema": "selfforge-g08-harvest-receipt/1", "goal": "G08",
                "reproduce": command}
     measured = gate.measure(receipt, repo)
@@ -138,6 +150,20 @@ def test_a_moved_input_makes_the_receipt_stale(repo):
     problems = gate.check(path, repo_root=repo)["problems"]
     assert any(p.startswith("input_traces.sha256") for p in problems)
     assert any(p.startswith("input_traces.rows") for p in problems)
+
+
+def test_an_edited_or_missing_trajectory_artifact_is_caught(repo):
+    path, _ = record(repo, [trace_row(), trace_row(trace_id="bbb222ccc333")], target=2)
+    artifact = repo / gate.TRAJECTORY_ARTIFACT
+
+    original = artifact.read_bytes()
+    artifact.write_bytes(original + b"\n")
+    problems = gate.check(path, repo_root=repo)["problems"]
+    assert any(p.startswith("trajectories.artifact: committed sha256") for p in problems)
+
+    artifact.unlink()
+    problems = gate.check(path, repo_root=repo)["problems"]
+    assert any(p.startswith("trajectories.artifact") and "missing" in p for p in problems)
 
 
 @pytest.mark.parametrize("command", [

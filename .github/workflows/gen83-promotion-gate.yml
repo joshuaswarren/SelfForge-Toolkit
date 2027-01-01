@@ -1,0 +1,45 @@
+name: Gen-8.3 promotion gate
+
+# Fails a pull request that carries Gen-8.3 promotion evidence (candidate or
+# Gen-8.2 baseline receipts under data/receipts/gen83*/gen82*, or the
+# docs/model_cards/gen8.3/ card) unless all three sizes - 12B-Dense,
+# 30B-Dense, 35B-A3B - strictly beat their pinned Gen-8.2 baselines on both
+# paired OptBench suites, score >= 48/50 on the coding canary, and show zero
+# prefix leaks. Publishing Gen-8.3 stays blocked until all three pass.
+#
+# Runs on every pull request and push to main, without a path filter, because
+# it is a required check. PRs that touch no Gen-8.3 publishing surface pass
+# vacuously while the eval receipts are still pending; receipts that already
+# exist are re-verified on every run even when the change does not touch them.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gen83-promotion-gate-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  promotion-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0   # the gate diffs against the base commit and reads its config
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # The gate is only trusted once it has held every planted-broken bundle.
+      - name: negative-control (one broken bundle per rule, each must hold)
+        run: python3 scripts/gen83_ci_gate.py negative-control
+      - name: check the Gen-8.3 receipts against the pinned Gen-8.2 baselines
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
+        run: python3 scripts/gen83_ci_gate.py check --base "$BASE"

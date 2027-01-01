@@ -91,6 +91,23 @@ def test_a_partial_kernel_run_reports_the_ratio_not_a_bare_count(tmp_path):
     assert detail["suites"][0]["n_refused"] == 1
 
 
+def test_a_contradictory_receipt_row_cannot_report_a_negative_refusal(tmp_path):
+    """Counted from the row, never by subtraction.
+
+    ``math_eval`` never writes a row with both ``n_verified`` and ``n_unknown``
+    set, but a hand-edited or future receipt could. Deriving ``n_refused`` as
+    ``required - checked - unknown`` would then print ``-1`` -- a negative
+    count that reads as a smaller problem than the one that exists.
+    """
+    receipts = tmp_path / "receipts"
+    receipts.mkdir()
+    (receipts / "odd.heldout.json").write_text(json.dumps({
+        "split": "heldout",
+        "tasks": [{"task_id": "lean/a", "n_verified": 1, "n_unknown": 1}],
+    }))
+    assert pipe.kernel_checked(receipts)["n_refused"] == 0
+
+
 def test_stage_order_is_the_documented_one():
     assert pipe.STAGES == ("frozen", "lean", "refusal", "report")
 
@@ -177,11 +194,18 @@ def test_one_command_writes_both_reports():
         assert report["refusal_audit"]["total"] == 56
         assert report["not_established"] == list(math_eval.NOT_ESTABLISHED)
         # Every stage reported, and the run's code is their worst -- not some
-        # valid code picked from the set. Without `lake` the lean stage is
-        # inconclusive, so the assertion is on the roll-up rule itself.
+        # valid code picked from the set. The stage exits are read from the
+        # report, not predicted from the machine: a `lake` that exists but
+        # cannot build would make "lake on PATH implies green" a false claim.
         assert set(report["stages"]) == set(pipe.STAGES)
-        assert code == pipe.roll_up([s["exit"] for s in report["stages"].values()])
-        assert code == (0 if shutil.which("lake") else math_eval.INCONCLUSIVE)
+        stage_exits = [report["stages"][n]["exit"] for n in pipe.STAGES]
+        assert code == pipe.roll_up(stage_exits)
+        assert code in (0, math_eval.INCONCLUSIVE)
+        # The three non-kernel stages must be green on a replay whatever the
+        # toolchain is; only the kernel stage may be inconclusive.
+        assert stage_exits[0] == stage_exits[2] == stage_exits[3] == 0, stage_exits
+        if code == 0:
+            assert stage_exits[1] == 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

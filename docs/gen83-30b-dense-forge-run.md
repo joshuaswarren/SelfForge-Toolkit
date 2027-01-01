@@ -85,7 +85,48 @@ generation (greedy 128 tokens, stop ids from `generation_config.json` plus
 
 ## Results
 
-<!-- RESULTS-PLACEHOLDER -->
+Forge job `dh-7e03c742efd047a282fc0b1130a1331c` (the succeeded job; the six
+earlier attempts are listed below): full receipt in
+`data/receipts/gen83_30b_dense_forge_receipt.json`.
+
+| acceptance field | value |
+| --- | --- |
+| Forge job | `dh-7e03c742efd047a282fc0b1130a1331c`, state `succeeded`, tier `subscription_included`, GPU `NVIDIA L4`, queued 2027-01-01T04:29:16Z, last heartbeat 05:35:45Z (3,828 s) |
+| dataset hash | `b54b32c168a24e7c1eda990bdab7de6bd456995ff10a649902d0146aebc34163` (re-verified by the job from the committed corpus bytes; 689 train / 80 val, `assistant_tail` masking on every row, 0 rows dropped, 769/769 prompt-prefix matches, 290,439 target tokens) |
+| base-model revision | `meta-models/Muse-Glimmer-1.5-30B` @ `4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa` (`muse_glimmer`; snapshot `config.json` sha256 `31b40c16…`) |
+| CE parity gate | target-only 2.225494 vs stock HF 2.224412; worst probe row 0.002439 against the 1e-2 gate (`output_multiplier` then softcap 20.0; per-row probes in the receipt's `training.ce.probe_detail`) |
+| val CE, before → after | `2.329958` → `1.955723` over the same 34,378 target tokens (80 held-back rows) |
+| final training loss | `2.025098` (mean of the last 10 optimizer steps; 87 steps over 689 micro-batches, the last step one row) |
+| peak VRAM | `21.05 GiB` on the 22.03 GiB L4 |
+| checkpoint | PEFT adapter r32/alpha64, `adapter_model.safetensors` sha256 `6eaea6b0ae71efb0c9a271b225d31e7fcfe254117d9fe09ed21c85edc880b89a`; synced `checkpoints.tar` (866,795,520 B) sha256 `52c398b824b15320029232f876767d86dc484d48f81286e035a9d5f33a9383e4` |
+| acceptance load + generation | adapter reloaded fresh from disk after the trained copy was released (0.80 GiB still allocated); one greedy 128-token generation from val row `lxe/attention-kernels/shape-based-attention-launch-planner` (output sha256 `c33db16dac1e0faedc117e65a9570c34e9a75e938b725091bc3ce04b3bd5f1b4`, 32.8 s, ran to the token cap without hitting a stop id) |
+| metered spend | `spend_usd: 0`, `allow_paid: false`, `tier_policy: free_only`, `budget_usd: "0"`; provider-measured `compute_units_used: 2.73` — included-credit Colab units, no paid quota. The merge tool judged the queue row and wrote `spend_check` (`metered_spend_usd: "0"`, coverage "included Colab compute units (subscription)") |
+| environment | torch 2.14.1+cu130, transformers 5.24.1, peft 0.22.0, bitsandbytes 0.51.0, Python 3.13.18 (Colab L4 runtime) |
+| executed bytes | queue-row script digest `cc90b333282c5be1c2438cc6b6404012f2931c3faa66ab96d0dc18b27b45e9c7` = `scripts/gen83_30b_dense_forge_train.py` and config digest `b04186274154422dc8d3b7cc1b6ed4c91f0f768903efbfdf72dc7b9737b0f093` = `configs/gen83-30b-dense-run.json`, both at this commit |
+
+The trained checkpoint stays in the synced `checkpoints.tar` under
+`forge/runs/dh-7e03c742…/` on the dispatch host; the receipt records its
+digests. Promotion against the Gen-8.2 baselines is the separate
+compare-and-promote gate.
+
+### Earlier attempts on the same queue (all 0 USD)
+
+| job | outcome | included units |
+| --- | --- | --- |
+| `dh-c62c33b3…`, `dh-4b3e75de…`, `dh-0e677ba4…`, `dh-c9ba80c9…`, `dh-80800b8d…` | `colab new --gpu L4` timed out or exited non-zero (no L4 capacity at the time); never reached a VM | 0.00 |
+| `dh-0a3f1a8e…` | cancelled by its dispatcher before training (the trainer it carried still had the ragged parity probe) | 0.09 |
+| `dh-157e57520d844134aacc7cc967f3bfee` | everything up to the first training step passed (769/769 masked, parity 0.002439, val CE before 2.3300), then the r64/alpha128 adapter ran out of memory on the 22.03 GiB card; the config moved to r32/alpha64 | 0.18 |
+
+Total included Colab compute units across the goal: 3.00 (0.09 + 0.18 + 2.73).
+
+### Dispatch-host note
+
+The dispatch host runs Python 3.11, below Darkhorse's declared
+`requires-python >= 3.12`, and `SSHGPU.sync_artifacts` uses the 3.12+
+`NamedTemporaryFile(delete_on_close=…)` API. Forge jobs there sync through a
+staged Darkhorse copy with a 3.11-compatible `sync_artifacts`
+(`~/src/darkhorse-g54`); the durable fix is a 3.12+ interpreter on that host,
+not a change to Darkhorse's contract.
 
 ## Scope
 

@@ -203,6 +203,69 @@ jobs:
           path: airgap-stack-receipt.json
           if-no-files-found: error
 
+  # Upgrades an installed Darkhorse from a bundle on disk while every outbound
+  # call is blocked and counted. Darkhorse is private, so the two releases here
+  # are stand-in files; data/receipts/offline_upgrade_pack_five_component.json
+  # records the same commands on its real source.
+  offline-upgrade-egress:
+    name: g16/offline-upgrade-egress
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: install strace
+        run: |
+          if ! command -v strace >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends strace
+          fi
+      - name: build two releases and install the first
+        run: |
+          mkdir "$RUNNER_TEMP/upgrade"
+          cd "$RUNNER_TEMP/upgrade"
+          pack="$GITHUB_WORKSPACE/scripts/offline_upgrade_pack.py"
+          python "$pack" keygen release.key
+          for release in 1 2; do
+            mkdir "src-$release"
+            echo "darkhorse $release" > "src-$release/release.txt"
+            python "$pack" build --component "darkhorse=src-$release" --version "$release" \
+              --sequence "$release" --secret-key release.key --out "darkhorse-$release.tar"
+          done
+          python "$pack" apply darkhorse-1.tar --public-key release.key.pub --into stack
+          grep -qx "darkhorse 1" stack/current/darkhorse/release.txt
+          cp -a stack stack-control
+      - name: upgrade to the second release with 0 outbound calls
+        run: |
+          python tools/ci_airgap_smoke.py --receipt "$RUNNER_TEMP/offline-upgrade-egress.json" \
+            python scripts/offline_upgrade_pack.py apply "$RUNNER_TEMP/upgrade/darkhorse-2.tar" \
+              --public-key "$RUNNER_TEMP/upgrade/release.key.pub" --into "$RUNNER_TEMP/upgrade/stack"
+          jq -e '.verdict == "PASS" and .outbound_cloud_calls == 0' "$RUNNER_TEMP/offline-upgrade-egress.json"
+          grep -qx "darkhorse 2" "$RUNNER_TEMP/upgrade/stack/current/darkhorse/release.txt"
+      # The upgrade itself succeeds here. The one added call hides its own error.
+      - name: the same upgrade must fail on one outbound call
+        run: |
+          cd "$RUNNER_TEMP/upgrade"
+          status=0
+          python "$GITHUB_WORKSPACE/tools/ci_airgap_smoke.py" --receipt leaky.json bash -euc '
+            (exec 3<>/dev/tcp/192.0.2.77/443) 2>/dev/null || true
+            python "$GITHUB_WORKSPACE/scripts/offline_upgrade_pack.py" apply darkhorse-2.tar \
+              --public-key release.key.pub --into stack-control
+          ' || status=$?
+          test "$status" = 1
+          jq -e '.verdict == "FAIL" and .outbound_cloud_calls == 1 and .command_exit_code == 0' leaky.json
+          grep -qx "darkhorse 2" stack-control/current/darkhorse/release.txt
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: offline-upgrade-egress
+          path: ${{ runner.temp }}/offline-upgrade-egress.json
+          if-no-files-found: error
+
   # One PASS or FAIL for all five, from their own receipts. Also after a failed
   # smoke: the verdict then says which receipt is missing or bad.
   airgap-verdict:

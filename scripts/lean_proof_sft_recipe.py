@@ -1064,7 +1064,7 @@ def main(argv: list[str] | None = None) -> int:
         api_key = os.environ.get(args.api_key_env)
         if not api_key:
             print(
-                f"lean-proof-sft-recipe: environment variable {args.api_key_env} is not set or empty",
+                "lean-proof-sft-recipe: --api-key-env variable is not set or empty",
                 file=sys.stderr,
             )
             return 2

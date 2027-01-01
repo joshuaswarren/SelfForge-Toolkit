@@ -1,0 +1,107 @@
+{
+  "schema": "selfforge-gen83-12b-dense-quant-smoke/1",
+  "forge_job_id": "dh-3de9aac8acc644fb844ba32e0d0ad1f8",
+  "adapter_sha256": "63df10abd2b70d0e403613f55abb0a40456eb4d1da921b020f8b91fa837a2fe0",
+  "base_model": {
+    "architectures": [
+      "Gemma4UnifiedForConditionalGeneration"
+    ],
+    "config_sha256": "478c46e8d2c52d5c2d85bf67e3b3e8c90e7c9d91086cee27e3c267907e936bd9",
+    "model_type": "gemma4_unified",
+    "repo": "google/gemma-4-12B-it",
+    "revision": "43c9d014b231474fa7212dbb48a762566c2b255d"
+  },
+  "forge_receipt_sha256": "5b01183c259d62ec25bcdc22be2a2f3ead10eb62bbe2a651e11c6b7434f7f237",
+  "toolkit_commit": "b88687f6c99894fb089c80dc78805fbeb4da081f",
+  "llama_cpp_commit": "7b923e60af99239b876f33c192b736623ab573cf",
+  "actions_run": "53108755130",
+  "actions_repository": "joshuaswarren/agentyard",
+  "quants": {
+    "mlx": {
+      "recipe": "4-bit affine, group size 64",
+      "files": [
+        {
+          "path": "mlx-4bit/chat_template.jinja",
+          "bytes": 18683,
+          "sha256": "ae53464bf3be25802b3a5b37def7fd89667067d7577049b3b2d74c4d8de4c6d4"
+        },
+        {
+          "path": "mlx-4bit/config.json",
+          "bytes": 5749,
+          "sha256": "5a74146c6fe2ec709c6b95c18e3c05d9ac75ea9d0b3aaf0930333b87660c1bfb"
+        },
+        {
+          "path": "mlx-4bit/generation_config.json",
+          "bytes": 255,
+          "sha256": "2ced82db25f32660cba4229053b4379750f17945d67bef4952a0554bea77a47f"
+        },
+        {
+          "path": "mlx-4bit/model-00001-of-00002.safetensors",
+          "bytes": 5351757066,
+          "sha256": "b53afda21d72f127620b27b4c741b6388d9fb187831c11b15c9d7812f01d51fd"
+        },
+        {
+          "path": "mlx-4bit/model-00002-of-00002.safetensors",
+          "bytes": 1452166454,
+          "sha256": "fced523c1274ae92a02280725843f07dc721905c23d20dd1f4a6ce2748d77d94"
+        },
+        {
+          "path": "mlx-4bit/model.safetensors.index.json",
+          "bytes": 134815,
+          "sha256": "9bb917bd6ec7678b58332f6aa1947830251998147315ae175243dfec63f4bfc1"
+        },
+        {
+          "path": "mlx-4bit/processor_config.json",
+          "bytes": 1340,
+          "sha256": "3d425bec382c9194b8cb157a0474d5e71798cc43ff8ca54e1e93f5399a0fb4cf"
+        },
+        {
+          "path": "mlx-4bit/tokenizer.json",
+          "bytes": 32157161,
+          "sha256": "9788bdb6a021b3170357cd3587b5d622b1177561ad3c5bf43d73728fd71aeacb"
+        },
+        {
+          "path": "mlx-4bit/tokenizer_config.json",
+          "bytes": 3734,
+          "sha256": "9669970d5b0bcfcb47a09256f9e66837c313926ff15e9ba4c60e8bbe3c6bdf84"
+        }
+      ],
+      "inference": {
+        "backend": "mlx",
+        "device": "Metal",
+        "machine": "Mac13,2",
+        "macos": "26.6.2",
+        "arch": "arm64",
+        "prompt": "Name three common colors in a short sentence.",
+        "completion": "Red, blue, and yellow are common colors.",
+        "completion_tokens": 11,
+        "crashes": 0,
+        "seconds": 8.518
+      },
+      "build_exit_code": 0
+    },
+    "gguf": {
+      "recipe": "BF16 to Q4_K_M (text)",
+      "files": [
+        {
+          "path": "model-Q4_K_M.gguf",
+          "bytes": 7381391200,
+          "sha256": "1331228a37c8a121157a4071c712712feb6d7b54a541642944f28660a6ebec4d"
+        }
+      ],
+      "inference": {
+        "backend": "gguf",
+        "device": "Metal",
+        "machine": "Mac13,2",
+        "macos": "26.6.2",
+        "arch": "arm64",
+        "prompt": "Name three common colors in a short sentence.",
+        "completion": "Red, blue, and yellow are common colors.",
+        "completion_tokens": 11,
+        "crashes": 0,
+        "seconds": 16.12
+      },
+      "build_exit_code": 0
+    }
+  }
+}

@@ -1,0 +1,158 @@
+{
+  "schema": "selfforge-gen83-35b-a3b-quant-smoke/1",
+  "mlx_recipe_note": "converted with mx.set_default_device(mx.cpu): one Metal command buffer quantizing/saving the multi-GiB PLE shard exceeds the GPU watchdog (kIOGPUCommandBufferCallbackErrorTimeout); unified memory makes the CPU path free",
+  "forge_job_id": "dh-57db786d6e114a63996f13a84abecf54",
+  "adapter_sha256": "ac7eedc81d350155cc7ce0148cfa599de9446f25075d10a1216b81eb11770bf9",
+  "base_model": {
+    "architectures": [
+      "Qwen4MoeForConditionalGeneration"
+    ],
+    "config_sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+    "model_type": "qwen4_moe",
+    "ngram_table_cpu": [
+      "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight"
+    ],
+    "repo": "Qwen/Qwen4-35B-A3B",
+    "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+    "snapshot_bytes": 113646523896
+  },
+  "forge_receipt_sha256": "1df7318316ee8117ed8667f06b4f85fe0e938831f4b6b916574408b39de3615d",
+  "toolkit_commit": "453b1a84df5881e125138b31c513008014bc1f26",
+  "llama_cpp_commit": "7b923e60af99239b876f33c192b736623ab573cf",
+  "actions_run": "",
+  "actions_repository": "",
+  "quants": {
+    "mlx": {
+      "recipe": "4-bit affine, group size 64",
+      "files": [
+        {
+          "path": "mlx-4bit/config.json",
+          "bytes": 75677,
+          "sha256": "0380da9622589036888be416d40dee015c219f3059f6b72b87011bdb716fc9a7"
+        },
+        {
+          "path": "mlx-4bit/generation_config.json",
+          "bytes": 201,
+          "sha256": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"
+        },
+        {
+          "path": "mlx-4bit/model-00001-of-00007.safetensors",
+          "bytes": 5367793299,
+          "sha256": "720f2c47cc77b75531ca0ab80ca4d28d0541e541ce3db1b8b29cf0bfbe580824"
+        },
+        {
+          "path": "mlx-4bit/model-00002-of-00007.safetensors",
+          "bytes": 5315147296,
+          "sha256": "2c536d117f4f37d5be18525163050081bd28ea49a8b7bb19f6e1f8e0955c294e"
+        },
+        {
+          "path": "mlx-4bit/model-00003-of-00007.safetensors",
+          "bytes": 5364515925,
+          "sha256": "632c97bf9f56956c7504b797686c5edb95f7c8d3e9d730cb5b99b27f515e1d14"
+        },
+        {
+          "path": "mlx-4bit/model-00004-of-00007.safetensors",
+          "bytes": 5296078921,
+          "sha256": "8ba0f6ea24ef340039fedf7b55ebecd76b1935b630716d5811483b9164b5988a"
+        },
+        {
+          "path": "mlx-4bit/model-00005-of-00007.safetensors",
+          "bytes": 5261551880,
+          "sha256": "820c0d1aa7ff4ad9e43801ee8496e4895ef662c4befdd6614903eb79554213ea"
+        },
+        {
+          "path": "mlx-4bit/model-00006-of-00007.safetensors",
+          "bytes": 5244354667,
+          "sha256": "0c32a655a7c16b6bbce46c9c4a7a0557da24665964ebaa78cd91401553ab24ab"
+        },
+        {
+          "path": "mlx-4bit/model-00007-of-00007.safetensors",
+          "bytes": 286064987,
+          "sha256": "3b3aeae3252638adf14ffb6dc1ce5297f68d4c0afcfdf574f33e63799134a306"
+        },
+        {
+          "path": "mlx-4bit/model.safetensors.index.json",
+          "bytes": 364925,
+          "sha256": "b4fd057617ef1f201252bfbedab2c5f63b69c63d73930fd51479d2dbd61a7716"
+        },
+        {
+          "path": "mlx-4bit/preprocessor_config.json",
+          "bytes": 337,
+          "sha256": "d00e54e4ef854277ad4afc7903259bfb5538015191130fa2ca5a79b385b24ba1"
+        },
+        {
+          "path": "mlx-4bit/processor_config.json",
+          "bytes": 44,
+          "sha256": "57d1e740b306e92a0480c4175067665a9f7a73a148031923a86c07c2fe424096"
+        },
+        {
+          "path": "mlx-4bit/tokenizer.json",
+          "bytes": 19989317,
+          "sha256": "56ca6598031f546fdcc96fe408ca07831404490b236b4b4c82c7e3e0f8bd8308"
+        },
+        {
+          "path": "mlx-4bit/tokenizer_config.json",
+          "bytes": 2619,
+          "sha256": "f40c46ac1584d4f73762bff6b03ed8b368583c818a69e1544d293d19a3a8fba5"
+        },
+        {
+          "path": "mlx-4bit/video_preprocessor_config.json",
+          "bytes": 332,
+          "sha256": "accd682c6f7bfe2fadf0e7c6e7ab22d8b3d78de343a35b2d97c6451ebf5c6df8"
+        }
+      ],
+      "inference": {
+        "backend": "mlx",
+        "device": "Metal",
+        "machine": "Mac13,2",
+        "macos": "26.6.2",
+        "arch": "arm64",
+        "prompt": "Name three common colors in a short sentence.",
+        "completion": "Red, blue, and green are three of the most common colors found in everyday life.",
+        "completion_tokens": 19,
+        "crashes": 0,
+        "coherence": {
+          "passed": true,
+          "colors": [
+            "blue",
+            "green",
+            "red"
+          ]
+        },
+        "seconds": 381.151
+      },
+      "build_exit_code": 0
+    },
+    "gguf": {
+      "recipe": "BF16 to Q4_K_M (text)",
+      "files": [
+        {
+          "path": "model-Q4_K_M.gguf",
+          "bytes": 36078207552,
+          "sha256": "79ccd1188e0b6e3fbf4fb189fab4f530e56f8a1c42df24cd4393e3bbfc593e25"
+        }
+      ],
+      "inference": {
+        "backend": "gguf",
+        "device": "Metal",
+        "machine": "Mac13,2",
+        "macos": "26.6.2",
+        "arch": "arm64",
+        "prompt": "Name three common colors in a short sentence.",
+        "completion": "Red, blue, and green are among the most commonly used colors in everyday life.",
+        "completion_tokens": 18,
+        "crashes": 0,
+        "coherence": {
+          "passed": true,
+          "colors": [
+            "blue",
+            "green",
+            "red"
+          ]
+        },
+        "seconds": 544.788
+      },
+      "build_exit_code": 0
+    }
+  }
+}

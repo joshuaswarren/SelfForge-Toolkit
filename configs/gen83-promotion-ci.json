@@ -1,0 +1,17 @@
+{
+  "schema": "gen83-promotion-ci/1",
+  "candidates": {
+    "12B-Dense": "data/receipts/gen83/12b-dense/receipt.json",
+    "30B-Dense": "data/receipts/gen83/30b-dense/receipt.json",
+    "35B-A3B": "data/receipts/gen83/35b-a3b/receipt.json"
+  },
+  "baselines": {
+    "12B-Dense": "data/receipts/gen82/12b-dense/receipt.json",
+    "30B-Dense": "data/receipts/gen82/30b-dense/receipt.json",
+    "35B-A3B": "data/receipts/gen82/35b-a3b/receipt.json"
+  },
+  "policy": {
+    "min_optbench_delta_passes": 1,
+    "min_coding_canary_50": 48
+  }
+}

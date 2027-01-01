@@ -41,6 +41,9 @@ for another commit than the Remnic checkout tested here.
 tools/airgap_smoke.py --json FILE), and fails on a step that audit skipped. That
 audit does not write its commit: add it to FILE as `commit`.
 
+--coreglass-receipt FILE does the same for Coreglass's own audit (its
+tools/ci/airgap_audit.py --out FILE). Add the commit to FILE here too.
+
 The receipt is read back after it is written. The run fails unless the file
 itself has `outbound_cloud_calls` equal to 0, in total and for each project run.
 
@@ -368,6 +371,7 @@ def parse(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--selfforge-receipt", type=Path, metavar="FILE")
     parser.add_argument("--remnic-receipt", type=Path, metavar="FILE")
     parser.add_argument("--neuralsplice-receipt", type=Path, metavar="FILE")
+    parser.add_argument("--coreglass-receipt", type=Path, metavar="FILE")
     parser.add_argument("--darkhorse-receipt", type=Path, metavar="FILE")
     parser.add_argument("--without-darkhorse", action="store_true")
     parser.add_argument("--plant-outbound", action="store_true")
@@ -417,6 +421,8 @@ def main(argv: list[str]) -> int:
         code = add_egress_receipt(code, receipt, args.remnic_receipt, "remnic")
     if args.neuralsplice_receipt:
         code = add_egress_receipt(code, receipt, args.neuralsplice_receipt, "neuralsplice")
+    if args.coreglass_receipt:
+        code = add_egress_receipt(code, receipt, args.coreglass_receipt, "coreglass")
     if args.darkhorse_receipt:
         code = add_darkhorse_receipt(code, receipt, args.darkhorse_receipt)
     error = receipt["error"]

@@ -221,10 +221,13 @@ if that receipt is for another commit than the Remnic checkout in the run.
 (`python3 tools/airgap_smoke.py --require-native-door --json FILE` in
 NeuralSplice), and also fails the run if that audit skipped a step. That audit
 does not write its commit, so add it to the file as `commit` first.
+`--coreglass-receipt FILE` does this for Coreglass's own audit
+(`python3 -m tools.ci.airgap_audit --require-isolated-network --out FILE` in
+Coreglass), which does not write its commit either.
 
 Darkhorse is private, so the run of all five is in its own CI. The
 `g16/five-component-smoke` job here (workflow `airgap-stack-smoke`) runs the
-other four with SelfForge's, Remnic's and NeuralSplice's egress receipts. It uses
+other four with their own egress receipts. It uses
 `--without-darkhorse` and requires
 `--darkhorse-receipt data/receipts/darkhorse_airgap.json`. The job
 fails if the record is missing, more than 30 days old, shows an outbound call,
@@ -233,6 +236,9 @@ stack receipt still says `INCOMPLETE`, not `PASS`, because Darkhorse didn't
 run in the shared namespace. Its recorded audit is listed separately under
 `components.darkhorse.recorded_egress`. The job runs daily and on every pull
 request.
+
+The job then repeats the run five times, each time with one of the five receipts
+deleted. Each run must exit 2 and name only the project whose receipt is missing.
 
 ## One verdict from the five receipts
 

@@ -117,7 +117,10 @@ compare-and-promote gate.
 | `dh-0a3f1a8e…` | cancelled by its dispatcher before training (the trainer it carried still had the ragged parity probe) | 0.09 |
 | `dh-157e57520d844134aacc7cc967f3bfee` | everything up to the first training step passed (769/769 masked, parity 0.002439, val CE before 2.3300), then the r64/alpha128 adapter ran out of memory on the 22.03 GiB card; the config moved to r32/alpha64 | 0.18 |
 
-Total included Colab compute units across the goal: 3.00 (0.09 + 0.18 + 2.73).
+Queue-measured included Colab compute units across the goal: 3.00 (0.09 + 0.18 +
+2.73). The account balance read 3761.75 at 03:47Z (with the cancelled job
+already on its VM) and 3758.20 after the job (3.55): the difference is
+allocation waiting that the provider recorded as 0.00 because no heartbeat ran.
 
 ### Dispatch-host note
 

@@ -1,0 +1,33 @@
+{
+  "schema": "lean-proof-sft-recipe-config/1",
+  "track": "g14-lean-proof-sft",
+  "dataset": {
+    "schema": "lean-spec-sft/1",
+    "manifest": "specs/kernel/lean/manifest.json",
+    "holdout_index": "specs/kernel/lean/benchmark_holdout.json",
+    "min_rows": 1,
+    "require_kernel_receipt": true,
+    "forbid_holdout_leak": true
+  },
+  "training": {
+    "backend": "qlora",
+    "seq_len": 2048,
+    "epochs": 2,
+    "lr": 2e-05,
+    "lora_r": 32,
+    "lora_alpha": 64,
+    "lora_mode": "auto",
+    "answer_only": true,
+    "seed": 10815,
+    "token_acc_cap": 0.95,
+    "acc_cap_window": 3
+  },
+  "validation": {
+    "benchmark": "lean-holdout-benchmark/1",
+    "require_complete": true,
+    "min_pass_rate": 0.5,
+    "min_gain_pp": 0.0,
+    "request_timeout_seconds": 180.0,
+    "kernel_timeout_ms": 120000
+  }
+}

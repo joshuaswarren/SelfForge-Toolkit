@@ -140,6 +140,42 @@ def render_direct_chat(tok, messages: list[dict]) -> tuple[str, str]:
     return prompt_text, full_text
 
 
+def probe_ce_losses(rows: list[dict], hf_loss_of, target_only_of, ids: list[str]) -> list[dict]:
+    """Score the parity probe rows one at a time.
+
+    Rows tokenize to different lengths and are never padded here, so they cannot be
+    stacked into one batch (``torch.tensor`` refuses a ragged list); each row is
+    scored on its own by both the stock HF loss and the target-only CE in both
+    logit orders (softcap before or after ``output_multiplier``).
+    """
+    scored: list[dict] = []
+    for index, row in enumerate(rows):
+        scored.append({
+            "id": ids[index],
+            "target_tokens": int(row["n_train_tokens"]),
+            "hf_ce": round(float(hf_loss_of(row)), 6),
+            "target_only_mult_then_cap": round(float(target_only_of(row, False)), 6),
+            "target_only_cap_then_mult": round(float(target_only_of(row, True)), 6),
+        })
+    return scored
+
+
+def parity_decision(probe_rows: list[dict]) -> tuple[bool, float, float, float]:
+    """Pick the logit order whose target-only CE tracks the HF loss most closely.
+
+    Returns ``(cap_before_mult, gate_value, mean_hf, mean_target_only)``. The gate
+    value is the worst per-row gap, so one bad row cannot hide behind two good ones.
+    """
+    mean_hf = sum(r["hf_ce"] for r in probe_rows) / len(probe_rows)
+    mean_mult_then_cap = sum(r["target_only_mult_then_cap"] for r in probe_rows) / len(probe_rows)
+    mean_cap_then_mult = sum(r["target_only_cap_then_mult"] for r in probe_rows) / len(probe_rows)
+    diff_mult_then_cap = max(abs(r["target_only_mult_then_cap"] - r["hf_ce"]) for r in probe_rows)
+    diff_cap_then_mult = max(abs(r["target_only_cap_then_mult"] - r["hf_ce"]) for r in probe_rows)
+    if diff_cap_then_mult < diff_mult_then_cap:
+        return True, diff_cap_then_mult, mean_hf, mean_cap_then_mult
+    return False, diff_mult_then_cap, mean_hf, mean_mult_then_cap
+
+
 def main() -> int:
     run_root = Path.cwd()
     forge_dir = run_root.name
@@ -323,6 +359,12 @@ def main() -> int:
     if backbone is None or lm_head is None:
         log("refused: cannot locate language_model backbone / lm_head for target-only CE")
         return 5
+    # The loss closures below reach the model only through this dict: they live
+    # until main() returns, and a directly captured module would survive the
+    # release before the acceptance reload, keeping ~16 GiB on the GPU next to
+    # the fresh base. ``live.clear()`` is that release.
+    live = {"model": pmodel, "backbone": backbone, "lm_head": lm_head}
+    del backbone, lm_head
 
     import torch.nn.functional as F  # noqa: PLC0415
 
@@ -334,7 +376,7 @@ def main() -> int:
     chunk_sz = int(config["training"].get("ce_chunk", 128))
 
     def chunk_ce(hidden_chunk, target_chunk, cap_before_mult: bool) -> torch.Tensor:
-        logits = lm_head(hidden_chunk).float()
+        logits = live["lm_head"](hidden_chunk).float()
         if cap_before_mult:
             if softcap is not None and softcap > 0:
                 logits = torch.tanh(logits / softcap) * softcap
@@ -348,7 +390,7 @@ def main() -> int:
         return F.cross_entropy(logits, target_chunk, reduction="sum")
 
     def target_only_loss(input_ids, attention_mask, labels, cap_before_mult: bool) -> torch.Tensor:
-        out = backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+        out = live["backbone"](input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
         hidden = out.last_hidden_state[:, :-1, :]
         shift_labels = labels[:, 1:]
         valid = shift_labels != -100
@@ -382,28 +424,27 @@ def main() -> int:
         return target_only_loss(input_ids, attention, labels, cap_before_mult)
 
     # ---- 6. hard CE parity gate: target-only CE vs the stock HF loss ------
+    # Both losses are per-row means over the same target tokens, so the gate
+    # compares them row by row (one forward per row; see probe_ce_losses).
     probe = train_enc[:3]
+
+    def row_tensors(row: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        input_ids = torch.tensor([row["input_ids"]], device="cuda")
+        return input_ids, torch.ones_like(input_ids), torch.tensor([row["labels"]], device="cuda")
+
+    def hf_loss_of(row: dict) -> torch.Tensor:
+        input_ids, attention, labels = row_tensors(row)
+        return live["model"](input_ids=input_ids, attention_mask=attention, labels=labels).loss.detach().float()
+
+    def target_only_of(row: dict, cap_first: bool) -> torch.Tensor:
+        input_ids, attention, labels = row_tensors(row)
+        return target_only_loss(input_ids, attention, labels, cap_first).detach().float()
+
     with torch.no_grad():
-        probe_ids = torch.tensor([b["input_ids"] for b in probe], device="cuda")
-        probe_labels = torch.tensor([b["labels"] for b in probe], device="cuda")
-        probe_attention = torch.ones_like(probe_ids)
-        hf_loss = float(pmodel(input_ids=probe_ids, attention_mask=probe_attention,
-                               labels=probe_labels).loss.detach().float())
-        to_mult_then_cap = float(target_only_loss(probe_ids, probe_attention, probe_labels,
-                                                  cap_before_mult=False).detach().float())
-        to_cap_then_mult = float(target_only_loss(probe_ids, probe_attention, probe_labels,
-                                                  cap_before_mult=True).detach().float())
-    diff_mult_then_cap = abs(to_mult_then_cap - hf_loss)
-    diff_cap_then_mult = abs(to_cap_then_mult - hf_loss)
-    if diff_cap_then_mult < diff_mult_then_cap:
-        cap_before_mult = True
-        parity_diff = diff_cap_then_mult
-        to_loss = to_cap_then_mult
-    else:
-        cap_before_mult = False
-        parity_diff = diff_mult_then_cap
-        to_loss = to_mult_then_cap
-    log(f"CE parity: target_only={to_loss:.6f} hf={hf_loss:.6f} abs_diff={parity_diff:.6f} "
+        probe_rows = probe_ce_losses(probe, hf_loss_of, target_only_of,
+                                     [r["id"] for r in train_rows[:len(probe)]])
+    cap_before_mult, parity_diff, hf_loss, to_loss = parity_decision(probe_rows)
+    log(f"CE parity: target_only={to_loss:.6f} hf={hf_loss:.6f} worst_row_abs_diff={parity_diff:.6f} "
         f"cap_before_mult={cap_before_mult} softcap={softcap} output_multiplier={output_multiplier}")
     if parity_diff > CE_PARITY_GATE:
         log(f"refused: target-only CE parity {parity_diff:.6f} exceeds gate {CE_PARITY_GATE}")
@@ -417,8 +458,31 @@ def main() -> int:
         "output_multiplier": output_multiplier,
         "chunk_sz": chunk_sz,
         "gate": CE_PARITY_GATE,
-        "probe_rows": [r["id"] for r in train_rows[:3]],
+        "probe_rows": [r["id"] for r in probe_rows],
+        "probe_detail": probe_rows,
     }
+
+    @torch.no_grad()
+    def eval_val() -> tuple[float, int]:
+        """Token-weighted target CE over the val rows (one row per forward)."""
+        total_loss = 0.0
+        total_tokens = 0
+        for enc in val_enc:
+            input_ids = torch.tensor([enc["input_ids"]], device="cuda")
+            labels = torch.tensor([enc["labels"]], device="cuda")
+            attention = torch.ones_like(input_ids)
+            n_tok = int((labels != -100).sum())
+            if n_tok == 0:
+                continue
+            loss = target_only_loss(input_ids, attention, labels, cap_before_mult)
+            total_loss += float(loss.detach()) * n_tok
+            total_tokens += n_tok
+        return (total_loss / total_tokens if total_tokens else 0.0), total_tokens
+
+    # ---- 6b. pre-training val baseline (the "before" of the before/after) --
+    pmodel.eval()
+    eval_before_loss, eval_before_tokens = eval_val()
+    log(f"eval_before_loss={eval_before_loss:.4f} over {eval_before_tokens} target tokens")
 
     # ---- 7. train ---------------------------------------------------------
     optim = bnb.optim.PagedAdamW8bit(trainable, lr=float(config["training"]["lr"]),
@@ -482,33 +546,11 @@ def main() -> int:
     log(f"train done in {train_seconds:.0f}s final_train_loss={final_train_loss:.4f} "
         f"peak_vram={peak_vram_gib}GiB")
 
-    # ---- 8. eval on val rows (before/after around training) ---------------
+    # ---- 8. post-training eval on the same val rows ------------------------
     pmodel.eval()
-
-    @torch.no_grad()
-    def eval_val() -> tuple[float, int]:
-        total_loss = 0.0
-        total_tokens = 0
-        for enc in val_enc:
-            input_ids = torch.tensor([enc["input_ids"]], device="cuda")
-            labels = torch.tensor([enc["labels"]], device="cuda")
-            attention = torch.ones_like(input_ids)
-            n_tok = int((labels != -100).sum())
-            if n_tok == 0:
-                continue
-            loss = target_only_loss(input_ids, attention, labels, cap_before_mult)
-            total_loss += float(loss.detach()) * n_tok
-            total_tokens += n_tok
-        return (total_loss / total_tokens if total_tokens else 0.0), total_tokens
-
-    pmodel.config.use_cache = True
-    pmodel.gradient_checkpointing_disable()
-    eval_before_loss, eval_before_tokens = eval_val()
-    log(f"eval_before_loss={eval_before_loss:.4f} over {eval_before_tokens} target tokens")
-    pmodel.config.use_cache = False
-    pmodel.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     eval_loss, eval_tokens = eval_val()
-    log(f"eval_loss={eval_loss:.4f} over {eval_tokens} target tokens")
+    log(f"eval_after_loss={eval_loss:.4f} over {eval_tokens} target tokens "
+        f"(before={eval_before_loss:.4f})")
 
     # ---- 9. save checkpoint atomically -----------------------------------
     adapter_dir = ckpt_dir / "adapter"
@@ -524,10 +566,16 @@ def main() -> int:
     log(f"checkpoint saved; adapter_model.safetensors sha256={adapter_sha}")
 
     # ---- 10. acceptance: reload fresh and run one real generation --------
-    del pmodel, optim, trainable
-    backbone = lm_head = None  # drop the last references to the trained model
+    # Drop every reference into the trained model before loading a fresh base.
+    # The loss closures reach it only through ``live`` (see above), so clearing
+    # the dict plus ``del pmodel`` releases the whole text stack; without that
+    # the fresh base would not fit an L4 next to the trained copy.
+    live.clear()
+    # ``model`` is the pre-PEFT handle on the same base object; it goes too.
+    del pmodel, model, optim, trainable
     gc.collect()
     torch.cuda.empty_cache()
+    log(f"freed trained model; GPU allocated={torch.cuda.memory_allocated() / (1024 ** 3):.2f}GiB")
     base_fresh = AutoModelClass.from_pretrained(
         local_dir, torch_dtype=dtype, quantization_config=bnb_config,
         device_map={"": 0}, low_cpu_mem_usage=True,
@@ -613,6 +661,7 @@ def main() -> int:
             "eval_loss": round(eval_loss, 6),
             "eval_target_tokens": eval_tokens,
             "eval_before_loss": round(eval_before_loss, 6),
+            "eval_before_target_tokens": eval_before_tokens,
             "train_seconds": round(train_seconds, 1),
             "peak_vram_gib": peak_vram_gib,
             "loss_curve_last": curve[-5:],

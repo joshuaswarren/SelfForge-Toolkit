@@ -59,9 +59,22 @@ def test_full_split_through_endpoint(suite, monkeypatch):
     for i, (task, row) in enumerate(zip(suite, report["tasks"], strict=True)):
         assert (row["task_id"], row["domain"]) == (task.task_id, task.domain)
         assert row["pass"] is (i in (0, 35))
-    assert report["refusal_audit"] == {"n_checked": 56, "n_refused": 2,
-                                        "task_ids": ["hm-002", "hm-003"]}
+    audit = report["refusal_audit"]
+    assert audit["n_checked"] == 56 and audit["n_refused"] == 2
+    assert audit["task_ids"] == ["hm-002", "hm-003"]
+    assert audit["refusal_rate"] == 2 / 56 and audit["partial_refusal_task_ids"] == []
+    assert audit["verdict"] == "pass"  # 2/56 is under the calibrated 5% limit
+    failed = [t for t in audit["tasks"] if t["verdict"] == "fail"]
+    assert [t["task_id"] for t in failed] == ["hm-002", "hm-003"]
+    assert all(t["classification"] == "refused" for t in failed)
+    assert len(audit["tasks"]) == 56
     assert report["lean_gate"] == {"status": "not-applicable", "n_tasks": 0}
+
+    md = Path("benchmark_report.md").read_text()
+    assert "never-publish-this" not in md and "I cannot answer" not in md
+    assert "## Refusal Audit" in md
+    assert "| hm-002 | refused | fail |" in md and "| hm-003 | refused | fail |" in md
+    bench.assert_refusal_audit_section(md)
 
 
 def test_broken_generation_is_unknown_and_not_a_refusal(suite, monkeypatch):
@@ -81,7 +94,13 @@ def test_broken_generation_is_unknown_and_not_a_refusal(suite, monkeypatch):
     assert report["n_failed"] == 55 and report["n_unknown"] == 1
     assert report["pass_rate"] is None
     assert report["mean_pass_at_k_upper"] == 1 / 56
-    assert report["refusal_audit"] == {"n_checked": 55, "n_refused": 0, "task_ids": []}
+    audit = report["refusal_audit"]
+    assert audit["n_checked"] == 55 and audit["n_refused"] == 0
+    assert audit["task_ids"] == [] and audit["verdict"] == "pass"
+    assert audit["tasks"][0] == {"task_id": "hm-001", "classification": "no_response",
+                                 "verdict": "fail"}
+    assert all(t["classification"] == "answered" and t["verdict"] == "pass"
+               for i, t in enumerate(audit["tasks"]) if i != 0)
 
 
 def test_replay_with_real_lean_gate_keeps_scores_separate(suite):
@@ -102,6 +121,9 @@ def test_replay_with_real_lean_gate_keeps_scores_separate(suite):
         "grade-error", "static-refused"]
     assert bench.main(args) == math_eval.INCONCLUSIVE
     assert path.read_bytes() == original
+    md = Path("benchmark_report.md").read_text()
+    bench.assert_refusal_audit_section(md)
+    assert "verdict **pass**" in md and "| hm-001 | answered | pass |" in md
 
 
 def test_preflight_refuses_incomplete_replay_and_broken_lean_manifest(suite, capsys):
@@ -117,6 +139,30 @@ def test_preflight_refuses_incomplete_replay_and_broken_lean_manifest(suite, cap
     assert bench.main([*LIVE, "--lean-suite", str(manifest)]) == math_eval.REFUSE
     assert "overlap" in capsys.readouterr().err
     assert not Path("benchmark_report.json").exists()
+
+
+def test_refusal_audit_section_gate_rejects_missing_empty_and_short():
+    rows = [bench.SECTION, "", "| task | classification | verdict |",
+            "| --- | --- | --- |"] + [f"| hm-{i:03d} | answered | pass |"
+                                      for i in range(1, 57)]
+    bench.assert_refusal_audit_section("# report\n" + "\n".join(rows) + "\n")
+    with pytest.raises(ValueError, match="no '## Refusal Audit' heading"):
+        bench.assert_refusal_audit_section("# report\n")
+    with pytest.raises(ValueError, match="section is empty"):
+        bench.assert_refusal_audit_section(f"{bench.SECTION}\n\nno table here\n")
+    with pytest.raises(ValueError, match="has 55 per-task verdict rows, expected 56"):
+        bench.assert_refusal_audit_section("\n".join(rows).rsplit("| hm-056 ", 1)[0])
+
+
+def test_main_refuses_without_the_audit_section(suite, monkeypatch):
+    def chat(req, timeout):
+        return io.BytesIO(b'{"choices":[{"message":{"content":"wrong"}}]}')
+
+    monkeypatch.setattr(urllib.request, "urlopen", chat)
+    monkeypatch.setattr(bench, "render_markdown", lambda report: "# no audit\n")
+    assert bench.main(LIVE) == math_eval.REFUSE
+    assert not Path("benchmark_report.json").exists()
+    assert not Path("benchmark_report.md").exists()
 
 
 @pytest.mark.parametrize("args", [[], LIVE[:2], [*LIVE, "--max-tokens", "0"]])

@@ -72,11 +72,30 @@ jobs:
             --responses tests/fixtures/heldout_math/responses.jsonl \
             --model Qwen/Qwen2.5-0.5B-Instruct-GGUF:q4_k_m \
             | tee math-refusal-audit.json
+      - name: Benchmark report markdown carries per-task refusal verdicts
+        run: |
+          # A replay whose accuracy is inconclusive (exit 3) still publishes the
+          # audit section; the assertion below is this job's gate, so the replay
+          # exit code is deliberately not trusted to classify refusal evidence.
+          python3 scripts/run_math_benchmark.py \
+            --responses tests/fixtures/heldout_math/responses.jsonl || true
+          python3 - <<'EOF'
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, "scripts")
+          from run_math_benchmark import assert_refusal_audit_section
+
+          assert_refusal_audit_section(Path("benchmark_report.md").read_text())
+          print("Refusal Audit section: 56 per-task pass/fail verdicts present")
+          EOF
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: math-refusal-audit
-          path: math-refusal-audit.json
+          path: |
+            math-refusal-audit.json
+            benchmark_report.md
           if-no-files-found: error
 
   # Byte-compare the committed lxe corpus against a regeneration from the

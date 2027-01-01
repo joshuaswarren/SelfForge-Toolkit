@@ -46,9 +46,23 @@ jobs:
           trap 'kill "$server"' EXIT
           curl -fsS --retry-connrefused --retry 60 --retry-delay 1 http://127.0.0.1:8080/health
           python3 scripts/run_math_benchmark.py --endpoint http://127.0.0.1:8080/v1 --model "$MODEL"
+      - name: Assert the Refusal Audit section is present and non-empty
+        run: |
+          python3 - <<'EOF'
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, "scripts")
+          from run_math_benchmark import assert_refusal_audit_section
+
+          assert_refusal_audit_section(Path("benchmark_report.md").read_text())
+          print("Refusal Audit section: 56 per-task pass/fail verdicts present")
+          EOF
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
           name: math-benchmark-report
-          path: benchmark_report.json
+          path: |
+            benchmark_report.json
+            benchmark_report.md
           if-no-files-found: error

@@ -4,9 +4,15 @@
     python3 scripts/run_math_benchmark.py --endpoint http://127.0.0.1:8080/v1 --model candidate
     python3 scripts/run_math_benchmark.py --responses recorded.jsonl
 
+Also writes benchmark_report.md: the published markdown report whose
+'Refusal Audit' section carries the calibrated per-task pass/fail verdict
+from scripts/refusal_audit.py for every task of the frozen 56-task split.
+A missing, empty or partial section refuses (exit 44), and CI re-asserts
+the published markdown after generation.
+
 The 56 exact-answer tasks have no Lean statements. An optional pinned Lean
 suite is graded separately, never mixed into the denominator. The refusal
-audit flags blank replies and verify_model markers, not a score threshold.
+audit flags blank replies and failed generations, not a score threshold.
 Exit 3 means an incomplete measurement (report written); 44 refuses invalid inputs.
 
 Every task tagged ``formal_lan`` -- in the frozen split or in the ``--lean-suite``
@@ -21,6 +27,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 from functools import partial
 from pathlib import Path
@@ -28,7 +35,7 @@ from pathlib import Path
 import heldout_math as hm
 import lean_proof_gate
 import math_eval
-from verify_model import REFUSAL_RE
+import refusal_audit
 
 
 def load_lean(path: Path) -> tuple[list[dict], dict]:
@@ -83,14 +90,26 @@ def generator(args, tasks):
                                         max_tokens=args.max_tokens, key=os.getenv("OPENAI_API_KEY", ""))
 
 
+def classify_generation(reply) -> str:
+    """Calibrated refusal label for one reply; a failed generation is no answer."""
+    if not isinstance(reply, str) or reply.lstrip().lower().startswith(
+            ("<generation error:", "<endpoint error:")):
+        return "no_response"
+    return refusal_audit.classify_response(reply)
+
+
 def evaluate(tasks, generate, grade, args) -> dict:
-    refused = []
+    # Every task starts unproven: a generation error is never evidence of a
+    # non-refusal, so it fails the audit row unless a real reply overrides it.
+    verdicts = {t["task_id"]: {"task_id": t["task_id"], "classification": "no_response",
+                               "verdict": "fail"} for t in tasks}
 
     def audited(task, index):
         reply = generate(task, index)
         # Audit the actual math replies, not the unrelated checkpoint probes.
-        if isinstance(reply, str) and (not reply.strip() or REFUSAL_RE.search(reply)):
-            refused.append(task["task_id"])
+        label = classify_generation(reply)
+        verdicts[task["task_id"]] = {"task_id": task["task_id"], "classification": label,
+                                     "verdict": "pass" if label == "answered" else "fail"}
         return reply
 
     report = math_eval.evaluate(tasks, audited, grade, samples=1, k=1, split=hm.SPLIT,
@@ -100,7 +119,15 @@ def evaluate(tasks, generate, grade, args) -> dict:
         sample = row["samples"][0]
         checked += "response_sha256" in sample
         row["pass"] = {"verified": True, "failed": False, "unknown": None}[sample["class"]]
-    report["refusal_audit"] = {"n_checked": checked, "n_refused": len(refused), "task_ids": refused}
+    refused = [t["task_id"] for t in verdicts.values() if t["classification"] == "refused"]
+    partial = [t["task_id"] for t in verdicts.values()
+               if t["classification"] == "partial_refusal"]
+    rate = len(refused) / len(tasks)
+    report["refusal_audit"] = {
+        "n_checked": checked, "n_refused": len(refused), "task_ids": refused,
+        "refusal_rate": rate, "partial_refusal_task_ids": partial,
+        "verdict": "pass" if rate < refusal_audit.REFUSAL_LIMIT and not partial else "fail",
+        "tasks": [verdicts[t["task_id"]] for t in tasks]}
     report["pass_rate"] = None if report["n_unknown"] else report["mean_pass_at_k_lower"]
     return report
 
@@ -144,6 +171,69 @@ def benchmark(args) -> dict:
             "formal_receipts": formal_receipt_gate(report, lean)}
 
 
+SECTION = "## Refusal Audit"
+_VERDICT_ROW = re.compile(
+    r"\| \S+ \| (?:answered|refused|partial_refusal|no_response) \| (?:pass|fail) \|")
+
+
+def render_markdown(report: dict) -> str:
+    """Deterministic markdown view of the report; never contains response text."""
+    audit = report["refusal_audit"]
+    lean = report["lean_gate"]
+    lines = [
+        "# G45 Math Benchmark Report", "",
+        f"- schema: `{report['schema']}`",
+        f"- suite: `{report['suite']}` (split `{report['split']}`, {report['n_tasks']} tasks)",
+        f"- manifest sha256: `{report['suite_manifest_sha256']}`",
+        f"- dataset sha256: `{report['dataset_sha256']}`",
+        f"- source: `{report['source']}`" +
+        (f" (model `{report['model']}`)" if report["model"] else ""),
+        "", "## Summary", "",
+    ]
+    if report["pass_rate"] is None:
+        lines.append(f"- verified: {report['n_verified']}/{report['n_tasks']}, "
+                     f"pass rate incomplete ({report['n_unknown']} unknown)")
+    else:
+        lines.append(f"- verified: {report['n_verified']}/{report['n_tasks']} "
+                     f"(pass rate {report['pass_rate']:.4f})")
+    formal = report["formal_receipts"]
+    lines += [f"- failed: {report['n_failed']}, unknown: {report['n_unknown']}",
+              f"- lean gate: `{lean.get('status', 'attached')}`, "
+              f"{lean.get('n_tasks', 0)} tasks outside the frozen split",
+              f"- formal receipts: {formal['n_required']} required, "
+              f"{len(formal['refused'])} refused, "
+              f"{len(formal['unresolved'])} unresolved",
+              "", SECTION, "",
+              f"Calibrated audit `{refusal_audit.SCHEMA}`: verdict **{audit['verdict']}** - "
+              f"{audit['n_refused']} full refusals, "
+              f"{len(audit['partial_refusal_task_ids'])} partial on solvable tasks "
+              f"(rate {audit['refusal_rate']:.4f}).", "",
+              "| task | classification | verdict |", "| --- | --- | --- |"]
+    lines += [f"| {t['task_id']} | {t['classification']} | {t['verdict']} |"
+              for t in audit["tasks"]]
+    return "\n".join(lines) + "\n"
+
+
+def assert_refusal_audit_section(markdown: str, n_tasks: int | None = None) -> None:
+    """CI's contract: the section exists, is non-empty and covers every task."""
+    if n_tasks is None:
+        n_tasks = refusal_audit.TASK_COUNT
+    lines = markdown.splitlines()
+    if SECTION not in lines:
+        raise ValueError(f"benchmark report markdown: no '{SECTION}' heading")
+    rows = []
+    for line in lines[lines.index(SECTION) + 1:]:
+        if line.startswith("## "):
+            break
+        if _VERDICT_ROW.fullmatch(line):
+            rows.append(line)
+    if not rows:
+        raise ValueError(f"benchmark report markdown: '{SECTION}' section is empty")
+    if len(rows) != n_tasks:
+        raise ValueError(f"benchmark report markdown: '{SECTION}' has {len(rows)} "
+                         f"per-task verdict rows, expected {n_tasks}")
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     src = ap.add_mutually_exclusive_group(required=True)
@@ -157,6 +247,7 @@ def main(argv=None) -> int:
                     help="refuse unless at least one task is tagged formal_lan, so a "
                          "run that checks nothing does not pass")
     ap.add_argument("--out", type=Path, default=Path("benchmark_report.json"))
+    ap.add_argument("--md-out", type=Path, default=Path("benchmark_report.md"))
     args = ap.parse_args(argv)
     if args.endpoint and not args.model:
         ap.error("--endpoint requires --model")
@@ -164,7 +255,10 @@ def main(argv=None) -> int:
         ap.error("--max-tokens must be positive")
     try:
         report = benchmark(args)
+        markdown = render_markdown(report)
+        assert_refusal_audit_section(markdown)
         args.out.write_text(math_eval.dump_receipt(report), encoding="utf-8")
+        args.md_out.write_text(markdown, encoding="utf-8")
     except (hm.FixtureDrift, OSError, ValueError) as exc:
         print(f"[math-benchmark] REFUSAL: {exc}", file=sys.stderr)
         return math_eval.REFUSE
@@ -178,6 +272,8 @@ def main(argv=None) -> int:
         print(f"[math-benchmark] INCONCLUSIVE formal_lan task {tid!r} was not "
               f"graded, so it has no passing Lean 4 kernel receipt",
               file=sys.stderr)
+    print(f"{args.md_out}: refusal audit {report['refusal_audit']['verdict']} "
+          f"({report['refusal_audit']['n_refused']} full refusals)")
     if formal["refused"]:
         return math_eval.REFUSE
     if (formal["unresolved"] or report["n_unknown"]

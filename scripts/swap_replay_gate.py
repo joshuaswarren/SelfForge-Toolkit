@@ -3,23 +3,24 @@
 # requires-python = ">=3.11"
 # dependencies = ["tokenizers==0.23.3"]
 # ///
-"""The whole four-model swap replay in one command (G07).
+"""The whole swap replay, one swap per entry of data/base-model-manifest.json, in one command (G07).
 
     uv run scripts/swap_replay_gate.py --out parity.json
 
-Exports the frozen reference to a pack, fetches the pinned Llama-3-8B, Qwen2-7B, Qwen4-35B-A3B and
-Gemma-4-12B-it tokenizers (kept in --tokenizer-dir, checked by SHA-256 on every run), replays the pack under
-all four swaps with selfforge/swap_replay.py and writes that receipt with a `gate` block added.
+Exports the frozen reference to a pack, fetches each manifest model's pinned tokenizer (kept in
+--tokenizer-dir, checked by SHA-256 on every run), replays the pack under all of them with
+selfforge/swap_replay.py and writes that receipt with a `gate` block added.
 
 `python3 -m selfforge.swap_replay` exits 0 on parity, which a reproduced frozen failure satisfies. This
-command also needs every eval, failure record and recall probe to pass on every swap.
+command also needs every eval, failure record and recall probe to pass on every swap, and every suite to
+have the inputs and counts frozen in data/swap-replay-gate/baseline.json.
 
 No model is run. The `gate` reference is curated, with three verdicts corrected; `original` is the
 same suite before that correction and must fail at 155/158. The models' own answers are measured by
 .github/workflows/swap-live-replay.yml.
 
-Exit 0: 100% on every swap. 1: refused, reason on stderr, no receipt. 2: wrong arguments. 4: the replay
-ran and something is below 100%; the receipt is still written.
+Exit 0: 100% on every swap, as frozen. 1: refused, reason on stderr, no receipt. 2: wrong arguments. 4: the replay
+ran and something is below 100% or not what the baseline froze; the receipt is still written.
 """
 from __future__ import annotations
 
@@ -30,6 +31,7 @@ import os
 import sys
 import tempfile
 import urllib.request
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +39,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from selfforge import swap_replay as sr  # noqa: E402
+from selfforge import swap_tokens  # noqa: E402
 from selfforge import upgrade_pack as up  # noqa: E402
 
 DATA = ROOT / "data"
@@ -46,34 +49,82 @@ REFERENCES = {
     "gate": (DATA / "swap-replay-gate" / "request.json", DATA),
     "original": (DATA / "swap-replay" / "request.json", DATA / "swap-replay"),
 }
-# model -> (file name, URL at a pinned revision, SHA-256). swap-replay.yml pins the same files.
-TOKENIZERS = {
-    "meta-llama/Meta-Llama-3-8B": (
-        "llama3.json",
-        "https://huggingface.co/NousResearch/Meta-Llama-3-8B/resolve/"
-        "315b20096dc791d381d514deb5f8bd9c8d6d3061/tokenizer.json",
-        "e134af98b985517b4f068e3755ae90d4e9cd2d45d328325dc503f1c6b2d06cc7"),
-    "Qwen/Qwen2-7B": (
-        "qwen2.json",
-        "https://huggingface.co/Qwen/Qwen2-7B/resolve/453ed1575b739b5b03ce3758b23befdb0967f40e/tokenizer.json",
-        "f7c9b2dba4a296b1aa76c16a34b8225c0c118978400d4bb66bff0902d702f5b8"),
-    "Qwen/Qwen4-35B-A3B": (
-        "qwen4.json",
-        "https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/c93e56b88723044caa5fb44d752795e41f7a0cc8/"
-        "tokenizer-compat/tokenizer.json",
-        "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"),
-    "google/gemma-4-12B-it": (
-        "gemma4.json",
-        "https://huggingface.co/google/gemma-4-12B-it/resolve/43c9d014b231474fa7212dbb48a762566c2b255d/tokenizer.json",
-        "9788bdb6a021b3170357cd3587b5d622b1177561ad3c5bf43d73728fd71aeacb"),
-}
+# The swaps, in order: a base-model drop is a new entry in the manifest.
+MANIFEST = DATA / "base-model-manifest.json"
+MANIFEST_SCHEMA = "selfforge/base-model-manifest/v1"
+# What every suite of the gate reference gave, and the digests of what it was given, when it was frozen.
+BASELINE = DATA / "swap-replay-gate" / "baseline.json"
+BASELINE_SCHEMA = "selfforge/swap-replay-baseline/v1"
+COUNTS = ("passed", "failed", "total")
 
 
-def fetch_tokenizers(folder: Path) -> dict[str, str]:
+def load_models(path: Path) -> dict[str, tuple[str, str, str]]:
+    """model -> (tokenizer file name, URL, SHA-256) of each manifest entry; refuses one the replay cannot check."""
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    if manifest.get("schema") != MANIFEST_SCHEMA:
+        raise up.PackError(f"{path}: schema is {manifest.get('schema')!r}, not {MANIFEST_SCHEMA!r}")
+    models: dict[str, tuple[str, str, str]] = {}
+    for entry in manifest["models"]:
+        model, pin = entry["id"], entry["tokenizer"]
+        name, url, digest = pin["file"], pin["url"], pin["sha256"]
+        known = swap_tokens.canonical(model)
+        if known not in swap_tokens.MODELS:
+            raise up.PackError(f"{path}: {model!r} has no token layout in selfforge/swap_tokens.py, so its replay "
+                               "would pass without tokenizing anything; add the layout with the manifest entry")
+        if known in map(swap_tokens.canonical, models):
+            raise up.PackError(f"{path}: {model!r} is listed twice")
+        if Path(name).name != name or name in [other for other, _, _ in models.values()]:
+            raise up.PackError(f"{path}: {model!r}: tokenizer file {name!r} is not a file name of its own")
+        models[model] = (name, url, digest)
+    if len(models) < 2:
+        raise up.PackError(f"{path}: {len(models)} base model(s), a swap replay needs at least 2")
+    return models
+
+
+def suite_inputs(manifest: dict[str, Any], probes: bytes) -> dict[tuple[str, str], dict[str, str]]:
+    """(kind, suite) -> the digests of everything that decides its result, from a verified pack's manifest."""
+    inputs: dict[tuple[str, str], dict[str, str]] = {}
+    for suite in manifest["eval_suites"]:
+        inputs["workflow_eval", suite["id"]] = {"suite": suite["content_sha256"]}
+    for reference in manifest["baselines"]:
+        inputs["workflow_eval", reference["suite"]][f"reference {reference['id']}"] = reference["content_sha256"]
+    for dataset in manifest["failure_datasets"]:
+        inputs["failure_dataset", dataset["id"]] = {"records": dataset["content_sha256"]}
+    for snapshot in manifest["memory_snapshots"]:
+        # The probes are not in the pack, so its own digest does not cover them.
+        inputs["memory_recall", snapshot["id"]] = {"snapshot": snapshot["content_sha256"],
+                                                   "probes": hashlib.sha256(probes).hexdigest()}
+    return inputs
+
+
+def deviations(receipt: dict[str, Any], inputs: dict[tuple[str, str], dict[str, str]],
+               baseline: dict[str, Any]) -> list[str]:
+    """One line per suite and cause that is not what the baseline froze. More passes is a deviation too."""
+    if baseline.get("schema") != BASELINE_SCHEMA or not baseline["suites"]:
+        raise up.PackError(f"{BASELINE}: not a {BASELINE_SCHEMA} baseline with suites")
+    frozen = {(suite["kind"], suite["suite"]): suite for suite in baseline["suites"]}
+    found = []
+    for kind, suite in sorted(frozen.keys() | inputs.keys()):
+        now = inputs.get((kind, suite), {})
+        then = frozen.get((kind, suite), {}).get("inputs", {})
+        found += [f"{kind} suite {suite}: {part} SHA-256 is {now.get(part)}, the frozen baseline has {then.get(part)}"
+                  for part in sorted(now.keys() | then.keys()) if now.get(part) != then.get(part)]
+    for entry in receipt["swaps"]:
+        ran = {(suite["kind"], suite["suite"]): suite for suite in entry["suites"]}
+        for kind, suite in sorted(frozen.keys() | ran.keys()):
+            now, then = ([counts[key] for key in COUNTS] if counts else None
+                         for counts in (ran.get((kind, suite)), frozen.get((kind, suite))))
+            if now != then:
+                found.append(f"{entry['model']} {kind} suite {suite}: passed/failed/total is {now}, "
+                             f"the frozen baseline has {then}")
+    return found
+
+
+def fetch_tokenizers(folder: Path, models: dict[str, tuple[str, str, str]]) -> dict[str, str]:
     """Each swap model's tokenizer.json in `folder`, downloaded when absent, refused on another digest."""
     folder.mkdir(parents=True, exist_ok=True)
     paths = {}
-    for model, (name, url, want) in TOKENIZERS.items():
+    for model, (name, url, want) in models.items():
         path = folder / name
         present = path.exists()
         if present:
@@ -101,31 +152,37 @@ def verified_swaps(receipt: dict[str, Any]) -> list[str]:
             and all(suite["failed"] == 0 for suite in entry["suites"])]
 
 
-def full_pass(receipt: dict[str, Any]) -> bool:
-    """Exactly the swaps in TOKENIZERS ran, and every one is verified."""
-    return ([entry["model"] for entry in receipt["swaps"]] == verified_swaps(receipt) == list(TOKENIZERS)
+def full_pass(receipt: dict[str, Any], models: Iterable[str]) -> bool:
+    """Exactly the swaps in `models` ran, and every one is verified."""
+    return ([entry["model"] for entry in receipt["swaps"]] == verified_swaps(receipt) == list(models)
             and receipt["aggregate"]["passed"] == receipt["aggregate"]["total"])
 
 
 def run_gate(reference: str, tokenizer_dir: Path, created_at: str | None = None) -> dict[str, Any]:
-    """The swap-replay receipt for `reference` under every swap in TOKENIZERS, with a `gate` block."""
+    """The swap-replay receipt for `reference` under every swap in MANIFEST, with a `gate` block."""
     request_path, base = REFERENCES[reference]
     request = json.loads(request_path.read_text(encoding="utf-8"))
-    tokenizers = fetch_tokenizers(tokenizer_dir)
+    models = load_models(MANIFEST)
+    probes = PROBES.read_bytes()
+    tokenizers = fetch_tokenizers(tokenizer_dir, models)
     with tempfile.TemporaryDirectory(prefix="swap-replay-gate-") as scratch:
         pack = Path(scratch) / "g07.tar"
         up.export_pack(request, pack, base=base)
-        receipt = sr.replay_pack(pack, list(TOKENIZERS), PROBES, created_at, True, tokenizers)
+        receipt = sr.replay_pack(pack, list(models), PROBES, created_at, True, tokenizers)
+        inputs = suite_inputs(up.verify_pack(pack).manifest, probes)
     receipt["pack"]["path"] = pack.name  # the scratch directory is gone
+    # The original reference is the pass-rate control: it has to fail on its 155/158 alone.
+    found = deviations(receipt, inputs, json.loads(BASELINE.read_text(encoding="utf-8"))) if reference == "gate" else None
     receipt["gate"] = {
         "reference": reference,
         "request": request_path.relative_to(ROOT).as_posix(),
         "reference_descriptions": [entry["description"] for entry in request["baselines"]],
         "models_run": False,
         "required_pass_rate": 1.0,
-        "required_swaps": len(TOKENIZERS),
+        "required_swaps": len(models),
         "verified_swaps": len(verified_swaps(receipt)),
-        "pass": full_pass(receipt),
+        "baseline_deviations": found,
+        "pass": full_pass(receipt, models) and not found,
     }
     return receipt
 
@@ -137,7 +194,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--reference", choices=REFERENCES, default="gate",
                         help="gate (default) must pass; original is the negative control, 155/158")
     parser.add_argument("--tokenizer-dir", type=Path, default=cache,
-                        help="holds llama3.json, qwen2.json, qwen4.json and gemma4.json; absent files are "
+                        help="holds the tokenizer files the base-model manifest names; absent files are "
                              "downloaded (default: %(default)s)")
     parser.add_argument("--created-at", help="UTC, as 2026-12-24T20:00:00Z; pins the receipt (default: now)")
     arguments = parser.parse_args(argv)
@@ -159,9 +216,11 @@ def main(argv: list[str] | None = None) -> int:
               f"failure records {entry['failures']['passed']}/{entry['failures']['records']}, "
               f"recall probes {entry['memory']['passed']}/{entry['memory']['probes']}, "
               f"parity {entry['parity']:.4f}", file=sys.stderr)
+    for line in receipt["gate"]["baseline_deviations"] or []:
+        print(f"DEVIATION: {line}", file=sys.stderr)
     passed = receipt["gate"]["pass"]
     verified = receipt["gate"]["verified_swaps"]
-    print(f"{'PASS' if passed else 'FAIL'}: {arguments.reference} reference, {verified}/{len(TOKENIZERS)} swaps verified, "
+    print(f"{'PASS' if passed else 'FAIL'}: {arguments.reference} reference, {verified}/{receipt['gate']['required_swaps']} swaps verified, "
           "100% required on each; curated verdicts, no model was run", file=sys.stderr)
     return sr.EXIT_OK if passed else sr.EXIT_PARITY_MISSED
 

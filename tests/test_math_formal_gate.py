@@ -170,6 +170,24 @@ def test_repository_suites_are_found():
     assert FIXTURE / "suite.json" in gate.find_suites(ROOT)
 
 
+def test_suites_are_found_without_git(repo):
+    """An exported source tree has no ``.git``; the gate must still run.
+
+    A tarball or subtree export is how a reader reproduces this on a machine
+    that never cloned the repo, so needing git here would make the gate
+    unreproducible exactly where reproducibility is the point.
+    """
+    exported = repo.parent / "exported"
+    shutil.copytree(repo, exported, ignore=shutil.ignore_patterns(".git"))
+    assert not (exported / ".git").exists()
+    assert exported / "suite" / "suite.json" in gate.find_suites(exported)
+
+
+def test_the_git_and_no_git_walks_agree():
+    """Both listing paths must find the same suites in this repository."""
+    assert gate.find_suites(ROOT) == gate._walk_suites(ROOT)
+
+
 # ------------------------------------------------------------ real Lean --
 
 @needs_lean

@@ -42,16 +42,50 @@ lean_lib Submission
 """
 
 
+# Directories a suite manifest is never found in on a filesystem walk. The
+# git listing leaves these out for us (ignored or untracked-ignored paths);
+# the walk has to say so itself or it would grade a venv's copy of a suite.
+_WALK_SKIP = frozenset({
+    ".git", "__pycache__", ".venv", ".pytest_cache", ".mypy_cache",
+    "node_modules", "vendor", "runs", "models",
+})
+
+
+def _is_suite(path: Path) -> bool:
+    """Is ``path`` a ``selfforge-math-suite/1`` manifest?"""
+    try:
+        return f'"{math_eval.SUITE_SCHEMA}"' in path.read_text(
+            encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+
+
+def _walk_suites(root: Path) -> list[Path]:
+    """Suite manifests under ``root`` without git: a source export, not a clone."""
+    return sorted(p for p in root.rglob("*.json")
+                  if not _WALK_SKIP.intersection(p.relative_to(root).parts)
+                  and _is_suite(p))
+
+
 def find_suites(root: Path) -> list[Path]:
-    """Every suite manifest git knows about or would add under ``root``."""
-    listed = subprocess.run(
-        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard",
-         "--", "*.json"],
-        cwd=root, check=True, capture_output=True, text=True).stdout
-    paths = sorted({root / rel for rel in listed.split("\0") if rel})
-    return [p for p in paths if p.is_file()
-            and f'"{math_eval.SUITE_SCHEMA}"' in p.read_text(
-                encoding="utf-8", errors="replace")]
+    """Every suite manifest git knows about or would add under ``root``.
+
+    Falls back to a filesystem walk when ``root`` is not a git checkout -- a
+    source tarball or an exported subtree. The two paths agree on which files
+    exist; only the ignore rules differ, and ``_WALK_SKIP`` covers the
+    directories a repo would have ignored anyway. A gate that refuses to run
+    because the tree was unpacked instead of cloned would be a gate that
+    cannot be reproduced.
+    """
+    try:
+        listed = subprocess.run(
+            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard",
+             "--", "*.json"],
+            cwd=root, check=True, capture_output=True, text=True).stdout
+        paths = sorted({root / rel for rel in listed.split("\0") if rel})
+    except (OSError, subprocess.CalledProcessError):
+        paths = _walk_suites(root)
+    return [p for p in paths if p.is_file() and _is_suite(p)]
 
 
 def formal_splits(manifest: Path) -> list[str]:

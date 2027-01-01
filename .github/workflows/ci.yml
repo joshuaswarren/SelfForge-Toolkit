@@ -205,6 +205,58 @@ jobs:
           MATH_FORMAL_REQUIRE_LEAN=1 \
             "$RUNNER_TEMP/receipt-venv/bin/python" -m pytest -q \
             tests/test_math_formal_receipt_gate.py tests/test_run_math_benchmark.py
+      # G45's done-criterion, in the shape a reader can reproduce: ONE command
+      # runs every stage -- frozen split, Lean 4 kernel verification, refusal
+      # audit, benchmark report -- and writes both reports. The run above
+      # checks the stages one at a time; this one proves they compose, which is
+      # the only thing that cannot be verified by reading the stage scripts.
+      # The exit code is the worst stage's, so this job is only green when all
+      # four are green, and a replay is labelled a replay in the report.
+      - name: the whole math pipeline runs as one command
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          python3 scripts/math_research_pipeline.py \
+            --responses tests/fixtures/heldout_math/responses.jsonl \
+            --out-dir "$RUNNER_TEMP/math-pipeline" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: the pipeline wrote both reports and nothing refused
+        if: ${{ !cancelled() }}
+        run: |
+          python3 - "$RUNNER_TEMP/math-pipeline" <<'PY'
+          import json, sys
+          from pathlib import Path
+          out = Path(sys.argv[1])
+          # The benchmark report is the deliverable; the pipeline report is the
+          # evidence that every stage that produced it actually ran green.
+          benchmark = json.loads((out / "benchmark_report.json").read_text())
+          pipeline = json.loads((out / "math_pipeline_report.json").read_text())
+          assert benchmark["n_tasks"] == 56, benchmark["n_tasks"]
+          assert benchmark["split"] == "heldout"
+          assert pipeline["order"] == ["frozen", "lean", "refusal", "report"], pipeline["order"]
+          assert pipeline["verdict"] == "pass", pipeline["verdict"]
+          assert [s["exit"] for s in pipeline["stages"].values()] == [0, 0, 0, 0], pipeline["stages"]
+          # A green pipeline that kernel-checked nothing would be the exact
+          # fail-open this goal exists to close.
+          assert pipeline["lean_kernel_verification"]["n_kernel_checked"] >= 1
+          assert pipeline["refusal_audit"]["verdict"] == "pass"
+          PY
+      - name: pipeline tests against real Lean
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/pipeline-venv"
+          "$RUNNER_TEMP/pipeline-venv/bin/pip" install -q pytest
+          MATH_FORMAL_REQUIRE_LEAN=1 \
+            "$RUNNER_TEMP/pipeline-venv/bin/python" -m pytest -q \
+            tests/test_math_research_pipeline.py
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: math-research-pipeline
+          path: |
+            ${{ runner.temp }}/math-pipeline/benchmark_report.json
+            ${{ runner.temp }}/math-pipeline/math_pipeline_report.json
+          if-no-files-found: error
+
 
   # SelfForge's own Lean 4 kernel-spec track: specs/kernel/lean is proved by the
   # pinned toolchain, the run writes a machine-checkable receipt, and the

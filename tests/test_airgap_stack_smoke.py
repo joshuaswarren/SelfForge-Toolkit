@@ -7,6 +7,7 @@ workflow, airgap-stack-smoke.
 import json
 import sys
 import types
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -87,8 +88,10 @@ def put(value):
 
 def run_main(tmp_path, monkeypatch, spoil=None, where=None, options=()):
     """main() on a clean isolated run, with `spoil` applied to the receipt it is about to write."""
+    names = FOUR if "--without-darkhorse" in options else stack.COMPONENTS
+
     def isolated(command, **_):
-        Path(command[command.index("--report") + 1]).write_text(json.dumps(report()))
+        Path(command[command.index("--report") + 1]).write_text(json.dumps(report(names)))
         return types.SimpleNamespace(returncode=0)
 
     def build(*args):
@@ -103,7 +106,7 @@ def run_main(tmp_path, monkeypatch, spoil=None, where=None, options=()):
     monkeypatch.setattr(stack, "revision", lambda _: {"commit": "c" * 40, "modified": False})
     monkeypatch.setattr(stack.subprocess, "run", isolated)
     path = tmp_path / "receipt.json"
-    repos = [arg for name in stack.COMPONENTS[1:] for arg in ("--repo", f"{name}={tmp_path}")]
+    repos = [arg for name in names[1:] for arg in ("--repo", f"{name}={tmp_path}")]
     return stack.main(["--receipt", str(path), *options, *repos]), json.loads(path.read_text())
 
 
@@ -188,6 +191,72 @@ def test_a_clean_egress_receipt_does_not_hide_a_call_made_in_the_stack(tmp_path)
     code, receipt = stack.build_receipt(report(**called), revisions())
     assert stack.add_egress_receipt(code, receipt, path) == 3
     assert (receipt["verdict"], receipt["components"]["selfforge"]["outbound_cloud_calls"]) == ("FAIL", 1)
+
+
+def test_the_public_smoke_requires_a_darkhorse_record(tmp_path, capsys):
+    repos = [arg for name in FOUR[1:] for arg in ("--repo", f"{name}={tmp_path}")]
+    with pytest.raises(SystemExit) as stopped:
+        stack.main(["--receipt", str(tmp_path / "out.json"), "--without-darkhorse", *repos])
+    assert stopped.value.code == 2
+    assert "--without-darkhorse requires --darkhorse-receipt" in capsys.readouterr().err
+
+
+@pytest.fixture
+def darkhorse_record():
+    commit = "d" * 40
+    return {
+        "repository": "joshuaswarren/darkhorse",
+        "run_id": 123,
+        "recorded_at": (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(),
+        "smoke": {"verdict": "PASS", "commit": commit},
+        "receipt": {
+            "schema": "darkhorse-airgap-receipt/1", "commit": commit,
+            "verdict": "PASS", "outbound_cloud_calls": 0,
+        },
+    }
+
+
+def with_darkhorse_record(tmp_path, monkeypatch, record):
+    path = tmp_path / "darkhorse.json"
+    if record is not None:
+        path.write_text(json.dumps(record))
+    return run_main(tmp_path, monkeypatch, options=("--without-darkhorse", "--darkhorse-receipt", str(path)))
+
+
+def test_a_fresh_darkhorse_receipt_passes_without_claiming_a_local_darkhorse_smoke(tmp_path, monkeypatch, darkhorse_record):
+    code, receipt = with_darkhorse_record(tmp_path, monkeypatch, darkhorse_record)
+    row = receipt["components"]["darkhorse"]
+    assert (code, receipt["verdict"], receipt["outbound_cloud_calls"]) == (0, "INCOMPLETE", 0)
+    assert receipt["not_run"] == ["darkhorse"]
+    assert (row["verdict"], row["outbound_cloud_calls"], row["commit"]) == ("NOT RUN", None, None)
+    assert row["recorded_egress"]["verdict"] == "PASS"
+    assert row["recorded_egress"]["outbound_cloud_calls"] == 0
+    assert row["recorded_egress"]["source"]["run_id"] == darkhorse_record["run_id"]
+
+
+@pytest.mark.parametrize("fault, code, calls, reason", [
+    ("missing", 2, None, "no receipt at"),
+    ("stale", 2, None, "record a newer run"),
+    ("outbound", 3, 2, "2 outbound call(s)"),
+    ("invalid-count", 2, None, "no count"),
+    ("other-commit", 2, None, "but the smoke tested"),
+])
+def test_bad_darkhorse_evidence_fails_the_smoke(tmp_path, monkeypatch, darkhorse_record, fault, code, calls, reason):
+    if fault == "missing":
+        darkhorse_record = None
+    elif fault == "stale":
+        darkhorse_record["recorded_at"] = (datetime.now(timezone.utc) - timedelta(days=31)).isoformat()
+    elif fault == "outbound":
+        darkhorse_record["receipt"]["outbound_cloud_calls"] = 2
+    elif fault == "invalid-count":
+        darkhorse_record["receipt"]["outbound_cloud_calls"] = False
+    elif fault == "other-commit":
+        darkhorse_record["smoke"]["commit"] = "e" * 40
+
+    got, receipt = with_darkhorse_record(tmp_path, monkeypatch, darkhorse_record)
+    assert (got, receipt["verdict"], receipt["outbound_cloud_calls"]) == (code, "FAIL", calls)
+    assert receipt["components"]["darkhorse"]["recorded_egress"]["verdict"] == "FAIL"
+    assert receipt["error"].startswith("darkhorse: ") and reason in receipt["error"]
 
 
 def test_a_run_that_cannot_start_still_writes_a_failing_receipt(tmp_path):

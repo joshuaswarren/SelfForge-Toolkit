@@ -1,0 +1,24 @@
+{
+ "lean": {
+  "archive_sha256": "54d43593431452809096b24d3588b222feb20c1f77367fb69a7ed3a34569affb",
+  "version": "4.5.0"
+ },
+ "proofs": [
+  {
+   "id": "add-zero-right",
+   "path": "add_zero.lean",
+   "property": "Nat addition with zero on the right is the identity.",
+   "smt_spec": null,
+   "split": "training",
+   "theorems": [
+    {
+     "name": "add_zero_right",
+     "statement": "\u2200 (n : Nat), n + 0 = n"
+    }
+   ],
+   "timeout_ms": 60000
+  }
+ ],
+ "schema": "lean-kernel-spec-proof-manifest/1",
+ "track": "test-lean-sft-fixture"
+}

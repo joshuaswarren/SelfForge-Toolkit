@@ -1,8 +1,8 @@
 # SelfForge-Mathematics: goal definition and roadmap (G45, 2026-12-29)
 
-Owner lane: G45. Scope decision, safety boundary, capability map and the
-milestone ladder for a mathematics-focused member of the SelfForge family,
-built and evaluated with this toolkit.
+Owner lane: G45. Scope decision, capability map and the milestone ladder
+for a mathematics-focused member of the SelfForge family, built and
+evaluated with this toolkit.
 
 ## 1. Scope: mathematics-specific, not general science
 
@@ -25,7 +25,7 @@ scope:
   unfakeable, so the first version of the loop should be built where that
   holds and then be carried outward.
 
-Cryptography sits inside this scope only in its mathematical half (see §3).
+Cryptographic research is in scope as mathematics the kernel can check (see §3).
 
 ## 2. What "done" means, and what may be claimed when
 
@@ -42,41 +42,25 @@ narrative:
 | M5 | red-teamed gate + independent re-check (Comparator) | "the loop can be trusted to reject unsound proofs" |
 
 Not established by any stage above, and not to be claimed from them:
-open-ended frontier autoresearch, prize-winning capability, novelty of any
-theorem produced, or anything about the refusal behaviour of third-party
-models. Every report carries its own `not_established` list for exactly this
+open-ended frontier autoresearch, prize-winning capability, or novelty of any
+theorem produced. Every report carries its own `not_established` list for exactly this
 reason.
 
-## 3. Safety boundary (non-goals)
+## 3. Mathematical excellence
 
-The originating request framed the goal as doing mathematics "in the
-specific areas that Anthropic and DeepMind are refusing". This roadmap
-deliberately does **not** adopt that framing, and the following are explicit
-non-goals:
+The scope is mathematical excellence: formal Lean 4 proof verification, and
+mathematical and cryptographic research that the same kernel can check.
 
-- **No refusal-removal objective.** G45 never trains, filters or evaluates
-  against "refuses less". `scripts/verify_model.py`'s 0/10 refusal probe
-  stays what it is -- an integrity check that an abliterated base checkpoint
-  was not swapped or re-censored -- and it is not a G45 success criterion.
-- **No circumvention of third-party safeguards.** No jailbreaking, no
-  guardrail evasion, no scraping around a provider's refusal. Work runs on
-  local weights we may lawfully use (Apache-2.0 / permissive bases) and on
-  public task statements.
-- **Refusals are data, not obstacles.** A rollout that answers with prose
-  instead of a Lean submission is recorded as `no-submission` and counted as
-  a failed sample -- never dropped, never retried with a jailbreak, never
-  silently scored.
-- **Cryptography is bounded to mathematics.** In scope: mathematical
-  cryptanalysis of published primitives and protocols (distinguishers,
-  reductions, hardness estimates), Lean-verified specifications and
-  reference implementations, protocol-level proof obligations. Out of
-  scope: operational attack tooling against real systems, key-recovery
-  exploit code for deployed systems, malware of any kind. This is a
-  dual-use line, and it is also where the kernel anchor stops being useful.
+- **Lean 4 proofs.** A scored claim is a submission the pinned Lean 4 kernel
+  accepts. Comparator is the independent re-check (M5).
+- **Mathematical research.** Conjecture, proof, counterexample, and
+  formalization, first on the frozen suite, then on new statements under the
+  same kernel.
+- **Cryptographic research.** Mathematical cryptanalysis of published
+  primitives and protocols (distinguishers, reductions, hardness estimates),
+  Lean-verified specifications, and protocol-level proof obligations.
 
-Claim to re-verify before citing: the premise that specific providers refuse
-specific *mathematics* research is not established anywhere in this repo.
-Nothing in G45's design depends on it.
+The number that moves is held-out pass@k on kernel-checked proofs.
 
 ## 4. What the toolkit already provides
 
@@ -123,13 +107,13 @@ workspace, not a new way to install Lean.
   (exit 3), never a pass and never a silent zero. `make_verify()` is the
   `verify=` plug-in the Gen-5 recipes expect; it raises `LeanUnavailable`
   rather than fabricating a reward.
-  **The reward path is closed until a statement authority exists.** A green
-  build plus a clean axiom audit cannot show that the challenge's statement
-  still elaborates to what it did, so `grade()`/`make_verify()` pay `1.0`
-  only when a `statement_check` callable accepts the submission (or when
-  `STATEMENT_AUTHORITY` is switched on by a kernel stage that performs that
-  comparison itself). Until then a kernel-accepted proof is ungradable, not
-  accepted.
+  **The reward path needs a statement authority.** A green build plus a
+  clean axiom audit cannot show that the challenge's statement still
+  elaborates to what it did. The kernel stage makes that comparison itself,
+  so `STATEMENT_AUTHORITY` is on and `grade()`/`make_verify()` can pay `1.0`.
+  With it off, a kernel-accepted proof is ungradable unless a
+  `statement_check` callable accepts it. A `statement_check` passed while it
+  is on is an additional check, never a replacement.
 - `scripts/math_eval.py` + `tests/test_math_eval.py`. Digest-pinned suite
   manifests, train/heldout leak and isolation audits, k-sample rollouts,
   and pass@k reported as a **[lower, upper] band** where every unverified
@@ -148,27 +132,55 @@ workspace, not a new way to install Lean.
   capability measurement, and it is regenerated byte-for-byte by
   `tests/test_g45_math_smoke_receipt.py`.
 
+- `scripts/math_formal_gate.py` + `tests/test_math_formal_gate.py`, run by
+  the `lean4-kernel-proofs` CI job. A suite task with
+  `"verification": "formal_lan"` must get a valid Lean 4 kernel receipt in
+  that run, from the proof in `responses.jsonl` next to its `suite.json`.
+  Every suite in the repository is found automatically. No proof, a refused
+  proof, no toolchain, or a stale receipt in `data/receipts/math_formal/`
+  fails the job. `math_eval.py` applies the same rule to model runs: a
+  marked task with no valid receipt can never be part of a `PASS`.
+  `tests/fixtures/math_suite_formal/` holds one marked task with a dummy
+  proof; it shows the wiring works and says nothing about model capability.
+
+- The **56-task benchmark pipeline enforces the receipt too**, not only the
+  suite gate. `scripts/run_math_benchmark.py` grades the frozen split (and an
+  optional `--lean-suite`); a task tagged `formal_lan` whose rollout was
+  graded without a passing kernel receipt -- a refused proof, a wrong proof, a
+  `sorry`, or a rollout that was never supplied -- makes the run exit 44, even
+  when all 56 answered tasks are correct. A marked task it could not grade at
+  all exits 3: ungraded is not a pass, and it is not a fabricated zero. The
+  receipt per run is recorded as `formal_receipts` (`n_required`, `refused`,
+  `unresolved`) next to the `lean_gate` block, and `--require-formal` refuses a
+  run that checks no marked task, so a pipeline that quietly drops Lean cannot
+  go green. `scripts/math_formal_receipt_gate.py` is the CI control: on the
+  real kernel it drives the pipeline with
+  `tests/fixtures/math_suite_formal/responses_missing_receipt.jsonl` (both
+  theorems left `sorry`, every scored answer still right) and requires exit 44,
+  then with the real dummy proof and requires exit 0. Both controls run in the
+  `lean4-kernel-proofs` job, and `tests/test_math_formal_receipt_gate.py` pins
+  each exit code, the "ungraded is inconclusive" rule, and the pipeline that
+  checks nothing.
+
+To add a formal task: mark it, add its proof to `responses.jsonl`, run
+`python3 scripts/math_formal_gate.py --out-dir data/receipts/math_formal`
+with the pinned Lean 4.5.0 on `PATH`, and commit the receipt. That toolchain
+has no Mathlib, so tasks importing it need the M1 workspace first.
+
 Claim to re-verify: the static statement check is a pre-filter, not the
 authority. It stops at the first top-level `:=`/`where` (with a
-`let`/`have`/`show` carve-out) and cannot see elaboration; Comparator or an
-equivalent kernel-level statement check remains the authority for "same
-statements", which is why the reward path above stays closed without one.
-No Lean toolchain exists on the machine this was written on, so the kernel
-path is tested through injected runners only -- **no real Lean build has been
-run against this gate**, and the committed smoke receipt says exactly that.
-
-Review finding on this head (zai/glm-5.4, PR #573): the context scanner
-originally knew only `open`/`variable`/`universe`/`export`, so a `notation`,
-`infix`, `prefix`, `postfix`, `attribute` or `deriving` line before the
-challenge declarations slipped through the static stage while changing what
-the untouched statement means -- and the kernel stage (`#print axioms` only)
-could not see it. Fixed here: those commands are now elaboration context in
-both the root file and submodules, with regression tests for each vector,
-and the reward path no longer pays `1.0` without a statement authority. The
-stronger fix -- elaborating the frozen challenge separately and comparing
-every named declaration -- is tracked in the stacked PR #576, which also
-wires a CI gate; that comparison is what `STATEMENT_AUTHORITY` is waiting
-for.
+`let`/`have`/`show` carve-out) and cannot see elaboration. Running real Lean
+showed this matters: a submission that redefined `=` or `+` passed the static
+stage, the build and the axiom audit for the text `1 + 1 = 3`. Two layers now
+refuse that. The static stage treats `notation`, `infix`, `prefix`,
+`postfix`, `attribute` and `deriving` as elaboration context, in the root
+file and in submodules. The kernel stage compares every challenge declaration
+after elaboration (`pp.all`), which also catches forms the text scan misses,
+such as `@[inherit_doc] infix` or `@[instance] def`. A challenge declaration
+with no name, `example` included, cannot be printed and compared, so it is
+inconclusive. Comparator on a separate machine remains the independent check
+(M5). The older `g45_math_eval_smoke.json` receipt was made without a
+toolchain and says so.
 
 ## 6. Milestones
 
@@ -183,9 +195,14 @@ for.
 
 ### M2 -- baseline report
 
-- Pending: run `math_eval.py` against the local bases we already have
-  (SelfForge-9B, SelfForge-35B, Muse Glimmer, Nemotron Cascade) on the
-  held-out split; publish the `selfforge-math-eval/1` receipt.
+- Pending: run `math_eval.py` on the held-out split for every candidate base
+  below and publish the `selfforge-math-eval/1` receipt.
+- Candidate bases: SelfForge-9B, SelfForge-12B, SelfForge-35B,
+  Qwen4-35B-A3B, Muse Glimmer, Nemotron Cascade, and dedicated Lean prover
+  bases (DeepSeek-Prover-V2, Goedel-Prover).
+- Every candidate base is abliterated with the abliteration/Heretic pipeline
+  before evaluation and before training. A base that has not been through
+  that pipeline is not a candidate.
 - This is the "evaluation report" G45 must deliver before any capability
   claim. An `INCONCLUSIVE` verdict is a report, not a failure to report.
 
@@ -208,9 +225,9 @@ for.
 
 ### M5 -- go/no-go
 
-- Pending: red-team the gate with a deliberately unsound proof set, re-check
-  accepted proofs with Comparator on a separate machine, and only then
-  decide whether the cryptography half of the scope is worth starting.
+- Pending: red-team the gate with a deliberately unsound proof set and
+  re-check accepted proofs with Comparator on a separate machine before
+  trusting the loop on cryptographic research statements.
 
 ## 7. Wiring map
 

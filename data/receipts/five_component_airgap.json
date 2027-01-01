@@ -1,0 +1,117 @@
+{
+  "schema": "selfforge-combined-airgap-receipt/1",
+  "repository": "joshuaswarren/darkhorse",
+  "run_id": 52947256741,
+  "ci_run_url": "https://github.com/joshuaswarren/darkhorse/actions/runs/52947256741",
+  "recorded_at": "2026-12-31T10:22:07+00:00",
+  "runner": [
+    "self-hosted",
+    "dh-py"
+  ],
+  "network": {
+    "interfaces": [
+      "lo"
+    ],
+    "counter_self_check": "passed"
+  },
+  "verdict": "PASS",
+  "components_total": 5,
+  "components_passed": 5,
+  "components_skipped": 0,
+  "outbound_call_count": 0,
+  "components": {
+    "selfforge": {
+      "repository": "joshuaswarren/SelfForge-Toolkit",
+      "branch": "main",
+      "commit": "687c2c7209d7c261fee80df38419d5b64f5d9ae5",
+      "smoke": {
+        "verdict": "PASS",
+        "outbound_cloud_calls": 0,
+        "commit": "687c2c7209d7c261fee80df38419d5b64f5d9ae5"
+      },
+      "receipt": {
+        "schema": "selfforge-airgap-receipt/1",
+        "verdict": "PASS",
+        "outbound_cloud_calls": 0,
+        "commit": "687c2c7209d7c261fee80df38419d5b64f5d9ae5"
+      }
+    },
+    "neuralsplice": {
+      "repository": "joshuaswarren/neuralsplice",
+      "branch": "main",
+      "commit": "e57f56a675f38f8bfede358f376537d562ef67f9",
+      "smoke": {
+        "verdict": "PASS",
+        "outbound_cloud_calls": 0,
+        "commit": "e57f56a675f38f8bfede358f376537d562ef67f9"
+      },
+      "receipt": {
+        "exit": 0,
+        "outbound_attempts": 0,
+        "steps": [
+          {
+            "step": "init",
+            "verdict": "PASS"
+          },
+          {
+            "step": "router door",
+            "verdict": "PASS"
+          },
+          {
+            "step": "native door",
+            "verdict": "PASS"
+          }
+        ],
+        "commit": "e57f56a675f38f8bfede358f376537d562ef67f9"
+      }
+    },
+    "remnic": {
+      "repository": "joshuaswarren/remnic",
+      "branch": "main",
+      "commit": "d77cfc504890805313330dfd03647ef38a06bbe5",
+      "smoke": {
+        "verdict": "PASS",
+        "outbound_cloud_calls": 0,
+        "commit": "d77cfc504890805313330dfd03647ef38a06bbe5"
+      },
+      "receipt": {
+        "schema": "remnic.airgap-egress-receipt",
+        "result": "pass",
+        "outboundCalls": 0,
+        "commit": "d77cfc504890805313330dfd03647ef38a06bbe5"
+      }
+    },
+    "darkhorse": {
+      "repository": "joshuaswarren/darkhorse",
+      "branch": "main",
+      "commit": "a0bcf0f065e1cdd5a84d58d009b03f4ef276c8a2",
+      "smoke": {
+        "verdict": "PASS",
+        "outbound_cloud_calls": 0,
+        "commit": "a0bcf0f065e1cdd5a84d58d009b03f4ef276c8a2"
+      },
+      "receipt": {
+        "schema": "darkhorse-airgap-receipt/1",
+        "verdict": "PASS",
+        "outbound_cloud_calls": 0,
+        "commit": "a0bcf0f065e1cdd5a84d58d009b03f4ef276c8a2"
+      }
+    },
+    "coreglass": {
+      "repository": "joshuaswarren/coreglass",
+      "branch": "main",
+      "commit": "c9f19d1c356a8d61505837141b588ace5465fb52",
+      "smoke": {
+        "verdict": "PASS",
+        "outbound_cloud_calls": 0,
+        "commit": "c9f19d1c356a8d61505837141b588ace5465fb52"
+      },
+      "receipt": {
+        "schema": "coreglass/airgap-audit-receipt/v1",
+        "verdict": "pass",
+        "external_calls": 0,
+        "commit": "c9f19d1c356a8d61505837141b588ace5465fb52"
+      }
+    }
+  }
+}

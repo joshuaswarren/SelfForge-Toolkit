@@ -1,0 +1,15 @@
+{
+  "repository": "joshuaswarren/darkhorse",
+  "run_id": 52697796525,
+  "recorded_at": "2026-12-30T06:49:38+00:00",
+  "smoke": {
+    "verdict": "PASS",
+    "commit": "77948e05daaf4738117d6512b7b26c7f94435f93"
+  },
+  "receipt": {
+    "schema": "darkhorse-airgap-receipt/1",
+    "verdict": "PASS",
+    "outbound_cloud_calls": 0,
+    "commit": "77948e05daaf4738117d6512b7b26c7f94435f93"
+  }
+}

@@ -1,0 +1,56 @@
+{
+  "schema": "selfforge/upgrade-pack-manifest/v1",
+  "entries": [
+    {
+      "base_model_tag": "base-model/qwen2-7b",
+      "commit": "b57f54d6e9099ee897e8d22ca36e112a801ea4a6",
+      "run_id": 52850884126,
+      "run_url": "https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52850884126",
+      "receipt": "data/receipts/swap_replay_base_model_tag_52850884126.json",
+      "receipt_sha256": "dcdd6c12ecfee6f3930699ce2adc9478036bac7488d0f4749bfcb8b4ec6805d9",
+      "verdict_sha256": "8436da79a0a97baac7bf42a54d4db187f878652a7969441db0d1acea7da7ba49",
+      "pack_manifest_sha256": "720196e0a44ee5aee9a00a0fa671e977d4f02984663ed29ce8f1d4867ca10a95",
+      "swaps": [
+        "meta-llama/Meta-Llama-3-8B",
+        "Qwen/Qwen2-7B"
+      ],
+      "pass_rate": 1.0,
+      "passed": 330,
+      "total": 330
+    },
+    {
+      "base_model_tag": "base-model-2026-12-30",
+      "commit": "04638700b3f8f21e565ba808ef94d0a5415e90b6",
+      "run_id": 52878415153,
+      "run_url": "https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52878415153",
+      "exit_code": 0,
+      "receipt": "data/receipts/swap_replay_base_model_tag_52878415153.json",
+      "receipt_sha256": "60a1e5a0f288a570cf9f0a46779224bd3887cd1e01986c4022587cf8f42e8a9f",
+      "verdict_sha256": "5aad7dd9a7dd2231b5b5317817fc6f8fa756a3d8a6dac252b0507489d6a86d3a",
+      "pack_manifest_sha256": "720196e0a44ee5aee9a00a0fa671e977d4f02984663ed29ce8f1d4867ca10a95",
+      "swaps": [
+        "meta-llama/Meta-Llama-3-8B",
+        "Qwen/Qwen2-7B"
+      ],
+      "parity_verdicts": [
+        {
+          "model": "meta-llama/Meta-Llama-3-8B",
+          "pass": true,
+          "path": "data/receipts/swap_replay_base_model_tag_52878415153_verdict_llama3.json",
+          "sha256": "348ab6fdd5880330321a0351be29fc9a84f61e80a6bd2eb527ab9f2ea9a93821"
+        },
+        {
+          "model": "Qwen/Qwen2-7B",
+          "pass": true,
+          "path": "data/receipts/swap_replay_base_model_tag_52878415153_verdict_qwen2.json",
+          "sha256": "6dcf81439de708ef9c49d7565c8310dcd93e6e422efe511445e9c799f5c87a13"
+        }
+      ],
+      "verified_swaps": 2,
+      "total_swaps": 2,
+      "pass_rate": 1.0,
+      "passed": 330,
+      "total": 330
+    }
+  ]
+}

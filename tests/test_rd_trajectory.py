@@ -481,7 +481,8 @@ def test_incremental_harvest_stops_at_target_and_replays_safely(tmp_path):
     assert rows[:225] == prior
     assert len(rows) == 300 and rows[-1]["trajectory_id"] == "rsi3:new-074"
     assert manifest["trajectories"]["progress"] == {
-        "previous": 225, "added": 75, "replayed": 0, "deferred": 1, "verified": 300, "target": 300,
+        "previous": 225, "added": 75, "replayed": 0, "deferred": 1,
+        "deferred_no_matched_abba": 0, "verified": 300, "target": 300,
     }
     before = out.read_bytes()
     manifest, replay = stage(tmp_path, batch, trajectory_target=300)
@@ -491,6 +492,78 @@ def test_incremental_harvest_stops_at_target_and_replays_safely(tmp_path):
     _, resumed = stage(tmp_path, batch, trajectory_target=500)
     assert len(resumed) == 301 and resumed[:-1] == rows
     assert resumed[-1]["trajectory_id"] == "rsi3:new-075"
+
+
+def test_matched_abba_only_extension_defers_the_parity_failed_turns(tmp_path):
+    """A matched-ABBA harvest extends with measured turns only; unmeasured rows stay deferred."""
+    out = tmp_path / "trajectories.jsonl"
+    unmeasured = harvested(trace_id="par-1", parity_pass=False, max_abs_err=0.5)
+    measured = harvested(trace_id="win-1")
+    manifest, rows = stage(tmp_path, [unmeasured, measured], trajectory_target=1,
+                           trajectory_require_matched_abba=True)
+    assert [row["trajectory_id"] for row in rows] == ["rsi3:win-1"]
+    assert rows[0]["matched_abba"]["before_median"] == 0.012
+    assert manifest["trajectories"]["require_matched_abba"] is True
+    assert manifest["trajectories"]["progress"] == {
+        "previous": 0, "added": 1, "replayed": 0, "deferred": 1,
+        "deferred_no_matched_abba": 1, "verified": 1, "target": 1,
+    }
+    before = out.read_bytes()
+    manifest, replay = stage(tmp_path, [unmeasured, measured], trajectory_target=1,
+                             trajectory_require_matched_abba=True)
+    assert replay == rows and out.read_bytes() == before
+    assert manifest["trajectories"]["emitted"] == 0
+    assert manifest["trajectories"]["progress"]["deferred_no_matched_abba"] == 1
+
+    # the unfiltered harvest closes the deferred parity-failed turn next
+    _, both = stage(tmp_path, [unmeasured, measured], trajectory_target=2)
+    assert [row["trajectory_id"] for row in both] == ["rsi3:win-1", "rsi3:par-1"]
+    assert both[1]["matched_abba"] is None
+
+
+def test_resume_from_seeds_an_absent_output_and_binds_the_seed(tmp_path):
+    """An incremental harvest reproduces from recorded state, not live checkout state."""
+    _, prior_rows = stage(tmp_path, [harvested(trace_id="old-1")])
+    prior = tmp_path / "prior.jsonl"
+    rd.write(prior, prior_rows)
+    traces = tmp_path / "new-traces.jsonl"
+    traces.write_text(json.dumps(harvested(trace_id="new-1")) + "\n")
+
+    out = tmp_path / "fresh" / "trajectories.jsonl"
+    manifest = stager.stage_wins([traces], tmp_path / "staged-fresh", trajectory_out=out,
+                                 trajectory_target=2, trajectory_resume_from=prior)
+    assert [row["trajectory_id"] for row in rd.load(out)] == ["rsi3:old-1", "rsi3:new-1"]
+    assert manifest["trajectories"]["progress"]["previous"] == 1
+    assert manifest["trajectories"]["progress"]["added"] == 1
+    assert manifest["trajectories"]["resume_from"] == {
+        "path": str(prior), "sha256": hashlib.sha256(prior.read_text().encode("utf-8")).hexdigest()}
+
+    # an existing output is never overwritten by a seed: it resumes from its own rows
+    manifest, replay = stage(tmp_path, [harvested(trace_id="old-1"),
+                                        harvested(trace_id="new-1")], trajectory_target=2,
+                             trajectory_resume_from=prior)
+    assert [row["trajectory_id"] for row in replay] == ["rsi3:old-1", "rsi3:new-1"]
+
+    # a broken seed stops the run before the output file exists
+    bad = tmp_path / "bad-seed.jsonl"
+    bad.write_text("{not json\n")
+    nowhere = tmp_path / "never" / "trajectories.jsonl"
+    with pytest.raises(rd.TrajectoryError, match="not strict JSON"):
+        stager.stage_wins([traces], tmp_path / "staged-bad", trajectory_out=nowhere,
+                          trajectory_target=2, trajectory_resume_from=bad)
+    assert not nowhere.exists()
+
+
+def test_require_matched_abba_needs_a_target(tmp_path, capsys):
+    traces = tmp_path / "traces.jsonl"
+    journal_file(traces, [harvested()])
+    arguments = ["--traces", str(traces), "--out", str(tmp_path / "staged"),
+                 "--trajectory-out", str(tmp_path / "trajectories.jsonl"),
+                 "--trajectory-require-matched-abba"]
+    with pytest.raises(SystemExit) as exc:
+        stager.main(arguments)
+    assert exc.value.code == 2
+    assert "--trajectory-require-matched-abba requires --trajectory-target" in capsys.readouterr().err
 
 
 def test_incremental_harvest_refuses_bad_baseline_or_changed_evidence(tmp_path):

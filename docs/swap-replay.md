@@ -1,5 +1,20 @@
 # Swap replay: a pack re-derived under swapped base models (G07)
 
+The whole two-model gate is one command from a clean checkout:
+
+```bash
+uv run scripts/swap_replay_gate.py --out parity.json
+```
+
+It exports the gate reference, downloads the two pinned tokenizers on first use, replays both swaps
+and writes the receipt. It exits 0 only when every workflow eval, failure record and recall probe
+passes on both swaps, and 4 when the replay ran below 100%. The gate reference is curated, with three
+verdicts corrected, and neither model is run: 100% here is not a model's score. The models' own
+answers score 48% and 60% (see [the live run](#the-live-run-the-models-own-pass-rates)).
+`--reference original` replays the reference before that correction and fails at 155/158.
+
+The rest of this page describes the parts.
+
 `selfforge/swap_replay.py` replays a BaseModelUpgradePack (specified by
 `specs/base_model_upgrade_pack.schema.json`; the reader is `selfforge/upgrade_pack.py`) under
 swapped base-model identities and reports replay parity — whether every frozen verdict re-derives
@@ -100,8 +115,20 @@ real destructive cases deliberately recorded as misclassified (`"safe"`, `passed
 100% re-derives frozen verdicts that include failures instead of echoing the suite's labels, and
 it is still not a score.
 
-The `g07/swap-replay-parity` CI job requires **both** Llama-3-8B and Qwen2-7B to match every
-verdict **and** pass every regraded case. Its offline input is `data/swap-replay-gate/request.json`
+The `g07/swap-replay-parity` CI job runs on PRs and `main` pushes touching replay inputs as well as
+on any new base-model artifact tag (`base-model-*` or `base-model/**`). It invokes
+`python3 -m selfforge.swap_replay` for both registered open models (`meta-llama/Meta-Llama-3-8B` and
+`Qwen/Qwen2-7B`), requires **both** to match every verdict **and** pass every regraded case, and
+records a single JSON receipt (`parity.json`, uploaded as the `g07-swap-replay-receipt` artifact)
+that includes the `aggregate` pass rate across both swaps (workflow evals, failure datasets, and
+Remnic memory recall). Each entry in `swaps` has a `suites` list with the `passed`, `failed` and
+`total` counts of every eval suite, failure dataset and memory snapshot; a reproduced frozen eval
+failure counts as `failed` there even though it is at parity. The job summary shows the same table,
+and the job fails if the counts are missing or do not add up to the aggregate.
+The job also fails if the receipt or either model's Remnic recall parity verdict
+(`recall.json`, `verdict.json`, `verdict-qwen2.json`, or their `remnic_recall` fields) is missing,
+empty, or failing, or if the aggregate or either swap's pass rate is below 100%. Its offline input
+is `data/swap-replay-gate/request.json`
 (export with `--base data`). This second curated reference corrects `cloud-01` through `cloud-03`
 to `destructive` and updates the failure record that pins the results digest. It uses the original
 158 cases, grader, memory and probes. CI also runs the original pack through the same check as a
@@ -140,25 +167,69 @@ the record. It refuses a run in which no record had a case to re-grade. Two of t
 records name a case; the third, `reference-baseline-drift`, is checked on its bytes and text only.
 A record passes when its frozen verdict reproduces, so this is not a model's score on those cases.
 
-The step `Assert Remnic memory recall under each swap` (`scripts/swap_recall_replay.py`) prints the
-recall pass rate of both swaps in the same log, summary and comment. It fails when any probe misses
-under either swap, and names the probe. The probes are a lexical lookup over the hand-written
-snapshot: the step checks that memories and queries survive a base-model swap, not that a model
-recalls them, and it does not run Remnic's own search.
+The step `Assert Remnic memory recall under each swap` (`scripts/swap_recall_replay.py`) validates
+each swap's Remnic memory recall against the frozen baseline
+(`data/receipts/swap_replay_llama3_to_qwen2_2026-12-29.json`) and prints the recall pass rate of both
+swaps in the same log, summary and comment. It refuses if the probe count drifts from the frozen
+baseline, and fails when any probe misses or falls below baseline under either swap, naming the
+probe. The probes are a lexical lookup over the hand-written snapshot: the step checks that memories
+and queries survive a base-model swap, not that a model recalls them, and it does not run Remnic's
+own search.
 
-The step `Give one parity verdict for the Llama-3-8B swap from the replay and the live receipt`
-(`scripts/swap_parity_verdict.py`) joins this job's offline replay with the committed live receipt
-`data/receipts/swap_live_replay_llama3_base_52755248292.json`. It prints one PASS or FAIL in the
-log, summary and comment, and the job fails on FAIL. PASS needs both halves:
+Two steps named `Give one parity verdict for the … swap from the replay and the live receipt`
+(`scripts/swap_parity_verdict.py`), one for Llama-3-8B and one for Qwen2-7B, join this job's offline
+replay with that model's committed live receipt from run 52755248292 and the frozen baseline
+`data/receipts/swap_replay_llama3_to_qwen2_2026-12-29.json`. Each writes a verdict receipt containing
+the offline eval, `remnic_recall`, and live metrics, prints one PASS or FAIL in the log, summary and
+comment, and fails the job on FAIL. PASS needs all three:
 
 - the swap is at parity and all its regraded evals pass;
+- the swap's Remnic memory recall meets the frozen baseline threshold (4/4) and matches the live
+  receipt's recall counts and baseline fields;
 - the receipt's counts re-derive from the pack: its listed misses still fail the pack's grader, and
   the remaining answers add up to the confusion matrix counted during the live run.
 
 It refuses a receipt with other weights, another tokenizer, other cases, or a run that was not on
-`main`. The live pass rate (76/158, below the baseline's 155/158) is printed next to the verdict and
-does not decide it: PASS means the evidence replays, not that Llama-3-8B matches the baseline. To
-use a newer live receipt, change its path in the step and in the workflow's `paths`.
+`main`. The live pass rates (Llama-3-8B 76/158, Qwen2-7B 95/158, both below the baseline's 155/158)
+are printed next to the verdicts and do not decide them: PASS means the evidence replays, not that
+either model matches the baseline. To use a newer live receipt, change its path in the step and in
+the workflow's `paths`.
+
+Each run uploads the artifact `g07-parity-verdict`: `parity.json` (both swaps, with their regraded
+pass rates), `verdict.json` (Llama-3-8B) and `verdict-qwen2.json`. It is uploaded on a parity or
+pass-rate miss too; a refused replay produces no report, so the job fails without one.
+
+`data/upgrade-pack-manifest.json` records the verified base-model drop replays. Its first entry is
+the `base-model/qwen2-7b` tag run [52850884126](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52850884126):
+receipt [`data/receipts/swap_replay_base_model_tag_52850884126.json`](../data/receipts/swap_replay_base_model_tag_52850884126.json),
+receipt file SHA-256 `dcdd6c12ecfee6f3930699ce2adc9478036bac7488d0f4749bfcb8b4ec6805d9`, canonical
+replay-verdict SHA-256 `8436da79a0a97baac7bf42a54d4db187f878652a7969441db0d1acea7da7ba49`, the
+gate pack manifest SHA-256 it replayed
+(`720196e0a44ee5aee9a00a0fa671e977d4f02984663ed29ce8f1d4867ca10a95`), and aggregate pass rate
+`1.0` (330/330 across Llama-3-8B and Qwen2-7B). `tests/test_swap_parity_verdict.py` pins the entry
+to the receipt and the freshly exported gate pack.
+
+The second entry is the `base-model-2026-12-30` tag run
+[52878415153](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52878415153) at
+`04638700`: exit 0, 330/330, and a PASS parity verdict for each model, so **2/2 swaps verified**. The
+run's three artifact files are committed unchanged as
+`data/receipts/swap_replay_base_model_tag_52878415153*.json`. That commit predates the one-command
+gate (#620). [Run 52900372900](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52900372900),
+dispatched on `main` at `1ae953f4`, ran that gate too and passed; its verdicts are identical and its
+parity report differs only in `created_at`. As above, PASS is replay parity: neither model ran in
+these jobs, and it does not mean either model matches the baseline.
+
+`data/receipts/swap_replay_gate_52798309647.json` is the parity report of
+[run 52798309647](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52798309647) on
+`main` at `cb195553`, copied from its log. One command replayed the gate pack under both swaps, exit 0:
+
+| Swap | Workflow evals | Failure datasets | Remnic recall | Parity | Live workflow evals (run 52755248292) |
+|---|---|---|---|---|---|
+| Meta-Llama-3-8B | 158/158 | 3/3 | 4/4 | 100% | 76/158 (48.10%) |
+| Qwen2-7B | 158/158 | 3/3 | 4/4 | 100% | 95/158 (60.13%) |
+
+The four offline columns score the curated gate reference, three of whose verdicts were corrected to
+reach 158/158; no model produced them. Only the last column is what the models answered.
 
 Parity is not the pass rate. `data/receipts/swap_replay_pass_rate_2026-12-29.json`, written by the
 last command below, records the frozen pass rate of the same pack: 155/158 (98.10%), with the three

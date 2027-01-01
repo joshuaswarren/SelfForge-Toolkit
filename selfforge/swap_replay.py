@@ -155,7 +155,7 @@ def replay_evals(report: up.Report, tree: dict[str, bytes], extra: dict[str, byt
                           if suite_entry["id"] == suite)
         cases = {row["id"]: row for row in up._lines(tree[f"evals/{suite}/{cases_path}"], f"evals/{suite}/{cases_path}")}
         body = up._loads(tree[f"baselines/{baseline}/results.json"], f"baselines/{baseline}/results.json")
-        cases_checked = cases_matched = 0
+        cases_checked = cases_matched = cases_passed = 0
         mismatches = []
         for row in body["cases"]:
             case = row["id"]
@@ -171,7 +171,7 @@ def replay_evals(report: up.Report, tree: dict[str, bytes], extra: dict[str, byt
             if not isinstance(verdict, bool):
                 raise SwapError(f"{grader_path}: grade() returned {type(verdict).__name__}, not bool")
             cases_checked += 1
-            passed_total += verdict  # A reproduced failure is a match, not a pass.
+            cases_passed += verdict  # A reproduced failure is a match, not a pass.
             held[suite, case] = held.get((suite, case), True) and verdict == row["passed"]
             if verdict == row["passed"]:
                 cases_matched += 1
@@ -179,7 +179,9 @@ def replay_evals(report: up.Report, tree: dict[str, bytes], extra: dict[str, byt
                 mismatches.append({"case": case, "frozen": row["passed"], "regraded": verdict})
         cases_total += cases_checked
         matched_total += cases_matched
+        passed_total += cases_passed
         baselines_out[baseline] = {"suite": suite, "cases": cases_checked, "matched": cases_matched,
+                                   "passed": cases_passed,
                                    **({"mismatches": mismatches[:20]} if mismatches else {})}
     return {"baselines": len(baselines_out), "cases": cases_total, "matched": matched_total,
             "passed": passed_total, "pass_rate": passed_total / cases_total if cases_total else None,
@@ -334,6 +336,20 @@ def replay_tokens(report: up.Report, tree: dict[str, bytes], extra: dict[str, by
     return {**tokens.report(), "evals": evals, "failures": failures, "memory": memory}
 
 
+def suite_counts(evals: dict[str, Any], failures: dict[str, Any], memory: dict[str, Any]) -> list[dict[str, Any]]:
+    """Pass and fail counts of one swap per eval suite, failure dataset and memory snapshot.
+    Baselines of the same eval suite are summed. A reproduced frozen failure counts as failed."""
+    counts: dict[tuple[str, str], list[int]] = {}
+    for kind, part, total_key in (("workflow_eval", evals, "cases"), ("failure_dataset", failures, "records"),
+                                  ("memory_recall", memory, "probes")):
+        for name, detail in part["detail"].items():
+            count = counts.setdefault((kind, detail.get("suite", name)), [0, 0])
+            count[0] += detail["passed"]
+            count[1] += detail[total_key]
+    return [{"kind": kind, "suite": suite, "passed": passed, "failed": total - passed, "total": total}
+            for (kind, suite), (passed, total) in counts.items()]
+
+
 def replay_pack(pack: Path | str, swaps: list[str], probes_path: Path | str | None = None,
                 created_at: str | None = None, run_graders: bool = False,
                 tokenizers: dict[str, str] | None = None) -> dict[str, Any]:
@@ -375,11 +391,36 @@ def replay_pack(pack: Path | str, swaps: list[str], probes_path: Path | str | No
                      if part is not None and part["parity"] is not None)
         return {"model": model, "evals_parity": swap_evals["parity"], "failures_parity": swap_failures["parity"],
                 "memory_parity": swap_memory["parity"], "failures": swap_failures, "memory": swap_memory,
-                "tokenization": tokenization,
+                "tokenization": tokenization, "suites": suite_counts(swap_evals, swap_failures, swap_memory),
                 "parity": parity, "pass": parity == 1.0}
 
     outcomes = [swap(model) for model in swaps]
     parity = min(entry["parity"] for entry in outcomes)
+
+    def _swap_evals(entry: dict[str, Any]) -> dict[str, Any]:
+        tok = entry["tokenization"]
+        return tok["evals"] if tok is not None and tok["evals"] is not None else evals
+
+    evals_passed = sum(_swap_evals(entry)["passed"] for entry in outcomes)
+    evals_cases = sum(_swap_evals(entry)["cases"] for entry in outcomes)
+    failures_passed = sum(entry["failures"]["passed"] for entry in outcomes)
+    failures_records = sum(entry["failures"]["records"] for entry in outcomes)
+    memory_passed = sum(entry["memory"]["passed"] for entry in outcomes)
+    memory_probes = sum(entry["memory"]["probes"] for entry in outcomes)
+    total_passed = evals_passed + failures_passed + memory_passed
+    total_checks = evals_cases + failures_records + memory_probes
+    aggregate = {
+        "swaps": len(outcomes),
+        "passed": total_passed,
+        "total": total_checks,
+        "pass_rate": total_passed / total_checks if total_checks else None,
+        "evals": {"passed": evals_passed, "cases": evals_cases,
+                  "pass_rate": evals_passed / evals_cases if evals_cases else None},
+        "failures": {"passed": failures_passed, "records": failures_records,
+                     "pass_rate": failures_passed / failures_records if failures_records else None},
+        "memory": {"passed": memory_passed, "probes": memory_probes,
+                   "pass_rate": memory_passed / memory_probes if memory_probes else None},
+    }
     stamp = created_at
     if stamp is not None:
         up._timestamp(stamp, "created_at")
@@ -390,7 +431,7 @@ def replay_pack(pack: Path | str, swaps: list[str], probes_path: Path | str | No
                  "source_model": report.manifest["source_model"],
                  "target_model": report.manifest.get("target_model")},
         "evals": evals, "failures": failures, "memory": memory,
-        "swaps": outcomes, "parity": parity, "pass": parity == 1.0,
+        "swaps": outcomes, "aggregate": aggregate, "parity": parity, "pass": parity == 1.0,
     }
     return receipt
 

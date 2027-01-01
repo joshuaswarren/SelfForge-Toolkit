@@ -4,23 +4,16 @@ name: airgap-stack-smoke
 # and write one pass/fail receipt (tools/airgap_stack_smoke.py). SelfForge's own
 # egress receipt is counted in it: the job fails if that receipt is missing, or
 # if the aggregate shows an outbound cloud call.
-# Darkhorse is private and this repository is public, so this workflow runs the
-# other four and its receipt says INCOMPLETE. The run of all five is the
-# airgap-stack-smoke workflow in Darkhorse's own CI.
-# Apart from ci.yml, because a change in another project must not fail an
-# unrelated pull request here.
+# Darkhorse is private and this repository is public, so the smoke runs the
+# other four and requires a fresh, zero-call Darkhorse receipt from private CI.
+# It still reports INCOMPLETE on success: only Darkhorse's CI runs all five together.
+# Each project's own egress audit runs here too, and g16/airgap-verdict turns the
+# five receipts into one PASS or FAIL (tools/airgap_verdict.py). Darkhorse's is
+# the one recorded in data/receipts/darkhorse_airgap.json from its own CI. The
+# verdict also needs each project's smoke to have run, at its receipt's commit.
+# Every PR needs fresh receipts and a verdict, regardless of which files changed.
 on:
   pull_request:
-    paths:
-      - tools/airgap_stack_smoke.py
-      - tools/airgap_stack_parts.py
-      - tools/ci_airgap_smoke.py
-      - scripts/sf_rewrite_backends.py
-      - scripts/sf_self_rewrite.py
-      - scripts/fineenvs.py
-      - scripts/gen5_rl_dryrun.py
-      - tests/test_gen5_train.sh
-      - .github/workflows/airgap-stack-smoke.yml
   schedule:
     - cron: "37 9 * * *"
   workflow_dispatch:
@@ -91,23 +84,59 @@ jobs:
           PATH="$RUNNER_TEMP/zig:$PATH" PYTHONPATH=composer/src \
             python -c 'from hccomposer.cli import _engine_door; print(_engine_door())'
       - name: allow unprivileged network namespaces
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+        id: ready
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          mkdir "$RUNNER_TEMP/egress-receipts"
       # The same commands as airgap_audit_selfforge in ci.yml.
       - name: SelfForge egress receipt
         id: selfforge_egress
         run: |
-          python tools/ci_airgap_smoke.py --receipt "$RUNNER_TEMP/selfforge-egress.json" bash -euc '
+          python tools/ci_airgap_smoke.py --receipt "$RUNNER_TEMP/egress-receipts/selfforge.json" bash -euc '
             bash tests/test_gen5_train.sh
             python scripts/fineenvs.py --offline --root tests/fixtures/fineenvs --out "$RUNNER_TEMP/fineenvs"
             python -m pytest -q \
               tests/test_sf_self_rewrite.py::test_hf_reads_and_samples_real_tiny_qwen_without_downloading
           '
+      # The other projects' own audits, as their CI runs them. One that fails does not stop the others.
+      - name: NeuralSplice egress receipt
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        working-directory: projects/neuralsplice
+        run: python tools/airgap_smoke.py --require-native-door --json "$RUNNER_TEMP/egress-receipts/neuralsplice.json"
+      - name: Remnic egress receipt
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        working-directory: projects/remnic
+        run: node scripts/airgap-smoke.mjs --receipt "$RUNNER_TEMP/egress-receipts/remnic.json"
+      - name: Coreglass egress receipt
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        working-directory: projects/coreglass
+        run: |
+          unshare --user --map-root-user --net python -m tools.ci.airgap_audit \
+            --require-isolated-network --out "$RUNNER_TEMP/egress-receipts/coreglass.json"
+      # These two audits do not name their commit, and the verdict compares it with the smoke's.
+      - name: add the audited commit to the NeuralSplice and Coreglass receipts
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: |
+          for name in neuralsplice coreglass; do
+            receipt="$RUNNER_TEMP/egress-receipts/$name.json"
+            test -f "$receipt" || continue  # the verdict reports it as missing
+            commit=$(git -C "projects/$name" rev-parse HEAD)
+            jq --arg commit "$commit" '.commit //= $commit' "$receipt" > "$RUNNER_TEMP/stamped.json"
+            mv "$RUNNER_TEMP/stamped.json" "$receipt"
+          done
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        with:
+          name: egress-receipts
+          path: ${{ runner.temp }}/egress-receipts/
+          if-no-files-found: error
       # Also after a failed audit, so that the aggregate records the failure.
       - name: airgap_stack_smoke
         if: ${{ !cancelled() && steps.selfforge_egress.outcome != 'skipped' }}
         run: |
           python tools/airgap_stack_smoke.py --receipt airgap-stack-receipt.json --without-darkhorse \
-            --selfforge-receipt "$RUNNER_TEMP/selfforge-egress.json" \
+            --darkhorse-receipt data/receipts/darkhorse_airgap.json \
+            --selfforge-receipt "$RUNNER_TEMP/egress-receipts/selfforge.json" \
             --repo remnic=projects/remnic \
             --repo coreglass=projects/coreglass \
             --repo neuralsplice=projects/neuralsplice
@@ -117,6 +146,7 @@ jobs:
             local want="$1 $2 $3" status=0
             shift 3
             python tools/airgap_stack_smoke.py --receipt "$RUNNER_TEMP/bad.json" --without-darkhorse "$@" \
+              --darkhorse-receipt data/receipts/darkhorse_airgap.json \
               --repo remnic=projects/remnic \
               --repo coreglass=projects/coreglass \
               --repo neuralsplice=projects/neuralsplice || status=$?
@@ -125,7 +155,7 @@ jobs:
             echo "want: $want; got: $got"
             test "$got" = "$want"
           }
-          must_fail 3 1 0 --selfforge-receipt "$RUNNER_TEMP/selfforge-egress.json" --plant-outbound
+          must_fail 3 1 0 --selfforge-receipt "$RUNNER_TEMP/egress-receipts/selfforge.json" --plant-outbound
           must_fail 2 null null --selfforge-receipt "$RUNNER_TEMP/no-such-receipt.json"
           # A real blocked attempt, whose error the audited command hides.
           python tools/ci_airgap_smoke.py --receipt "$RUNNER_TEMP/leaky.json" \
@@ -136,4 +166,50 @@ jobs:
         with:
           name: airgap-stack-receipt
           path: airgap-stack-receipt.json
+          if-no-files-found: error
+
+  # One PASS or FAIL for all five, from their own receipts. Also after a failed
+  # smoke: the verdict then says which receipt is missing or bad.
+  airgap-verdict:
+    name: g16/airgap-verdict
+    needs: five-component-smoke
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # Keep live receipts outside the checkout. If the download fails, the
+      # verdict still runs and reports each missing receipt by name.
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: egress-receipts
+          path: ${{ runner.temp }}/egress-receipts
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: airgap-stack-receipt
+          path: ${{ runner.temp }}/stack-receipt
+      - name: combined verdict for all five components
+        run: |
+          set -o pipefail
+          python tools/airgap_verdict.py "$RUNNER_TEMP/egress-receipts" --out airgap-verdict.json \
+            --smoke "$RUNNER_TEMP/stack-receipt/airgap-stack-receipt.json" \
+            --recorded darkhorse=data/receipts/darkhorse_airgap.json | tee -a "$GITHUB_STEP_SUMMARY"
+      # Give the smoke and the verdict failing receipts, one fault at a time.
+      - name: negative controls for the smoke and verdict
+        if: ${{ !cancelled() }}
+        run: |
+          pip install pytest pyyaml
+          python -m pytest -v tests/test_airgap_verdict.py tests/test_airgap_stack_smoke.py
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: airgap-verdict
+          path: airgap-verdict.json
           if-no-files-found: error

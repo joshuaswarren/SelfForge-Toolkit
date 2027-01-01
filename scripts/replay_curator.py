@@ -130,6 +130,15 @@ def kind_of(row: Mapping[str, Any], messages: Sequence[Any]) -> str:
     return KERNEL if any(row.get(key) for key in KERNEL_FIELDS) or KERNEL_TEXT.search(text) else GENERAL
 
 
+def answer_problem(answer: str) -> str | None:
+    if answer.rfind("<think>") > answer.rfind("</think>"):
+        return "the think block is not closed"
+    data = strip_thinking_heartbeats(answer).encode()
+    if len(data) >= LOOP_CHARS and len(zlib.compress(data, 9)) < LOOP_RATIO * len(data):
+        return "the answer repeats itself"
+    return None
+
+
 def trace_problem(row: Mapping[str, Any], base_model: str) -> str | None:
     """Why this trace is not good enough to train on, or None."""
     meta = row["meta"] if isinstance(row.get("meta"), dict) else {}
@@ -152,12 +161,8 @@ def trace_problem(row: Mapping[str, Any], base_model: str) -> str | None:
         return f"stopped by {finish}" if finish else "finish reason not recorded"
     if meta.get("used_reasoning_fallback"):
         return "the answer was taken from the reasoning"
-    answer = messages[-1]["content"]
-    if answer.rfind("<think>") > answer.rfind("</think>"):
-        return "the think block is not closed"
-    data = strip_thinking_heartbeats(answer).encode()
-    if len(data) >= LOOP_CHARS and len(zlib.compress(data, 9)) < LOOP_RATIO * len(data):
-        return "the answer repeats itself"
+    if problem := answer_problem(messages[-1]["content"]):
+        return problem
     kernel = kind_of(row, messages) == KERNEL
     if row.get("verdict", None if kernel else "pass") != "pass":
         return "did not pass a verifier"

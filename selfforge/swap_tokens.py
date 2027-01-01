@@ -21,6 +21,8 @@ Gemma-4-12B-it has no template token and no clean-up. Its control tokens sit ins
 id 2), so a control id is one the tokenizer lists as an added token, not one above the text ids. It writes a
 space as U+2581 and decodes every U+2581 to a space: text that holds that character is a mismatch.
 
+Inkling-2-Small has no template, no clean-up and no normalizer, and marks all 60 of its added tokens special.
+
 Every string must come back unchanged. One that does not is recorded as a mismatch and handed on as
 the model would return it, so the graders judge the changed text.
 
@@ -53,6 +55,9 @@ MODELS = {
     # Its added tokens are vocabulary entries too, so both sizes are the same.
     "google/gemma-4-12B-it": Layout({"gemma-4-12b-it"}, 262144, 262144,
                                     {"<eos>": 1, "<bos>": 2, "<|turn>": 105, "<turn|>": 106}),
+    "thinkingmachines/Inkling-2-Small": Layout({"inkling-2-small"}, 199998, 200058,
+                                               {"<|endoftext|>": 199999, "<|message_user|>": 200000,
+                                                "<|message_model|>": 200001, "<|begin_of_text|>": 200028}),
 }
 
 

@@ -4,7 +4,8 @@
     "meta-llama/Meta-Llama-3-8B",
     "Qwen/Qwen2-7B",
     "Qwen/Qwen4-35B-A3B",
-    "google/gemma-4-12B-it"
+    "google/gemma-4-12B-it",
+    "thinkingmachines/Inkling-2-Small"
   ],
   "texts": 1697,
   "suites": [

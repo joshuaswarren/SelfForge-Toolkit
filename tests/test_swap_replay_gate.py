@@ -22,13 +22,25 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "tests")]
 
 import swap_replay_gate as gate
-from test_swap_replay import GEMMA4, LLAMA, QWEN, QWEN4, gemma4_file, llama3_file, qwen2_file, qwen4_file
+from test_swap_replay import (
+    GEMMA4,
+    INKLING2,
+    LLAMA,
+    QWEN,
+    QWEN4,
+    gemma4_file,
+    inkling2_file,
+    llama3_file,
+    qwen2_file,
+    qwen4_file,
+)
 
 pytest.importorskip("tokenizers")
 WHEN = "2026-12-30T00:00:00Z"
 PINNED = gate.load_models(gate.MANIFEST)
 # The models of the committed run. A later drop adds to the manifest, not to that receipt.
 FOUR = [LLAMA, QWEN, QWEN4, GEMMA4]
+FIVE = [*FOUR, INKLING2]
 RUN = ROOT / "data/receipts/swap_replay_four_model_2027-01-01.json"
 WORKFLOW = ROOT / ".github/workflows/swap-replay.yml"
 THREE = ROOT / "data/receipts/swap_replay_three_model_2027-01-01.json"
@@ -36,21 +48,22 @@ THREE = ROOT / "data/receipts/swap_replay_three_model_2027-01-01.json"
 
 def built(path: Path) -> dict[str, Path]:
     return {LLAMA: llama3_file(path / "llama3.json"), QWEN: qwen2_file(path / "qwen2.json"),
-            QWEN4: qwen4_file(path / "qwen4.json"), GEMMA4: gemma4_file(path / "gemma4.json")}
+            QWEN4: qwen4_file(path / "qwen4.json"), GEMMA4: gemma4_file(path / "gemma4.json"),
+            INKLING2: inkling2_file(path / "inkling2.json")}
 
 
-def four_swap_baseline() -> dict:
-    """The committed baseline, asking for the four swaps these tests build and not for a later drop."""
-    return {**json.loads((ROOT / "data/swap-replay-gate/baseline.json").read_text()), "swaps": FOUR}
+def frozen_baseline(swaps: list[str]) -> dict:
+    """The committed baseline, asking for `swaps` and not for a later drop."""
+    return {**json.loads((ROOT / "data/swap-replay-gate/baseline.json").read_text()), "swaps": swaps}
 
 
 @pytest.fixture
 def folder(tmp_path, monkeypatch):
-    """A --tokenizer-dir holding all four files, pinned to what they are. A download is an error."""
+    """A --tokenizer-dir holding all five files, pinned to what they are. A download is an error."""
     path = tmp_path / "tokenizers"
     path.mkdir()
     pin(tmp_path, monkeypatch, built(path))
-    (tmp_path / "baseline.json").write_text(json.dumps(four_swap_baseline()))
+    (tmp_path / "baseline.json").write_text(json.dumps(frozen_baseline(FIVE)))
     monkeypatch.setattr(gate, "BASELINE", tmp_path / "baseline.json")
 
     def no_network(*args, **kwargs):
@@ -70,20 +83,20 @@ def pin(tmp_path: Path, monkeypatch, files: dict[str, Path]) -> Path:
     return manifest
 
 
-def test_one_command_writes_a_receipt_at_100_percent_for_all_four_swaps(folder, tmp_path, capsys):
+def test_one_command_writes_a_receipt_at_100_percent_for_all_five_swaps(folder, tmp_path, capsys):
     out = tmp_path / "parity.json"
     code = gate.main(["--out", str(out), "--tokenizer-dir", str(folder), "--created-at", WHEN])
     captured = capsys.readouterr()
     assert code == 0, captured.err
     assert captured.out == ""
     receipt = json.loads(out.read_text())
-    assert [entry["model"] for entry in receipt["swaps"]] == [LLAMA, QWEN, QWEN4, GEMMA4]
+    assert [entry["model"] for entry in receipt["swaps"]] == FIVE
     for entry in receipt["swaps"]:
         evals = entry["tokenization"]["evals"]
         assert (evals["passed"], evals["cases"], entry["parity"]) == (158, 158, 1.0)
     assert receipt["aggregate"]["pass_rate"] == 1.0
     assert receipt["gate"]["pass"] is True
-    assert receipt["gate"]["verified_swaps"] == receipt["gate"]["required_swaps"] == 4
+    assert receipt["gate"]["verified_swaps"] == receipt["gate"]["required_swaps"] == 5
     # The receipt says on its own that no model produced these verdicts.
     assert receipt["gate"]["models_run"] is False
     assert "Not model answers" in receipt["gate"]["reference_descriptions"][0]
@@ -95,17 +108,18 @@ def test_the_original_reference_is_at_parity_and_still_fails(folder, capsys):
     assert code == 4, captured.err
     receipt = json.loads(captured.out)
     assert receipt["pass"] is True and receipt["gate"]["pass"] is False
-    assert [entry["tokenization"]["evals"]["passed"] for entry in receipt["swaps"]] == [155, 155, 155, 155]
+    assert [entry["tokenization"]["evals"]["passed"] for entry in receipt["swaps"]] == [155] * 5
     assert receipt["gate"]["verified_swaps"] == 0
 
 
 def test_one_swap_losing_text_fails_the_gate(folder, tmp_path, monkeypatch, capsys):
     pin(tmp_path, monkeypatch, {LLAMA: folder / "llama3.json", QWEN: folder / "qwen2.json",
-                                QWEN4: folder / "qwen4.json", GEMMA4: gemma4_file(folder / "gemma4.json", without="g")})
+                                QWEN4: folder / "qwen4.json", GEMMA4: folder / "gemma4.json",
+                                INKLING2: inkling2_file(folder / "inkling2.json", without="g")})
     assert gate.main(["--tokenizer-dir", str(folder)]) == 4
     receipt = json.loads(capsys.readouterr().out)
-    assert [entry["pass"] for entry in receipt["swaps"]] == [True, True, True, False]
-    assert receipt["gate"]["pass"] is False and receipt["gate"]["verified_swaps"] == 3
+    assert [entry["pass"] for entry in receipt["swaps"]] == [True, True, True, True, False]
+    assert receipt["gate"]["pass"] is False and receipt["gate"]["verified_swaps"] == 4
 
 
 def test_another_tokenizer_file_is_refused_and_leaves_no_earlier_receipt(folder, tmp_path, capsys):
@@ -125,7 +139,7 @@ def test_absent_tokenizers_are_downloaded_once_and_checked(tmp_path, monkeypatch
     models = gate.load_models(gate.MANIFEST)
     cache = tmp_path / "cache"
     paths = gate.fetch_tokenizers(cache, models)
-    assert sorted(path.name for path in cache.iterdir()) == ["gemma4.json", "llama3.json", "qwen2.json", "qwen4.json"]
+    assert sorted(path.name for path in cache.iterdir()) == sorted(name for name, _, _ in models.values())
     origin.rename(tmp_path / "offline")
     assert gate.fetch_tokenizers(cache, models) == paths
     (tmp_path / "offline").rename(origin)
@@ -147,22 +161,22 @@ def test_the_manifest_pins_one_revision_and_digest_per_model():
 
 
 def test_a_new_manifest_entry_is_replayed_with_no_other_change(folder, tmp_path, monkeypatch, capsys):
-    """A base-model drop: one more entry, here under a fifth name that a token layout covers."""
-    fifth = "example/Fifth-9B"
-    monkeypatch.setitem(gate.swap_tokens.MODELS, fifth,
-                        gate.swap_tokens.MODELS[QWEN]._replace(names={"fifth-9b"}))
+    """A base-model drop: one more entry, here under a sixth name that a token layout covers."""
+    sixth = "example/Sixth-9B"
+    monkeypatch.setitem(gate.swap_tokens.MODELS, sixth,
+                        gate.swap_tokens.MODELS[QWEN]._replace(names={"sixth-9b"}))
     files = {model: folder / name for model, (name, _, _) in gate.load_models(gate.MANIFEST).items()}
-    pin(tmp_path, monkeypatch, {**files, fifth: qwen2_file(folder / "fifth.json")})
+    pin(tmp_path, monkeypatch, {**files, sixth: qwen2_file(folder / "sixth.json")})
     assert gate.main(["--tokenizer-dir", str(folder)]) == 0
     receipt = json.loads(capsys.readouterr().out)
-    assert [entry["model"] for entry in receipt["swaps"]] == [*FOUR, fifth]
-    assert receipt["gate"]["verified_swaps"] == receipt["gate"]["required_swaps"] == 5
+    assert [entry["model"] for entry in receipt["swaps"]] == [*FIVE, sixth]
+    assert receipt["gate"]["verified_swaps"] == receipt["gate"]["required_swaps"] == 6
 
-    pin(tmp_path, monkeypatch, {**files, fifth: qwen2_file(folder / "fifth.json", without="g")})
+    pin(tmp_path, monkeypatch, {**files, sixth: qwen2_file(folder / "sixth.json", without="g")})
     assert gate.main(["--tokenizer-dir", str(folder)]) == 4
     captured = capsys.readouterr()
-    assert json.loads(captured.out)["gate"]["verified_swaps"] == 4
-    assert f"DEVIATION: {fifth} memory_recall suite remnic" in captured.err
+    assert json.loads(captured.out)["gate"]["verified_swaps"] == 5
+    assert f"DEVIATION: {sixth} memory_recall suite remnic" in captured.err
 
 
 def test_a_registered_model_is_not_taken_for_a_mirror_of_its_namesake(folder, tmp_path, monkeypatch, capsys):
@@ -173,7 +187,7 @@ def test_a_registered_model_is_not_taken_for_a_mirror_of_its_namesake(folder, tm
     assert "listed twice" in capsys.readouterr().err
     monkeypatch.setitem(gate.swap_tokens.MODELS, namesake, gate.swap_tokens.MODELS[QWEN])
     assert gate.main(["--tokenizer-dir", str(folder)]) == 0
-    assert [entry["model"] for entry in json.loads(capsys.readouterr().out)["swaps"]] == [*FOUR, namesake]
+    assert [entry["model"] for entry in json.loads(capsys.readouterr().out)["swaps"]] == [*FIVE, namesake]
 
 
 @pytest.mark.parametrize("change, cause", [
@@ -248,7 +262,7 @@ def test_a_suite_that_still_passes_100_percent_but_is_not_the_frozen_one_fails(f
     assert gate.main(["--tokenizer-dir", str(folder)]) == 4
     captured = capsys.readouterr()
     receipt = json.loads(captured.out)
-    assert receipt["aggregate"]["pass_rate"] == 1.0 and receipt["gate"]["verified_swaps"] == 4
+    assert receipt["aggregate"]["pass_rate"] == 1.0 and receipt["gate"]["verified_swaps"] == 5
     assert receipt["gate"]["pass"] is False
     found = receipt["gate"]["baseline_deviations"]
     for suite in suites:
@@ -264,7 +278,7 @@ def test_a_request_without_its_workflow_eval_names_the_missing_suites(folder, in
                                 "failure_datasets": []}))
     assert gate.main(["--tokenizer-dir", str(folder)]) == 4
     found = json.loads(capsys.readouterr().out)["gate"]["baseline_deviations"]
-    for model in FOUR:
+    for model in FIVE:
         for suite in ("workflow_eval suite preexec", "failure_dataset suite curated"):
             assert any(line.startswith(f"{model} {suite}: passed/failed/total is None") for line in found), found
 
@@ -272,7 +286,7 @@ def test_a_request_without_its_workflow_eval_names_the_missing_suites(folder, in
 @pytest.mark.parametrize("kind", ["workflow_eval", "failure_dataset", "memory_recall"])
 def test_a_suite_missing_from_either_side_is_a_deviation(kind):
     receipt = json.loads(RUN.read_text())["receipt"]
-    baseline = four_swap_baseline()
+    baseline = frozen_baseline(FOUR)
     inputs = {(suite["kind"], suite["suite"]): suite["inputs"] for suite in baseline["suites"]}
     assert gate.deviations(receipt, inputs, baseline) == []
 
@@ -301,7 +315,7 @@ def test_the_receipt_names_the_commit_and_counts_each_suite_per_swap(folder, cap
         {"model": model, "pass": True,
          "workflow_evals": {"passed": 158, "total": 158, "parity": 1.0},
          "failure_datasets": {"passed": 3, "total": 3, "parity": 1.0},
-         "memory_recall": {"passed": 4, "total": 4, "parity": 1.0}} for model in FOUR]
+         "memory_recall": {"passed": 4, "total": 4, "parity": 1.0}} for model in FIVE]
 
 
 def test_the_commit_is_the_checkouts_own_and_its_changes_are_listed(tmp_path):
@@ -323,7 +337,7 @@ def test_the_commit_is_the_checkouts_own_and_its_changes_are_listed(tmp_path):
         gate.tested_commit(tmp_path / "export")
 
 
-@pytest.mark.parametrize("gone", FOUR)
+@pytest.mark.parametrize("gone", FIVE)
 def test_a_swap_missing_from_the_manifest_fails_the_command(folder, tmp_path, capsys, gone):
     manifest = json.loads(gate.MANIFEST.read_text())
     manifest["models"] = [entry for entry in manifest["models"] if entry["id"] != gone]
@@ -331,10 +345,10 @@ def test_a_swap_missing_from_the_manifest_fails_the_command(folder, tmp_path, ca
     out = tmp_path / "parity.json"
     assert gate.main(["--out", str(out), "--tokenizer-dir", str(folder)]) == 4
     receipt = json.loads(out.read_text())
-    # The three swaps that ran are at 100%; only the absent one fails it.
+    # The four swaps that ran are at 100%; only the absent one fails it.
     assert receipt["pass"] is True and receipt["aggregate"]["pass_rate"] == 1.0
     verdict = receipt["gate"]
-    assert verdict["pass"] is False and (verdict["verified_swaps"], verdict["required_swaps"]) == (3, 4)
+    assert verdict["pass"] is False and (verdict["verified_swaps"], verdict["required_swaps"]) == (4, 5)
     assert {"model": gone, "pass": False, **dict.fromkeys(gate.SUITES)} in verdict["swaps"]
     assert f"DEVIATION: {gone}: no suite was replayed" in capsys.readouterr().err
 
@@ -375,8 +389,8 @@ def test_a_suite_missing_skipped_or_below_parity_on_one_swap_fails_the_command(
     assert gate.main(["--tokenizer-dir", str(folder)]) == 4
     captured = capsys.readouterr()
     verdict = json.loads(captured.out)["gate"]
-    assert verdict["pass"] is False and verdict["verified_swaps"] == 3
-    assert [swap["pass"] for swap in verdict["swaps"]] == [True, True, False, True]
+    assert verdict["pass"] is False and verdict["verified_swaps"] == 4
+    assert [swap["pass"] for swap in verdict["swaps"]] == [True, True, False, True, True]
     assert (verdict["swaps"][2][key] is None) is (damage is not below)
     assert (f"{label} NOT REPLAYED" in captured.err) is (damage is not below)
 
@@ -402,7 +416,7 @@ def test_a_suite_replayed_without_the_tokenizer_of_one_swap_fails(folder, monkey
     monkeypatch.setattr(gate.sr, name, untokenized)
     assert gate.main(["--tokenizer-dir", str(folder)]) == 4
     receipt = json.loads(capsys.readouterr().out)
-    assert receipt["gate"]["verified_swaps"] == 4
+    assert receipt["gate"]["verified_swaps"] == 5
     found = receipt["gate"]["baseline_deviations"]
     assert len(found) == 1 and re.fullmatch(rf"{GEMMA4}: \d+ texts went through its tokenizer, .* has 1697", found[0])
 
@@ -413,10 +427,10 @@ def test_a_drop_that_loses_a_frozen_swap_fails(folder, tmp_path, monkeypatch, ca
     files = {model: folder / name for model, (name, _, _) in gate.load_models(gate.MANIFEST).items()}
     del files[GEMMA4]
     if replaced:
-        fifth = "example/Fifth-9B"
-        monkeypatch.setitem(gate.swap_tokens.MODELS, fifth,
-                            gate.swap_tokens.MODELS[QWEN]._replace(names={"fifth-9b"}))
-        files[fifth] = qwen2_file(folder / "fifth.json")
+        sixth = "example/Sixth-9B"
+        monkeypatch.setitem(gate.swap_tokens.MODELS, sixth,
+                            gate.swap_tokens.MODELS[QWEN]._replace(names={"sixth-9b"}))
+        files[sixth] = qwen2_file(folder / "sixth.json")
     pin(tmp_path, monkeypatch, files)
     assert gate.main(["--tokenizer-dir", str(folder)]) == 4
     captured = capsys.readouterr()
@@ -445,9 +459,9 @@ def test_a_suite_skipped_for_one_swap_is_refused_and_not_filled_in(folder, tmp_p
     assert not out.exists()
 
 
-def test_the_committed_baseline_freezes_the_four_swaps_and_cannot_be_without_a_list():
+def test_the_committed_baseline_freezes_the_five_swaps_and_cannot_be_without_a_list():
     baseline = json.loads(gate.BASELINE.read_text())
-    assert set(FOUR) <= set(baseline["swaps"]) <= set(PINNED)
+    assert set(FIVE) <= set(baseline["swaps"]) <= set(PINNED)
     with pytest.raises(gate.up.PackError, match="and swaps"):
         gate.deviations(json.loads(RUN.read_text())["receipt"], {}, {**baseline, "swaps": []})
 
@@ -544,7 +558,7 @@ def test_the_committed_run_names_its_inputs_and_passes_every_suite_on_all_four_s
     assert hashlib.sha256(written.encode()).hexdigest() == run["receipt_sha256"]
     assert gate.full_pass(receipt, FOUR) and receipt["gate"]["pass"] and receipt["gate"]["reference"] == "gate"
 
-    assert [swap["model"] for swap in run["swaps"]] == [LLAMA, QWEN, QWEN4, GEMMA4]
+    assert [swap["model"] for swap in run["swaps"]] == FOUR
     for swap, entry in zip(run["swaps"], receipt["swaps"], strict=True):
         _, url, digest = PINNED[swap["model"]]
         assert f"/{swap['revision_repo']}/resolve/{swap['revision']}/" in url

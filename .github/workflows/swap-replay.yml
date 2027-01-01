@@ -223,10 +223,15 @@ jobs:
           if [[ $rc == 0 || $rc == 4 ]]; then
             jq -r '
               "### G07: every base model in the manifest against the frozen baseline: \(if .gate.pass then "PASS" else "FAIL" end)",
-              "- \(.gate.verified_swaps)/\(.gate.required_swaps) swaps verified: \([.swaps[].model] | join(", "))",
-              (.gate.baseline_deviations[] | "- Deviation: \(.)")
+              "- Commit: \(.gate.commit)",
+              "- \(.gate.verified_swaps)/\(.gate.required_swaps) swaps verified",
+              (.gate.baseline_deviations[] | "- Deviation: \(.)"),
+              "", "| Swap | Workflow evals | Failure datasets | Remnic recall |", "|---|---:|---:|---:|",
+              (.gate.swaps[] | "| \(.model) | \([.workflow_evals, .failure_datasets, .memory_recall |
+                if . then "\(.passed)/\(.total)" else "not replayed" end] | join(" | ")) |")
             ' "$RUNNER_TEMP/gate.json" >> "$GITHUB_STEP_SUMMARY"
             jq -r '.gate.baseline_deviations[] | "::error::Swap replay gate: \(.)"' "$RUNNER_TEMP/gate.json"
+            cat "$RUNNER_TEMP/gate.json"
           fi
           if [[ $rc != 0 ]]; then
             exit "$rc"

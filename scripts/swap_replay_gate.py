@@ -9,7 +9,9 @@
 
 Exports the frozen reference to a pack, fetches each manifest model's pinned tokenizer (kept in
 --tokenizer-dir, checked by SHA-256 on every run), replays the pack under all of them with
-selfforge/swap_replay.py and writes that receipt with a `gate` block added.
+selfforge/swap_replay.py and writes that receipt with a `gate` block added. The block names the commit
+under test and gives each swap's passed and total counts for workflow evals, failure datasets and Remnic
+memory recall.
 
 `python3 -m selfforge.swap_replay` exits 0 on parity, which a reproduced frozen failure satisfies. This
 command also needs every eval, failure record and recall probe to pass on every swap, every suite to
@@ -20,7 +22,7 @@ same suite before that correction and must fail at 155/158. The models' own answ
 .github/workflows/swap-live-replay.yml.
 
 Exit 0: 100% on every swap, as frozen. 1: refused, reason on stderr, no receipt. 2: wrong arguments. 4: the replay
-ran and something is below 100% or not what the baseline froze; the receipt is still written.
+ran and something is missing, below 100% or not what the baseline froze; the receipt is still written.
 """
 from __future__ import annotations
 
@@ -28,6 +30,7 @@ import argparse
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import urllib.request
@@ -57,7 +60,27 @@ MANIFEST_SCHEMA = "selfforge/base-model-manifest/v1"
 BASELINE = DATA / "swap-replay-gate" / "baseline.json"
 BASELINE_SCHEMA = "selfforge/swap-replay-baseline/v1"
 COUNTS = ("passed", "failed", "total")
-KINDS = {"workflow_eval", "failure_dataset", "memory_recall"}
+# What every swap has to replay: receipt key -> (suite kind, the replay's parity for it, label on stderr).
+SUITES = {
+    "workflow_evals": ("workflow_eval", "evals_parity", "workflow evals"),
+    "failure_datasets": ("failure_dataset", "failures_parity", "failure records"),
+    "memory_recall": ("memory_recall", "memory_parity", "recall probes"),
+}
+KINDS = {kind for kind, _, _ in SUITES.values()}
+
+
+def tested_commit(root: Path = ROOT) -> tuple[str, list[str]]:
+    """The commit checked out at `root`, and the tracked files that differ from it."""
+    def git(*arguments: str) -> str:
+        return subprocess.run(["git", "-C", str(root), *arguments], capture_output=True, text=True, check=True).stdout
+    try:
+        # An export unpacked inside another repository must not be given that repository's commit.
+        if Path(git("rev-parse", "--show-toplevel").rstrip("\n")).resolve() != root.resolve():
+            raise up.PackError(f"{root} is not the top of a git checkout, so the receipt cannot name the commit under test")
+        commit = git("rev-parse", "--verify", "HEAD^{commit}").strip()
+        return commit, [name for name in git("diff", "--name-only", "-z", "HEAD").split("\0") if name]
+    except subprocess.CalledProcessError as error:
+        raise up.PackError(f"the receipt cannot name the commit under test: {error.stderr.strip()}") from error
 
 
 def load_models(path: Path) -> dict[str, tuple[str, str, str]]:
@@ -155,13 +178,32 @@ def fetch_tokenizers(folder: Path, models: dict[str, tuple[str, str, str]]) -> d
     return paths
 
 
+def swap_counts(receipt: dict[str, Any], required: Iterable[str]) -> list[dict[str, Any]]:
+    """Passed, total and parity per swap in `required` and entry of SUITES; None where nothing was replayed."""
+    ran = {entry["model"]: entry for entry in receipt["swaps"]}
+    table = []
+    for model in required:
+        entry = ran.get(model, {"suites": [], "pass": False})
+        row: dict[str, Any] = {}
+        for key, (kind, parity, _) in SUITES.items():
+            suites = [suite for suite in entry["suites"] if suite["kind"] == kind]
+            total = sum(suite["total"] for suite in suites)
+            row[key] = {"passed": sum(suite["passed"] for suite in suites), "total": total,
+                        "parity": entry[parity]} if total else None
+        complete = all(counts and counts["passed"] == counts["total"] and counts["parity"] == 1.0
+                       for counts in row.values())
+        table.append({"model": model, **row, "pass": entry["pass"] and complete})
+    return table
+
+
 def verified_swaps(receipt: dict[str, Any]) -> list[str]:
     """The swaps at parity on which every eval, failure record and recall probe also passed."""
     cases = receipt["evals"]["cases"]
     return [entry["model"] for entry in receipt["swaps"]
             if entry["pass"] and entry["tokenization"]["evals"] and entry["tokenization"]["evals"]["passed"] == cases
             == entry["tokenization"]["evals"]["cases"] > 0
-            and all(suite["failed"] == 0 for suite in entry["suites"])]
+            and {suite["kind"] for suite in entry["suites"] if suite["total"] > 0} >= KINDS
+            and all(suite["failed"] == 0 and suite["passed"] == suite["total"] > 0 for suite in entry["suites"])]
 
 
 def full_pass(receipt: dict[str, Any], models: Iterable[str]) -> bool:
@@ -174,7 +216,10 @@ def run_gate(reference: str, tokenizer_dir: Path, created_at: str | None = None)
     """The swap-replay receipt for `reference` under every swap in MANIFEST, with a `gate` block."""
     request_path, base = REFERENCES[reference]
     request = json.loads(request_path.read_text(encoding="utf-8"))
+    commit, changed = tested_commit()
     models = load_models(MANIFEST)
+    baseline = up._loads(BASELINE.read_bytes(), str(BASELINE))
+    required = list(dict.fromkeys([*models, *baseline["swaps"]]))
     probes = PROBES.read_bytes()
     tokenizers = fetch_tokenizers(tokenizer_dir, models)
     with tempfile.TemporaryDirectory(prefix="swap-replay-gate-") as scratch:
@@ -184,17 +229,21 @@ def run_gate(reference: str, tokenizer_dir: Path, created_at: str | None = None)
         inputs = suite_inputs(up.verify_pack(pack).manifest, probes)
     receipt["pack"]["path"] = pack.name  # the scratch directory is gone
     # The original reference is the pass-rate control: it has to fail on its 155/158 alone.
-    found = deviations(receipt, inputs, up._loads(BASELINE.read_bytes(), str(BASELINE))) if reference == "gate" else None
+    found = deviations(receipt, inputs, baseline) if reference == "gate" else None
+    swaps = swap_counts(receipt, required)
     receipt["gate"] = {
+        "commit": commit,
+        "uncommitted_changes": changed,
         "reference": reference,
         "request": request_path.relative_to(ROOT).as_posix(),
         "reference_descriptions": [entry["description"] for entry in request["baselines"]],
         "models_run": False,
         "required_pass_rate": 1.0,
-        "required_swaps": len(models),
+        "required_swaps": len(required),
         "verified_swaps": len(verified_swaps(receipt)),
+        "swaps": swaps,
         "baseline_deviations": found,
-        "pass": full_pass(receipt, models) and not found,
+        "pass": full_pass(receipt, required) and all(swap["pass"] for swap in swaps) and not found,
     }
     return receipt
 
@@ -222,18 +271,18 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as error:  # noqa: BLE001 - an unforeseen error must not read as a pass
         print(f"REFUSED: {type(error).__name__}: {error}", file=sys.stderr)
         return sr.EXIT_REFUSED
-    for entry in receipt["swaps"]:
-        evals = entry["tokenization"]["evals"] or receipt["evals"]  # None when the request has no eval suite
-        print(f"{entry['model']}: workflow evals {evals['passed']}/{evals['cases']}, "
-              f"failure records {entry['failures']['passed']}/{entry['failures']['records']}, "
-              f"recall probes {entry['memory']['passed']}/{entry['memory']['probes']}, "
-              f"parity {entry['parity']:.4f}", file=sys.stderr)
+    for swap in receipt["gate"]["swaps"]:
+        print(f"{swap['model']}: " + ", ".join(
+            f"{label} {swap[key]['passed']}/{swap[key]['total']} (parity {swap[key]['parity']:.4f})"
+            if swap[key] else f"{label} NOT REPLAYED" for key, (_, _, label) in SUITES.items()), file=sys.stderr)
     for line in receipt["gate"]["baseline_deviations"] or []:
         print(f"DEVIATION: {line}", file=sys.stderr)
     passed = receipt["gate"]["pass"]
     verified = receipt["gate"]["verified_swaps"]
+    changed = receipt["gate"]["uncommitted_changes"]
     print(f"{'PASS' if passed else 'FAIL'}: {arguments.reference} reference, {verified}/{receipt['gate']['required_swaps']} swaps verified, "
-          "100% required on each; curated verdicts, no model was run", file=sys.stderr)
+          f"100% required on each; curated verdicts, no model was run; commit {receipt['gate']['commit']}"
+          + (f" with {len(changed)} uncommitted change(s)" if changed else ""), file=sys.stderr)
     return sr.EXIT_OK if passed else sr.EXIT_PARITY_MISSED
 
 

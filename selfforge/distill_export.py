@@ -407,15 +407,17 @@ def export_batch(traces: Sequence[dict[str, Any]], families: Sequence[str], *,
     ``"rows"``. A verified trace reaches SFT only with a local-verifier receipt
     that passes all four oracles for it; anything else is excluded and counted.
 
-    ``source_digests`` are the SHA-256 of each batch line, in order. When given,
-    each admitted receipt's ``input_sha256`` must equal the digest of the line
-    it is exported for, so a receipt for a different line cannot admit this one.
+    ``source_digests`` are the SHA-256 of each batch line, in order. They are
+    required with receipts: each admitted receipt's ``input_sha256`` must equal
+    the digest of the line it is exported for, so a receipt for a different line
+    cannot admit this one.
 
     ``prescreened`` is the one escape from the four-oracle gate, for a caller
-    that already ran the per-unit oracle itself and says so by name. It must
-    match a non-empty string, is recorded in the receipt under
-    ``oracle.prescreened``, and the rows carry no ``oracles`` passes because
-    none were produced. It is not a way to export a plain batch silently.
+    that already ran the per-unit oracle itself and says so by name. It must be
+    a non-empty string, may not be combined with receipts (which evidence
+    admitted the row?), is recorded under ``oracle.prescreened``, and the rows
+    carry no ``oracles`` passes because none were produced. It is not a way to
+    export a plain batch silently.
 
     Raises :class:`DistillExportError` (refuse, exit 44) when no receipts are
     given, an admitted trace has an unusable payload, ``trace_id`` values
@@ -519,7 +521,7 @@ def export_batch(traces: Sequence[dict[str, Any]], families: Sequence[str], *,
         raise DistillExportError(
             f"no rollout passed all four oracles: {verified} verified, "
             f"{', '.join(f'{count} {code}' for code, count in sorted(excluded.items()))}"
-            if prescreened is None else "no verified rollout traces"
+            if prescreened is None else f"no rollout admitted: {verified} verified"
         )
     empty = [family for family in families if not rows[family]]
     if empty:

@@ -6,6 +6,7 @@ those models' pipelines and id layouts over a byte vocabulary; the real files ar
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -393,7 +394,8 @@ def test_each_swap_grades_what_its_own_tokenizer_returns(made, llama3, qwen2):
 
 
 @pytest.fixture
-def ci_gate(tmp_path):
+def ci_gate_run(tmp_path):
+    """Run the workflow's own gate step on a receipt; returns (exit code, the causes it printed)."""
     if not shutil.which("jq") or not shutil.which("bash"):
         pytest.skip("workflow uses bash and jq")
     yaml = pytest.importorskip("yaml")
@@ -401,7 +403,7 @@ def ci_gate(tmp_path):
     job = workflow["jobs"]["replay"]
     assert job["name"] == "g07/swap-replay-parity"
     gate = next(step for step in job["steps"] if step.get("id") == "pass_rates")
-    assert not gate.get("continue-on-error")
+    assert not gate.get("continue-on-error") and "if" not in gate
 
     def check(receipt):
         path = tmp_path / "parity.json"
@@ -412,16 +414,134 @@ def ci_gate(tmp_path):
         else:
             path.write_text(json.dumps(receipt))
         env = {**os.environ, "RUNNER_TEMP": str(tmp_path), "GITHUB_STEP_SUMMARY": str(tmp_path / "summary")}
-        return subprocess.run(["bash", "-eo", "pipefail", "-c", gate["run"]], env=env).returncode
+        proc = subprocess.run(["bash", "-eo", "pipefail", "-c", gate["run"]], env=env, capture_output=True, text=True)
+        causes = [line.removeprefix("::error::").removeprefix("Swap replay gate: ")
+                  for line in proc.stdout.splitlines() if line.startswith("::error::")]
+        return proc.returncode, causes
 
     return check
+
+
+@pytest.fixture
+def ci_gate(ci_gate_run):
+    return lambda receipt: ci_gate_run(receipt)[0]
+
+
+SUITES = {"workflow_eval": "preexec", "failure_dataset": "curated", "memory_recall": "remnic"}
+
+
+@pytest.fixture(scope="module")
+def replayed_gate_receipt(tmp_path_factory, llama3, qwen2):
+    """What the replay prints for the gate reference: two swaps, three suites each, all at 100%."""
+    data = ROOT / "data"
+    pack = tmp_path_factory.mktemp("gate") / "pack.tar"
+    up.export_pack(json.loads((data / "swap-replay-gate/request.json").read_text()), pack, base=data)
+    code, receipt, err = run(pack, data / "swap-replay/recall-probes.jsonl",
+                             tokenizer=Path(os.environ.get("LLAMA3_TOKENIZER", llama3)),
+                             qwen_tokenizer=Path(os.environ.get("QWEN2_TOKENIZER", qwen2)))
+    assert code == 0, err
+    return receipt
+
+
+@pytest.fixture
+def good_receipt(replayed_gate_receipt):
+    return copy.deepcopy(replayed_gate_receipt)
+
+
+def set_suite(receipt: dict, swap: int, kind: str, passed: int, total: int) -> None:
+    """Give one suite other counts, and every total that depends on it, so nothing else is wrong."""
+    entry = receipt["swaps"][swap]
+    suite = next(suite for suite in entry["suites"] if suite["kind"] == kind)
+    suite.update(passed=passed, failed=total - passed, total=total)
+    if kind == "workflow_eval":
+        entry["tokenization"]["evals"].update(passed=passed, cases=total, pass_rate=passed / total if total else None)
+    settle(receipt)
+
+
+def settle(receipt: dict) -> None:
+    """Make the aggregate agree with the suites the receipt lists."""
+    suites = [suite for entry in receipt["swaps"] for suite in entry["suites"]]
+    passed, total = (sum(suite[key] for suite in suites) for key in ("passed", "total"))
+    receipt["aggregate"].update(swaps=len(receipt["swaps"]), passed=passed, total=total, pass_rate=passed / total)
+
+
+def test_ci_gate_passes_two_distinct_swaps_with_all_three_suites_at_100_percent(ci_gate_run, good_receipt):
+    assert [entry["model"] for entry in good_receipt["swaps"]] == [LLAMA, QWEN]
+    for entry in good_receipt["swaps"]:
+        assert {suite["kind"]: suite["suite"] for suite in entry["suites"]} == SUITES
+        assert all(suite["passed"] == suite["total"] > 0 for suite in entry["suites"])
+    before = copy.deepcopy(good_receipt)
+    settle(good_receipt)
+    assert good_receipt == before  # the helper the negative controls use adds no defect of its own
+    assert ci_gate_run(good_receipt) == (0, [])
+
+
+@pytest.mark.parametrize("swap,model", [(0, LLAMA), (1, QWEN)])
+@pytest.mark.parametrize("kind", SUITES)
+def test_ci_negative_control_one_failed_case(ci_gate_run, good_receipt, swap, model, kind):
+    total = next(suite["total"] for suite in good_receipt["swaps"][swap]["suites"] if suite["kind"] == kind)
+    set_suite(good_receipt, swap, kind, total - 1, total)
+    code, causes = ci_gate_run(good_receipt)
+    assert code != 0
+    assert f'"{model}" {kind} suite "{SUITES[kind]}" failed 1 of {total} cases' in causes
+    assert "the aggregate is 329/330 passed, 100% required" in causes
+
+
+@pytest.mark.parametrize("swap,model", [(0, LLAMA), (1, QWEN)])
+@pytest.mark.parametrize("kind", SUITES)
+def test_ci_negative_control_missing_suite(ci_gate_run, good_receipt, swap, model, kind):
+    entry = good_receipt["swaps"][swap]
+    entry["suites"] = [suite for suite in entry["suites"] if suite["kind"] != kind]
+    settle(good_receipt)
+    code, causes = ci_gate_run(good_receipt)
+    assert code != 0 and causes == [f'"{model}" is missing the {kind} suite']
+
+
+@pytest.mark.parametrize("swap,model", [(0, LLAMA), (1, QWEN)])
+@pytest.mark.parametrize("kind", SUITES)
+def test_ci_negative_control_suite_with_zero_cases(ci_gate_run, good_receipt, swap, model, kind):
+    set_suite(good_receipt, swap, kind, 0, 0)
+    code, causes = ci_gate_run(good_receipt)
+    assert code != 0 and f'"{model}" {kind} suite "{SUITES[kind]}" has zero cases' in causes
+    if kind != "workflow_eval":  # an empty eval suite also leaves that swap short of the frozen cases
+        assert len(causes) == 1
+
+
+@pytest.mark.parametrize("kept,model", [(0, LLAMA), (1, QWEN)])
+def test_ci_negative_control_only_one_verified_swap(ci_gate_run, good_receipt, kept, model):
+    cause = f'only 1 verified swap(s) ["{model}"], 2 required'
+    unverified = copy.deepcopy(good_receipt)
+    unverified["swaps"][1 - kept].update(parity=0.99)
+    unverified["swaps"][1 - kept]["pass"] = False
+    code, causes = ci_gate_run(unverified)
+    assert code != 0 and causes == [cause, f'"{[LLAMA, QWEN][1 - kept]}" is not verified: parity 0.99']
+
+    good_receipt["swaps"] = [good_receipt["swaps"][kept]]
+    settle(good_receipt)
+    code, causes = ci_gate_run(good_receipt)
+    assert code != 0 and causes == [cause]
+
+
+@pytest.mark.parametrize("first,second", [(LLAMA, LLAMA), (QWEN, QWEN), (LLAMA, "NousResearch/Meta-Llama-3-8B")])
+def test_ci_negative_control_same_base_model_listed_as_two_swaps(ci_gate_run, good_receipt, first, second):
+    entry = next(entry for entry in good_receipt["swaps"] if entry["model"] == first)
+    good_receipt["swaps"] = [entry, {**copy.deepcopy(entry), "model": second}]
+    settle(good_receipt)
+    code, causes = ci_gate_run(good_receipt)
+    assert code != 0 and causes == [f'the same base model is listed as 2 swaps: ["{first}","{second}"]']
+
+
+@pytest.mark.parametrize("receipt", ["{", "\n", "[]", "{}", '{"swaps": []}', '{"swaps": [{}, {}]}'])
+def test_ci_gate_fails_closed_on_a_malformed_receipt(ci_gate_run, receipt):
+    code, causes = ci_gate_run(receipt)
+    assert code != 0 and causes
 
 
 def test_ci_requires_a_perfect_pass_rate_from_each_swap(ci_gate):
     def check(*swaps, aggregate=None):
         if aggregate is None:
-            passed = sum(s["tokenization"]["evals"]["passed"] for s in swaps)
-            total = sum(s["tokenization"]["evals"]["cases"] for s in swaps)
+            passed = sum(suite["passed"] for s in swaps for suite in s["suites"] or [])
+            total = sum(suite["total"] for s in swaps for suite in s["suites"] or [])
             aggregate = {"swaps": len(swaps), "passed": passed, "total": total,
                          "pass_rate": passed / total if total else None}
         payload = {"evals": {"cases": 3}, "swaps": swaps}
@@ -432,7 +552,9 @@ def test_ci_requires_a_perfect_pass_rate_from_each_swap(ci_gate):
     def swap(model, passed):
         # Even the negative controls have perfect parity with their frozen verdicts.
         evals = {"passed": passed, "cases": 3, "pass_rate": passed / 3}
-        suites = [{"kind": "workflow_eval", "suite": "s", "passed": passed, "failed": 3 - passed, "total": 3}]
+        suites = [{"kind": "workflow_eval", "suite": "s", "passed": passed, "failed": 3 - passed, "total": 3},
+                  {"kind": "failure_dataset", "suite": "f", "passed": 1, "failed": 0, "total": 1},
+                  {"kind": "memory_recall", "suite": "m", "passed": 1, "failed": 0, "total": 1}]
         return {"model": model, "pass": True, "parity": 1, "tokenization": {"evals": evals}, "suites": suites}
 
     assert check(swap(LLAMA, 3), swap(QWEN, 3)) == 0
@@ -446,11 +568,13 @@ def test_ci_requires_a_perfect_pass_rate_from_each_swap(ci_gate):
     assert check(incomplete, swap(QWEN, 3)) != 0
     # Aggregate pass rate < 100%, missing aggregate, missing or empty receipt must all fail.
     assert check(swap(LLAMA, 3), swap(QWEN, 3),
-                 aggregate={"swaps": 2, "passed": 5, "total": 6, "pass_rate": 5 / 6}) != 0
+                 aggregate={"swaps": 2, "passed": 9, "total": 10, "pass_rate": 9 / 10}) != 0
     assert check(swap(LLAMA, 3), swap(QWEN, 3), aggregate=False) != 0
-    # Per-suite counts that are missing, empty, failing or short of the aggregate must all fail.
-    for suites in (None, [], [{"passed": 2, "failed": 1, "total": 3}], [{"passed": 2, "failed": 0, "total": 2}]):
-        assert check(swap(LLAMA, 3), {**swap(QWEN, 3), "suites": suites}) != 0, suites
+    # Per-suite counts that are missing, empty or short of the aggregate must all fail.
+    full = {"swaps": 2, "passed": 10, "total": 10, "pass_rate": 1}
+    evals, failures, memory = swap(QWEN, 3)["suites"]
+    for suites in (None, [], [{**evals, "passed": 2, "total": 2}, failures, memory]):
+        assert check(swap(LLAMA, 3), {**swap(QWEN, 3), "suites": suites}, aggregate=full) != 0, suites
     assert ci_gate(None) != 0
     assert ci_gate("") != 0
 

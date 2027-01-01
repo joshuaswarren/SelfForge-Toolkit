@@ -136,6 +136,11 @@ Remnic memory recall). Each entry in `swaps` has a `suites` list with the `passe
 `total` counts of every eval suite, failure dataset and memory snapshot; a reproduced frozen eval
 failure counts as `failed` there even though it is at parity. The job summary shows the same table,
 and the job fails if the counts are missing or do not add up to the aggregate.
+That check, the step `Require a 100% aggregate pass rate and present receipt`, prints one error per
+cause: a failed case, a missing suite (each swap needs a workflow eval, a failure dataset and a memory
+recall suite), a suite with zero cases, fewer than two verified swaps, or one base model listed as two
+swaps. The `test_ci_negative_control_*` tests in `tests/test_swap_replay.py` run that step on one bad
+receipt per cause, and the same job runs them.
 The job also fails if the receipt or either model's Remnic recall parity verdict
 (`recall.json`, `verdict.json`, `verdict-qwen2.json`, or their `remnic_recall` fields) is missing,
 empty, or failing, or if the aggregate or either swap's pass rate is below 100%. Its offline input

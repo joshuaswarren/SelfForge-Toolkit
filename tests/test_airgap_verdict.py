@@ -350,8 +350,12 @@ def test_every_pull_request_gets_a_five_project_verdict():
     triggers = workflow.get("on", workflow.get(True))  # PyYAML also reads unquoted "on" as True.
     assert not triggers["pull_request"]  # no path or branch filters
     jobs = workflow["jobs"]
-    assert "if" not in jobs["five-component-smoke"]
-    audits = "\n".join(step.get("run", "") for step in jobs["five-component-smoke"]["steps"])
+    smoke = jobs["five-component-smoke"]
+    assert "if" not in smoke
+    [stack_step] = [step for step in smoke["steps"] if step.get("name") == "airgap_stack_smoke"]
+    assert not smoke.get("continue-on-error") and not stack_step.get("continue-on-error")
+    assert "--darkhorse-receipt data/receipts/darkhorse_airgap.json" in stack_step["run"]
+    audits = "\n".join(step.get("run", "") for step in smoke["steps"])
     for name in set(NAMES) - {"darkhorse"}:
         assert f"$RUNNER_TEMP/egress-receipts/{name}.json" in audits
     judged = jobs["airgap-verdict"]

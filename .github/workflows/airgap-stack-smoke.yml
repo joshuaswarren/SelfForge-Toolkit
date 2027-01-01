@@ -4,9 +4,9 @@ name: airgap-stack-smoke
 # and write one pass/fail receipt (tools/airgap_stack_smoke.py). SelfForge's own
 # egress receipt is counted in it: the job fails if that receipt is missing, or
 # if the aggregate shows an outbound cloud call.
-# Darkhorse is private and this repository is public, so this workflow runs the
-# other four and its receipt says INCOMPLETE. The run of all five is the
-# airgap-stack-smoke workflow in Darkhorse's own CI.
+# Darkhorse is private and this repository is public, so the smoke runs the
+# other four and requires a fresh, zero-call Darkhorse receipt from private CI.
+# It still reports INCOMPLETE on success: only Darkhorse's CI runs all five together.
 # Each project's own egress audit runs here too, and g16/airgap-verdict turns the
 # five receipts into one PASS or FAIL (tools/airgap_verdict.py). Darkhorse's is
 # the one recorded in data/receipts/darkhorse_airgap.json from its own CI. The
@@ -135,6 +135,7 @@ jobs:
         if: ${{ !cancelled() && steps.selfforge_egress.outcome != 'skipped' }}
         run: |
           python tools/airgap_stack_smoke.py --receipt airgap-stack-receipt.json --without-darkhorse \
+            --darkhorse-receipt data/receipts/darkhorse_airgap.json \
             --selfforge-receipt "$RUNNER_TEMP/egress-receipts/selfforge.json" \
             --repo remnic=projects/remnic \
             --repo coreglass=projects/coreglass \
@@ -145,6 +146,7 @@ jobs:
             local want="$1 $2 $3" status=0
             shift 3
             python tools/airgap_stack_smoke.py --receipt "$RUNNER_TEMP/bad.json" --without-darkhorse "$@" \
+              --darkhorse-receipt data/receipts/darkhorse_airgap.json \
               --repo remnic=projects/remnic \
               --repo coreglass=projects/coreglass \
               --repo neuralsplice=projects/neuralsplice || status=$?
@@ -199,12 +201,12 @@ jobs:
           python tools/airgap_verdict.py "$RUNNER_TEMP/egress-receipts" --out airgap-verdict.json \
             --smoke "$RUNNER_TEMP/stack-receipt/airgap-stack-receipt.json" \
             --recorded darkhorse=data/receipts/darkhorse_airgap.json | tee -a "$GITHUB_STEP_SUMMARY"
-      # The verdict must also be able to fail: one fault in one component at a time.
-      - name: negative controls for the verdict
+      # Give the smoke and the verdict failing receipts, one fault at a time.
+      - name: negative controls for the smoke and verdict
         if: ${{ !cancelled() }}
         run: |
           pip install pytest pyyaml
-          python -m pytest -v tests/test_airgap_verdict.py
+          python -m pytest -v tests/test_airgap_verdict.py tests/test_airgap_stack_smoke.py
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:

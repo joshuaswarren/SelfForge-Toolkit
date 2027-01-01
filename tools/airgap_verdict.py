@@ -195,23 +195,34 @@ def combined_components(path: Path, now: datetime) -> dict:
     return components
 
 
+def recorded_component(path: Path, shape: Shape, now: datetime) -> dict:
+    """Judge a project using its own egress receipt and smoke from another CI run."""
+    source = {"kind": "recorded"}
+    calls = None
+    data, problem = load(path)
+    if data is not None:
+        source |= {field: data.get(field) for field in ("repository", "run_id", "recorded_at")}
+        calls, problem = judge(data.get("receipt"), shape)
+        problem = problem or recorded_problem(data, now) \
+            or smoke_problem(data.get("smoke"), data["receipt"].get("commit"))
+    return {"verdict": "FAIL" if problem else "PASS", "outbound_cloud_calls": calls,
+            "problem": problem, "source": source}
+
+
 def directory_components(directory: Path, smoke: Path, recorded: dict[str, Path], now: datetime) -> dict:
     components = {}
     smoked, no_smoke = load_smoke(smoke)
     for name, shape in RECEIPTS.items():
-        source: dict = {"kind": "recorded" if name in recorded else "this run"}
+        if name in recorded:
+            components[name] = recorded_component(recorded[name], shape, now)
+            continue
         calls = None
-        data, problem = load(recorded.get(name, directory / f"{name}.json"))
-        if data is not None and name in recorded:
-            source |= {field: data.get(field) for field in ("repository", "run_id", "recorded_at")}
-            calls, problem = judge(data.get("receipt"), shape)
-            problem = problem or recorded_problem(data, now) \
-                or smoke_problem(data.get("smoke"), data["receipt"].get("commit"))
-        elif data is not None:
+        data, problem = load(directory / f"{name}.json")
+        if data is not None:
             calls, problem = judge(data, shape)
             problem = problem or no_smoke or smoke_problem(smoked.get(name), data.get("commit"))
         components[name] = {"verdict": "FAIL" if problem else "PASS", "outbound_cloud_calls": calls,
-                            "problem": problem, "source": source}
+                            "problem": problem, "source": {"kind": "this run"}}
     return components
 
 

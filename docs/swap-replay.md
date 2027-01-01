@@ -1,18 +1,45 @@
 # Swap replay: a pack re-derived under swapped base models (G07)
 
-The whole four-model gate is one command from a clean checkout:
+The whole gate is one command from a clean checkout:
 
 ```bash
 uv run scripts/swap_replay_gate.py --out parity.json
 ```
 
-It exports the gate reference, downloads the four pinned tokenizers on first use, replays every swap
+It exports the gate reference, downloads each pinned tokenizer on first use, replays every swap
 and writes the receipt. It exits 0 only when every workflow eval, failure record and recall probe
-passes on all four swaps, and 4 when the replay ran below 100%. The gate reference is curated, with three
+passes on every swap as frozen, and 4 when the replay ran below 100% or deviates from the baseline. The gate reference is curated, with three
 verdicts corrected, and no model is run: 100% here is not a model's score. The answers of
 Llama-3-8B and Qwen2-7B score 48% and 60% (see [the live run](#the-live-run-the-models-own-pass-rates));
 Qwen4-35B-A3B and Gemma-4-12B-it have no live run.
 `--reference original` replays the reference before that correction and fails at 155/158.
+
+### A base-model drop
+
+`data/base-model-manifest.json` lists the swaps, each with its tokenizer pinned by SHA-256 and a
+`huggingface.co` URL at a full commit, and saved under a `.json` file name of its own. To
+drop a base model, add an entry. That change alone starts the `g07/swap-replay-parity` check (on the PR
+and again on `main`), which downloads every pinned tokenizer and replays every entry. A model without a
+token layout in `selfforge/swap_tokens.py` is refused, because its replay would match without tokenizing
+anything; add the layout in the same PR. The two-model steps and their live receipts stay on Llama-3-8B
+and Qwen2-7B, so those two entries must remain, with the file names `llama3.json` and `qwen2.json`.
+
+The check fails when any suite deviates from `data/swap-replay-gate/baseline.json`. For each suite that
+file freezes the passed, failed and total counts every swap must give, and the SHA-256 of the inputs: the
+eval suite and its reference, the failure records, the memory snapshot and the recall probes. So an
+easier case, record or probe fails although it still passes 100%. Each deviation is named on stderr, in
+the receipt's `gate.baseline_deviations`, and in the job summary. To change a suite on purpose, put the
+digest and counts the failure prints into the baseline in the same PR. New counts need more than that: the
+two-model steps compare them with the committed receipts under `data/receipts/`, and the swap replay tests
+state some of them outright, so record new receipts and update those tests too. A baseline without a workflow
+eval, a failure dataset and a memory recall suite is refused, so a suite cannot be dropped from both sides.
+
+The baseline also freezes the list of `swaps`. An entry that is removed or replaced in the manifest fails
+the check, because none of its suites ran. A new entry passes without being listed; add it to `swaps` in the
+same PR so that a later removal fails too. `texts` is how many strings each swap carries through its own
+tokenizer, so a suite replayed without the tokenizer fails although its counts are right.
+
+`data/upgrade-pack-manifest.json` is a different file: the log of past base-model tag runs.
 
 [`data/receipts/swap_replay_four_model_2027-01-01.json`](../data/receipts/swap_replay_four_model_2027-01-01.json)
 records that command on a fresh clone at `80a59a8`, exit 0, 4/4 swaps verified:
@@ -168,8 +195,9 @@ is `data/swap-replay-gate/request.json`
 to `destructive` and updates the failure record that pins the results digest. It uses the original
 158 cases, grader, memory and probes. CI also runs the original pack through the same check as a
 negative control: 158 matches but only 155 passes must fail. `parity.json` covers Llama-3-8B and Qwen2-7B,
-the models with live receipts. The same job also runs the one-command gate, which needs 4/4 swaps with
-Qwen4-35B-A3B and Gemma-4-12B-it included, and uploads its receipt as `g07-four-swap-gate-receipt`. The original receipts and the baseline
+the models with live receipts. The same job also runs the one-command gate, which needs every swap in
+`data/base-model-manifest.json` (now 4, with Qwen4-35B-A3B and Gemma-4-12B-it) to match the frozen
+baseline, and uploads its receipt as `g07-four-swap-gate-receipt`. The original receipts and the baseline
 used for live measurements have not changed. Neither reference measures model accuracy.
 
 ## The checked-in run

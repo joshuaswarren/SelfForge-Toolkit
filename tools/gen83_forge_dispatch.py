@@ -10,6 +10,7 @@ construction.
 Families (``--family``, default ``12B-Dense``):
 
 - ``12B-Dense``: ``configs/gen83-12b-dense-run.json`` + ``scripts/gen83_12b_dense_forge_train.py``
+- ``30B-Dense``: ``configs/gen83-30b-dense-run.json`` + ``scripts/gen83_30b_dense_forge_train.py``
 - ``35B-A3B``:   ``configs/gen83-35b-a3b-run.json`` + ``scripts/gen83_35b_a3b_forge_train.py``
 
 Everything the queue needs (provider, GPU tier, tier policy, budgets, timeout, the

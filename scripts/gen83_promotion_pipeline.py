@@ -186,6 +186,8 @@ def _verify_entry(repo: Path, family: str, entry: Any) -> list[str]:
         errors.append(f"{family}: run_config {run_config_rel!r} != pinned {pinned['run_config']!r}")
     if train_script_rel != pinned["train_script"]:
         errors.append(f"{family}: train_script {train_script_rel!r} != pinned {pinned['train_script']!r}")
+    if forge_receipt_rel != pinned["forge_receipt"]:
+        errors.append(f"{family}: forge_receipt {forge_receipt_rel!r} != pinned {pinned['forge_receipt']!r}")
     if not (repo / train_script_rel).is_file():
         errors.append(f"{family}: train_script missing at {train_script_rel}")
 

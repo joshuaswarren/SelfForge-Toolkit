@@ -26,11 +26,13 @@ change does not touch them.
 
 Usage:
     python3 scripts/gen83_ci_gate.py check --base origin/main
+    python3 scripts/gen83_ci_gate.py check --require-all --bundle-out out/
     python3 scripts/gen83_ci_gate.py negative-control
 
 Exit status: 0 no blocked promotion (including a vacuous pass); 1 blocked;
-2 the gate could not run. One JSON row per family lands on stdout and a
-table lands in ``$GITHUB_STEP_SUMMARY``.
+2 the gate could not run. One JSON row per family lands on stdout, a table
+lands in ``$GITHUB_STEP_SUMMARY``, and ``decision`` / ``promoted`` land in
+``$GITHUB_OUTPUT`` (``promoted=true`` only when all three sizes promote).
 """
 
 from __future__ import annotations
@@ -196,17 +198,20 @@ def evaluate_family(family: str, candidate: Path, baseline: Path,
 
 
 def batch_decision(rows: list[dict[str, Any]],
-                   surface_changed: bool) -> tuple[str, list[str]]:
-    """(decision, blocked reasons). A publishing change needs all three sizes
-    evaluated and promoted. Any evaluated receipt that holds fails the run
-    wherever the change touched - stale broken evidence must not hide behind
-    an unrelated diff."""
+                   surface_changed: bool,
+                   *,
+                   require_all: bool = False) -> tuple[str, list[str]]:
+    """(decision, blocked reasons). A publishing change (or ``--require-all``
+    before HF publish) needs all three sizes evaluated and promoted. Any
+    evaluated receipt that holds fails the run wherever the change touched -
+    stale broken evidence must not hide behind an unrelated diff."""
     blocked: list[str] = []
     for row in rows:
         if row["state"] == "unevaluated":
-            if surface_changed:
-                blocked.append(f"{row['family']}: {row['reasons'][0]} - a publishing change "
-                               f"needs all three sizes evaluated")
+            if surface_changed or require_all:
+                why = ("publishing requires all three sizes evaluated" if require_all
+                       else "a publishing change needs all three sizes evaluated")
+                blocked.append(f"{row['family']}: {row['reasons'][0]} - {why}")
         elif row["decision"] != "promote":
             blocked.append(f"{row['family']}: " + "; ".join(row["reasons"]))
     if blocked:
@@ -217,6 +222,33 @@ def batch_decision(rows: list[dict[str, Any]],
     if len(evaluated) == len(rows):
         return "promote", []
     return "partial", []
+
+
+def write_outputs(decision: str) -> None:
+    """Emit GitHub Actions step outputs; ``promoted`` is true ONLY when all
+    three sizes pass (never on a vacuous ``pending`` or ``partial`` run)."""
+    target = os.environ.get("GITHUB_OUTPUT")
+    if target:
+        promoted = "true" if decision == "promote" else "false"
+        with open(target, "a", encoding="utf-8") as handle:
+            handle.write(f"decision={decision}\npromoted={promoted}\n")
+
+
+def _write_bundle(bundle_out: Path, repo: Path, own: dict[str, Any]) -> None:
+    """Write the verified ``gen83-promotion-gate/1`` receipt and comparison
+    markdown for downstream HF publishing."""
+    candidates = {family: repo / own["candidates"][family] for family in FAMILIES}
+    baselines = {family: repo / own["baselines"][family] for family in FAMILIES}
+    try:
+        report = promote.build_gate(candidates, baselines)
+        promote._require(report["decision"] == "promote", "release gate held while writing publish bundle")
+        bundle_out.mkdir(parents=True, exist_ok=False)
+        (bundle_out / "comparison.md").write_text(promote.render_markdown(report), encoding="utf-8")
+        pending = bundle_out / ".receipt.json.tmp"
+        pending.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        pending.replace(bundle_out / "receipt.json")
+    except (OSError, ValueError) as exc:
+        raise GateError(str(exc)) from exc
 
 
 def _pair_cell(pair: dict[str, Any] | None) -> str:
@@ -257,7 +289,8 @@ STATUS_LINES = {
 }
 
 
-def run_check(repo: Path, base: str) -> int:
+def run_check(repo: Path, base: str, *, require_all: bool = False,
+              bundle_out: Path | None = None) -> int:
     try:
         config_path = repo / CONFIG
         promote._require(config_path.is_file(),
@@ -278,13 +311,16 @@ def run_check(repo: Path, base: str) -> int:
     surface_changed = any(path.startswith(surface) for path in changed for surface in SURFACE)
     rows = [evaluate_family(family, repo / own["candidates"][family], repo / own["baselines"][family], policy)
             for family in FAMILIES]
-    decision, blocked = batch_decision(rows, surface_changed)
+    decision, blocked = batch_decision(rows, surface_changed, require_all=require_all)
     if manifest_errors:
         decision = "hold"
         blocked = [*manifest_errors, *blocked]
     for row in rows:
         print(json.dumps(row, allow_nan=False))
     summarize(decision, rows, blocked)
+    if bundle_out is not None and decision == "promote":
+        _write_bundle(bundle_out, repo, own)
+    write_outputs(decision)
     for line in blocked:
         print(f"gen83_ci_gate: {line}", file=sys.stderr)
     if decision in STATUS_LINES:
@@ -390,7 +426,7 @@ def negative_control() -> int:
                 print(f"ok {name}: decision={decision}")
 
         # A tree without any receipts and without a publishing change is a
-        # vacuous pass, not a hold: wiring CI must not wait on the evals.
+        # vacuous pass on PRs, but ``--require-all`` (pre-publish) MUST hold.
         absent = root / "vacuous" / "absent.json"
         rows = [evaluate_family(family, absent, root / "vacuous" / "absent-base.json", policy)
                 for family in FAMILIES]
@@ -400,6 +436,26 @@ def negative_control() -> int:
             print(f"FAIL vacuous: decision={decision} blocked={blocked}")
         else:
             print(f"ok vacuous: decision={decision}")
+
+        decision, blocked = batch_decision(rows, False, require_all=True)
+        if decision != "hold" or len(blocked) != len(FAMILIES):
+            failures.append(f"require-all-pending: decision={decision} blocked={blocked}")
+            print(f"FAIL require-all-pending: decision={decision} blocked={blocked}")
+        else:
+            print(f"ok require-all-pending: decision={decision}")
+
+        partial_cand, partial_base = bundles("require-all-partial", dict(v4=26, v5h=26), drop_candidate=True)
+        partial_rows = [
+            evaluate_family(family, partial_cand.get(family, root / "require-all-partial" / "absent" / f"{family}.json"),
+                            partial_base[family], policy)
+            for family in FAMILIES
+        ]
+        decision, blocked = batch_decision(partial_rows, False, require_all=True)
+        if decision != "hold" or not any("no candidate receipt" in line for line in blocked):
+            failures.append(f"require-all-partial: decision={decision} blocked={blocked}")
+            print(f"FAIL require-all-partial: decision={decision} blocked={blocked}")
+        else:
+            print(f"ok require-all-partial: decision={decision}")
     if failures:
         print(f"gen83_ci_gate: negative-control found {len(failures)} broken case(s)", file=sys.stderr)
         return 1
@@ -413,12 +469,16 @@ def main(argv: list[str] | None = None) -> int:
     check.add_argument("--base", default="",
                        help="commit or ref the change is compared with (empty: verify the tree only)")
     check.add_argument("--repo", type=Path, default=Path.cwd(), help="repository checkout (default: cwd)")
+    check.add_argument("--require-all", action="store_true",
+                       help="require all three sizes evaluated and promoted (blocks pending/partial before publish)")
+    check.add_argument("--bundle-out", type=Path, default=None,
+                       help="when all three sizes promote, write receipt.json and comparison.md to this new dir")
     commands.add_parser("negative-control", help="plant one broken bundle per rule; every one must hold")
     args = parser.parse_args(argv)
     try:
         if args.command == "negative-control":
             return negative_control()
-        return run_check(args.repo, args.base)
+        return run_check(args.repo, args.base, require_all=args.require_all, bundle_out=args.bundle_out)
     except GateError as exc:
         print(f"gen83_ci_gate: {exc}", file=sys.stderr)
         return 2

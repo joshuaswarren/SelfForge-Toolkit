@@ -1,0 +1,19 @@
+{
+  "alpha": 64,
+  "corpus": "939c157dbf3c59920a170c277baf75757cd4755b8b19627421fd720e8c63a7f0",
+  "key": "30b-dense",
+  "layers": [
+    39,
+    43,
+    47,
+    51
+  ],
+  "lr": 5e-05,
+  "precision": "bf16",
+  "r": 32,
+  "repo": "joshuaswarren/Muse-Glimmer-1.5-30B-Heretic",
+  "revision": "fdafc22b83f1f66c0e238e76bdf3e1133d45b666",
+  "seed": 20261228,
+  "sha256": "c95ec56befa379d9dfb063d67dc1cc384ec5354d2208ca46420b47e1cd7b7ed0",
+  "step": 44
+}

@@ -1,33 +1,38 @@
 name: Gen-8.3 promotion gate
 
 # Fails a pull request that carries Gen-8.3 promotion evidence (candidate or
-# Gen-8.2 baseline receipts under data/receipts/gen83*/gen82*, or the
-# docs/model_cards/gen8.3/ card) unless all three sizes - 12B-Dense,
+# Gen-8.2 baseline receipts under data/receipts/gen83/ or data/receipts/gen82/,
+# or the docs/model_cards/gen8.3/ card) unless all three sizes - 12B-Dense,
 # 30B-Dense, 35B-A3B - strictly beat their pinned Gen-8.2 baselines on both
 # paired OptBench suites, score >= 48/50 on the coding canary, and show zero
-# prefix leaks. Publishing Gen-8.3 stays blocked until all three pass.
+# prefix leaks. On workflow_dispatch / workflow_call, runs in strict
+# --require-all mode and blocks the publish job if any size or gate fails.
 #
 # Runs on every pull request and push to main, without a path filter, because
-# it is a required check. PRs that touch no Gen-8.3 publishing surface pass
-# vacuously while the eval receipts are still pending; receipts that already
-# exist are re-verified on every run even when the change does not touch them.
+# promotion-gate is a required check. PRs that touch no Gen-8.3 publishing
+# surface pass vacuously while the eval receipts are still pending (emitting
+# promoted=false); receipts that already exist are re-verified on every run.
 on:
   pull_request:
   push:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
   group: gen83-promotion-gate-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   promotion-gate:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    outputs:
+      decision: ${{ steps.gate.outputs.decision }}
+      promoted: ${{ steps.gate.outputs.promoted }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -45,7 +50,51 @@ jobs:
         run: python3 scripts/gen83_promotion_pipeline.py manifest verify
       - name: verify 12B-Dense Forge training schedule dry-run
         run: python3 scripts/gen83_promotion_pipeline.py train --size 12B-Dense --dry-run
-      - name: check the Gen-8.3 receipts against the pinned Gen-8.2 baselines
+      - name: check all three Gen-8.3 sizes (OptBench > Gen-8.2, canary >= 48/50, 0 prefix leaks)
+        id: gate
         env:
+          EVENT_NAME: ${{ github.event_name }}
           BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
-        run: python3 scripts/gen83_ci_gate.py check --base "$BASE"
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] || [ "$EVENT_NAME" = "workflow_call" ]; then
+            python3 scripts/gen83_ci_gate.py check --require-all
+          else
+            python3 scripts/gen83_ci_gate.py check --base "$BASE"
+          fi
+
+  publish:
+    name: Gen-8.3 HF publish (blocked unless all three sizes pass)
+    needs: promotion-gate
+    if: >-
+      (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call')
+      && needs.promotion-gate.result == 'success'
+      && needs.promotion-gate.outputs.promoted == 'true'
+      && github.repository == 'joshuaswarren/SelfForge-Toolkit'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # Defense-in-depth: re-verify every gate on all three sizes before emitting
+      # the HF publish bundle.
+      - name: negative-control (one broken bundle per rule, each must hold)
+        run: python3 scripts/gen83_ci_gate.py negative-control
+      - name: re-verify all three Gen-8.3 sizes and emit verified publish bundle
+        run: python3 scripts/gen83_ci_gate.py check --require-all --bundle-out "$RUNNER_TEMP/gen83-publish"
+      - name: verify fixed fact-only model cards before HF publish
+        run: python3 scripts/release_tag.py cards
+      - name: upload verified Gen-8.3 publish bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: gen83-publish-bundle
+          path: ${{ runner.temp }}/gen83-publish/
+          retention-days: 14
+          if-no-files-found: error
+      - name: publish bundle summary
+        if: always()
+        run: '[ -f "$RUNNER_TEMP/gen83-publish/comparison.md" ] && cat "$RUNNER_TEMP/gen83-publish/comparison.md" >> "$GITHUB_STEP_SUMMARY" || true'

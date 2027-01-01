@@ -180,6 +180,7 @@ def test_manifest_verify_cannot_be_weakened_by_dropping_12b_from_required_famili
     "failed_forge_job",
     "missing_receipt_file",
     "path_traversal",
+    "noncanonical_receipt_path",
     "null_checkpoint",
 ])
 def test_manifest_verify_rejects_broken_12b_checkpoint_evidence(tmp_path, monkeypatch, capsys, mutation):
@@ -200,6 +201,10 @@ def test_manifest_verify_rejects_broken_12b_checkpoint_evidence(tmp_path, monkey
         rpath.unlink()
     elif mutation == "path_traversal":
         doc["checkpoints"]["12B-Dense"]["forge_receipt"] = "../outside.json"
+    elif mutation == "noncanonical_receipt_path":
+        alternate = repo / "data/receipts/copied-12b-forge-receipt.json"
+        shutil.copy2(rpath, alternate)
+        doc["checkpoints"]["12B-Dense"]["forge_receipt"] = alternate.relative_to(repo).as_posix()
     elif mutation == "null_checkpoint":
         doc["checkpoints"]["12B-Dense"] = None
 

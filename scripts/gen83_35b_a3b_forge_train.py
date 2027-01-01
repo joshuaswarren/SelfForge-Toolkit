@@ -444,10 +444,14 @@ def main() -> int:
     # ---- 6. LoRA on the full-attention projections only --------------------
     paths = select_targets(model.named_modules(), layers)
     regex = target_regex(paths)
-    from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training  # noqa: PLC0415
+    from peft import LoraConfig, get_peft_model  # noqa: PLC0415
 
     model.config.use_cache = False
-    model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
+    # Not peft's prepare_model_for_kbit_training: it casts every bf16 parameter to fp32,
+    # which would double the 38 GiB CPU-resident n-gram table. get_peft_model freezes the
+    # base itself; only checkpointing and input grads need enabling (scripts/train_qlora.py).
+    model.gradient_checkpointing_enable()
+    model.enable_input_require_grads()
     lora = LoraConfig(
         r=int(config["training"]["lora_r"]), lora_alpha=int(config["training"]["lora_alpha"]),
         lora_dropout=float(config["training"]["lora_dropout"]), bias="none", task_type="CAUSAL_LM",

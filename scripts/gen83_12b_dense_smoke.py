@@ -4,6 +4,7 @@
 import argparse
 import json
 import platform
+import re
 import signal
 import socket
 import subprocess
@@ -59,7 +60,8 @@ def run_gguf(path: Path, server: Path, log: Path) -> tuple[str, int]:
     base = f"http://127.0.0.1:{port}"
     command = [
         str(server), "--model", str(path), "--host", "127.0.0.1", "--port", str(port),
-        "--gpu-layers", "all", "--ctx-size", "1024", "--parallel", "1", "--reasoning", "off",
+        "--device", "MTL0", "--gpu-layers", "all", "--verbosity", "4", "--offline",
+        "--ctx-size", "1024", "--parallel", "1", "--reasoning", "off", "--threads", "4",
     ]
     with log.open("wb") as output, subprocess.Popen(
         command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
@@ -101,7 +103,7 @@ def run_gguf(path: Path, server: Path, log: Path) -> tuple[str, int]:
     if process.returncode not in (0, -signal.SIGTERM):
         raise RuntimeError(f"llama-server quit abnormally (exit={process.returncode})")
     server_log = log.read_text(errors="replace")
-    if "ggml_metal_device_init" not in server_log or "offloaded" not in server_log:
+    if not re.search(r"offloaded [1-9]\d*/\d+ layers to GPU", server_log):
         raise RuntimeError("llama-server did not report Metal offload")
     return result["choices"][0]["message"]["content"], result["usage"]["completion_tokens"]
 

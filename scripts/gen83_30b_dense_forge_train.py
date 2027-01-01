@@ -15,6 +15,8 @@ Pipeline
    receipt's base-model revision is exact.
 3. NF4 double-quantized QLoRA on the language-model projections, chat-template
    formatting with assistant-only loss masking, one epoch over the train split.
+   A row whose answer span cannot be located is dropped and named in the receipt
+   rather than trained on its prompt; no trainable rows left refuses the run.
    Muse-Glimmer-1.5 has a 202k vocab and a logit head with ``final_logit_softcapping``
    and ``output_multiplier``; the full-vocab CE does not fit an L4 alongside the
    adapter states, so training uses the Gen-7-r5-proven target-only chunked CE
@@ -306,15 +308,26 @@ def main() -> int:
         labels = list(full_ids)
         for index in range(min(boundary, len(labels))):
             labels[index] = -100
-        return {"input_ids": full_ids, "labels": labels,
+        return {"id": row["id"], "input_ids": full_ids, "labels": labels, "mask_mode": mode,
                 "n_train_tokens": sum(1 for label in labels if label != -100),
                 "prompt_text": prompt_text}
 
-    train_enc = [encode(r) for r in train_rows]
-    val_enc = [encode(r) for r in val_rows]
-    dropped = [r["id"] for r, e in zip(train_rows, train_enc) if e["n_train_tokens"] == 0]
+    # A row whose answer span could not be located would train on the prompt
+    # tokens too. Rather than silently do that, such rows are dropped and named
+    # in the receipt; if nothing trainable is left, the run refuses (exit 4).
+    train_enc_all = [encode(r) for r in train_rows]
+    val_enc_all = [encode(r) for r in val_rows]
+    full_text_rows = [e["id"] for e in train_enc_all + val_enc_all if e["mask_mode"] == "full_text"]
+    train_enc = [e for e in train_enc_all if e["mask_mode"] != "full_text"]
+    val_enc = [e for e in val_enc_all if e["mask_mode"] != "full_text"]
+    if not train_enc or not val_enc:
+        log(f"refused: {len(full_text_rows)} of {len(rows)} rows fell back to full-text masking; "
+            "nothing trainable is left")
+        return 4
+    dropped = [e["id"] for e in train_enc if e["n_train_tokens"] == 0]
     target_tokens = sum(e["n_train_tokens"] for e in train_enc)
-    log(f"encoded train={len(train_enc)} val={len(val_enc)} masking={sorted(masking_modes)} "
+    log(f"encoded train={len(train_enc)}/{len(train_enc_all)} val={len(val_enc)}/{len(val_enc_all)} "
+        f"masking={sorted(masking_modes)} full_text_rows_dropped={len(full_text_rows)} "
         f"prefix_match={prefix_counter[0]}/{len(rows)} zero-target-rows={len(dropped)} "
         f"train-target-tokens={target_tokens}")
 
@@ -441,8 +454,7 @@ def main() -> int:
         return target_only_loss(input_ids, attention, labels, cap_first).detach().float()
 
     with torch.no_grad():
-        probe_rows = probe_ce_losses(probe, hf_loss_of, target_only_of,
-                                     [r["id"] for r in train_rows[:len(probe)]])
+        probe_rows = probe_ce_losses(probe, hf_loss_of, target_only_of, [e["id"] for e in probe])
     cap_before_mult, parity_diff, hf_loss, to_loss = parity_decision(probe_rows)
     log(f"CE parity: target_only={to_loss:.6f} hf={hf_loss:.6f} worst_row_abs_diff={parity_diff:.6f} "
         f"cap_before_mult={cap_before_mult} softcap={softcap} output_multiplier={output_multiplier}")
@@ -511,27 +523,35 @@ def main() -> int:
     t_train = time.time()
     log(f"training: micro={total_micro} steps={total_steps} warmup={warmup} "
         f"cap_before_mult={cap_before_mult} ce_chunk={chunk_sz}")
+    # The last optimizer step holds the remainder when the micro-batch count is not
+    # a multiple of the accumulation size; its gradient and logged loss are means
+    # over that remainder, not over a full window (689 rows / 8 leaves one row).
+    last_step_micro = total_micro % accum or accum
+    step_micro = 0
     for _epoch in range(epochs):
         for start in range(len(order)):
             loss = batch_loss([train_enc[order[start]]])
             loss_value = float(loss.detach())
             if not math.isfinite(loss_value):
                 raise RuntimeError(f"non-finite loss at micro {micro_index + 1}")
-            (loss / accum).backward()
+            scale = last_step_micro if total_micro - micro_index <= last_step_micro else accum
+            (loss / scale).backward()
             del loss
             accum_loss += loss_value
             micro_index += 1
+            step_micro += 1
             if micro_index % accum == 0 or micro_index == total_micro:
+                lr_used = lr_at(optimizer_steps)
                 for group in optim.param_groups:
-                    group["lr"] = lr_at(optimizer_steps)
+                    group["lr"] = lr_used
                 grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable, 1.0).detach().float())
                 optim.step()
                 optim.zero_grad(set_to_none=True)
                 optimizer_steps += 1
-                entry = {"step": optimizer_steps, "micro": micro_index,
-                         "train_loss": round(accum_loss / accum, 6),
+                entry = {"step": optimizer_steps, "micro": micro_index, "micro_in_step": step_micro,
+                         "train_loss": round(accum_loss / step_micro, 6),
                          "grad_norm": round(grad_norm, 4),
-                         "lr": round(lr_at(optimizer_steps), 9)}
+                         "lr": round(lr_used, 9)}
                 curve.append(entry)
                 with metrics_path.open("a") as handle:
                     handle.write(json.dumps(entry, sort_keys=True) + "\n")
@@ -539,6 +559,7 @@ def main() -> int:
                     log(f"step {optimizer_steps}/{total_steps} loss={entry['train_loss']:.4f} "
                         f"peak_vram={torch.cuda.max_memory_allocated() / (1024 ** 3):.2f}GiB")
                 accum_loss = 0.0
+                step_micro = 0
     train_seconds = time.time() - t_train
     tail = curve[-10:] or curve
     final_train_loss = sum(e["train_loss"] for e in tail) / max(1, len(tail))
@@ -582,8 +603,9 @@ def main() -> int:
     )
     reloaded = PeftModel.from_pretrained(base_fresh, adapter_dir)
     reloaded.eval()
-    gen_row = val_rows[0]
-    gen_prompt_text = val_enc[0]["prompt_text"]
+    gen_enc = val_enc[0]
+    gen_row = next(r for r in val_rows if r["id"] == gen_enc["id"])
+    gen_prompt_text = gen_enc["prompt_text"]
     prompt_ids = tokenizer(gen_prompt_text, add_special_tokens=False,
                            return_tensors="pt").input_ids.to("cuda")
     t_gen = time.time()
@@ -625,9 +647,12 @@ def main() -> int:
             "queue_provider": str(config["forge_dispatch"]["queue_provider"]),
             "gpu": str(config["forge_dispatch"]["gpu"]),
             "tier_policy": str(config["forge_dispatch"]["tier_policy"]),
-            "allow_paid": False,
+            "allow_paid": bool(config["forge_dispatch"]["allow_paid"]),
             "budget_usd": str(config["forge_dispatch"]["budget_usd"]),
-            "spend_usd": 0,
+            "budget_units": str(config["forge_dispatch"].get("budget_units", "")),
+            # The queue row is the authority on spend (tools/gen83_30b_forge_receipt_merge.py
+            # judges it); these two fields only restate the dispatch policy the job saw.
+            "spend_usd": 0 if not config["forge_dispatch"]["allow_paid"] else None,
             "metered_spend": "none - included-credit Colab units under free_only policy; "
                              "final unit delta recorded in the Forge queue row",
         },
@@ -636,7 +661,9 @@ def main() -> int:
         "dataset": {
             "path": CORPUS_PATH, "sha256": corpus_sha,
             "train_rows": len(train_rows), "val_rows": len(val_rows),
+            "trained_rows": len(train_enc), "eval_rows": len(val_enc),
             "masking_modes": sorted(masking_modes),
+            "full_text_rows_dropped": full_text_rows,
             "prefix_match_count": prefix_counter[0],
             "train_target_tokens": target_tokens,
             "zero_target_rows": dropped,

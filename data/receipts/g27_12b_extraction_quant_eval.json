@@ -1,0 +1,117 @@
+{
+ "schema": "selfforge-g27-12b-extraction-eval/1",
+ "goal": "G27",
+ "verdict": "PASS",
+ "quality_threshold": 0.95,
+ "held_out_documents": "g27_smb_extraction_holdout.jsonl",
+ "document_count": 8,
+ "reference_quant": "gguf-q8-0",
+ "compact_quants": [
+  "gguf-q4-k-m"
+ ],
+ "runs": [
+  {
+   "quant_name": "gguf-q8-0",
+   "artifact": {
+    "gguf_path": "/home/joshuawarren/scratch/g27-12b-extract/gemma-4-12b-it-Q8_0.gguf",
+    "bytes": 12669647680,
+    "sha256": "f20e7ff1be28c283eeeb18fc895733791c56a5851d5cd3fe9691b7f7d12afa72"
+   },
+   "kv_bytes_bf16_at_16k": 603979776,
+   "kv_bytes_q8_0_at_16k": 320864256,
+   "verdict": {
+    "documents": 8,
+    "rejected": 0,
+    "leaf_total": 151,
+    "leaf_match": 151,
+    "exact_field_accuracy": 1.0,
+    "threshold": 0.95,
+    "pass": true
+   },
+   "run_manifest": {
+    "schema": "selfforge-g27-extraction-run-manifest/1",
+    "quant_name": "gguf-q8-0",
+    "gguf_path": "/home/joshuawarren/scratch/g27-12b-extract/gemma-4-12b-it-Q8_0.gguf",
+    "gguf_bytes": 12669647680,
+    "gguf_sha256": "f20e7ff1be28c283eeeb18fc895733791c56a5851d5cd3fe9691b7f7d12afa72",
+    "llama_server": "/home/joshuawarren/scratch/g27-12b-extract/llama.cpp/build/bin/llama-server",
+    "llama_server_version": "version: 1.2.0-dev (build 13368, commit 7b923e60a)\nbuilt with GNU 12.2.0 for Linux x86_64",
+    "ctx_tokens_per_slot": 2048,
+    "slots": 4,
+    "ngl": 0,
+    "threads": 6,
+    "temperature": 0.0,
+    "documents": [
+     "inv-0412",
+     "inv-0431",
+     "inv-0508",
+     "inv-0521",
+     "inv-0533",
+     "po-0119",
+     "po-0127",
+     "po-0135"
+    ],
+    "host": {
+     "machine": "x86_64",
+     "system": "Linux",
+     "node": "worker-j4"
+    },
+    "finished_utc": "2027-01-01T23:30:00+00:00"
+   }
+  },
+  {
+   "quant_name": "gguf-q4-k-m",
+   "artifact": {
+    "gguf_path": "/home/joshuawarren/scratch/g27-12b-extract/gemma-4-12b-it-Q4_K_M.gguf",
+    "bytes": 7121861440,
+    "sha256": "0a270ec9fe6b34f4a0d33992b6135117b484ebc4766ab76b51d4ae8c457e4c42"
+   },
+   "kv_bytes_bf16_at_16k": 603979776,
+   "kv_bytes_q8_0_at_16k": 320864256,
+   "verdict": {
+    "documents": 8,
+    "rejected": 0,
+    "leaf_total": 151,
+    "leaf_match": 151,
+    "exact_field_accuracy": 1.0,
+    "threshold": 0.95,
+    "pass": true
+   },
+   "run_manifest": {
+    "schema": "selfforge-g27-extraction-run-manifest/1",
+    "quant_name": "gguf-q4-k-m",
+    "gguf_path": "/home/joshuawarren/scratch/g27-12b-extract/gemma-4-12b-it-Q4_K_M.gguf",
+    "gguf_bytes": 7121861440,
+    "gguf_sha256": "0a270ec9fe6b34f4a0d33992b6135117b484ebc4766ab76b51d4ae8c457e4c42",
+    "llama_server": "/home/joshuawarren/scratch/g27-12b-extract/llama.cpp/build/bin/llama-server",
+    "llama_server_version": "version: 1.2.0-dev (build 13368, commit 7b923e60a)\nbuilt with GNU 12.2.0 for Linux x86_64",
+    "ctx_tokens_per_slot": 2048,
+    "slots": 4,
+    "ngl": 0,
+    "threads": 6,
+    "temperature": 0.0,
+    "documents": [
+     "inv-0412",
+     "inv-0431",
+     "inv-0508",
+     "inv-0521",
+     "inv-0533",
+     "po-0119",
+     "po-0127",
+     "po-0135"
+    ],
+    "host": {
+     "machine": "x86_64",
+     "system": "Linux",
+     "node": "worker-j4"
+    },
+    "finished_utc": "2027-01-01T21:42:44+00:00",
+    "reruns": [
+     "inv-0533"
+    ]
+   }
+  }
+ ],
+ "degrade_controls_proven": true,
+ "scope": "reproduction quants of google/gemma-4-12B-it executed on CPU; fleet artifact bytes and KV estimates from data/receipts/gen83_12b_dense_quant_smoke.json and data/receipts/g27_12b_quant_profile_16gb.json"
+}

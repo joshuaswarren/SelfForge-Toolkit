@@ -269,6 +269,7 @@ jobs:
                   if .cases != $cases then "\($model) replayed \(.cases) of \($cases) workflow eval cases"
                   elif .passed != $cases or .pass_rate != 1 then "\($model) passed \(.passed) of \($cases) workflow eval cases"
                   else empty end),
+                (if (.suites | type) != "array" then "\($model) suites is not a list" else empty end),
                 ((.suites // []) as $suites |
                   (($kinds - [$suites[].kind])[] | "\($model) is missing the \(.) suite"),
                   ($suites[] | "\($model) \(.kind) suite \(.suite | tojson)" as $suite |

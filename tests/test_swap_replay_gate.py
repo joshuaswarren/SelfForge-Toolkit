@@ -241,8 +241,15 @@ def test_a_suite_missing_from_either_side_is_a_deviation(kind):
     inputs = {(suite["kind"], suite["suite"]): suite["inputs"] for suite in baseline["suites"]}
     assert gate.deviations(receipt, inputs, baseline) == []
 
+    # Taken out of both sides there is nothing to compare, so a baseline without the kind is refused.
     short = {**baseline, "suites": [suite for suite in baseline["suites"] if suite["kind"] != kind]}
-    assert len([line for line in gate.deviations(receipt, inputs, short) if "the frozen baseline has None" in line]) >= 5
+    less = {key: value for key, value in inputs.items() if key[0] != kind}
+    with pytest.raises(gate.up.PackError, match=f"freezes no {kind} suite"):
+        gate.deviations(receipt, less, short)
+
+    renamed = {**baseline, "suites": [{**suite, "suite": "other"} if suite["kind"] == kind else suite
+                                      for suite in baseline["suites"]]}
+    assert len([line for line in gate.deviations(receipt, inputs, renamed) if "the frozen baseline has None" in line]) >= 5
     receipt["swaps"][0]["suites"] = [suite for suite in receipt["swaps"][0]["suites"] if suite["kind"] != kind]
     found = gate.deviations(receipt, inputs, baseline)
     assert len(found) == 1 and found[0].startswith(f"{LLAMA} {kind} suite ")

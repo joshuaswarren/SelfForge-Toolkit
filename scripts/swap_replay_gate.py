@@ -56,6 +56,7 @@ MANIFEST_SCHEMA = "selfforge/base-model-manifest/v1"
 BASELINE = DATA / "swap-replay-gate" / "baseline.json"
 BASELINE_SCHEMA = "selfforge/swap-replay-baseline/v1"
 COUNTS = ("passed", "failed", "total")
+KINDS = {"workflow_eval", "failure_dataset", "memory_recall"}
 
 
 def load_models(path: Path) -> dict[str, tuple[str, str, str]]:
@@ -102,6 +103,9 @@ def deviations(receipt: dict[str, Any], inputs: dict[tuple[str, str], dict[str, 
     """One line per suite and cause that is not what the baseline froze. More passes is a deviation too."""
     if baseline.get("schema") != BASELINE_SCHEMA or not baseline["suites"]:
         raise up.PackError(f"{BASELINE}: not a {BASELINE_SCHEMA} baseline with suites")
+    # A suite taken out of both the request and the baseline would leave nothing to compare.
+    if missing := KINDS - {suite["kind"] for suite in baseline["suites"]}:
+        raise up.PackError(f"{BASELINE}: freezes no {' or '.join(sorted(missing))} suite; every kind is required")
     frozen = {(suite["kind"], suite["suite"]): suite for suite in baseline["suites"]}
     found = []
     for kind, suite in sorted(frozen.keys() | inputs.keys()):

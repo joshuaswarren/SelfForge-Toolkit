@@ -28,7 +28,8 @@ file freezes the passed, failed and total counts every swap must give, and the S
 eval suite and its reference, the failure records, the memory snapshot and the recall probes. So an
 easier case, record or probe fails although it still passes 100%. Each deviation is named on stderr, in
 the receipt's `gate.baseline_deviations`, and in the job summary. To change a suite on purpose, put the
-digest and counts the failure prints into the baseline in the same PR.
+digest and counts the failure prints into the baseline in the same PR. A baseline without a workflow
+eval, a failure dataset and a memory recall suite is refused, so a suite cannot be dropped from both sides.
 
 `data/upgrade-pack-manifest.json` is a different file: the log of past base-model tag runs.
 

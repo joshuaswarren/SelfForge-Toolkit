@@ -47,8 +47,10 @@ from typing import Any
 
 if __package__:
     from . import gen83_compare_and_promote as promote
+    from . import gen83_promotion_pipeline as pipeline
 else:
     import gen83_compare_and_promote as promote  # run as a plain file from scripts/
+    import gen83_promotion_pipeline as pipeline
 
 SCHEMA = "gen83-promotion-ci/1"
 CONFIG = Path("configs") / "gen83-promotion-ci.json"
@@ -265,10 +267,21 @@ def run_check(repo: Path, base: str) -> int:
         raise GateError(str(exc)) from exc
     pinned = base_config(repo, base)
     policy = effective_policy(pinned["policy"] if pinned else None, own["policy"])
-    surface_changed = any(path.startswith(surface) for path in changed_paths(repo, base) for surface in SURFACE)
+    changed = changed_paths(repo, base)
+    manifest_rel = pipeline.DEFAULT_MANIFEST.as_posix()
+    manifest_path = repo / pipeline.DEFAULT_MANIFEST
+    manifest_errors: list[str] = []
+    if manifest_path.is_file() or manifest_rel in changed:
+        ok, report = pipeline.verify_manifest(repo, manifest_path)
+        if not ok:
+            manifest_errors = [f"artifact manifest: {err}" for err in report["errors"]]
+    surface_changed = any(path.startswith(surface) for path in changed for surface in SURFACE)
     rows = [evaluate_family(family, repo / own["candidates"][family], repo / own["baselines"][family], policy)
             for family in FAMILIES]
     decision, blocked = batch_decision(rows, surface_changed)
+    if manifest_errors:
+        decision = "hold"
+        blocked = [*manifest_errors, *blocked]
     for row in rows:
         print(json.dumps(row, allow_nan=False))
     summarize(decision, rows, blocked)

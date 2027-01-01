@@ -12,17 +12,19 @@
   "dataset": {
     "path": "data/gen83_12b_dense_corpus.jsonl",
     "builder": "scripts/gen83_12b_dense_corpus.py",
-    "sha256": "c60cd5fe8f39f3a0c79a120d3c9605431288dd7a644e9f2e92889a268478efab",
+    "sha256": "91768e0d8ff42a422ee41ac5a0d5b403c76cd326ca8f48e7c4215a56a41b4c02",
     "rows": 729,
     "train_rows": 649,
     "val_rows": 80,
+    "supersedes_sha256": "c60cd5fe8f39f3a0c79a120d3c9605431288dd7a644e9f2e92889a268478efab",
     "sources": [
       "data/lxe_inference_techniques_pairs.jsonl",
       "data/applesilicon_m5m6_specialist_pairs.jsonl",
       "data/agentic_safety_calib.jsonl",
       "general-5-shaped synthetic rows (seeded)"
     ],
-    "heldout_suites_used": []
+    "heldout_suites_used": [],
+    "note": "Rebuilt after the Gen-8.3 holdout audit held the first build (c60cd5fe…) for 19 exact-duplicate general/capital-* rows: the capitals section now uses one city per row and build() refuses duplicate row content. Row counts are unchanged; the lxe, Apple Silicon, safety and arithmetic rows are byte-identical."
   },
   "training": {
     "seq_len": 1024,

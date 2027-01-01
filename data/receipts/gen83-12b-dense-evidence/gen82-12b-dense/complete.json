@@ -1,0 +1,17 @@
+{
+  "adapter_sha256": "2d836286be8bd4d7ba3adbb8cdad066e7fb94daa78ba987aee9651b49bc5a26f",
+  "base": "google/gemma-4-12B-it",
+  "canary_ok": true,
+  "coding_canary_50": 50,
+  "general_5": 5,
+  "name": "12b",
+  "optbench_v4": 47,
+  "optbench_v5h": 31,
+  "p1": 102,
+  "p2": 133,
+  "revision": "43c9d014b231474fa7212dbb48a762566c2b255d",
+  "seconds": 908.3,
+  "total": 157,
+  "voice": 20,
+  "voice_ok": true
+}

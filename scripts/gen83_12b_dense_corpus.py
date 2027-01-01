@@ -17,6 +17,13 @@ Sources
   list formatting, summary bounds — the General-5 shapes from the Gen-8
   promotion gate) generated from a fixed seed so the file is byte-reproducible.
 
+Every row's content is unique: ``build`` refuses a duplicate row id or a
+duplicate ``messages`` payload (exit 44). The Gen-8.3 release gate's holdout
+audit requires the training corpus to pass admission with zero rejections,
+and the first build (SHA-256 ``c60cd5fe…``) shipped 19 exact-duplicate
+``general/capital-*`` rows because the capitals section drew 14 cities with
+replacement 32 times; that corpus held every Gen-8.3 checkpoint trained on it.
+
 ``data/heldout_math_tasks.json`` is deliberately NOT a source: it is the
 held-out math eval, and training on it would contaminate that suite.
 
@@ -47,9 +54,13 @@ VAL_CAP = 80
 LXE_SAMPLE = 560
 GENERAL_ROWS = 128
 
+# One capital per capitals row, so GENERAL_ROWS // 4 rows never repeat a city.
 CITIES = (
     "Paris", "Tokyo", "Ottawa", "Canberra", "Brasilia", "Nairobi", "Hanoi",
     "Oslo", "Lima", "Cairo", "Bangkok", "Reykjavik", "Wellington", "Astana",
+    "Berlin", "Madrid", "Rome", "Lisbon", "Vienna", "Warsaw", "Prague",
+    "Budapest", "Athens", "Seoul", "Beijing", "New Delhi", "Islamabad",
+    "Ankara", "Riyadh", "Bogota", "Santiago", "Buenos Aires",
 )
 
 
@@ -159,9 +170,12 @@ def _general_rows(rng: random.Random) -> list[dict]:
             add(f"general/divide-{index:03d}",
                 f"Divide {share} by {quotient}.",
                 f"{share} / {quotient} = {a}.")
-    # capitals
-    for index in range(GENERAL_ROWS // 4):
-        city = CITIES[rng.randrange(len(CITIES))]
+    # capitals: one row per city in a seeded order, never the same city twice
+    if GENERAL_ROWS // 4 > len(CITIES):
+        raise SystemExit("44 refused: more capitals rows than cities")
+    cities = list(CITIES)
+    rng.shuffle(cities)
+    for index, city in enumerate(cities[: GENERAL_ROWS // 4]):
         add(f"general/capital-{index:03d}",
             f"What is the capital city of the country whose capital is {city}? Answer with the city name.",
             f"{city}.")
@@ -191,13 +205,21 @@ def _general_rows(rng: random.Random) -> list[dict]:
 def build() -> list[dict]:
     rng = random.Random(SEED)
     rows = _lxe_rows(rng) + _apple_rows() + _safety_rows() + _general_rows(rng)
-    seen: set[str] = set()
+    seen_ids: set[str] = set()
+    seen_content: set[str] = set()
     unique = []
     for row in rows:
         rid = str(row["id"])
-        if rid in seen:
+        if rid in seen_ids:
             raise SystemExit(f"44 refused: duplicate row id {rid}")
-        seen.add(rid)
+        # The exact (user, assistant) payload must be unique too: a repeated
+        # payload under a fresh id is still a duplicate training row, and the
+        # Gen-8.3 holdout audit rejects a corpus that carries one.
+        content = json.dumps(row["messages"], sort_keys=True)
+        if content in seen_content:
+            raise SystemExit(f"44 refused: duplicate row content at {rid}")
+        seen_ids.add(rid)
+        seen_content.add(content)
         unique.append(row)
     rng.shuffle(unique)
     val = unique[:VAL_CAP]

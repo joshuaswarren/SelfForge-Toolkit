@@ -182,6 +182,9 @@ def add(family: str = DEFAULT_FAMILY, *, promo_expires: str = "", allow_paid: bo
     if cfg.get("family") != family or dispatch.get("script") != str(script.relative_to(REPO)):
         raise SystemExit(f"refused: {paths(family)[1]} is not the {family} run config")
     goal = str(cfg.get("goal") or "").strip() or None
+    # A Darkhorse Job predating the crew-goal field (the staging copy that owns the
+    # 12B/30B queue rows) refuses an unknown keyword: send the goal only when set.
+    goal_kwarg = {"goal": goal} if goal else {}
     credits: tuple = ()
     if allow_paid:
         provider, kwargs = budgeted_fallback(dispatch)
@@ -189,7 +192,7 @@ def add(family: str = DEFAULT_FAMILY, *, promo_expires: str = "", allow_paid: bo
         provider, credits, kwargs = promo_slice(dispatch, promo_expires)
     else:
         provider, kwargs = str(dispatch["queue_provider"]), enqueue_kwargs(dispatch)
-    row = queue().add(provider, script, promo_credits=credits, goal=goal, **kwargs)
+    row = queue().add(provider, script, promo_credits=credits, **goal_kwarg, **kwargs)
     return row
 
 

@@ -176,7 +176,10 @@ def test_one_command_writes_both_reports():
     tmp = Path(pipe.tempfile.mkdtemp(prefix="g45-e2e-"))
     try:
         code = run(tmp)
-        assert code in (0, math_eval.INCONCLUSIVE)
+        # No `assert code in (0, 3)` here: a `lake` that exists but cannot
+        # build refuses with 44, and that refusal is correct. The roll-up
+        # relation below is what this test is for; predicting the code from
+        # the machine would call a correct pipeline wrong.
         out = tmp / "out"
         assert (out / "benchmark_report.json").is_file()
         assert (out / "math_pipeline_report.json").is_file()
@@ -202,9 +205,6 @@ def test_one_command_writes_both_reports():
         assert code == pipe.roll_up(stage_exits)
         # The three non-kernel stages must be green on a replay whatever the
         # toolchain is; only the kernel stage may be inconclusive or refuse.
-        # Nothing here predicts the run's code from `shutil.which("lake")`: a
-        # `lake` that exists but cannot build refuses (44), and asserting
-        # `code in (0, 3)` would call a correct pipeline wrong.
         assert stage_exits[0] == stage_exits[2] == stage_exits[3] == 0, stage_exits
         if code == 0:
             assert stage_exits[1] == 0

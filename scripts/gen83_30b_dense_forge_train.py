@@ -525,6 +525,7 @@ def main() -> int:
 
     # ---- 10. acceptance: reload fresh and run one real generation --------
     del pmodel, optim, trainable
+    backbone = lm_head = None  # drop the last references to the trained model
     gc.collect()
     torch.cuda.empty_cache()
     base_fresh = AutoModelClass.from_pretrained(

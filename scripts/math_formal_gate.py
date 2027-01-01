@@ -53,6 +53,11 @@ _WALK_SKIP = frozenset({
     "squeal-parts",
 })
 
+# Nested run trees that must stay out of a walk even with no `.gitignore` to
+# read. Kept as components so they are matched with the same anchored rule the
+# parsed entries use.
+_WALK_SKIP_PATHS = frozenset({("data", "run")})
+
 
 def _ignored_dirs(root: Path) -> frozenset[tuple[str, ...]]:
     """``.gitignore`` directory entries, as path components, not names.
@@ -80,8 +85,24 @@ def _ignored_dirs(root: Path) -> frozenset[tuple[str, ...]]:
 
 def _hidden(rel_parts: tuple[str, ...],
             ignored: frozenset[tuple[str, ...]]) -> bool:
-    """Is any prefix of ``rel_parts`` an ignored directory?"""
-    return any(rel_parts[:len(entry)] == entry for entry in ignored)
+    """Does ``.gitignore`` exclude ``rel_parts``?
+
+    Two git rules, both needed:
+
+    * a **nested** entry (``data/run/``) is anchored at the repository root,
+      so it matches only as a leading prefix;
+    * a **bare** entry (``build/``) carries no slash, and git applies it at
+      every depth -- ``sub/build/`` is ignored too. Comparing a 1-tuple only
+      against ``rel_parts[:1]`` would grade a gitignored ``sub/build/`` in an
+      export, which is the same fail-open this walk exists to avoid.
+    """
+    for entry in ignored:
+        if len(entry) == 1:
+            if entry[0] in rel_parts:
+                return True
+        elif rel_parts[:len(entry)] == entry:
+            return True
+    return False
 
 
 def _is_suite(path: Path) -> bool:
@@ -95,7 +116,7 @@ def _is_suite(path: Path) -> bool:
 
 def _walk_suites(root: Path) -> list[Path]:
     """Suite manifests under ``root`` without git: a source export, not a clone."""
-    ignored = _ignored_dirs(root)
+    ignored = _ignored_dirs(root) | _WALK_SKIP_PATHS
     found = []
     for path in root.rglob("*.json"):
         parts = path.relative_to(root).parts

@@ -200,9 +200,11 @@ def test_one_command_writes_both_reports():
         assert set(report["stages"]) == set(pipe.STAGES)
         stage_exits = [report["stages"][n]["exit"] for n in pipe.STAGES]
         assert code == pipe.roll_up(stage_exits)
-        assert code in (0, math_eval.INCONCLUSIVE)
         # The three non-kernel stages must be green on a replay whatever the
-        # toolchain is; only the kernel stage may be inconclusive.
+        # toolchain is; only the kernel stage may be inconclusive or refuse.
+        # Nothing here predicts the run's code from `shutil.which("lake")`: a
+        # `lake` that exists but cannot build refuses (44), and asserting
+        # `code in (0, 3)` would call a correct pipeline wrong.
         assert stage_exits[0] == stage_exits[2] == stage_exits[3] == 0, stage_exits
         if code == 0:
             assert stage_exits[1] == 0

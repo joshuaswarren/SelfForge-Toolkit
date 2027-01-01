@@ -204,14 +204,53 @@ def test_a_suite_in_a_gitignored_nested_dir_is_not_walked(repo):
     assert gate._walk_suites(repo) == gate.find_suites(repo)
 
 
-def test_ignored_dirs_are_matched_as_path_components(tmp_path):
-    """A nested ``.gitignore`` entry matches its prefixes, not one part."""
-    (tmp_path / ".gitignore").write_text("data/run/\nmodels/\n", encoding="utf-8")
+def test_ignored_dirs_follow_gits_anchoring_rules(tmp_path):
+    """``data/run/`` is anchored at the root; ``build/`` applies at any depth.
+
+    Both rules are git's, and both matter: a walk that anchored a bare name at
+    the root would grade a gitignored ``sub/build/`` in an export.
+    """
+    (tmp_path / ".gitignore").write_text(
+        "build/\ndata/run/\nmodels/\n", encoding="utf-8")
     ignored = gate._ignored_dirs(tmp_path)
+    assert gate._hidden(("build", "x.json"), ignored)
+    assert gate._hidden(("sub", "build", "x.json"), ignored)        # bare, deeper
     assert gate._hidden(("data", "run", "x.json"), ignored)
     assert gate._hidden(("models", "w.gguf"), ignored)
+    # A nested entry is anchored: it does not match below the root.
+    assert not gate._hidden(("sub", "data", "run", "x.json"), ignored)
+    # Whole components only -- no prefix bleed.
     assert not gate._hidden(("data", "runbook", "x.json"), ignored)
+    assert not gate._hidden(("sub", "buildx", "x.json"), ignored)
     assert not gate._hidden(("tests", "suite.json"), ignored)
+
+
+def test_the_walk_agrees_with_git_through_a_real_repo(tmp_path):
+    """The strongest pin: plant the same tree twice and compare to git.
+
+    ``sub/build/`` (bare, at depth) and ``data/run/`` (nested, anchored) are the
+    two rules a naive matcher gets wrong. Both listings must agree, and the
+    export walk must match the checkout.
+    """
+    suite = {"schema": "selfforge-math-suite/1", "suite": "x",
+             "tasks": [{"task_id": "t", "split": "heldout", "challenge": "c.lean",
+                        "instruction": "i.md", "challenge_sha256": "0" * 64}]}
+    rels = ["keep", "sub/build", "sub/data/run", "data/run", "sub/scratch"]
+    for tree in (tmp_path / "repo", tmp_path / "export"):
+        for rel in rels:
+            (tree / rel).mkdir(parents=True, exist_ok=True)
+            (tree / rel / "suite.json").write_text(json.dumps(suite))
+        (tree / ".gitignore").write_text("build/\nscratch/\ndata/run/\n")
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+
+    want = sorted(str(p.relative_to(repo)) for p in gate.find_suites(repo))
+    assert want == ["keep/suite.json", "sub/data/run/suite.json"]
+    assert sorted(str(p.relative_to(repo)) for p in gate._walk_suites(repo)) == want
+    export = tmp_path / "export"
+    assert sorted(str(p.relative_to(export))
+                  for p in gate._walk_suites(export)) == want
 
 
 # ------------------------------------------------------------ real Lean --

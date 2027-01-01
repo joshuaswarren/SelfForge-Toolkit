@@ -36,6 +36,33 @@ records the provider-measured cost fields from the queue row).
 held-out math eval and training on it would contaminate that suite. The Forge job
 re-verifies the corpus SHA-256 against the run config before training.
 
+### Why the corpus was rebuilt (2027-01-01)
+
+The Gen-8.3 release gate's holdout audit (`scripts/gen83_compare_and_promote.py`,
+`_audit`) requires the training corpus to pass admission with **zero rejections**.
+Run on the first build (`c60cd5fe…`) with the Gen-8.2 harness's own screen
+(`gen8_dataset_hygiene.run_hygiene`, 13-gram index over the four gate suites plus
+the v5 / Apple / python-bpb holdout benches, toolkit `1fe9e6fb`), it reported
+0 contamination hits on every bench but **19 exact-duplicate rows**: the capitals
+section drew 14 cities with replacement 32 times, so 10 groups of
+`general/capital-*` rows repeated their payload under fresh ids, and `build()`
+guarded ids only. The gate holds on exactly that ("holdout audit must pass every
+training row with no rejections"), so the first checkpoint (`dh-3de9aac8…`, adapter
+`63df10ab…`) could not promote whatever its benchmark scores.
+
+The rebuilt corpus (`91768e0d…`) keeps 729 rows (649 train / 80 val); the lxe,
+Apple Silicon, safety and arithmetic rows are byte-identical, the capitals now use
+one city per row, and `build()` refuses duplicate row content (exit 44). Its audit:
+729 in = 729 clean, 0 exact/AST/near duplicates, 0 contaminated, 0 hits on all nine
+benches. `tests/test_gen83_12b_dense_corpus.py` pins all of this; both audits
+are committed under `data/receipts/gen83-12b-dense-evidence/holdout-audit/`.
+Until the retrain on the rebuilt corpus lands, the receipt below describes the
+run that trained on `c60cd5fe…` (its checkpoint cannot promote); the retrain's
+receipt replaces it and the first is kept under a dated name. The 35B-A3B run
+shares this corpus file and still carries the superseded build in its committed
+receipt (retrain pending); the 30B-Dense corpus has the same defect (18 exact
+duplicates in `b54b32c1…`).
+
 ## Dispatch path
 
 1. `tools/gen83_forge_dispatch.py add` queues the job on the Forge queue of the

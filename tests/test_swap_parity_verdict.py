@@ -138,6 +138,32 @@ def test_the_upgrade_pack_manifest_records_the_base_model_tag_run_at_100_percent
     assert entry["run_id"] == 52850884126
 
 
+def test_the_upgrade_pack_manifest_records_2_of_2_verified_swaps_for_the_dated_tag_run(pack):
+    """Run 52878415153 on tag base-model-2026-12-30, with both parity verdicts from its artifact."""
+    manifest = json.loads(UPGRADE_PACK_MANIFEST.read_text())
+    entry = next(e for e in manifest["entries"] if e["base_model_tag"] == "base-model-2026-12-30")
+    receipt_bytes = (ROOT / entry["receipt"]).read_bytes()
+    recorded = json.loads(receipt_bytes)
+    canonical = json.dumps(recorded, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    assert entry["run_id"] == 52878415153 and entry["exit_code"] == 0
+    assert entry["receipt_sha256"] == hashlib.sha256(receipt_bytes).hexdigest()
+    assert entry["verdict_sha256"] == hashlib.sha256(canonical).hexdigest()
+    assert (entry["pack_manifest_sha256"] == recorded["pack"]["manifest_sha256"]
+            == upgrade_pack.verify_pack(pack).manifest["manifest_sha256"])
+    assert recorded["pass"] is True and all(swap["pass"] is True for swap in recorded["swaps"])
+    assert entry["swaps"] == [swap["model"] for swap in recorded["swaps"]] == [LLAMA, QWEN]
+    assert [verdict["model"] for verdict in entry["parity_verdicts"]] == entry["swaps"]
+    for pinned in entry["parity_verdicts"]:
+        verdict_bytes = (ROOT / pinned["path"]).read_bytes()
+        verdict = json.loads(verdict_bytes)
+        assert pinned["sha256"] == hashlib.sha256(verdict_bytes).hexdigest()
+        assert verdict["model"] == pinned["model"] and verdict["pass"] is pinned["pass"] is True
+        assert verdict["pack_manifest_sha256"] == entry["pack_manifest_sha256"]
+    assert (entry["verified_swaps"], entry["total_swaps"]) == (2, 2)
+    assert (entry["pass_rate"], entry["passed"], entry["total"]) == (1.0, 330, 330) == (
+        recorded["aggregate"]["pass_rate"], recorded["aggregate"]["passed"], recorded["aggregate"]["total"])
+
+
 def test_an_offline_miss_fails_the_verdict(judge):
     def miss(_live, parity):
         parity["swaps"][0].update({"pass": False, "parity": 157 / 158})

@@ -21,7 +21,7 @@ else:
 SPEC_MANIFEST = verifier.REPO_ROOT / verifier.DEFAULT_MANIFEST
 BENCHMARK_HOLDOUT = SPEC_MANIFEST.with_name("benchmark_holdout.json")
 LEAN_BUILD = "Lean (version 4.5.0, commit 1a3021f98e55, Release)"
-DECLARATION = re.compile(r"(?m)^\s*(?:@[^\n]*\s+)?(?:theorem|lemma)\s+((?:[A-Za-z_][A-Za-z0-9_']*\.)*[A-Za-z_][A-Za-z0-9_']*)")
+DECLARATION = re.compile(r"(?<![\w.'])(?:theorem|lemma)\s+([^\s(:{\[]+)")
 # Do not allow a candidate to change the printer, kernel options, or syntax
 # the existing verifier bases its reports on. This is a standalone spec
 # format for reviewed sources, not a sandbox for arbitrary Lean programs.
@@ -30,7 +30,7 @@ EXTRA_BANNED = {
     "run_tac", "run_elab", "prelude", "declare_syntax_cat",
     # Namespaces and sections change the full name a theorem elaborates under;
     # candidates must declare the manifest's theorems directly.
-    "namespace", "section", "end", "open",
+    "namespace", "section", "end", "open", "example",
 }
 
 
@@ -157,10 +157,8 @@ def export(manifest_path: Path, out: Path, lean: str | None = None) -> dict:
             for entry in sorted(entries, key=lambda item: item["id"]):
                 proof_id = entry["id"]
                 statements = _statements(entry)
-                if entry["split"] != "training":
-                    rejected.append({"id": proof_id, "reason": "held_out"})
-                    continue
-                if _identities(entry) & holdout_ids or statements & holdout_statements:
+                if (entry["split"] != "training" or _identities(entry) & holdout_ids
+                        or statements & holdout_statements):
                     rejected.append({"id": proof_id, "reason": "held_out"})
                     continue
                 try:

@@ -203,7 +203,6 @@ Lean 4 proof files into chat SFT rows (`lean-spec-sft/1`):
 
 ```sh
 python3 scripts/export_lean_spec_sft.py \
-  --manifest tests/fixtures/lean_sft_export/accepted/manifest.json \
   --out /tmp/lean-spec-sft.jsonl
 ```
 
@@ -212,8 +211,10 @@ installed Lean release whose `lean --version` is exactly the pinned build
 (`Lean (version 4.5.0, commit 1a3021f98e55, Release)`), and each proof is
 re-elaborated in a fresh directory with `-t0` (trust level 0, so the kernel
 re-checks every proof term rather than trusting the elaborator), strict
-warnings and a scrubbed environment. Only rows the kernel accepts are written;
-anything else lands in the run's `rejected` report and the output stays empty.
+warnings and a scrubbed environment. The default manifest is the repository's
+kernel-spec suite; `--manifest` selects another reviewed manifest. The command
+writes only accepted training proofs and prints a JSON summary with their count,
+the dataset checksum, and the rejected entries. It exits 1 if no rows qualify.
 
 Every exported row carries:
 

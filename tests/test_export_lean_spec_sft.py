@@ -101,32 +101,37 @@ def test_sorry_proof_is_rejected_before_kernel(fixture_suite, tmp_path):
     assert "sorry" in result["rejected"][0]["detail"]
 
 
-def test_unapproved_axiom_is_rejected(fixture_suite, tmp_path):
-    # `native_decide` is refused statically; if it somehow reached the kernel it
-    # would introduce Lean.ofReduceBool, outside the approved axiom set.
-    bad = """theorem exploit : 0 = 0 := by
-  native_decide
-
-#print axioms exploit
-#check @exploit
-"""
-    proof_path = fixture_suite / "native-decide-exploit.lean"
-    proof_path.write_text(bad, encoding="utf-8")
+def test_unapproved_axiom_is_rejected_by_kernel_audit(fixture_suite, tmp_path):
+    # Lean 4.5.0 accepts this term, but its transitive axiom report is unapproved.
+    source = fixture_suite / "add_zero.lean"
+    source.write_text(
+        "theorem trust_compiler_fixture : True := Lean.trustCompiler\n"
+        "#print axioms trust_compiler_fixture\n"
+        "#check @trust_compiler_fixture\n",
+        encoding="utf-8",
+    )
     manifest_path = fixture_suite / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    proof = manifest["proofs"][0]
-    proof["id"] = "native-decide-exploit"
-    proof["path"] = proof_path.name
-    proof["theorems"] = [{"name": "exploit", "statement": "0 = 0"}]
-    manifest["proofs"] = [proof]
-    manifest_path.write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    manifest["proofs"][0]["theorems"] = [{"name": "trust_compiler_fixture", "statement": "True"}]
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
     out = tmp_path / "rows.jsonl"
     result = run_export(manifest_path, out)
     assert result["rows"] == 0
     rejection = result["rejected"][0]
-    assert rejection["reason"] == "refused"
-    assert "native_decide" in rejection.get("detail", "")
+    assert rejection["reason"] == "failed"
+    assert "depends on disallowed axiom(s): Lean.trustCompiler" in rejection["detail"]
+
+
+def test_unlisted_private_theorem_is_refused(fixture_suite, tmp_path):
+    source = fixture_suite / "add_zero.lean"
+    source.write_text(
+        source.read_text(encoding="utf-8") + "\nprivate theorem unlisted : True := trivial\n",
+        encoding="utf-8",
+    )
+    result = run_export(fixture_suite / "manifest.json", tmp_path / "rows.jsonl")
+    assert result["rows"] == 0
+    assert result["rejected"][0]["reason"] == "refused"
 
 
 def test_duplicate_is_rejected(fixture_suite, tmp_path):

@@ -1,0 +1,115 @@
+"""CPU-only tests for the Gen-8.3 eval-bundle producer: bundle writing,
+self-validation, and the holdout-audit projection. No endpoint needed."""
+
+import hashlib
+import json
+
+import pytest
+
+from scripts import gen83_eval_bundle as producer
+from scripts import gen83_compare_and_promote as gate
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _paired(suite, passed, **extra):
+    return [{"task_id": tid, "passed": i < passed, "verdict": "pass" if i < passed else "fail",
+             "speedup": 1.5, **extra} for i, tid in enumerate(sorted(gate.EXPECTED[suite]))]
+
+
+def _rows(suite, passed):
+    return [{"id": tid, "passed": i < passed} for i, tid in enumerate(sorted(gate.EXPECTED[suite]))]
+
+
+def _audit(corpus_sha, *, contaminated=0, hits=None, clean=729, input_n=729):
+    bench_meta = {}
+    for suite, name in gate.AUDIT_BENCHES.items():
+        bench_meta[name] = {"task_ids": len(gate.EXPECTED[suite]),
+                            "hits": (hits or {}).get(name, 0),
+                            "docs": len(gate.EXPECTED[suite]),
+                            "gram_count": 10, "grams_sha256": "a" * 64}
+    return {"schema": "gen83-holdout-audit/1", "sha256": corpus_sha,
+            "counts": {"input": input_n, "clean": clean, "contaminated": contaminated},
+            "suite": {s: sorted(ids) for s, ids in gate.EXPECTED.items()},
+            "rejections": [], "benches": bench_meta}
+
+
+def test_build_bundle_gen83_self_validates(tmp_path):
+    out = tmp_path / "35b-a3b"
+    audit = _audit(_sha("corpus"))
+    path = producer.build_bundle(
+        out, family="35B-A3B", generation="8.3", artifact_sha256=_sha("adapter"),
+        v4_rows=_paired(gate.V4, 26), v5h_rows=_paired(gate.V5H, 26),
+        general_rows=_rows(gate.GENERAL, 5), canary_rows=_rows(gate.CANARY, 48),
+        holdout_audit=audit)
+    assert path.is_file()
+    loaded = gate.load_eval_run(path, release=("35B-A3B", "8.3"))
+    assert gate._audit(loaded)["contaminated"] == 0
+    assert json.loads((out / "eval" / "summary.json").read_text())[gate.CANARY] == {"total": 50, "passed": 48}
+
+
+def test_build_bundle_gen82_only_optbench_legs(tmp_path):
+    out = tmp_path / "baseline"
+    path = producer.build_bundle(
+        out, family="35B-A3B", generation="8.2", artifact_sha256=_sha("base"),
+        v4_rows=_paired(gate.V4, 20), v5h_rows=_paired(gate.V5H, 20))
+    receipt = json.loads(path.read_text())
+    assert "holdout" not in receipt and "corpus_sha256" not in receipt
+    gate.load_eval_run(path, release=("35B-A3B", "8.2"))
+
+
+def test_build_bundle_refuses_contaminated_audit(tmp_path):
+    out = tmp_path / "dirty"
+    with pytest.raises(ValueError, match="contaminated"):
+        producer.build_bundle(
+            out, family="35B-A3B", generation="8.3", artifact_sha256=_sha("adapter"),
+            v4_rows=_paired(gate.V4, 26), v5h_rows=_paired(gate.V5H, 26),
+            general_rows=_rows(gate.GENERAL, 5), canary_rows=_rows(gate.CANARY, 48),
+            holdout_audit=_audit(_sha("corpus"), contaminated=1, clean=728))
+
+
+def test_load_v4_receipt_normalizes_verdict_and_rejects_short(tmp_path):
+    good = tmp_path / "v4.jsonl"
+    good.write_text("".join(json.dumps(r) + "\n" for r in
+                           [{"task_id": tid, "verdict": "pass" if i < 20 else "fail",
+                             "speedup": 2.0} for i, tid in enumerate(sorted(gate.EXPECTED[gate.V4]))]))
+    rows = producer.load_v4_receipt(good)
+    assert len(rows) == 60 and sum(r["passed"] for r in rows) == 20
+    short = tmp_path / "short.jsonl"
+    short.write_text(json.dumps({"task_id": "opt-001", "verdict": "pass", "speedup": 2.0}) + "\n")
+    with pytest.raises(ValueError, match="exactly"):
+        producer.load_v4_receipt(short)
+
+
+def test_general_grader_matches_battery():
+    by_id = {t["id"]: t for t in producer.GENERAL_TASKS}
+    assert producer.grade_general(by_id["arithmetic"], "391")
+    assert not producer.grade_general(by_id["arithmetic"], "390")
+    assert producer.grade_general(by_id["capital"], "Paris")
+    assert producer.grade_general(by_id["format_list"], "red, blue, green")
+    assert not producer.grade_general(by_id["format_list"], "red blue green")
+    assert producer.grade_general(by_id["summary_bound"], "The kernel rollout token receipt.")
+    assert not producer.grade_general(by_id["summary_bound"], "kernel " * 30)
+
+
+def test_canary_rejects_wrong_id_set(tmp_path):
+    bad = tmp_path / "canary.jsonl"
+    bad.write_text("".join(json.dumps({"id": f"canary-{i:02d}", "prompt": "p", "expected": "x"}) + "\n"
+                           for i in range(1, 50)))  # only 49 tasks
+    with pytest.raises(ValueError, match="exactly the 50"):
+        producer._load_canary(bad)
+
+
+def test_run_canary_scores_substring_and_never_fabricates(tmp_path, monkeypatch):
+    good = tmp_path / "canary.jsonl"
+    good.write_text("".join(json.dumps({"id": f"canary-{i:02d}", "prompt": "p", "expected": "42"}) + "\n"
+                            for i in range(1, 51)))
+    monkeypatch.setattr(producer, "chat", lambda *a, **k: "the answer is 42")
+    assert all(r["passed"] for r in producer.run_canary("http://x", "m", good))
+
+    def boom(*a, **k):
+        raise OSError("endpoint down")
+    monkeypatch.setattr(producer, "chat", boom)
+    assert not any(r["passed"] for r in producer.run_canary("http://x", "m", good))

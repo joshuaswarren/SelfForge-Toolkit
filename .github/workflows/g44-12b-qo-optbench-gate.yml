@@ -1,0 +1,37 @@
+name: G44 12B q/o OptBench gate
+
+# Regression gate (G44): fails if the 12B-Dense q/o r=6/8 combined OptBench
+# score drops below 133/157 (general_5 + coding_canary_50 + optbench_v4 +
+# optbench_v5h), or if a receipt's summary disagrees with its 157 per-task
+# verifier rows, or if a pull request attempts to lower the threshold.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: g44-12b-qo-optbench-gate-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  optbench-12b-qo-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0   # the gate reads base config and checks diff-scoped paths
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: negative-control (planted regressions and tampered receipts must fail)
+        run: python3 scripts/g44_optbench_ci_gate.py negative-control
+      - name: check 12B q/o r=6/8 combined OptBench score >= 133/157
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
+        run: python3 scripts/g44_optbench_ci_gate.py check --base "$BASE"

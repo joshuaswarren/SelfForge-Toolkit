@@ -1,0 +1,21 @@
+{
+  "schema": "g44-12b-qo-optbench-ci/1",
+  "family": "12B-Dense",
+  "baseline": "data/receipts/gen83-12b-dense-evidence/gen82-12b-dense/receipt.json",
+  "candidates": {
+    "12b-qo-r6": {
+      "receipt": "data/receipts/g44/12b-qo-r6/receipt.json",
+      "lora_rank": 6,
+      "lora_targets": ["q_proj", "o_proj"]
+    },
+    "12b-qo-r8": {
+      "receipt": "data/receipts/g44/12b-qo-r8/receipt.json",
+      "lora_rank": 8,
+      "lora_targets": ["q_proj", "o_proj"]
+    }
+  },
+  "policy": {
+    "min_combined_157": 133,
+    "combined_total": 157
+  }
+}

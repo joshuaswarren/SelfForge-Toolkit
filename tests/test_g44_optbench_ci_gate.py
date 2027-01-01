@@ -1,0 +1,274 @@
+"""CI gate tests: fail if 12B q/o r=6/8 OptBench score drops below 133/157 (G44)."""
+
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+
+from scripts import g44_optbench_ci_gate as gate
+
+ROOT = Path(gate.__file__).resolve().parents[1]
+CONFIG_SOURCE = ROOT / gate.CONFIG
+WORKFLOW_PATH = ROOT / ".github" / "workflows" / "g44-12b-qo-optbench-gate.yml"
+
+
+def git(repo, *args):
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+        capture_output=True, text=True, check=True,
+    )
+
+
+def write(repo, path, value):
+    target = repo / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(value if isinstance(value, str) else json.dumps(value) + "\n", encoding="utf-8")
+
+
+def commit(repo):
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "change")
+
+
+def config_text(min_combined_157=None):
+    config = json.loads(CONFIG_SOURCE.read_text(encoding="utf-8"))
+    if min_combined_157 is not None:
+        config["policy"]["min_combined_157"] = min_combined_157
+    return json.dumps(config) + "\n"
+
+
+def land_baseline(repo, *, combined=133):
+    gate._bundle(
+        repo / "data" / "receipts" / "gen83-12b-dense-evidence" / "gen82-12b-dense",
+        combined=combined,
+    )
+
+
+def land_candidate(repo, variant, *, combined=133, family="12B-Dense",
+                   lora_rank=None, lora_targets=("q_proj", "o_proj")):
+    rank = 6 if variant == "12b-qo-r6" else 8
+    gate._bundle(
+        repo / "data" / "receipts" / "g44" / variant,
+        combined=combined,
+        family=family,
+        lora_rank=rank if lora_rank is None else lora_rank,
+        lora_targets=list(lora_targets),
+    )
+
+
+@pytest.fixture
+def repo(tmp_path, monkeypatch):
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    write(repo, gate.CONFIG, config_text())
+    land_baseline(repo, combined=133)
+    commit(repo)
+    git(repo, "tag", "base")
+    return repo
+
+
+def rows(capsys):
+    return [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+
+
+def test_real_repo_baseline_passes_gate(capsys):
+    assert gate.main(["check", "--repo", str(ROOT)]) == 0
+    parsed = {row["name"]: row for row in rows(capsys)}
+    assert parsed["baseline"]["decision"] == "pass"
+    assert parsed["baseline"]["combined_157"] == 133
+
+
+def test_candidates_at_and_above_133_pass(repo, capsys):
+    land_candidate(repo, "12b-qo-r6", combined=133)
+    land_candidate(repo, "12b-qo-r8", combined=135)
+    commit(repo)
+    assert gate.main(["check", "--base", "base", "--repo", str(repo)]) == 0
+    parsed = {row["name"]: row for row in rows(capsys)}
+    assert parsed["12b-qo-r6"]["decision"] == "pass" and parsed["12b-qo-r6"]["combined_157"] == 133
+    assert parsed["12b-qo-r8"]["decision"] == "pass" and parsed["12b-qo-r8"]["combined_157"] == 135
+
+
+@pytest.mark.parametrize("variant", ["12b-qo-r6", "12b-qo-r8"])
+def test_score_below_133_fails(repo, capsys, variant):
+    land_candidate(repo, variant, combined=132)
+    commit(repo)
+    assert gate.main(["check", "--base", "base", "--repo", str(repo)]) == 1
+    parsed = {row["name"]: row for row in rows(capsys)}
+    assert parsed[variant]["decision"] == "fail"
+    assert "132/157 < 133/157" in "; ".join(parsed[variant]["reasons"])
+
+
+def test_regressed_candidate_fails_even_on_unrelated_pr(repo, capsys):
+    land_candidate(repo, "12b-qo-r6", combined=132)
+    commit(repo)
+    git(repo, "tag", "regressed")
+    write(repo, "README.md", "unrelated edit\n")
+    commit(repo)
+    assert gate.main(["check", "--base", "regressed", "--repo", str(repo)]) == 1
+    parsed = {row["name"]: row for row in rows(capsys)}
+    assert parsed["12b-qo-r6"]["decision"] == "fail"
+
+
+def test_tampered_summary_cannot_fake_133(repo, capsys):
+    land_candidate(repo, "12b-qo-r6", combined=132)
+    summary_path = repo / "data" / "receipts" / "g44" / "12b-qo-r6" / "eval" / "summary.json"
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    summary["combined_157"]["passed"] = 133
+    summary_path.write_text(json.dumps(summary) + "\n", encoding="utf-8")
+    commit(repo)
+    assert gate.main(["check", "--base", "base", "--repo", str(repo)]) == 1
+    parsed = {row["name"]: row for row in rows(capsys)}
+    assert parsed["12b-qo-r6"]["decision"] == "fail"
+    assert "combined_157" in "; ".join(parsed["12b-qo-r6"]["reasons"])
+
+
+def test_wrong_family_fails(repo, capsys):
+    land_candidate(repo, "12b-qo-r6", combined=140, family="30B-Dense")
+    commit(repo)
+    assert gate.main(["check", "--base", "base", "--repo", str(repo)]) == 1
+    parsed = {row["name"]: row for row in rows(capsys)}
+    assert "12B-Dense" in "; ".join(parsed["12b-qo-r6"]["reasons"])
+
+
+def test_wrong_lora_rank_or_targets_fail(repo, capsys):
+    land_candidate(repo, "12b-qo-r6", combined=140, lora_rank=8)
+    land_candidate(repo, "12b-qo-r8", combined=140, lora_targets=("q_proj", "k_proj", "v_proj", "o_proj"))
+    commit(repo)
+    assert gate.main(["check", "--base", "base", "--repo", str(repo)]) == 1
+    parsed = {row["name"]: row for row in rows(capsys)}
+    assert "lora_rank" in "; ".join(parsed["12b-qo-r6"]["reasons"])
+    assert "lora_targets" in "; ".join(parsed["12b-qo-r8"]["reasons"])
+
+
+def test_pr_cannot_lower_threshold_below_base_or_133(repo, capsys):
+    write(repo, gate.CONFIG, config_text(min_combined_157=135))
+    land_candidate(repo, "12b-qo-r8", combined=135)
+    commit(repo)
+    git(repo, "tag", "raised")
+    write(repo, gate.CONFIG, config_text(min_combined_157=133))
+    land_candidate(repo, "12b-qo-r8", combined=134)
+    commit(repo)
+    assert gate.main(["check", "--base", "raised", "--repo", str(repo)]) == 1
+    parsed = {row["name"]: row for row in rows(capsys)}
+    assert "134/157 < 135/157" in "; ".join(parsed["12b-qo-r8"]["reasons"])
+
+
+def test_raising_threshold_binds_on_the_raising_pr(repo, capsys):
+    land_candidate(repo, "12b-qo-r8", combined=134)
+    write(repo, gate.CONFIG, config_text(min_combined_157=135))
+    commit(repo)
+    assert gate.main(["check", "--base", "base", "--repo", str(repo)]) == 1
+    parsed = {row["name"]: row for row in rows(capsys)}
+    assert "134/157 < 135/157" in "; ".join(parsed["12b-qo-r8"]["reasons"])
+
+
+def test_touching_g44_surface_without_valid_receipt_fails(repo, capsys):
+    write(repo, "data/receipts/g44/12b-qo-r6/notes.txt", "partial\n")
+    commit(repo)
+    assert gate.main(["check", "--base", "base", "--repo", str(repo)]) == 1
+    parsed = {row["name"]: row for row in rows(capsys)}
+    assert parsed["12b-qo-r6"]["decision"] == "fail"
+
+
+def test_candidate_cannot_borrow_baseline_summary_or_artifact_digest(repo, capsys):
+    land_candidate(repo, "12b-qo-r6", combined=133)
+    receipt_path = repo / "data" / "receipts" / "g44" / "12b-qo-r6" / "receipt.json"
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    receipt["eval_summary"] = "../../gen83-12b-dense-evidence/gen82-12b-dense/eval/summary.json"
+    receipt_path.write_text(json.dumps(receipt) + "\n", encoding="utf-8")
+
+    land_candidate(repo, "12b-qo-r8", combined=133)
+    r8_path = repo / "data" / "receipts" / "g44" / "12b-qo-r8" / "receipt.json"
+    r8 = json.loads(r8_path.read_text(encoding="utf-8"))
+    base_receipt = json.loads(
+        (repo / "data/receipts/gen83-12b-dense-evidence/gen82-12b-dense/receipt.json").read_text(encoding="utf-8")
+    )
+    r8["artifact_sha256"] = base_receipt["artifact_sha256"]
+    r8_path.write_text(json.dumps(r8) + "\n", encoding="utf-8")
+    commit(repo)
+
+    assert gate.main(["check", "--base", "base", "--repo", str(repo)]) == 1
+    parsed = {row["name"]: row for row in rows(capsys)}
+    assert "inside the receipt directory" in "; ".join(parsed["12b-qo-r6"]["reasons"])
+    assert "artifact_sha256 must differ" in "; ".join(parsed["12b-qo-r8"]["reasons"])
+
+
+def test_retargeting_candidate_path_to_missing_file_fails(repo, capsys):
+    land_candidate(repo, "12b-qo-r6", combined=132)
+    commit(repo)
+    git(repo, "tag", "has-r6")
+    cfg = json.loads((repo / gate.CONFIG).read_text(encoding="utf-8"))
+    cfg["candidates"]["12b-qo-r6"]["receipt"] = "data/receipts/g44/other/receipt.json"
+    write(repo, gate.CONFIG, cfg)
+    commit(repo)
+    assert gate.main(["check", "--base", "has-r6", "--repo", str(repo)]) == 1
+    parsed = {row["name"]: row for row in rows(capsys)}
+    assert "retargeted" in "; ".join(parsed["12b-qo-r6"]["reasons"])
+
+
+def test_baseline_below_133_fails(repo, capsys):
+    land_baseline(repo, combined=132)
+    commit(repo)
+    assert gate.main(["check", "--base", "base", "--repo", str(repo)]) == 1
+    parsed = {row["name"]: row for row in rows(capsys)}
+    assert parsed["baseline"]["decision"] == "fail"
+    assert "132/157 < 133/157" in "; ".join(parsed["baseline"]["reasons"])
+
+
+def test_broken_or_missing_config_exits_2(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    bad = tmp_path / "bad"
+    bad.mkdir()
+    git(bad, "init", "-q")
+    write(bad, gate.CONFIG, '{"schema": "g44-12b-qo-optbench-ci/1", "schema": "g44-12b-qo-optbench-ci/1"}')
+    commit(bad)
+    assert gate.main(["check", "--repo", str(bad)]) == 2
+
+    below = tmp_path / "below"
+    below.mkdir()
+    git(below, "init", "-q")
+    write(below, gate.CONFIG, config_text(min_combined_157=132))
+    commit(below)
+    assert gate.main(["check", "--repo", str(below)]) == 2
+
+    missing = tmp_path / "missing"
+    missing.mkdir()
+    git(missing, "init", "-q")
+    write(missing, "README.md", "empty\n")
+    commit(missing)
+    assert gate.main(["check", "--repo", str(missing)]) == 2
+    capsys.readouterr()
+
+
+def test_negative_control_catches_every_planted_violation(capsys):
+    assert gate.main(["negative-control"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert sum(line.startswith("ok ") for line in lines) >= 9
+    assert not [line for line in lines if line.startswith("FAIL ")]
+
+
+def test_workflow_file_structure_and_safety():
+    raw = WORKFLOW_PATH.read_text(encoding="utf-8")
+    workflow = yaml.safe_load(raw)
+    triggers = workflow.get("on", workflow.get(True))
+    assert "pull_request" in triggers
+    assert "push" in triggers and "main" in triggers["push"]["branches"]
+    assert "workflow_dispatch" in triggers
+    assert workflow["permissions"] == {"contents": "read"}
+    job = workflow["jobs"]["optbench-12b-qo-gate"]
+    steps = job["steps"]
+    checkout = next(s for s in steps if str(s.get("uses", "")).startswith("actions/checkout@"))
+    assert checkout["with"]["persist-credentials"] is False
+    assert checkout["with"]["fetch-depth"] == 0
+    runs = "\n".join(str(s.get("run", "")) for s in steps)
+    assert "scripts/g44_optbench_ci_gate.py negative-control" in runs
+    assert "scripts/g44_optbench_ci_gate.py check --base" in runs
+    for step in steps:
+        assert "${{" not in str(step.get("run", "")), "pass workflow expressions via env, never into run"

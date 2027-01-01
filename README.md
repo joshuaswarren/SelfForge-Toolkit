@@ -851,6 +851,8 @@ licenses + provenance beside each tree):
   projects, with the evidence that each call site is blocked
 - `tools/airgap_verdict.py`: turns the five projects' egress receipts into one
   pass/fail verdict
+- `tools/airgap_record.py`: writes the daily run's pass/fail receipt, which CI
+  commits to the `airgap-receipts` branch
 - `tests/` — pytest suite covering DPG, GSQ-RCO quantization, whole-program
   speedup-coverage grading, ArtRL + RSI-Audit, DPG A/B eval, and GGUF
   LoRA training

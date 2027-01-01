@@ -276,6 +276,30 @@ Under `smoke`, put the `verdict` and `commit` of the `darkhorse` row in the
 "print the receipt" step of the same run.
 The other fields stay out because this repository is public.
 
+## The daily receipt
+
+The `airgap-stack-smoke` workflow runs every day at 09:37 UTC. After the verdict,
+pass or fail, its `g16/record-receipt` job writes one receipt with
+`tools/airgap_record.py` and commits it as `five_component_smoke.json` on the
+[`airgap-receipts`](https://github.com/joshuaswarren/SelfForge-Toolkit/commits/airgap-receipts)
+branch. Each run is one commit, and its subject starts with `PASS` or `FAIL`:
+
+```bash
+git fetch origin airgap-receipts
+git log --format='%cs %s' FETCH_HEAD
+git show FETCH_HEAD:five_component_smoke.json
+```
+
+It is `PASS` only if the smoke and verdict jobs both succeeded and all five
+projects passed with zero outbound calls. Otherwise it is `FAIL`, and `problems`
+says why. Darkhorse's row is the recorded run described above, as its `source`
+says. A run started by hand on `main` is recorded too; `event` tells them apart.
+Pull requests record nothing. A day without a commit is not a pass: the workflow
+didn't start, was cancelled, or couldn't write or push the receipt.
+
+The receipts have their own branch because `main` accepts no direct pushes. If
+the branch is ever deleted, the job fails until it is created again.
+
 ## One run of all five, recorded
 
 `data/receipts/five_component_airgap.json` records one run of all five on

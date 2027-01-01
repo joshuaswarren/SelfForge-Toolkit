@@ -1,0 +1,78 @@
+name: G08 SFT holdout benchmark
+
+# OptBench-v5h holdout evaluation of the 500-trajectory SFT artifact vs the
+# static code-pair baseline. The receipt-integrity part (stdlib) always runs
+# in ci.yml; this workflow additionally re-grades every pool candidate with
+# the real OptBench-v5h verifier on CPU and re-derives the whole receipt.
+#
+# The goal gate (gain >= 5 pp over the static code-pair baseline) is real and
+# reported, but non-blocking while the measured gain is short of the bar: the
+# G08 goal stays open, exactly like the 500-row harvest gate did until the
+# loop closed it. The step fails loudly with the shortfall in the summary.
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/g08-sft-holdout-benchmark.yml'
+      - 'scripts/g08_sft_holdout_eval.py'
+      - 'tests/test_g08_sft_holdout_eval.py'
+      - 'data/receipts/g08_rsi3_trajectories.jsonl'
+      - 'data/receipts/g08_sft_holdout_eval.json'
+      - 'data/receipts/g08_sft_models/**'
+      - 'docs/g08-sft-holdout-eval.md'
+  push:
+    branches: [main]
+    paths:
+      - 'data/receipts/g08_sft_holdout_eval.json'
+      - 'data/receipts/g08_sft_models/**'
+      - 'scripts/g08_sft_holdout_eval.py'
+  workflow_dispatch:
+  schedule:
+    - cron: '23 6 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: g08-sft-holdout-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  holdout-eval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install CPU verification dependencies
+        run: |
+          python -m pip install --only-binary=:all: numpy
+          python -m pip install --only-binary=:all: --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple 'torch==2.16.0+cpu'
+      # Stdlib integrity first: the receipt must recompute from the checkout
+      # (corpora, models, pools, selections, arithmetic) before anything graded.
+      - name: Receipt integrity (stdlib recompute, byte-compare)
+        run: python3 scripts/g08_sft_holdout_eval.py verify --receipt data/receipts/g08_sft_holdout_eval.json --no-regrade
+      # Full recompute: train the students live, rebuild the pools, grade every
+      # candidate with the real verifier and byte-compare the receipt.
+      - name: Full holdout re-grade and receipt recompute
+        run: python3 scripts/g08_sft_holdout_eval.py verify --receipt data/receipts/g08_sft_holdout_eval.json
+      # The G08 goal gate: >= 5 pp over the static code-pair baseline.
+      # Non-blocking while short; the shortfall is reported, never hidden.
+      - name: G08 goal gate (>= 5 pp over static code-pair baseline)
+        id: goal_gate
+        continue-on-error: true
+        run: |
+          python3 scripts/g08_sft_holdout_eval.py verify --receipt data/receipts/g08_sft_holdout_eval.json --no-regrade --require-gain
+      - name: Report
+        if: always()
+        run: python3 scripts/g08_sft_holdout_eval.py report --receipt data/receipts/g08_sft_holdout_eval.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: g08-sft-holdout-receipt
+          path: data/receipts/g08_sft_holdout_eval.json

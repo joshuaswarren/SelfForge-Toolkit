@@ -230,11 +230,20 @@ result. The job summary and the `airgap-verdict` artifact show the overall
 
 ```bash
 python3 tools/airgap_verdict.py RECEIPT_DIR --out verdict.json \
+  --smoke airgap-stack-receipt.json \
   --recorded darkhorse=data/receipts/darkhorse_airgap.json
 ```
 
-It fails if any receipt is missing, is of the wrong kind, has no count, counts a
-call, or says its audit did not pass.
+It fails, and names the project, if any receipt is missing, is of the wrong kind,
+has no count, counts a call, or says its audit did not pass. `--smoke` is the
+receipt of the shared run above. The verdict also fails for a project whose smoke
+there was skipped or did not pass, or whose own receipt is for another commit than
+the smoke tested. NeuralSplice's and Coreglass's audits do not write their commit,
+so the workflow adds it from the checkout they ran in.
+
+The same check then runs `tests/test_airgap_verdict.py`. It gives each project in
+turn one outbound call, a missing receipt, a skipped smoke and another commit, and
+expects exit 1 with only that project failing. The clean five must exit 0.
 
 SelfForge, NeuralSplice, Remnic and Coreglass are audited in that workflow run.
 **Darkhorse is not:** its receipt is copied from a run of its private CI, and the
@@ -243,7 +252,26 @@ verdict names that run and its date. The verdict fails when the copy is more tha
 receipts" step of a passing `airgap-stack-smoke` run in Darkhorse, and put its
 `schema`, `verdict`, `outbound_cloud_calls` and `commit` under `receipt` in
 `data/receipts/darkhorse_airgap.json`, with that run's `run_id` and start time.
+Under `smoke`, put the `verdict` and `commit` of the `darkhorse` row in the
+"print the receipt" step of the same run.
 The other fields stay out because this repository is public.
+
+## One run of all five, recorded
+
+`data/receipts/five_component_airgap.json` records one run of all five on
+Darkhorse's self-hosted runner, with no network. It has the run's URL, each
+project's row in the shared smoke with the commit it tested, and the fields of its
+own egress receipt that the verdict reads. As above, NeuralSplice's and
+Coreglass's audits do not write their commit, so it is the one checked out for
+them in that job. The same tool judges the file, by the same rules:
+
+```bash
+python3 tools/airgap_verdict.py data/receipts/five_component_airgap.json
+```
+
+Darkhorse's workflow pins the other four projects, so their commits are on their
+main branches but are not the newest. The verdict fails once the run is more than
+30 days old. The run's page opens only for people with access to Darkhorse.
 
 ## Limits of the shared run
 

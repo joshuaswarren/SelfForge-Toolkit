@@ -205,6 +205,16 @@ gate pack manifest SHA-256 it replayed
 `1.0` (330/330 across Llama-3-8B and Qwen2-7B). `tests/test_swap_parity_verdict.py` pins the entry
 to the receipt and the freshly exported gate pack.
 
+The second entry is the `base-model-2026-12-30` tag run
+[52878415153](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52878415153) at
+`04638700`: exit 0, 330/330, and a PASS parity verdict for each model, so **2/2 swaps verified**. The
+run's three artifact files are committed unchanged as
+`data/receipts/swap_replay_base_model_tag_52878415153*.json`. That commit predates the one-command
+gate (#620). [Run 52900372900](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52900372900),
+dispatched on `main` at `1ae953f4`, ran that gate too and passed; its verdicts are identical and its
+parity report differs only in `created_at`. As above, PASS is replay parity: neither model ran in
+these jobs, and it does not mean either model matches the baseline.
+
 `data/receipts/swap_replay_gate_52798309647.json` is the parity report of
 [run 52798309647](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52798309647) on
 `main` at `cb195553`, copied from its log. One command replayed the gate pack under both swaps, exit 0:

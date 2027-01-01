@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -31,7 +32,14 @@ EXTRA_BANNED = {
     # Namespaces and sections change the full name a theorem elaborates under;
     # candidates must declare the manifest's theorems directly.
     "namespace", "section", "end", "open", "example",
+    # Instances, attributes and deriving clauses silently reinterpret the very
+    # identifiers a pinned statement uses. Defs are explicit values named in
+    # the exported row; instances are not, so they are refused outright.
+    "instance", "structure", "class", "attribute", "deriving",
 }
+# Mirror of the verifier's isolated environment: no inherited LEAN_PATH, no
+# project search paths, no user config for the restatement probes either.
+PROBE_ENV = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"}
 
 
 def _sha256(data: bytes) -> str:
@@ -58,7 +66,7 @@ def _statements(entry: dict) -> set[str]:
     return {verifier.normalize_statement(item["statement"]) for item in entry["theorems"]}
 
 
-def _holdout(canonical_entries: list[dict]) -> tuple[set[str], set[str]]:
+def _holdout(canonical_entries: list[dict]) -> tuple[set[str], set[str], list[tuple[str, str]]]:
     """Reserve all of Coreglass's pinned benchmark and SelfForge verification."""
     index = json.loads(BENCHMARK_HOLDOUT.read_text(encoding="utf-8"))
     names = {name for names in benchmark.REQUIRED.values() for name in names}
@@ -73,7 +81,8 @@ def _holdout(canonical_entries: list[dict]) -> tuple[set[str], set[str]]:
         if entry["split"] == "verification":
             ids.update(_identities(entry))
             statements.update(_statements(entry))
-    return ids, statements
+    named = sorted(index["statements"].items())
+    return ids, statements, named
 
 
 def _toolchain(alias: str | None) -> tuple[str, str]:
@@ -105,14 +114,103 @@ def _validate_payload(source: str, theorems: list[dict]) -> None:
         raise verifier.SpecFormatError("only #print axioms and #check directives are permitted")
 
 
-def _sft_row(entry: dict, source: str, proof: dict, toolchain: dict, verifier_hash: str) -> dict:
+def _probe_error_lines(output: str) -> set[int]:
+    """Line numbers of probe.lean diagnostics in a kernel run's output.
+
+    Only message-leading locations count (optionally prefixed by Lean's
+    ``info:``/``information:``/``warning:``/``error:`` tag); a ``probe.lean:N:M``
+    mentioned inside a message body is never a diagnostic location.
+    """
+    pattern = r"(?m)^(?:(?:info|information|warning|error):\s*)?probe\.lean:(\d+):\d+:"
+    return {int(line) for line in re.findall(pattern, output)}
+
+
+def _probe(
+    binary: str,
+    source: str,
+    candidate_statements: list[str],
+    holdout_statements: list[tuple[str, str]],
+    prior_statements: list[tuple[str, str]],
+    timeout_ms: int,
+) -> dict | None:
+    """Ask the kernel whether a candidate restates a held-out or earlier row.
+
+    Text matching only catches verbatim copies. For everything else the probe
+    appends one `example : (S) = (C) := rfl` per pair and lets the pinned
+    kernel decide definitional equality of the two propositions — alpha-renamed
+    binders and whitespace agree, so they are rejected too. A holdout statement
+    naming an identifier the candidate never defines simply fails to elaborate
+    (no match), while a candidate actually restating the benchmark problem must
+    define that identifier and then compares definitionally equal.
+    """
+    pairs: list[dict] = [
+        {"reason": "held_out", "label": name, "stmt": stmt, "cand": cand}
+        for name, stmt in holdout_statements
+        for cand in candidate_statements
+    ] + [
+        {"reason": "duplicate", "label": row_id, "stmt": stmt, "cand": cand}
+        for row_id, stmt in prior_statements
+        for cand in candidate_statements
+    ]
+    if not pairs:
+        return None
+    body = source.splitlines(keepends=True)
+    if body and not body[-1].endswith("\n"):
+        body[-1] += "\n"
+    body.append("\n")
+    offsets = []
+    for pair in pairs:
+        offsets.append(len(body) + 1)  # 1-indexed line of the example being appended
+        body.append(f"example : ({pair['stmt']}) = ({pair['cand']}) := rfl\n")
+    with tempfile.TemporaryDirectory() as probe_dir:
+        path = Path(probe_dir) / "probe.lean"
+        path.write_text("".join(body), encoding="utf-8")
+        try:
+            proc = subprocess.run(
+                [binary, "-t0", "-DwarningAsError=true", path.name],
+                cwd=probe_dir,
+                env=PROBE_ENV,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=timeout_ms / 1000,
+                check=False,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            return {"reason": "error", "detail": f"restatement probe failed: {exc}"}
+    reported = _probe_error_lines(f"{proc.stdout}\n{proc.stderr}")
+    if reported - set(offsets):
+        # The candidate body was already kernel-verified in this environment,
+        # so any diagnostic outside the probe examples is unexpected — fail
+        # closed instead of silently shipping the row.
+        return {"reason": "error", "detail": "restatement probe reported diagnostics outside the probe examples"}
+    matched = [pairs[index] for index, offset in enumerate(offsets) if offset not in reported]
+    for reason in ("held_out", "duplicate"):
+        hits = [pair for pair in matched if pair["reason"] == reason]
+        if hits:
+            hit = hits[0]
+            detail = (
+                f"statement is a kernel-level restatement of held-out problem {hit['label']!r} "
+                f"({hit['stmt']!r})"
+                if reason == "held_out"
+                else f"statement is a kernel-level restatement of earlier row {hit['label']!r} "
+                     f"({hit['stmt']!r})"
+            )
+            return {"reason": reason, "detail": detail}
+    return None
+
+
+def _sft_row(entry: dict, source: str, proof: dict, toolchain: dict, provenance: dict) -> dict:
     source_hash = proof["sha256"]
     receipt = {
         "schema": "lean-spec-sft-proof-receipt/1",
         "proof_id": entry["id"],
         "source_sha256": source_hash,
         "toolchain": toolchain,
-        "verifier_sha256": verifier_hash,
+        "verifier_sha256": provenance["verifier"],
+        "exporter_sha256": provenance["exporter"],
+        "holdout_index_sha256": provenance["holdout_index"],
+        "manifest_sha256": provenance["manifest"],
         "status": proof["status"],
         "theorems": proof["theorems"],
     }
@@ -140,12 +238,19 @@ def export(manifest_path: Path, out: Path, lean: str | None = None) -> dict:
     manifest, entries = verifier.load_manifest(manifest_path)
     if manifest["lean"] != pinned["lean"]:
         raise verifier.ToolchainMismatch("candidate manifest must use the repository's pinned toolchain")
-    holdout_ids, holdout_statements = _holdout(canonical_entries)
+    holdout_ids, holdout_statements, holdout_named = _holdout(canonical_entries)
     binary, version = _toolchain(lean)
     toolchain = {"version": version, "archive_sha256": pinned["lean"]["archive_sha256"]}
-    verifier_hash = _sha256(Path(verifier.__file__).read_bytes())
+    provenance = {
+        "verifier": _sha256(Path(verifier.__file__).read_bytes()),
+        "exporter": _sha256(Path(__file__).read_bytes()),
+        "holdout_index": _sha256(BENCHMARK_HOLDOUT.read_bytes()),
+        "manifest": _sha256(manifest_path.read_bytes()),
+    }
     seen_sources: set[str] = set()
     seen_statements: set[str] = set()
+    seen_identities: set[str] = set()
+    prior_statements: list[tuple[str, str]] = []
     rejected = []
     dataset_hash = hashlib.sha256()
     count = 0
@@ -157,7 +262,8 @@ def export(manifest_path: Path, out: Path, lean: str | None = None) -> dict:
             for entry in sorted(entries, key=lambda item: item["id"]):
                 proof_id = entry["id"]
                 statements = _statements(entry)
-                if (entry["split"] != "training" or _identities(entry) & holdout_ids
+                identities = _identities(entry)
+                if (entry["split"] != "training" or identities & holdout_ids
                         or statements & holdout_statements):
                     rejected.append({"id": proof_id, "reason": "held_out"})
                     continue
@@ -169,7 +275,8 @@ def export(manifest_path: Path, out: Path, lean: str | None = None) -> dict:
                     rejected.append({"id": proof_id, "reason": "refused", "detail": str(exc)})
                     continue
                 source_hash = _sha256(data)
-                if source_hash in seen_sources or statements & seen_statements:
+                if (source_hash in seen_sources or statements & seen_statements
+                        or identities & seen_identities):
                     rejected.append({"id": proof_id, "reason": "duplicate"})
                     continue
                 with tempfile.TemporaryDirectory() as proof_dir:
@@ -181,12 +288,22 @@ def export(manifest_path: Path, out: Path, lean: str | None = None) -> dict:
                 if not proof["pass"] or proof["sha256"] != source_hash:
                     rejected.append({"id": proof_id, "reason": proof["status"], "detail": proof["detail"]})
                     continue
-                line = _json_bytes(_sft_row(entry, source, proof, toolchain, verifier_hash)) + b"\n"
+                candidate_statements = [item["statement"] for item in entry["theorems"]]
+                probe = _probe(
+                    binary, source, candidate_statements, holdout_named,
+                    prior_statements, entry["timeout_ms"],
+                )
+                if probe is not None:
+                    rejected.append({"id": proof_id, **probe})
+                    continue
+                line = _json_bytes(_sft_row(entry, source, proof, toolchain, provenance)) + b"\n"
                 dataset.write(line)
                 dataset_hash.update(line)
                 count += 1
                 seen_sources.add(source_hash)
                 seen_statements.update(statements)
+                seen_identities.update(identities)
+                prior_statements.extend((proof_id, item["statement"]) for item in entry["theorems"])
         staged_out.replace(out)
     return {"rows": count, "sha256": dataset_hash.hexdigest(), "rejected": rejected}
 

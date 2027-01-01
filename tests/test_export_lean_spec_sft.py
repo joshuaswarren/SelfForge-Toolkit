@@ -207,3 +207,91 @@ def test_elan_shim_is_refused(fixture_suite, tmp_path, monkeypatch):
     with pytest.raises(exporter.verifier.LeanUnavailable):
         exporter.export(fixture_suite / "manifest.json", tmp_path / "rows.jsonl")
     assert not (tmp_path / "rows.jsonl").exists()
+
+
+def test_row_receipt_seals_exporter_and_holdout_provenance(fixture_suite, tmp_path):
+    out = tmp_path / "rows.jsonl"
+    run_export(fixture_suite / "manifest.json", out)
+
+    receipt = rows(out)[0]["proof_receipt"]
+    assert receipt["exporter_sha256"] == sha256(REPO / "scripts/export_lean_spec_sft.py")
+    assert receipt["holdout_index_sha256"] == sha256(
+        REPO / "specs/kernel/lean/benchmark_holdout.json"
+    )
+    assert receipt["manifest_sha256"] == sha256(fixture_suite / "manifest.json")
+
+
+def test_alpha_renamed_holdout_statement_is_rejected_by_kernel_probe(fixture_suite, tmp_path):
+    # Renaming the bound variables defeats the whitespace-only text check, so
+    # this must be caught by the kernel-level restatement probe instead.
+    manifest_path = fixture_suite / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    proof = manifest["proofs"][0]
+    proof["id"] = "renamed-alpha"
+    proof["theorems"] = [{"name": "my_zero_add", "statement": "∀ (m : Nat), 0 + m = m"}]
+    manifest["proofs"] = [proof]
+    manifest_path.write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    (fixture_suite / "add_zero.lean").write_text(
+        "theorem my_zero_add : ∀ (m : Nat), 0 + m = m := fun m => Nat.zero_add m\n"
+        "#print axioms my_zero_add\n"
+        "#check @my_zero_add\n",
+        encoding="utf-8",
+    )
+
+    out = tmp_path / "rows.jsonl"
+    result = run_export(manifest_path, out)
+    assert result["rows"] == 0
+    rejection = result["rejected"][0]
+    assert rejection["reason"] == "held_out"
+    assert "restatement" in rejection["detail"]
+
+
+def test_identity_collision_is_a_duplicate(fixture_suite, tmp_path):
+    # A different id, path, bytes and statement but the same theorem name as an
+    # accepted row is still one training problem, not a second one.
+    manifest_path = fixture_suite / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    mul = json.loads(json.dumps(manifest["proofs"][0]))
+    mul.update({
+        "id": "mul-one",
+        "path": "mul_one.lean",
+        "property": "Multiplying by one is the identity.",
+        "theorems": [{"name": "add_zero_right", "statement": "∀ (n : Nat), n * 1 = n"}],
+    })
+    manifest["proofs"].append(mul)
+    manifest_path.write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    (fixture_suite / "mul_one.lean").write_text(
+        "theorem add_zero_right (n : Nat) : n * 1 = n := Nat.mul_one n\n"
+        "#print axioms add_zero_right\n"
+        "#check @add_zero_right\n",
+        encoding="utf-8",
+    )
+
+    out = tmp_path / "rows.jsonl"
+    result = run_export(manifest_path, out)
+    assert result["rows"] == 1
+    assert any(rejection["reason"] == "duplicate" for rejection in result["rejected"])
+
+
+def test_instance_declaration_is_refused(fixture_suite, tmp_path):
+    # An instance silently reinterprets the identifiers a pinned statement
+    # uses, so it is refused before the kernel ever runs.
+    source = fixture_suite / "add_zero.lean"
+    source.write_text(
+        source.read_text(encoding="utf-8") + "\ninstance : Inhabited Nat := ⟨0⟩\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "rows.jsonl"
+    result = run_export(fixture_suite / "manifest.json", out)
+    assert result["rows"] == 0
+    rejection = result["rejected"][0]
+    assert rejection["reason"] == "refused"
+    assert "instance" in rejection["detail"]
+
+
+def test_probe_parser_maps_diagnostics_to_example_lines():
+    output = (
+        "info: probe.lean:14:37: alternative 'zero' has not been declared\n"
+        "probe.lean:16:3: error: unknown identifier 'Bit'\n"
+    )
+    assert exporter._probe_error_lines(output) == {14, 16}

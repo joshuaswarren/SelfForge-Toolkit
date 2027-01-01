@@ -1,0 +1,38 @@
+{
+  "schema": "gen83-promotion-gate-run/3",
+  "goal": "G54",
+  "date": "2027-01-01",
+  "decision": "pending",
+  "promoted": false,
+  "supersedes": "data/receipts/gen83-promotion-gate-run-2027-01-01-v2.json",
+  "summary": "Verification turn: the producer half of the G54 promotion gates is now re-based on current main and delivered as PR #644 with the honest pending receipts. All local checks pass, but no live eval evidence exists yet, so the decision stays pending and nothing promotes Gen-8.3.",
+  "base_commit": "475ab3650ebcb8de45fea3396c01f7d15e5006d3",
+  "delivery": {
+    "pull_request": "https://github.com/joshuaswarren/SelfForge-Toolkit/pull/644",
+    "branch": "g54/gen83-promotion-evidence",
+    "carried_from": "origin/cez/1db1a084 (0f1b082, 429a11c, b55443f, bb75e03, 10a8216), rebased onto main; the gen83_ci_gate.py copy and workflow #635 already merged were dropped as duplicates",
+    "files": [
+      "scripts/gen83_eval_bundle.py",
+      "tests/test_gen83_eval_bundle.py",
+      "data/receipts/gen83-promotion-gate-run-2027-01-01.json",
+      "data/receipts/gen83-promotion-gate-run-2027-01-01-v2.json"
+    ]
+  },
+  "verification": [
+    {"check": "pytest tests/test_gen83_eval_bundle.py tests/test_gen83_ci_gate.py tests/test_gen83_compare_and_promote.py -q", "result": "54 passed"},
+    {"check": "python3 scripts/gen83_ci_gate.py negative-control", "result": "11/11 planted-broken bundles hold + vacuous pending, exit 0"},
+    {"check": "python3 scripts/gen83_ci_gate.py check --base origin/main", "result": "exit 0; 12B-Dense/30B-Dense/35B-A3B all unevaluated/hold at data/receipts/gen83/<family>/receipt.json; 'no Gen-8.3 promotion evidence in the tree and the publishing surface is untouched'"},
+    {"check": "ruff check scripts/gen83_eval_bundle.py tests/test_gen83_eval_bundle.py", "result": "All checks passed"}
+  ],
+  "cross_checks": [
+    "main's data/receipts/gen83_35b_a3b_forge_receipt.json: forge_job_id dh-57db786d6e114a63996f13a84abecf54, adapter_model.safetensors sha256 ac7eedc81d350155cc7ce0148cfa599de9446f25075d10a1216b81eb11770bf9 — matches the artifact reference in the v2 receipt's next_run",
+    "origin/main already contains the gate (scripts/gen83_ci_gate.py via #635), the Forge run receipts (#634/#636/#641) and configs/docs gen83-promotion-ci identical to the branch copies"
+  ],
+  "done_criteria_state": {
+    "beats_gen82_on_optbench": "no evidence: the 35B-A3B adapter was never evaluated; no Gen-8.2 baseline bundles exist in the repo",
+    "canary_48_of_50": "no evidence: the canary-50 task file (canary-01..50) is not committed anywhere",
+    "zero_prefix_leaks": "no evidence: no eval run has been performed",
+    "capacity_probes": "unchanged from the v2 receipt: no GPU host reachable from the local CPU worker (all remote GPU hosts unreachable, no hosted GPU provider configured); this host has no GPU/torch"
+  },
+  "next_run": "unchanged from the v2 receipt: on a GPU host with the 35B-A3B adapter served, run muse_glimmer_optbench_v4_endpoint.py, then gen83_eval_bundle.py --family 35B-A3B --generation 8.3 --artifact-sha256 ac7eedc8… (dh-57db786d), then the same with --generation 8.2 for the pinned baseline, then scripts/gen83_ci_gate.py check --base origin/main. The gate holds and publishing stays blocked until all three families pass."
+}

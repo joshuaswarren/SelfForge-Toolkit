@@ -155,6 +155,88 @@ def test_bad_arguments_leave_no_earlier_verdict(receipts):
     assert not (receipts.parent / "verdict.json").exists()
 
 
+def combined(receipts, **fields):
+    """The five receipts as one run of all five, in one file."""
+    data = {
+        "schema": gate.COMBINED_SCHEMA, "repository": "joshuaswarren/darkhorse", "run_id": 7,
+        "ci_run_url": "https://github.com/joshuaswarren/darkhorse/actions/runs/7",
+        "recorded_at": (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(),
+        "verdict": "PASS", "components_total": 5, "components_passed": 5, "components_skipped": 0,
+        "outbound_call_count": 0,
+        "components": {name: {"commit": "a" * 40, "shared_run": {"verdict": "PASS", "outbound_cloud_calls": 0},
+                              "receipt": json.loads((receipts / f"{name}.json").read_text())} for name in NAMES},
+    }
+    path = receipts.parent / "combined.json"
+    path.write_text(json.dumps({**data, **fields}))
+    return path
+
+
+def change_row(path, name, **fields):
+    data = json.loads(path.read_text())
+    data["components"][name] |= fields
+    path.write_text(json.dumps(data))
+
+
+def test_a_clean_combined_receipt_passes(receipts, capsys):
+    code, result = run(combined(receipts))
+    assert (code, result["verdict"], result["outbound_cloud_calls"]) == (0, "PASS", 0)
+    assert set(result["components"]) == set(stack.COMPONENTS)
+    assert "joshuaswarren/darkhorse run 7" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("fields", [
+    {"schema": "other/1"}, {"run_id": None}, {"recorded_at": "2020-01-01T00:00:00+00:00"}, {"ci_run_url": None},
+    {"ci_run_url": "https://github.com/joshuaswarren/darkhorse/actions/runs/8"}, {"verdict": "INCOMPLETE"},
+    {"components_passed": 4}, {"components_skipped": 1}, {"components_skipped": None}, {"components_skipped": False},
+    {"outbound_call_count": 1}, {"outbound_call_count": None}, {"components": None}, {"components": []},
+])
+def test_a_combined_receipt_that_is_not_one_clean_run_fails(receipts, fields):
+    code, result = run(combined(receipts, **fields))
+    assert (code, result["verdict"], failed(result)) == (1, "FAIL", list(NAMES))
+
+
+@pytest.mark.parametrize("name", NAMES)
+@pytest.mark.parametrize("fields, calls", [
+    ({"commit": None}, 0), ({"commit": "main"}, 0), ({"receipt": None}, None), ({"shared_run": None}, None),
+    ({"shared_run": {"verdict": "PASS", "outbound_cloud_calls": None}}, None),
+    ({"shared_run": {"verdict": "PASS", "outbound_cloud_calls": 1}}, 1),
+    ({"shared_run": {"verdict": "NOT RUN", "outbound_cloud_calls": 0}}, 0),
+])
+def test_one_bad_project_in_a_combined_receipt_fails_whatever_its_totals_say(receipts, name, fields, calls):
+    path = combined(receipts)
+    change_row(path, name, **fields)
+    code, result = run(path)
+    assert (code, result["outbound_cloud_calls"], failed(result)) == (1, calls, [name])
+
+
+@pytest.mark.parametrize("name", NAMES)
+def test_a_project_missing_from_a_combined_receipt_or_with_a_call_fails(receipts, name):
+    path = combined(receipts)
+    data = json.loads(path.read_text())
+    receipt = data["components"][name]["receipt"]
+    change_row(path, name, receipt={**receipt, gate.RECEIPTS[name].count: 1})
+    code, result = run(path)
+    assert (code, result["outbound_cloud_calls"], failed(result)) == (1, 1, [name])
+    del data["components"][name]
+    path.write_text(json.dumps(data))
+    code, result = run(path)
+    assert (code, result["outbound_cloud_calls"], failed(result)) == (1, None, [name])
+
+
+def test_a_combined_receipt_takes_no_recorded_stand_in(receipts):
+    with pytest.raises(SystemExit) as stopped:
+        run(combined(receipts), *record(receipts))
+    assert stopped.value.code == 2
+
+
+def test_the_committed_combined_receipt_passes():
+    path = ROOT / "data/receipts/five_component_airgap.json"
+    # Judged at its own date, as the Darkhorse record below.
+    when = datetime.fromisoformat(json.loads(path.read_text())["recorded_at"])
+    result = gate.verdict(path, {}, when)
+    assert (result["verdict"], result["outbound_cloud_calls"], failed(result)) == ("PASS", 0, [])
+
+
 def test_the_committed_darkhorse_record_is_a_clean_receipt():
     data = json.loads((ROOT / "data/receipts/darkhorse_airgap.json").read_text())
     assert gate.judge(data["receipt"], gate.RECEIPTS["darkhorse"]) == (0, None)

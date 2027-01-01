@@ -245,6 +245,22 @@ receipts" step of a passing `airgap-stack-smoke` run in Darkhorse, and put its
 `data/receipts/darkhorse_airgap.json`, with that run's `run_id` and start time.
 The other fields stay out because this repository is public.
 
+## One run of all five, recorded
+
+`data/receipts/five_component_airgap.json` records one run of all five on
+Darkhorse's self-hosted runner, with no network. It has the run's URL, each
+project's commit, the result of its step in the shared run, and the fields of its
+own egress receipt that the verdict reads. The same tool judges it, by the same
+rules:
+
+```bash
+python3 tools/airgap_verdict.py data/receipts/five_component_airgap.json
+```
+
+Darkhorse's workflow pins the other four projects, so their commits are on their
+main branches but are not the newest. The verdict fails once the run is more than
+30 days old. The run's page opens only for people with access to Darkhorse.
+
 ## Limits of the shared run
 
 What it does not show:

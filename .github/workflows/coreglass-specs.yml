@@ -1,0 +1,63 @@
+name: Coreglass spec v1
+
+# The Coreglass spec v1 bundle, checked by Coreglass's own runner. specs/ of one pinned commit of
+# joshuaswarren/coreglass holds the kernel numerics, GPU register, Neural Engine safety and ANE
+# hardware packs, and the same commit holds the runner, `coreglass check-specs`. A missing pack, a
+# violation, or a planted violation the runner lets through fails this check.
+#
+# It also judges this tree: a tracked GPU or ANE kernel outside tests/fixtures/ needs a matching
+# <source>.coreglass.json with its measurements. No path filter: every pull request gets a result.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  # A full commit of joshuaswarren/coreglass. To move it: pick a commit, run the gate locally
+  # (python3 tools/ci_coreglass_specs.py --coreglass <checkout> --pin <commit>), then change it here.
+  COREGLASS_PIN_SHA: e6e184091e1b6eb18b1460058c838c20590d2b11
+
+jobs:
+  coreglass-spec-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Anonymous fetch of a public repository. The gate re-reads HEAD and refuses a checkout that
+      # is not the pin.
+      - name: fetch the pinned coreglass (spec bundle and runner)
+        run: |
+          set -euo pipefail
+          coreglass="${RUNNER_TEMP:?}/coreglass"
+          git init -q "$coreglass"
+          git -C "$coreglass" fetch -q --depth 1 https://github.com/joshuaswarren/coreglass.git "$COREGLASS_PIN_SHA"
+          git -C "$coreglass" checkout -q --detach FETCH_HEAD
+
+      - name: Coreglass spec runner (tracked kernels, pinned bundle, planted violations)
+        run: |
+          python3 tools/ci_coreglass_specs.py \
+            --coreglass "${RUNNER_TEMP:?}/coreglass" \
+            --pin "$COREGLASS_PIN_SHA" \
+            --report "$RUNNER_TEMP/coreglass-spec-report.json"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        continue-on-error: true
+        with:
+          name: coreglass-spec-report
+          path: ${{ runner.temp }}/coreglass-spec-report.json
+          if-no-files-found: ignore

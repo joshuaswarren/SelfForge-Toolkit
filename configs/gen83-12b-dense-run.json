@@ -1,0 +1,64 @@
+{
+  "schema": "selfforge-gen83-run-config/1",
+  "family": "12B-Dense",
+  "generation": "8.3",
+  "purpose": "Gen-8.3 SelfForge-12B-Dense supervised fine-tune dispatched through Darkhorse Forge on included-credit GPUs; zero metered spend",
+  "base_model": {
+    "repo": "google/gemma-4-12B-it",
+    "revision": "43c9d014b231474fa7212dbb48a762566c2b255d",
+    "license": "apache-2.0",
+    "quant": "nf4-double"
+  },
+  "dataset": {
+    "path": "data/gen83_12b_dense_corpus.jsonl",
+    "builder": "scripts/gen83_12b_dense_corpus.py",
+    "sha256": "c60cd5fe8f39f3a0c79a120d3c9605431288dd7a644e9f2e92889a268478efab",
+    "rows": 729,
+    "train_rows": 649,
+    "val_rows": 80,
+    "sources": [
+      "data/lxe_inference_techniques_pairs.jsonl",
+      "data/applesilicon_m5m6_specialist_pairs.jsonl",
+      "data/agentic_safety_calib.jsonl",
+      "general-5-shaped synthetic rows (seeded)"
+    ],
+    "heldout_suites_used": []
+  },
+  "training": {
+    "seq_len": 1024,
+    "epochs": 1,
+    "lr": 0.000015,
+    "lora_r": 64,
+    "lora_alpha": 128,
+    "lora_dropout": 0.05,
+    "target_modules": ".*language_model.*\\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)$",
+    "batch": 1,
+    "grad_accum": 8,
+    "optim": "adamw_fused",
+    "seed": 10815,
+    "train_on": "assistant_tokens_only",
+    "checkpoint": "peft adapter (safetensors), not merged"
+  },
+  "forge_dispatch": {
+    "queue_provider": "colab",
+    "gpu": "L4",
+    "tier_policy": "free_only",
+    "allow_paid": false,
+    "budget_usd": "0",
+    "allow_cloud": true,
+    "budget_units": "40",
+    "timeout_s": 7200,
+    "driver": "tools/gen83_forge_dispatch.py",
+    "script": "scripts/gen83_12b_dense_forge_train.py"
+  },
+  "acceptance": {
+    "checkpoint_loads_and_generates": "trainer reloads the saved adapter and completes one real generation before exiting 0",
+    "forge_job_state": "succeeded",
+    "metered_spend_usd": 0,
+    "eval_suite_after_promotion": "scripts/gen83_compare_and_promote.py (outside this run)"
+  },
+  "notes": [
+    "Hyperparameters follow configs/five-domain.json SelfForge-12B (lr 1.5e-5, dropout 0.05) and the Forge defaults (LoRA r64/alpha128).",
+    "This run trains the candidate checkpoint; the Gen-8.3 vs Gen-8.2 release decision stays with the offline compare-and-promote gate."
+  ]
+}

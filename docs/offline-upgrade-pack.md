@@ -40,7 +40,8 @@ cp -rL raw/remnic dist/remnic
 ```
 
 That packs source only. Add build output and dependencies to `dist/remnic` if
-the target needs them: it cannot download any.
+the target needs them: it cannot download any. The manifest may be 16 MiB at
+most, which is roughly 90,000 files.
 
 Keep `release.key` off the target machines. Copy `release.key.pub` to them once,
 by a route you trust, and not along with a bundle: whoever can replace both can
@@ -58,8 +59,9 @@ python3 scripts/offline_upgrade_pack.py apply /media/usb/stack-2027.1.tar \
 
 The source can also be `http://10.0.0.5:8000/stack-2027.1.tar`, a mirror at a
 loopback or private IP address. Host names, public and link-local addresses,
-HTTPS, proxies and redirects are refused or not used. `verify` does the same
-checks and installs nothing.
+HTTPS, proxies and redirects are refused or not used. `verify` makes
+the same checks on the bundle and installs nothing. It does not look at the
+installed release, so only `apply` refuses an older one.
 
 ```text
 /opt/stack/current -> releases/2027.1

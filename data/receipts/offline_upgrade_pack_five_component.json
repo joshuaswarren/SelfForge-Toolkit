@@ -18,7 +18,7 @@
     "version": "2027.1-proof",
     "sequence": 1,
     "files": 19607,
-    "bytes": 455741440,
+    "tar_bytes": 455741440,
     "sha256": "43f3da18cf0f346a48ea71a1a9058ee04d858216be70b78155b391e2063703a6",
     "second_build_identical": true
   },

@@ -377,6 +377,54 @@ def test_an_exclude_that_does_not_fit_is_refused(tmp_path, exclude, reason):
     assert not (tmp_path / "b.tar").exists()
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads every folder")
+def test_a_folder_that_cannot_be_read_is_refused_not_left_out(tmp_path):
+    source, out = tmp_path / "src", tmp_path / "b.tar"
+    (source / "sub").mkdir(parents=True)
+    (source / "a").write_text("a")
+    (source / "sub" / "b").write_text("b")
+    (source / "sub").chmod(0)
+    try:
+        with pytest.raises(oup.PackError, match="sub: cannot be read"):
+            oup.build({"remnic": source}, "1", 1, SECRET, out)
+    finally:
+        (source / "sub").chmod(0o755)
+    assert not out.exists()
+
+
+def test_the_manifest_is_not_parsed_before_its_signature_is_checked(tmp_path, monkeypatch):
+    bundle = make(tmp_path, "1", 1)
+    monkeypatch.setattr(oup, "_check_manifest", lambda raw: pytest.fail("parsed"))
+    with pytest.raises(oup.PackError, match="signature"):
+        oup.read_bundle(bundle, ed25519.publickey(bytes(32)))
+
+
+def test_current_moves_by_one_replace_after_the_release_is_in_place(tmp_path, stack, monkeypatch):
+    bundle, moves, replace = make(tmp_path, "1.1", 6), [], os.replace
+
+    def watched(source, target):
+        assert os.readlink(stack / "current") == "releases/1.0"
+        assert (Path(source).parent.parent / os.readlink(source) / "remnic" / "bin" / "run").is_file()
+        moves.append(Path(target))
+        replace(source, target)
+
+    monkeypatch.setattr(os, "replace", watched)
+    oup.apply(str(bundle), PUBLIC, stack)
+    assert moves == [stack / "current"] and os.readlink(stack / "current") == "releases/1.1"
+
+
+def test_exclude_works_from_the_command_line(tmp_path):
+    key, source, out = tmp_path / "k", tmp_path / "src", tmp_path / "b.tar"
+    key.write_text(SECRET.hex())
+    source.mkdir()
+    (source / "keep").write_text("x")
+    (source / "drop").write_text("x")
+    built = cli("build", "--component", f"remnic={source}", "--version", "1", "--sequence", 1, "--secret-key", key,
+                "--out", out, "--exclude", "remnic/drop")
+    assert built.returncode == 0, built.stderr
+    assert [entry["path"] for entry in oup.read_bundle(out, PUBLIC)["files"]] == ["remnic/keep"]
+
+
 # ---- command line --------------------------------------------------------------------
 
 def cli(*args, gate=()) -> subprocess.CompletedProcess:

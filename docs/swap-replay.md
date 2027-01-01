@@ -8,7 +8,15 @@ uv run scripts/swap_replay_gate.py --out parity.json
 
 It exports the gate reference, downloads each pinned tokenizer on first use, replays every swap
 and writes the receipt. It exits 0 only when every workflow eval, failure record and recall probe
-passes on every swap as frozen, and 4 when the replay ran below 100% or deviates from the baseline. The gate reference is curated, with three
+passes on every swap as frozen, and 4 when a swap or suite is missing, was not replayed, is below 100%
+or deviates from the baseline. Exit 1 is a refusal, with no receipt.
+
+The receipt's `gate` block is the verdict: `commit` is the commit under test, `uncommitted_changes` the
+tracked files that differed from it (empty on a clean checkout), and `swaps` has `passed`, `total` and
+`parity` per swap for `workflow_evals`, `failure_datasets` and `memory_recall`, or null where nothing was
+replayed. Outside a git checkout the command refuses, because it could not name the commit.
+
+The gate reference is curated, with three
 verdicts corrected, and no model is run: 100% here is not a model's score. The answers of
 Llama-3-8B and Qwen2-7B score 48% and 60% (see [the live run](#the-live-run-the-models-own-pass-rates));
 Qwen4-35B-A3B and Gemma-4-12B-it have no live run.
@@ -52,7 +60,8 @@ records that command on a fresh clone at `80a59a8`, exit 0, 4/4 swaps verified:
 | Gemma-4-12B-it | `google/gemma-4-12B-it` at `43c9d014` | 158/158 | 3/3 | 4/4 | 0 |
 
 Its `receipt` is the command's output unchanged. The fields around it (command, commit, revisions,
-exit code) were added when it was recorded; the command does not write them.
+exit code) were added when it was recorded, before the command wrote the commit and the `gate.swaps`
+counts itself.
 
 The rest of this page describes the parts.
 

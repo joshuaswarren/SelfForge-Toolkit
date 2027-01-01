@@ -5,6 +5,7 @@ their digests replace the pinned ones; CI runs the command on the real files.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -291,6 +292,95 @@ def test_a_suite_missing_from_either_side_is_a_deviation(kind):
         gate.deviations(receipt, inputs, {**baseline, "suites": []})
 
 
+def test_the_receipt_names_the_commit_and_counts_each_suite_per_swap(folder, capsys):
+    head = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True, check=True)
+    assert gate.main(["--tokenizer-dir", str(folder)]) == 0
+    verdict = json.loads(capsys.readouterr().out)["gate"]
+    assert verdict["commit"] == head.stdout.strip()
+    assert verdict["swaps"] == [
+        {"model": model, "pass": True,
+         "workflow_evals": {"passed": 158, "total": 158, "parity": 1.0},
+         "failure_datasets": {"passed": 3, "total": 3, "parity": 1.0},
+         "memory_recall": {"passed": 4, "total": 4, "parity": 1.0}} for model in FOUR]
+
+
+def test_the_commit_is_the_checkouts_own_and_its_changes_are_listed(tmp_path):
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull}
+    def git(*arguments):
+        return subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@example.com",
+                               *arguments], env=env, capture_output=True, text=True, check=True).stdout.strip()
+    with pytest.raises(gate.up.PackError, match="commit under test"):
+        gate.tested_commit(tmp_path)
+    git("init", "-q")
+    (tmp_path / "tracked").write_text("a")
+    (tmp_path / "export").mkdir()
+    git("add", ".")
+    git("-c", "commit.gpgsign=false", "commit", "-q", "-m", "one")
+    assert gate.tested_commit(tmp_path) == (git("rev-parse", "HEAD"), [])
+    (tmp_path / "tracked").write_text("b")
+    assert gate.tested_commit(tmp_path)[1] == ["tracked"]
+    with pytest.raises(gate.up.PackError, match="not the top"):
+        gate.tested_commit(tmp_path / "export")
+
+
+@pytest.mark.parametrize("gone", FOUR)
+def test_a_swap_missing_from_the_manifest_fails_the_command(folder, tmp_path, capsys, gone):
+    manifest = json.loads(gate.MANIFEST.read_text())
+    manifest["models"] = [entry for entry in manifest["models"] if entry["id"] != gone]
+    gate.MANIFEST.write_text(json.dumps(manifest))
+    out = tmp_path / "parity.json"
+    assert gate.main(["--out", str(out), "--tokenizer-dir", str(folder)]) == 4
+    receipt = json.loads(out.read_text())
+    # The three swaps that ran are at 100%; only the absent one fails it.
+    assert receipt["pass"] is True and receipt["aggregate"]["pass_rate"] == 1.0
+    verdict = receipt["gate"]
+    assert verdict["pass"] is False and (verdict["verified_swaps"], verdict["required_swaps"]) == (3, 4)
+    assert {"model": gone, "pass": False, **dict.fromkeys(gate.SUITES)} in verdict["swaps"]
+    assert f"DEVIATION: {gone}: no suite was replayed" in capsys.readouterr().err
+
+
+def missing(entry: dict, kind: str) -> None:
+    entry["suites"] = [suite for suite in entry["suites"] if suite["kind"] != kind]
+
+
+def skipped(entry: dict, kind: str) -> None:
+    next(suite for suite in entry["suites"] if suite["kind"] == kind).update(passed=0, failed=0, total=0)
+
+
+def below(entry: dict, kind: str) -> None:
+    suite = next(suite for suite in entry["suites"] if suite["kind"] == kind)
+    suite.update(passed=suite["passed"] - 1, failed=1)
+
+
+REPLAYED: list[dict] = []  # one real replay, shared by the cases below
+
+
+@pytest.mark.parametrize("key", gate.SUITES)
+@pytest.mark.parametrize("damage", [missing, skipped, below])
+@pytest.mark.parametrize("frozen", [True, False])
+def test_a_suite_missing_skipped_or_below_parity_on_one_swap_fails_the_command(
+        folder, monkeypatch, capsys, key, damage, frozen):
+    kind, _, label = gate.SUITES[key]
+    replay = gate.sr.replay_pack
+
+    def damaged(*arguments):
+        if not REPLAYED:
+            REPLAYED.append(replay(*arguments))
+        receipt = copy.deepcopy(REPLAYED[0])
+        damage(receipt["swaps"][2], kind)
+        return receipt
+    monkeypatch.setattr(gate.sr, "replay_pack", damaged)
+    if not frozen:  # the counts alone have to fail it, also when the baseline was weakened to match
+        monkeypatch.setattr(gate, "deviations", lambda *arguments: [])
+    assert gate.main(["--tokenizer-dir", str(folder)]) == 4
+    captured = capsys.readouterr()
+    verdict = json.loads(captured.out)["gate"]
+    assert verdict["pass"] is False and verdict["verified_swaps"] == 3
+    assert [swap["pass"] for swap in verdict["swaps"]] == [True, True, False, True]
+    assert (verdict["swaps"][2][key] is None) is (damage is not below)
+    assert (f"{label} NOT REPLAYED" in captured.err) is (damage is not below)
+
+
 def test_a_second_models_key_is_refused_and_does_not_hide_the_first(folder, capsys):
     text = gate.MANIFEST.read_text()
     gate.MANIFEST.write_text(text.replace('"models":', '"models": [{"id": "example/Unknown-9B"}], "models":', 1))
@@ -331,7 +421,7 @@ def test_a_drop_that_loses_a_frozen_swap_fails(folder, tmp_path, monkeypatch, ca
     assert gate.main(["--tokenizer-dir", str(folder)]) == 4
     captured = capsys.readouterr()
     receipt = json.loads(captured.out)
-    assert receipt["gate"]["verified_swaps"] == receipt["gate"]["required_swaps"] == len(files)
+    assert (receipt["gate"]["verified_swaps"], receipt["gate"]["required_swaps"]) == (len(files), len(files) + 1)
     assert receipt["gate"]["pass"] is False
     assert receipt["gate"]["baseline_deviations"] == [
         f"{GEMMA4}: no suite was replayed, the frozen baseline has this swap"]
@@ -421,6 +511,10 @@ def test_ci_gate_step_fails_on_a_deviation_and_names_it(tmp_path, gate_exit, ori
     found = ["memory_recall suite remnic: probes SHA-256 is a, the frozen baseline has b"] if gate_exit else []
     receipt = {"gate": {"pass": not gate_exit, "verified_swaps": 2, "required_swaps": 2, "baseline_deviations": found},
                "swaps": [{"model": LLAMA}, {"model": QWEN}]}
+    full = {"passed": 3, "total": 3, "parity": 1.0}
+    receipt["gate"].update(commit="c" * 40, swaps=[
+        {"model": LLAMA, **dict.fromkeys(gate.SUITES, full)},
+        {"model": QWEN, **dict.fromkeys(gate.SUITES, full), "memory_recall": None}])
     (tmp_path / "gate.json").write_text(json.dumps(receipt))
     done, summary, _ = run_step(tmp_path, "gate", {"python3": f"""
 case "$*" in
@@ -429,6 +523,10 @@ case "$*" in
 esac
 """})
     assert (done.returncode != 0) is fails, done.stderr
+    if gate_exit != 1:
+        assert f"- Commit: {'c' * 40}" in summary and f"| {LLAMA} | 3/3 | 3/3 | 3/3 |" in summary
+        assert f"| {QWEN} | 3/3 | 3/3 | not replayed |" in summary
+        assert json.dumps(receipt) in done.stdout  # the log keeps the receipt
     if gate_exit == 4:
         assert f"::error::Swap replay gate: {found[0]}" in done.stdout and f"- Deviation: {found[0]}" in summary
         assert "FAIL" in summary

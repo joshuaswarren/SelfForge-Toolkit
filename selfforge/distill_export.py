@@ -424,12 +424,20 @@ def export_batch(traces: Sequence[dict[str, Any]], families: Sequence[str], *,
     """
     if prescreened is not None and (not isinstance(prescreened, str) or not prescreened.strip()):
         raise DistillExportError("prescreened must name the oracle that graded the batch")
+    if prescreened is not None and oracle_receipts is not None:
+        # Ambiguous: which evidence admitted the row? Pick one, never both.
+        raise DistillExportError("pass prescreened or oracle receipts, not both")
     if oracle_receipts is None and prescreened is None:
         raise DistillExportError(
             "no oracle receipts: a rollout reaches SFT only with a pass from each of "
             + ", ".join(ORACLES)
             + " (scripts/verify_594b_rollouts.py)"
         )
+    if oracle_receipts is not None and source_digests is None:
+        # Without the source line digests nothing can be checked against the
+        # receipt's `input_sha256`, and a row would carry a provenance claim
+        # that was never verified.
+        raise DistillExportError("oracle receipts need the source line digests")
     if source_digests is not None and len(source_digests) != len(traces):
         raise DistillExportError("source digests do not line up with the batch rows")
     index = oracle_index(oracle_receipts or ())
@@ -476,7 +484,7 @@ def export_batch(traces: Sequence[dict[str, Any]], families: Sequence[str], *,
                 for name in failing_oracles(receipt):
                     failing[name] = failing.get(name, 0) + 1
                 continue
-            if source_digests is not None and digests[1] != source_digests[index_]:
+            if digests[1] != source_digests[index_]:
                 raise DistillExportError(
                     f"line {index_ + 1}: oracle receipt input_sha256 {digests[1]} "
                     f"does not match the source rollout line {source_digests[index_]}"
@@ -611,7 +619,7 @@ def compare_artifact(expected: Path, actual: Path, families: Sequence[str]) -> N
     the source batch, so a row edited in place with recomputed digests still
     fails here.
     """
-    names = artifact_files(families)
+    names = [*artifact_files(families), "SHA256SUMS"]
     missing = [name for name in names if not (actual / name).is_file()]
     if missing:
         raise DistillExportError(f"artifact is missing {', '.join(missing)}")
@@ -621,6 +629,18 @@ def compare_artifact(expected: Path, actual: Path, families: Sequence[str]) -> N
     ]
     if changed:
         raise DistillExportError(f"artifact does not match its source rollouts: {', '.join(changed)}")
+    # The published SHA256SUMS must describe the files actually present, so a
+    # hand-edited checksum file cannot pass while claiming integrity.
+    listed: dict[str, str] = {}
+    for line in (actual / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+        digest, _, name = line.partition("  ")
+        if name:
+            listed[name] = digest
+    if set(listed) != set(artifact_files(families)):
+        raise DistillExportError("SHA256SUMS does not list exactly the artifact files")
+    for name, digest in listed.items():
+        if hashlib.sha256((actual / name).read_bytes()).hexdigest() != digest:
+            raise DistillExportError(f"SHA256SUMS does not match {name}")
 
 
 # ---------------------------------------------------------------------------
@@ -680,12 +700,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             receipt = write_outputs(receipt, families, stage)
             if args.verify is not None:
                 compare_artifact(stage, args.verify, families)
-            else:
-                # Publish file by file with an atomic replace, so a re-run over
-                # an existing artifact directory swaps each file whole.
-                args.out_dir.mkdir(parents=True, exist_ok=True)
+            elif args.out_dir.is_dir() and any(args.out_dir.iterdir()):
+                # A populated target cannot be swapped by rename, so move the
+                # files in one pass; every file is written before any replace.
                 for name in [*artifact_files(families), "SHA256SUMS"]:
                     os.replace(stage / name, args.out_dir / name)
+            else:
+                # Otherwise the whole directory appears at once, or not at all.
+                args.out_dir.parent.mkdir(parents=True, exist_ok=True)
+                stage.rename(args.out_dir)
     except (OSError, ValueError) as exc:
         return _refusal(str(exc), args)
     if args.receipt is not None:

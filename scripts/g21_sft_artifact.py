@@ -61,17 +61,24 @@ def build(samples: bytes, receipts: bytes, out: Path) -> dict[str, Any]:
     export = distill_export.export_batch(traces, FAMILIES, prescreened=GATE_ORACLE)
     if export["batch"]["verified"] != counts.total() or export["unrenderable"]:
         raise ValueError(f"not every approved rollout renders for both students: {export['unrenderable']}")
+
+    # Check the row order before anything is written, so a mismatch never
+    # leaves a half-built artifact on disk for a caller that uses ``build``
+    # directly instead of the staging ``main``.
+    source_hashes = [rollout["trace_sha256"] for rollout in rollouts]
+    for family in FAMILIES:
+        rows = export["families"][family]["rows"]
+        if [row["trace_sha256"] for row in rows] != source_hashes:
+            raise ValueError(f"{family}: SFT rows do not match the source rollout hashes")
+
     distill_export.write_outputs(export, FAMILIES, out)
 
-    source_hashes = [rollout["trace_sha256"] for rollout in rollouts]
     families = {}
     for family in FAMILIES:
         # ``out`` is artifact-relative, so resolve it against the artifact dir.
         path = out / export["families"][family]["out"]
         data = path.read_bytes()
         rows = [json.loads(line) for line in io.BytesIO(data)]
-        if [row["trace_sha256"] for row in rows] != source_hashes:
-            raise ValueError(f"{family}: SFT rows do not match the source rollout hashes")
         families[family] = {
             "file": path.name, "sha256": _sha(data), "rows": len(rows),
             # Repeated samples of one prompt can agree; report it instead of hiding it in the row count.

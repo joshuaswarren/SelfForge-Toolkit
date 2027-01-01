@@ -427,6 +427,43 @@ def test_one_failing_oracle_excludes_the_rollout_and_records_which(tmp_path):
     assert row["trace_id"] == "teacher-a"
 
 
+def test_receipts_without_source_digests_refuse(tmp_path):
+    """An unchecked receipt would let a row carry an unverified provenance claim."""
+    trace = valid_trace()
+    batch = write_batch(tmp_path / "batch.jsonl", [trace])
+    sidecar = receipts_for(batch, [trace])
+    with pytest.raises(ValueError, match="oracle receipts need the source line digests"):
+        export_batch([trace], ["SelfForge-12B"], oracle_receipts=load_receipts(sidecar))
+
+
+def test_prescreened_and_receipts_together_refuse(tmp_path):
+    """Two admission paths at once leave it unclear which evidence counted."""
+    trace = valid_trace()
+    sidecar = receipts_for(write_batch(tmp_path / "batch.jsonl", [trace]), [trace])
+    with pytest.raises(ValueError, match="prescreened or oracle receipts, not both"):
+        export_batch([trace], ["SelfForge-12B"],
+                     oracle_receipts=load_receipts(sidecar), prescreened="gate")
+
+
+def test_prescreened_refuses_an_empty_name(tmp_path):
+    with pytest.raises(ValueError, match="prescreened must name the oracle"):
+        export_batch([valid_trace()], ["SelfForge-12B"], prescreened="   ")
+
+
+def test_verify_rejects_a_tampered_sha256sums(tmp_path):
+    """A hand-edited checksum file must not pass as an intact artifact."""
+    traces = [valid_trace()]
+    batch = write_batch(tmp_path / "batch.jsonl", traces)
+    sidecar = receipts_for(batch, traces)
+    out = tmp_path / "out"
+    assert main([str(batch), "--model", "SelfForge-12B", "--oracle-receipts", str(sidecar),
+                 "--out-dir", str(out)]) == 0
+    sums = out / "SHA256SUMS"
+    sums.write_text(sums.read_text().replace("distill-sft-12b.jsonl", "other.jsonl"))
+    with pytest.raises(ValueError, match="SHA256SUMS does not list exactly"):
+        compare_artifact(out, out, ["SelfForge-12B"])
+
+
 def test_an_unbindable_receipt_is_excluded_without_blaming_an_oracle(tmp_path):
     """A receipt whose digests are unusable binds to nothing, so no oracle is blamed."""
     trace = valid_trace()
@@ -560,10 +597,19 @@ def test_compare_artifact_names_the_files_that_differ(tmp_path):
     families = ["SelfForge-12B"]
     (tmp_path / "a").mkdir()
     (tmp_path / "b").mkdir()
-    for directory in ("a", "b"):
-        (tmp_path / directory / "distill-sft-12b.jsonl").write_text("x\n")
-        (tmp_path / directory / "receipt.json").write_text("{}\n")
-        (tmp_path / directory / "SHA256SUMS").write_text("s\n")
+    def write(directory, *, body="x\n", sums=None):
+        art = tmp_path / directory
+        (art / "distill-sft-12b.jsonl").write_text(body)
+        (art / "receipt.json").write_text("{}\n")
+        listed = sums if sums is not None else {
+            "distill-sft-12b.jsonl": hashlib.sha256(body.encode()).hexdigest(),
+            "receipt.json": hashlib.sha256(b"{}\n").hexdigest(),
+        }
+        (art / "SHA256SUMS").write_text(
+            "".join(f"{digest}  {name}\n" for name, digest in sorted(listed.items())))
+
+    write("a")
+    write("b")
     # A source file sitting beside the artifact is not part of the comparison.
     (tmp_path / "b" / "verified-rollout-batch.jsonl").write_text("source\n")
     compare_artifact(tmp_path / "a", tmp_path / "b", families)

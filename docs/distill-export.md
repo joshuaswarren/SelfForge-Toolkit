@@ -37,12 +37,18 @@ Neither writes a file on refusal, and both produce a checksummed artifact.
    `input_sha256` (the exact source line), and the line digest is checked
    against the batch, so a receipt for one line cannot admit another.
 
+   Receipts are only meaningful with the batch line digests, so passing
+   `oracle_receipts` without `source_digests` refuses: otherwise a row could
+   carry an `input_sha256` that nothing checked.
+
    The one escape is `prescreened`: a caller that already graded every unit
    with its own oracle (the 594B sampler does, unit by unit, before keeping it)
    passes the oracle's name. It is recorded under `oracle.prescreened`, the rows
    carry no `oracles` passes because none were produced, and an empty name is
-   refused. It exists so that prescreened data is labelled, not so a plain batch
-   can skip the gate — `scripts/distill_export.py` never sets it.
+   refused. Passing `prescreened` together with receipts refuses — two
+   admission paths at once leave it unclear which evidence admitted a row. It
+   exists so that prescreened data is labelled, not so a plain batch can skip
+   the gate; `scripts/distill_export.py` never sets it.
 
    Anything short of that is excluded and counted under `oracle.excluded`
    (`no_oracle_receipt` when there is no receipt for the trace, `oracle_fail`
@@ -87,10 +93,12 @@ SHA256SUMS
 
 `SHA256SUMS` is sorted and `sha256sum -c`-readable, so integrity can be checked
 without the source batch. `--verify DIR` rebuilds the artifact from the batch
-and receipts and compares it byte for byte with `DIR`; an edited row whose
-digests were recomputed still fails, because the rebuild comes from the
-sources. Files are staged and published with an atomic replace, so a re-run
-swaps each file whole and a refusal writes no SFT file.
+and receipts and compares it byte for byte with `DIR`, including `SHA256SUMS`
+itself and that the published sums describe the files present; an edited row
+whose digests were recomputed still fails, because the rebuild comes from the
+sources. Files are staged beside the destination: a new directory appears at
+once, a populated one is replaced file by file, and a refusal writes no SFT
+file.
 
 Receipts are unsigned: this proves which rollouts the SFT came from, not who
 sampled or graded them.

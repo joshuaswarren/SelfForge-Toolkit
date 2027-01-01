@@ -656,6 +656,12 @@ jobs:
       - name: G08 SFT holdout receipt integrity
         run: python scripts/g08_sft_holdout_eval.py verify --receipt data/receipts/g08_sft_holdout_eval.json --no-regrade
 
+      # G27 compact 12B quant profile receipt for 16 GB machines: recompute
+      # from the committed Gen-8.3 12B quant smoke receipt and pinned Gemma-4
+      # 12B geometry so JSON-only edits cannot drift silently.
+      - name: G27 12B 16 GB quant profile receipt integrity
+        run: python3 scripts/g27_12b_quant_profile_16gb.py verify --receipt data/receipts/g27_12b_quant_profile_16gb.json
+
       # G43 model cards: the fixed fact-only template must render all three
       # standing cards (30B-Dense, 35B, 12B-Dense) byte-exactly, with a clean
       # lint. Fails when a card or the template was edited by hand without

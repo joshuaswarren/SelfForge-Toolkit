@@ -1,0 +1,240 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/joshuaswarren/SelfForge-Toolkit/blob/main/specs/airgap_integration_receipt.schema.json",
+  "title": "Air-gapped integration receipt, version 1",
+  "description": "One run of SelfForge, NeuralSplice, Remnic, Darkhorse and Coreglass with no network. Each project has its offline result (smoke) and its own egress audit (receipt). A count is null when the calls could not be counted; null is never zero. The verdict can be PASS only if all the evidence is clean. docs/airgap-integration-receipt.md explains the fields and lists what this schema cannot check.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema", "repository", "run_id", "ci_run_url", "recorded_at", "network", "verdict",
+    "components_total", "components_passed", "components_skipped", "outbound_call_count", "components"
+  ],
+  "properties": {
+    "schema": {
+      "description": "A change that an old reader would misread gets a new value.",
+      "const": "selfforge-combined-airgap-receipt/1"
+    },
+    "repository": {"description": "Where the run took place.", "type": "string", "pattern": "^[\\w.-]+/[\\w.-]+$"},
+    "run_id": {"type": "integer", "minimum": 1},
+    "ci_run_url": {"type": "string", "pattern": "^https://github\\.com/[\\w.-]+/[\\w.-]+/actions/runs/[0-9]+$"},
+    "recorded_at": {
+      "description": "When the run started, with a UTC offset.",
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$"
+    },
+    "runner": {"description": "The runner's labels.", "type": "array", "items": {"type": "string"}},
+    "network": {
+      "description": "Why a count of zero can be believed. Null if the run was not isolated or the counter was not proven.",
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["interfaces", "counter_self_check"],
+      "properties": {
+        "interfaces": {
+          "description": "Every network interface the run could see.",
+          "type": "array", "items": {"type": "string"}
+        },
+        "counter_self_check": {
+          "description": "The counter caught the outbound attempts planted for it before the run.",
+          "const": "passed"
+        }
+      }
+    },
+    "verdict": {"enum": ["PASS", "FAIL"]},
+    "components_total": {"const": 5},
+    "components_passed": {
+      "description": "Projects whose smoke and own audit both passed.",
+      "type": "integer", "minimum": 0, "maximum": 5
+    },
+    "components_skipped": {
+      "description": "Projects whose smoke is SKIP or NOT RUN.",
+      "type": "integer", "minimum": 0, "maximum": 5
+    },
+    "outbound_call_count": {
+      "description": "All outbound calls, from every smoke and every audit. Null if any of them is null.",
+      "$ref": "#/$defs/count"
+    },
+    "components": {
+      "description": "All five are always present. One that did not run says so; it is not left out.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["selfforge", "neuralsplice", "remnic", "darkhorse", "coreglass"],
+      "properties": {
+        "selfforge": {
+          "$ref": "#/$defs/component",
+          "properties": {
+            "repository": {"const": "joshuaswarren/SelfForge-Toolkit"},
+            "receipt": {"$ref": "#/$defs/selfforge_receipt"}
+          }
+        },
+        "neuralsplice": {
+          "$ref": "#/$defs/component",
+          "properties": {
+            "repository": {"const": "joshuaswarren/neuralsplice"},
+            "receipt": {"$ref": "#/$defs/neuralsplice_receipt"}
+          }
+        },
+        "remnic": {
+          "$ref": "#/$defs/component",
+          "properties": {
+            "repository": {"const": "joshuaswarren/remnic"},
+            "receipt": {"$ref": "#/$defs/remnic_receipt"}
+          }
+        },
+        "darkhorse": {
+          "$ref": "#/$defs/component",
+          "properties": {
+            "repository": {"const": "joshuaswarren/darkhorse"},
+            "receipt": {"$ref": "#/$defs/darkhorse_receipt"}
+          }
+        },
+        "coreglass": {
+          "$ref": "#/$defs/component",
+          "properties": {
+            "repository": {"const": "joshuaswarren/coreglass"},
+            "receipt": {"$ref": "#/$defs/coreglass_receipt"}
+          }
+        }
+      }
+    }
+  },
+  "if": {"properties": {"verdict": {"const": "PASS"}}},
+  "then": {
+    "properties": {
+      "network": {"type": "object", "properties": {"interfaces": {"const": ["lo"]}}},
+      "components_passed": {"const": 5},
+      "components_skipped": {"const": 0},
+      "outbound_call_count": {"const": 0},
+      "components": {
+        "properties": {
+          "selfforge": {
+            "$ref": "#/$defs/clean_component",
+            "properties": {"receipt": {"properties": {"verdict": {"const": "PASS"}, "outbound_cloud_calls": {"const": 0}}}}
+          },
+          "neuralsplice": {
+            "$ref": "#/$defs/clean_component",
+            "properties": {"receipt": {"properties": {
+              "exit": {"const": 0}, "outbound_attempts": {"const": 0},
+              "steps": {"items": {"properties": {"verdict": {"const": "PASS"}}}}
+            }}}
+          },
+          "remnic": {
+            "$ref": "#/$defs/clean_component",
+            "properties": {"receipt": {"properties": {"result": {"const": "pass"}, "outboundCalls": {"const": 0}}}}
+          },
+          "darkhorse": {
+            "$ref": "#/$defs/clean_component",
+            "properties": {"receipt": {"properties": {"verdict": {"const": "PASS"}, "outbound_cloud_calls": {"const": 0}}}}
+          },
+          "coreglass": {
+            "$ref": "#/$defs/clean_component",
+            "properties": {"receipt": {"properties": {"verdict": {"const": "pass"}, "external_calls": {"const": 0}}}}
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "commit": {"type": ["string", "null"], "pattern": "^[0-9a-f]{40}$"},
+    "count": {"type": ["integer", "null"], "minimum": 0},
+    "component": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repository", "branch", "commit", "smoke", "receipt"],
+      "properties": {
+        "repository": true,
+        "branch": {"description": "The branch that has the commit.", "type": "string", "minLength": 1},
+        "commit": {"description": "The tested commit. Null if the project was not checked out.", "$ref": "#/$defs/commit"},
+        "smoke": {
+          "description": "Offline result: the project's row in the shared run of all five.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["verdict", "outbound_cloud_calls", "commit"],
+          "properties": {
+            "verdict": {"enum": ["PASS", "FAIL", "SKIP", "NOT RUN"]},
+            "outbound_cloud_calls": {"$ref": "#/$defs/count"},
+            "commit": {"$ref": "#/$defs/commit"}
+          }
+        },
+        "receipt": {"description": "The project's own egress audit, in its own field names. Null if it wrote none."}
+      }
+    },
+    "clean_component": {
+      "properties": {
+        "commit": {"type": "string"},
+        "smoke": {"properties": {
+          "verdict": {"const": "PASS"}, "outbound_cloud_calls": {"const": 0}, "commit": {"type": "string"}
+        }},
+        "receipt": {"type": "object", "properties": {"commit": {"type": "string"}}}
+      }
+    },
+    "selfforge_receipt": {
+      "description": "From tools/ci_airgap_smoke.py in SelfForge.",
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["schema", "verdict", "outbound_cloud_calls", "commit"],
+      "properties": {
+        "schema": {"const": "selfforge-airgap-receipt/1"},
+        "verdict": {"enum": ["PASS", "FAIL"]},
+        "outbound_cloud_calls": {"$ref": "#/$defs/count"},
+        "commit": {"$ref": "#/$defs/commit"}
+      }
+    },
+    "neuralsplice_receipt": {
+      "description": "From tools/airgap_smoke.py in NeuralSplice. It names no schema and no commit; commit is added from the checkout.",
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["exit", "outbound_attempts", "steps", "commit"],
+      "properties": {
+        "exit": {"type": "integer"},
+        "outbound_attempts": {"$ref": "#/$defs/count"},
+        "steps": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["step", "verdict"],
+            "properties": {"step": {"type": "string"}, "verdict": {"enum": ["PASS", "FAIL", "SKIP"]}}
+          }
+        },
+        "commit": {"$ref": "#/$defs/commit"}
+      }
+    },
+    "remnic_receipt": {
+      "description": "From scripts/airgap-smoke.mjs in Remnic.",
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["schema", "result", "outboundCalls", "commit"],
+      "properties": {
+        "schema": {"const": "remnic.airgap-egress-receipt"},
+        "result": {"enum": ["pass", "fail", "unproven"]},
+        "outboundCalls": {"$ref": "#/$defs/count"},
+        "commit": {"$ref": "#/$defs/commit"}
+      }
+    },
+    "darkhorse_receipt": {
+      "description": "From tools/airgap_smoke.py in Darkhorse, which is private. No other field of it belongs in this file.",
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["schema", "verdict", "outbound_cloud_calls", "commit"],
+      "properties": {
+        "schema": {"const": "darkhorse-airgap-receipt/1"},
+        "verdict": {"enum": ["PASS", "FAIL"]},
+        "outbound_cloud_calls": {"$ref": "#/$defs/count"},
+        "commit": {"$ref": "#/$defs/commit"}
+      }
+    },
+    "coreglass_receipt": {
+      "description": "From tools/ci/airgap_audit.py in Coreglass. It names no commit; commit is added from the checkout.",
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["schema", "verdict", "external_calls", "commit"],
+      "properties": {
+        "schema": {"const": "coreglass/airgap-audit-receipt/v1"},
+        "verdict": {"enum": ["pass", "fail"]},
+        "external_calls": {"$ref": "#/$defs/count"},
+        "commit": {"$ref": "#/$defs/commit"}
+      }
+    }
+  }
+}

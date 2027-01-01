@@ -240,8 +240,9 @@ jobs:
       - name: negative controls for the smoke, the verdict and the recorded receipt
         if: ${{ !cancelled() }}
         run: |
-          pip install pytest pyyaml
-          python -m pytest -v tests/test_airgap_verdict.py tests/test_airgap_stack_smoke.py tests/test_airgap_record.py
+          pip install pytest pyyaml jsonschema
+          python -m pytest -v tests/test_airgap_verdict.py tests/test_airgap_stack_smoke.py tests/test_airgap_record.py \
+            tests/test_airgap_receipt_schema.py
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:

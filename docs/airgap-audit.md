@@ -305,7 +305,9 @@ the branch is ever deleted, the job fails until it is created again.
 `data/receipts/five_component_airgap.json` records one run of all five on
 Darkhorse's self-hosted runner, with no network. It has the run's URL, each
 project's row in the shared smoke with the commit it tested, and the fields of its
-own egress receipt that the verdict reads. As above, NeuralSplice's and
+own egress receipt that the verdict reads.
+[airgap-integration-receipt.md](airgap-integration-receipt.md) describes every
+field and links the schema. As above, NeuralSplice's and
 Coreglass's audits do not write their commit, so it is the one checked out for
 them in that job. The same tool judges the file, by the same rules:
 

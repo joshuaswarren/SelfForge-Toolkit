@@ -263,7 +263,7 @@ def test_a_missing_neuralsplice_egress_receipt_fails_the_run(tmp_path, monkeypat
 @pytest.mark.parametrize("changed, code, calls, reason", [
     ({"exit": 3, "outbound_attempts": 2}, 3, 2, "2 outbound call(s)"),
     ({"exit": 1}, 1, 0, "its audit did not pass"),
-    ({"steps": [{"step": "native door", "verdict": "SKIP"}]}, 1, 0, "its audit skipped a step: native door"),
+    ({"steps": [{"step": "native door", "verdict": "SKIP"}]}, 1, 0, "its audit step 'native door' did not pass: 'SKIP'"),
     ({"outbound_attempts": None}, 2, None, "no count"),
     ({"schema": "selfforge-airgap-receipt/1"}, 2, None, "schema is"),
     ({"commit": "e" * 40}, 2, None, "but the smoke tested"),
@@ -350,7 +350,7 @@ def five_receipts(tmp_path, darkhorse_record):
     directory.mkdir()
     egress.write_receipt(directory / "selfforge.json", ["true"], 0, 0, [])
     for name, receipt in {
-        "neuralsplice": {"exit": 0, "outbound_attempts": 0, "steps": [], "commit": "c" * 40},
+        "neuralsplice": {"exit": 0, "outbound_attempts": 0, "steps": [{"step": "init", "verdict": "PASS"}], "commit": "c" * 40},
         "remnic": {"schema": "remnic.airgap-egress-receipt", "result": "pass", "outboundCalls": 0, "commit": "c" * 40},
         "darkhorse": darkhorse_record,
         "coreglass": {"schema": "coreglass/airgap-audit-receipt/v1", "verdict": "pass", "external_calls": 0,

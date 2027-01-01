@@ -39,16 +39,14 @@ jobs:
           path: .venv
           key: venv-${{ runner.os }}-${{ runner.name }}-${{ runner.arch }}-${{ hashFiles('.github/workflows/ci.yml') }}
       - name: build the test venv
-        # pyarrow as ci.yml's leg: the gen5/gen7 recipe tests import it. The
-        # shared venv- cache key can already hold a pyarrow-less env saved by
-        # this workflow, so existence alone is not enough.
+        # Cached envs may predate the recipe and receipt-schema test dependencies.
         run: |
           if [ ! -x .venv/bin/python ]; then
             python3 -m venv .venv
           fi
-          if ! .venv/bin/python -c 'import torch, pyarrow, yaml, torchvision, peft, transformers' 2>/dev/null; then
+          if ! .venv/bin/python -c 'import jsonschema, torch, pyarrow, yaml, torchvision, peft, transformers' 2>/dev/null; then
             .venv/bin/pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.6" torchvision
-            .venv/bin/pip install numpy pytest pyarrow pyyaml ruff==0.14.10 "transformers>=5.27.1" "peft>=0.22" gguf
+            .venv/bin/pip install numpy pytest pyarrow pyyaml jsonschema ruff==0.14.10 "transformers>=5.27.1" "peft>=0.22" gguf
           fi
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - name: keep build dirs out of squeal's change list

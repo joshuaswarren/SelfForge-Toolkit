@@ -19,7 +19,7 @@ import ci_airgap_smoke as egress
 NAMES = tuple(gate.RECEIPTS)
 COMMITS = {name: f"{number:x}" * 40 for number, name in enumerate(NAMES, 10)}
 CLEAN = {
-    "neuralsplice": {"exit": 0, "outbound_attempts": 0, "steps": []},
+    "neuralsplice": {"exit": 0, "outbound_attempts": 0, "steps": [{"step": "init", "verdict": "PASS"}]},
     "remnic": {"schema": "remnic.airgap-egress-receipt", "schemaVersion": 1, "result": "pass", "outboundCalls": 0},
     "darkhorse": {"schema": "darkhorse-airgap-receipt/1", "verdict": "PASS", "outbound_cloud_calls": 0},
     "coreglass": {"schema": "coreglass/airgap-audit-receipt/v1", "verdict": "pass", "external_calls": 0},
@@ -190,7 +190,7 @@ def test_a_step_that_neuralsplices_own_audit_skipped_fails(receipts):
     edit(receipts, "neuralsplice", steps=[{"step": "init", "verdict": "PASS"}, {"step": "native door", "verdict": "SKIP"}])
     code, result = run(receipts)
     assert (code, failed(result)) == (1, ["neuralsplice"])
-    assert result["components"]["neuralsplice"]["problem"] == "its audit skipped a step: native door"
+    assert result["components"]["neuralsplice"]["problem"] == "its audit step 'native door' did not pass: 'SKIP'"
 
 
 @pytest.mark.parametrize("text", [None, "", "[]", "{}", '{"schema": "selfforge-stack-airgap-receipt/1"}'])
@@ -266,7 +266,7 @@ def combined(receipts, **fields):
         "ci_run_url": "https://github.com/joshuaswarren/darkhorse/actions/runs/7",
         "recorded_at": (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(),
         "verdict": "PASS", "components_total": 5, "components_passed": 5, "components_skipped": 0,
-        "outbound_call_count": 0,
+        "outbound_call_count": 0, "network": {"interfaces": ["lo"], "counter_self_check": "passed"},
         "components": {name: {"commit": COMMITS[name], "smoke": smoke[name], "receipt": json.loads((receipts / f"{name}.json").read_text())}
                        for name in NAMES}, **fields}))
     return path
@@ -289,6 +289,8 @@ def test_a_clean_combined_receipt_passes(receipts, capsys):
     {"ci_run_url": "https://github.com/joshuaswarren/darkhorse/actions/runs/8"}, {"verdict": "INCOMPLETE"},
     {"components_passed": 4}, {"components_skipped": 1}, {"components_skipped": None}, {"components_skipped": False},
     {"outbound_call_count": 1}, {"outbound_call_count": None}, {"components": None}, {"components": []},
+    {"network": None}, {"network": {"interfaces": ["lo"]}},
+    {"network": {"interfaces": ["lo", "eth0"], "counter_self_check": "passed"}},
 ])
 def test_a_combined_receipt_that_is_not_one_clean_run_fails(receipts, fields):
     code, result = run_combined(combined(receipts, **fields))

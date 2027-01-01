@@ -498,7 +498,7 @@ jobs:
             # Exercise real tiny Qwen4 and Muse adapters without CUDA wheels or pretrained weights.
             .venv/bin/pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.6" torchvision
             # SciPy exercises the optional size-lora empirical calibration path.
-            .venv/bin/pip install numpy scipy pytest pyarrow pyyaml ruff==0.14.10 "transformers>=5.27.1" "peft>=0.22" gguf "z3-solver==5.5.0.0"
+            .venv/bin/pip install numpy scipy pytest pyarrow pyyaml jsonschema ruff==0.14.10 "transformers>=5.27.1" "peft>=0.22" gguf "z3-solver==5.5.0.0"
             # Left unpinned on purpose: tests/test_det_reduce.py runs the
             # kernel through TRITON_INTERPRET=1 on CPU, and tracking the
             # latest Triton is what catches compiler-semantics breaks like

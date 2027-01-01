@@ -25,8 +25,10 @@ MAX_AGE_DAYS old.
 
 COMBINED.json is one run of all five, recorded in one file: each project's row in
 the shared smoke and its own receipt. They are judged by the same rules, and so is
-the age of the run. It also fails if the smoke counts a call, or if the file's
-totals are not those of a clean run of all five.
+the age of the run. It also fails if the smoke counts a call, if the file's totals
+are not those of a clean run of all five, or if the run had an interface other than
+loopback or an unproven counter. docs/airgap-integration-receipt.md describes the
+file, and specs/airgap_integration_receipt.schema.json is its schema.
 
 This reads receipts and runs nothing. tools/airgap_stack_smoke.py is the run of
 the projects together.
@@ -79,6 +81,18 @@ def load(path: Path) -> tuple[dict | None, str | None]:
     return (data, None) if isinstance(data, dict) else (None, f"{path} is not a JSON object")
 
 
+def neuralsplice_steps_problem(steps: object) -> str | None:
+    # NeuralSplice's audit can exit 0 without every step passing.
+    if not isinstance(steps, list) or not steps:
+        return "its audit did not report steps"
+    for step in steps:
+        if not isinstance(step, dict) or not isinstance(step.get("step"), str):
+            return "its audit reported an invalid step"
+        if step.get("verdict") != "PASS":
+            return f"its audit step {step['step']!r} did not pass: {step.get('verdict')!r}"
+    return None
+
+
 def judge(receipt: object, shape: Shape) -> tuple[int | None, str | None]:
     """The outbound calls it counts (None: unknown), and why it fails (None: it passes)."""
     if not isinstance(receipt, dict):
@@ -93,12 +107,7 @@ def judge(receipt: object, shape: Shape) -> tuple[int | None, str | None]:
     result = receipt.get(shape.result)
     if type(result) is not type(shape.passed) or result != shape.passed:
         return calls, f"its audit did not pass: {shape.result} is {result!r}"
-    # NeuralSplice's audit exits 0 when it skips a step.
-    steps = receipt.get("steps")
-    for step in steps if isinstance(steps, list) else ():
-        if isinstance(step, dict) and step.get("verdict") == "SKIP":
-            return calls, f"its audit skipped a step: {step.get('step')}"
-    return calls, None
+    return calls, neuralsplice_steps_problem(receipt.get("steps")) if shape == RECEIPTS["neuralsplice"] else None
 
 
 def load_smoke(path: Path) -> tuple[dict, str | None]:
@@ -154,7 +163,8 @@ def combined_problem(data: dict, now: datetime) -> str | None:
         return problem
     clean = {"ci_run_url": f"https://github.com/{data['repository']}/actions/runs/{data['run_id']}",
              "verdict": "PASS", "components_total": len(RECEIPTS), "components_passed": len(RECEIPTS),
-             "components_skipped": 0, "outbound_call_count": 0}
+             "components_skipped": 0, "outbound_call_count": 0,
+             "network": {"interfaces": ["lo"], "counter_self_check": "passed"}}
     for field, want in clean.items():
         if type(data.get(field)) is not type(want) or data[field] != want:
             return f"{field} is {data.get(field)!r}, not {want!r}"

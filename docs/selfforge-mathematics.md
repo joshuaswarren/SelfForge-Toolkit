@@ -244,3 +244,43 @@ fineenvs.py  ->  gen5-task/1 tasks.jsonl  ->  gen5_dataset.py / prepare_corpus.p
 `promote_flagship.py` performs no gate checks of its own; nothing in this
 track should reach it before an M2-style report exists for the exact
 checkpoint being published.
+
+## 8. One command runs the whole pipeline
+
+`scripts/math_research_pipeline.py` is the end-to-end entry point. It composes
+the four stages that used to be four separate invocations, in order, and exits
+with the worst stage's code so a red stage cannot be averaged away:
+
+```bash
+python3 scripts/math_research_pipeline.py \
+    --responses tests/fixtures/heldout_math/responses.jsonl \
+    --out-dir /tmp/math-pipeline
+```
+
+| stage | what runs | refuses when |
+|---|---|---|
+| `frozen` | `heldout_math.load_heldout_math` | either pin moved (drift stops the run before a single rollout is spent) |
+| `lean` | `math_formal_gate.run_gate` | a `formal_lan` proof is refused, absent, or the receipt is unreadable; no marked task at all |
+| `refusal` | `refusal_audit.audit` | a full-refusal rate over the limit, or a partial refusal on a solvable task |
+| `report` | `run_math_benchmark` | the run refuses, or it exits 0 without writing a report |
+
+It writes `benchmark_report.json` (the deliverable) and
+`math_pipeline_report.json` (every stage receipt plus the roll-up). Exit codes
+stay the repo convention: 0 all pass, 44 any refusal, 3 any inconclusive (no
+`lake` on `PATH`, so the kernel stage cannot decide).
+
+Two properties are deliberate and tested. The scored split and the kernel
+suites are kept apart -- the 56 tasks are exact-answer, the formal suites are
+disjoint Lean challenges, and `run_math_benchmark` already refuses an id
+overlap -- so the kernel is not spent twice on the same proofs to make one JSON
+look tidier. And a replay says `"source": "replay"`: with `--responses` the
+report measures the recorded checkpoint, not the tree you are standing in, and
+`math_eval.NOT_ESTABLISHED` rides along in both blocks.
+
+The stage code is reachable without a clone. `math_formal_gate.find_suites`
+lists manifests through git in a checkout and walks the filesystem in an
+exported tree, with the same filter for `selfforge-math-suite/1`, so a tarball
+or `git archive` export reproduces the run. `tests/test_math_research_pipeline.py`
+pins the stage order, the roll-up rule, the drift-stops-everything rule, the
+crash-is-a-refusal rule, and -- with a real toolchain -- one command going
+green end to end.

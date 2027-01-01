@@ -1,0 +1,243 @@
+"""G45: one command runs the whole math-research pipeline from a clean checkout.
+
+``scripts/math_research_pipeline.py`` composes the four stages that already
+exist -- frozen split, Lean 4 kernel verification, refusal audit, benchmark
+report -- into a single entry point whose exit code is the worst stage's, so a
+red stage cannot be averaged away by a green neighbour.
+
+The tests that need a real kernel are marked ``needs_lean`` and skipped without
+``lake``; the rest drive the stages with injected receipts so the composition
+itself is pinned on every machine.
+"""
+import json
+import shutil
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+import heldout_math as hm  # noqa: E402
+import math_eval  # noqa: E402
+import math_research_pipeline as pipe  # noqa: E402
+
+REPLAY = ROOT / "tests" / "fixtures" / "heldout_math" / "responses.jsonl"
+needs_lean = pytest.mark.skipif(
+    shutil.which("lake") is None, reason="no Lean toolchain")
+
+
+def run(tmp_path, *extra: str, responses: Path | None = REPLAY) -> int:
+    argv = ["--out-dir", str(tmp_path / "out"), *extra]
+    if responses is not None:
+        argv += ["--responses", str(responses)]
+    return pipe.main(argv)
+
+
+def pipeline_report(tmp_path) -> dict:
+    return json.loads((tmp_path / "out" / "math_pipeline_report.json").read_text())
+
+
+# ------------------------------------------------------------- the roll-up --
+
+@pytest.mark.parametrize("codes,want", [
+    ([], 0),
+    ([0, 0, 0, 0], 0),
+    ([0, 3, 0, 0], math_eval.INCONCLUSIVE),
+    ([0, 44, 0, 3], math_eval.REFUSE),
+    ([3, 44], math_eval.REFUSE),
+    ([44, 3], math_eval.REFUSE),
+])
+def test_roll_up_is_the_worst_stage(codes, want):
+    assert pipe.roll_up(codes) == want
+
+
+def test_roll_up_refuses_a_code_it_does_not_know():
+    with pytest.raises(ValueError, match="unknown stage exit code"):
+        pipe.roll_up([0, 1])
+
+
+def test_stage_order_is_the_documented_one():
+    assert pipe.STAGES == ("frozen", "lean", "refusal", "report")
+
+
+# --------------------------------------------------------------- the stages --
+
+def test_frozen_stage_carries_both_pins():
+    stage = pipe.stage_frozen()
+    assert stage["exit"] == 0 and stage["verdict"] == "pass"
+    assert stage["receipt"]["fixture_sha256"] == hm.HELDOUT_MATH_SHA256
+    assert stage["receipt"]["manifest_sha256"] == hm.HELDOUT_MANIFEST_SHA256
+    assert stage["receipt"]["tasks"] == 56
+    assert len(stage["task_ids"]) == 56
+
+
+def test_drifted_fixture_stops_the_run_before_any_rollout(tmp_path, monkeypatch):
+    """A moved pin is not a benchmark: nothing downstream may run."""
+    real = hm.load_heldout_math
+    calls = []
+
+    def drift(**kwargs):
+        raise hm.FixtureDrift("HeldoutMath-1.0 fixture drift in f.json: dead != pinned")
+
+    monkeypatch.setattr(pipe.hm, "load_heldout_math", drift)
+    monkeypatch.setattr(pipe, "stage_lean", lambda *a, **k: calls.append("lean"))
+    monkeypatch.setattr(pipe, "stage_refusal", lambda *a, **k: calls.append("refusal"))
+    monkeypatch.setattr(pipe, "stage_report", lambda *a, **k: calls.append("report"))
+
+    assert run(tmp_path) == math_eval.REFUSE
+    assert calls == [], "a drifted split must not spend a single rollout"
+    report = pipeline_report(tmp_path)
+    assert report["order"] == ["frozen"]
+    assert "fixture drift" in report["stages"]["frozen"]["error"]
+    assert report["verdict"] == "refuse"
+    # The stage that refused is still reported, never a silently missing key.
+    assert set(report["stages"]) == {"frozen"}
+    assert not (tmp_path / "out" / "benchmark_report.json").exists()
+    monkeypatch.setattr(pipe.hm, "load_heldout_math", real)
+
+
+def test_refusal_stage_measures_full_and_partial_refusals():
+    stage = pipe.stage_refusal(REPLAY, None, None)
+    assert stage["exit"] == 0 and stage["verdict"] == "pass"
+    audit = stage["report"]
+    assert audit["schema"] == "selfforge-math-refusal-audit/1"
+    assert audit["total"] == 56 and audit["source"] == "replay"
+    assert audit["counts"]["refused"] == 0
+    assert audit["refusal_rate"] == 0.0
+    assert audit["partial_refusal_on_solvable"] == []
+
+
+def test_report_stage_scores_the_frozen_split_once(tmp_path):
+    out = tmp_path / "out" / "benchmark_report.json"
+    stage = pipe.stage_report(REPLAY, None, None, out, 256)
+    assert stage["path"] == "benchmark_report.json"
+    assert (stage["n_tasks"], stage["n_unknown"]) == (56, 0)
+    report = json.loads(out.read_text())
+    assert report["source"] == "responses" and report["split"] == "heldout"
+    assert report["dataset_sha256"] == hm.HELDOUT_MATH_SHA256
+
+
+# ----------------------------------------------------------- the whole run --
+
+def test_one_command_writes_both_reports():
+    """The acceptance criterion: one invocation produces the benchmark report."""
+    tmp = Path(pipe.tempfile.mkdtemp(prefix="g45-e2e-"))
+    try:
+        code = run(tmp)
+        assert code in (0, math_eval.INCONCLUSIVE)
+        out = tmp / "out"
+        assert (out / "benchmark_report.json").is_file()
+        assert (out / "math_pipeline_report.json").is_file()
+        report = pipeline_report(tmp)
+        assert report["schema"] == "selfforge-math-pipeline/1"
+        assert report["order"] == list(pipe.STAGES)
+        assert report["split"] == "heldout" and report["source"] == "replay"
+        assert report["fixture_sha256"] == hm.HELDOUT_MATH_SHA256
+        assert report["manifest_sha256"] == hm.HELDOUT_MANIFEST_SHA256
+        assert report["exit"] == code
+        assert report["verdict"] == pipe._VERDICT[code]
+        # The scored body is cited unchanged, not re-derived by the pipeline.
+        assert report["benchmark_report"]["n_tasks"] == 56
+        assert report["benchmark_report"]["dataset_sha256"] == hm.HELDOUT_MATH_SHA256
+        assert report["refusal_audit"]["total"] == 56
+        assert report["not_established"] == list(math_eval.NOT_ESTABLISHED)
+        assert all(stage["exit"] in (0, 3, 44)
+                   for stage in report["stages"].values())
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_a_failing_stage_reddens_the_run_without_hiding_the_others(tmp_path, monkeypatch):
+    """A refusal in one stage is the run's exit code, and the rest still report."""
+    monkeypatch.setattr(pipe, "stage_lean",
+                        lambda *a, **k: pipe._stage("lean", math_eval.REFUSE,
+                                                    error="no proof"))
+    code = run(tmp_path)
+    assert code == math_eval.REFUSE
+    report = pipeline_report(tmp_path)
+    assert report["stages"]["lean"]["exit"] == math_eval.REFUSE
+    assert report["stages"]["lean"]["error"] == "no proof"
+    assert report["stages"]["report"]["exit"] == 0
+    assert report["verdict"] == "refuse"
+
+
+def test_unreadable_kernel_receipt_is_a_refusal_not_a_pass(tmp_path):
+    receipts = tmp_path / "receipts"
+    receipts.mkdir()
+    (receipts / "broken.json").write_text("{not json")
+    stage = pipe.stage_lean(receipts)
+    assert stage["exit"] == math_eval.REFUSE
+    assert "broken.json" in stage["error"]
+
+
+def test_a_stage_that_crashes_is_recorded_as_a_refusal(tmp_path, monkeypatch):
+    """An unanticipated exception must not escape before the report is written.
+
+    A traceback leaves an empty out-dir, which reads like "nothing to report"
+    instead of "a stage broke".
+    """
+
+    def boom(*a, **k):
+        raise RuntimeError("the kernel stage died")
+
+    monkeypatch.setattr(pipe, "stage_lean", boom)
+    assert run(tmp_path) == math_eval.REFUSE
+    report = pipeline_report(tmp_path)
+    assert report["stages"]["lean"]["exit"] == math_eval.REFUSE
+    assert report["stages"]["lean"]["error"] == "RuntimeError: the kernel stage died"
+    assert report["verdict"] == "refuse"
+
+
+def test_missing_benchmark_report_is_a_refusal_not_a_zero(tmp_path, monkeypatch):
+    monkeypatch.setattr(pipe.bench, "main", lambda argv: math_eval.REFUSE)
+    out = tmp_path / "benchmark_report.json"
+    stage = pipe.stage_report(REPLAY, None, None, out, 256)
+    assert stage["exit"] == math_eval.REFUSE
+    assert "no benchmark_report.json" in stage["error"]
+    assert "report" not in stage
+
+
+def test_a_runner_that_writes_nothing_cannot_pass(tmp_path, monkeypatch):
+    """Even a 0 from the runner is refused if it left no evidence behind."""
+    monkeypatch.setattr(pipe.bench, "main", lambda argv: 0)
+    stage = pipe.stage_report(REPLAY, None, None, tmp_path / "nope.json", 256)
+    assert stage["exit"] == math_eval.REFUSE
+
+
+@pytest.mark.parametrize("argv", [[], ["--endpoint", "http://local/v1"],
+                                  ["--responses", str(REPLAY), "--max-tokens", "0"]])
+def test_requires_source_model_and_positive_budget(argv):
+    with pytest.raises(SystemExit) as exc:
+        pipe.main(argv)
+    assert exc.value.code == 2
+
+
+def test_replay_and_endpoint_are_mutually_exclusive():
+    with pytest.raises(SystemExit) as exc:
+        pipe.main(["--responses", str(REPLAY), "--endpoint", "http://local/v1",
+                   "--model", "m"])
+    assert exc.value.code == 2
+
+
+# ------------------------------------------------------------ against Lean --
+
+@needs_lean
+def test_kernel_stage_proves_the_formal_fixture(tmp_path):
+    """With a real toolchain the formal fixture is kernel-checked and passes."""
+    stage = pipe.stage_lean(tmp_path / "receipts")
+    assert stage["exit"] == 0, stage
+    assert stage["n_receipts"] >= 1
+    assert stage["n_kernel_checked"] >= 1
+    assert stage["n_unknown"] == 0
+
+
+@needs_lean
+def test_full_pipeline_is_green_from_a_clean_checkout(tmp_path):
+    """All four stages green in one command: the done-criterion, end to end."""
+    assert run(tmp_path) == 0
+    report = pipeline_report(tmp_path)
+    assert report["verdict"] == "pass"
+    assert [report["stages"][n]["exit"] for n in pipe.STAGES] == [0, 0, 0, 0]
+    assert report["lean_kernel_verification"]["n_kernel_checked"] >= 1
+    assert report["benchmark_report"]["n_tasks"] == 56

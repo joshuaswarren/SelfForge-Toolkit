@@ -646,6 +646,12 @@ licenses + provenance beside each tree):
   (exit 44) and an ungraded one is inconclusive (exit 3) even when every scored
   answer is right. `scripts/math_formal_receipt_gate.py` runs the CI red/green
   controls for that rule against the real kernel
+- `scripts/math_research_pipeline.py` — the G45 end-to-end entry point: one
+  command runs the frozen split check, the Lean 4 kernel verification, the
+  refusal audit and the benchmark report, and exits with the worst stage's code
+  so a red stage cannot be averaged away. Writes `benchmark_report.json` plus
+  `math_pipeline_report.json`; runs from a checkout or an exported tree; see
+  `docs/selfforge-mathematics.md` §8
 - `scripts/merge_adapter.py` — CPU adapter merge (no GPU needed); casts
   floating-point tensors only, integer buffers pass through bit-exact
 - `scripts/residual_pair_fusion.py` — fuses an RL LoRA into the fp16 low-rank

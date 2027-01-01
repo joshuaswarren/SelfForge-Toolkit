@@ -16,7 +16,8 @@ Qwen4-35B-A3B and Gemma-4-12B-it have no live run.
 
 ### A base-model drop
 
-`data/base-model-manifest.json` lists the swaps, each with its tokenizer pinned by URL and SHA-256. To
+`data/base-model-manifest.json` lists the swaps, each with its tokenizer pinned by SHA-256 and a
+`huggingface.co` URL at a full commit, and saved under a `.json` file name of its own. To
 drop a base model, add an entry. That change alone starts the `g07/swap-replay-parity` check (on the PR
 and again on `main`), which downloads every pinned tokenizer and replays every entry. A model without a
 token layout in `selfforge/swap_tokens.py` is refused, because its replay would match without tokenizing
@@ -29,8 +30,8 @@ eval suite and its reference, the failure records, the memory snapshot and the r
 easier case, record or probe fails although it still passes 100%. Each deviation is named on stderr, in
 the receipt's `gate.baseline_deviations`, and in the job summary. To change a suite on purpose, put the
 digest and counts the failure prints into the baseline in the same PR. New counts need more than that: the
-two-model steps and the tests compare them with the committed receipts under `data/receipts/`, so record
-new receipts too. A baseline without a workflow
+two-model steps compare them with the committed receipts under `data/receipts/`, and the swap replay tests
+state some of them outright, so record new receipts and update those tests too. A baseline without a workflow
 eval, a failure dataset and a memory recall suite is refused, so a suite cannot be dropped from both sides.
 
 The baseline also freezes the list of `swaps`. An entry that is removed or replaced in the manifest fails

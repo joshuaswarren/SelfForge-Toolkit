@@ -137,7 +137,7 @@ def test_absent_tokenizers_are_downloaded_once_and_checked(tmp_path, monkeypatch
 def test_the_manifest_pins_one_revision_and_digest_per_model():
     for name, url, digest in PINNED.values():
         assert re.fullmatch(r"https://huggingface\.co/[\w.-]+/[\w.-]+/resolve/[0-9a-f]{40}/[\w./-]+", url), url
-        assert re.fullmatch(r"[0-9a-f]{64}", digest) and re.fullmatch(r"[\w-]+\.json", name)
+        assert re.fullmatch(r"[0-9a-f]{64}", digest) and re.fullmatch(r"[\w.-]+\.json", name)
     assert "dependencies = [\"tokenizers==0.23.3\"]" in Path(gate.__file__).read_text()
     assert "'tokenizers==0.23.3'" in WORKFLOW.read_text()
 

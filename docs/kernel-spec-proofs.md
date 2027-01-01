@@ -264,6 +264,59 @@ checksum summary as the `lean-spec-sft-dataset` artifact.
 `tests/test_export_lean_spec_sft.py` and `tests/test_check_benchmark_holdout.py`
 exercise every rejection class above against the real pinned kernel.
 
+## Held-out benchmark
+
+The export reserves the Coreglass benchmark split so it never trains on the
+test. `scripts/run_lean_holdout_benchmark.py` is the matching measurement: one
+offline command that scores the fixed held-out set against a configurable
+local model endpoint.
+
+```sh
+python3 scripts/run_lean_holdout_benchmark.py \
+  --endpoint http://127.0.0.1:8000/v1 --model my-model \
+  --out data/receipts/lean_holdout_benchmark_receipt.json
+```
+
+The task set is always the committed held-out index — the scorer takes no task
+list. `--candidates-dir DIR` replaces the endpoint with prepared candidate
+files named `<theorem>.lean`, which is how CI scores fixtures without a model.
+`--api-key-env` names an environment variable holding an optional bearer
+token; the token itself is never an argument. `--only` scores a subset.
+
+Every candidate is checked the same way as the export: the pinned Lean 4
+kernel at trust level 0 in an isolated directory, the `#check` statement
+compared against the pinned type, and the `#print axioms` audit limited to
+`propext`, `Quot.sound` and `Classical.choice`. Nothing is scored by text
+matching. Each theorem gets exactly one verdict:
+
+* `pass` — the kernel proved the pinned statement, axiom audit clean.
+* `failed` — a candidate was produced and rejected: wrong statement, compile
+  error, `sorry`, or a user axiom.
+* `error` — infrastructure: endpoint request failed, or the kernel timed out.
+* `skipped` — not scored (`--only`, or no candidate file present).
+
+The receipt (`lean-holdout-benchmark/1`) records per-theorem verdicts, the
+pass rate over the whole fixed set — so an errored or skipped theorem never
+counts as a pass — the exact Lean toolchain (build string, pinned version,
+archive sha256), and a canonical payload digest. The command exits 0 only when
+every theorem was scored; exit 1 means the run is incomplete (any `error` or
+`skipped`), 2 a configuration or index error, 3 no usable pinned toolchain.
+
+Two CI guards live beside the export in the `lean4-kernel-spec-proofs` job:
+
+* `check_sft_holdout_leak.py` rescans both exported datasets (the committed
+  fixture export and the canonical suite export) and fails if any row names a
+  held-out theorem, states a held-out problem, or carries one in any chat
+  message. The exporter already refuses such proofs; this belt fails CI if
+  the exporter's own guard ever regresses.
+* The scorer runs the `tests/fixtures/lean_holdout_benchmark/` fixtures: the
+  `good/` set (one correct self-contained proof per holdout theorem) must pass
+  10/10, while the `wrong/` (proves the mirrored statement), `sorry/` and
+  `axiom/` sets must all fail with the pass rate at 0.0.
+  `tests/test_lean_holdout_benchmark.py` covers the same contract against the
+  real pinned kernel and, hermetically, the verdict arithmetic and receipt
+  seal.
+
 ## Training use
 
 Training rows may cite a proof id and receive a binary reward only after this runner

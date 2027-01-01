@@ -22,9 +22,11 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+
+# The trainer imports torch at module level, so skip before importing it.
+torch = pytest.importorskip("torch")
 from scripts import gen83_30b_dense_forge_train as trainer  # noqa: E402
 
-torch = pytest.importorskip("torch")
 SOURCE = (ROOT / "scripts" / "gen83_30b_dense_forge_train.py").read_text(encoding="utf-8")
 
 
@@ -100,7 +102,10 @@ def test_the_acceptance_reload_releases_the_trained_model_first():
     reload_ = SOURCE.index("base_fresh = AutoModelClass.from_pretrained(")
     assert release < reload_
     assert re.search(r"^\s*del pmodel, model, optim, trainable$", SOURCE, re.M)
-    # No closure may call a model handle directly; they all go through ``live``.
-    body = SOURCE[SOURCE.index("live = {"):SOURCE.index("# ---- 7. train")]
-    for handle in ("pmodel", "backbone", "lm_head"):
+    # From ``live`` on, nothing calls a model handle directly: the handles are
+    # reached only as attribute owners (pmodel.eval(), pmodel.save_pretrained())
+    # or through ``live``. A bare call such as ``pmodel(`` inside any closure
+    # would capture the handle and survive the release above.
+    body = SOURCE[SOURCE.index("live = {"):]
+    for handle in ("pmodel", "model", "backbone", "lm_head"):
         assert not re.search(rf"(?<![\w\"']){handle}\(", body), handle

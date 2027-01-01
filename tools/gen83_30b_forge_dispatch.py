@@ -9,19 +9,25 @@ is zero by construction.
 
 Usage (on the dispatch host)::
 
-    python3 tools/gen83_forge_dispatch.py add
-    python3 tools/gen83_forge_dispatch.py watch --job dh-... [--interval 30]
-    python3 tools/gen83_forge_dispatch.py status [dh-...]
+    python3 tools/gen83_30b_forge_dispatch.py add
+    python3 tools/gen83_30b_forge_dispatch.py watch --job dh-... [--interval 30]
+    python3 tools/gen83_30b_forge_dispatch.py status [dh-...]
 
 Options via environment::
 
     DARKHORSE_SRC   Darkhorse checkout with forge.compute (default ~/src/darkhorse-g54)
     PATH            must contain the authenticated ``colab`` CLI
 
-``add`` prints the queued row (including the ``dh-...`` Forge job id);
-``watch`` ticks the queue until the job reaches a terminal state, then prints the
-final row (``succeeded``/``failed``/``cancelled``/``cleanup_required``).
-Exit 0 on success, 1 when the job ends in any non-succeeded state.
+``add`` refuses (exit 2) unless the config's ``forge_dispatch`` block is the
+free-only shape — provider ``colab``, ``tier_policy`` ``free_only``,
+``allow_paid`` false, ``budget_usd`` ``"0"`` — so a config edit cannot turn this
+into a paid job. ``budget_units`` is forwarded to the queue; the Forge Colab
+provider stops the job once the observed drop in account compute units reaches
+it (a stop threshold, not a purchase). ``add`` prints the queued row (including
+the ``dh-...`` Forge job id); ``watch`` ticks the queue until the job reaches a
+terminal state, then prints the final row
+(``succeeded``/``failed``/``cancelled``/``cleanup_required``).
+Exit 0 on success, 1 when the job ends in any non-succeeded state, 2 on refusal.
 """
 from __future__ import annotations
 
@@ -51,9 +57,21 @@ def config() -> dict:
     return json.loads(CONFIG.read_text())
 
 
+FREE_ONLY = {"queue_provider": "colab", "tier_policy": "free_only", "allow_paid": False, "budget_usd": "0"}
+
+
+def require_free_only(dispatch: dict) -> None:
+    """Refuse anything but the free-only dispatch shape; exit 2 names the offending field."""
+    for key, want in FREE_ONLY.items():
+        got = dispatch.get(key)
+        if got != want:
+            sys.exit(f"refused: configs forge_dispatch.{key}={got!r}; this run only dispatches {want!r} (zero metered spend)")
+
+
 def add() -> dict:
     cfg = config()
     dispatch = cfg["forge_dispatch"]
+    require_free_only(dispatch)
     kwargs = dict(
         gpu=str(dispatch["gpu"]),
         tier_policy=str(dispatch["tier_policy"]),

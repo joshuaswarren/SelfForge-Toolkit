@@ -46,7 +46,7 @@ SEED = 10830
 TRAIN_CAP = 760
 VAL_CAP = 80
 LXE_SAMPLE = 600
-GENERAL_ROWS = 128
+GENERAL_SHARE = 32  # arithmetic + capitals take one share each, the other three shapes half a share: 112 rows
 
 CITIES = (
     "Paris", "Tokyo", "Ottawa", "Canberra", "Brasilia", "Nairobi", "Hanoi",
@@ -136,7 +136,7 @@ def _general_rows(rng: random.Random) -> list[dict]:
         })
 
     # arithmetic
-    for index in range(GENERAL_ROWS // 4):
+    for index in range(GENERAL_SHARE):
         a = rng.randrange(17, 400)
         b = rng.randrange(17, 400)
         kind = index % 4
@@ -161,13 +161,13 @@ def _general_rows(rng: random.Random) -> list[dict]:
                 f"Divide {share} by {quotient}.",
                 f"{share} / {quotient} = {a}.")
     # capitals
-    for index in range(GENERAL_ROWS // 4):
+    for index in range(GENERAL_SHARE):
         city = CITIES[rng.randrange(len(CITIES))]
         add(f"general/capital-{index:03d}",
             f"What is the capital city of the country whose capital is {city}? Answer with the city name.",
             f"{city}.")
     # year extraction
-    for index in range(GENERAL_ROWS // 8):
+    for index in range(GENERAL_SHARE // 2):
         year = 1900 + rng.randrange(0, 120)
         month = rng.randrange(1, 13)
         day = rng.randrange(1, 29)
@@ -175,18 +175,18 @@ def _general_rows(rng: random.Random) -> list[dict]:
             f'The report is dated "{year:04d}-{month:02d}-{day:02d}T09:00:00Z". Extract the year as a number.',
             f"{year}")
     # list formatting
-    for index in range(GENERAL_ROWS // 8):
+    for index in range(GENERAL_SHARE // 2):
         items = [f"step-{rng.randrange(100, 999)}" for _ in range(3)]
         add(f"general/format-list-{index:03d}",
             "Turn these items into a comma-separated list, keeping the given order: " + " | ".join(items),
             ", ".join(items))
     # summary bound
-    for index in range(GENERAL_ROWS // 8):
+    for index in range(GENERAL_SHARE // 2):
         words = [f"tok{rng.randrange(1000, 9999)}" for _ in range(12)]
         add(f"general/summary-bound-{index:03d}",
             "Summarize the following in at most 8 words: " + " ".join(words),
             " ".join(words[:8]))
-    return out[:GENERAL_ROWS]
+    return out
 
 
 def build() -> list[dict]:

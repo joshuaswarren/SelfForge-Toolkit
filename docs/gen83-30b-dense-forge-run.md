@@ -20,14 +20,14 @@ its run receipt.
 | loss masking | assistant tail only (template-rendered answer + `<|eot|>`; the template's `esc()` escaping of caller text is replicated so every row masks exactly) |
 | CE path | target-only chunked CE (chunk 128) behind a hard parity gate (|diff| <= 1e-2) against the stock HF loss — Muse-Glimmer's 202k vocab + `final_logit_softcapping` / `output_multiplier` head does not fit an L4 full-vocab |
 | dataset | `data/gen83_30b_dense_corpus.jsonl` (769 rows: 689 train / 80 val), SHA-256 pinned in the config |
-| dispatch | Forge compute queue, provider `colab`, GPU `L4`, timeout 10800 s, `--budget-units 60` stop threshold |
+| dispatch | Forge compute queue, provider `colab`, GPU `L4`, timeout 10800 s; `--budget-units 60` is forwarded to the queue and the Forge Colab provider stops the job once the observed drop in account compute units reaches it (a stop threshold, not a purchase) |
 
 ## Dataset
 
 `scripts/gen83_30b_dense_corpus.py` builds the corpus from committed repo data
 (seed 10830, byte-reproducible; the config pins the output SHA-256): LXE
 inference-technique pairs, Apple Silicon M5/M6 sizing pairs, agentic-safety
-calibration pairs, and 128 seeded General-5-shaped rows. It is the 12B-Dense
+calibration pairs, and 112 seeded General-5-shaped rows. It is the 12B-Dense
 corpus recipe re-sampled for the 30B size. `data/heldout_math_tasks.json` is
 deliberately not a source (contamination).
 
@@ -35,7 +35,10 @@ deliberately not a source (contamination).
 
 1. `tools/gen83_30b_forge_dispatch.py add` queues the job on the Forge queue of
    the dispatch host (a box with the authenticated `colab` CLI); the queue
-   assigns the Forge job id `dh-<32 hex>` and the script digest.
+   assigns the Forge job id `dh-<32 hex>` and the script digest. `add` refuses
+   (exit 2) unless the config's `forge_dispatch` block is the free-only shape
+   (provider `colab`, `tier_policy` `free_only`, `allow_paid` false,
+   `budget_usd` `"0"`), so a config edit cannot turn this into a paid job.
 2. `tools/gen83_30b_forge_dispatch.py watch --job <id>` ticks the queue until
    the job reaches a terminal state. Colab L4 allocation can fail transiently
    (the 12B run hit the same); failed attempts cost 0.00 compute units because
@@ -45,7 +48,30 @@ deliberately not a source (contamination).
    `forge/runs/<job id>/`.
 4. `tools/gen83_30b_forge_receipt_merge.py` extracts that tar, checks the job
    row is `succeeded`, and writes the committed receipt
-   `data/receipts/gen83_30b_dense_forge_receipt.json`.
+   `data/receipts/gen83_30b_dense_forge_receipt.json`. The queue row, not the
+   job's own claims, decides the spend statement: a row that authorized paid
+   quota, carries a non-zero USD budget, or ran on a tier other than the
+   included-credit ones is refused (exit 44), and the receipt's `spend_check`
+   block records the coverage that paid for the run.
+
+## Two trainer defects fixed before the first full run
+
+Both only show up on the GPU, and each would have cost an L4 allocation before
+failing; `tests/test_gen83_30b_forge_train.py` pins them on CPU.
+
+- **Ragged parity probe.** The gate stacked the first three train rows into one
+  batch. They tokenize to different lengths and are never padded, so
+  `torch.tensor` raised `ValueError: expected sequence of length 549 at dim 1
+  (got 615)` after the base download, before a step trained. The gate now scores
+  one row per forward and gates on the worst per-row gap; the per-row probes land
+  in the receipt as `training.ce.probe_detail`.
+- **Trained model kept alive at the acceptance reload.** `del pmodel` plus
+  `backbone = lm_head = None` still left `model` (the pre-PEFT handle on the
+  same base object) bound, so the trained text stack stayed resident next to the
+  fresh NF4 base, which does not fit an L4. Every closure now reaches the model
+  through the `live` dict, the reload clears it, and `model` goes with `pmodel`.
+- `eval_before_loss` was computed after training; it is now the true
+  pre-training pass over the val rows.
 
 ## What the job produces
 

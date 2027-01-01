@@ -16,9 +16,17 @@ Fields in the committed receipt:
   real-generation record), with ``extracted_from_tar`` provenance added;
 - ``forge_job``: the queue row's ``state``, ``tier``, ``selected_provider``,
   ``selected_gpu``, ``digest`` (script SHA-256 as enqueued), heartbeat, and the
-  cost fields (``compute_units_used`` when the provider measured them, budgets).
+  cost fields (``compute_units_used`` when the provider measured them, budgets);
+- ``spend_check``: the zero-metered-spend statement derived from the queue row
+  (``metered_spend_usd`` 0, the included-credit ``coverage`` that paid for the
+  run, the measured ``compute_units_used``).
 
-Exit 0 when written, 44 when an input is missing or inconsistent.
+The row, not the job's own claims, decides the spend statement: a row that
+authorized paid quota, carries a non-zero USD budget, or ran on a tier other
+than the included-credit ones is refused, so no receipt can claim zero spend
+for a job that was not free.
+
+Exit 0 when written, 44 when an input is missing, inconsistent, or not free.
 """
 from __future__ import annotations
 
@@ -28,6 +36,7 @@ import json
 import os
 import sys
 import tarfile
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 TERMINAL_OK = "succeeded"
@@ -39,6 +48,47 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1 << 22), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+INCLUDED_TIERS = {
+    "subscription_included": "included Colab compute units (subscription)",
+    "local_ssh": "own hardware over SSH",
+    "expiring_promo_credit": "reserved promotional quota, never on-demand billing",
+}
+
+
+def zero_spend_verdict(row: dict) -> tuple[bool, str]:
+    """(ok, coverage): the job never authorized paid quota and ran on an included tier.
+
+    The receipt's zero-metered-spend statement rests on the queue row, not on the
+    job's own claims: ``allow_paid`` must be falsy, the USD budget must be zero, and
+    the dispatch tier must be one of the included-credit tiers. A promotional credit
+    is the one case where ``promo_usd`` may be non-zero, because it is reserved
+    quota rather than a payment.
+    """
+    if row.get("allow_paid"):
+        return False, "allow_paid was true for this job"
+    budget = _decimal(row.get("budget_usd"))
+    if budget is None or budget != 0:
+        return False, f"budget_usd={row.get('budget_usd')!r} is not a zero budget"
+    tier = row.get("tier")
+    if tier not in INCLUDED_TIERS:
+        return False, f"tier {tier!r} is not an included-credit tier"
+    if tier != "expiring_promo_credit":
+        promo = _decimal(row.get("promo_usd"))
+        if promo is None or promo != 0:
+            return False, f"promo_usd={row.get('promo_usd')!r} outside the promotional-credit tier"
+    return True, INCLUDED_TIERS[tier]
+
+
+def _decimal(value: object) -> Decimal | None:
+    """A missing field reads as zero (the queue omits unset costs); anything unparsable reads as None."""
+    if value in (None, ""):
+        return Decimal(0)
+    try:
+        return Decimal(str(value))
+    except InvalidOperation:
+        return None
 
 
 def queue_row(job_id: str, queue_file: Path | None) -> dict:
@@ -91,7 +141,15 @@ def main() -> int:
     row = queue_row(args.job_id, args.queue)
     if row.get("state") != TERMINAL_OK:
         raise SystemExit(f"44 refused: Forge job state {row.get('state')!r} is not {TERMINAL_OK!r}")
+    ok, coverage = zero_spend_verdict(row)
+    if not ok:
+        raise SystemExit(f"44 refused: {coverage}")
     cost_keys = ("compute_units_used", "budget_usd", "budget_units", "allow_paid", "tier_policy", "promo_usd")
+    receipt["spend_check"] = {
+        "metered_spend_usd": "0",
+        "coverage": coverage,
+        "compute_units_used": row.get("compute_units_used"),
+    }
     receipt["forge_job"] = {
         "id": row.get("id"),
         "state": row.get("state"),

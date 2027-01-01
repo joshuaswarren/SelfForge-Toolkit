@@ -531,6 +531,14 @@ def test_ci_negative_control_same_base_model_listed_as_two_swaps(ci_gate_run, go
     assert code != 0 and causes == [f'the same base model is listed as 2 swaps: ["{first}","{second}"]']
 
 
+@pytest.mark.parametrize("swap,model", [(0, LLAMA), (1, QWEN)])
+def test_ci_negative_control_suites_not_a_list(ci_gate_run, good_receipt, swap, model):
+    entry = good_receipt["swaps"][swap]
+    entry["suites"] = {suite["kind"]: suite for suite in entry["suites"]}  # jq's .[] also walks an object
+    code, causes = ci_gate_run(good_receipt)
+    assert code != 0 and causes == [f'"{model}" suites is not a list']
+
+
 @pytest.mark.parametrize("receipt", ["{", "\n", "[]", "{}", '{"swaps": []}', '{"swaps": [{}, {}]}'])
 def test_ci_gate_fails_closed_on_a_malformed_receipt(ci_gate_run, receipt):
     code, causes = ci_gate_run(receipt)

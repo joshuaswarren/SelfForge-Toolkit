@@ -1,0 +1,53 @@
+name: g27-memory-guard
+
+# Goal G27 (A3458): non-swapping KV/RSS memory guard for the 16 GB tier.
+# Runs on every pull request and push to main regardless of Squeal selection,
+# and fails if any test is skipped or any swap thrash occurs on PROFILE_16GB.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: g27-memory-guard-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  g27-16gb-memory-guard:
+    name: g27/16gb-memory-guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pytest
+      - name: Assert no swap thrash on 16 GB profile (zero skips)
+        run: |
+          python -m pytest -v -rs -W error --junitxml="$RUNNER_TEMP/g27-junit.xml" tests/test_memory_guard_16gb.py
+          python - "$RUNNER_TEMP/g27-junit.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          suite = ET.parse(sys.argv[1]).find(".//testsuite")
+          assert suite is not None, "missing junit testsuite"
+          total = int(suite.attrib["tests"])
+          skipped = int(suite.attrib["skipped"])
+          failures = int(suite.attrib["failures"])
+          errors = int(suite.attrib["errors"])
+          assert total >= 20, f"expected >=20 tests, got {total}"
+          assert skipped == 0, f"G27 16 GB guard gate must not skip tests (skipped={skipped})"
+          assert failures == 0 and errors == 0
+          print(f"G27 16 GB memory guard: {total} passed, 0 skipped")
+          PY
+      - name: CLI smoke on 16 GB profile (admit vs refuse)
+        run: |
+          python -m selfforge.memory_guard check --profile 16gb --weights-gb 4.0 --kv-kib-per-token 480 --context 32768 --json
+          ! python -m selfforge.memory_guard check --profile 16gb --weights-gb 6.5 --kv-kib-per-token 480 --context 32768 --json

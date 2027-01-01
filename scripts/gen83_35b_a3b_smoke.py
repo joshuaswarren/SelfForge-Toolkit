@@ -159,7 +159,8 @@ def run_gguf(path: Path, server: Path, log: Path) -> tuple[str, int]:
             if process.poll() is None:
                 process.terminate()
                 try:
-                    process.wait(timeout=20)
+                    # a 33 GiB Metal teardown does not always beat a short grace
+                    process.wait(timeout=120)
                 except subprocess.TimeoutExpired:
                     process.kill()
                     raise

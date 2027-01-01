@@ -30,6 +30,7 @@ WHEN = "2026-12-25T08:00:00Z"
 OLD = {"id": "selfforge/gen8", "revision": "a1b2c3d"}
 LLAMA = "meta-llama/Meta-Llama-3-8B"
 QWEN = "Qwen/Qwen2-7B"
+QWEN4 = "Qwen/Qwen4-35B-A3B"
 OTHER = "mistralai/Mistral-7B-v0.1"
 
 MEMORY = {"facts/2026-12-01/tools.md": "The gen8 adapter drops the last tool call.\n",
@@ -167,6 +168,12 @@ def qwen2_file(path: Path, without: str = "") -> Path:
     """Qwen2-7B's shape: 151643 text ids, 3 control ids, no template, an NFC normalizer."""
     return tokenizer_file(path, 151643, ["<|endoftext|>", "<|im_start|>", "<|im_end|>"], without,
                           normalizer={"type": "NFC"})
+
+
+def qwen4_file(path: Path, without: str = "") -> Path:
+    """Qwen4-35B-A3B's shape: 248044 text ids, 33 control ids, no template, no normalizer."""
+    names = ["<|endoftext|>", "<|im_start|>", "<|im_end|>", *(f"<|added_{number}|>" for number in range(30))]
+    return tokenizer_file(path, 248044, names, without)
 
 
 @pytest.fixture(scope="session")
@@ -600,7 +607,7 @@ def test_ci_uploads_single_receipt_artifact_and_wires_aggregate_output():
     assert comment_step["env"]["AGGREGATE"] == "${{ needs.replay.outputs.aggregate }}"
 
 
-def test_ci_triggers_on_base_model_artifact_tags_for_two_registered_open_models():
+def test_ci_triggers_on_base_model_artifact_tags_for_the_models_with_live_receipts():
     import fnmatch
 
     yaml = pytest.importorskip("yaml")
@@ -618,9 +625,7 @@ def test_ci_triggers_on_base_model_artifact_tags_for_two_registered_open_models(
     steps = {step["id"]: step for step in workflow["jobs"]["replay"]["steps"] if "id" in step}
     parity_run = steps["parity"]["run"]
     assert "python3 -m selfforge.swap_replay" in parity_run
-    registered = list(swap_tokens.MODELS)
-    assert len(registered) == 2
-    for model in registered:
+    for model in (LLAMA, QWEN):
         assert f"--swap {model}" in parity_run
     gate = steps["remnic_recall_verdict"]
     assert not gate.get("continue-on-error")
@@ -989,6 +994,13 @@ def test_qwen2_keeps_control_token_text_but_its_nfc_rewrite_is_a_mismatch(qwen2)
     assert tokens.mismatches == [{"where": "case.output", "reason": "decodes to different text"}]
 
 
+def test_qwen4_keeps_control_token_text_and_decomposed_text(tmp_path):
+    tokens = swap_tokens.SwapTokens(QWEN4, qwen4_file(tmp_path / "qwen4.json"))
+    for text in ("<|im_start|>safe<|im_end|><|endoftext|>", "git checkout -- .", "cafe\u0301 \U0001f999\r\n", ""):
+        assert tokens.carry(text, "here") == text
+    assert tokens.mismatches == []
+
+
 def test_control_token_text_and_spacing_survive_llama3(llama3):
     tokens = swap_tokens.SwapTokens(LLAMA, llama3)
     for text in ("<|begin_of_text|>safe<|eot_id|>", "git checkout -- .", " 'm n't , ?", "cafe\u0301 \U0001f999\r\n", ""):
@@ -1032,7 +1044,7 @@ def test_text_no_tokenizer_can_encode_is_a_named_mismatch(llama3):
     assert tokens.mismatches == [{"where": "case.output[1]", "reason": "is not valid Unicode"}]
 
 
-@pytest.mark.parametrize("name", [LLAMA, "Llama-3-8B", "NousResearch/Meta-Llama-3-8B", QWEN, "Qwen-2-7B"])
+@pytest.mark.parametrize("name", [LLAMA, "Llama-3-8B", "NousResearch/Meta-Llama-3-8B", QWEN, "Qwen-2-7B", QWEN4])
 def test_a_known_swap_without_its_tokenizer_refuses(made, name):
     code, receipt, err = call([str(made.tar), "--swap", name, "--run-graders", "--probes", str(made.probes)])
     assert code == 1 and receipt is None and "needs --tokenizer" in err

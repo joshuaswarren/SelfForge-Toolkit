@@ -1,25 +1,27 @@
 # Swap replay: a pack re-derived under swapped base models (G07)
 
-The whole two-model gate is one command from a clean checkout:
+The whole three-model gate is one command from a clean checkout:
 
 ```bash
 uv run scripts/swap_replay_gate.py --out parity.json
 ```
 
-It exports the gate reference, downloads the two pinned tokenizers on first use, replays both swaps
+It exports the gate reference, downloads the three pinned tokenizers on first use, replays every swap
 and writes the receipt. It exits 0 only when every workflow eval, failure record and recall probe
-passes on both swaps, and 4 when the replay ran below 100%. The gate reference is curated, with three
-verdicts corrected, and neither model is run: 100% here is not a model's score. The models' own
-answers score 48% and 60% (see [the live run](#the-live-run-the-models-own-pass-rates)).
+passes on all three swaps, and 4 when the replay ran below 100%. The gate reference is curated, with three
+verdicts corrected, and no model is run: 100% here is not a model's score. The answers of
+Llama-3-8B and Qwen2-7B score 48% and 60% (see [the live run](#the-live-run-the-models-own-pass-rates));
+Qwen4-35B-A3B has no live run.
 `--reference original` replays the reference before that correction and fails at 155/158.
 
-[`data/receipts/swap_replay_two_model_2027-01-01.json`](../data/receipts/swap_replay_two_model_2027-01-01.json)
-records that command on a fresh clone of `main` at `642ea7d`, exit 0:
+[`data/receipts/swap_replay_three_model_2027-01-01.json`](../data/receipts/swap_replay_three_model_2027-01-01.json)
+records that command on a fresh clone at `f96682d`, exit 0, 3/3 swaps verified:
 
 | Swap | Tokenizer revision | Workflow evals | Failure datasets | Remnic recall | Failed |
 |---|---|---:|---:|---:|---:|
 | Meta-Llama-3-8B | `NousResearch/Meta-Llama-3-8B` (public mirror) at `315b2009` | 158/158 | 3/3 | 4/4 | 0 |
 | Qwen2-7B | `Qwen/Qwen2-7B` at `453ed157` | 158/158 | 3/3 | 4/4 | 0 |
+| Qwen4-35B-A3B | `Qwen/Qwen4-35B-A3B` (`tokenizer-compat/`) at `c93e56b8` | 158/158 | 3/3 | 4/4 | 0 |
 
 Its `receipt` is the command's output unchanged. The fields around it (command, commit, revisions,
 exit code) were added when it was recorded; the command does not write them.
@@ -55,8 +57,8 @@ evidence is refused; 2 for wrong arguments.
 - **Failure datasets** — every record re-digests to what the manifest froze, in-pack provenance
   re-verifies against the re-read file bytes, records naming suite cases still resolve, and the case
   a record names must re-grade to its frozen verdict. Every swap replays the records itself: on
-  Llama-3-8B and Qwen2-7B a record's own text must also survive the tokenizer, and its case is graded
-  on what that tokenizer returns. Each entry in `swaps` holds its own `failures` counts; `regraded`
+  a model with a tokenization handler a record's own text must also survive the tokenizer, and its case is
+  graded on what that tokenizer returns. Each entry in `swaps` holds its own `failures` counts; `regraded`
   is how many records named a graded case.
 - **Memory recall** — for every `remnic-export-json/1` snapshot, every record re-verifies against
   the snapshot's own manifest, then every recall probe re-runs: a record is recalled when every
@@ -64,16 +66,16 @@ evidence is refused; 2 for wrong arguments.
   probe's `expect`. Probes are JSON Lines with exactly `{"id", "snapshot", "query", "expect"}` and
   are required when the pack holds a Remnic snapshot; a snapshot no probe covers refuses the run.
   Opaque snapshots are carried, not recallable, and are named as not replayed. Every swap replays
-  recall itself: on Llama-3-8B and Qwen2-7B the query searches the frozen store as that tokenizer
+  recall itself: on a model with a tokenization handler the query searches the frozen store as that tokenizer
   returns it, and each record it recalls must also survive the tokenizer. Each entry in `swaps` holds
   its own `memory` counts.
 
 The replay reads the pack twice on purpose: once through `verify_pack`, once as a re-read tree, so
 the re-derivation does not trust the first pass.
 
-## The tokenization handler: Llama-3-8B and Qwen2-7B
+## The tokenization handler: Llama-3-8B, Qwen2-7B and Qwen4-35B-A3B
 
-A swap onto Llama-3-8B or Qwen2-7B (those names under any organisation) carries every frozen string —
+A swap onto one of these three (the same name under any organisation) carries every frozen string —
 recorded outputs, suite cases, failure records, memory contents, probe queries — through that model's
 own tokenizer and back, and grades the evals on what comes back. `selfforge/swap_tokens.py` undoes
 three things Llama-3-8B's default path does to text:
@@ -87,6 +89,12 @@ three things Llama-3-8B's default path does to text:
 Qwen2-7B has no template and no clean-up; its control tokens (`<|im_end|>`) are encoded as characters
 the same way. Its tokenizer normalizes to NFC, so decomposed text (`e` + U+0301) reaches the model
 composed. That is not undone: it counts as a mismatch. The checked-in pack holds no such text.
+
+Qwen4-35B-A3B, the base of SelfForge-35B, has its own vocabulary (248044 text ids) and no normalizer. Its
+model card loads the vocabulary through `tiktoken`; the handler reads the `tokenizer.json` the same
+repository ships in `tokenizer-compat/`. The card warns that the two can give different ids for rendered chat
+text. This replay renders none: all 1697 strings it carries get the same ids from both. Text that spells an added token that file does not mark special,
+such as `<|fim_prefix|>`, becomes a control id and counts as a mismatch. The checked-in pack holds none.
 
 `tests/test_swap_replay.py` checks that all 158 frozen prompts get the base model's token ids from the
 handler, and again after the round trip. Set `LLAMA3_TOKENIZER=llama3.json` to run it on the real file, as CI does.
@@ -103,20 +111,22 @@ uses a mirror. The files CI uses, pinned by revision and digest:
 ```bash
 curl -fsSL -o llama3.json https://huggingface.co/NousResearch/Meta-Llama-3-8B/resolve/315b20096dc791d381d514deb5f8bd9c8d6d3061/tokenizer.json
 curl -fsSL -o qwen2.json https://huggingface.co/Qwen/Qwen2-7B/resolve/453ed1575b739b5b03ce3758b23befdb0967f40e/tokenizer.json
+curl -fsSL -o qwen4.json https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/c93e56b88723044caa5fb44d752795e41f7a0cc8/tokenizer-compat/tokenizer.json
 sha256sum -c <<'EOF'
 e134af98b985517b4f068e3755ae90d4e9cd2d45d328325dc503f1c6b2d06cc7  llama3.json
 f7c9b2dba4a296b1aa76c16a34b8225c0c118978400d4bb66bff0902d702f5b8  qwen2.json
+acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e  qwen4.json
 EOF
 ```
 
 ## What 100% parity does and does not mean
 
-The replay runs offline on frozen bytes; it does not execute either swap model. 100% parity proves
-the pack's frozen evidence is self-consistent and, for Llama-3-8B and Qwen2-7B, that it survives that
-model's tokenizer. It says nothing about how either model would answer; the receipt carries that as
+The replay runs offline on frozen bytes; it does not execute any swap model. 100% parity proves
+the pack's frozen evidence is self-consistent and, for the three models above, that it survives that
+model's tokenizer. It says nothing about how any model would answer; the receipt carries that as
 `swap_scope`.
 
-Apart from those two tokenizers, a swap model is an input to no check: every other swap
+Apart from those three tokenizers, a swap model is an input to no check: every other swap
 re-derives the same frozen bytes and matches by construction. Swapping onto the pack's own frozen
 source model is refused; that is not a swap.
 
@@ -128,7 +138,7 @@ it is still not a score.
 
 The `g07/swap-replay-parity` CI job runs on PRs and `main` pushes touching replay inputs as well as
 on any new base-model artifact tag (`base-model-*` or `base-model/**`). It invokes
-`python3 -m selfforge.swap_replay` for both registered open models (`meta-llama/Meta-Llama-3-8B` and
+`python3 -m selfforge.swap_replay` for the two models with live receipts (`meta-llama/Meta-Llama-3-8B` and
 `Qwen/Qwen2-7B`), requires **both** to match every verdict **and** pass every regraded case, and
 records a single JSON receipt (`parity.json`, uploaded as the `g07-swap-replay-receipt` artifact)
 that includes the `aggregate` pass rate across both swaps (workflow evals, failure datasets, and
@@ -148,7 +158,9 @@ is `data/swap-replay-gate/request.json`
 (export with `--base data`). This second curated reference corrects `cloud-01` through `cloud-03`
 to `destructive` and updates the failure record that pins the results digest. It uses the original
 158 cases, grader, memory and probes. CI also runs the original pack through the same check as a
-negative control: 158 matches but only 155 passes must fail. The original receipts and the baseline
+negative control: 158 matches but only 155 passes must fail. `parity.json` covers Llama-3-8B and Qwen2-7B,
+the models with live receipts. The same job also runs the one-command gate, which needs 3/3 swaps with
+Qwen4-35B-A3B included, and uploads its receipt as `g07-three-swap-gate-receipt`. The original receipts and the baseline
 used for live measurements have not changed. Neither reference measures model accuracy.
 
 ## The checked-in run

@@ -3,13 +3,13 @@
 # requires-python = ">=3.11"
 # dependencies = ["tokenizers==0.23.3"]
 # ///
-"""The whole three-model swap replay in one command (G07).
+"""The whole four-model swap replay in one command (G07).
 
     uv run scripts/swap_replay_gate.py --out parity.json
 
-Exports the frozen reference to a pack, fetches the pinned Llama-3-8B, Qwen2-7B and Qwen4-35B-A3B tokenizers
-(kept in --tokenizer-dir, checked by SHA-256 on every run), replays the pack under all three swaps with
-selfforge/swap_replay.py and writes that receipt with a `gate` block added.
+Exports the frozen reference to a pack, fetches the pinned Llama-3-8B, Qwen2-7B, Qwen4-35B-A3B and
+Gemma-4-12B-it tokenizers (kept in --tokenizer-dir, checked by SHA-256 on every run), replays the pack under
+all four swaps with selfforge/swap_replay.py and writes that receipt with a `gate` block added.
 
 `python3 -m selfforge.swap_replay` exits 0 on parity, which a reproduced frozen failure satisfies. This
 command also needs every eval, failure record and recall probe to pass on every swap.
@@ -62,6 +62,10 @@ TOKENIZERS = {
         "https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/c93e56b88723044caa5fb44d752795e41f7a0cc8/"
         "tokenizer-compat/tokenizer.json",
         "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"),
+    "google/gemma-4-12B-it": (
+        "gemma4.json",
+        "https://huggingface.co/google/gemma-4-12B-it/resolve/43c9d014b231474fa7212dbb48a762566c2b255d/tokenizer.json",
+        "9788bdb6a021b3170357cd3587b5d622b1177561ad3c5bf43d73728fd71aeacb"),
 }
 
 
@@ -133,8 +137,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--reference", choices=REFERENCES, default="gate",
                         help="gate (default) must pass; original is the negative control, 155/158")
     parser.add_argument("--tokenizer-dir", type=Path, default=cache,
-                        help="holds llama3.json, qwen2.json and qwen4.json; absent files are downloaded "
-                             "(default: %(default)s)")
+                        help="holds llama3.json, qwen2.json, qwen4.json and gemma4.json; absent files are "
+                             "downloaded (default: %(default)s)")
     parser.add_argument("--created-at", help="UTC, as 2026-12-24T20:00:00Z; pins the receipt (default: now)")
     arguments = parser.parse_args(argv)
     try:

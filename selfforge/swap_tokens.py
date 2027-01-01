@@ -17,6 +17,10 @@ the model composed. That is the model's own behaviour, so it is not undone; it i
 Qwen4-35B-A3B normalizes nothing. Added tokens its tokenizer.json does not mark special (`<|fim_prefix|>`)
 still become control ids when text spells them, and that is a mismatch.
 
+Gemma-4-12B-it has no template token and no clean-up. Its control tokens sit inside the vocabulary (`<bos>` is
+id 2), so a control id is one the tokenizer lists as an added token, not one above the text ids. It writes a
+space as U+2581 and decodes every U+2581 to a space: text that holds that character is a mismatch.
+
 Every string must come back unchanged. One that does not is recorded as a mismatch and handed on as
 the model would return it, so the graders judge the changed text.
 
@@ -34,7 +38,7 @@ from . import upgrade_pack as up
 
 class Layout(NamedTuple):
     names: set[str]
-    text_ids: int  # ids from here up are control tokens
+    text_ids: int  # the vocabulary's size without added tokens, then with them
     all_ids: int
     control_ids: dict[str, int]
 
@@ -46,6 +50,9 @@ MODELS = {
                             {"<|endoftext|>": 151643, "<|im_start|>": 151644, "<|im_end|>": 151645}),
     "Qwen/Qwen4-35B-A3B": Layout({"qwen4-35b-a3b"}, 248044, 248077,
                                  {"<|endoftext|>": 248044, "<|im_start|>": 248045, "<|im_end|>": 248046}),
+    # Its added tokens are vocabulary entries too, so both sizes are the same.
+    "google/gemma-4-12B-it": Layout({"gemma-4-12b-it"}, 262144, 262144,
+                                    {"<eos>": 1, "<bos>": 2, "<|turn>": 105, "<turn|>": 106}),
 }
 
 
@@ -60,7 +67,7 @@ class SwapTokens:
 
     def __init__(self, model: str, path: Path | str) -> None:
         model = canonical(model)
-        self._layout = layout = MODELS[model]
+        layout = MODELS[model]
         try:
             from tokenizers import Tokenizer
         except ImportError:
@@ -78,6 +85,7 @@ class SwapTokens:
         if sizes != (layout.text_ids, layout.all_ids) or any(self._tokenizer.token_to_id(token) != number
                                                              for token, number in layout.control_ids.items()):
             raise up.PackError(f"{path}: is not the tokenizer of {model}")
+        self._control_ids = frozenset(self._tokenizer.get_added_tokens_decoder())
         self._tokenizer.encode_special_tokens = True  # control-token spellings stay plain text
         self.sha256 = hashlib.sha256(raw).hexdigest()
         self.texts = self.tokens = 0
@@ -104,7 +112,7 @@ class SwapTokens:
         ids = self.encode(value)
         self.tokens += len(ids)
         back = self._tokenizer.decode(ids, skip_special_tokens=False)
-        if any(number >= self._layout.text_ids for number in ids):
+        if not self._control_ids.isdisjoint(ids):
             self.mismatches.append({"where": where, "reason": "encodes to a control token"})
         elif back != value:
             self.mismatches.append({"where": where, "reason": "decodes to different text"})

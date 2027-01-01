@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -449,6 +450,324 @@ def test_ci_uploads_single_receipt_artifact_and_wires_aggregate_output():
     assert "!cancelled()" in str(upload.get("if", ""))
     comment_step = workflow["jobs"]["comment"]["steps"][0]
     assert comment_step["env"]["AGGREGATE"] == "${{ needs.replay.outputs.aggregate }}"
+
+
+def test_ci_triggers_on_base_model_artifact_tags_for_two_registered_open_models():
+    import fnmatch
+
+    yaml = pytest.importorskip("yaml")
+    workflow = yaml.safe_load((ROOT / ".github/workflows/swap-replay.yml").read_text())
+    push = workflow[True]["push"]  # YAML 1.1 reads the key `on` as True
+    tags = push.get("tags") or []
+    assert tags == ["base-model-*", "base-model/**"]
+    for drop_tag in ("base-model-2026-12-30", "base-model-qwen4-35b", "base-model/gen9"):
+        assert any(fnmatch.fnmatch(drop_tag, pat) for pat in tags), drop_tag
+    assert not any(fnmatch.fnmatch("v1.0.0", pat) for pat in tags)
+    concurrency = workflow["concurrency"]
+    assert "github.ref" in concurrency["group"] and "github.sha" not in concurrency["group"]
+    assert concurrency["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
+
+    steps = {step["id"]: step for step in workflow["jobs"]["replay"]["steps"] if "id" in step}
+    parity_run = steps["parity"]["run"]
+    assert "python3 -m selfforge.swap_replay" in parity_run
+    registered = list(swap_tokens.MODELS)
+    assert len(registered) == 2
+    for model in registered:
+        assert f"--swap {model}" in parity_run
+    gate = steps["remnic_recall_verdict"]
+    assert not gate.get("continue-on-error")
+
+
+@pytest.fixture
+def ci_remnic_gate(tmp_path):
+    if not shutil.which("jq") or not shutil.which("bash"):
+        pytest.skip("workflow uses bash and jq")
+    yaml = pytest.importorskip("yaml")
+    workflow = yaml.safe_load((ROOT / ".github/workflows/swap-replay.yml").read_text())
+    gate = next(step for step in workflow["jobs"]["replay"]["steps"] if step.get("id") == "remnic_recall_verdict")
+    assert not gate.get("continue-on-error")
+
+    def check(files: dict[str, object | None], extra_env: dict[str, str] | None = None):
+        for name in ("parity.json", "recall.json", "verdict.json", "verdict-qwen2.json"):
+            path = tmp_path / name
+            value = files.get(name)
+            if value is None:
+                path.unlink(missing_ok=True)
+            elif isinstance(value, str):
+                path.write_text(value, encoding="utf-8")
+            else:
+                path.write_text(json.dumps(value), encoding="utf-8")
+        summary = tmp_path / "summary"
+        summary.unlink(missing_ok=True)
+        env = {**os.environ, "RUNNER_TEMP": str(tmp_path), "GITHUB_STEP_SUMMARY": str(summary), **(extra_env or {})}
+        proc = subprocess.run(["bash", "-eo", "pipefail", "-c", gate["run"]], env=env, capture_output=True, text=True)
+        return proc.returncode, summary.read_text(encoding="utf-8") if summary.exists() else "", proc.stdout + proc.stderr
+
+    return check
+
+
+def valid_files() -> dict[str, dict]:
+    """The four files a passing replay job leaves in RUNNER_TEMP."""
+    manifest_sha = "a" * 64
+    parity = {
+        "pack": {"manifest_sha256": manifest_sha},
+        "aggregate": {"swaps": 2, "passed": 330, "total": 330, "pass_rate": 1.0},
+        "swaps": [
+            {"model": LLAMA, "pass": True, "parity": 1.0, "memory_parity": 1.0,
+             "memory": {"passed": 4, "probes": 4, "parity": 1.0}},
+            {"model": QWEN, "pass": True, "parity": 1.0, "memory_parity": 1.0,
+             "memory": {"passed": 4, "probes": 4, "parity": 1.0}},
+        ],
+    }
+    recall = {
+        "schema": "selfforge/swap-recall-replay/v1",
+        "pack_manifest_sha256": manifest_sha,
+        "pass": True,
+        "swaps": [
+            {"model": LLAMA, "passed": 4, "total": 4, "parity": 1.0, "below_baseline": False, "pass": True},
+            {"model": QWEN, "passed": 4, "total": 4, "parity": 1.0, "below_baseline": False, "pass": True},
+        ],
+    }
+
+    def make_verdict(model: str) -> dict:
+        return {
+            "schema": "selfforge/swap-parity-verdict/v1",
+            "pack_manifest_sha256": manifest_sha,
+            "model": model,
+            "pass": True,
+            "remnic_recall": {
+                "pass": True, "passed": 4, "total": 4, "pass_rate": 1.0, "parity": 1.0,
+                "baseline_passed": 4, "baseline_total": 4, "baseline_pass_rate": 1.0, "below_baseline": False,
+            },
+        }
+
+    return {
+        "parity.json": parity,
+        "recall.json": recall,
+        "verdict.json": make_verdict(LLAMA),
+        "verdict-qwen2.json": make_verdict(QWEN),
+    }
+
+
+def test_ci_fails_when_aggregate_below_100_or_remnic_recall_verdict_is_missing(ci_remnic_gate):
+    rc, summary, _ = ci_remnic_gate(valid_files(), {"GITHUB_REF_TYPE": "tag", "GITHUB_REF_NAME": "base-model-2026-12-30"})
+    assert rc == 0 and "base-model-2026-12-30" in summary and "Remnic recall parity" in summary
+
+    # Missing or empty receipt/verdict files must fail closed.
+    for missing in ("parity.json", "recall.json", "verdict.json", "verdict-qwen2.json"):
+        files = valid_files()
+        files[missing] = None
+        assert ci_remnic_gate(files)[0] != 0, missing
+        files[missing] = ""
+        assert ci_remnic_gate(files)[0] != 0, f"empty {missing}"
+
+    # Aggregate pass rate below 100% must fail.
+    files = valid_files()
+    files["parity.json"]["aggregate"].update(passed=329, pass_rate=329 / 330)
+    assert ci_remnic_gate(files)[0] != 0
+
+    # Missing or null remnic_recall verdict inside either model's verdict must fail.
+    files = valid_files()
+    del files["verdict.json"]["remnic_recall"]
+    assert ci_remnic_gate(files)[0] != 0
+
+    files = valid_files()
+    files["verdict-qwen2.json"]["remnic_recall"] = None
+    assert ci_remnic_gate(files)[0] != 0
+
+    # Failing or below-baseline remnic_recall verdict must fail.
+    files = valid_files()
+    files["verdict.json"]["remnic_recall"].update(pass_rate=0.75, passed=3, parity=0.75, below_baseline=True)
+    files["verdict.json"]["remnic_recall"]["pass"] = False
+    assert ci_remnic_gate(files)[0] != 0
+
+    # recall.json pass=false must fail.
+    files = valid_files()
+    files["recall.json"]["pass"] = False
+    assert ci_remnic_gate(files)[0] != 0
+
+    # Stale verdict from a different pack manifest must fail.
+    files = valid_files()
+    files["verdict-qwen2.json"]["pack_manifest_sha256"] = "b" * 64
+    assert ci_remnic_gate(files)[0] != 0
+
+    # Wrong model in verdict-qwen2.json must fail.
+    files = valid_files()
+    files["verdict-qwen2.json"]["model"] = LLAMA
+    assert ci_remnic_gate(files)[0] != 0
+
+
+def tag_push(tag: str) -> dict:
+    """The parts of a GitHub tag push event that decide what runs."""
+    return {"event_name": "push", "ref": f"refs/tags/{tag}", "ref_type": "tag", "ref_name": tag}
+
+
+def jobs_fired(workflow: dict, event: dict) -> list[str]:
+    """The jobs GitHub starts for a tag push. `*` stops at a slash, `**` does not; `paths` is ignored for tags."""
+    patterns = (workflow[True].get(event["event_name"]) or {}).get("tags") or []  # YAML 1.1 reads `on` as True
+    globs = ["".join({"**": ".*", "*": "[^/]*"}.get(part, re.escape(part)) for part in re.split(r"(\*\*|\*)", pattern))
+             for pattern in patterns]
+    if not any(re.fullmatch(glob, event["ref_name"]) for glob in globs):
+        return []
+    fired = []
+    for name, job in workflow["jobs"].items():
+        condition = job.get("if")
+        if condition is None:
+            fired.append(name)
+        else:
+            assert "&& github.event_name == 'pull_request' &&" in condition, f"{name}: unmodelled condition {condition}"
+    return fired
+
+
+# Stands in for every python3 call of the job: logs the arguments, then hands back the prepared output file.
+FAKE_PYTHON = """#!/usr/bin/env bash
+echo "$*" >> "$MOCK/calls"
+args="$*"
+while [[ $# -gt 0 ]]; do [[ $1 == --out ]] && out=$2; shift; done
+case "$args" in
+  "-m selfforge.swap_replay "*) cat "$MOCK/parity.json" ;;
+  scripts/swap_recall_replay.py*|scripts/swap_parity_verdict.py*)
+    if [[ -f "$MOCK/${out##*/}" ]]; then cp "$MOCK/${out##*/}" "$out"; fi ;;
+  *) echo "unexpected python3 $args" >&2; exit 97 ;;
+esac
+"""
+
+
+@pytest.fixture
+def push_tag(tmp_path):
+    """Push a mocked tag; run the replay job's own replay, recall and verdict steps if the trigger fires it."""
+    if not shutil.which("jq") or not shutil.which("bash"):
+        pytest.skip("workflow uses bash and jq")
+    yaml = pytest.importorskip("yaml")
+    workflow = yaml.safe_load((ROOT / ".github/workflows/swap-replay.yml").read_text())
+    chain = ("parity", "recall", "verdict", "verdict_qwen2", "remnic_recall_verdict")
+
+    def push(tag: str, files: dict[str, dict | None]) -> dict:
+        event = tag_push(tag)
+        mock, temp = tmp_path / "mock", tmp_path / "runner"
+        mock.mkdir()
+        temp.mkdir()
+        fake = mock / "python3"
+        fake.write_text(FAKE_PYTHON, encoding="utf-8")
+        fake.chmod(0o755)
+        (mock / "calls").touch()
+        for name, value in files.items():
+            if value is not None:
+                (mock / name).write_text(json.dumps(value), encoding="utf-8")
+        fired = jobs_fired(workflow, event)
+        failed: list[str] = []
+        summary, output = tmp_path / "summary", tmp_path / "output"
+        summary.touch()
+        output.touch()
+        if "replay" in fired:
+            job = workflow["jobs"]["replay"]
+            assert not job.get("continue-on-error")
+            steps = [step for step in job["steps"] if step.get("id") in chain]
+            assert [step["id"] for step in steps] == list(chain)
+            env = {**os.environ, "PATH": f"{mock}{os.pathsep}{os.environ['PATH']}", "MOCK": str(mock),
+                   "RUNNER_TEMP": str(temp), "GITHUB_STEP_SUMMARY": str(summary), "GITHUB_OUTPUT": str(output),
+                   "GITHUB_EVENT_NAME": event["event_name"], "GITHUB_REF": event["ref"],
+                   "GITHUB_REF_TYPE": event["ref_type"], "GITHUB_REF_NAME": event["ref_name"]}
+            for step in steps:
+                assert not step.get("continue-on-error"), step["id"]
+                if "if" in step:
+                    assert step["if"] == "${{ !cancelled() && steps.parity.outputs.summary != '' }}", step["id"]
+                    if "summary=" not in output.read_text(encoding="utf-8"):
+                        continue
+                elif failed:
+                    continue
+                proc = subprocess.run(["bash", "-eo", "pipefail", "-c", step["run"]], cwd=ROOT, env=env,
+                                      capture_output=True, text=True)
+                if proc.returncode:
+                    failed.append(step["id"])
+        return {"jobs": fired, "failed": failed, "calls": (mock / "calls").read_text(encoding="utf-8").splitlines(),
+                "summary": summary.read_text(encoding="utf-8")}
+
+    return push
+
+
+@pytest.mark.parametrize("tag", ["base-model-2026-12-30", "base-model/qwen2-7b", "base-model/qwen/qwen2-7b"])
+def test_ci_mocked_base_model_tag_push_fires_the_two_model_replay_job(push_tag, tag):
+    result = push_tag(tag, valid_files())
+    assert result["jobs"] == ["replay"] and result["failed"] == []
+    replays = [call for call in result["calls"] if call.startswith("-m selfforge.swap_replay ")]
+    assert len(replays) == 1
+    assert re.findall(r"--swap (\S+)", replays[0]) == [LLAMA, QWEN]
+    assert f"Base-model artifact tag: `{tag}`" in result["summary"]
+    for model in (LLAMA, QWEN):
+        assert f"Remnic recall parity ({model}): 4/4 (PASS" in result["summary"]
+
+
+@pytest.mark.parametrize("tag", ["v1.0.0", "my-base-model-1", "base-model-qwen/2"])
+def test_ci_mocked_push_of_another_tag_does_not_fire_the_replay_job(push_tag, tag):
+    result = push_tag(tag, valid_files())
+    assert result["jobs"] == [] and result["calls"] == []
+
+
+@pytest.mark.parametrize("name", ["verdict.json", "verdict-qwen2.json"])
+@pytest.mark.parametrize("recall", ["absent", None, "failing"])
+def test_ci_mocked_tag_push_cannot_pass_without_the_remnic_recall_verdict(push_tag, name, recall):
+    """Everything else passes, and the verdict itself says pass: only its Remnic recall parity is missing or failing."""
+    files = valid_files()
+    if recall == "absent":
+        del files[name]["remnic_recall"]
+    elif recall is None:
+        files[name]["remnic_recall"] = None
+    else:
+        files[name]["remnic_recall"]["pass"] = False
+    assert files[name]["pass"] is True
+    result = push_tag("base-model/qwen2-7b", files)
+    assert result["jobs"] == ["replay"] and result["failed"] == ["remnic_recall_verdict"]
+    assert "Base-model drop gate" not in result["summary"]
+
+
+def test_ci_remnic_recall_verdict_gate_accepts_end_to_end_cli_outputs(tmp_path, ci_remnic_gate, llama3, qwen2):
+    data = ROOT / "data"
+    pack = tmp_path / "g07.tar"
+    request = json.loads((data / "swap-replay-gate/request.json").read_text(encoding="utf-8"))
+    up.export_pack(request, pack, base=data)
+
+    llama_tok = Path(os.environ.get("LLAMA3_TOKENIZER", llama3))
+    qwen_tok = Path(os.environ.get("QWEN2_TOKENIZER", qwen2))
+    code, parity, err = run(pack, data / "swap-replay/recall-probes.jsonl",
+                            tokenizer=llama_tok, qwen_tokenizer=qwen_tok)
+    assert code == 0, err
+    parity_path = tmp_path / "cli-parity.json"
+    parity_path.write_text(json.dumps(parity), encoding="utf-8")
+
+    baseline_path = data / "receipts/swap_replay_llama3_to_qwen2_2026-12-29.json"
+    recall_path = tmp_path / "cli-recall.json"
+    proc = subprocess.run([
+        sys.executable, str(ROOT / "scripts/swap_recall_replay.py"), str(parity_path),
+        "--swap", LLAMA, "--swap", QWEN, "--baseline", str(baseline_path), "--out", str(recall_path),
+    ], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+
+    verdicts = {}
+    for out_name, model, live_file, tok in (
+        ("verdict.json", LLAMA, data / "receipts/swap_live_replay_llama3_base_52755248292.json", llama_tok),
+        ("verdict-qwen2.json", QWEN, data / "receipts/swap_live_replay_qwen2_52755248292.json", qwen_tok),
+    ):
+        live = json.loads(live_file.read_text(encoding="utf-8"))
+        live["tokenizer_sha256"] = sha(tok.read_bytes())
+        live_tmp = tmp_path / f"live-{out_name}"
+        live_tmp.write_text(json.dumps(live), encoding="utf-8")
+        out_path = tmp_path / f"cli-{out_name}"
+        proc = subprocess.run([
+            sys.executable, str(ROOT / "scripts/swap_parity_verdict.py"), str(parity_path), str(pack),
+            "--model", model, "--live", str(live_tmp), "--baseline", str(baseline_path),
+            "--revision", live["model"]["revision"], "--tokenizer", str(tok),
+            "--run-graders", "--out", str(out_path),
+        ], capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr
+        verdicts[out_name] = json.loads(out_path.read_text(encoding="utf-8"))
+
+    rc, _summary, output = ci_remnic_gate({
+        "parity.json": parity,
+        "recall.json": json.loads(recall_path.read_text(encoding="utf-8")),
+        **verdicts,
+    })
+    assert rc == 0, output
 
 
 def test_ci_reference_changes_only_the_three_deliberate_misclassifications():

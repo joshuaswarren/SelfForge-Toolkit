@@ -85,9 +85,13 @@ truncated pass, the wrong memory, a prompt nothing owns) must fail the oracle
 they target and stay out of SFT. It is not Fireworks output, and it never
 executes the gauntlet: hosted runners cannot create user namespaces, so there
 the unit oracle fails closed (`tests/test_verify_594b_rollouts.py` runs it where
-they exist). `data/receipts/g21_oracle_receipt.json` is that batch's committed
-receipt: 316 rollouts, 205 four-pass and exported, 111 controls excluded, zero
-exported without four passes; every control-batch run must reproduce it
+they exist). A harvest can hold several verified tuning candidates of one
+kernel task, whose canonical prompts are identical: the fastest measured
+candidate (its timestamp, then `trace_id`, breaking ties) is that prompt's
+kernel reference. `data/receipts/g21_oracle_receipt.json` is that batch's
+committed receipt: 322 rollouts, 209 four-pass and exported, 113 controls
+excluded, zero exported without four passes; every control-batch run must
+reproduce it
 (`--check`), so a moved reference or a changed oracle fails the job. A captured
 batch gets the same receipt with `workflow_dispatch` (upload `samples.jsonl` as
 a `g21-rollouts` artifact and pass the run id); the capture and its SFT text

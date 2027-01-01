@@ -124,3 +124,87 @@ def test_requires_source_model_and_positive_budget(args):
     with pytest.raises(SystemExit) as exc:
         bench.main(args)
     assert exc.value.code == 2
+
+
+# ------------------------------------ formal_lan tasks need a kernel receipt --
+
+FORMAL = ROOT / "tests/fixtures/math_suite_formal"
+
+
+def _replay(tmp_path, formal_response: str | None = None) -> Path:
+    """One recorded reply per frozen task, plus the marked Lean task."""
+    rows = [{"task_id": t.task_id, "response": t.expected}
+            for t in hm.load_heldout_math()]
+    if formal_response is not None:
+        rows.append({"task_id": "lean/dummy", "response": formal_response})
+    path = tmp_path / "replies.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    return path
+
+
+def _sorry_proof() -> str:
+    """The committed dummy proof with both bullets left as `sorry`."""
+    return (FORMAL / "responses.jsonl").read_text().replace("  rfl", "  sorry")
+
+
+def test_a_marked_task_without_a_passing_receipt_fails_the_run(suite, tmp_path):
+    # 56/56 answers right is not enough: the one task tagged formal_lan was
+    # graded and its proof refused, so the run refuses instead of publishing a
+    # green report that quietly skipped Lean.
+    replies = _replay(tmp_path, _sorry_proof())
+    assert bench.main(["--responses", str(replies),
+                       "--lean-suite", str(FORMAL / "suite.json")]) == math_eval.REFUSE
+    report = json.loads(Path("benchmark_report.json").read_text())
+    assert report["n_verified"] == report["n_tasks"] == 56
+    assert report["pass_rate"] == 1.0
+    assert report["formal_receipts"] == {"n_required": 1, "refused": ["lean/dummy"],
+                                         "unresolved": []}
+
+
+def test_an_ungraded_marked_task_is_inconclusive_not_a_pass(suite, tmp_path, monkeypatch):
+    # No deciding receipt and no decided failure: never a zero, never a pass.
+    def unavailable(*_a, **_k):
+        raise bench.lean_proof_gate.LeanUnavailable("no toolchain in this test")
+
+    monkeypatch.setattr(bench.lean_proof_gate, "grade", unavailable)
+    replies = _replay(tmp_path, (FORMAL / "responses.jsonl").read_text()
+                      and json.loads((FORMAL / "responses.jsonl").read_text())["response"])
+    assert bench.main(["--responses", str(replies),
+                       "--lean-suite", str(FORMAL / "suite.json")]) == math_eval.INCONCLUSIVE
+    report = json.loads(Path("benchmark_report.json").read_text())
+    assert report["formal_receipts"] == {"n_required": 1, "refused": [],
+                                         "unresolved": ["lean/dummy"]}
+
+
+def test_an_unmarked_task_without_a_receipt_is_not_gated(suite, tmp_path):
+    # tests/fixtures/math_suite/ carries no verification mark, so its refused
+    # proof stays a score, not a gate: Lean is out of scope for those rows.
+    replies = _replay(tmp_path)
+    replies.write_text(replies.read_text() + (LEAN / "responses.jsonl").read_text())
+    assert bench.main(["--responses", str(replies),
+                       "--lean-suite", str(LEAN / "suite.json")]) == math_eval.INCONCLUSIVE
+    report = json.loads(Path("benchmark_report.json").read_text())
+    assert report["formal_receipts"]["n_required"] == 0
+    assert report["formal_receipts"]["refused"] == []
+
+
+def test_require_formal_refuses_a_run_that_checks_nothing(suite):
+    assert bench.main(["--responses", str(LEAN / "responses.jsonl"),
+                       "--require-formal"]) == math_eval.REFUSE
+    assert not Path("benchmark_report.json").exists()
+
+
+def test_formal_receipt_gate_reads_marked_rows_only():
+    report = {"tasks": [
+        {"task_id": "lean/ok", "formal_lan": True, "has_kernel_receipt": True,
+         "n_unknown": 0},
+        {"task_id": "lean/refused", "formal_lan": True, "has_kernel_receipt": False,
+         "n_unknown": 0},
+        {"task_id": "lean/undecided", "formal_lan": True, "has_kernel_receipt": False,
+         "n_unknown": 1},
+        {"task_id": "lean/plain", "n_unknown": 0},
+    ]}
+    assert bench.formal_receipt_gate(report) == {
+        "n_required": 3, "refused": ["lean/refused"], "unresolved": ["lean/undecided"]}
+    assert bench.formal_receipt_gate({"tasks": []}) == {
+        "n_required": 0, "refused": [], "unresolved": []}

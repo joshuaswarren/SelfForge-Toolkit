@@ -103,6 +103,31 @@ def harvest_pairs(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
             for _, row in sorted(chosen.items())]
 
 
+def _speedup(row: Mapping[str, Any]) -> float:
+    """The row's own measured speedup: the first of the harvest's speedup fields it carries."""
+    for key in ("speedup_vs_prod", "speedup_vs_ref_impl", "speedup_vs_eager"):
+        value = row.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+    return 0.0
+
+
+def kernel_references(rows: Sequence[Mapping[str, Any]]) -> dict[str, local.KernelTrace]:
+    """One verified kernel trace per canonical prompt, the fastest measured candidate owning it.
+
+    The harvest keeps every verified tuning candidate of a task, and the candidates of one task share
+    their canonical prompt (op, shapes and baseline). The prompt's reference is the candidate with the
+    highest measured speedup; its timestamp and then trace_id break ties.
+    """
+    best: dict[str, tuple[tuple[float, str, str], local.KernelTrace]] = {}
+    for row in rows:
+        trace = local.kernel_trace(row)
+        rank = (_speedup(row), str(row.get("ts") or row.get("timestamp_utc") or ""), trace.trace_id)
+        if trace.prompt not in best or rank > best[trace.prompt][0]:
+            best[trace.prompt] = (rank, trace)
+    return {prompt: trace for prompt, (_, trace) in best.items()}
+
+
 def references(*, kernel_traces: Path = KERNEL_TRACES, harvest: Path = HARVEST, remnic: Path = REMNIC,
                probes: Path = PROBES, train: Sequence[Path] = TRAIN) -> tuple[local.References, dict[str, Any]]:
     """Load, verify and screen every reference; only clean rows become references."""
@@ -134,12 +159,7 @@ def references(*, kernel_traces: Path = KERNEL_TRACES, harvest: Path = HARVEST, 
     clean_memory: list[dict[str, Any]] = []
     memory = loader.check(loader.remnic_rows(remnic, bundle), str(remnic), "remnic", corpus, clean=clean_memory)
 
-    traces: dict[str, local.KernelTrace] = {}
-    for row in clean_kernel:
-        trace = local.kernel_trace(row)
-        if trace.prompt in traces:
-            raise Refused(f"{kernel_traces}: ambiguous kernel trace prompt")
-        traces[trace.prompt] = trace
+    traces = kernel_references(clean_kernel)
     kept = {query: expect for query, expect in parsed.probes.items()
             if set(expect) <= {record["id"] for record in clean_memory}}
     refs = local.References(
@@ -156,7 +176,8 @@ def references(*, kernel_traces: Path = KERNEL_TRACES, harvest: Path = HARVEST, 
     report = {
         "train": {**corpus.receipt, "files": {str(Path(path).relative_to(ROOT)): digest
                                              for path, digest in corpus.receipt["files"].items()}},
-        "kernel_traces": counts(kernel_traces, kernel, len(rows), clean_kernel, verified=len(kernel_rows)),
+        "kernel_traces": counts(kernel_traces, kernel, len(rows), clean_kernel, verified=len(kernel_rows),
+                                prompts=len(traces)),
         "inference": counts(harvest, inference, len(pairs), clean_pairs),
         "rsi": counts(harvest, rsi, len(attempts), clean_rsi),
         "remnic": {"dir": str(remnic.relative_to(ROOT)), "sha256": _sha(bundle), "records": memory.rows,

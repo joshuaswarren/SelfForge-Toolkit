@@ -1,0 +1,102 @@
+{
+  "schema": "lean-kernel-spec-proof-manifest/1",
+  "track": "selfforge-lean-kernel-spec-proofs",
+  "lean": {
+    "version": "4.5.0",
+    "archive_sha256": "54d43593431452809096b24d3588b222feb20c1f77367fb69a7ed3a34569affb"
+  },
+  "proofs": [
+    {
+      "id": "relu-zero-preserving",
+      "path": "relu_zero_preserving.lean",
+      "split": "training",
+      "theorems": [
+        {
+          "name": "relu_zero_preserving",
+          "statement": "relu 0 = 0"
+        }
+      ],
+      "timeout_ms": 120000,
+      "smt_spec": "../relu_zero_preserving.smt2",
+      "property": "The signed 32-bit ReLU kernel maps zero to zero."
+    },
+    {
+      "id": "bitwise-mux-zero-mask",
+      "path": "bitwise_mux_zero_mask.lean",
+      "split": "training",
+      "theorems": [
+        {
+          "name": "bitwise_mux_zero_mask",
+          "statement": "∀ (a b : Word), bitwiseMux a b zeroMask = b"
+        }
+      ],
+      "timeout_ms": 120000,
+      "smt_spec": "../bitwise_mux_zero_mask.smt2",
+      "property": "A bitwise mux with an all-zero mask selects its false-path operand."
+    },
+    {
+      "id": "relu-nonnegative",
+      "path": "relu_nonnegative.lean",
+      "split": "verification",
+      "theorems": [
+        {
+          "name": "relu_nonnegative",
+          "statement": "∀ (x : Nat), signedLt (relu x) 0 = false"
+        },
+        {
+          "name": "relu_in_word_range",
+          "statement": "∀ (x : Nat), x < wordModulus → relu x < wordModulus"
+        }
+      ],
+      "timeout_ms": 120000,
+      "smt_spec": "../relu_nonnegative.smt2",
+      "property": "The signed 32-bit ReLU kernel never returns a negative value."
+    },
+    {
+      "id": "clamp-s32-bounds",
+      "path": "clamp_s32_bounds.lean",
+      "split": "verification",
+      "theorems": [
+        {
+          "name": "clamp_s32_bounds",
+          "statement": "∀ (x : Nat), signedLt (clampS32 x) lowerBound = false ∧ signedLt upperBound (clampS32 x) = false"
+        },
+        {
+          "name": "clamp_s32_in_word_range",
+          "statement": "∀ (x : Nat), x < wordModulus → clampS32 x < wordModulus"
+        }
+      ],
+      "timeout_ms": 120000,
+      "smt_spec": "../clamp_s32_bounds.smt2",
+      "property": "Signed clamp to [-5, 7] never returns outside that interval."
+    },
+    {
+      "id": "bitwise-mux-select",
+      "path": "bitwise_mux_select.lean",
+      "split": "verification",
+      "theorems": [
+        {
+          "name": "bitwise_mux_select",
+          "statement": "∀ (a b m : Word), m = zeroMask ∨ m = onesMask → m = zeroMask ∧ bitwiseMux a b m = b ∨ m = onesMask ∧ bitwiseMux a b m = a"
+        }
+      ],
+      "timeout_ms": 120000,
+      "smt_spec": "../bitwise_mux_select.smt2",
+      "property": "For all-zero/all-one masks, the bitwise mux selects the false/true operand."
+    },
+    {
+      "id": "uavg-widened-no-overflow",
+      "path": "uavg_widened_no_overflow.lean",
+      "split": "verification",
+      "theorems": [
+        {
+          "name": "uavg_widened_sum_no_overflow",
+          "statement": "∀ (a b : Nat), a < wordModulus → b < wordModulus → a + b < widenedModulus"
+        }
+      ],
+      "timeout_ms": 120000,
+      "smt_spec": "../uavg_exact_no_overflow.smt2",
+      "property": "The widened exact-average sum of two 32-bit words fits in 33 bits; bit-exact equality with the fast path stays z3-verified."
+    }
+  ]
+}

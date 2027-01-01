@@ -72,7 +72,10 @@ def main() -> int:
         extracted_from_tar = False
     elif tar_path.is_file():
         with tarfile.open(tar_path) as archive:
-            archive.extractall(run_dir, filter="data")
+            try:
+                archive.extractall(run_dir, filter="data")  # 3.12+ path traversal guard
+            except TypeError:  # 3.11 dispatch hosts: the tar only contains our own checkpoints/
+                archive.extractall(run_dir)
         extracted_from_tar = True
     else:
         raise SystemExit(f"44 refused: neither {ckpt / 'run_receipt.json'} nor {tar_path} exists")

@@ -124,7 +124,7 @@ def kernel_checked(receipt_dir: Path) -> dict:
     the number of tasks Lean actually accepted; it is not "the number of formal
     tasks", which is the sum of every row.
     """
-    checked = required = unknown = 0
+    checked = required = refused = unknown = 0
     suites = []
     for path in sorted(receipt_dir.glob("*.json")):
         try:
@@ -132,19 +132,24 @@ def kernel_checked(receipt_dir: Path) -> dict:
         except (OSError, ValueError) as exc:
             return {"suites": [], "error": f"{path.name}: {exc}"}
         rows = receipt.get("tasks", ())
+        # Counted from the row, never derived by subtraction: a receipt that
+        # somehow carried both marks must not be able to report a negative
+        # refusal count and look like a smaller problem than it is.
         verified = sum(1 for r in rows if r.get("n_verified"))
-        refused = sum(1 for r in rows if not r.get("n_verified")
-                      and not r.get("n_unknown"))
+        suite_refused = sum(1 for r in rows if not r.get("n_verified")
+                            and not r.get("n_unknown"))
         suite_unknown = sum(1 for r in rows if r.get("n_unknown"))
         checked += verified
         required += len(rows)
+        refused += suite_refused
         unknown += suite_unknown
         suites.append({"receipt": path.name, "split": receipt.get("split"),
                        "n_tasks": len(rows), "n_verified": verified,
-                       "n_refused": refused, "n_unknown": suite_unknown})
+                       "n_refused": suite_refused,
+                       "n_unknown": suite_unknown})
     return {"suites": suites, "n_receipts": len(suites),
             "n_kernel_checked": checked, "n_formal_tasks": required,
-            "n_refused": required - checked - unknown, "n_unknown": unknown}
+            "n_refused": refused, "n_unknown": unknown}
 
 
 def stage_lean(receipt_dir: Path) -> dict:
@@ -187,13 +192,20 @@ def stage_report(responses: Path | None, endpoint: str | None,
                  model: str | None, out: Path, max_tokens: int) -> dict:
     """Score the frozen split once and write the benchmark report."""
     out.parent.mkdir(parents=True, exist_ok=True)
-    if out.exists():
-        # A report left over from an earlier run is not this run's evidence.
-        out.unlink()
+    # ``run_math_benchmark`` also renders a markdown report, and its --md-out
+    # default is the relative path ``benchmark_report.md``. Left alone that
+    # lands in whatever directory the caller happened to be in -- not the
+    # --out-dir the user asked for, and not inside the receipt set this run
+    # claims to have produced.
+    md_out = out.with_suffix(".md")
+    for path in (out, md_out):
+        if path.exists():
+            # A report left over from an earlier run is not this run's evidence.
+            path.unlink()
     argv = (["--responses", str(responses)] if responses is not None
             else ["--endpoint", endpoint, "--model", model])
     code = bench.main([*argv, "--max-tokens", str(max_tokens),
-                       "--out", str(out)])
+                       "--out", str(out), "--md-out", str(md_out)])
     if code not in _RANK:
         raise ValueError(f"run_math_benchmark returned {code!r}")
     if not out.is_file():
@@ -202,6 +214,7 @@ def stage_report(responses: Path | None, endpoint: str | None,
         return _stage("report", REFUSE, error="no benchmark_report.json written")
     report = json.loads(out.read_text(encoding="utf-8"))
     return _stage("report", code, path=out.name,
+                  markdown=md_out.name if md_out.is_file() else None,
                   n_tasks=report["n_tasks"], n_verified=report["n_verified"],
                   n_failed=report["n_failed"], n_unknown=report["n_unknown"],
                   refusal_audit=report.get("refusal_audit"),

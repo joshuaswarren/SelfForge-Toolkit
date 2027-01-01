@@ -91,6 +91,23 @@ def test_a_partial_kernel_run_reports_the_ratio_not_a_bare_count(tmp_path):
     assert detail["suites"][0]["n_refused"] == 1
 
 
+def test_a_contradictory_receipt_row_cannot_report_a_negative_refusal(tmp_path):
+    """Counted from the row, never by subtraction.
+
+    ``math_eval`` never writes a row with both ``n_verified`` and ``n_unknown``
+    set, but a hand-edited or future receipt could. Deriving ``n_refused`` as
+    ``required - checked - unknown`` would then print ``-1`` -- a negative
+    count that reads as a smaller problem than the one that exists.
+    """
+    receipts = tmp_path / "receipts"
+    receipts.mkdir()
+    (receipts / "odd.heldout.json").write_text(json.dumps({
+        "split": "heldout",
+        "tasks": [{"task_id": "lean/a", "n_verified": 1, "n_unknown": 1}],
+    }))
+    assert pipe.kernel_checked(receipts)["n_refused"] == 0
+
+
 def test_stage_order_is_the_documented_one():
     assert pipe.STAGES == ("frozen", "lean", "refusal", "report")
 
@@ -159,7 +176,10 @@ def test_one_command_writes_both_reports():
     tmp = Path(pipe.tempfile.mkdtemp(prefix="g45-e2e-"))
     try:
         code = run(tmp)
-        assert code in (0, math_eval.INCONCLUSIVE)
+        # No `assert code in (0, 3)` here: a `lake` that exists but cannot
+        # build refuses with 44, and that refusal is correct. The roll-up
+        # relation below is what this test is for; predicting the code from
+        # the machine would call a correct pipeline wrong.
         out = tmp / "out"
         assert (out / "benchmark_report.json").is_file()
         assert (out / "math_pipeline_report.json").is_file()
@@ -177,11 +197,17 @@ def test_one_command_writes_both_reports():
         assert report["refusal_audit"]["total"] == 56
         assert report["not_established"] == list(math_eval.NOT_ESTABLISHED)
         # Every stage reported, and the run's code is their worst -- not some
-        # valid code picked from the set. Without `lake` the lean stage is
-        # inconclusive, so the assertion is on the roll-up rule itself.
+        # valid code picked from the set. The stage exits are read from the
+        # report, not predicted from the machine: a `lake` that exists but
+        # cannot build would make "lake on PATH implies green" a false claim.
         assert set(report["stages"]) == set(pipe.STAGES)
-        assert code == pipe.roll_up([s["exit"] for s in report["stages"].values()])
-        assert code == (0 if shutil.which("lake") else math_eval.INCONCLUSIVE)
+        stage_exits = [report["stages"][n]["exit"] for n in pipe.STAGES]
+        assert code == pipe.roll_up(stage_exits)
+        # The three non-kernel stages must be green on a replay whatever the
+        # toolchain is; only the kernel stage may be inconclusive or refuse.
+        assert stage_exits[0] == stage_exits[2] == stage_exits[3] == 0, stage_exits
+        if code == 0:
+            assert stage_exits[1] == 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -225,6 +251,23 @@ def test_a_stage_that_crashes_is_recorded_as_a_refusal(tmp_path, monkeypatch):
     assert report["stages"]["lean"]["exit"] == math_eval.REFUSE
     assert report["stages"]["lean"]["error"] == "RuntimeError: the kernel stage died"
     assert report["verdict"] == "refuse"
+
+
+def test_both_reports_land_in_the_out_dir_not_the_cwd(tmp_path, monkeypatch):
+    """``run_math_benchmark`` also renders markdown, defaulting it to a *relative*
+    path. The pipeline must send it to ``--out-dir`` too, or a run scatters a
+    third artifact into whatever directory the caller happened to be in.
+    """
+    work = tmp_path / "cwd"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    out = tmp_path / "out" / "benchmark_report.json"
+    pipe.stage_report(REPLAY, None, None, out, 256)
+    assert (tmp_path / "out" / "benchmark_report.json").is_file()
+    assert (tmp_path / "out" / "benchmark_report.md").is_file()
+    assert not (work / "benchmark_report.md").exists(), \
+        "the markdown report leaked into the working directory"
+    assert not (work / "benchmark_report.json").exists()
 
 
 def test_missing_benchmark_report_is_a_refusal_not_a_zero(tmp_path, monkeypatch):

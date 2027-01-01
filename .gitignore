@@ -6,3 +6,8 @@ models/
 *.ftok
 .venv/
 squeal-parts/
+# Pipeline run output, not source. math_research_pipeline.py writes these into
+# --out-dir (default: the cwd), so a local run must not stage them.
+benchmark_report.json
+benchmark_report.md
+math_pipeline_report.json

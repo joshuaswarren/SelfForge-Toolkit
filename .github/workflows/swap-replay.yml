@@ -29,7 +29,7 @@ on:
       - 'data/receipts/swap_live_replay_llama3_base_52755248292.json'
       - 'data/receipts/swap_live_replay_qwen2_52755248292.json'
       - 'data/receipts/swap_replay_gate_52798309647.json'
-      - 'data/receipts/swap_replay_two_model_2027-01-01.json'
+      - 'data/receipts/swap_replay_three_model_2027-01-01.json'
       - 'data/receipts/swap_replay_base_model_tag_52850884126.json'
       - 'data/receipts/swap_replay_base_model_tag_52878415153*.json'
       - 'data/upgrade-pack-manifest.json'

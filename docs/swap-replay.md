@@ -57,8 +57,8 @@ evidence is refused; 2 for wrong arguments.
 - **Failure datasets** — every record re-digests to what the manifest froze, in-pack provenance
   re-verifies against the re-read file bytes, records naming suite cases still resolve, and the case
   a record names must re-grade to its frozen verdict. Every swap replays the records itself: on
-  Llama-3-8B and Qwen2-7B a record's own text must also survive the tokenizer, and its case is graded
-  on what that tokenizer returns. Each entry in `swaps` holds its own `failures` counts; `regraded`
+  a model with a tokenization handler a record's own text must also survive the tokenizer, and its case is
+  graded on what that tokenizer returns. Each entry in `swaps` holds its own `failures` counts; `regraded`
   is how many records named a graded case.
 - **Memory recall** — for every `remnic-export-json/1` snapshot, every record re-verifies against
   the snapshot's own manifest, then every recall probe re-runs: a record is recalled when every
@@ -66,7 +66,7 @@ evidence is refused; 2 for wrong arguments.
   probe's `expect`. Probes are JSON Lines with exactly `{"id", "snapshot", "query", "expect"}` and
   are required when the pack holds a Remnic snapshot; a snapshot no probe covers refuses the run.
   Opaque snapshots are carried, not recallable, and are named as not replayed. Every swap replays
-  recall itself: on Llama-3-8B and Qwen2-7B the query searches the frozen store as that tokenizer
+  recall itself: on a model with a tokenization handler the query searches the frozen store as that tokenizer
   returns it, and each record it recalls must also survive the tokenizer. Each entry in `swaps` holds
   its own `memory` counts.
 
@@ -92,7 +92,8 @@ composed. That is not undone: it counts as a mismatch. The checked-in pack holds
 
 Qwen4-35B-A3B, the base of SelfForge-35B, has its own vocabulary (248044 text ids) and no normalizer. Its
 model card loads the vocabulary through `tiktoken`; the handler reads the `tokenizer.json` the same
-repository ships in `tokenizer-compat/`. Text that spells an added token that file does not mark special,
+repository ships in `tokenizer-compat/`. The card warns that the two can give different ids for rendered chat
+text. This replay renders none: all 1697 strings it carries get the same ids from both. Text that spells an added token that file does not mark special,
 such as `<|fim_prefix|>`, becomes a control id and counts as a mismatch. The checked-in pack holds none.
 
 `tests/test_swap_replay.py` checks that all 158 frozen prompts get the base model's token ids from the
@@ -137,7 +138,7 @@ it is still not a score.
 
 The `g07/swap-replay-parity` CI job runs on PRs and `main` pushes touching replay inputs as well as
 on any new base-model artifact tag (`base-model-*` or `base-model/**`). It invokes
-`python3 -m selfforge.swap_replay` for both registered open models (`meta-llama/Meta-Llama-3-8B` and
+`python3 -m selfforge.swap_replay` for the two models with live receipts (`meta-llama/Meta-Llama-3-8B` and
 `Qwen/Qwen2-7B`), requires **both** to match every verdict **and** pass every regraded case, and
 records a single JSON receipt (`parity.json`, uploaded as the `g07-swap-replay-receipt` artifact)
 that includes the `aggregate` pass rate across both swaps (workflow evals, failure datasets, and

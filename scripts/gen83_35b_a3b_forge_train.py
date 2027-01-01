@@ -26,13 +26,15 @@ Pipeline
    epoch over the train split. The Qwen4 template renders an empty ``<think></think>``
    scaffold before every answer-only turn; it is masked, never supervised.
 5. Evaluate held-back val rows (token CE), write ``checkpoints/metrics.json``, and
-   save the adapter checkpoint atomically.
-6. Reload the saved adapter from disk fresh (the acceptance load), run one real
-   generation from a val prompt, and record prompt/output/SHA-256.
+   save the adapter checkpoint atomically; record everything measured so far in
+   ``checkpoints/stage1.json``.
+6. Re-execute this file (``execv``, same pid) as a fresh process that reloads the base
+   and the saved adapter from disk (the acceptance load) and runs one real generation
+   from a val prompt. The training process owns a 38 GiB CPU-resident table that a
+   second copy in the same process cannot fit on a 70 GiB rental (exit 137 once).
 7. Write ``run_receipt.json`` with losses, checkpoint digests, the generation
-   record, measured peak memory, environment versions, and the zero-metered-spend
-   dispatch facts. Exit 0 only if every step above succeeded; a failed step exits
-   nonzero with no half receipt.
+   record, measured peak memory and environment versions. Exit 0 only if every step
+   above succeeded; a failed step exits nonzero with no half receipt.
 
 The job is free-tier by policy (``free_only``, budget 0 USD, paid never allowed);
 this script cannot spend money: it only reads public artifacts.
@@ -321,11 +323,66 @@ def guarded_main() -> int:
 
 
 def main() -> int:
+    """Stage 1 trains, evaluates and saves; it then re-executes this file as stage 2 (``--acceptance``).
+
+    The acceptance load runs in a fresh process on purpose: the training process holds the
+    38 GiB n-gram table on the host, and a second copy inside the same process was OOM-killed
+    on a 70 GiB rental (exit 137, job dh-6a97a725d2184077a6761b4d22852b8e). execv keeps the
+    pid the Forge watches and frees every byte of stage 1 before the reload.
+    """
+    if sys.argv[1:] == ["--acceptance"]:
+        return acceptance_stage()
+    return training_stage()
+
+
+def _job_dirs() -> tuple[str, Path, Path]:
     run_root = Path.cwd()
     forge_dir = run_root.name
     forge_job_id = forge_dir[len(".darkhorse-"):] if forge_dir.startswith(".darkhorse-") else forge_dir
     ckpt_dir = run_root / "checkpoints"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
+    return forge_job_id, run_root, ckpt_dir
+
+
+def load_base(local_dir: str):
+    """NF4 on GPU 0 everywhere except the n-gram PLE table, which stays on the CPU (bf16)."""
+    import torch  # noqa: PLC0415 - after the pinned install
+    import transformers  # noqa: PLC0415
+    from transformers import AutoModelForImageTextToText, BitsAndBytesConfig  # noqa: PLC0415
+
+    dtype = torch.bfloat16
+    with torch.device("meta"):
+        skeleton = AutoModelForImageTextToText.from_config(
+            transformers.AutoConfig.from_pretrained(local_dir), dtype=dtype)
+    keys = skeleton.state_dict().keys()
+    # Qwen4 does the lookup on the table's device; an explicit CPU offload hook would
+    # page the whole 38 GiB table back in on every forward (scripts/train_qlora.py).
+    # Match every tensor under ngram_embedding: the pinned checkpoint stores the table
+    # as shard_N slices, which transformers merges into one nn.Embedding on load.
+    tables = [key for key in keys if ".ple.ple_embedding.ngram_embedding." in key]
+    if not tables:
+        raise RuntimeError("missing Qwen4 n-gram table; refusing all-GPU load")
+    device_map = dict.fromkeys(keys - set(tables), 0)
+    del skeleton
+    bnb_config = BitsAndBytesConfig(
+        load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=dtype,
+    )
+    model = AutoModelForImageTextToText.from_pretrained(
+        local_dir, quantization_config=bnb_config, attn_implementation="sdpa", dtype=dtype,
+        device_map=device_map, low_cpu_mem_usage=True,
+    )
+    for name in tables:
+        table = model.get_parameter(name)
+        if table.device.type != "cpu":
+            raise RuntimeError(f"expected CPU n-gram table: {name}")
+        table.requires_grad_(False)
+    # Single-device maps install no dispatch hooks: keep Trainer/.to(cuda) off the table.
+    model.hf_device_map = device_map
+    return model, tables, device_map, bnb_config
+
+
+def training_stage() -> int:
+    forge_job_id, run_root, ckpt_dir = _job_dirs()
     metrics_path = ckpt_dir / "train_metrics.jsonl"
 
     # ---- 1. pinned run config + verified corpus --------------------------
@@ -380,7 +437,7 @@ def main() -> int:
     log(f"base snapshot at {local_dir} model_type={base_config.get('model_type')} "
         f"architectures={base_config.get('architectures')}")
 
-    from transformers import AutoModelForImageTextToText, AutoTokenizer, BitsAndBytesConfig  # noqa: PLC0415
+    from transformers import AutoTokenizer  # noqa: PLC0415
 
     if not (base_dir_path / "tokenizer-compat" / "tokenizer.json").is_file():
         raise RuntimeError("tokenizer-compat/ missing: refusing the trust_remote_code tokenizer")
@@ -411,34 +468,7 @@ def main() -> int:
     torch.manual_seed(SEED)
     text_cfg = base_config.get("text_config", base_config)
     layers = full_attention_layers(text_cfg.get("layer_types"), text_cfg.get("num_hidden_layers"))
-    with torch.device("meta"):
-        skeleton = AutoModelForImageTextToText.from_config(
-            transformers.AutoConfig.from_pretrained(local_dir), dtype=torch.bfloat16)
-    keys = skeleton.state_dict().keys()
-    # Qwen4 does the lookup on the table's device; an explicit CPU offload hook would
-    # page the whole 38 GiB table back in on every forward (scripts/train_qlora.py).
-    # Match every tensor under ngram_embedding: the pinned checkpoint stores the table
-    # as shard_N slices, which transformers merges into one nn.Embedding on load.
-    tables = [key for key in keys if ".ple.ple_embedding.ngram_embedding." in key]
-    if not tables:
-        raise RuntimeError("missing Qwen4 n-gram table; refusing all-GPU load")
-    device_map = dict.fromkeys(keys - set(tables), 0)
-    del skeleton
-    dtype = torch.bfloat16
-    bnb_config = BitsAndBytesConfig(
-        load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=dtype,
-    )
-    model = AutoModelForImageTextToText.from_pretrained(
-        local_dir, quantization_config=bnb_config, attn_implementation="sdpa", dtype=dtype,
-        device_map=device_map, low_cpu_mem_usage=True,
-    )
-    for name in tables:
-        table = model.get_parameter(name)
-        if table.device.type != "cpu":
-            raise RuntimeError(f"expected CPU n-gram table: {name}")
-        table.requires_grad_(False)
-    # Single-device maps install no dispatch hooks: keep Trainer/.to(cuda) off the table.
-    model.hf_device_map = device_map
+    model, tables, device_map, bnb_config = load_base(local_dir)
     log(f"loaded base on {placement_measured['gpu']}; n-gram table on CPU: {len(tables)}")
 
     # ---- 6. LoRA on the full-attention projections only --------------------
@@ -543,55 +573,13 @@ def main() -> int:
         raise RuntimeError("adapter_model.safetensors missing after save")
     log(f"checkpoint saved; adapter_model.safetensors sha256={adapter_sha}")
 
-    # ---- 9. acceptance: reload fresh and run one real generation ---------
-    del model, optim, trainable
-    import gc  # noqa: PLC0415
-
-    gc.collect()
-    torch.cuda.empty_cache()
-    from peft import PeftModel  # noqa: PLC0415
-
-    base_fresh = AutoModelForImageTextToText.from_pretrained(
-        local_dir, quantization_config=bnb_config, attn_implementation="sdpa", dtype=dtype,
-        device_map=device_map, low_cpu_mem_usage=True,
-    )
-    for name in tables:
-        base_fresh.get_parameter(name).requires_grad_(False)
-    base_fresh.config.use_cache = True
-    reloaded = PeftModel.from_pretrained(base_fresh, adapter_dir)
-    reloaded.eval()
-    gen_row = val_rows[0]
-    gen_prompt_text = direct_reply_prefix(render(gen_row["messages"][:-1], True), render(gen_row["messages"], False))
-    prompt_ids = tokenizer(gen_prompt_text, add_special_tokens=False, return_tensors="pt").input_ids.to("cuda")
-    t_gen = time.time()
-    with torch.no_grad():
-        output_ids = reloaded.generate(
-            input_ids=prompt_ids, max_new_tokens=MAX_NEW_TOKENS, do_sample=False,
-            pad_token_id=tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id,
-        )
-    gen_seconds = time.time() - t_gen
-    new_ids = output_ids[0][prompt_ids.shape[1]:].tolist()
-    output_text = tokenizer.decode(new_ids, skip_special_tokens=True)
-    generation_record = {
-        "val_row_id": gen_row["id"],
-        "prompt": gen_row["messages"][0]["content"],
-        "prompt_sha256": sha256_bytes(gen_prompt_text.encode()),
-        "direct_reply": gen_prompt_text.endswith(THINK_CLOSE),
-        "output_text": output_text,
-        "output_sha256": sha256_bytes(output_text.encode()),
-        "new_token_count": len(new_ids),
-        "max_new_tokens": MAX_NEW_TOKENS,
-        "greedy": True,
-        "seconds": round(gen_seconds, 2),
-    }
-    log(f"generation ok ({len(new_ids)} tokens in {gen_seconds:.1f}s): {output_text[:120]!r}")
-    del reloaded, base_fresh
-    gc.collect()
-    torch.cuda.empty_cache()
-
-    # ---- 10. receipt -------------------------------------------------------
+    # ---- 9. hand the acceptance load to a fresh process -------------------
+    # The training process still owns the 38 GiB CPU-resident table (peft and transformers
+    # keep interior references a del does not reach); a second copy in this process was
+    # OOM-killed on a 70 GiB rental. execv keeps the pid the Forge watches and frees all of
+    # stage 1 before stage 2 reloads the saved adapter from disk.
     dispatch = config["forge_dispatch"]
-    receipt = {
+    stage1 = {
         "schema": "selfforge-gen83-35b-a3b-forge-run/1",
         "family": str(config["family"]),
         "generation": str(config["generation"]),
@@ -620,6 +608,7 @@ def main() -> int:
             "architectures": base_config.get("architectures"),
             "config_sha256": base_config_sha,
             "snapshot_bytes": snapshot_bytes,
+            "snapshot_dir": local_dir,
             "ngram_table_cpu": list(tables),
         },
         "training": {
@@ -643,7 +632,6 @@ def main() -> int:
             "adapter_model_safetensors_sha256": adapter_sha,
             "files_sha256": files_sha,
         },
-        "generation_check": generation_record,
         "placement": {**placement_measured, "peak_gpu_allocated_gib": round(peak_gib, 2)},
         "environment": {
             "python": sys.version.split()[0],
@@ -654,9 +642,86 @@ def main() -> int:
             "gpu": placement_measured["gpu"],
             "cuda_available": bool(torch.cuda.is_available()),
         },
-        "elapsed_seconds": round(time.time() - START + bootstrap_seconds, 1),
+        "stage1_seconds": round(time.time() - START + bootstrap_seconds, 1),
         "bootstrap_seconds": bootstrap_seconds,
+        "generation_val_row": {"id": val_rows[0]["id"], "messages": val_rows[0]["messages"]},
     }
+    stage1_path = ckpt_dir / "stage1.json"
+    stage1_path.write_text(json.dumps(stage1, indent=2, sort_keys=True) + "\n")
+    script = Path(sys.argv[0]).resolve()
+    log(f"stage 1 done in {stage1['stage1_seconds']} s; re-executing as a fresh process for the acceptance load")
+    os.execv(sys.executable, [sys.executable, str(script), "--acceptance"])
+    return 0  # not reached: execv replaces this process
+
+
+def acceptance_stage() -> int:
+    """Stage 2: a fresh process reloads the saved adapter from disk and runs one real generation."""
+    forge_job_id, run_root, ckpt_dir = _job_dirs()
+    stage1 = json.loads((ckpt_dir / "stage1.json").read_text())
+    adapter_dir = ckpt_dir / "adapter"
+    if forge_job_id != stage1["forge_job_id"] or not (adapter_dir / "adapter_model.safetensors").is_file():
+        raise RuntimeError("stage 1 artifacts do not belong to this job directory")
+    adapter_sha = sha256_file(adapter_dir / "adapter_model.safetensors")
+    if adapter_sha != stage1["checkpoint"]["adapter_model_safetensors_sha256"]:
+        raise RuntimeError("adapter_model.safetensors changed since stage 1 saved it")
+    ensure_environment()
+    import torch  # noqa: PLC0415 - after the pinned install
+    import peft  # noqa: PLC0415
+    from huggingface_hub import snapshot_download  # noqa: PLC0415
+    from transformers import AutoTokenizer  # noqa: PLC0415
+
+    config = json.loads((adapter_dir / "gen83_run_config.json").read_text())
+    local_dir = str(stage1["base_model"].get("snapshot_dir") or "")
+    if not (local_dir and (Path(local_dir) / "config.json").is_file()):
+        local_dir = snapshot_download(str(config["base_model"]["repo"]), revision=str(config["base_model"]["revision"]),
+                                      allow_patterns=SNAPSHOT_PATTERNS, max_workers=8)
+    tokenizer = AutoTokenizer.from_pretrained(local_dir, subfolder="tokenizer-compat")
+
+    def render(messages: list[dict], generate: bool) -> str:
+        return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=generate)
+
+    t_load = time.time()
+    model, tables, _device_map, _bnb = load_base(local_dir)
+    model.config.use_cache = True
+    reloaded = peft.PeftModel.from_pretrained(model, adapter_dir)
+    reloaded.eval()
+    log(f"fresh process reloaded base + adapter in {time.time() - t_load:.0f}s (n-gram table on CPU: {len(tables)})")
+
+    gen_row = stage1["generation_val_row"]
+    gen_prompt_text = direct_reply_prefix(render(gen_row["messages"][:-1], True), render(gen_row["messages"], False))
+    prompt_ids = tokenizer(gen_prompt_text, add_special_tokens=False, return_tensors="pt").input_ids.to("cuda")
+    t_gen = time.time()
+    with torch.no_grad():
+        output_ids = reloaded.generate(
+            input_ids=prompt_ids, max_new_tokens=MAX_NEW_TOKENS, do_sample=False,
+            pad_token_id=tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id,
+        )
+    gen_seconds = time.time() - t_gen
+    new_ids = output_ids[0][prompt_ids.shape[1]:].tolist()
+    output_text = tokenizer.decode(new_ids, skip_special_tokens=True)
+    generation_record = {
+        "val_row_id": gen_row["id"],
+        "prompt": gen_row["messages"][0]["content"],
+        "prompt_sha256": sha256_bytes(gen_prompt_text.encode()),
+        "direct_reply": gen_prompt_text.endswith(THINK_CLOSE),
+        "output_text": output_text,
+        "output_sha256": sha256_bytes(output_text.encode()),
+        "new_token_count": len(new_ids),
+        "max_new_tokens": MAX_NEW_TOKENS,
+        "greedy": True,
+        "seconds": round(gen_seconds, 2),
+        "reloaded_by": "fresh process (execv) from the saved adapter on disk",
+    }
+    log(f"generation ok ({len(new_ids)} tokens in {gen_seconds:.1f}s): {output_text[:120]!r}")
+
+    # ---- 10. receipt -------------------------------------------------------
+    receipt = dict(stage1)
+    receipt["base_model"] = {k: v for k, v in stage1["base_model"].items() if k != "snapshot_dir"}
+    receipt["generation_check"] = generation_record
+    receipt["elapsed_seconds"] = round(stage1["stage1_seconds"] + time.time() - START, 1)
+    receipt["stage2_seconds"] = round(time.time() - START, 1)
+    receipt.pop("stage1_seconds")
+    receipt.pop("generation_val_row")
     receipt_path = ckpt_dir / "run_receipt.json"
     tmp = receipt_path.with_suffix(".tmp")
     tmp.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")

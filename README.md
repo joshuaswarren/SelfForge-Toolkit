@@ -351,6 +351,18 @@ python3 scripts/release_tag.py publish --model 35B --receipt eval.json \
     --incumbent-score 81 --tag gen8.3 --paid-fallback-usd 0
 ```
 
+The card itself is the fixed fact-only template in `selfforge/model_card.py`:
+four fixed headings, and every value comes from the fact set (model, parameters,
+architecture, the three measurements) - `render` refuses any other fact set and
+`verify` refuses any card whose bytes are not the template's rendering, so a
+release card needs zero manual edits. The standing cards for all three models
+live in `data/model-cards/` (a fact sheet and the rendered `README.md` per
+model) and `cards` verifies them byte-for-byte:
+
+```bash
+python3 scripts/release_tag.py cards
+```
+
 The `G43 HF release tag` workflow runs the same three steps: a `gate` job
 (`negative-control`, then `plan`) whose `promoted` output is the only thing
 that lets the `release` job run - and only in this repository - and the
@@ -663,7 +675,7 @@ licenses + provenance beside each tree):
   rollback), its download by byte range, and the cache check before a retrain; see
   `docs/wb338-gguf-delta-graft.md`
 - `scripts/promote_flagship.py` — promotes winning generation GGUF, LoRA GGUF, and MLX-4bit weights directly into flagship `joshuaswarren/SelfForge-35B` via server-side `CommitOperationCopy` (refuses to overwrite prior generations by default; from the 2027-01-07 UTC cutoff on, refuses a release unless `--paid-fallback-usd 0` declares a $0 paid fallback - the same check `selfforge.rsi gate` applies)
-- `scripts/release_tag.py` — the G43 HF release tag: `selfforge.rsi`'s promotion gate (Combined-157 score above the incumbent, coding canary >= 48/50, zero prefix leaks, Fireworks promo) and the model-card lint decide; only a promoted candidate's card is committed and tagged on the flagship repo (`plan`, `publish`, `publish --dry-run`, `negative-control`); see `docs/g43-hf-release-tag.md`
+- `scripts/release_tag.py` — the G43 HF release tag: `selfforge.rsi`'s promotion gate (Combined-157 score above the incumbent, coding canary >= 48/50, zero prefix leaks, Fireworks promo) and the model-card lint decide; only a promoted candidate's card is committed and tagged on the flagship repo (`plan`, `publish`, `publish --dry-run`, `negative-control`); `cards` renders the three standing model cards in `data/model-cards/` from the fixed fact-only template (`selfforge/model_card.py`) and verifies the committed ones byte-match it, which CI runs on every push and the release workflow runs before it trusts a candidate; see `docs/g43-hf-release-tag.md`
 - `scripts/g43_training_trigger_dryrun.py` — offline scheduled-trigger rehearsal for the Colab G4 notebook driver and Fireworks training client, run on a corpus built from the local trace harvest for every loop model; writes JSON/text artifacts naming the harvest as the input source of the next RSI iteration and proving the 2027-01-07 UTC promo cutoff and exact-$0 fallback logic
 - `scripts/delight.py` — Delightful Policy Gradient gate, GRPO
   `group_advantages`, `pg_loss`, diagnostics, and trainer

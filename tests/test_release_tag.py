@@ -608,7 +608,8 @@ def test_release_job_rehearsal_is_the_publish_command_without_hf(tmp_path, monke
     monkeypatch.setenv("HF_TOKEN", "must-not-be-used")  # the child env does not inherit it
     job = _workflow()["jobs"]["release"]
     procs, _ = _run_steps(tmp_path, job["steps"], INPUTS)
-    assert [n for n in procs] == ["Write the candidate receipt", "Rehearse the release (dry run)", "Release summary"]
+    assert [n for n in procs] == ["The fixed template renders all three model cards with zero manual edits",
+                                  "Write the candidate receipt", "Rehearse the release (dry run)", "Release summary"]
     run = procs["Rehearse the release (dry run)"]
     assert run.returncode == 0, run.stderr
     report = json.loads(run.stdout)
@@ -661,7 +662,8 @@ def test_release_job_publish_step_tags_the_card_through_the_hub(tmp_path):
     (tmp_path / "fakemod" / "huggingface_hub.py").write_text(FAKE_HUB)
     procs, _ = _run_steps(tmp_path, _workflow()["jobs"]["release"]["steps"], INPUTS | {"dry_run": False},
                           extra_env={"PYTHONPATH": str(tmp_path / "fakemod")})
-    assert [n for n in procs] == ["Write the candidate receipt", "Publish the model card and create the tag",
+    assert [n for n in procs] == ["The fixed template renders all three model cards with zero manual edits",
+                                  "Write the candidate receipt", "Publish the model card and create the tag",
                                   "Release summary"]
     run = procs["Publish the model card and create the tag"]
     assert run.returncode == 0, run.stderr

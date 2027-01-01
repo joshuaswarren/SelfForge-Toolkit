@@ -1,0 +1,8 @@
+{
+  "schema": "selfforge-model-card-facts/1",
+  "model": "12B-Dense",
+  "candidate_score": 81.5,
+  "coding_canary": 48,
+  "prefix_leaks": 0,
+  "facts_source": "the documented G43 example receipt (docs/g43-hf-release-tag.md), not a measured run; the trusted full-157 evaluator's receipt replaces these facts before a real release"
+}

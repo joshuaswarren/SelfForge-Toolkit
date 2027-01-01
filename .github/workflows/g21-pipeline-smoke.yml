@@ -1,0 +1,128 @@
+name: g21-pipeline-smoke
+
+# Goal G21: End-to-end dry-run CI smoke test for the full 594B
+# sampler -> local verifier -> rollout gate -> distill SFT pipeline.
+# Always runs on pull_request, push to main, and workflow_dispatch
+# independent of Squeal, under the Linux outbound-network counter
+# (outbound_cloud_calls == 0) with zero skipped tests.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: g21-pipeline-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  g21-pipeline-smoke:
+    name: g21/pipeline-smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install smoke test dependencies and strace
+        run: |
+          pip install pytest pyyaml
+          if ! command -v strace >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends strace
+          fi
+
+      - name: Run end-to-end G21 sampler-to-verifier-to-distill dry-run smoke (air-gapped, zero skips)
+        env:
+          GAUNTLET_REQUIRE_SANDBOX: "1"
+        run: |
+          set -euo pipefail
+          key=kernel.apparmor_restrict_unprivileged_userns
+          if before=$(sysctl -n "$key" 2>/dev/null); then
+            trap 'sudo sysctl -w "$key=$before"' EXIT
+            sudo sysctl -w "$key=0"
+          fi
+          receipt="$RUNNER_TEMP/g21-pipeline-smoke-airgap.json"
+          junit="$RUNNER_TEMP/g21-pipeline-smoke-junit.xml"
+          python3 tools/ci_airgap_smoke.py --receipt "$receipt" \
+            python3 -m pytest -v -rs -W error --junitxml="$junit" tests/test_g21_pipeline_smoke.py
+          python3 - "$receipt" "$junit" <<'PY'
+          import json
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          airgap = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          assert airgap["verdict"] == "PASS", f"airgap failed: {airgap}"
+          assert airgap["outbound_cloud_calls"] == 0, f"unexpected egress: {airgap}"
+
+          suite = ET.parse(sys.argv[2]).find(".//testsuite")
+          assert suite is not None, "missing junit testsuite"
+          total = int(suite.attrib["tests"])
+          skipped = int(suite.attrib["skipped"])
+          failures = int(suite.attrib["failures"])
+          errors = int(suite.attrib["errors"])
+          assert total >= 4, f"expected >=4 smoke tests, got {total}"
+          assert skipped == 0, f"G21 pipeline smoke must not skip tests (skipped={skipped})"
+          assert failures == 0 and errors == 0
+          print(f"G21 pipeline smoke: {total} passed, 0 skipped, 0 outbound cloud calls")
+          PY
+
+      - name: Run direct CLI dry-run smoke (sampler -> verifier -> distill, air-gapped)
+        run: |
+          set -euo pipefail
+          smoke_dir="$RUNNER_TEMP/g21-smoke"
+          rm -rf "$smoke_dir"
+          mkdir -p "$smoke_dir"
+          receipt="$RUNNER_TEMP/g21-cli-smoke-airgap.json"
+          python3 tools/ci_airgap_smoke.py --receipt "$receipt" bash -euc '
+            FIREWORKS_API_KEY=fw_ci_dry_run_dummy python3 scripts/fireworks_594b_client.py \
+              --prompt "Write a fused rmsnorm kernel" --k 4 --dry-run \
+              > "$1/client-dry-run.json"
+            python3 scripts/fireworks_rollouts.py \
+              --dry-run --out-dir "$1/fireworks-rollouts"
+            for model in 12b 35b; do
+              test "$(wc -l < "$1/fireworks-rollouts/distill-sft-$model.jsonl")" -ge 300
+            done
+            python3 scripts/distill_export.py \
+              data/distill_export_sample/verified-rollout-batch.jsonl \
+              --model both \
+              --oracle-receipts data/distill_export_sample/oracle-receipts.jsonl \
+              --out-dir "$1/distill-export"
+            python3 scripts/distill_export.py \
+              data/distill_export_sample/verified-rollout-batch.jsonl \
+              --model both \
+              --oracle-receipts data/distill_export_sample/oracle-receipts.jsonl \
+              --verify "$1/distill-export"
+            (cd "$1/distill-export" && sha256sum -c SHA256SUMS)
+          ' _ "$smoke_dir"
+          python3 - "$receipt" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          airgap = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          assert airgap["verdict"] == "PASS", f"airgap failed: {airgap}"
+          assert airgap["outbound_cloud_calls"] == 0, f"unexpected egress: {airgap}"
+          print("G21 CLI dry-run smoke: PASS, 0 outbound cloud calls")
+          PY
+
+      - name: Upload G21 pipeline smoke receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: g21-pipeline-smoke-receipt
+          path: |
+            ${{ runner.temp }}/g21-pipeline-smoke-airgap.json
+            ${{ runner.temp }}/g21-cli-smoke-airgap.json
+            ${{ runner.temp }}/g21-smoke/fireworks-rollouts/receipt.json
+            ${{ runner.temp }}/g21-smoke/distill-export/receipt.json
+            ${{ runner.temp }}/g21-smoke/distill-export/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7

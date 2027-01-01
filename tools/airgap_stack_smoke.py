@@ -33,6 +33,10 @@ that the run fails.
 (ci_airgap_smoke.py --receipt FILE) to SelfForge's row and to the total. The run
 fails if that file is missing, is not such a receipt, or did not pass.
 
+--remnic-receipt FILE does the same for Remnic's own audit (its
+scripts/airgap-smoke.mjs --receipt FILE). The run also fails if that receipt is
+for another commit than the Remnic checkout tested here.
+
 The receipt is read back after it is written. The run fails unless the file
 itself has `outbound_cloud_calls` equal to 0, in total and for each project run.
 
@@ -60,14 +64,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import airgap_stack_parts as parts
-from airgap_verdict import RECEIPTS, recorded_component
+from airgap_verdict import RECEIPTS, judge, load, recorded_component
 from ci_airgap_smoke import OFFLINE_FLAGS
 
 ROOT = Path(__file__).resolve().parents[1]
 PARTS = Path(parts.__file__).resolve()
 COMPONENTS = ("selfforge", "neuralsplice", "remnic", "darkhorse", "coreglass")
 FLAGS = {**OFFLINE_FLAGS, "COREGLASS_AIR_GAPPED": "1"}
-EGRESS_SCHEMA = "selfforge-airgap-receipt/1"  # what ci_airgap_smoke.py writes
 TOKEN = "airgap-stack"  # for a server that only exists inside the namespace
 PASSED, STEP_FAILED, CANNOT_COUNT, OUTBOUND = 0, 1, 2, 3
 
@@ -299,28 +302,20 @@ def build_receipt(report: dict | None, revisions: dict[str, dict], error: str | 
     }
 
 
-def add_egress_receipt(code: int, receipt: dict, path: Path) -> int:
-    """Count SelfForge's own egress receipt in the stack's, and return the new exit code.
+def add_egress_receipt(code: int, receipt: dict, path: Path, name: str = "selfforge") -> int:
+    """Count a project's own egress receipt in the stack's, and return the new exit code.
 
     A receipt that is missing or has no count makes the counts null, not zero.
     """
-    egress = calls = problem = None
-    try:
-        egress = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as why:
-        problem = f"cannot be read: {why}"
-    else:
-        if not isinstance(egress, dict) or egress.get("schema") != EGRESS_SCHEMA:
-            problem = f"is not a {EGRESS_SCHEMA}"
-        elif type(egress.get("outbound_cloud_calls")) is not int or egress["outbound_cloud_calls"] < 0:
-            problem = f"has no count: outbound_cloud_calls is {egress.get('outbound_cloud_calls')!r}"
-        else:
-            calls = egress["outbound_cloud_calls"]
-            if calls:
-                problem = f"counts {calls} outbound cloud calls"
-            elif egress.get("verdict") != "PASS":
-                problem = f"did not pass: verdict is {egress.get('verdict')!r}"
-    row = receipt["components"]["selfforge"]
+    row = receipt["components"][name]
+    calls = None
+    egress, problem = load(path)
+    if egress is not None:
+        calls, problem = judge(egress, RECEIPTS[name])
+    # Only Remnic's: SelfForge's has GITHUB_SHA, which in another project's CI is that project's commit.
+    if name == "remnic" and problem is None and (row["commit"] is None or egress.get("commit") != row["commit"]):
+        calls = None  # zero calls at another commit says nothing about this one
+        problem = f"it is for commit {egress.get('commit')!r}, but the smoke tested {row['commit']!r}"
     row["egress_receipt"] = egress
     for counted in (receipt, row):
         before = counted["outbound_cloud_calls"]
@@ -328,7 +323,7 @@ def add_egress_receipt(code: int, receipt: dict, path: Path) -> int:
     if problem is None:
         return code
     row["verdict"] = receipt["verdict"] = "FAIL"
-    receipt["error"] = "; ".join(filter(None, (receipt["error"], f"selfforge: egress receipt {problem}")))
+    receipt["error"] = "; ".join(filter(None, (receipt["error"], f"{name}: egress receipt: {problem}")))
     if calls:
         return OUTBOUND
     return code or (CANNOT_COUNT if calls is None else STEP_FAILED)
@@ -367,6 +362,7 @@ def parse(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--repo", action="append", default=[], metavar="NAME=PATH")
     parser.add_argument("--receipt", type=Path, required=True)
     parser.add_argument("--selfforge-receipt", type=Path, metavar="FILE")
+    parser.add_argument("--remnic-receipt", type=Path, metavar="FILE")
     parser.add_argument("--darkhorse-receipt", type=Path, metavar="FILE")
     parser.add_argument("--without-darkhorse", action="store_true")
     parser.add_argument("--plant-outbound", action="store_true")
@@ -412,6 +408,8 @@ def main(argv: list[str]) -> int:
     code, receipt = build_receipt(report, {name: revision(repo) for name, repo in args.repos.items()}, error)
     if args.selfforge_receipt:
         code = add_egress_receipt(code, receipt, args.selfforge_receipt)
+    if args.remnic_receipt:
+        code = add_egress_receipt(code, receipt, args.remnic_receipt, "remnic")
     if args.darkhorse_receipt:
         code = add_darkhorse_receipt(code, receipt, args.darkhorse_receipt)
     error = receipt["error"]

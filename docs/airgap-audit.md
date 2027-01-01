@@ -213,12 +213,16 @@ project that ran.
 `--selfforge-receipt FILE` adds the receipt described under
 [The CI receipt](#the-ci-receipt) to SelfForge's row, as `egress_receipt`, and
 adds its calls to SelfForge's count and the total. The run fails if the file is
-missing, has no count, counts a call, or did not pass.
+missing, has no count, counts a call, or did not pass. `--remnic-receipt FILE`
+does the same with the receipt of Remnic's own audit
+(`node scripts/airgap-smoke.mjs --receipt FILE` in Remnic). It also fails the run
+if that receipt is for another commit than the Remnic checkout in the run.
 
 Darkhorse is private, so the run of all five is in its own CI. The
 `g16/five-component-smoke` job here (workflow `airgap-stack-smoke`) runs the
-other four with SelfForge's egress receipt. It uses `--without-darkhorse` and
-requires `--darkhorse-receipt data/receipts/darkhorse_airgap.json`. The job
+other four with SelfForge's and Remnic's egress receipts. It uses
+`--without-darkhorse` and requires
+`--darkhorse-receipt data/receipts/darkhorse_airgap.json`. The job
 fails if the record is missing, more than 30 days old, shows an outbound call,
 or does not show a passing audit and smoke at the same commit. On success the
 stack receipt still says `INCOMPLETE`, not `PASS`, because Darkhorse didn't

@@ -10,8 +10,10 @@ refuses to let the benchmark move.
 | domains | 8 × 7: `series`, `modular`, `numbertheory`, `combinatorics`, `algebra`, `probability`, `geometry`, `word` |
 | answer kinds | 47 integers, 9 fractions in lowest terms |
 | fixture | `data/heldout_math_tasks.json`, `selfforge-heldout-math/1` |
-| pin (bytes) | `HELDOUT_MATH_SHA256` — SHA-256 of the committed file |
+| manifest | `data/heldout_math_manifest.json`, `selfforge-heldout-math-manifest/1` (fixture, table, and per-task SHA-256 checksums) |
+| pin (bytes) | `HELDOUT_MATH_SHA256` — SHA-256 of the committed fixture file |
 | pin (content) | `HELDOUT_MANIFEST_SHA256` — SHA-256 of the canonical task table |
+| pin (manifest file) | `HELDOUT_MANIFEST_FILE_SHA256` — SHA-256 of the committed manifest file |
 | graded by | `grade_answer` — exact rational equality, `\boxed{}`/`\frac{}{}` aware |
 | firewall | leg `heldout-math` of `gen8_dataset_hygiene` (`--bench-heldout-math`) |
 
@@ -139,9 +141,9 @@ it just has to be an explicit one.
 
 1. Edit `data/heldout_math_tasks.json` (keep ids contiguous and every domain
    covered, keep answers canonical).
-2. `python3 scripts/heldout_math.py --verify` prints the new `fixture` and
-   `manifest` digests; bump `HELDOUT_MATH_SHA256` and
-   `HELDOUT_MANIFEST_SHA256` in `scripts/heldout_math.py` to exactly those.
+2. Regenerate `data/heldout_math_manifest.json` from `build_manifest()` and bump
+   `HELDOUT_MATH_SHA256`, `HELDOUT_MANIFEST_SHA256`, and
+   `HELDOUT_MANIFEST_FILE_SHA256` in `scripts/heldout_math.py`.
 3. Update the counts in the table above and the row count in the test suite.
 4. A change to an *existing* answer is a benchmark change, not a fixture fix:
    say so in the PR body, because it invalidates every prior score on the split.

@@ -133,7 +133,8 @@ def evaluate(tasks, generate, grade, args) -> dict:
 
 
 def benchmark(args) -> dict:
-    suite = hm.load_heldout_math()
+    manifest = getattr(args, "manifest", None) or hm.MANIFEST_PATH
+    suite = hm.load_from_manifest(manifest)
     tasks = [{"task_id": t.task_id, "challenge_text": t.statement,
               "instruction_text": t.to_prompt() + " Return only the answer, without explanation."}
              for t in suite]
@@ -165,6 +166,8 @@ def benchmark(args) -> dict:
         lean.update(evaluate(lean_tasks, generate, gate, args))
     return {**report, "schema": "selfforge-math-benchmark/1", "suite": hm.VERSION,
             "dataset_sha256": suite.sha256, "suite_manifest_sha256": hm.HELDOUT_MANIFEST_SHA256,
+            "manifest_file": suite.manifest_path.name if suite.manifest_path else Path(manifest).name,
+            "manifest_file_sha256": suite.manifest_file_sha256,
             "source": "responses" if args.responses else "endpoint",
             "max_tokens": args.max_tokens if args.endpoint else None,
             "lean_gate": lean, "not_established": math_eval.NOT_ESTABLISHED,
@@ -185,6 +188,10 @@ def render_markdown(report: dict) -> str:
         f"- schema: `{report['schema']}`",
         f"- suite: `{report['suite']}` (split `{report['split']}`, {report['n_tasks']} tasks)",
         f"- manifest sha256: `{report['suite_manifest_sha256']}`",
+        *(
+            [f"- manifest file: `{report['manifest_file']}` (sha256 `{report['manifest_file_sha256']}`)"]
+            if report.get("manifest_file") else []
+        ),
         f"- dataset sha256: `{report['dataset_sha256']}`",
         f"- source: `{report['source']}`" +
         (f" (model `{report['model']}`)" if report["model"] else ""),
@@ -241,6 +248,8 @@ def main(argv=None) -> int:
     src.add_argument("--responses", type=Path, help="replay one {task_id, response} JSONL row per task")
     ap.add_argument("--model", help="model ID for --endpoint")
     ap.add_argument("--max-tokens", type=int, default=256)
+    ap.add_argument("--manifest", type=Path, default=hm.MANIFEST_PATH,
+                    help="checksummed held-out task manifest (default: data/heldout_math_manifest.json)")
     ap.add_argument("--lean-suite", type=Path, help="additional selfforge-math-suite/1 manifest")
     ap.add_argument("--workspace", type=Path, help="prepared Lake workspace for --lean-suite")
     ap.add_argument("--require-formal", action="store_true",

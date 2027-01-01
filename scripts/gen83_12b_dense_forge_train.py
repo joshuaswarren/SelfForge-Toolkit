@@ -86,6 +86,22 @@ def fetch_raw(path: str) -> bytes:
     raise RuntimeError(f"download failed for {url}: {last_error}")
 
 
+def guarded_main() -> int:
+    try:
+        return main()
+    except BaseException:  # noqa: BLE001 - the worker syncs checkpoints/ before teardown
+        import traceback
+
+        err = traceback.format_exc()
+        print(err, flush=True)
+        try:
+            (Path.cwd() / "checkpoints").mkdir(parents=True, exist_ok=True)
+            (Path.cwd() / "checkpoints" / "error.txt").write_text(err + "\n")
+        except OSError:
+            pass
+        return 70
+
+
 def main() -> int:
     run_root = Path.cwd()
     forge_dir = run_root.name
@@ -410,4 +426,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(guarded_main())

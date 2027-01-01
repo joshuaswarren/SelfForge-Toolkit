@@ -3,22 +3,22 @@
 # requires-python = ">=3.11"
 # dependencies = ["tokenizers==0.23.3"]
 # ///
-"""The whole two-model swap replay in one command (G07).
+"""The whole three-model swap replay in one command (G07).
 
     uv run scripts/swap_replay_gate.py --out parity.json
 
-Exports the frozen reference to a pack, fetches the pinned Llama-3-8B and Qwen2-7B tokenizers (kept in
---tokenizer-dir, checked by SHA-256 on every run), replays the pack under both swaps with
+Exports the frozen reference to a pack, fetches the pinned Llama-3-8B, Qwen2-7B and Qwen4-35B-A3B tokenizers
+(kept in --tokenizer-dir, checked by SHA-256 on every run), replays the pack under all three swaps with
 selfforge/swap_replay.py and writes that receipt with a `gate` block added.
 
 `python3 -m selfforge.swap_replay` exits 0 on parity, which a reproduced frozen failure satisfies. This
-command also needs every eval, failure record and recall probe to pass on both swaps.
+command also needs every eval, failure record and recall probe to pass on every swap.
 
-Neither model is run. The `gate` reference is curated, with three verdicts corrected; `original` is the
+No model is run. The `gate` reference is curated, with three verdicts corrected; `original` is the
 same suite before that correction and must fail at 155/158. The models' own answers are measured by
 .github/workflows/swap-live-replay.yml.
 
-Exit 0: 100% on both swaps. 1: refused, reason on stderr, no receipt. 2: wrong arguments. 4: the replay
+Exit 0: 100% on every swap. 1: refused, reason on stderr, no receipt. 2: wrong arguments. 4: the replay
 ran and something is below 100%; the receipt is still written.
 """
 from __future__ import annotations
@@ -57,6 +57,11 @@ TOKENIZERS = {
         "qwen2.json",
         "https://huggingface.co/Qwen/Qwen2-7B/resolve/453ed1575b739b5b03ce3758b23befdb0967f40e/tokenizer.json",
         "f7c9b2dba4a296b1aa76c16a34b8225c0c118978400d4bb66bff0902d702f5b8"),
+    "Qwen/Qwen4-35B-A3B": (
+        "qwen4.json",
+        "https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/c93e56b88723044caa5fb44d752795e41f7a0cc8/"
+        "tokenizer-compat/tokenizer.json",
+        "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"),
 }
 
 
@@ -83,19 +88,23 @@ def fetch_tokenizers(folder: Path) -> dict[str, str]:
     return paths
 
 
-def full_pass(receipt: dict[str, Any]) -> bool:
-    """Every swap at parity, and every eval, failure record and recall probe passed on each."""
+def verified_swaps(receipt: dict[str, Any]) -> list[str]:
+    """The swaps at parity on which every eval, failure record and recall probe also passed."""
     cases = receipt["evals"]["cases"]
-    return (
-        [entry["model"] for entry in receipt["swaps"]] == list(TOKENIZERS)
-        and cases > 0
-        and all(entry["pass"] and entry["tokenization"]["evals"]["passed"] == cases
-                == entry["tokenization"]["evals"]["cases"] for entry in receipt["swaps"])
-        and receipt["aggregate"]["passed"] == receipt["aggregate"]["total"])
+    return [entry["model"] for entry in receipt["swaps"]
+            if entry["pass"] and entry["tokenization"]["evals"]["passed"] == cases
+            == entry["tokenization"]["evals"]["cases"] > 0
+            and all(suite["failed"] == 0 for suite in entry["suites"])]
+
+
+def full_pass(receipt: dict[str, Any]) -> bool:
+    """Exactly the swaps in TOKENIZERS ran, and every one is verified."""
+    return ([entry["model"] for entry in receipt["swaps"]] == verified_swaps(receipt) == list(TOKENIZERS)
+            and receipt["aggregate"]["passed"] == receipt["aggregate"]["total"])
 
 
 def run_gate(reference: str, tokenizer_dir: Path, created_at: str | None = None) -> dict[str, Any]:
-    """The swap-replay receipt for `reference` under both swaps, with a `gate` block."""
+    """The swap-replay receipt for `reference` under every swap in TOKENIZERS, with a `gate` block."""
     request_path, base = REFERENCES[reference]
     request = json.loads(request_path.read_text(encoding="utf-8"))
     tokenizers = fetch_tokenizers(tokenizer_dir)
@@ -110,6 +119,8 @@ def run_gate(reference: str, tokenizer_dir: Path, created_at: str | None = None)
         "reference_descriptions": [entry["description"] for entry in request["baselines"]],
         "models_run": False,
         "required_pass_rate": 1.0,
+        "required_swaps": len(TOKENIZERS),
+        "verified_swaps": len(verified_swaps(receipt)),
         "pass": full_pass(receipt),
     }
     return receipt
@@ -122,7 +133,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--reference", choices=REFERENCES, default="gate",
                         help="gate (default) must pass; original is the negative control, 155/158")
     parser.add_argument("--tokenizer-dir", type=Path, default=cache,
-                        help="holds llama3.json and qwen2.json; absent files are downloaded (default: %(default)s)")
+                        help="holds llama3.json, qwen2.json and qwen4.json; absent files are downloaded "
+                             "(default: %(default)s)")
     parser.add_argument("--created-at", help="UTC, as 2026-12-24T20:00:00Z; pins the receipt (default: now)")
     arguments = parser.parse_args(argv)
     try:
@@ -144,8 +156,9 @@ def main(argv: list[str] | None = None) -> int:
               f"recall probes {entry['memory']['passed']}/{entry['memory']['probes']}, "
               f"parity {entry['parity']:.4f}", file=sys.stderr)
     passed = receipt["gate"]["pass"]
-    print(f"{'PASS' if passed else 'FAIL'}: {arguments.reference} reference, 100% required on both swaps; "
-          "curated verdicts, neither model was run", file=sys.stderr)
+    verified = receipt["gate"]["verified_swaps"]
+    print(f"{'PASS' if passed else 'FAIL'}: {arguments.reference} reference, {verified}/{len(TOKENIZERS)} swaps verified, "
+          "100% required on each; curated verdicts, no model was run", file=sys.stderr)
     return sr.EXIT_OK if passed else sr.EXIT_PARITY_MISSED
 
 

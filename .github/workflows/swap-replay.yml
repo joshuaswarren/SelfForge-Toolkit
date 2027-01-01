@@ -87,6 +87,12 @@ jobs:
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/qwen2.json" \
             https://huggingface.co/Qwen/Qwen2-7B/resolve/453ed1575b739b5b03ce3758b23befdb0967f40e/tokenizer.json
           echo "f7c9b2dba4a296b1aa76c16a34b8225c0c118978400d4bb66bff0902d702f5b8  $RUNNER_TEMP/qwen2.json" | sha256sum -c
+      - name: Fetch the Qwen4-35B-A3B tokenizer (pinned)
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/qwen4.json" \
+            https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/c93e56b88723044caa5fb44d752795e41f7a0cc8/tokenizer-compat/tokenizer.json
+          echo "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e  $RUNNER_TEMP/qwen4.json" | sha256sum -c
+      # Qwen4-35B-A3B has no live receipt, so only the one-command gate below replays it.
       - name: Check parity under both reference swaps
         id: parity
         run: |
@@ -208,7 +214,7 @@ jobs:
           python3 -m pip install pytest PyYAML
           LLAMA3_TOKENIZER="$RUNNER_TEMP/llama3.json" QWEN2_TOKENIZER="$RUNNER_TEMP/qwen2.json" \
             python3 -m pytest -v tests/test_swap_replay.py -k 'real_llama3_token_ids or test_ci_'
-      - name: Run the one-command gate and its negative control
+      - name: Run the one-command gate on all three swaps and its negative control
         run: |
           python3 -m pytest -q tests/test_swap_replay_gate.py
           python3 scripts/swap_replay_gate.py --tokenizer-dir "$RUNNER_TEMP" --out "$RUNNER_TEMP/gate.json"
@@ -376,6 +382,13 @@ jobs:
         with:
           name: g07-swap-replay-receipt
           path: ${{ runner.temp }}/parity.json
+          if-no-files-found: error
+      - name: Upload the three-model gate receipt
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: g07-three-swap-gate-receipt
+          path: ${{ runner.temp }}/gate.json
           if-no-files-found: error
       - name: Upload the parity verdicts, also when the gate fails
         id: upload

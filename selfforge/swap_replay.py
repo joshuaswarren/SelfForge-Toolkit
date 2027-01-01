@@ -14,10 +14,10 @@ be read; the reason is on stderr, stdout stays empty). 2: wrong arguments. 4: th
 parity is below 1.0 on some swap — a checked failure, printed in the receipt on stdout.
 
 What parity means here: the replay re-grades the recorded outputs the pack freezes and re-checks
-the frozen failures and memory records. It runs offline against frozen bytes; it does not run either
-swap model. 100% parity on two swaps proves the pack's frozen evidence is self-consistent and its
+the frozen failures and memory records. It runs offline against frozen bytes; it does not run any
+swap model. 100% parity on every swap proves the pack's frozen evidence is self-consistent and its
 replay is independent of the base-model identity — that the pack survives the swap. It is not a
-claim that the two models behave alike. The receipt says so ("swap_scope").
+claim that the models behave alike. The receipt says so ("swap_scope").
 
 What the replay re-derives, per component kind:
 
@@ -39,7 +39,7 @@ What the replay re-derives, per component kind:
   replays recall itself: under a tokenizer the query searches the store as that tokenizer returns it,
   and every record it recalls has to come back from the tokenizer unchanged.
 
-Tokenization: a swap onto Llama-3-8B or Qwen2-7B carries every frozen string through that model's
+Tokenization: a swap onto a model in swap_tokens.MODELS carries every frozen string through that model's
 tokenizer (selfforge/swap_tokens.py) and grades what comes back, so its entry can miss where the
 others pass. It needs `--tokenizer MODEL=tokenizer.json` and is refused without one. Any other swap model
 is an input to no check: it re-derives the same frozen bytes, and its entry says
@@ -68,8 +68,8 @@ from . import upgrade_pack as up
 
 SCHEMA = "selfforge/swap-replay/v1"
 EXIT_OK, EXIT_REFUSED, EXIT_PARITY_MISSED = 0, 1, 4
-SWAP_SCOPE = ("pipeline replay parity: frozen evidence re-derives under either base-model identity; "
-              "not a claim about how either model behaves")
+SWAP_SCOPE = ("pipeline replay parity: frozen evidence re-derives under each swapped base-model identity; "
+              "not a claim about how any model behaves")
 
 
 class SwapError(up.PackError):

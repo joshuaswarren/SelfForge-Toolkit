@@ -14,6 +14,9 @@ handler undoes:
 Qwen2-7B has no template and no clean-up, but its tokenizer normalizes to NFC: decomposed text reaches
 the model composed. That is the model's own behaviour, so it is not undone; it is a mismatch.
 
+Qwen4-35B-A3B normalizes nothing. Added tokens its tokenizer.json does not mark special (`<|fim_prefix|>`)
+still become control ids when text spells them, and that is a mismatch.
+
 Every string must come back unchanged. One that does not is recorded as a mismatch and handed on as
 the model would return it, so the graders judge the changed text.
 
@@ -41,6 +44,8 @@ MODELS = {
                                          {"<|begin_of_text|>": 128000, "<|end_of_text|>": 128001}),
     "Qwen/Qwen2-7B": Layout({"qwen2-7b", "qwen-2-7b"}, 151643, 151646,
                             {"<|endoftext|>": 151643, "<|im_start|>": 151644, "<|im_end|>": 151645}),
+    "Qwen/Qwen4-35B-A3B": Layout({"qwen4-35b-a3b"}, 248044, 248077,
+                                 {"<|endoftext|>": 248044, "<|im_start|>": 248045, "<|im_end|>": 248046}),
 }
 
 

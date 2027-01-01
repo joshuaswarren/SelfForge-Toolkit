@@ -387,6 +387,22 @@ jobs:
       - name: G21 local verifier and rollout receipt gate controls
         run: python -m pytest -q tests/test_verify_594b_rollouts.py tests/test_g21_rollout_gate.py
 
+      # G21 is not impact-scoped. Require 300 verified examples per student,
+      # not 300 lines summed across both renderings of the same teacher units.
+      - name: Fireworks 594B dry-run (3 rollouts, CUDA and Metal)
+        run: |
+          python tools/ci_airgap_smoke.py python scripts/fireworks_rollouts.py \
+            --dry-run --out-dir "$RUNNER_TEMP/g21"
+          for model in 12b 35b; do
+            test "$(wc -l < "$RUNNER_TEMP/g21/distill-sft-$model.jsonl")" -ge 300
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: g21-synthetic-verified-sft
+          path: ${{ runner.temp }}/g21/
+          if-no-files-found: error
+          retention-days: 7
+
       - name: impact-scoped pytest via squeal (pull_request)
         if: github.event_name == 'pull_request'
         id: squeal_gate

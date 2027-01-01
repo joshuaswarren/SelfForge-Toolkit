@@ -12,7 +12,7 @@ at its pinned path (docs/gen83-promotion-ci.md). Nothing here publishes anything
 | `gen82-12b-dense/` | The pinned Gen-8.2 12B-Dense baseline bundle (`gen83-eval-receipt/1`, generation 8.2): adapter `2d836286…`, full-157 evaluator outputs | final, validated with the gate's loader (v4 47/60, v5h 31/42) |
 | `holdout-audit/c60cd5fe-first-build.json` | Holdout audit of the corpus the first Gen-8.3 checkpoints trained on | final: 0 contamination hits, 19 exact duplicates → the gate's `_audit` **holds** |
 | `holdout-audit/91768e0d-rebuild.json` | Holdout audit of the rebuilt corpus (PR #647) | final: 729 in = 729 clean, 0 hits → `_audit` **passes** |
-| `gen83-12b-dense/` | The candidate bundle for the retrained 12B-Dense checkpoint | pending: the retrain and its full-157 eval (see below) |
+| `gen83-12b-dense/` | The candidate bundle for the retrained 12B-Dense checkpoint | pending: the retrain has landed (receipt merged); its full-157 eval waits on Colab GPU capacity (see below) |
 
 ## Gen-8.2 baseline provenance
 
@@ -57,11 +57,27 @@ not yet fixed.
 
 ## Candidate: retrained 12B-Dense on the rebuilt corpus
 
-- Dispatched through the Forge queue with `configs/gen83-12b-dense-run.json`
-  (`free_only`, `budget_usd: 0`, Colab L4, `--budget-units 40`), job script
-  fetching config + corpus from the PR #647 branch. The merged receipt lands at
-  `data/receipts/gen83_12b_dense_forge_receipt.json`; the first checkpoint's
+- Forge job `dh-b3b95143d31643fcba5f828a26c4981d` (state `succeeded`, Colab L4,
+  `free_only`, `spend_usd: 0`, 1.42 included units): 82 optimizer steps over the
+  649 train rows of `91768e0d…` in 1751 s, final training loss 2.189052, eval loss
+  2.379668. Adapter `adapter_model.safetensors`
+  `78dde5634d1e429ff4418340661c9802afac105e2a71629422b18c3dd2446c15`;
+  `checkpoints.tar`
+  `782de4577dc2d9e1d4da3ba48e2615d52d5e44f9fbf74d9479d8f54502a8da0b` (verified
+  against the synced artifact; all 7 files match). Merged receipt:
+  `data/receipts/gen83_12b_dense_forge_receipt.json`. The first checkpoint's
   receipt (trained on `c60cd5fe…`) is kept under a dated name for provenance.
+- Dispatched with `configs/gen83-12b-dense-run.json` (config sha256
+  `3d4d9d2d9164c20fa4fb05760141cfaa82fac08bf127205af657308b6df7c6f9`),
+  job script fetching config + corpus from the PR #647 branch. It took 19 queue
+  attempts: Colab's assignment backend answered the allocation `POST` with a
+  generic HTTP 503 on every GPU tier from 08:32Z to about 12:28Z on 2027-01-01
+  (the offer `GET` kept returning 200; balance unchanged), so each failed attempt
+  cost 0 units.
+- **Eval: not yet run.** From 13:08Z to 17:30Z the same 503 met all 53
+  allocation attempts for the eval session (bf16 on H100/G4/A100 and int8 on L4;
+  no session was ever created, 0 units). A slow zero-cost catcher loop keeps
+  trying on the dispatch host; the method below is what it runs.
 - Evaluation: the unchanged Gen-8.2 harness (`sf82.tar`, same prompts, graders,
   greedy decoding, two-turn repair and subprocess-isolated CUDA verification),
   base bf16/sdpa on a single device, adapter attached from disk, batch 6 — the

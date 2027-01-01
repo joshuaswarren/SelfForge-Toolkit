@@ -41,10 +41,12 @@ def problems(jobs: dict, verdict: dict | None, unreadable: str | None) -> list[s
         row = components.get(name)
         if not isinstance(row, dict):
             found.append(f"{name}: not in the verdict")
-        elif row.get("verdict") != "PASS":
+        elif row.get("verdict") != "PASS" or row.get("problem"):
             found.append(f"{name}: {row.get('problem') or row.get('verdict')}")
+        elif type(row.get("outbound_cloud_calls")) is not int or row["outbound_cloud_calls"]:  # type(): False == 0
+            found.append(f"{name}: outbound_cloud_calls is {row.get('outbound_cloud_calls')!r}, not 0")
     calls = verdict.get("outbound_cloud_calls")
-    if type(calls) is not int or calls:  # type(): False == 0
+    if type(calls) is not int or calls:
         found.append(f"outbound_cloud_calls is {calls!r}, not 0")
     if verdict.get("verdict") != "PASS":
         found.append(f"the combined verdict is {verdict.get('verdict')!r}")

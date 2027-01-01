@@ -288,8 +288,8 @@ It is `PASS` only if the smoke and verdict jobs both succeeded and all five
 projects passed with zero outbound calls. Otherwise it is `FAIL`, and `problems`
 says why. Darkhorse's row is the recorded run described above, as its `source`
 says. A run started by hand on `main` is recorded too; `event` tells them apart.
-Pull requests record nothing. A day without a commit means the workflow didn't
-finish or couldn't push.
+Pull requests record nothing. A day without a commit is not a pass: the workflow
+didn't start, was cancelled, or couldn't write or push the receipt.
 
 The receipts have their own branch because `main` accepts no direct pushes. If
 the branch is ever deleted, the job fails until it is created again.

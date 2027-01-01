@@ -145,6 +145,19 @@ def test_never_emit_private_text_or_metadata(tmp_path, capsys):
             assert marker not in text
 
 
+def test_bare_integers_and_timestamps_are_not_phone_numbers(tmp_path, capsys):
+    # Regression: bare 10-digit runs (u32 bound, Unix timestamps) were misread
+    # as phone numbers, dropping traces or aborting the build.
+    for text in ("4294967296", "1735689600", "1767225600"):
+        assert gate.CONTACT.search(text) is None
+        assert not gate._private({"notes": text})
+    for text in ("555-123-4567", "(555) 123-4567", "(555)123-4567", "555.123.4567", "555 123 4567"):
+        assert gate.CONTACT.search(text)
+        assert gate._private({"notes": text})
+    report = run(tmp_path, capsys, [SYSTEMS], [attempt(SYSTEMS, notes="batch 4294967296 ts 1735689600")])
+    assert report["kept"]["systems"] == 1
+
+
 def test_private_oracle_is_not_a_privacy_bypass(tmp_path, capsys):
     private = dict(SYSTEMS, answer="CANARY-SYNTHETIC")
     report = run(tmp_path, capsys, [private], [attempt(private)], status=44)

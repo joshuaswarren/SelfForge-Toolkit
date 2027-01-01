@@ -37,7 +37,11 @@ import replay_curator as replay  # noqa: E402
 
 SCHEMA = "selfforge-gen84-dataset/1"
 DOMAINS = ("kernel", "systems", "agentic")
-CONTACT = re.compile(r"\b\d{3}-\d{2}-\d{4}\b|(?<!\d)\(?\d{3}\)?[ .-]?\d{3}[ .-]?\d{4}(?!\d)")
+CONTACT = re.compile(
+    r"\b\d{3}-\d{2}-\d{4}\b"
+    r"|(?<!\d)\(\d{3}\)[ .-]?\d{3}[ .-]\d{4}(?!\d)"
+    r"|(?<!\d)\d{3}[ .-]\d{3}[ .-]\d{4}(?!\d)"
+)
 
 
 def _private(row):

@@ -81,11 +81,11 @@
       "gpu": "rtxpro6000-7-72-750-xam.1",
       "price_usd_per_hour": "1.99",
       "budget_usd": "6.50",
-      "tier_policy": "standard",
+      "tier_policy": "urgent",
       "recipe": "Ubuntu 24.04 Server (R580, CUDA 12.9)",
       "ssh_key": "w9z-stage0",
       "covered_by": "the account's CloudRift promotional balance - included credit (one PromoCode grant of 1,000.00 USD, no card payments on the ledger). budget_usd caps the whole rental and is two orders of magnitude below the balance, so no card can be charged; the receipt carries the ledger evidence (included_credit).",
-      "note": "Explicit --allow-paid dispatch only. The Forge still tries trusted SSH and the Colab units during the standard 1800 s free wait before this tier, and refuses the budget unless it covers timeout_s at price_usd_per_hour (1.99 x 3 h = 5.97)."
+      "note": "Explicit --allow-paid dispatch only. The Forge still offers trusted SSH and the Colab units first on every tick; 'urgent' only removes the 1800 s head start they would otherwise get, which on the dispatch host was observed as a 30-minute wait with waiting=free_wait_budget while neither tier could place (job dh-ec095b6f0ea5419699987fb67f70940f). The Forge refuses the budget unless it covers timeout_s at price_usd_per_hour (1.99 x 3 h = 5.97)."
     },
     "driver": "tools/gen83_forge_dispatch.py --family 35B-A3B",
     "script": "scripts/gen83_35b_a3b_forge_train.py"

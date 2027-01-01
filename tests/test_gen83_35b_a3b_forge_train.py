@@ -83,7 +83,7 @@ def test_dispatch_block_is_free_only_and_under_contract():
     assert 199 * int(d["timeout_s"]) <= float(fallback["usd"]) * 100 * 3600, "the slice must cover a whole-timeout rental"
     assert FIVE_DOMAIN["profiles"]["cloudrift-96gb"]["min_gib"] <= 96, "the variant is the repo's cloudrift-96gb class"
     budgeted = d["budgeted_fallback"]
-    assert budgeted["gpu"] == fallback["gpu"] and budgeted["tier_policy"] == "standard"
+    assert budgeted["gpu"] == fallback["gpu"] and budgeted["tier_policy"] == "urgent"
     assert "promotional balance" in budgeted["covered_by"] and "included_credit" in CONFIG["acceptance"]["cost_coverage"]
     assert "metered_spend_usd" not in CONFIG["acceptance"], "the worker never asserts its own spend"
 
@@ -94,7 +94,7 @@ def test_budgeted_fallback_dispatches_automatically_within_the_budget():
     budgeted = block["budgeted_fallback"]
     assert provider == "auto" and kwargs["gpu"] == budgeted["gpu"]
     assert kwargs["allow_paid"] is True and kwargs["budget_usd"] == budgeted["budget_usd"]
-    assert kwargs["tier_policy"] == "standard", "trusted SSH and the Colab units still get their free wait first"
+    assert kwargs["tier_policy"] == "urgent", "no free-wait head start; the free tiers are still offered first on every tick"
     assert kwargs["timeout"] == int(block["timeout_s"]) and kwargs["expected_artifacts"] and kwargs["min_steps"] == 1
     assert "budget_units" not in kwargs, "the unit budget is a Colab-tier setting"
 

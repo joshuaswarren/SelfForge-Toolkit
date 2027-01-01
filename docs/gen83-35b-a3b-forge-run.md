@@ -2,8 +2,8 @@
 
 The Gen-8.3 35B-A3B candidate is trained as a **Darkhorse Forge compute job**. The job is
 queued `auto` so the Forge offers the zero-cost tiers first on every tick - trusted SSH, then
-the included Colab units - and only after the standard 1,800 s free wait may it rent the one
-budgeted CloudRift variant the run config declares, under a hard `budget_usd` cap. That
+the included Colab units - and only when neither places may it rent the one budgeted
+CloudRift variant the run config declares, under a hard `budget_usd` cap. That
 rental is settled from the account's **promotional balance** (included credit), and the
 receipt proves it from the provider ledger (`included_credit`) instead of asserting it. Paid
 quota in the sense of a card is never reachable: the cap is two orders of magnitude below the
@@ -25,7 +25,7 @@ balance, and the ledger has no card payment on it.
 | hyperparameters | lr 2e-5 and dropout 0.05 from `configs/five-domain.json` SelfForge-35B; seq 2048 from its `colab-a100` profile; 1 epoch, batch 1, grad-accum 8, seed 10815 |
 | loss masking | assistant tail only - the content plus `<|im_end|>`; the empty `<think></think>` scaffold the Qwen4 template emits before an answer-only turn is masked, never supervised (the #543 rule) |
 | dataset | `data/gen83_12b_dense_corpus.jsonl` (729 rows: 649 train / 80 val), SHA-256 pinned in the config; the corpus is family-agnostic and shared with the 12B-Dense run |
-| dispatch | Forge compute queue; first choice Colab `A100` under `free_only` (0 USD, `--budget-units 40`); opt-in fallbacks declared by the config only: a reserved node-quota slice (`promo_credit_fallback`) and the budgeted rental (`budgeted_fallback`: `rtxpro6000-7-72-750-xam.1`, 1.99 USD/h, `budget_usd` 6.50, standard free wait); timeout 10800 s; artifact + step contract (`checkpoints/run_receipt.json`, `checkpoints/adapter/adapter_model.safetensors`, `metrics.json` steps >= 1) |
+| dispatch | Forge compute queue; first choice Colab `A100` under `free_only` (0 USD, `--budget-units 40`); opt-in fallbacks declared by the config only: a reserved node-quota slice (`promo_credit_fallback`) and the budgeted rental (`budgeted_fallback`: `rtxpro6000-7-72-750-xam.1`, 1.99 USD/h, `budget_usd` 6.50, `urgent`: no free-wait head start); timeout 10800 s; artifact + step contract (`checkpoints/run_receipt.json`, `checkpoints/adapter/adapter_model.safetensors`, `metrics.json` steps >= 1) |
 
 ### Validation before dispatch (real artifacts, no weights)
 
@@ -50,7 +50,9 @@ and the budgeted offers exactly as the dispatch tool builds them.
 1. `tools/gen83_forge_dispatch.py add --family 35B-A3B [--promo-expires ISO] [--allow-paid]`
    queues the job on the Forge queue of the dispatch host. Without a flag the job is pinned to
    the Colab tier under `free_only`; `--promo-expires` adds the config's reserved quota slice;
-   `--allow-paid` adds the config's budgeted rental after the standard free wait. Both
+   `--allow-paid` adds the config's budgeted rental (`urgent`: no free-wait head start, which
+   on this host was a 30-minute wait with `waiting: free_wait_budget` while neither free tier
+   could place; they are still offered first on every tick). Both
    fallbacks are declared by the run config, never by the operator, and the worker (`watch`)
    exports the CloudRift recipe and key name the config pins for every verb, because the
    ticking process is not the enqueueing one.

@@ -27,7 +27,7 @@ Usage (on the dispatch host)::
 Two opt-in automatic-dispatch fallbacks, each declared by the family's run config and never
 by the operator: ``--promo-expires`` adds a reserved node-quota slice (server-side coverage
 required), ``--allow-paid`` adds the config's hard-budgeted CloudRift rental after the
-standard free wait. Both keep trying trusted SSH and the Colab units first.
+config's free-wait policy. Both keep offering trusted SSH and the Colab units first.
 
 Options via environment::
 
@@ -130,10 +130,11 @@ def promo_slice(dispatch: dict, expires: str) -> tuple[str, tuple[tuple[str, str
 def budgeted_fallback(dispatch: dict) -> tuple[str, dict]:
     """Automatic dispatch with the config's budgeted rental as the paid last resort.
 
-    The Forge still tries trusted SSH and the included Colab units during the standard free
-    wait; only then may it rent ``budgeted_fallback.gpu`` within ``budget_usd``, which must
-    cover a whole-timeout rental at the declared price. The run config, not the operator,
-    declares that the budget is settled from included credit.
+    The Forge still offers trusted SSH and the included Colab units first on every tick; the
+    config's ``tier_policy`` only sets how long a head start they get (``standard`` 1800 s,
+    ``urgent`` none). Only then may it rent ``budgeted_fallback.gpu`` within ``budget_usd``,
+    which must cover a whole-timeout rental at the declared price. The run config, not the
+    operator, declares that the budget is settled from included credit.
     """
     fallback = dispatch.get("budgeted_fallback") or {}
     required = ("gpu", "budget_usd", "price_usd_per_hour", "tier_policy", "ssh_key", "recipe")
@@ -204,7 +205,7 @@ def main() -> int:
                              "reserved promotional quota (automatic dispatch; Colab units are still tried first)")
     parser.add_argument("--allow-paid", action="store_true",
                         help="also allow the config's budgeted_fallback rental (automatic dispatch; trusted SSH and "
-                             "the Colab units still get the standard free wait first; hard budget_usd cap)")
+                             "the Colab units are still offered first; hard budget_usd cap; free wait per the config)")
     args = parser.parse_args()
     apply_provider_env(args.family)
     forge_queue = queue()

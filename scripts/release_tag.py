@@ -225,13 +225,13 @@ def cards_command(facts_dir: Path, out_dir: Path | None) -> int:
 
     For every model in ``selfforge.rsi.MODELS`` the fact sheet
     ``<facts-dir>/<model>.facts.json`` is validated, its card is rendered
-    from ``selfforge.model_card``'s fixed template, and the committed card at
-    ``<facts-dir>/<model>/README.md`` must be exactly those bytes with a
-    clean lint - the zero-manual-edits contract. ``--out-dir`` writes the
-    renders to a new directory as well.
+    from ``selfforge.model_card``'s fixed template, and the render must match
+    ``specs/model_card.v1.schema.md``. The committed card must match the
+    render byte for byte and pass lint. ``--out-dir`` writes the renders to
+    a new directory as well.
 
-    Exit status: 0 verified, 1 a committed card needs manual work, 2 an
-    invalid or missing fact sheet.
+    Exit status: 0 verified, 1 card or schema mismatch, 2 invalid or missing
+    fact sheet.
     """
     rendered: dict[str, str] = {}
     entries: dict[str, dict[str, Any]] = {}

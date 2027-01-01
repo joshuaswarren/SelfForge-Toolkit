@@ -226,6 +226,27 @@ def test_template_drift_fails_verification(facts_dir, capsys, monkeypatch):
     assert all(entry["problems"] for entry in report["models"].values())
 
 
+@pytest.mark.parametrize("anchor,extra", [
+    ("\n\n## Measured benchmarks", "\n- License: Apache-2.0"),
+    ("\n\n## Usage", "\n| Training cost | {candidate_score} |"),
+    ("# SelfForge-", "---\nlicense: apache-2.0\n---\n"),
+])
+def test_cards_refuse_unlisted_fields_even_after_regeneration(facts_dir, capsys, monkeypatch, anchor, extra):
+    template = model_card.TEMPLATE.replace(anchor, extra + anchor, 1)
+    monkeypatch.setattr(model_card, "TEMPLATE", template)
+    for model in rsi.MODELS:
+        facts = model_card.facts_from_file(facts_dir / f"{model}.facts.json", model)
+        (facts_dir / model / "README.md").write_text(model_card.render(facts), encoding="utf-8")
+
+    assert rt.main(["cards", "--facts-dir", str(facts_dir)]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["verified"] is False
+    assert all(
+        any("pinned fact-only schema" in problem for problem in entry["problems"])
+        for entry in report["models"].values()
+    )
+
+
 def test_a_missing_or_broken_fact_sheet_is_refused(facts_dir, capsys):
     (facts_dir / "12B-Dense" / "README.md").unlink()
     assert rt.main(["cards", "--facts-dir", str(facts_dir)]) == 1

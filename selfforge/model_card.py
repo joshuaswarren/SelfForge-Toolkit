@@ -1,11 +1,9 @@
 """The fixed fact-only HF model-card template for the SelfForge models.
 
 The template is one constant: four fixed headings, and every value comes from
-the fact set, nothing else. ``render`` refuses a fact set that misses a field
-or carries an unknown one, so no prose can enter a card without editing the
-template itself, and ``verify`` refuses a card whose bytes are not exactly the
-template's rendering of the facts. That is the "zero manual edits" contract
-the ``cards`` command and CI check for all three models.
+the fact set. ``verify`` checks the render against the pinned Markdown schema
+and checks that the saved card matches the render. The ``cards`` command runs
+both checks in CI for all three models.
 """
 from __future__ import annotations
 
@@ -72,6 +70,8 @@ llama-cli -m ./model.gguf -p "Write a Python factorial function."
 FACT_FIELDS = frozenset(
     {"model", "parameters", "architecture", "candidate_score", "coding_canary", "canary_n", "prefix_leaks"}
 )
+
+_CARD_SCHEMA_PATH = Path(__file__).resolve().parents[1] / "specs" / "model_card.v1.schema.md"
 
 # A standing fact sheet: the same measurements a receipt carries, with the
 # provenance of the numbers recorded beside them (never rendered).
@@ -160,11 +160,14 @@ def lint(text: str, model: str) -> list[str]:
 
 
 def verify(text: str, model: str, facts: dict) -> list[str]:
-    """Why ``text`` is not the template's rendering of ``facts``; empty when
-    it is: the lint must be clean and the bytes must match, so a card needs
-    zero manual edits."""
+    """Check card lint, the pinned output schema, and byte-exact rendering."""
     problems = lint(text, model)
-    if text != render(facts):
+    rendered = render(facts)
+    # Regenerating the standing cards must not implicitly approve new fields.
+    schema = _CARD_SCHEMA_PATH.read_text(encoding="utf-8").removesuffix("\n")
+    if rendered != schema.format_map(facts):
+        problems.append(f"rendered card does not match the pinned fact-only schema ({_CARD_SCHEMA_PATH.name})")
+    if text != rendered:
         problems.append("card is not the fixed template's rendering of the facts")
     return problems
 

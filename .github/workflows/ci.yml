@@ -662,11 +662,9 @@ jobs:
       - name: G27 12B 16 GB quant profile receipt integrity
         run: python3 scripts/g27_12b_quant_profile_16gb.py verify --receipt data/receipts/g27_12b_quant_profile_16gb.json
 
-      # G43 model cards: the fixed fact-only template must render all three
-      # standing cards (30B-Dense, 35B, 12B-Dense) byte-exactly, with a clean
-      # lint. Fails when a card or the template was edited by hand without
-      # re-rendering from the fact sheets.
-      - name: G43 model cards render from the fixed fact-only template with zero manual edits
+      # Check the pinned output schema independently of the standing copies:
+      # re-rendering those copies must not silently approve extra fields.
+      - name: G43 model cards match the pinned fact-only schema and standing copies
         run: python3 scripts/release_tag.py cards
 
       # Squeal's python selection never sees .sh changes.

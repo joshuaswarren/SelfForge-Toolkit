@@ -195,8 +195,8 @@ parity-failed dead ends stay deferred for an unfiltered harvest), and
 `--trajectory-resume-from FILE` seeds the output from the previous committed artifact
 when the output does not exist yet, so the receipt's reproduce command regenerates the
 increment byte-for-byte from the committed inputs and the committed milestone alone
-(`g08_rsi3_trajectories_500.jsonl` is the byte-exact 500-row baseline the 525-row
-harvest resumed from).
+(`g08_rsi3_trajectories_500.jsonl` and `g08_rsi3_trajectories_525.jsonl` are the
+byte-exact 500- and 525-row baselines the 525- and 550-row harvests resumed from).
 
 The gate re-runs the receipt's own `reproduce` command on the committed inputs in a
 scratch directory and compares every recorded number with the fresh output: the input

@@ -533,7 +533,7 @@ jobs:
       # checkout and report the rd-trajectory/1 count the inputs actually close.
       # It fails when the receipt was edited after the fact or its inputs moved;
       # the 500-row target was met on 2026-12-31 and the receipt's target now
-      # moves up with each 25-row harvest increment (525/525).
+      # moves up with each 25-row harvest increment (550/550).
       - name: G08 harvest receipt must reproduce and count honestly
         run: python scripts/g08_harvest_count_gate.py --receipt data/receipts/g08_rsi3_harvest_receipt.json
 

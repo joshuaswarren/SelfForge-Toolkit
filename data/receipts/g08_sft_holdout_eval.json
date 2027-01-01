@@ -1,18 +1,18 @@
 {
  "artifact": {
   "path": "data/receipts/g08_rsi3_trajectories.jsonl",
-  "rows": 525,
+  "rows": 550,
   "schema": "selfforge-rd-trajectory/1",
-  "sha256": "8f5398c8f6a5f8ff672927c48339e9769f1a36118450974cc79b4a14b230df01"
+  "sha256": "15ecac8b25fb4f31e21f109f6c986dab7cfeb7eb430dfdb9c50f5f2fa161d358"
  },
  "corpora": {
   "static_pair": {
-   "rows": 525,
-   "sha256": "bb1e2d2b719e9f1390a3895a6daa7fb807bdec42b64fd4270a4ea479d2de971f"
+   "rows": 550,
+   "sha256": "95bda414727c6c33ec152f19ad3b13f842d1d2894ee766a2228d31a788d519b2"
   },
   "trajectory": {
-   "rows": 525,
-   "sha256": "8da83431bf8e08c552264be6545ea855390711cac82227cabb2209efe951e29a"
+   "rows": 550,
+   "sha256": "59665d331f7ffd54a9e54582bc28b0a62f422331a10d77b8fc85c859e47c5a18"
   }
  },
  "eval": {
@@ -60,15 +60,15 @@
     "step_digits": 9
    },
    "kind": "logistic-delta-parity-gate/1",
-   "sha256": "823389a9b1b8efd70578f56c9e9edc410de22c1b27ff78a94f865ee410e81335"
+   "sha256": "a894180f5ac612d74d10e7e9cbfd49d78851fbc742c5a277e369c85e43a3ba88"
   },
   "static_pair": {
    "hyperparameters": {
     "alpha": 0.5,
-    "vocab": 746
+    "vocab": 759
    },
    "kind": "patch-token-unigram-lm/1",
-   "sha256": "fd5d7c5791d34b8d379452da700ca756365b943b85727b3f963d556680ab984b"
+   "sha256": "2d4b4b50e1cecf0bf248b79bbc9ae7116b6ca1e5b042bdc3967f2e9acafc9062"
   },
   "trajectory": {
    "hyperparameters": {
@@ -81,7 +81,7 @@
     "step_digits": 9
    },
    "kind": "logistic-delta-parity-gate/1",
-   "sha256": "c6f0149e3a86ee79e513b82e447d9fb9138ec86732eb91ea9f44d71d7a56f111"
+   "sha256": "391d1f8981cc963a842b4d4dae503251fdd0d042318a78e7edb5e436db66c5d5"
   }
  },
  "per_task": [
@@ -90,15 +90,15 @@
    "picks": {
     "shuffled": {
      "picked": "cosmetic:trailing_comment",
-     "score": -0.333879064
+     "score": 4.386796953
     },
     "static_pair": {
      "picked": "semantic:order_reverse",
-     "score": -5.308858018
+     "score": -5.290520419
     },
     "trajectory": {
      "picked": "semantic:scale_drop",
-     "score": 3.742415584
+     "score": 3.418844845
     }
    },
    "pool": 7,
@@ -106,20 +106,20 @@
    "shuffled": {
     "picked": "cosmetic:trailing_comment",
     "reason": "",
-    "score": -0.333879064,
+    "score": 4.386796953,
     "verdict": "pass"
    },
    "static_pair": {
     "picked": "semantic:order_reverse",
     "reason": "uniform: max_abs_err=3.830e+01 > tol=1e-05",
-    "score": -5.308858018,
+    "score": -5.290520419,
     "verdict": "fail"
    },
    "task_id": "v5-hld-001",
    "trajectory": {
     "picked": "semantic:scale_drop",
     "reason": "uniform: max_abs_err=2.535e+01 > tol=1e-05",
-    "score": 3.742415584,
+    "score": 3.418844845,
     "verdict": "fail"
    }
   },
@@ -128,15 +128,15 @@
    "picks": {
     "shuffled": {
      "picked": "cosmetic:trailing_comment",
-     "score": -0.333879064
+     "score": 4.386796953
     },
     "static_pair": {
      "picked": "semantic:order_reverse",
-     "score": -5.308858018
+     "score": -5.290520419
     },
     "trajectory": {
      "picked": "semantic:scale_drop",
-     "score": 3.742415584
+     "score": 3.418844845
     }
    },
    "pool": 7,
@@ -144,20 +144,20 @@
    "shuffled": {
     "picked": "cosmetic:trailing_comment",
     "reason": "",
-    "score": -0.333879064,
+    "score": 4.386796953,
     "verdict": "pass"
    },
    "static_pair": {
     "picked": "semantic:order_reverse",
     "reason": "uniform: max_abs_err=4.963e+01 > tol=1e-05",
-    "score": -5.308858018,
+    "score": -5.290520419,
     "verdict": "fail"
    },
    "task_id": "v5-hld-002",
    "trajectory": {
     "picked": "semantic:scale_drop",
     "reason": "uniform: max_abs_err=2.910e+01 > tol=1e-05",
-    "score": 3.742415584,
+    "score": 3.418844845,
     "verdict": "fail"
    }
   },
@@ -166,15 +166,15 @@
    "picks": {
     "shuffled": {
      "picked": "cosmetic:trailing_comment",
-     "score": -0.333879064
+     "score": 4.386796953
     },
     "static_pair": {
      "picked": "semantic:order_reverse",
-     "score": -5.308858018
+     "score": -5.290520419
     },
     "trajectory": {
      "picked": "semantic:scale_drop",
-     "score": 3.742415584
+     "score": 3.418844845
     }
    },
    "pool": 7,
@@ -182,20 +182,20 @@
    "shuffled": {
     "picked": "cosmetic:trailing_comment",
     "reason": "",
-    "score": -0.333879064,
+    "score": 4.386796953,
     "verdict": "pass"
    },
    "static_pair": {
     "picked": "semantic:order_reverse",
     "reason": "uniform: max_abs_err=3.084e+01 > tol=1e-05",
-    "score": -5.308858018,
+    "score": -5.290520419,
     "verdict": "fail"
    },
    "task_id": "v5-hld-003",
    "trajectory": {
     "picked": "semantic:scale_drop",
     "reason": "uniform: max_abs_err=1.988e+01 > tol=1e-05",
-    "score": 3.742415584,
+    "score": 3.418844845,
     "verdict": "fail"
    }
   },
@@ -204,15 +204,15 @@
    "picks": {
     "shuffled": {
      "picked": "cosmetic:trailing_comment",
-     "score": -0.333879064
+     "score": 4.386796953
     },
     "static_pair": {
      "picked": "semantic:order_reverse",
-     "score": -5.308858018
+     "score": -5.290520419
     },
     "trajectory": {
      "picked": "semantic:scale_drop",
-     "score": 3.742415584
+     "score": 3.418844845
     }
    },
    "pool": 7,
@@ -220,20 +220,20 @@
    "shuffled": {
     "picked": "cosmetic:trailing_comment",
     "reason": "",
-    "score": -0.333879064,
+    "score": 4.386796953,
     "verdict": "pass"
    },
    "static_pair": {
     "picked": "semantic:order_reverse",
     "reason": "uniform: max_abs_err=6.575e+01 > tol=1e-05",
-    "score": -5.308858018,
+    "score": -5.290520419,
     "verdict": "fail"
    },
    "task_id": "v5-hld-004",
    "trajectory": {
     "picked": "semantic:scale_drop",
     "reason": "uniform: max_abs_err=4.560e+01 > tol=1e-05",
-    "score": 3.742415584,
+    "score": 3.418844845,
     "verdict": "fail"
    }
   },
@@ -242,15 +242,15 @@
    "picks": {
     "shuffled": {
      "picked": "cosmetic:trailing_comment",
-     "score": -0.333879064
+     "score": 4.386796953
     },
     "static_pair": {
      "picked": "semantic:order_reverse",
-     "score": -5.308858018
+     "score": -5.290520419
     },
     "trajectory": {
      "picked": "semantic:scale_drop",
-     "score": 3.742415584
+     "score": 3.418844845
     }
    },
    "pool": 7,
@@ -258,20 +258,20 @@
    "shuffled": {
     "picked": "cosmetic:trailing_comment",
     "reason": "",
-    "score": -0.333879064,
+    "score": 4.386796953,
     "verdict": "pass"
    },
    "static_pair": {
     "picked": "semantic:order_reverse",
     "reason": "uniform: max_abs_err=5.040e+01 > tol=1e-05",
-    "score": -5.308858018,
+    "score": -5.290520419,
     "verdict": "fail"
    },
    "task_id": "v5-hld-005",
    "trajectory": {
     "picked": "semantic:scale_drop",
     "reason": "uniform: max_abs_err=3.337e+01 > tol=1e-05",
-    "score": 3.742415584,
+    "score": 3.418844845,
     "verdict": "fail"
    }
   },
@@ -280,15 +280,15 @@
    "picks": {
     "shuffled": {
      "picked": "cosmetic:trailing_comment",
-     "score": -0.333879064
+     "score": 4.386796953
     },
     "static_pair": {
      "picked": "semantic:order_reverse",
-     "score": -5.308858018
+     "score": -5.290520419
     },
     "trajectory": {
      "picked": "semantic:scale_drop",
-     "score": 3.742415584
+     "score": 3.418844845
     }
    },
    "pool": 7,
@@ -296,20 +296,20 @@
    "shuffled": {
     "picked": "cosmetic:trailing_comment",
     "reason": "",
-    "score": -0.333879064,
+    "score": 4.386796953,
     "verdict": "pass"
    },
    "static_pair": {
     "picked": "semantic:order_reverse",
     "reason": "uniform: max_abs_err=2.957e+01 > tol=1e-05",
-    "score": -5.308858018,
+    "score": -5.290520419,
     "verdict": "fail"
    },
    "task_id": "v5-hld-006",
    "trajectory": {
     "picked": "semantic:scale_drop",
     "reason": "uniform: max_abs_err=1.850e+01 > tol=1e-05",
-    "score": 3.742415584,
+    "score": 3.418844845,
     "verdict": "fail"
    }
   },
@@ -317,8 +317,8 @@
    "family": "silu_and_mul_gate",
    "picks": {
     "shuffled": {
-     "picked": "semantic:exp_neg_flip",
-     "score": 0.990173741
+     "picked": "cosmetic:trailing_comment",
+     "score": 3.062288216
     },
     "static_pair": {
      "picked": "semantic:exp_neg_flip",
@@ -326,16 +326,16 @@
     },
     "trajectory": {
      "picked": "cosmetic:noop_after_def",
-     "score": 3.373930577
+     "score": 3.096792507
     }
    },
    "pool": 6,
    "pool_passing": 3,
    "shuffled": {
-    "picked": "semantic:exp_neg_flip",
-    "reason": "uniform: max_abs_err=1.750e+00 > tol=0.0001",
-    "score": 0.990173741,
-    "verdict": "fail"
+    "picked": "cosmetic:trailing_comment",
+    "reason": "",
+    "score": 3.062288216,
+    "verdict": "pass"
    },
    "static_pair": {
     "picked": "semantic:exp_neg_flip",
@@ -347,7 +347,7 @@
    "trajectory": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 3.373930577,
+    "score": 3.096792507,
     "verdict": "pass"
    }
   },
@@ -355,8 +355,8 @@
    "family": "silu_and_mul_gate",
    "picks": {
     "shuffled": {
-     "picked": "semantic:exp_neg_flip",
-     "score": 0.990173741
+     "picked": "cosmetic:trailing_comment",
+     "score": 3.062288216
     },
     "static_pair": {
      "picked": "semantic:exp_neg_flip",
@@ -364,16 +364,16 @@
     },
     "trajectory": {
      "picked": "cosmetic:noop_after_def",
-     "score": 3.373930577
+     "score": 3.096792507
     }
    },
    "pool": 6,
    "pool_passing": 3,
    "shuffled": {
-    "picked": "semantic:exp_neg_flip",
-    "reason": "uniform: max_abs_err=1.906e+00 > tol=0.0001",
-    "score": 0.990173741,
-    "verdict": "fail"
+    "picked": "cosmetic:trailing_comment",
+    "reason": "",
+    "score": 3.062288216,
+    "verdict": "pass"
    },
    "static_pair": {
     "picked": "semantic:exp_neg_flip",
@@ -385,7 +385,7 @@
    "trajectory": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 3.373930577,
+    "score": 3.096792507,
     "verdict": "pass"
    }
   },
@@ -393,8 +393,8 @@
    "family": "silu_and_mul_gate",
    "picks": {
     "shuffled": {
-     "picked": "semantic:exp_neg_flip",
-     "score": 0.990173741
+     "picked": "cosmetic:trailing_comment",
+     "score": 3.062288216
     },
     "static_pair": {
      "picked": "semantic:exp_neg_flip",
@@ -402,16 +402,16 @@
     },
     "trajectory": {
      "picked": "cosmetic:noop_after_def",
-     "score": 3.373930577
+     "score": 3.096792507
     }
    },
    "pool": 6,
    "pool_passing": 3,
    "shuffled": {
-    "picked": "semantic:exp_neg_flip",
-    "reason": "uniform: max_abs_err=1.792e+00 > tol=0.0001",
-    "score": 0.990173741,
-    "verdict": "fail"
+    "picked": "cosmetic:trailing_comment",
+    "reason": "",
+    "score": 3.062288216,
+    "verdict": "pass"
    },
    "static_pair": {
     "picked": "semantic:exp_neg_flip",
@@ -423,7 +423,7 @@
    "trajectory": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 3.373930577,
+    "score": 3.096792507,
     "verdict": "pass"
    }
   },
@@ -431,8 +431,8 @@
    "family": "silu_and_mul_gate",
    "picks": {
     "shuffled": {
-     "picked": "semantic:exp_neg_flip",
-     "score": 0.990173741
+     "picked": "cosmetic:trailing_comment",
+     "score": 3.062288216
     },
     "static_pair": {
      "picked": "semantic:exp_neg_flip",
@@ -440,16 +440,16 @@
     },
     "trajectory": {
      "picked": "cosmetic:noop_after_def",
-     "score": 3.373930577
+     "score": 3.096792507
     }
    },
    "pool": 6,
    "pool_passing": 3,
    "shuffled": {
-    "picked": "semantic:exp_neg_flip",
-    "reason": "uniform: max_abs_err=1.361e+00 > tol=0.0001",
-    "score": 0.990173741,
-    "verdict": "fail"
+    "picked": "cosmetic:trailing_comment",
+    "reason": "",
+    "score": 3.062288216,
+    "verdict": "pass"
    },
    "static_pair": {
     "picked": "semantic:exp_neg_flip",
@@ -461,7 +461,7 @@
    "trajectory": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 3.373930577,
+    "score": 3.096792507,
     "verdict": "pass"
    }
   },
@@ -469,8 +469,8 @@
    "family": "silu_and_mul_gate",
    "picks": {
     "shuffled": {
-     "picked": "semantic:exp_neg_flip",
-     "score": 0.990173741
+     "picked": "cosmetic:trailing_comment",
+     "score": 3.062288216
     },
     "static_pair": {
      "picked": "semantic:exp_neg_flip",
@@ -478,16 +478,16 @@
     },
     "trajectory": {
      "picked": "cosmetic:noop_after_def",
-     "score": 3.373930577
+     "score": 3.096792507
     }
    },
    "pool": 6,
    "pool_passing": 3,
    "shuffled": {
-    "picked": "semantic:exp_neg_flip",
-    "reason": "uniform: max_abs_err=1.413e+00 > tol=0.0001",
-    "score": 0.990173741,
-    "verdict": "fail"
+    "picked": "cosmetic:trailing_comment",
+    "reason": "",
+    "score": 3.062288216,
+    "verdict": "pass"
    },
    "static_pair": {
     "picked": "semantic:exp_neg_flip",
@@ -499,7 +499,7 @@
    "trajectory": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 3.373930577,
+    "score": 3.096792507,
     "verdict": "pass"
    }
   },
@@ -507,8 +507,8 @@
    "family": "silu_and_mul_gate",
    "picks": {
     "shuffled": {
-     "picked": "semantic:exp_neg_flip",
-     "score": 0.990173741
+     "picked": "cosmetic:trailing_comment",
+     "score": 3.062288216
     },
     "static_pair": {
      "picked": "semantic:exp_neg_flip",
@@ -516,16 +516,16 @@
     },
     "trajectory": {
      "picked": "cosmetic:noop_after_def",
-     "score": 3.373930577
+     "score": 3.096792507
     }
    },
    "pool": 6,
    "pool_passing": 3,
    "shuffled": {
-    "picked": "semantic:exp_neg_flip",
-    "reason": "uniform: max_abs_err=2.226e+00 > tol=0.0001",
-    "score": 0.990173741,
-    "verdict": "fail"
+    "picked": "cosmetic:trailing_comment",
+    "reason": "",
+    "score": 3.062288216,
+    "verdict": "pass"
    },
    "static_pair": {
     "picked": "semantic:exp_neg_flip",
@@ -537,7 +537,7 @@
    "trajectory": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 3.373930577,
+    "score": 3.096792507,
     "verdict": "pass"
    }
   },
@@ -545,37 +545,37 @@
    "family": "paged_kv_gather",
    "picks": {
     "shuffled": {
-     "picked": "semantic:axis_change",
-     "score": -0.144355377
+     "picked": "cosmetic:trailing_comment",
+     "score": 5.897667482
     },
     "static_pair": {
      "picked": "semantic:order_reverse",
-     "score": -4.9111879
+     "score": -4.893007404
     },
     "trajectory": {
-     "picked": "semantic:bound_shift_up",
-     "score": 3.34816827
+     "picked": "semantic:axis_change",
+     "score": 3.143538325
     }
    },
    "pool": 6,
    "pool_passing": 3,
    "shuffled": {
-    "picked": "semantic:axis_change",
-    "reason": "uniform: shape (2, 4, 16, 32) != (2, 32, 2, 32)",
-    "score": -0.144355377,
-    "verdict": "fail"
+    "picked": "cosmetic:trailing_comment",
+    "reason": "",
+    "score": 5.897667482,
+    "verdict": "pass"
    },
    "static_pair": {
     "picked": "semantic:order_reverse",
     "reason": "uniform: max_abs_err=3.148e+00 > tol=0.0",
-    "score": -4.9111879,
+    "score": -4.893007404,
     "verdict": "fail"
    },
    "task_id": "v5-hld-013",
    "trajectory": {
-    "picked": "semantic:bound_shift_up",
-    "reason": "uniform: runtime error: IndexError: index 2 is out of bounds for dimension 0 with size 2",
-    "score": 3.34816827,
+    "picked": "semantic:axis_change",
+    "reason": "uniform: shape (2, 4, 16, 32) != (2, 32, 2, 32)",
+    "score": 3.143538325,
     "verdict": "fail"
    }
   },
@@ -583,37 +583,37 @@
    "family": "paged_kv_gather",
    "picks": {
     "shuffled": {
-     "picked": "semantic:axis_change",
-     "score": -0.144355377
+     "picked": "cosmetic:trailing_comment",
+     "score": 5.897667482
     },
     "static_pair": {
      "picked": "semantic:order_reverse",
-     "score": -4.9111879
+     "score": -4.893007404
     },
     "trajectory": {
-     "picked": "semantic:bound_shift_up",
-     "score": 3.34816827
+     "picked": "semantic:axis_change",
+     "score": 3.143538325
     }
    },
    "pool": 6,
    "pool_passing": 3,
    "shuffled": {
-    "picked": "semantic:axis_change",
-    "reason": "uniform: shape (4, 8, 32, 32) != (4, 64, 4, 32)",
-    "score": -0.144355377,
-    "verdict": "fail"
+    "picked": "cosmetic:trailing_comment",
+    "reason": "",
+    "score": 5.897667482,
+    "verdict": "pass"
    },
    "static_pair": {
     "picked": "semantic:order_reverse",
     "reason": "uniform: max_abs_err=3.086e+00 > tol=0.0",
-    "score": -4.9111879,
+    "score": -4.893007404,
     "verdict": "fail"
    },
    "task_id": "v5-hld-014",
    "trajectory": {
-    "picked": "semantic:bound_shift_up",
-    "reason": "uniform: runtime error: IndexError: index 4 is out of bounds for dimension 0 with size 4",
-    "score": 3.34816827,
+    "picked": "semantic:axis_change",
+    "reason": "uniform: shape (4, 8, 32, 32) != (4, 64, 4, 32)",
+    "score": 3.143538325,
     "verdict": "fail"
    }
   },
@@ -621,37 +621,37 @@
    "family": "paged_kv_gather",
    "picks": {
     "shuffled": {
-     "picked": "semantic:axis_change",
-     "score": -0.144355377
+     "picked": "cosmetic:trailing_comment",
+     "score": 5.897667482
     },
     "static_pair": {
      "picked": "semantic:order_reverse",
-     "score": -4.9111879
+     "score": -4.893007404
     },
     "trajectory": {
-     "picked": "semantic:bound_shift_up",
-     "score": 3.34816827
+     "picked": "semantic:axis_change",
+     "score": 3.143538325
     }
    },
    "pool": 6,
    "pool_passing": 3,
    "shuffled": {
-    "picked": "semantic:axis_change",
-    "reason": "uniform: shape (8, 8, 64, 64) != (8, 128, 4, 64)",
-    "score": -0.144355377,
-    "verdict": "fail"
+    "picked": "cosmetic:trailing_comment",
+    "reason": "",
+    "score": 5.897667482,
+    "verdict": "pass"
    },
    "static_pair": {
     "picked": "semantic:order_reverse",
     "reason": "uniform: max_abs_err=3.468e+00 > tol=0.0",
-    "score": -4.9111879,
+    "score": -4.893007404,
     "verdict": "fail"
    },
    "task_id": "v5-hld-015",
    "trajectory": {
-    "picked": "semantic:bound_shift_up",
-    "reason": "uniform: runtime error: IndexError: index 8 is out of bounds for dimension 0 with size 8",
-    "score": 3.34816827,
+    "picked": "semantic:axis_change",
+    "reason": "uniform: shape (8, 8, 64, 64) != (8, 128, 4, 64)",
+    "score": 3.143538325,
     "verdict": "fail"
    }
   },
@@ -659,37 +659,37 @@
    "family": "paged_kv_gather",
    "picks": {
     "shuffled": {
-     "picked": "semantic:axis_change",
-     "score": -0.144355377
+     "picked": "cosmetic:trailing_comment",
+     "score": 5.897667482
     },
     "static_pair": {
      "picked": "semantic:order_reverse",
-     "score": -4.9111879
+     "score": -4.893007404
     },
     "trajectory": {
-     "picked": "semantic:bound_shift_up",
-     "score": 3.34816827
+     "picked": "semantic:axis_change",
+     "score": 3.143538325
     }
    },
    "pool": 6,
    "pool_passing": 3,
    "shuffled": {
-    "picked": "semantic:axis_change",
-    "reason": "uniform: shape (16, 16, 128, 32) != (16, 256, 8, 32)",
-    "score": -0.144355377,
-    "verdict": "fail"
+    "picked": "cosmetic:trailing_comment",
+    "reason": "",
+    "score": 5.897667482,
+    "verdict": "pass"
    },
    "static_pair": {
     "picked": "semantic:order_reverse",
     "reason": "uniform: max_abs_err=3.245e+00 > tol=0.0",
-    "score": -4.9111879,
+    "score": -4.893007404,
     "verdict": "fail"
    },
    "task_id": "v5-hld-016",
    "trajectory": {
-    "picked": "semantic:bound_shift_up",
-    "reason": "uniform: runtime error: IndexError: index 16 is out of bounds for dimension 0 with size 16",
-    "score": 3.34816827,
+    "picked": "semantic:axis_change",
+    "reason": "uniform: shape (16, 16, 128, 32) != (16, 256, 8, 32)",
+    "score": 3.143538325,
     "verdict": "fail"
    }
   },
@@ -697,37 +697,37 @@
    "family": "paged_kv_gather",
    "picks": {
     "shuffled": {
-     "picked": "semantic:axis_change",
-     "score": -0.144355377
+     "picked": "cosmetic:trailing_comment",
+     "score": 5.897667482
     },
     "static_pair": {
      "picked": "semantic:order_reverse",
-     "score": -4.9111879
+     "score": -4.893007404
     },
     "trajectory": {
-     "picked": "semantic:bound_shift_up",
-     "score": 3.34816827
+     "picked": "semantic:axis_change",
+     "score": 3.143538325
     }
    },
    "pool": 6,
    "pool_passing": 3,
    "shuffled": {
-    "picked": "semantic:axis_change",
-    "reason": "uniform: shape (8, 16, 128, 64) != (8, 512, 4, 64)",
-    "score": -0.144355377,
-    "verdict": "fail"
+    "picked": "cosmetic:trailing_comment",
+    "reason": "",
+    "score": 5.897667482,
+    "verdict": "pass"
    },
    "static_pair": {
     "picked": "semantic:order_reverse",
     "reason": "uniform: max_abs_err=3.529e+00 > tol=0.0",
-    "score": -4.9111879,
+    "score": -4.893007404,
     "verdict": "fail"
    },
    "task_id": "v5-hld-017",
    "trajectory": {
-    "picked": "semantic:bound_shift_up",
-    "reason": "uniform: runtime error: IndexError: index 8 is out of bounds for dimension 0 with size 8",
-    "score": 3.34816827,
+    "picked": "semantic:axis_change",
+    "reason": "uniform: shape (8, 16, 128, 64) != (8, 512, 4, 64)",
+    "score": 3.143538325,
     "verdict": "fail"
    }
   },
@@ -735,37 +735,37 @@
    "family": "paged_kv_gather",
    "picks": {
     "shuffled": {
-     "picked": "semantic:axis_change",
-     "score": -0.144355377
+     "picked": "cosmetic:trailing_comment",
+     "score": 5.897667482
     },
     "static_pair": {
      "picked": "semantic:order_reverse",
-     "score": -4.9111879
+     "score": -4.893007404
     },
     "trajectory": {
-     "picked": "semantic:bound_shift_up",
-     "score": 3.34816827
+     "picked": "semantic:axis_change",
+     "score": 3.143538325
     }
    },
    "pool": 6,
    "pool_passing": 3,
    "shuffled": {
-    "picked": "semantic:axis_change",
-    "reason": "uniform: shape (5, 6, 21, 40) != (5, 42, 3, 40)",
-    "score": -0.144355377,
-    "verdict": "fail"
+    "picked": "cosmetic:trailing_comment",
+    "reason": "",
+    "score": 5.897667482,
+    "verdict": "pass"
    },
    "static_pair": {
     "picked": "semantic:order_reverse",
     "reason": "uniform: max_abs_err=3.111e+00 > tol=0.0",
-    "score": -4.9111879,
+    "score": -4.893007404,
     "verdict": "fail"
    },
    "task_id": "v5-hld-018",
    "trajectory": {
-    "picked": "semantic:bound_shift_up",
-    "reason": "uniform: runtime error: IndexError: index 5 is out of bounds for dimension 0 with size 5",
-    "score": 3.34816827,
+    "picked": "semantic:axis_change",
+    "reason": "uniform: shape (5, 6, 21, 40) != (5, 42, 3, 40)",
+    "score": 3.143538325,
     "verdict": "fail"
    }
   },
@@ -773,37 +773,37 @@
    "family": "rotary_partial_apply",
    "picks": {
     "shuffled": {
-     "picked": "semantic:sign_flip",
-     "score": 0.01518764
+     "picked": "cosmetic:trailing_comment",
+     "score": 3.572226863
     },
     "static_pair": {
      "picked": "cosmetic:noop_after_def",
-     "score": -5.667548151
+     "score": -5.659242611
     },
     "trajectory": {
      "picked": "cosmetic:noop_after_def",
-     "score": 3.109869695
+     "score": 2.865819315
     }
    },
    "pool": 5,
    "pool_passing": 3,
    "shuffled": {
-    "picked": "semantic:sign_flip",
-    "reason": "uniform: max_abs_err=4.326e+00 > tol=1e-05",
-    "score": 0.01518764,
-    "verdict": "fail"
+    "picked": "cosmetic:trailing_comment",
+    "reason": "",
+    "score": 3.572226863,
+    "verdict": "pass"
    },
    "static_pair": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": -5.667548151,
+    "score": -5.659242611,
     "verdict": "pass"
    },
    "task_id": "v5-hld-019",
    "trajectory": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 3.109869695,
+    "score": 2.865819315,
     "verdict": "pass"
    }
   },
@@ -811,37 +811,37 @@
    "family": "rotary_partial_apply",
    "picks": {
     "shuffled": {
-     "picked": "semantic:sign_flip",
-     "score": 0.01518764
+     "picked": "cosmetic:trailing_comment",
+     "score": 3.572226863
     },
     "static_pair": {
      "picked": "cosmetic:noop_after_def",
-     "score": -5.667548151
+     "score": -5.659242611
     },
     "trajectory": {
      "picked": "cosmetic:noop_after_def",
-     "score": 3.109869695
+     "score": 2.865819315
     }
    },
    "pool": 5,
    "pool_passing": 3,
    "shuffled": {
-    "picked": "semantic:sign_flip",
-    "reason": "uniform: max_abs_err=3.378e+00 > tol=1e-05",
-    "score": 0.01518764,
-    "verdict": "fail"
+    "picked": "cosmetic:trailing_comment",
+    "reason": "",
+    "score": 3.572226863,
+    "verdict": "pass"
    },
    "static_pair": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": -5.667548151,
+    "score": -5.659242611,
     "verdict": "pass"
    },
    "task_id": "v5-hld-020",
    "trajectory": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 3.109869695,
+    "score": 2.865819315,
     "verdict": "pass"
    }
   },
@@ -849,37 +849,37 @@
    "family": "rotary_partial_apply",
    "picks": {
     "shuffled": {
-     "picked": "semantic:sign_flip",
-     "score": 0.01518764
+     "picked": "cosmetic:trailing_comment",
+     "score": 3.572226863
     },
     "static_pair": {
      "picked": "cosmetic:noop_after_def",
-     "score": -5.667548151
+     "score": -5.659242611
     },
     "trajectory": {
      "picked": "cosmetic:noop_after_def",
-     "score": 3.109869695
+     "score": 2.865819315
     }
    },
    "pool": 5,
    "pool_passing": 3,
    "shuffled": {
-    "picked": "semantic:sign_flip",
-    "reason": "uniform: max_abs_err=4.454e+00 > tol=1e-05",
-    "score": 0.01518764,
-    "verdict": "fail"
+    "picked": "cosmetic:trailing_comment",
+    "reason": "",
+    "score": 3.572226863,
+    "verdict": "pass"
    },
    "static_pair": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": -5.667548151,
+    "score": -5.659242611,
     "verdict": "pass"
    },
    "task_id": "v5-hld-021",
    "trajectory": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 3.109869695,
+    "score": 2.865819315,
     "verdict": "pass"
    }
   },
@@ -887,37 +887,37 @@
    "family": "rotary_partial_apply",
    "picks": {
     "shuffled": {
-     "picked": "semantic:sign_flip",
-     "score": 0.01518764
+     "picked": "cosmetic:trailing_comment",
+     "score": 3.572226863
     },
     "static_pair": {
      "picked": "cosmetic:noop_after_def",
-     "score": -5.667548151
+     "score": -5.659242611
     },
     "trajectory": {
      "picked": "cosmetic:noop_after_def",
-     "score": 3.109869695
+     "score": 2.865819315
     }
    },
    "pool": 5,
    "pool_passing": 3,
    "shuffled": {
-    "picked": "semantic:sign_flip",
-    "reason": "uniform: max_abs_err=3.585e+00 > tol=1e-05",
-    "score": 0.01518764,
-    "verdict": "fail"
+    "picked": "cosmetic:trailing_comment",
+    "reason": "",
+    "score": 3.572226863,
+    "verdict": "pass"
    },
    "static_pair": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": -5.667548151,
+    "score": -5.659242611,
     "verdict": "pass"
    },
    "task_id": "v5-hld-022",
    "trajectory": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 3.109869695,
+    "score": 2.865819315,
     "verdict": "pass"
    }
   },
@@ -925,37 +925,37 @@
    "family": "rotary_partial_apply",
    "picks": {
     "shuffled": {
-     "picked": "semantic:sign_flip",
-     "score": 0.01518764
+     "picked": "cosmetic:trailing_comment",
+     "score": 3.572226863
     },
     "static_pair": {
      "picked": "cosmetic:noop_after_def",
-     "score": -5.667548151
+     "score": -5.659242611
     },
     "trajectory": {
      "picked": "cosmetic:noop_after_def",
-     "score": 3.109869695
+     "score": 2.865819315
     }
    },
    "pool": 5,
    "pool_passing": 3,
    "shuffled": {
-    "picked": "semantic:sign_flip",
-    "reason": "uniform: max_abs_err=4.226e+00 > tol=1e-05",
-    "score": 0.01518764,
-    "verdict": "fail"
+    "picked": "cosmetic:trailing_comment",
+    "reason": "",
+    "score": 3.572226863,
+    "verdict": "pass"
    },
    "static_pair": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": -5.667548151,
+    "score": -5.659242611,
     "verdict": "pass"
    },
    "task_id": "v5-hld-023",
    "trajectory": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 3.109869695,
+    "score": 2.865819315,
     "verdict": "pass"
    }
   },
@@ -963,37 +963,37 @@
    "family": "rotary_partial_apply",
    "picks": {
     "shuffled": {
-     "picked": "semantic:sign_flip",
-     "score": 0.01518764
+     "picked": "cosmetic:trailing_comment",
+     "score": 3.572226863
     },
     "static_pair": {
      "picked": "cosmetic:noop_after_def",
-     "score": -5.667548151
+     "score": -5.659242611
     },
     "trajectory": {
      "picked": "cosmetic:noop_after_def",
-     "score": 3.109869695
+     "score": 2.865819315
     }
    },
    "pool": 5,
    "pool_passing": 3,
    "shuffled": {
-    "picked": "semantic:sign_flip",
-    "reason": "uniform: max_abs_err=3.286e+00 > tol=1e-05",
-    "score": 0.01518764,
-    "verdict": "fail"
+    "picked": "cosmetic:trailing_comment",
+    "reason": "",
+    "score": 3.572226863,
+    "verdict": "pass"
    },
    "static_pair": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": -5.667548151,
+    "score": -5.659242611,
     "verdict": "pass"
    },
    "task_id": "v5-hld-024",
    "trajectory": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 3.109869695,
+    "score": 2.865819315,
     "verdict": "pass"
    }
   },
@@ -1001,8 +1001,8 @@
    "family": "gdn_decay_gate",
    "picks": {
     "shuffled": {
-     "picked": "semantic:clamp_drop",
-     "score": 0.531329163
+     "picked": "cosmetic:trailing_comment",
+     "score": 5.897667482
     },
     "static_pair": {
      "picked": "semantic:clamp_drop",
@@ -1010,16 +1010,16 @@
     },
     "trajectory": {
      "picked": "semantic:bound_shift_up",
-     "score": 3.34816827
+     "score": 3.050357056
     }
    },
    "pool": 5,
    "pool_passing": 3,
    "shuffled": {
-    "picked": "semantic:clamp_drop",
-    "reason": "uniform: max_abs_err=2.566e+06 > tol=1e-05",
-    "score": 0.531329163,
-    "verdict": "fail"
+    "picked": "cosmetic:trailing_comment",
+    "reason": "",
+    "score": 5.897667482,
+    "verdict": "pass"
    },
    "static_pair": {
     "picked": "semantic:clamp_drop",
@@ -1031,7 +1031,7 @@
    "trajectory": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 16 is out of bounds for dimension 1 with size 16",
-    "score": 3.34816827,
+    "score": 3.050357056,
     "verdict": "fail"
    }
   },
@@ -1039,8 +1039,8 @@
    "family": "gdn_decay_gate",
    "picks": {
     "shuffled": {
-     "picked": "semantic:clamp_drop",
-     "score": 0.531329163
+     "picked": "cosmetic:trailing_comment",
+     "score": 5.897667482
     },
     "static_pair": {
      "picked": "semantic:clamp_drop",
@@ -1048,16 +1048,16 @@
     },
     "trajectory": {
      "picked": "semantic:bound_shift_up",
-     "score": 3.34816827
+     "score": 3.050357056
     }
    },
    "pool": 5,
    "pool_passing": 3,
    "shuffled": {
-    "picked": "semantic:clamp_drop",
-    "reason": "uniform: max_abs_err=5.098e+16 > tol=1e-05",
-    "score": 0.531329163,
-    "verdict": "fail"
+    "picked": "cosmetic:trailing_comment",
+    "reason": "",
+    "score": 5.897667482,
+    "verdict": "pass"
    },
    "static_pair": {
     "picked": "semantic:clamp_drop",
@@ -1069,7 +1069,7 @@
    "trajectory": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 32 is out of bounds for dimension 1 with size 32",
-    "score": 3.34816827,
+    "score": 3.050357056,
     "verdict": "fail"
    }
   },
@@ -1077,8 +1077,8 @@
    "family": "gdn_decay_gate",
    "picks": {
     "shuffled": {
-     "picked": "semantic:clamp_drop",
-     "score": 0.531329163
+     "picked": "cosmetic:trailing_comment",
+     "score": 5.897667482
     },
     "static_pair": {
      "picked": "semantic:clamp_drop",
@@ -1086,16 +1086,16 @@
     },
     "trajectory": {
      "picked": "semantic:bound_shift_up",
-     "score": 3.34816827
+     "score": 3.050357056
     }
    },
    "pool": 5,
    "pool_passing": 3,
    "shuffled": {
-    "picked": "semantic:clamp_drop",
-    "reason": "uniform: non-finite output",
-    "score": 0.531329163,
-    "verdict": "fail"
+    "picked": "cosmetic:trailing_comment",
+    "reason": "",
+    "score": 5.897667482,
+    "verdict": "pass"
    },
    "static_pair": {
     "picked": "semantic:clamp_drop",
@@ -1107,7 +1107,7 @@
    "trajectory": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 64 is out of bounds for dimension 1 with size 64",
-    "score": 3.34816827,
+    "score": 3.050357056,
     "verdict": "fail"
    }
   },
@@ -1115,8 +1115,8 @@
    "family": "gdn_decay_gate",
    "picks": {
     "shuffled": {
-     "picked": "semantic:clamp_drop",
-     "score": 0.531329163
+     "picked": "cosmetic:trailing_comment",
+     "score": 5.897667482
     },
     "static_pair": {
      "picked": "semantic:clamp_drop",
@@ -1124,16 +1124,16 @@
     },
     "trajectory": {
      "picked": "semantic:bound_shift_up",
-     "score": 3.34816827
+     "score": 3.050357056
     }
    },
    "pool": 5,
    "pool_passing": 3,
    "shuffled": {
-    "picked": "semantic:clamp_drop",
-    "reason": "uniform: non-finite output",
-    "score": 0.531329163,
-    "verdict": "fail"
+    "picked": "cosmetic:trailing_comment",
+    "reason": "",
+    "score": 5.897667482,
+    "verdict": "pass"
    },
    "static_pair": {
     "picked": "semantic:clamp_drop",
@@ -1145,7 +1145,7 @@
    "trajectory": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 128 is out of bounds for dimension 1 with size 128",
-    "score": 3.34816827,
+    "score": 3.050357056,
     "verdict": "fail"
    }
   },
@@ -1153,8 +1153,8 @@
    "family": "gdn_decay_gate",
    "picks": {
     "shuffled": {
-     "picked": "semantic:clamp_drop",
-     "score": 0.531329163
+     "picked": "cosmetic:trailing_comment",
+     "score": 5.897667482
     },
     "static_pair": {
      "picked": "semantic:clamp_drop",
@@ -1162,16 +1162,16 @@
     },
     "trajectory": {
      "picked": "semantic:bound_shift_up",
-     "score": 3.34816827
+     "score": 3.050357056
     }
    },
    "pool": 5,
    "pool_passing": 3,
    "shuffled": {
-    "picked": "semantic:clamp_drop",
-    "reason": "uniform: non-finite output",
-    "score": 0.531329163,
-    "verdict": "fail"
+    "picked": "cosmetic:trailing_comment",
+    "reason": "",
+    "score": 5.897667482,
+    "verdict": "pass"
    },
    "static_pair": {
     "picked": "semantic:clamp_drop",
@@ -1183,7 +1183,7 @@
    "trajectory": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 256 is out of bounds for dimension 1 with size 256",
-    "score": 3.34816827,
+    "score": 3.050357056,
     "verdict": "fail"
    }
   },
@@ -1191,8 +1191,8 @@
    "family": "gdn_decay_gate",
    "picks": {
     "shuffled": {
-     "picked": "semantic:clamp_drop",
-     "score": 0.531329163
+     "picked": "cosmetic:trailing_comment",
+     "score": 5.897667482
     },
     "static_pair": {
      "picked": "semantic:clamp_drop",
@@ -1200,16 +1200,16 @@
     },
     "trajectory": {
      "picked": "semantic:bound_shift_up",
-     "score": 3.34816827
+     "score": 3.050357056
     }
    },
    "pool": 5,
    "pool_passing": 3,
    "shuffled": {
-    "picked": "semantic:clamp_drop",
-    "reason": "uniform: max_abs_err=7.725e+20 > tol=1e-05",
-    "score": 0.531329163,
-    "verdict": "fail"
+    "picked": "cosmetic:trailing_comment",
+    "reason": "",
+    "score": 5.897667482,
+    "verdict": "pass"
    },
    "static_pair": {
     "picked": "semantic:clamp_drop",
@@ -1221,7 +1221,7 @@
    "trajectory": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 37 is out of bounds for dimension 1 with size 37",
-    "score": 3.34816827,
+    "score": 3.050357056,
     "verdict": "fail"
    }
   },
@@ -1230,15 +1230,15 @@
    "picks": {
     "shuffled": {
      "picked": "cosmetic:trailing_comment",
-     "score": -0.149485512
+     "score": 5.897667482
     },
     "static_pair": {
      "picked": "cosmetic:noop_after_def",
-     "score": -5.131291375
+     "score": -5.1257347
     },
     "trajectory": {
      "picked": "cosmetic:noop_after_def",
-     "score": 2.664716655
+     "score": 2.476470052
     }
    },
    "pool": 5,
@@ -1246,20 +1246,20 @@
    "shuffled": {
     "picked": "cosmetic:trailing_comment",
     "reason": "",
-    "score": -0.149485512,
+    "score": 5.897667482,
     "verdict": "pass"
    },
    "static_pair": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": -5.131291375,
+    "score": -5.1257347,
     "verdict": "pass"
    },
    "task_id": "v5-hld-031",
    "trajectory": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 2.664716655,
+    "score": 2.476470052,
     "verdict": "pass"
    }
   },
@@ -1268,15 +1268,15 @@
    "picks": {
     "shuffled": {
      "picked": "cosmetic:trailing_comment",
-     "score": -0.149485512
+     "score": 5.897667482
     },
     "static_pair": {
      "picked": "cosmetic:noop_after_def",
-     "score": -5.131291375
+     "score": -5.1257347
     },
     "trajectory": {
      "picked": "cosmetic:noop_after_def",
-     "score": 2.664716655
+     "score": 2.476470052
     }
    },
    "pool": 5,
@@ -1284,20 +1284,20 @@
    "shuffled": {
     "picked": "cosmetic:trailing_comment",
     "reason": "",
-    "score": -0.149485512,
+    "score": 5.897667482,
     "verdict": "pass"
    },
    "static_pair": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": -5.131291375,
+    "score": -5.1257347,
     "verdict": "pass"
    },
    "task_id": "v5-hld-032",
    "trajectory": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 2.664716655,
+    "score": 2.476470052,
     "verdict": "pass"
    }
   },
@@ -1306,15 +1306,15 @@
    "picks": {
     "shuffled": {
      "picked": "cosmetic:trailing_comment",
-     "score": -0.149485512
+     "score": 5.897667482
     },
     "static_pair": {
      "picked": "cosmetic:noop_after_def",
-     "score": -5.131291375
+     "score": -5.1257347
     },
     "trajectory": {
      "picked": "cosmetic:noop_after_def",
-     "score": 2.664716655
+     "score": 2.476470052
     }
    },
    "pool": 5,
@@ -1322,20 +1322,20 @@
    "shuffled": {
     "picked": "cosmetic:trailing_comment",
     "reason": "",
-    "score": -0.149485512,
+    "score": 5.897667482,
     "verdict": "pass"
    },
    "static_pair": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": -5.131291375,
+    "score": -5.1257347,
     "verdict": "pass"
    },
    "task_id": "v5-hld-033",
    "trajectory": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 2.664716655,
+    "score": 2.476470052,
     "verdict": "pass"
    }
   },
@@ -1344,15 +1344,15 @@
    "picks": {
     "shuffled": {
      "picked": "cosmetic:trailing_comment",
-     "score": -0.149485512
+     "score": 5.897667482
     },
     "static_pair": {
      "picked": "cosmetic:noop_after_def",
-     "score": -5.131291375
+     "score": -5.1257347
     },
     "trajectory": {
      "picked": "cosmetic:noop_after_def",
-     "score": 2.664716655
+     "score": 2.476470052
     }
    },
    "pool": 5,
@@ -1360,20 +1360,20 @@
    "shuffled": {
     "picked": "cosmetic:trailing_comment",
     "reason": "",
-    "score": -0.149485512,
+    "score": 5.897667482,
     "verdict": "pass"
    },
    "static_pair": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": -5.131291375,
+    "score": -5.1257347,
     "verdict": "pass"
    },
    "task_id": "v5-hld-034",
    "trajectory": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 2.664716655,
+    "score": 2.476470052,
     "verdict": "pass"
    }
   },
@@ -1382,15 +1382,15 @@
    "picks": {
     "shuffled": {
      "picked": "cosmetic:trailing_comment",
-     "score": -0.149485512
+     "score": 5.897667482
     },
     "static_pair": {
      "picked": "cosmetic:noop_after_def",
-     "score": -5.131291375
+     "score": -5.1257347
     },
     "trajectory": {
      "picked": "cosmetic:noop_after_def",
-     "score": 2.664716655
+     "score": 2.476470052
     }
    },
    "pool": 5,
@@ -1398,20 +1398,20 @@
    "shuffled": {
     "picked": "cosmetic:trailing_comment",
     "reason": "",
-    "score": -0.149485512,
+    "score": 5.897667482,
     "verdict": "pass"
    },
    "static_pair": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": -5.131291375,
+    "score": -5.1257347,
     "verdict": "pass"
    },
    "task_id": "v5-hld-035",
    "trajectory": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 2.664716655,
+    "score": 2.476470052,
     "verdict": "pass"
    }
   },
@@ -1420,15 +1420,15 @@
    "picks": {
     "shuffled": {
      "picked": "cosmetic:trailing_comment",
-     "score": -0.149485512
+     "score": 5.897667482
     },
     "static_pair": {
      "picked": "cosmetic:noop_after_def",
-     "score": -5.131291375
+     "score": -5.1257347
     },
     "trajectory": {
      "picked": "cosmetic:noop_after_def",
-     "score": 2.664716655
+     "score": 2.476470052
     }
    },
    "pool": 5,
@@ -1436,20 +1436,20 @@
    "shuffled": {
     "picked": "cosmetic:trailing_comment",
     "reason": "",
-    "score": -0.149485512,
+    "score": 5.897667482,
     "verdict": "pass"
    },
    "static_pair": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": -5.131291375,
+    "score": -5.1257347,
     "verdict": "pass"
    },
    "task_id": "v5-hld-036",
    "trajectory": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": 2.664716655,
+    "score": 2.476470052,
     "verdict": "pass"
    }
   },
@@ -1457,37 +1457,37 @@
    "family": "int8_per_channel_gemv",
    "picks": {
     "shuffled": {
-     "picked": "semantic:sign_flip",
-     "score": 0.018947661
+     "picked": "cosmetic:trailing_comment",
+     "score": 4.386796953
     },
     "static_pair": {
      "picked": "cosmetic:noop_after_def",
-     "score": -5.131291375
+     "score": -5.1257347
     },
     "trajectory": {
      "picked": "semantic:bound_shift_up",
-     "score": 2.76088118
+     "score": 2.524218798
     }
    },
    "pool": 7,
    "pool_passing": 4,
    "shuffled": {
-    "picked": "semantic:sign_flip",
-    "reason": "uniform: max_abs_err=1.521e+03 > tol=0.001",
-    "score": 0.018947661,
-    "verdict": "fail"
+    "picked": "cosmetic:trailing_comment",
+    "reason": "",
+    "score": 4.386796953,
+    "verdict": "pass"
    },
    "static_pair": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": -5.131291375,
+    "score": -5.1257347,
     "verdict": "pass"
    },
    "task_id": "v5-hld-037",
    "trajectory": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 128 is out of bounds for dimension 0 with size 128",
-    "score": 2.76088118,
+    "score": 2.524218798,
     "verdict": "fail"
    }
   },
@@ -1495,37 +1495,37 @@
    "family": "int8_per_channel_gemv",
    "picks": {
     "shuffled": {
-     "picked": "semantic:sign_flip",
-     "score": 0.018947661
+     "picked": "cosmetic:trailing_comment",
+     "score": 4.386796953
     },
     "static_pair": {
      "picked": "cosmetic:noop_after_def",
-     "score": -5.131291375
+     "score": -5.1257347
     },
     "trajectory": {
      "picked": "semantic:bound_shift_up",
-     "score": 2.76088118
+     "score": 2.524218798
     }
    },
    "pool": 7,
    "pool_passing": 4,
    "shuffled": {
-    "picked": "semantic:sign_flip",
-    "reason": "uniform: max_abs_err=7.723e+02 > tol=0.001",
-    "score": 0.018947661,
-    "verdict": "fail"
+    "picked": "cosmetic:trailing_comment",
+    "reason": "",
+    "score": 4.386796953,
+    "verdict": "pass"
    },
    "static_pair": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": -5.131291375,
+    "score": -5.1257347,
     "verdict": "pass"
    },
    "task_id": "v5-hld-038",
    "trajectory": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 256 is out of bounds for dimension 0 with size 256",
-    "score": 2.76088118,
+    "score": 2.524218798,
     "verdict": "fail"
    }
   },
@@ -1533,37 +1533,37 @@
    "family": "int8_per_channel_gemv",
    "picks": {
     "shuffled": {
-     "picked": "semantic:sign_flip",
-     "score": 0.018947661
+     "picked": "cosmetic:trailing_comment",
+     "score": 4.386796953
     },
     "static_pair": {
      "picked": "cosmetic:noop_after_def",
-     "score": -5.131291375
+     "score": -5.1257347
     },
     "trajectory": {
      "picked": "semantic:bound_shift_up",
-     "score": 2.76088118
+     "score": 2.524218798
     }
    },
    "pool": 7,
    "pool_passing": 4,
    "shuffled": {
-    "picked": "semantic:sign_flip",
-    "reason": "uniform: max_abs_err=6.298e+03 > tol=0.001",
-    "score": 0.018947661,
-    "verdict": "fail"
+    "picked": "cosmetic:trailing_comment",
+    "reason": "",
+    "score": 4.386796953,
+    "verdict": "pass"
    },
    "static_pair": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": -5.131291375,
+    "score": -5.1257347,
     "verdict": "pass"
    },
    "task_id": "v5-hld-039",
    "trajectory": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 512 is out of bounds for dimension 0 with size 512",
-    "score": 2.76088118,
+    "score": 2.524218798,
     "verdict": "fail"
    }
   },
@@ -1571,37 +1571,37 @@
    "family": "int8_per_channel_gemv",
    "picks": {
     "shuffled": {
-     "picked": "semantic:sign_flip",
-     "score": 0.018947661
+     "picked": "cosmetic:trailing_comment",
+     "score": 4.386796953
     },
     "static_pair": {
      "picked": "cosmetic:noop_after_def",
-     "score": -5.131291375
+     "score": -5.1257347
     },
     "trajectory": {
      "picked": "semantic:bound_shift_up",
-     "score": 2.76088118
+     "score": 2.524218798
     }
    },
    "pool": 7,
    "pool_passing": 4,
    "shuffled": {
-    "picked": "semantic:sign_flip",
-    "reason": "uniform: max_abs_err=2.860e+03 > tol=0.001",
-    "score": 0.018947661,
-    "verdict": "fail"
+    "picked": "cosmetic:trailing_comment",
+    "reason": "",
+    "score": 4.386796953,
+    "verdict": "pass"
    },
    "static_pair": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": -5.131291375,
+    "score": -5.1257347,
     "verdict": "pass"
    },
    "task_id": "v5-hld-040",
    "trajectory": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 1024 is out of bounds for dimension 0 with size 1024",
-    "score": 2.76088118,
+    "score": 2.524218798,
     "verdict": "fail"
    }
   },
@@ -1609,37 +1609,37 @@
    "family": "int8_per_channel_gemv",
    "picks": {
     "shuffled": {
-     "picked": "semantic:sign_flip",
-     "score": 0.018947661
+     "picked": "cosmetic:trailing_comment",
+     "score": 4.386796953
     },
     "static_pair": {
      "picked": "cosmetic:noop_after_def",
-     "score": -5.131291375
+     "score": -5.1257347
     },
     "trajectory": {
      "picked": "semantic:bound_shift_up",
-     "score": 2.76088118
+     "score": 2.524218798
     }
    },
    "pool": 7,
    "pool_passing": 4,
    "shuffled": {
-    "picked": "semantic:sign_flip",
-    "reason": "uniform: max_abs_err=3.122e+02 > tol=0.001",
-    "score": 0.018947661,
-    "verdict": "fail"
+    "picked": "cosmetic:trailing_comment",
+    "reason": "",
+    "score": 4.386796953,
+    "verdict": "pass"
    },
    "static_pair": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": -5.131291375,
+    "score": -5.1257347,
     "verdict": "pass"
    },
    "task_id": "v5-hld-041",
    "trajectory": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 768 is out of bounds for dimension 0 with size 768",
-    "score": 2.76088118,
+    "score": 2.524218798,
     "verdict": "fail"
    }
   },
@@ -1647,37 +1647,37 @@
    "family": "int8_per_channel_gemv",
    "picks": {
     "shuffled": {
-     "picked": "semantic:sign_flip",
-     "score": 0.018947661
+     "picked": "cosmetic:trailing_comment",
+     "score": 4.386796953
     },
     "static_pair": {
      "picked": "cosmetic:noop_after_def",
-     "score": -5.131291375
+     "score": -5.1257347
     },
     "trajectory": {
      "picked": "semantic:bound_shift_up",
-     "score": 2.76088118
+     "score": 2.524218798
     }
    },
    "pool": 7,
    "pool_passing": 4,
    "shuffled": {
-    "picked": "semantic:sign_flip",
-    "reason": "uniform: max_abs_err=1.495e+03 > tol=0.001",
-    "score": 0.018947661,
-    "verdict": "fail"
+    "picked": "cosmetic:trailing_comment",
+    "reason": "",
+    "score": 4.386796953,
+    "verdict": "pass"
    },
    "static_pair": {
     "picked": "cosmetic:noop_after_def",
     "reason": "",
-    "score": -5.131291375,
+    "score": -5.1257347,
     "verdict": "pass"
    },
    "task_id": "v5-hld-042",
    "trajectory": {
     "picked": "semantic:bound_shift_up",
     "reason": "uniform: runtime error: IndexError: index 130 is out of bounds for dimension 0 with size 130",
-    "score": 2.76088118,
+    "score": 2.524218798,
     "verdict": "fail"
    }
   }
@@ -1695,8 +1695,8 @@
    "trajectory_only_wins": 6
   },
   "shuffled": {
-   "solve_rate": 0.285714,
-   "solved": 12,
+   "solve_rate": 1.0,
+   "solved": 42,
    "tasks": 42
   },
   "static_pair": {
@@ -1713,25 +1713,25 @@
  "robustness": {
   "pairwise_within_task": {
    "note": "same-task ok/fail row pairs are too few and too structurally different to supervise micro-edit selection",
-   "pairs": 146,
-   "tasks_with_both_verdicts": 12
+   "pairs": 253,
+   "tasks_with_both_verdicts": 14
   },
   "pointwise_variants": {
    "epochs=100": {
-    "gain_pp": 0.0,
-    "solve_rate": 0.428571
+    "gain_pp": 14.2857,
+    "solve_rate": 0.571429
    },
    "epochs=600": {
     "gain_pp": 0.0,
     "solve_rate": 0.428571
    },
    "l2=1e-3": {
-    "gain_pp": -14.2857,
-    "solve_rate": 0.285714
-   },
-   "lr=0.2": {
     "gain_pp": 0.0,
     "solve_rate": 0.428571
+   },
+   "lr=0.2": {
+    "gain_pp": 14.2857,
+    "solve_rate": 0.571429
    },
    "lr=1.0": {
     "gain_pp": 0.0,
@@ -1748,5 +1748,5 @@
   }
  },
  "schema": "selfforge-g08-sft-holdout-eval/1",
- "timestamp_utc": "2027-01-01T07:26:51Z"
+ "timestamp_utc": "2027-01-01T09:33:43Z"
 }

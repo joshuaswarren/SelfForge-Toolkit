@@ -31,6 +31,10 @@ the receipt's `gate.baseline_deviations`, and in the job summary. To change a su
 digest and counts the failure prints into the baseline in the same PR. A baseline without a workflow
 eval, a failure dataset and a memory recall suite is refused, so a suite cannot be dropped from both sides.
 
+The baseline also freezes the list of `swaps`. An entry that is removed or replaced in the manifest fails
+the check, because none of its suites ran. A new entry passes without being listed; add it to `swaps` in the
+same PR so that a later removal fails too.
+
 `data/upgrade-pack-manifest.json` is a different file: the log of past base-model tag runs.
 
 [`data/receipts/swap_replay_four_model_2027-01-01.json`](../data/receipts/swap_replay_four_model_2027-01-01.json)

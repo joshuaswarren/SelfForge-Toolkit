@@ -37,12 +37,19 @@ def built(path: Path) -> dict[str, Path]:
             QWEN4: qwen4_file(path / "qwen4.json"), GEMMA4: gemma4_file(path / "gemma4.json")}
 
 
+def four_swap_baseline() -> dict:
+    """The committed baseline, asking for the four swaps these tests build and not for a later drop."""
+    return {**json.loads((ROOT / "data/swap-replay-gate/baseline.json").read_text()), "swaps": FOUR}
+
+
 @pytest.fixture
 def folder(tmp_path, monkeypatch):
     """A --tokenizer-dir holding all four files, pinned to what they are. A download is an error."""
     path = tmp_path / "tokenizers"
     path.mkdir()
     pin(tmp_path, monkeypatch, built(path))
+    (tmp_path / "baseline.json").write_text(json.dumps(four_swap_baseline()))
+    monkeypatch.setattr(gate, "BASELINE", tmp_path / "baseline.json")
 
     def no_network(*args, **kwargs):
         raise AssertionError("the network was used")
@@ -237,7 +244,7 @@ def test_a_suite_that_still_passes_100_percent_but_is_not_the_frozen_one_fails(f
 @pytest.mark.parametrize("kind", ["workflow_eval", "failure_dataset", "memory_recall"])
 def test_a_suite_missing_from_either_side_is_a_deviation(kind):
     receipt = json.loads(RUN.read_text())["receipt"]
-    baseline = json.loads(gate.BASELINE.read_text())
+    baseline = four_swap_baseline()
     inputs = {(suite["kind"], suite["suite"]): suite["inputs"] for suite in baseline["suites"]}
     assert gate.deviations(receipt, inputs, baseline) == []
 
@@ -255,6 +262,34 @@ def test_a_suite_missing_from_either_side_is_a_deviation(kind):
     assert len(found) == 1 and found[0].startswith(f"{LLAMA} {kind} suite ")
     with pytest.raises(gate.up.PackError, match="with suites"):
         gate.deviations(receipt, inputs, {**baseline, "suites": []})
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+def test_a_drop_that_loses_a_frozen_swap_fails(folder, tmp_path, monkeypatch, capsys, replaced):
+    """The swaps that are left pass every suite, so only the frozen list shows that one is gone."""
+    files = {model: folder / name for model, (name, _, _) in gate.load_models(gate.MANIFEST).items()}
+    del files[GEMMA4]
+    if replaced:
+        fifth = "example/Fifth-9B"
+        monkeypatch.setitem(gate.swap_tokens.MODELS, fifth,
+                            gate.swap_tokens.MODELS[QWEN]._replace(names={"fifth-9b"}))
+        files[fifth] = qwen2_file(folder / "fifth.json")
+    pin(tmp_path, monkeypatch, files)
+    assert gate.main(["--tokenizer-dir", str(folder)]) == 4
+    captured = capsys.readouterr()
+    receipt = json.loads(captured.out)
+    assert receipt["gate"]["verified_swaps"] == receipt["gate"]["required_swaps"] == len(files)
+    assert receipt["gate"]["pass"] is False
+    assert receipt["gate"]["baseline_deviations"] == [
+        f"{GEMMA4}: no suite was replayed, the frozen baseline has this swap"]
+    assert f"DEVIATION: {GEMMA4}: " in captured.err
+
+
+def test_the_committed_baseline_freezes_the_four_swaps_and_cannot_be_without_a_list():
+    baseline = json.loads(gate.BASELINE.read_text())
+    assert set(FOUR) <= set(baseline["swaps"]) <= set(PINNED)
+    with pytest.raises(gate.up.PackError, match="and swaps"):
+        gate.deviations(json.loads(RUN.read_text())["receipt"], {}, {**baseline, "swaps": []})
 
 
 def test_ci_runs_on_a_manifest_change_and_reads_its_models_from_it():

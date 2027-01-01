@@ -1,5 +1,11 @@
 {
   "schema": "selfforge/swap-replay-baseline/v1",
+  "swaps": [
+    "meta-llama/Meta-Llama-3-8B",
+    "Qwen/Qwen2-7B",
+    "Qwen/Qwen4-35B-A3B",
+    "google/gemma-4-12B-it"
+  ],
   "suites": [
     {
       "failed": 0,

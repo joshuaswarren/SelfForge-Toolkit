@@ -12,8 +12,8 @@ Exports the frozen reference to a pack, fetches each manifest model's pinned tok
 selfforge/swap_replay.py and writes that receipt with a `gate` block added.
 
 `python3 -m selfforge.swap_replay` exits 0 on parity, which a reproduced frozen failure satisfies. This
-command also needs every eval, failure record and recall probe to pass on every swap, and every suite to
-have the inputs and counts frozen in data/swap-replay-gate/baseline.json.
+command also needs every eval, failure record and recall probe to pass on every swap, every suite to
+have the inputs and counts frozen in data/swap-replay-gate/baseline.json, and every swap frozen there to run.
 
 No model is run. The `gate` reference is curated, with three verdicts corrected; `original` is the
 same suite before that correction and must fail at 155/158. The models' own answers are measured by
@@ -52,7 +52,7 @@ REFERENCES = {
 # The swaps, in order: a base-model drop is a new entry in the manifest.
 MANIFEST = DATA / "base-model-manifest.json"
 MANIFEST_SCHEMA = "selfforge/base-model-manifest/v1"
-# What every suite of the gate reference gave, and the digests of what it was given, when it was frozen.
+# The swaps that ran, what every suite of the gate reference gave, and the digests of what it was given, when frozen.
 BASELINE = DATA / "swap-replay-gate" / "baseline.json"
 BASELINE_SCHEMA = "selfforge/swap-replay-baseline/v1"
 COUNTS = ("passed", "failed", "total")
@@ -100,14 +100,17 @@ def suite_inputs(manifest: dict[str, Any], probes: bytes) -> dict[tuple[str, str
 
 def deviations(receipt: dict[str, Any], inputs: dict[tuple[str, str], dict[str, str]],
                baseline: dict[str, Any]) -> list[str]:
-    """One line per suite and cause that is not what the baseline froze. More passes is a deviation too."""
-    if baseline.get("schema") != BASELINE_SCHEMA or not baseline["suites"]:
-        raise up.PackError(f"{BASELINE}: not a {BASELINE_SCHEMA} baseline with suites")
+    """One line per swap or suite and cause that is not what the baseline froze. More passes is a deviation too."""
+    if baseline.get("schema") != BASELINE_SCHEMA or not baseline["suites"] or not baseline["swaps"]:
+        raise up.PackError(f"{BASELINE}: not a {BASELINE_SCHEMA} baseline with suites and swaps")
     # A suite taken out of both the request and the baseline would leave nothing to compare.
     if missing := KINDS - {suite["kind"] for suite in baseline["suites"]}:
         raise up.PackError(f"{BASELINE}: freezes no {' or '.join(sorted(missing))} suite; every kind is required")
     frozen = {(suite["kind"], suite["suite"]): suite for suite in baseline["suites"]}
-    found = []
+    # A new swap is welcome; one that is gone took all its suites with it.
+    replayed = {entry["model"] for entry in receipt["swaps"]}
+    found = [f"{model}: no suite was replayed, the frozen baseline has this swap"
+             for model in baseline["swaps"] if model not in replayed]
     for kind, suite in sorted(frozen.keys() | inputs.keys()):
         now = inputs.get((kind, suite), {})
         then = frozen.get((kind, suite), {}).get("inputs", {})

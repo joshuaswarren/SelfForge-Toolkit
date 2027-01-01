@@ -70,11 +70,13 @@ def test_add_never_reaches_the_queue_when_the_config_is_not_free(monkeypatch, tm
 def test_zero_spend_verdict_reads_the_queue_row():
     ok, coverage = merge.zero_spend_verdict(FREE_ROW)
     assert ok and coverage == merge.INCLUDED_TIERS["subscription_included"]
-    # Own hardware and reserved promotional quota are included coverage too.
+    # Own hardware is included coverage too.
     assert merge.zero_spend_verdict({**FREE_ROW, "tier": "local_ssh"})[0]
-    assert merge.zero_spend_verdict({**FREE_ROW, "tier": "expiring_promo_credit", "promo_usd": "12"})[0]
-    # Unset cost fields read as zero (the queue omits them for SSH).
-    assert merge.zero_spend_verdict({"tier": "local_ssh"})[0]
+    # Unset cost fields read as zero: the queue omits them for SSH jobs.
+    assert merge.zero_spend_verdict({"tier": "local_ssh"}) == (True, merge.INCLUDED_TIERS["local_ssh"])
+    # Reserved promotional quota is refused outright: nothing here bounds its size.
+    assert merge.zero_spend_verdict({**FREE_ROW, "tier": "expiring_promo_credit", "promo_usd": "12"})[0] is False
+    assert merge.zero_spend_verdict({**FREE_ROW, "tier": "expiring_promo_credit", "promo_usd": "0"})[0] is False
 
 
 @pytest.mark.parametrize("mutation", [

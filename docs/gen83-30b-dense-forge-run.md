@@ -91,7 +91,7 @@ earlier attempts are listed below): full receipt in
 
 | acceptance field | value |
 | --- | --- |
-| Forge job | `dh-7e03c742efd047a282fc0b1130a1331c`, state `succeeded`, tier `subscription_included`, GPU `NVIDIA L4`, queued 2027-01-01T04:29:16Z, last heartbeat 05:35:45Z (3,828 s) |
+| Forge job | `dh-7e03c742efd047a282fc0b1130a1331c`, state `succeeded`, tier `subscription_included`, GPU `NVIDIA L4`, queued 2027-01-01T04:29:16Z, last heartbeat 05:35:45Z; the trainer's own `elapsed_seconds` 3,828 s runs from its first log line, after the L4 allocation |
 | dataset hash | `b54b32c168a24e7c1eda990bdab7de6bd456995ff10a649902d0146aebc34163` (re-verified by the job from the committed corpus bytes; 689 train / 80 val, `assistant_tail` masking on every row, 0 rows dropped, 769/769 prompt-prefix matches, 290,439 target tokens) |
 | base-model revision | `meta-models/Muse-Glimmer-1.5-30B` @ `4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa` (`muse_glimmer`; snapshot `config.json` sha256 `31b40c16…`) |
 | CE parity gate | target-only 2.225494 vs stock HF 2.224412; worst probe row 0.002439 against the 1e-2 gate (`output_multiplier` then softcap 20.0; per-row probes in the receipt's `training.ce.probe_detail`) |

@@ -50,10 +50,13 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+# Only the two tiers whose coverage this run is allowed to rest on: the Colab
+# subscription's included compute units, or a machine we own over SSH. Reserved
+# promotional quota is deliberately absent: its size is not bounded by anything
+# this tool can check, so a row that used it is refused rather than vouched for.
 INCLUDED_TIERS = {
     "subscription_included": "included Colab compute units (subscription)",
     "local_ssh": "own hardware over SSH",
-    "expiring_promo_credit": "reserved promotional quota, never on-demand billing",
 }
 
 
@@ -61,23 +64,19 @@ def zero_spend_verdict(row: dict) -> tuple[bool, str]:
     """(ok, coverage): the job never authorized paid quota and ran on an included tier.
 
     The receipt's zero-metered-spend statement rests on the queue row, not on the
-    job's own claims: ``allow_paid`` must be falsy, the USD budget must be zero, and
-    the dispatch tier must be one of the included-credit tiers. A promotional credit
-    is the one case where ``promo_usd`` may be non-zero, because it is reserved
-    quota rather than a payment.
+    job's own claims: ``allow_paid`` must be falsy, the USD budget and any promo
+    allocation must be zero, and the dispatch tier must be one of the two
+    included-credit tiers above. Fields the queue omits read as zero.
     """
     if row.get("allow_paid"):
         return False, "allow_paid was true for this job"
-    budget = _decimal(row.get("budget_usd"))
-    if budget is None or budget != 0:
-        return False, f"budget_usd={row.get('budget_usd')!r} is not a zero budget"
+    for key in ("budget_usd", "promo_usd"):
+        value = _decimal(row.get(key))
+        if value is None or value != 0:
+            return False, f"{key}={row.get(key)!r} is not zero"
     tier = row.get("tier")
     if tier not in INCLUDED_TIERS:
         return False, f"tier {tier!r} is not an included-credit tier"
-    if tier != "expiring_promo_credit":
-        promo = _decimal(row.get("promo_usd"))
-        if promo is None or promo != 0:
-            return False, f"promo_usd={row.get('promo_usd')!r} outside the promotional-credit tier"
     return True, INCLUDED_TIERS[tier]
 
 

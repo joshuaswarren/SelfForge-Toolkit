@@ -748,8 +748,9 @@ licenses + provenance beside each tree):
   byte-recomputes the committed artifact and audits every row back to its
   harvested evidence (`scripts/g08_final_evidence_audit.py`); see
   `docs/rd-trajectory.md`
-- `scripts/g08_sft_holdout_eval.py`: what did the 500-trajectory SFT artifact
-  buy over mining the same turns as static code pairs? Both corpora render
+- `scripts/g08_sft_holdout_eval.py`: what did the trajectory SFT artifact
+  (525 rows at this harvest) buy over mining the same turns as static code
+  pairs? Both corpora render
   from the same rows (the trajectory arm carries the measured verdicts, the
   static-pair arm carries nothing verdict-shaped); each trains a checksummed
   student and both are scored on the frozen OptBench-v5h holdout by selecting

@@ -194,17 +194,66 @@ def test_the_committed_receipt_reproduces_and_records_the_shortfall():
     The verified count moves as the live loop records in-band turns (0 before the
     stamper shipped, then the first closed turns); what must not move is the
     honesty invariant: the receipt matches the recomputation, and the shortfall
-    is exactly what the recomputed count leaves to 500."""
+    is exactly what the recomputed count leaves to the receipt's own target."""
     receipt_path = ROOT / "data" / "receipts" / "g08_rsi3_harvest_receipt.json"
     report = gate.check(receipt_path, repo_root=ROOT)
     assert report["problems"] == []
     verified, target = report["verified"], report["target"]
     assert isinstance(verified, int) and verified >= 0
-    assert target == 500
+    assert target == json.loads(receipt_path.read_text(encoding="utf-8"))["trajectories"]["target"]
+    assert target >= 500  # the G08 goal's target only ever moves up
     assert report["target_met"] == (verified >= target)
     assert report["shortfall"] == max(0, target - verified)
     assert gate.main([]) == 0  # the CI honesty gate passes on the committed receipt
     assert gate.main(["--require-target"]) == (0 if report["target_met"] else 1)
+
+
+def test_a_matched_abba_only_reproduce_recomputes_and_binds_the_filter(repo):
+    """The boolean extension flag is a reproduce flag, and its state is receipt-bound."""
+    (repo / "data" / "traces.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in (
+            trace_row(trace_id="par-1", parity_pass=False, max_abs_err=0.5),
+            trace_row(trace_id="win-1"),
+            trace_row(trace_id="win-2"),
+        )), encoding="utf-8")
+    command = ("python3 scripts/rsi3_stage_verified_wins.py --traces data/traces.jsonl "
+               "--out staged --trajectory-out staged/trajectories.jsonl "
+               "--trajectory-target 2 --trajectory-require-matched-abba")
+    subprocess.run(
+        [sys.executable, "scripts/rsi3_stage_verified_wins.py", "--traces", "data/traces.jsonl",
+         "--out", "staged", "--trajectory-out", "staged/trajectories.jsonl",
+         "--trajectory-target", "2", "--trajectory-require-matched-abba"],
+        cwd=repo, check=False, capture_output=True, text=True)
+    artifact = repo / gate.TRAJECTORY_ARTIFACT
+    artifact.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(repo / "staged" / "trajectories.jsonl", artifact)
+    receipt = {"schema": "selfforge-g08-harvest-receipt/1", "goal": "G08",
+               "reproduce": command}
+    measured = gate.measure(receipt, repo)
+    assert measured["trajectories"]["require_matched_abba"] is True
+    assert measured["trajectories"]["deferred_no_matched_abba"] == 1
+    receipt.update({
+        "input_traces": {"path": "data/traces.jsonl", "sha256": measured["input_sha256"],
+                         "rows": measured["input_rows"],
+                         **{f"rows_carrying_{k}": v for k, v in measured["rows_carrying"].items()}},
+        "wins": {"staged": measured["staged"], "skipped_ties": measured["skipped_ties"],
+                 "runs_executed": measured["runs_executed"],
+                 "patches_written": measured["files"]},
+        "matched_abba": measured["matched_abba"],
+        "bit_parity": measured["bit_parity"],
+        "trajectories": measured["trajectories"],
+        "manifest_sha256": measured["manifest_sha256"],
+    })
+    path = repo / "receipt.json"
+    path.write_text(json.dumps(receipt), encoding="utf-8")
+    report = gate.check(path, repo_root=repo)
+    assert report["problems"] == []
+    assert (report["verified"], report["target"]) == (2, 2)
+
+    receipt["trajectories"]["require_matched_abba"] = False
+    path.write_text(json.dumps(receipt), encoding="utf-8")
+    problems = gate.check(path, repo_root=repo)["problems"]
+    assert any(p.startswith("trajectories.require_matched_abba") for p in problems)
 
 
 def test_ci_runs_the_count_gate():

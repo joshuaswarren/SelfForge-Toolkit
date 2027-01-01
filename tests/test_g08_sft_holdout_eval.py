@@ -351,7 +351,7 @@ def test_verify_recomputes_and_rejects_tampering(tmp_path, monkeypatch):
 
 def test_train_reproduces_committed_checksums(tmp_path):
     """The committed students are byte-reproducible: retrain from the
-    committed 500-row artifact and compare against data/receipts/
+    committed trajectory artifact and compare against data/receipts/
     g08_sft_models/SHA256SUMS. Guards the cross-version determinism regime
     (math.fsum reductions + quantized SGD loop): any float-behaviour drift
     - e.g. a python release changing sum() - fails here before CI does."""

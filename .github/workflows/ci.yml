@@ -278,6 +278,7 @@ jobs:
           "$RUNNER_TEMP/kernel-spec-venv/bin/python" -m pytest -q tests/test_lean_kernel_spec_prover.py
           "$RUNNER_TEMP/kernel-spec-venv/bin/python" -m pytest -q tests/test_export_lean_spec_sft.py
           "$RUNNER_TEMP/kernel-spec-venv/bin/python" -m pytest -q tests/test_check_benchmark_holdout.py
+          "$RUNNER_TEMP/kernel-spec-venv/bin/python" -m pytest -q tests/test_lean_holdout_benchmark.py
 
       # The SFT export is offline and deterministic: the same small fixture is
       # exported twice and the byte checksums must agree, while only proofs the
@@ -295,6 +296,52 @@ jobs:
           test "$(sha256sum < "$first")" = "$(sha256sum < "$second")"
           test "$(wc -l < "$first")" -eq 1
 
+      # G14: score the held-out benchmark on fixtures through the same command
+      # a local run uses. The known-good proof set passes; the wrong proof, the
+      # sorry proof and the added-axiom proof all fail; skipped theorems never
+      # count as a pass, so the pass rate stays 0.0 on the negative sets.
+      - name: score the holdout benchmark fixtures
+        run: |
+          set -euo pipefail
+          run_expect() {
+            local split="$1" expected_rc="$2" rc=0
+            python3 scripts/run_lean_holdout_benchmark.py \
+              --candidates-dir "tests/fixtures/lean_holdout_benchmark/$split" \
+              --out "$RUNNER_TEMP/holdout-$split.json" || rc=$?
+            test "$rc" -eq "$expected_rc" || {
+              echo "scorer exited $rc for $split, expected $expected_rc"
+              exit 1
+            }
+          }
+          run_expect good 0
+          run_expect wrong 1
+          run_expect sorry 1
+          run_expect axiom 1
+          python3 - "$RUNNER_TEMP" <<'PY'
+          import json, sys
+          from pathlib import Path
+
+          temp = Path(sys.argv[1])
+
+          def receipt(split):
+              return json.loads((temp / f"holdout-{split}.json").read_text())
+
+          good = receipt("good")
+          assert good["verdict"] == "COMPLETE", good
+          assert good["n_pass"] == 10 and good["n_failed"] == 0, good
+          assert good["pass_rate"] == 1.0, good
+          assert all(t["verdict"] == "pass" for t in good["theorems"]), good
+          for split in ("wrong", "sorry", "axiom"):
+              report = receipt(split)
+              assert report["n_pass"] == 0 and report["pass_rate"] == 0.0, report
+              assert report["n_skipped"] == 9 and report["n_error"] == 0, report
+              failed = [t for t in report["theorems"] if t["name"] == "kernel_zero_add"]
+              assert len(failed) == 1 and failed[0]["verdict"] == "failed", failed
+              expected = "failed" if split == "wrong" else "refused"
+              assert failed[0]["kernel_status"] == expected, failed
+          print("holdout fixtures: good passes; wrong, sorry and axiom fail; skips never pass")
+          PY
+
       # The goal product: the repository's own kernel-spec suite exported as
       # the deduplicated SFT dataset. The command fails the job if nothing
       # qualifies, and the dataset plus its checksum summary are uploaded as
@@ -304,6 +351,13 @@ jobs:
           set -euo pipefail
           python3 scripts/export_lean_spec_sft.py \
             --out "$RUNNER_TEMP/lean-spec-sft.jsonl" | tee "$RUNNER_TEMP/lean-spec-sft-summary.json"
+      # G14 belt-and-braces: the SFT datasets actually written must not contain
+      # any held-out theorem — name, statement, or chat-message mention.
+      - name: the exported SFT datasets contain no holdout theorem
+        run: |
+          set -euo pipefail
+          python3 scripts/check_sft_holdout_leak.py --dataset "$RUNNER_TEMP/lean-sft-first.jsonl"
+          python3 scripts/check_sft_holdout_leak.py --dataset "$RUNNER_TEMP/lean-spec-sft.jsonl"
       - name: upload the canonical kernel-spec SFT dataset
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4

@@ -30,6 +30,10 @@ def test_mask_and_dataset_aggregation():
     masks = [np.array([False, True, True]), np.array([True])]
     rep = cl.dataset_code_length(bits, masks)
     assert rep.total_bits == 9.0 and rep.n_tokens == 3 and rep.bits_per_token == 3.0
+    with pytest.raises(ValueError, match=r"2.*1"):
+        cl.dataset_code_length(bits, [masks[0]])
+    with pytest.raises(ValueError, match="shape"):
+        cl.dataset_code_length([np.array([1.0, 2.0])], [np.array([True])])
 
 
 def test_rejects_out_of_vocab_targets():
@@ -47,6 +51,8 @@ def test_arithmetic_coder_roundtrip_and_length_bound():
     assert cl.arithmetic_decode(bits, freqs) == symbols
     ideal = -sum(np.log2(f[s] / f.sum()) for s, f in zip(symbols, freqs))
     assert ideal - 1e-3 * t <= len(bits) <= ideal + 2 + 1e-3 * t
+    with pytest.raises(ValueError, match=r"2.*1"):
+        cl.arithmetic_encode([0, 1], [freqs[0]])
 
 
 def test_design_effect_is_one_for_independent_tokens_and_large_for_clustered():
@@ -56,6 +62,11 @@ def test_design_effect_is_one_for_independent_tokens_and_large_for_clustered():
     clustered = [rng.normal() + 0.5 * rng.normal(size=200) for _ in range(87)]
     de = cl.design_effect(clustered)
     assert de.deff > 50 and de.n_eff < 87 * 200 / 50
+    # Identical cluster means (var_cluster == 0, var_iid > 0) must not raise ZeroDivisionError.
+    zero_between = cl.design_effect([np.array([1.0, 2.0]), np.array([1.0, 2.0])])
+    assert zero_between.deff == 0.0 and zero_between.se_mean == 0.0 and zero_between.n_eff == 4.0
+    constant = cl.design_effect([np.array([1.0, 1.0]), np.array([1.0, 1.0])])
+    assert constant.deff == 1.0 and constant.n_eff == 4.0
 
 
 # ------------------------------------------------------------ rank sizing
@@ -73,6 +84,12 @@ def test_capacity_min_rank_is_minimal():
         return 2 * sum(rs.lora_degrees_of_freedom(a, b, k) for a, b in shapes)
 
     assert dof(r) * 3.6 >= 20_000 > dof(r - 1) * 3.6
+    # Mixed shapes where a small module saturates before the large module must not cap r_max at 8.
+    mixed = [(4096, 4096), (8, 8)]
+    r_mixed = rs.capacity_min_rank(1_000_000, mixed, n_layers=1, bits_per_param=3.6)
+    assert r_mixed > 8
+    assert sum(rs.lora_degrees_of_freedom(a, b, r_mixed) for a, b in mixed) * 3.6 >= 1_000_000
+    assert sum(rs.lora_degrees_of_freedom(a, b, r_mixed - 1) for a, b in mixed) * 3.6 < 1_000_000
 
 
 def test_thresholds():

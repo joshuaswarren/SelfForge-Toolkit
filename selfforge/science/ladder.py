@@ -144,9 +144,9 @@ def choose_rung(
     """
     self_est = estimates.get("self")
     if self_est is not None and self_est.trials >= min_trials:
-        lo, _ = wilson_interval(self_est.successes, self_est.trials, confidence)
+        lo, hi = wilson_interval(self_est.successes, self_est.trials, confidence)
         gate = rl_min_pass_rate(rl_batch)
-        if not np.isnan(gate) and lo >= gate and "rl" in estimates:
+        if not np.isnan(gate) and lo >= gate and hi <= 1.0 - gate and "rl" in estimates:
             return "rl"
     best, best_cost = "teacher", np.inf
     for name in ("teacher", "hint", "self"):

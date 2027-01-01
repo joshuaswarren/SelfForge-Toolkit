@@ -250,17 +250,47 @@ def spherical_mean(
     vectors: Sequence[np.ndarray],
     weights: Sequence[float] | None = None,
     iters: int = 50,
+    eps: float = 1e-6,
 ) -> np.ndarray:
-    """Order-independent merge: Karcher mean of directions, weighted mean of norms."""
-    w = np.ones(len(vectors)) if weights is None else np.asarray(weights, dtype=np.float64)
+    """Order-independent merge: Karcher mean of directions, weighted mean of norms.
+
+    Zero-norm inputs are omitted from the direction mean while still entering
+    the weighted norm mean (matching :func:`slerp`); if every weighted input
+    has zero norm, a zero array is returned. Raises ``ValueError`` when the
+    non-zero directions cancel or are antipodal.
+    """
+    if not vectors:
+        raise ValueError("vectors must be non-empty")
+    w = np.ones(len(vectors), dtype=np.float64) if weights is None else np.asarray(weights, dtype=np.float64)
+    if w.shape != (len(vectors),) or np.any(w < 0.0) or float(w.sum()) <= 0.0:
+        raise ValueError("weights must be non-negative with a positive sum")
     w = w / w.sum()
     shape = vectors[0].shape
-    norms = np.array([np.linalg.norm(v) for v in vectors])
-    units = np.stack([v.ravel() / n for v, n in zip(vectors, norms)])
-    mu = (w[:, None] * units).sum(0)
-    mu /= np.linalg.norm(mu)
+    norms = np.array([float(np.linalg.norm(v)) for v in vectors], dtype=np.float64)
+    target_norm = float(w @ norms)
+    nz_mask = (norms > 0.0) & (w > 0.0)
+    if not np.any(nz_mask):
+        return np.zeros(shape, dtype=np.float64)
+
+    w_nz = w[nz_mask]
+    w_nz = w_nz / w_nz.sum()
+    units = np.stack([np.asarray(vectors[i], dtype=np.float64).ravel() / norms[i] for i in np.flatnonzero(nz_mask)])
+    if len(units) == 1:
+        return (target_norm * units[0]).reshape(shape)
+    if len(units) == 2:
+        omega = float(np.arccos(np.clip(units[0] @ units[1], -1.0, 1.0)))
+        if np.pi - omega < eps:
+            raise ValueError("antipodal inputs: spherical mean is undefined")
+
+    mu = (w_nz[:, None] * units).sum(0)
+    mu_norm = float(np.linalg.norm(mu))
+    if mu_norm < 1e-12:
+        raise ValueError("antipodal or cancelling inputs: spherical mean is undefined")
+    mu /= mu_norm
     for _ in range(iters):
         cosines = np.clip(units @ mu, -1.0, 1.0)
+        if np.any(cosines <= -1.0 + 1e-12):
+            raise ValueError("antipodal inputs: spherical mean is undefined")
         theta = np.arccos(cosines)
         perp = units - cosines[:, None] * mu
         perp_norm = np.linalg.norm(perp, axis=1)
@@ -269,12 +299,12 @@ def spherical_mean(
             perp * (theta / np.maximum(perp_norm, 1e-15))[:, None],
             0.0,
         )
-        step = (w[:, None] * logs).sum(0)
-        size = np.linalg.norm(step)
+        step = (w_nz[:, None] * logs).sum(0)
+        size = float(np.linalg.norm(step))
         if size < 1e-14:
             break
         mu = np.cos(size) * mu + np.sin(size) * step / size
-    return (float(w @ norms) * mu).reshape(shape)
+    return (target_norm * mu).reshape(shape)
 
 
 # --------------------------------------------------------------------------
@@ -322,13 +352,20 @@ def loss_barrier(member_losses: Sequence[float], soup_loss: float) -> float:
 
 
 def cubic_safe_radius(dispersion_gain: float, third_derivative_bound: float) -> float:
-    """Radius within which a quadratic-basin soup gain survives cubic curvature.
+    """Ball radius ``R`` around ``theta*`` within which soup gain survives cubic curvature.
 
-    With ``|D^3 L| <= M3`` the soup loss differs from its quadratic value by at
-    most ``M3 R^3 / 6`` where ``R = ||theta_bar - theta*||``. The gain is safe
-    while ``R <= (6 * gain / M3)^(1/3)``.
+    With ``|D^3 L| <= M3`` and every checkpoint inside ``||theta_k - theta*|| <= R``
+    (which also implies ``||theta_bar - theta*|| <= R``), both the mean member
+    cubic remainder and the soup-mean cubic remainder are bounded by ``M3 R^3 / 6``,
+    so the total cubic perturbation to ``mean_k L(theta_k) - L(theta_bar)`` is at
+    most ``M3 R^3 / 3``. Non-negative gain is guaranteed while
+    ``max_k ||theta_k - theta*|| <= (3 * dispersion_gain / M3)^(1/3)``.
     """
-    return float((6.0 * dispersion_gain / third_derivative_bound) ** (1.0 / 3.0))
+    if dispersion_gain < 0.0:
+        raise ValueError("dispersion_gain must be non-negative")
+    if third_derivative_bound <= 0.0:
+        raise ValueError("third_derivative_bound must be positive")
+    return float((3.0 * dispersion_gain / third_derivative_bound) ** (1.0 / 3.0))
 
 
 def factor_average_bias(

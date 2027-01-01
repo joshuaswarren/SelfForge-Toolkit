@@ -395,12 +395,21 @@ def vendi_score(embeddings: np.ndarray) -> float:
 
 
 def shingle_jaccard(texts: Sequence[str], n: int = 3) -> np.ndarray:
-    """Pairwise Jaccard similarity of word ``n``-shingle sets (dense matrix)."""
+    """Pairwise Jaccard similarity of word ``n``-shingle sets (dense matrix).
+
+    Short texts with fewer than ``n`` words fall back to their full normalized
+    token tuple (or stripped lowercase text if token-empty) so identical short
+    prompts still match with Jaccard 1.0.
+    """
     vocab: dict[tuple[str, ...], int] = {}
     rows: list[int] = []
     cols: list[int] = []
     for i, t in enumerate(texts):
-        for g in _ngrams(words(t), n):
+        toks = words(t)
+        grams = _ngrams(toks, n)
+        if not grams:
+            grams = {tuple(toks)} if toks else {(t.strip().lower(),)}
+        for g in grams:
             rows.append(i)
             cols.append(vocab.setdefault(g, len(vocab)))
     inc = sparse.csr_matrix((np.ones(len(rows)), (rows, cols)), shape=(len(texts), max(len(vocab), 1)))

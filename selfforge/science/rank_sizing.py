@@ -81,9 +81,11 @@ def capacity_min_rank(
     layer. This is a necessary condition only: it says the adapter *could*
     store the information, not that training will find it.
     """
+    if not module_shapes:
+        raise ValueError("module_shapes must be non-empty")
     if reducible_bits <= 0:
         return 0
-    r_max = min(min(s) for s in module_shapes)
+    r_max = max(min(do, di) for do, di in module_shapes)
     for r in range(1, r_max + 1):
         dof = n_layers * sum(lora_degrees_of_freedom(do, di, r) for do, di in module_shapes)
         if dof * bits_per_param >= reducible_bits:

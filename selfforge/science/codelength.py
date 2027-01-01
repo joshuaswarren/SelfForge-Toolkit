@@ -83,13 +83,25 @@ def dataset_code_length(
     output of :func:`token_bits`. ``masks`` optionally selects the scored
     tokens of each sequence.
     """
+    bits_list = list(per_sequence_token_bits)
+    masks_list: list[np.ndarray] | None = None
+    if masks is not None:
+        masks_list = list(masks)
+        if len(bits_list) != len(masks_list):
+            raise ValueError(
+                f"per_sequence_token_bits length ({len(bits_list)}) "
+                f"does not match masks length ({len(masks_list)})"
+            )
     seq_bits: list[float] = []
     seq_tok: list[int] = []
-    mask_iter = iter(masks) if masks is not None else None
-    for bits in per_sequence_token_bits:
+    for idx, bits in enumerate(bits_list):
         bits = np.asarray(bits, dtype=np.float64)
-        if mask_iter is not None:
-            m = np.asarray(next(mask_iter), dtype=bool)
+        if masks_list is not None:
+            m = np.asarray(masks_list[idx], dtype=bool)
+            if bits.shape != m.shape:
+                raise ValueError(
+                    f"sequence {idx}: bits shape {bits.shape} does not match mask shape {m.shape}"
+                )
             bits = bits[m]
         seq_bits.append(float(bits.sum()))
         seq_tok.append(int(bits.size))
@@ -155,10 +167,11 @@ def design_effect(per_sequence_values: Sequence[np.ndarray]) -> DesignEffect:
     var_cluster = c / (c - 1) * float((resid_sums ** 2).sum()) / n ** 2
     var_iid = s2 / n
     deff = var_cluster / var_iid if var_iid > 0 else 1.0
+    n_eff = float(n / deff) if deff > 0 else float(n)
     return DesignEffect(
         deff=deff,
         n_tokens=n,
-        n_eff=n / deff,
+        n_eff=n_eff,
         mean=mean,
         se_mean=float(np.sqrt(var_cluster)),
     )
@@ -193,6 +206,10 @@ def arithmetic_encode(
     ``-sum_t log2(freq_t[s_t] / total_t) + 2`` plus a rounding term below
     ``1e-3`` bits per symbol at the default precision.
     """
+    if len(symbols) != len(freq_rows):
+        raise ValueError(
+            f"symbols length ({len(symbols)}) does not match freq_rows length ({len(freq_rows)})"
+        )
     full = 1 << precision
     half, quarter, top = full >> 1, full >> 2, full - 1
     low, high, pending = 0, top, 0

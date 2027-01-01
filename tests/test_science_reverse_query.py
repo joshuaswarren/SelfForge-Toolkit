@@ -138,3 +138,17 @@ def test_filter_pipeline_removes_planted_defects():
     )
     assert res.stage_counts["after_leak_filter"] == 3 and res.stage_counts["after_dedup"] == 2
     assert 2 not in res.kept
+
+
+def test_short_prompts_deduplicate_cleanly():
+    short_dups = ["fix build"] * 10
+    assert rq.near_duplicate_rate(short_dups) == pytest.approx(0.9)
+    res = rq.filter_reverse_queries(
+        short_dups,
+        [""] * 10,
+        rq.LogNormalLength(2, 5.0),
+        dup_threshold=0.5,
+        rng=np.random.default_rng(0),
+    )
+    assert res.stage_counts["after_dedup"] == 1
+    assert rq.near_duplicate_rate(["fix build", "run tests"]) == pytest.approx(0.0)

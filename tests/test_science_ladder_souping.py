@@ -48,6 +48,10 @@ def test_choose_rung_progression():
     late = {"teacher": est(80, 100, 20.0), "hint": est(60, 100, 2.0), "self": est(12, 100, 1.0), "rl": est(0, 0, 1.0)}
     assert ld.choose_rung(late, rl_batch=4) == "hint"    # 12% < gate for batch 4
     assert ld.choose_rung(late, rl_batch=64) == "rl"     # large batches see signal at 12%
+    # Saturated student (400/400) has zero RL batch variance and must not pick "rl".
+    saturated = {"teacher": est(80, 100, 20.0), "hint": est(95, 100, 2.0), "self": est(400, 400, 1.0), "rl": est(0, 0, 1.0)}
+    assert ld.choose_rung(saturated, rl_batch=16) == "self"
+    assert ld.choose_rung(saturated, rl_batch=64) == "self"
     under_probed = {"teacher": est(80, 100, 20.0), "self": est(5, 5, 1.0)}
     assert ld.choose_rung(under_probed) == "teacher"
 
@@ -178,6 +182,15 @@ def test_spherical_mean_is_order_independent_and_sequential_slerp_is_not():
     s1, s2 = sp.sequential_slerp(vs), sp.sequential_slerp(vs[::-1])
     assert np.linalg.norm(s1 - s2) > 1e-4
     assert sp.spherical_mean([vs[0], vs[1]]) == pytest.approx(sp.slerp(vs[0], vs[1], 0.5), abs=1e-8)
+    # Zero vectors are excluded from the direction mean (matching slerp); all-zero returns zero.
+    zero = np.zeros_like(vs[0])
+    assert sp.spherical_mean([zero, zero]) == pytest.approx(zero)
+    assert sp.spherical_mean([zero, vs[0]]) == pytest.approx(0.5 * vs[0])
+    # Antipodal / cancelling vectors raise ValueError instead of returning NaN.
+    with pytest.raises(ValueError, match="antipodal|cancelling"):
+        sp.spherical_mean([vs[0], -vs[0]])
+    with pytest.raises(ValueError, match="antipodal|cancelling"):
+        sp.spherical_mean([vs[0], -vs[0]], weights=[0.7, 0.3])
 
 
 def test_soup_gain_identity_and_effective_checkpoints():
@@ -196,7 +209,21 @@ def test_soup_gain_identity_and_effective_checkpoints():
     assert sp.effective_checkpoints(8, 0.0) == 8 and sp.effective_checkpoints(8, 1.0) == 1
     assert sp.expected_soup_gain(4, 0.0, 2.0) == pytest.approx(1.5)
     assert sp.loss_barrier([1.0, 2.0], 1.2) == pytest.approx(-0.3)
-    assert sp.cubic_safe_radius(1.0, 6.0) == pytest.approx(1.0)
+    assert sp.cubic_safe_radius(1.0, 3.0) == pytest.approx(1.0)
+    # Counterexample L(x) = x^2/2 - 4 x^3/6 with members (2, -1, -1): soup mean is 0,
+    # quadratic gain is 1.0, true gain is -1/3 < 0, and max member radius 2.0 > safe radius.
+    m3 = 4.0
+    xs = np.array([2.0, -1.0, -1.0])
+    quad_gain = sp.soup_gain_quadratic([np.array([x]) for x in xs], np.array([[1.0]]))
+    r_safe = sp.cubic_safe_radius(quad_gain, m3)
+    assert float(np.max(np.abs(xs))) > r_safe
+    # Scaling the members inside r_safe guarantees non-negative cubic-perturbed gain.
+    scaled = xs * (r_safe / float(np.max(np.abs(xs))))
+
+    def cubic_loss(x):
+        return 0.5 * x ** 2 - m3 * (x ** 3) / 6.0
+
+    assert np.mean(cubic_loss(scaled)) - cubic_loss(float(np.mean(scaled))) >= -1e-12
 
 
 def test_factor_average_bias_identity():

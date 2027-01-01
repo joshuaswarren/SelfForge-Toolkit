@@ -372,8 +372,8 @@ def _answer_text(value, label: str) -> tuple[str | None, list[str]]:
     return content, []
 
 
-def check_parallel_tool_call_row(row) -> list[str]:
-    """Schema for a parallel tool-call SFT row: at least one assistant turn
+def check_parallel_tool_call_row(row, *, require_parallel: bool = True) -> list[str]:
+    """Check tool-call SFT structure. By default at least one assistant turn
     emits >= 2 tool calls in one message; every call has a unique id, a
     function name and a JSON-object arguments string; each call gets exactly
     one ``role: tool`` reply keyed by ``tool_call_id`` before the next
@@ -455,7 +455,7 @@ def check_parallel_tool_call_row(row) -> list[str]:
     for i, msg in enumerate(msgs):
         if isinstance(msg, dict) and msg.get("role") == "tool" and i not in consumed:
             errors.append(f"messages[{i}]: orphan tool reply (no preceding tool-call turn)")
-    if parallel_turns == 0:
+    if require_parallel and parallel_turns == 0:
         errors.append("messages: no parallel tool-call turn (>= 2 calls in one assistant message)")
     return errors
 

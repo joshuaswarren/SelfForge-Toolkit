@@ -35,7 +35,7 @@
           "state": "unevaluated",
           "decision": "hold",
           "reasons": [
-            "no candidate receipt at the pinned path /home/joshuawarren/src/SelfForge-Toolkit/.ai/squawk/worktrees/1db1a084-de00-4dbc-83d8-dbacc08087d8/data/receipts/gen83/12b-dense/receipt.json"
+            "no candidate receipt at the pinned path data/receipts/gen83/12b-dense/receipt.json"
           ],
           "optbench": {},
           "floors": {},
@@ -48,7 +48,7 @@
           "state": "unevaluated",
           "decision": "hold",
           "reasons": [
-            "no candidate receipt at the pinned path /home/joshuawarren/src/SelfForge-Toolkit/.ai/squawk/worktrees/1db1a084-de00-4dbc-83d8-dbacc08087d8/data/receipts/gen83/30b-dense/receipt.json"
+            "no candidate receipt at the pinned path data/receipts/gen83/30b-dense/receipt.json"
           ],
           "optbench": {},
           "floors": {},
@@ -61,7 +61,7 @@
           "state": "unevaluated",
           "decision": "hold",
           "reasons": [
-            "no candidate receipt at the pinned path /home/joshuawarren/src/SelfForge-Toolkit/.ai/squawk/worktrees/1db1a084-de00-4dbc-83d8-dbacc08087d8/data/receipts/gen83/35b-a3b/receipt.json"
+            "no candidate receipt at the pinned path data/receipts/gen83/35b-a3b/receipt.json"
           ],
           "optbench": {},
           "floors": {},

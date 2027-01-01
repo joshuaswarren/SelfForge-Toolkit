@@ -5,7 +5,7 @@
   "decision": "pending",
   "promoted": false,
   "supersedes": "data/receipts/gen83-promotion-gate-run-2027-01-01.json",
-  "summary": "The missing producer half of the G54 promotion gates now exists (scripts/gen83_eval_bundle.py) and is CPU-verified end to end, but no live eval evidence exists: no GPU host is reachable from this worker (all SSH aliases time out, no colab CLI, no CloudRift key), and no Gen-8.2 baseline bundles exist. The 35B-A3B Forge adapter has never been evaluated. Decision stays pending/hold; nothing here promotes Gen-8.3.",
+  "summary": "The missing producer half of the G54 promotion gates now exists (scripts/gen83_eval_bundle.py) and is CPU-verified end to end, but no live eval evidence exists: no GPU host is reachable from the local CPU worker (all remote GPU hosts unreachable, no hosted GPU provider configured), and no Gen-8.2 baseline bundles exist. The 35B-A3B Forge adapter has never been evaluated. Decision stays pending/hold; nothing here promotes Gen-8.3.",
   "base_commit": "bb75e03bf35df6a7fe021a6c81d56fffe65f6d63",
   "producer": {
     "script": "scripts/gen83_eval_bundle.py",
@@ -20,23 +20,23 @@
   },
   "capacity_probes": [
     {
-      "target": "spark/esper/tyrell/codex-a/b/c (SSH)",
+      "target": "remote GPU hosts (SSH)",
       "result": "all connections timed out / no route"
     },
     {
-      "target": "esper-ts/tyrell-ts/codex-a-ts (Tailscale)",
-      "result": "connection timed out; no tailscale binary on this host"
+      "target": "remote GPU hosts (VPN)",
+      "result": "connection timed out; no VPN client on this host"
     },
     {
-      "target": "colab provider",
-      "result": "no colab CLI installed; probe fails before any allocation"
+      "target": "hosted GPU provider (session CLI)",
+      "result": "provider CLI not installed; probe fails before any allocation"
     },
     {
-      "target": "cloudrift provider",
-      "result": "no CLOUDRIFT_API_KEY / secret-tool unavailable"
+      "target": "hosted GPU provider (API key)",
+      "result": "no provider API key configured; secret store unavailable"
     },
     {
-      "target": "this host (worker-j8)",
+      "target": "this host (local CPU worker)",
       "result": "no GPU, no torch, 20 GiB RAM, no HF cache"
     }
   ],
@@ -45,7 +45,7 @@
     "data/receipts/gen82/35b-a3b/receipt.json (Gen-8.2 baseline OptBench legs; no Gen-8.2 artifact identified in the repo)",
     "candidate + baseline bundles for 12B-Dense and 30B-Dense (batch promotion requires all three)",
     "coding canary-50 task file (canary-01..50 prompts + expected substrings) \u2014 not committed anywhere",
-    "speed-leg v4p task checkout (~/scratch/speed-leg/v4p on the serving host)"
+    "speed-leg v4p task checkout on the serving host"
   ],
   "next_run": "On a GPU host with the 35B-A3B adapter served: run muse_glimmer_optbench_v4_endpoint.py, then gen83_eval_bundle.py --family 35B-A3B --generation 8.3 --artifact-sha256 <adapter sha> (dh-57db786d adapter_model.safetensors ac7eedc8...), then the same with --generation 8.2 for the pinned baseline, then scripts/gen83_ci_gate.py check --base origin/main."
 }

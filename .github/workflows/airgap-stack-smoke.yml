@@ -9,7 +9,8 @@ name: airgap-stack-smoke
 # airgap-stack-smoke workflow in Darkhorse's own CI.
 # Each project's own egress audit runs here too, and g16/airgap-verdict turns the
 # five receipts into one PASS or FAIL (tools/airgap_verdict.py). Darkhorse's is
-# the one recorded in data/receipts/darkhorse_airgap.json from its own CI.
+# the one recorded in data/receipts/darkhorse_airgap.json from its own CI. The
+# verdict also needs each project's smoke to have run, at its receipt's commit.
 # Every PR needs fresh receipts and a verdict, regardless of which files changed.
 on:
   pull_request:
@@ -112,6 +113,17 @@ jobs:
         run: |
           unshare --user --map-root-user --net python -m tools.ci.airgap_audit \
             --require-isolated-network --out "$RUNNER_TEMP/egress-receipts/coreglass.json"
+      # These two audits do not name their commit, and the verdict compares it with the smoke's.
+      - name: add the audited commit to the NeuralSplice and Coreglass receipts
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: |
+          for name in neuralsplice coreglass; do
+            receipt="$RUNNER_TEMP/egress-receipts/$name.json"
+            test -f "$receipt" || continue  # the verdict reports it as missing
+            commit=$(git -C "projects/$name" rev-parse HEAD)
+            jq --arg commit "$commit" '.commit //= $commit' "$receipt" > "$RUNNER_TEMP/stamped.json"
+            mv "$RUNNER_TEMP/stamped.json" "$receipt"
+          done
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         with:
@@ -176,11 +188,23 @@ jobs:
         with:
           name: egress-receipts
           path: ${{ runner.temp }}/egress-receipts
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: airgap-stack-receipt
+          path: ${{ runner.temp }}/stack-receipt
       - name: combined verdict for all five components
         run: |
           set -o pipefail
           python tools/airgap_verdict.py "$RUNNER_TEMP/egress-receipts" --out airgap-verdict.json \
+            --smoke "$RUNNER_TEMP/stack-receipt/airgap-stack-receipt.json" \
             --recorded darkhorse=data/receipts/darkhorse_airgap.json | tee -a "$GITHUB_STEP_SUMMARY"
+      # The verdict must also be able to fail: one fault in one component at a time.
+      - name: negative controls for the verdict
+        if: ${{ !cancelled() }}
+        run: |
+          pip install pytest pyyaml
+          python -m pytest -v tests/test_airgap_verdict.py
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:

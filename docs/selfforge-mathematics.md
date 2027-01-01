@@ -266,8 +266,18 @@ python3 scripts/math_research_pipeline.py \
 
 It writes `benchmark_report.json` (the deliverable) and
 `math_pipeline_report.json` (every stage receipt plus the roll-up). Exit codes
-stay the repo convention: 0 all pass, 44 any refusal, 3 any inconclusive (no
-`lake` on `PATH`, so the kernel stage cannot decide).
+stay the repo convention: 0 all pass, 44 any refusal, 3 any inconclusive. A
+missing `lake` on `PATH` is one way to reach 3 -- the kernel stage cannot decide
+-- but any ungraded rollout in the scored run reaches it too; 3 means "not
+decided", not "no toolchain" specifically. A run with no stage codes at all
+refuses rather than passing, because nothing ran and so nothing was established.
+
+The per-suite kernel block records `n_kernel_checked` against
+`n_formal_tasks` for exactly that reason: a suite of two proofs where Lean
+accepted one reports `1/2`, never a bare `1` that reads like a clean sweep.
+`benchmark_report_verdict` travels beside the scored body, because
+`run_math_benchmark` writes that body before it decides 44/3 over a refused
+`formal_lan` proof -- a populated body is not by itself a green result.
 
 Two properties are deliberate and tested. The scored split and the kernel
 suites are kept apart -- the 56 tasks are exact-answer, the formal suites are
@@ -280,7 +290,15 @@ report measures the recorded checkpoint, not the tree you are standing in, and
 The stage code is reachable without a clone. `math_formal_gate.find_suites`
 lists manifests through git in a checkout and walks the filesystem in an
 exported tree, with the same filter for `selfforge-math-suite/1`, so a tarball
-or `git archive` export reproduces the run. `tests/test_math_research_pipeline.py`
-pins the stage order, the roll-up rule, the drift-stops-everything rule, the
-crash-is-a-refusal rule, and -- with a real toolchain -- one command going
+or `git archive` export reproduces the run. The two listings are not identical:
+git honours every `.gitignore` pattern, the walk only the bare `name/` form plus
+a fixed tooling set, so a suite hidden behind a glob would be found in a clone
+and missed in an export. No suite here is in that position and a test pins that
+both listings return the same files, so a future tree that changes this fails
+that test instead of silently grading less.
+
+`tests/test_math_research_pipeline.py` pins the stage order, the roll-up rule
+(including the empty run that must refuse), the drift-stops-everything rule, the
+crash-is-a-refusal rule, the partial-kernel ratio, and -- with a real toolchain
+-- one command going
 green end to end.

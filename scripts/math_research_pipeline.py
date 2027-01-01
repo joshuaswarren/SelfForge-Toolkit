@@ -80,7 +80,15 @@ _VERDICT = {PASS: "pass", INCONCLUSIVE: "inconclusive", REFUSE: "refuse"}
 
 
 def roll_up(codes) -> int:
-    """The pipeline's exit code: the worst stage code, never a pass by default."""
+    """The pipeline's exit code: the worst stage code.
+
+    An empty run is not a pass. With no stage codes there is nothing that
+    established anything, so the only honest answer is a refusal -- otherwise a
+    caller that forgot to run a stage gets a green pipeline.
+    """
+    codes = list(codes)
+    if not codes:
+        return REFUSE
     worst = PASS
     for code in codes:
         if code not in _RANK:
@@ -109,20 +117,34 @@ def stage_frozen() -> dict:
 
 
 def kernel_checked(receipt_dir: Path) -> dict:
-    """How many formal tasks the kernel run actually proved, from its receipts."""
-    checked, suites, unknown = 0, [], 0
+    """Per-suite kernel results from the receipts this run just wrote.
+
+    Each suite records its own verified/refused/unknown split, so a reader can
+    see *which* suite failed rather than only a total. ``n_kernel_checked`` is
+    the number of tasks Lean actually accepted; it is not "the number of formal
+    tasks", which is the sum of every row.
+    """
+    checked = required = unknown = 0
+    suites = []
     for path in sorted(receipt_dir.glob("*.json")):
         try:
             receipt = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
-            return {"receipts": [], "error": f"{path.name}: {exc}"}
+            return {"suites": [], "error": f"{path.name}: {exc}"}
         rows = receipt.get("tasks", ())
-        checked += sum(1 for r in rows if r.get("n_verified"))
-        unknown += sum(1 for r in rows if r.get("n_unknown"))
+        verified = sum(1 for r in rows if r.get("n_verified"))
+        refused = sum(1 for r in rows if not r.get("n_verified")
+                      and not r.get("n_unknown"))
+        suite_unknown = sum(1 for r in rows if r.get("n_unknown"))
+        checked += verified
+        required += len(rows)
+        unknown += suite_unknown
         suites.append({"receipt": path.name, "split": receipt.get("split"),
-                       "n_tasks": len(rows)})
+                       "n_tasks": len(rows), "n_verified": verified,
+                       "n_refused": refused, "n_unknown": suite_unknown})
     return {"suites": suites, "n_receipts": len(suites),
-            "n_kernel_checked": checked, "n_unknown": unknown}
+            "n_kernel_checked": checked, "n_formal_tasks": required,
+            "n_refused": required - checked - unknown, "n_unknown": unknown}
 
 
 def stage_lean(receipt_dir: Path) -> dict:
@@ -208,8 +230,12 @@ def assemble(args, stages: dict) -> dict:
         "verdict": _VERDICT[code],
         "exit": code,
         # The scored run's own body, unchanged: the pipeline cites it, it does
-        # not rewrite a number the split's grader produced.
+        # not rewrite a number the split's grader produced. ``run_math_benchmark``
+        # writes the body *before* deciding 44/3 (a formal_lan proof it refused),
+        # so a populated body is not a green result. The verdict travels with it
+        # for exactly that reason -- read the two together.
         "benchmark_report": stages.get("report", {}).get("report"),
+        "benchmark_report_verdict": stages.get("report", {}).get("verdict"),
         "refusal_audit": stages.get("refusal", {}).get("report"),
         "lean_kernel_verification": {
             k: v for k, v in stages.get("lean", {}).items()
@@ -307,8 +333,11 @@ def main(argv=None) -> int:
               f"{bench_report['n_unknown']} unknown")
     lean = report.get("lean_kernel_verification") or {}
     if lean:
-        print(f"[math-pipeline] kernel-checked {lean.get('n_kernel_checked', 0)} "
-              f"formal task(s) across {lean.get('n_receipts', 0)} suite(s)")
+        # The ratio, not a bare count: "1 of 2 kernel-checked" cannot be read
+        # as a clean sweep the way "1 formal task" can.
+        print(f"[math-pipeline] kernel-checked {lean.get('n_kernel_checked', 0)}"
+              f"/{lean.get('n_formal_tasks', 0)} formal task(s) across "
+              f"{lean.get('n_receipts', 0)} suite(s)")
     print(f"[math-pipeline] {report_path}: {report['verdict']} (exit {report['exit']})")
     return report["exit"]
 

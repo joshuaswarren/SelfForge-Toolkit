@@ -42,13 +42,33 @@ lean_lib Submission
 """
 
 
-# Directories a suite manifest is never found in on a filesystem walk. The
-# git listing leaves these out for us (ignored or untracked-ignored paths);
-# the walk has to say so itself or it would grade a venv's copy of a suite.
+# Directories a suite manifest is never found in on a filesystem walk, on top
+# of what ``.gitignore`` names. The git listing leaves these out for us; the
+# walk has to say so itself or it would grade a venv's copy of a suite.
 _WALK_SKIP = frozenset({
     ".git", "__pycache__", ".venv", ".pytest_cache", ".mypy_cache",
-    "node_modules", "vendor", "runs", "models",
+    ".ruff_cache", ".tox", "node_modules", "vendor",
 })
+
+
+def _ignored_dirs(root: Path) -> frozenset[str]:
+    """Directory names ``.gitignore`` excludes by bare name.
+
+    The walk cannot evaluate gitignore patterns in full -- and does not try.
+    It honours the one form that actually hides a suite in practice, a bare
+    ``name/`` line, so a clone and an export agree on this repository's
+    ``data/run/``, ``runs/``, ``models/`` and ``squeal-parts/``.
+    """
+    try:
+        text = (root / ".gitignore").read_text(encoding="utf-8")
+    except OSError:
+        return frozenset()
+    names = set()
+    for line in text.splitlines():
+        entry = line.strip()
+        if entry and not entry.startswith(("#", "!")) and entry.endswith("/"):
+            names.add(entry.rstrip("/").lstrip("/"))
+    return frozenset(names)
 
 
 def _is_suite(path: Path) -> bool:
@@ -62,8 +82,9 @@ def _is_suite(path: Path) -> bool:
 
 def _walk_suites(root: Path) -> list[Path]:
     """Suite manifests under ``root`` without git: a source export, not a clone."""
+    skip = _WALK_SKIP | _ignored_dirs(root)
     return sorted(p for p in root.rglob("*.json")
-                  if not _WALK_SKIP.intersection(p.relative_to(root).parts)
+                  if not skip.intersection(p.relative_to(root).parts)
                   and _is_suite(p))
 
 
@@ -71,11 +92,18 @@ def find_suites(root: Path) -> list[Path]:
     """Every suite manifest git knows about or would add under ``root``.
 
     Falls back to a filesystem walk when ``root`` is not a git checkout -- a
-    source tarball or an exported subtree. The two paths agree on which files
-    exist; only the ignore rules differ, and ``_WALK_SKIP`` covers the
-    directories a repo would have ignored anyway. A gate that refuses to run
-    because the tree was unpacked instead of cloned would be a gate that
-    cannot be reproduced.
+    source tarball or an exported subtree, which is how a reader reproduces a
+    run without cloning. A gate that refused to run because the tree was
+    unpacked instead of cloned would be a gate that cannot be reproduced.
+
+    The two listings are not identical, and the difference is stated rather
+    than papered over: git honours every ``.gitignore`` pattern, the walk only
+    the bare ``name/`` form plus a fixed tooling set. A suite hidden behind a
+    glob or a negation would be found in a checkout and missed in an export.
+    No suite in this repository is in that position -- a test pins that both
+    listings return the same files here -- so an export reproduces the same
+    gate, and a future tree that does not will fail that test rather than
+    silently grade less.
     """
     try:
         listed = subprocess.run(

@@ -217,10 +217,14 @@ missing, has no count, counts a call, or did not pass. `--remnic-receipt FILE`
 does the same with the receipt of Remnic's own audit
 (`node scripts/airgap-smoke.mjs --receipt FILE` in Remnic). It also fails the run
 if that receipt is for another commit than the Remnic checkout in the run.
+`--neuralsplice-receipt FILE` does this for NeuralSplice's own audit
+(`python3 tools/airgap_smoke.py --require-native-door --json FILE` in
+NeuralSplice), and also fails the run if that audit skipped a step. That audit
+does not write its commit, so add it to the file as `commit` first.
 
 Darkhorse is private, so the run of all five is in its own CI. The
 `g16/five-component-smoke` job here (workflow `airgap-stack-smoke`) runs the
-other four with SelfForge's and Remnic's egress receipts. It uses
+other four with SelfForge's, Remnic's and NeuralSplice's egress receipts. It uses
 `--without-darkhorse` and requires
 `--darkhorse-receipt data/receipts/darkhorse_airgap.json`. The job
 fails if the record is missing, more than 30 days old, shows an outbound call,

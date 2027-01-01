@@ -234,6 +234,48 @@ def test_a_bad_remnic_egress_receipt_fails_the_run(tmp_path, monkeypatch, change
     assert receipt["error"].startswith("remnic: egress receipt: ") and reason in receipt["error"]
 
 
+def with_neuralsplice_egress(tmp_path, monkeypatch, **changed):
+    """main() given the report NeuralSplice's airgap_smoke.py writes for a clean run, stamped with its commit."""
+    path = tmp_path / "neuralsplice.json"
+    steps = [{"step": name, "verdict": "PASS", "detail": "", "outbound": []} for name in ("init", "router door", "native door")]
+    path.write_text(json.dumps({"exit": 0, "outbound_attempts": 0, "steps": steps, "hf_hub_offline": "1",
+                                "commit": "c" * 40, **changed}))
+    return run_main(tmp_path, monkeypatch, options=("--neuralsplice-receipt", str(path)))
+
+
+def test_a_clean_neuralsplice_egress_receipt_is_kept_in_the_aggregate(tmp_path, monkeypatch):
+    code, receipt = with_neuralsplice_egress(tmp_path, monkeypatch)
+    row = receipt["components"]["neuralsplice"]
+    assert (code, receipt["verdict"], receipt["outbound_cloud_calls"]) == (0, "PASS", 0)
+    assert (row["verdict"], row["outbound_cloud_calls"], row["egress_receipt"]["outbound_attempts"]) == ("PASS", 0, 0)
+
+
+def test_a_missing_neuralsplice_egress_receipt_fails_the_run(tmp_path, monkeypatch):
+    code, receipt = run_main(tmp_path, monkeypatch, options=("--neuralsplice-receipt", str(tmp_path / "none.json")))
+    row = receipt["components"]["neuralsplice"]
+    assert (code, receipt["verdict"], row["verdict"]) == (2, "FAIL", "FAIL")
+    assert receipt["outbound_cloud_calls"] is row["outbound_cloud_calls"] is row["egress_receipt"] is None
+    assert receipt["components"]["selfforge"]["outbound_cloud_calls"] == 0
+    assert receipt["error"].startswith("neuralsplice: egress receipt: no receipt at")
+
+
+@pytest.mark.parametrize("changed, code, calls, reason", [
+    ({"exit": 3, "outbound_attempts": 2}, 3, 2, "2 outbound call(s)"),
+    ({"exit": 1}, 1, 0, "its audit did not pass"),
+    ({"steps": [{"step": "native door", "verdict": "SKIP"}]}, 1, 0, "its audit skipped a step: native door"),
+    ({"outbound_attempts": None}, 2, None, "no count"),
+    ({"schema": "selfforge-airgap-receipt/1"}, 2, None, "schema is"),
+    ({"commit": "e" * 40}, 2, None, "but the smoke tested"),
+    ({"commit": None}, 2, None, "but the smoke tested"),
+], ids=["outbound", "failed", "skipped-step", "uncounted", "other-schema", "other-commit", "no-commit"])
+def test_a_bad_neuralsplice_egress_receipt_fails_the_run(tmp_path, monkeypatch, changed, code, calls, reason):
+    got, receipt = with_neuralsplice_egress(tmp_path, monkeypatch, **changed)
+    row = receipt["components"]["neuralsplice"]
+    assert (got, receipt["verdict"], row["verdict"]) == (code, "FAIL", "FAIL")
+    assert receipt["outbound_cloud_calls"] == row["outbound_cloud_calls"] == calls
+    assert receipt["error"].startswith("neuralsplice: egress receipt: ") and reason in receipt["error"]
+
+
 def test_the_public_smoke_requires_a_darkhorse_record(tmp_path, capsys):
     repos = [arg for name in FOUR[1:] for arg in ("--repo", f"{name}={tmp_path}")]
     with pytest.raises(SystemExit) as stopped:

@@ -37,6 +37,10 @@ fails if that file is missing, is not such a receipt, or did not pass.
 scripts/airgap-smoke.mjs --receipt FILE). The run also fails if that receipt is
 for another commit than the Remnic checkout tested here.
 
+--neuralsplice-receipt FILE does the same for NeuralSplice's own audit (its
+tools/airgap_smoke.py --json FILE), and fails on a step that audit skipped. That
+audit does not write its commit: add it to FILE as `commit`.
+
 The receipt is read back after it is written. The run fails unless the file
 itself has `outbound_cloud_calls` equal to 0, in total and for each project run.
 
@@ -312,8 +316,8 @@ def add_egress_receipt(code: int, receipt: dict, path: Path, name: str = "selffo
     egress, problem = load(path)
     if egress is not None:
         calls, problem = judge(egress, RECEIPTS[name])
-    # Only Remnic's: SelfForge's has GITHUB_SHA, which in another project's CI is that project's commit.
-    if name == "remnic" and problem is None and (row["commit"] is None or egress.get("commit") != row["commit"]):
+    # Not SelfForge's: it has GITHUB_SHA, which in another project's CI is that project's commit.
+    if name != "selfforge" and problem is None and (row["commit"] is None or egress.get("commit") != row["commit"]):
         calls = None  # zero calls at another commit says nothing about this one
         problem = f"it is for commit {egress.get('commit')!r}, but the smoke tested {row['commit']!r}"
     row["egress_receipt"] = egress
@@ -363,6 +367,7 @@ def parse(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--receipt", type=Path, required=True)
     parser.add_argument("--selfforge-receipt", type=Path, metavar="FILE")
     parser.add_argument("--remnic-receipt", type=Path, metavar="FILE")
+    parser.add_argument("--neuralsplice-receipt", type=Path, metavar="FILE")
     parser.add_argument("--darkhorse-receipt", type=Path, metavar="FILE")
     parser.add_argument("--without-darkhorse", action="store_true")
     parser.add_argument("--plant-outbound", action="store_true")
@@ -410,6 +415,8 @@ def main(argv: list[str]) -> int:
         code = add_egress_receipt(code, receipt, args.selfforge_receipt)
     if args.remnic_receipt:
         code = add_egress_receipt(code, receipt, args.remnic_receipt, "remnic")
+    if args.neuralsplice_receipt:
+        code = add_egress_receipt(code, receipt, args.neuralsplice_receipt, "neuralsplice")
     if args.darkhorse_receipt:
         code = add_darkhorse_receipt(code, receipt, args.darkhorse_receipt)
     error = receipt["error"]

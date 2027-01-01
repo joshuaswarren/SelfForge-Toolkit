@@ -355,7 +355,7 @@ def test_every_pull_request_gets_a_five_project_verdict():
     [stack_step] = [step for step in smoke["steps"] if step.get("name") == "airgap_stack_smoke"]
     assert not smoke.get("continue-on-error") and not stack_step.get("continue-on-error")
     assert "--darkhorse-receipt data/receipts/darkhorse_airgap.json" in stack_step["run"]
-    for name in ("selfforge", "remnic"):
+    for name in ("selfforge", "remnic", "neuralsplice"):
         assert f'--{name}-receipt "$RUNNER_TEMP/egress-receipts/{name}.json"' in stack_step["run"]
     audits = "\n".join(step.get("run", "") for step in smoke["steps"])
     for name in set(NAMES) - {"darkhorse"}:

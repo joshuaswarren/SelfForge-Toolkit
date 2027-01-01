@@ -107,7 +107,11 @@ def main() -> int:
         "queued_at": row.get("queued_at"),
         "finished_heartbeat": row.get("heartbeat"),
         "gpu_util_last": row.get("gpu_util"),
-        "cost": {k: row.get(k) for k in cost_keys if k in row},
+        # Only what the tier actually set: unset Job defaults (null budget_units, empty or
+        # zero promo fields on a Colab or plain paid row) would read like measurements, while
+        # budget_usd "0" on a free tier is the measurement.
+        "cost": {k: row.get(k) for k in cost_keys
+                 if row.get(k) not in (None, "") and not (k.startswith("promo_") and row.get(k) == "0")},
     }
     if row.get("promo_credits"):
         receipt["forge_job"]["promo_credits"] = row["promo_credits"]

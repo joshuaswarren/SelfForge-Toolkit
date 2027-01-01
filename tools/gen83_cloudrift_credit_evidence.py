@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Prove a Forge CloudRift job's cost was settled from included credit, from the provider ledger.
 
-Read-only: ``account/info``, ``account/transactions/list`` and ``instances/list`` by tag.
+Read-only: ``account/info``, ``account/transactions/list`` and ``instances/list`` by status
+(filtered by the job tag; a terminated rental drops out of the by-tag selector).
 Nothing here rents, terminates or changes anything. The output is what
 ``tools/gen83_forge_receipt_merge.py --credit-evidence`` attaches to a receipt as
 ``included_credit``, so a budgeted rental's coverage is shown from the ledger instead of
@@ -68,9 +69,14 @@ def summarize(job_id: str, balance_before: int, balance_before_at: str, info: di
         elif kind == "Usage":
             usage_total += amount
     rentals = {str(vm.get("id")): vm for vm in instances if job_id in (vm.get("tags") or [])}
+    # The ledger's resource_id is the billed executor, not the instance id the rental list
+    # returns (they differ: 5c6ee25c... vs 5c6d8cae... for dh-57db786d), so the rental's
+    # generated name is the join key as well.
+    names = {str(vm.get("instance_name")) for vm in rentals.values()}
     debits = [entry for entry in transactions
               if entry_kind(entry.get("info")) == "Usage"
-              and str((entry.get("info") or {}).get("Usage", {}).get("resource_id")) in rentals]
+              and (str((entry.get("info") or {}).get("Usage", {}).get("resource_id")) in rentals
+                   or str((entry.get("info") or {}).get("Usage", {}).get("resource_name")) in names)]
     after = int(info.get("balance") or 0)
     non_promo_credits = sorted(kind for kind in credits if kind != "PromoCode")
     return {
@@ -113,7 +119,13 @@ def main() -> int:
     key = (os.environ.get("CLOUDRIFT_API_KEY") or args.key_file.read_text()).strip()
     info = _post(key, "account/info", None)
     transactions = _post(key, "account/transactions/list", None)["transactions"]
-    instances = _post(key, "instances/list", {"selector": {"ByTags": {"all": [args.job_id]}}})["instances"]
+    # A terminated rental drops out of the by-tag selector, so read the status listings
+    # (most recent first) and keep the ones tagged with the job.
+    instances = []
+    for statuses in (["Active", "Initializing", "Deactivating"], ["Inactive", "Failed"]):
+        data = {"selector": {"ByStatus": {"statuses": statuses, "limit": 100}}}
+        instances += [vm for vm in _post(key, "instances/list", data)["instances"]
+                      if args.job_id in (vm.get("tags") or [])]
     if not instances:
         print(f"44 refused: no rental tagged {args.job_id} on the account", file=sys.stderr)
         return 44

@@ -481,11 +481,12 @@ def test_receipt_merge_attaches_credit_evidence_only_for_the_same_job(tmp_path, 
 
 def _ledger(with_card: bool) -> list[dict]:
     rows = [
-        {"created_at": "2026-12-07T22:37:16Z", "amount": 100000, "info": "PromoCode: promo_code: joshua-grant-1000"},
+        {"created_at": "2026-12-07T22:37:16Z", "amount": 100000, "info": "PromoCode: promo_code: sample-grant-1000"},
         {"created_at": "2027-01-01T05:00:00Z", "amount": -129,
-         "info": {"Usage": {"resource_id": "vm-job", "resource_type": "Compute", "resource_name": "quiet-otter-1"}}},
+         # the ledger bills the executor id, not the instance id: the rental's name is the join
+         "info": {"Usage": {"resource_id": "executor-1", "resource_type": "Compute", "resource_name": "quiet-otter-1"}}},
         {"created_at": "2027-01-01T05:10:00Z", "amount": -7,
-         "info": {"Usage": {"resource_id": "vm-other", "resource_type": "Compute"}}},
+         "info": {"Usage": {"resource_id": "vm-other", "resource_type": "Compute", "resource_name": "loud-otter-2"}}},
     ]
     if with_card:
         rows.append({"created_at": "2026-12-20T00:00:00Z", "amount": 5000, "info": {"CardPayment": {}}})

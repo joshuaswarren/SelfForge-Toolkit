@@ -67,7 +67,9 @@ and the budgeted offers exactly as the dispatch tool builds them.
 The trainer bootstraps its own stack: it installs the pinned packages in place where pip may
 write (a Colab runtime) and otherwise builds a job venv and re-executes itself, so a fresh
 rental VM (Ubuntu + R580 driver, no torch in the system Python) works without ever forcing a
-system interpreter with `--break-system-packages`.
+system interpreter with `--break-system-packages`. It then runs in two stages: stage 1
+trains, evaluates, saves and hands over to a fresh process for the acceptance load (see
+below).
 
 ### What this dispatch host could and could not do (probes, 2027-01-01)
 
@@ -91,15 +93,36 @@ system interpreter with `--break-system-packages`.
   cost. The Forge dropped the reason on each re-queue (by design for automatic jobs); the
   refusals were read from the provider's HTTP error bodies.
 - **The balance is included credit.** `account/transactions/list`: one `PromoCode` credit of
-  100,000 cents (`joshua-grant-1000`, 2026-12-07) and 374 `Usage` debits; no card payment or
+  100,000 cents (2026-12-07) and 374 `Usage` debits; no card payment or
   top-up entry. Balance before this dispatch: 42,200 cents (04:37:37Z). Today's other Forge
   jobs on the account (`dh-5527028f…`, `dh-110d0c4c…`) and the Gen-8.3 30B/12B rentals bill at
   the same variant's rate, which is how the covered variant was identified.
 - **No Python 3.11 sync bug here.** The dispatch host runs the Darkhorse `origin/main`
   checkout (`~/src/darkhorse-g54`) under a Python 3.14 venv, so `sync_artifacts` uses the
-  3.12+ `delete_on_close` API unchanged. The host's synced ssh config pins `IdentityAgent` to
-  a macOS 1Password socket, so the worker ran under a temporary `HOME` whose ssh config offers
-  only the registered `cloudrift-grant` key, with all Forge state under a temporary XDG home.
+  3.12+ `delete_on_close` API unchanged. All Forge state (queue, runs, leases, inbox) lived
+  under a temporary XDG home, so the host's own Crew and queue state were never touched.
+- **The provider's ssh needed two dispatch-host workarounds, both scoped to the worker.**
+  The first two rentals (`dh-ec095b6f…`, `dh-e56fa764…`) were torn down at the provider's
+  first ssh with exit 255; the stderr, captured by a logging wrapper around the Forge's
+  `SSHGPU._run`, was `REMOTE HOST IDENTIFICATION HAS CHANGED` for `[internal.xamir.ai]:<port>`:
+  the node reuses that internal hostname for every rental and each VM has a fresh host key, so
+  the host's real `known_hosts` (and its `IdentityAgent` pinned to a macOS 1Password socket)
+  reject the VM, and OpenSSH resolves `~/.ssh` from the passwd entry, not `$HOME`, so a
+  temporary `HOME` is never read. The worker therefore ran with an `ssh` shim first on its
+  `PATH` that passes `-F` with a dedicated config (the registered `cloudrift-grant` identity,
+  `UserKnownHostsFile /dev/null`), leaving the user's ssh files untouched. The shim also
+  retries the provider's allocation-phase `nvidia-smi` probe and the `train.py` upload on ssh
+  exit 255 for up to 10 minutes, the readiness wait the Forge lacks for a freshly rented VM
+  (its own `cloudrift_gen5.sh` loops on ssh for up to 15 minutes). The upstream fix belongs in
+  Darkhorse's CloudRift provider.
+- **The acceptance load runs in a fresh process.** The third rental (`dh-6a97a725d…`) trained,
+  evaluated and saved the adapter, then was OOM-killed (exit 137) at the in-process reload:
+  the training process still owned the 38 GiB CPU-resident n-gram table, and a second copy
+  does not fit beside it in 70 GiB. Stage 1 now records its measurements in
+  `checkpoints/stage1.json` and `execv`s the same file (`--acceptance`, same pid the Forge
+  polls); stage 2 is a fresh process that reloads the base and the saved adapter from disk,
+  runs the acceptance generation and writes `run_receipt.json`. The fourth rental
+  (`dh-57db786d…`) succeeded that way.
 
 ## What the job produces
 
@@ -116,15 +139,54 @@ acceptance field:
   CPU-resident n-gram table tensor names;
 - `training.final_train_loss`, `training.eval_loss`, the LoRA module count and layer list;
 - `checkpoint.adapter_model_safetensors_sha256` and per-file digests;
-- `generation_check` - the acceptance load: the saved adapter is reloaded fresh from disk and
-  completes one real greedy generation from a val prompt (direct-reply prompt), with the
-  prompt/output SHA-256 and token counts;
+- `generation_check` - the acceptance load: the saved adapter is reloaded from disk by a fresh
+  process (`reloaded_by`) and completes one real greedy generation from a val prompt
+  (direct-reply prompt), with the prompt/output SHA-256 and token counts;
 - `placement` - the worker preflight readings (GPU, GPU memory, host RAM, disk) and the
   measured peak GPU allocation.
 
 ## Results
 
-RESULTS_PLACEHOLDER
+Forge job `dh-57db786d6e114a63996f13a84abecf54` - queue row state `succeeded`, tier `paid_cloud`, provider
+`cloudrift`, GPU `rtxpro6000-7-72-750-xam.1`, queued 2027-01-01T05:51:05Z, exit code 0 at
+2027-01-01T06:19:09Z. Full receipt in `data/receipts/gen83_35b_a3b_forge_receipt.json`, ledger
+evidence in `data/receipts/gen83_35b_a3b_credit.json`, the whole dispatch history (8 rows) in
+`data/receipts/gen83_35b_a3b_compute_queue.json`.
+
+| acceptance field | value |
+| --- | --- |
+| Forge job | `dh-57db786d6e114a63996f13a84abecf54`, state `succeeded`, tier `paid_cloud`, GPU `NVIDIA RTX PRO 6000 Blackwell Workstation Edition` |
+| dataset hash | `c60cd5fe8f39f3a0c79a120d3c9605431288dd7a644e9f2e92889a268478efab` (re-verified by the job from the committed corpus bytes; 649 train / 80 val, masking {'assistant_tail': 729}, thinking scaffold masked on 729 rows) |
+| base-model revision | `Qwen/Qwen4-35B-A3B` @ `c93e56b88723044caa5fb44d752795e41f7a0cc8` (snapshot `config.json` sha256 `14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba`, 105.84 GiB; n-gram table on CPU: `model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight`) |
+| LoRA scope | 40 modules on layers [3, 7, 11, 15, 19, 23, 27, 31, 35, 39], verified against the trainable parameter names (13,762,560 trainable of 55,978,399,600) |
+| final training loss | `1.709399` (mean of the last 10 optimizer steps; 82 steps, 649 micro-batches, 485.1 s) |
+| eval loss | `1.966571` over the 80 held-back val rows |
+| checkpoint | PEFT adapter, `adapter_model.safetensors` sha256 `ac7eedc81d350155cc7ce0148cfa599de9446f25075d10a1216b81eb11770bf9` |
+| acceptance load + generation | adapter reloaded from disk by a fresh process (execv; stage 2 took 59.9 s including a 47 s NF4 reload); one real greedy 128-token generation from val row `lxe/speculative/rejected-drafter-alternatives-survey` (direct-reply prompt, output sha256 `28ab81769e431cee68f339b1b042ebe71379d280eb74538e16c9eb014cb9e6f4`, 8.89 s) |
+| worker placement | NVIDIA RTX PRO 6000 Blackwell Workstation Edition with 94.97 GiB, 67.35 GiB RAM available, 745.87 GiB disk free; measured peak GPU allocation 66.59 GiB; bootstrap 83.3 s, job 1627.8 s |
+| cost and coverage | 0.93 USD of provider-measured usage (debit posted 2027-01-01T06:19:48Z) against the CloudRift promotional balance, i.e. included credit: `covered_by_included_credit: true`; balance 420.90 to 419.88 USD across the run (the 9-cent difference is other lanes' concurrent usage); the ledger's only credit entry is the PromoCode grant and it carries 0 card payments. Forge tier `paid_cloud` with a hard `budget_usd` 6.50 cap (Forge time x price estimate 0.926959 USD); the cap is two orders of magnitude below the balance, so no card could be charged |
+| environment | torch 2.16.0+cu132, transformers 5.27.1, peft 0.22.0, bitsandbytes 0.51.0, Python 3.12.3 |
+
+The trained checkpoint stays in the synced `checkpoints.tar` (sha256
+`092caca1c5310f61d9648d417f84681e9b402d4fe5744008f4f6bf30e9991bb1`) under `forge/runs/dh-57db786d6e114a63996f13a84abecf54/` on the dispatch host
+(copied from the hermetic run home to `~/.local/share/darkhorse/forge/runs/`, with the
+provider's refused-request and ssh error logs beside it); the receipt records its digests.
+Promotion against the Gen-8.2 baselines is the separate compare-and-promote gate.
+
+### Dispatch history on this host
+
+| job | dispatch | outcome | Forge estimate (USD) |
+| --- | --- | --- | --- |
+| `dh-d1206146c...` | Colab-pinned `free_only` probe | rejected at allocation: `FileNotFoundError` (no `colab` CLI) | - |
+| `dh-2d772184c...` | quota slice `l40s-24c-kn.1` (`free_only`) | cancelled after repeated server refusals (`No active allocation on this node for this account`) | 0.001 |
+| `dh-983b54d50...` | quota slice `rtxpro6000-7-72-750-xam.1` (`free_only`) | cancelled after 19 server refusals in total (`No active allocation on this node for this account`) | 0.001 |
+| `dh-f0bdf03e1...` | budgeted, standard free wait | rejected by the Forge: script digest changed after enqueue | - |
+| `dh-ec095b6f0...` | budgeted (`urgent`), rental 1 | rented, torn down at the provider's first ssh (exit 255: host-key mismatch) | 0.021 |
+| `dh-e56fa7646...` | budgeted, rental 2 | rented, torn down at the provider's first ssh (exit 255: host-key mismatch) | 0.019 |
+| `dh-6a97a725d...` | budgeted, rental 3 | trained, evaluated and saved the adapter, then OOM-killed (exit 137) at the in-process acceptance reload | 1.042 |
+| `dh-57db786d6...` | budgeted, rental 4 | **succeeded** (exit 0; Forge artifact + step contract met) | 0.927 |
+
+Ledger check: this job family's four rentals debited 203 cents in total (`nutty-machine-0011` -3, `greasy-wash-1433` -2, `tidy-lawyer-0490` -105, `fast-laugh-2581` -93), matching the Forge's estimates to within rounding; every other row cost nothing.
 
 ## Scope
 

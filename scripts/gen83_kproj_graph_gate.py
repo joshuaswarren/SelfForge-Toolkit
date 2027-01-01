@@ -1,0 +1,508 @@
+#!/usr/bin/env python3
+"""Goal G44 CI gate: Gen-8.3 configs exclude k_proj and the r=6 model graph loads cleanly.
+
+Checks:
+1. Every ``configs/gen83-*.json`` file parses and contains zero ``k_proj``
+   (or ``q/k/v/o``) weight targets, and ``configs/gen83-12b-dense-run.json``
+   pins ``lora_r == 6`` on ``q_proj`` and ``o_proj`` only.
+2. The 35B-A3B standalone trainer's ``select_targets`` excludes ``k_proj``.
+3. A real ``Gemma4UnifiedForConditionalGeneration`` tiny model graph (matching
+   ``google/gemma-4-12B-it``'s ``gemma4_unified`` architecture, offline)
+   attaches the ``r=6`` LoRA adapter from ``configs/gen83-12b-dense-run.json``,
+   contains zero ``k_proj`` tensors, passes a finite forward pass, saves to
+   safetensors, reloads fresh via ``PeftModel.from_pretrained``, matches
+   bit-for-bit, and merges cleanly with ``merge_and_unload(safe_merge=True)``.
+
+Usage:
+    python3 scripts/gen83_kproj_graph_gate.py negative-control
+    python3 scripts/gen83_kproj_graph_gate.py check
+    python3 scripts/gen83_kproj_graph_gate.py check --skip-graph
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import re
+import sys
+import tempfile
+from collections.abc import Mapping
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_CONFIGS = ROOT / "configs"
+REQUIRED_GEN83_CONFIGS = (
+    "gen83-12b-dense-run.json",
+    "gen83-30b-dense-run.json",
+    "gen83-35b-a3b-run.json",
+)
+R6_CONFIG_NAME = "gen83-12b-dense-run.json"
+EXPECTED_R6_RANK = 6
+EXPECTED_R6_BASE_REPO = "google/gemma-4-12B-it"
+
+FORBIDDEN_PATTERNS = (
+    re.compile(r"\bk_proj\b", re.IGNORECASE),
+    re.compile(r"\bq/k/v/o\b", re.IGNORECASE),
+    re.compile(r"\bq/k\b", re.IGNORECASE),
+)
+
+CANONICAL_LM_MODULES = (
+    "model.language_model.layers.0.self_attn.q_proj",
+    "model.language_model.layers.0.self_attn.k_proj",
+    "model.language_model.layers.0.self_attn.v_proj",
+    "model.language_model.layers.0.self_attn.o_proj",
+    "model.language_model.layers.0.mlp.gate_proj",
+    "model.language_model.layers.0.mlp.up_proj",
+    "model.language_model.layers.0.mlp.down_proj",
+    "model.visual.blocks.0.attn.q_proj",
+    "model.visual.blocks.0.attn.k_proj",
+    "model.visual.blocks.0.attn.o_proj",
+)
+
+
+def find_kproj_references(obj: Any, prefix: str = "") -> list[str]:
+    """Return every JSON path whose key or string value references k_proj."""
+    hits: list[str] = []
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            path = f"{prefix}.{key}" if prefix else str(key)
+            if any(rx.search(str(key)) for rx in FORBIDDEN_PATTERNS):
+                hits.append(f"{path} (key)")
+            hits.extend(find_kproj_references(value, path))
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            hits.extend(find_kproj_references(item, f"{prefix}[{idx}]"))
+    elif isinstance(obj, str):
+        for rx in FORBIDDEN_PATTERNS:
+            if rx.search(obj):
+                hits.append(f"{prefix}: {obj!r}")
+                break
+    return hits
+
+
+def validate_target_regex(
+    pattern: str,
+    *,
+    label: str,
+    required_suffixes: tuple[str, ...] = ("q_proj", "o_proj"),
+    forbidden_suffixes: tuple[str, ...] = ("k_proj",),
+) -> list[str]:
+    """Compile a target_modules regex and verify it never selects k_proj or vision modules."""
+    if not isinstance(pattern, str) or not pattern.strip():
+        raise ValueError(f"{label}: target_modules must be a non-empty regex string")
+    try:
+        rx = re.compile(pattern)
+    except re.error as exc:
+        raise ValueError(f"{label}: invalid target_modules regex: {exc}") from exc
+
+    matched = [name for name in CANONICAL_LM_MODULES if rx.search(name)]
+    if not matched:
+        raise ValueError(f"{label}: target_modules matches zero canonical language_model modules")
+    vision_hits = [name for name in matched if ".visual." in name]
+    if vision_hits:
+        raise ValueError(f"{label}: target_modules must not match vision modules: {vision_hits}")
+    for suffix in forbidden_suffixes:
+        bad = [name for name in matched if name.endswith(f".{suffix}")]
+        if bad:
+            raise ValueError(f"{label}: target_modules must not match {suffix}: {bad}")
+    for suffix in required_suffixes:
+        if not any(name.endswith(f".{suffix}") for name in matched):
+            raise ValueError(f"{label}: target_modules must match {suffix}; matched={matched}")
+    return matched
+
+
+def _check_35b_trainer_excludes_kproj(repo_root: Path) -> None:
+    trainer_path = repo_root / "scripts" / "gen83_35b_a3b_forge_train.py"
+    if not trainer_path.is_file():
+        return
+    spec = importlib.util.spec_from_file_location("_gen83_35b_trainer", trainer_path)
+    if spec is None or spec.loader is None:
+        raise ValueError(f"cannot load {trainer_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    linear = SimpleNamespace(weight=SimpleNamespace(ndim=2))
+    modules = [
+        (f"model.language_model.layers.3.self_attn.{p}", linear)
+        for p in ("q_proj", "k_proj", "v_proj", "o_proj")
+    ]
+    paths = mod.select_targets(modules, {3})
+    if any("k_proj" in p for p in paths):
+        raise ValueError(f"gen83_35b_a3b_forge_train.select_targets still selects k_proj: {paths}")
+    if set(paths) != {
+        "model.language_model.layers.3.self_attn.q_proj",
+        "model.language_model.layers.3.self_attn.v_proj",
+        "model.language_model.layers.3.self_attn.o_proj",
+    }:
+        raise ValueError(f"gen83_35b_a3b_forge_train.select_targets unexpected targets: {paths}")
+
+
+def validate_gen83_configs(configs_dir: Path, *, repo_root: Path | None = None) -> dict[str, Any]:
+    """Validate all Gen-8.3 configs contain no k_proj weights and 12B pins r=6 q/o."""
+    found = sorted(configs_dir.glob("gen83-*.json"))
+    found_names = {p.name for p in found}
+    missing = [name for name in REQUIRED_GEN83_CONFIGS if name not in found_names]
+    if missing:
+        raise ValueError(f"missing required Gen-8.3 config(s): {missing}")
+
+    r6_summary: dict[str, Any] = {}
+    for path in found:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not data:
+            raise ValueError(f"{path.name}: config must be a non-empty JSON object")
+
+        hits = find_kproj_references(data)
+        if hits:
+            raise ValueError(f"{path.name}: forbidden k_proj reference(s): {hits}")
+
+        training = data.get("training")
+        if path.name == R6_CONFIG_NAME:
+            if not isinstance(training, dict):
+                raise ValueError(f"{path.name}: missing training block")
+            lora_r = training.get("lora_r")
+            lora_alpha = training.get("lora_alpha")
+            if type(lora_r) is not int or lora_r != EXPECTED_R6_RANK:
+                raise ValueError(f"{path.name}: training.lora_r must be {EXPECTED_R6_RANK}, got {lora_r!r}")
+            if type(lora_alpha) is not int or lora_alpha <= 0:
+                raise ValueError(f"{path.name}: training.lora_alpha must be a positive int, got {lora_alpha!r}")
+            matched = validate_target_regex(
+                training.get("target_modules", ""),
+                label=path.name,
+                required_suffixes=("q_proj", "o_proj"),
+                forbidden_suffixes=("k_proj", "v_proj", "gate_proj", "up_proj", "down_proj"),
+            )
+            r6_summary = {
+                "path": path.name,
+                "lora_r": lora_r,
+                "lora_alpha": lora_alpha,
+                "target_modules": training["target_modules"],
+                "matched_canonical_modules": matched,
+            }
+        elif isinstance(training, dict) and "target_modules" in training:
+            validate_target_regex(
+                training["target_modules"],
+                label=path.name,
+                required_suffixes=("q_proj", "o_proj"),
+                forbidden_suffixes=("k_proj",),
+            )
+
+    if repo_root is not None:
+        _check_35b_trainer_excludes_kproj(repo_root)
+
+    return {
+        "configs_checked": [p.name for p in found],
+        "r6_config": r6_summary,
+    }
+
+
+def build_tiny_gemma4_unified(seed: int = 44):
+    """Instantiate an offline tiny Gemma4UnifiedForConditionalGeneration matching 12B layout."""
+    import torch
+    from transformers import (
+        Gemma4UnifiedConfig,
+        Gemma4UnifiedForConditionalGeneration,
+        Gemma4UnifiedTextConfig,
+        Gemma4UnifiedVisionConfig,
+    )
+
+    torch.manual_seed(seed)
+    text_cfg = Gemma4UnifiedTextConfig(
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        global_head_dim=16,
+        num_global_key_value_heads=1,
+        vocab_size=256,
+        max_position_embeddings=128,
+        layer_types=["sliding_attention", "full_attention"],
+        attention_k_eq_v=True,
+    )
+    vision_cfg = Gemma4UnifiedVisionConfig(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=16,
+    )
+    model = Gemma4UnifiedForConditionalGeneration(
+        Gemma4UnifiedConfig(text_config=text_cfg, vision_config=vision_cfg)
+    )
+    model.eval()
+    return model
+
+
+def validate_adapter_tensors(
+    state_dict: Mapping[str, Any],
+    *,
+    expected_rank: int = EXPECTED_R6_RANK,
+) -> dict[str, Any]:
+    """Verify an adapter state dict has zero k_proj keys, finite values, and exact rank."""
+    import torch
+
+    if not state_dict:
+        raise ValueError("adapter state dict is empty")
+    k_keys = [k for k in state_dict if "k_proj" in k.lower()]
+    if k_keys:
+        raise ValueError(f"adapter contains forbidden k_proj tensors: {k_keys}")
+
+    sides: dict[str, set[str]] = {}
+    for key, tensor in state_dict.items():
+        if not bool(torch.isfinite(tensor).all()):
+            raise ValueError(f"non-finite values in adapter tensor: {key}")
+        if ".lora_A." in key:
+            if tensor.ndim != 2 or tensor.shape[0] != expected_rank:
+                raise ValueError(f"{key}: expected rank {expected_rank} on dim 0, got shape {tuple(tensor.shape)}")
+            sides.setdefault(key.split(".lora_A.", 1)[0], set()).add("A")
+        elif ".lora_B." in key:
+            if tensor.ndim != 2 or tensor.shape[1] != expected_rank:
+                raise ValueError(f"{key}: expected rank {expected_rank} on dim 1, got shape {tuple(tensor.shape)}")
+            sides.setdefault(key.split(".lora_B.", 1)[0], set()).add("B")
+        else:
+            raise ValueError(f"unexpected non-LoRA adapter tensor key: {key}")
+
+    incomplete = [m for m, s in sides.items() if s != {"A", "B"}]
+    if incomplete:
+        raise ValueError(f"adapter modules missing lora_A or lora_B: {incomplete}")
+    if not any(m.endswith(".q_proj") for m in sides) or not any(m.endswith(".o_proj") for m in sides):
+        raise ValueError(f"adapter must cover q_proj and o_proj; got {sorted(sides)}")
+
+    return {
+        "rank": expected_rank,
+        "tensor_count": len(state_dict),
+        "adapted_modules": sorted(sides),
+    }
+
+
+def validate_r6_model_graph(config_path: Path) -> dict[str, Any]:
+    """Build, attach, save, reload, forward-pass, and merge the Gen-8.3 r=6 model graph."""
+    import torch
+    from peft import LoraConfig, PeftModel, get_peft_model, get_peft_model_state_dict
+    from safetensors.torch import load_file
+
+    cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    base_repo = cfg.get("base_model", {}).get("repo")
+    if base_repo != EXPECTED_R6_BASE_REPO:
+        raise ValueError(f"{config_path.name}: expected base_model.repo {EXPECTED_R6_BASE_REPO!r}, got {base_repo!r}")
+
+    training = cfg["training"]
+    lora_r = int(training["lora_r"])
+    lora_alpha = int(training["lora_alpha"])
+    lora_dropout = float(training["lora_dropout"])
+    target_modules = str(training["target_modules"])
+    if lora_r != EXPECTED_R6_RANK:
+        raise ValueError(f"{config_path.name}: expected lora_r == {EXPECTED_R6_RANK}, got {lora_r}")
+
+    base = build_tiny_gemma4_unified(seed=44)
+    torch.manual_seed(44)
+    input_ids = torch.randint(0, 256, (1, 8))
+    with torch.no_grad():
+        base_logits = base(input_ids=input_ids).logits
+
+    lora = LoraConfig(
+        r=lora_r,
+        lora_alpha=lora_alpha,
+        lora_dropout=lora_dropout,
+        bias="none",
+        task_type="CAUSAL_LM",
+        target_modules=target_modules,
+    )
+    peft_model = get_peft_model(base, lora)
+    peft_model.eval()
+
+    # Give lora_B deterministic non-zero weights so save/reload/merge cannot pass as a no-op.
+    gen = torch.Generator().manual_seed(44)
+    with torch.no_grad():
+        for name, param in peft_model.named_parameters():
+            if param.requires_grad and ".lora_B." in name:
+                param.copy_(torch.randn(param.shape, generator=gen, dtype=param.dtype) * 0.05)
+
+    trainable_names = [n for n, p in peft_model.named_parameters() if p.requires_grad]
+    if not trainable_names:
+        raise ValueError("r=6 PEFT graph has zero trainable parameters")
+    k_trainable = [n for n in trainable_names if "k_proj" in n.lower()]
+    if k_trainable:
+        raise ValueError(f"r=6 PEFT graph has trainable k_proj parameters: {k_trainable}")
+
+    live_sd = get_peft_model_state_dict(peft_model)
+    live_info = validate_adapter_tensors(live_sd, expected_rank=EXPECTED_R6_RANK)
+
+    with torch.no_grad():
+        logits_before = peft_model(input_ids=input_ids).logits
+    if tuple(logits_before.shape) != (1, 8, 256) or not bool(torch.isfinite(logits_before).all()):
+        raise ValueError("r=6 PEFT graph forward pass produced invalid logits")
+    if bool(torch.equal(logits_before, base_logits)):
+        raise ValueError("r=6 PEFT graph forward pass was a no-op (identical to base logits)")
+
+    with tempfile.TemporaryDirectory(prefix="gen83-r6-graph-") as tmp:
+        adapter_dir = Path(tmp) / "adapter"
+        peft_model.save_pretrained(adapter_dir)
+
+        saved_cfg = json.loads((adapter_dir / "adapter_config.json").read_text(encoding="utf-8"))
+        if saved_cfg.get("r") != EXPECTED_R6_RANK:
+            raise ValueError(f"saved adapter_config.json has r={saved_cfg.get('r')!r}, expected {EXPECTED_R6_RANK}")
+        if find_kproj_references(saved_cfg):
+            raise ValueError(f"saved adapter_config.json references k_proj: {saved_cfg}")
+
+        saved_sd = load_file(str(adapter_dir / "adapter_model.safetensors"))
+        validate_adapter_tensors(saved_sd, expected_rank=EXPECTED_R6_RANK)
+
+        fresh_base = build_tiny_gemma4_unified(seed=44)
+        reloaded = PeftModel.from_pretrained(fresh_base, adapter_dir, local_files_only=True)
+        reloaded.eval()
+        reloaded_sd = get_peft_model_state_dict(reloaded)
+        if reloaded_sd.keys() != saved_sd.keys() or not all(
+            torch.equal(saved_sd[k], reloaded_sd[k]) for k in saved_sd
+        ):
+            raise ValueError("reloaded r=6 adapter tensors differ from saved safetensors")
+
+        with torch.no_grad():
+            logits_reloaded = reloaded(input_ids=input_ids).logits
+        if not bool(torch.allclose(logits_before, logits_reloaded, atol=1e-5)):
+            raise ValueError("reloaded r=6 model graph logits diverge from pre-save logits")
+
+        merged = reloaded.merge_and_unload(safe_merge=True)
+        merged.eval()
+        with torch.no_grad():
+            logits_merged = merged(input_ids=input_ids).logits
+        if tuple(logits_merged.shape) != (1, 8, 256) or not bool(torch.isfinite(logits_merged).all()):
+            raise ValueError("merged r=6 model graph forward pass produced invalid logits")
+
+    return {
+        "base_model": base_repo,
+        "lora_r": lora_r,
+        "lora_alpha": lora_alpha,
+        "k_proj_tensors": 0,
+        "adapter_tensor_count": live_info["tensor_count"],
+        "adapted_module_count": len(live_info["adapted_modules"]),
+        "adapted_modules": live_info["adapted_modules"],
+        "reloaded_bit_exact": True,
+        "merged_forward_finite": True,
+    }
+
+
+def _expect_failure(label: str, fn) -> str:
+    try:
+        fn()
+    except ValueError as exc:
+        return f"PASS ({label}): rejected with {exc}"
+    raise AssertionError(f"negative control {label!r} unexpectedly passed")
+
+
+def run_negative_controls(configs_dir: Path) -> list[str]:
+    """Prove every planted k_proj or rank regression is rejected."""
+    results: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="gen83-kproj-neg-") as tmp:
+        base_dir = Path(tmp) / "base"
+        base_dir.mkdir()
+        for src in sorted(configs_dir.glob("gen83-*.json")):
+            (base_dir / src.name).write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+
+        def mutated_dir(name: str, file_name: str, mutator):
+            d = Path(tmp) / name
+            d.mkdir()
+            for src in sorted(base_dir.glob("gen83-*.json")):
+                data = json.loads(src.read_text(encoding="utf-8"))
+                if src.name == file_name:
+                    mutator(data)
+                (d / src.name).write_text(json.dumps(data, indent=2), encoding="utf-8")
+            return d
+
+        results.append(_expect_failure(
+            "12b-reintroduce-k_proj",
+            lambda: validate_gen83_configs(mutated_dir(
+                "c1", "gen83-12b-dense-run.json",
+                lambda d: d["training"].__setitem__("target_modules", r".*language_model.*\.(q_proj|k_proj|o_proj)$"),
+            )),
+        ))
+        results.append(_expect_failure(
+            "30b-reintroduce-k_proj",
+            lambda: validate_gen83_configs(mutated_dir(
+                "c2", "gen83-30b-dense-run.json",
+                lambda d: d["training"].__setitem__(
+                    "target_modules",
+                    r".*language_model.*\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)$",
+                ),
+            )),
+        ))
+        results.append(_expect_failure(
+            "35b-reintroduce-qkvo",
+            lambda: validate_gen83_configs(mutated_dir(
+                "c3", "gen83-35b-a3b-run.json",
+                lambda d: d["training"].__setitem__("lora_targets", "q/k/v/o projections only"),
+            )),
+        ))
+        results.append(_expect_failure(
+            "12b-rank-drift-r64",
+            lambda: validate_gen83_configs(mutated_dir(
+                "c4", "gen83-12b-dense-run.json",
+                lambda d: d["training"].__setitem__("lora_r", 64),
+            )),
+        ))
+        results.append(_expect_failure(
+            "12b-target-drift-v_proj",
+            lambda: validate_gen83_configs(mutated_dir(
+                "c5", "gen83-12b-dense-run.json",
+                lambda d: d["training"].__setitem__("target_modules", r".*language_model.*\.(q_proj|v_proj|o_proj)$"),
+            )),
+        ))
+        results.append(_expect_failure(
+            "12b-vision-leak",
+            lambda: validate_gen83_configs(mutated_dir(
+                "c6", "gen83-12b-dense-run.json",
+                lambda d: d["training"].__setitem__("target_modules", r".*\.(q_proj|o_proj)$"),
+            )),
+        ))
+        missing_dir = Path(tmp) / "c7"
+        missing_dir.mkdir()
+        results.append(_expect_failure(
+            "missing-required-configs",
+            lambda: validate_gen83_configs(missing_dir),
+        ))
+        results.append(_expect_failure(
+            "regex-wildcard-matching-k_proj",
+            lambda: validate_target_regex(r".*language_model.*_proj$", label="wildcard"),
+        ))
+
+    return results
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    for name in ("check", "negative-control"):
+        p = sub.add_parser(name)
+        p.add_argument("--configs-dir", type=Path, default=DEFAULT_CONFIGS)
+        if name == "check":
+            p.add_argument(
+                "--skip-graph",
+                action="store_true",
+                help="Validate configs only (skip live torch/transformers/peft r=6 model graph load).",
+            )
+    args = parser.parse_args(argv)
+
+    try:
+        if args.cmd == "negative-control":
+            controls = run_negative_controls(args.configs_dir)
+            for line in controls:
+                print(line)
+            print(f"negative-control: {len(controls)}/{len(controls)} ok")
+            return 0
+
+        config_report = validate_gen83_configs(args.configs_dir, repo_root=ROOT)
+        report: dict[str, Any] = {"configs": config_report}
+        if not args.skip_graph:
+            report["r6_model_graph"] = validate_r6_model_graph(args.configs_dir / R6_CONFIG_NAME)
+        print(json.dumps(report, indent=2))
+        return 0
+    except Exception as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

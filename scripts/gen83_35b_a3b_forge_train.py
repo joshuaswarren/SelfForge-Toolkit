@@ -70,13 +70,14 @@ SNAPSHOT_PATTERNS = ["config.json", "generation_config.json", "model.safetensors
 
 START = time.time()
 
-# Only direct children of text-stack attention modules (selfforge/lora_scope.py).
-# This deliberately cannot select a vision tower, MTP layer, MoE expert, router,
-# indexer, PLE table or linear-attention projection.
+# Only direct children of text-stack attention modules (selfforge/lora_scope.py),
+# with k_proj excluded for Gen-8.3 (Goal G44). This deliberately cannot select
+# a vision tower, MTP layer, MoE expert, router, indexer, PLE table, k_proj, or
+# linear-attention projection.
 TEXT_PROJECTION = re.compile(
     r"(?:(?:model\.)?(?:language_model|text_model)\.(?:model\.)?|model\.|transformer\.)?"
     r"layers\.(\d+)\.(?:self_attn|attention|attn)\."
-    r"(?:q_proj|k_proj|v_proj|o_proj|qkv_proj|qkv|query_key_value|out_proj|dense|Wqkv)"
+    r"(?:q_proj|v_proj|o_proj|qkv_proj|qkv|query_key_value|out_proj|dense|Wqkv)"
 )
 FULL_ATTENTION = frozenset({"full_attention", "indexed_attention"})
 THINK_OPEN, THINK_CLOSE, IM_END = "<think>", "</think>", "<|im_end|>"

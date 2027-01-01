@@ -21,6 +21,7 @@ from test_swap_replay import LLAMA, QWEN, llama3_file, qwen2_file
 pytest.importorskip("tokenizers")
 WHEN = "2026-12-30T00:00:00Z"
 PINNED = dict(gate.TOKENIZERS)
+RUN = ROOT / "data/receipts/swap_replay_two_model_2027-01-01.json"
 
 
 @pytest.fixture
@@ -111,3 +112,24 @@ def test_the_pins_are_the_workflows():
         assert url in workflow and f"{digest}  $RUNNER_TEMP/{name}" in workflow
     assert "dependencies = [\"tokenizers==0.23.3\"]" in Path(gate.__file__).read_text()
     assert "'tokenizers==0.23.3'" in workflow
+
+
+def test_the_committed_run_names_its_inputs_and_passes_every_suite_on_both_swaps():
+    run = json.loads(RUN.read_text())
+    assert run["command"] in (ROOT / "docs/swap-replay.md").read_text()
+    assert len(run["commit"]) == 40 and run["exit_code"] == 0
+    # `receipt` is what the command wrote: its own serialization gives back the same bytes.
+    receipt = run["receipt"]
+    written = json.dumps(receipt, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n"
+    assert hashlib.sha256(written.encode()).hexdigest() == run["receipt_sha256"]
+    assert gate.full_pass(receipt) and receipt["gate"]["pass"] and receipt["gate"]["reference"] == "gate"
+
+    assert [swap["model"] for swap in run["swaps"]] == [LLAMA, QWEN]
+    for swap, entry in zip(run["swaps"], receipt["swaps"], strict=True):
+        _, url, digest = PINNED[swap["model"]]
+        assert f"/{swap['revision_repo']}/resolve/{swap['revision']}/" in url
+        assert swap["tokenizer_sha256"] == entry["tokenization"]["tokenizer_sha256"] == digest
+        assert swap["suites"] == entry["suites"]
+        assert [suite["kind"] for suite in swap["suites"]] == ["workflow_eval", "failure_dataset", "memory_recall"]
+        for suite in swap["suites"]:
+            assert suite["total"] > 0 and suite["failed"] == 0 and suite["passed"] == suite["total"]

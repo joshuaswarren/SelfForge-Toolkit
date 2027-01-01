@@ -1,0 +1,23 @@
+# G21 free training session: sampler dry-run rehearsal (offline).
+#
+# Fireworks free tier https://docs.fireworks.ai/fine-tuning/training-api/free-training :
+# trainer tokens and rollout sampling from the run's checkpoints are free while
+# the training run is active. Sampling after the session ends and base-model
+# sampling are billed at paid rates. The session ends 2027-01-07 00:00 UTC
+# (exclusive; selfforge.fireworks_free.FIREWORKS_FREE_PROMO_END), and
+# tools/fireworks_sampler.py keeps the shared 300-request ceiling.
+
+base_model = "accounts/fireworks/models/inkling-2-small"
+training_tier = "free"
+sampling = "active-run-checkpoint"
+
+# One slot is one checkpoint sample: the canonical kernel prompt is sampled
+# once per slot, 300 times, so every draw is a distinct rollout candidate and
+# the count stays inside tools.fireworks_sampler.MAX_ROLLOUTS (300).
+samples_per_prompt = 300
+max_tokens = 512
+
+# Fill every slot with checkpoint samples of one canonical kernel prompt.
+prompts = [
+    "Write a PyTorch rmsnorm forward for bf16 [rows=8192, cols=4096] with an eps of 1e-6, a fused fp32 accumulation and a residual add; then explain the tiling you chose.",
+]

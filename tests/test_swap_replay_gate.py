@@ -285,6 +285,21 @@ def test_a_drop_that_loses_a_frozen_swap_fails(folder, tmp_path, monkeypatch, ca
     assert f"DEVIATION: {GEMMA4}: " in captured.err
 
 
+@pytest.mark.parametrize("part", ["evals", "failures", "memory"])
+def test_a_suite_skipped_for_one_swap_is_refused_and_not_filled_in(folder, tmp_path, monkeypatch, capsys, part):
+    """The untokenized results pass, so standing in for the skipped ones they would read as 100%."""
+    replay = gate.sr.replay_tokens
+
+    def skipping(*args):
+        skip = args[-1].sha256 == gate.load_models(gate.MANIFEST)[GEMMA4][2]
+        return {**replay(*args), **({part: None} if skip else {})}
+    monkeypatch.setattr(gate.sr, "replay_tokens", skipping)
+    out = tmp_path / "parity.json"
+    assert gate.main(["--out", str(out), "--tokenizer-dir", str(folder)]) == 1
+    assert f"{GEMMA4}: the {part} were not replayed through its tokenizer" in capsys.readouterr().err
+    assert not out.exists()
+
+
 def test_the_committed_baseline_freezes_the_four_swaps_and_cannot_be_without_a_list():
     baseline = json.loads(gate.BASELINE.read_text())
     assert set(FOUR) <= set(baseline["swaps"]) <= set(PINNED)
@@ -301,7 +316,10 @@ def test_ci_runs_on_a_manifest_change_and_reads_its_models_from_it():
     job = workflow["jobs"]["replay"]
     steps = {step["id"]: step for step in job["steps"] if "id" in step}
     for name in ("tokenizers", "gate"):
-        assert "if" not in steps[name] and not steps[name].get("continue-on-error")
+        assert not steps[name].get("continue-on-error")
+    assert "if" not in steps["tokenizers"]
+    # After a failed earlier step too: a regressed suite fails the two-model steps first.
+    assert steps["gate"]["if"] == "${{ !cancelled() && steps.tokenizers.outcome == 'success' }}"
     assert not job.get("continue-on-error")
     # No second list of pins to forget: the workflow names no tokenizer URL.
     assert "huggingface.co" not in WORKFLOW.read_text()
@@ -334,7 +352,9 @@ def test_ci_fetches_each_manifest_tokenizer_and_stops_on_another_digest(tmp_path
         "curl": 'echo "${@: -1}" > "$5"\n',
         "sha256sum": f'read -r line; echo "$line" >> "$MOCK/checked"; [[ {int(bad)} == 0 || $line != *qwen2.json ]]\n'})
     checked = (tmp_path / "checked").read_text().splitlines()
-    pins = list(PINNED.values())[:2 if bad else None]
+    pins = list(PINNED.values())
+    if bad:
+        pins = pins[:[name for name, _, _ in pins].index("qwen2.json") + 1]
     assert (done.returncode != 0) is bad, done.stderr
     assert checked == [f"{digest}  {temp / name}" for name, _, digest in pins]
     assert [(temp / name).read_text().strip() for name, _, _ in pins] == [url for _, url, _ in pins]

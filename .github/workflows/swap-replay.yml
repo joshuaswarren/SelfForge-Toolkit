@@ -84,7 +84,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 -m pip install 'tokenizers==0.23.3'
+          python3 -m pip install 'tokenizers==0.23.3' pytest PyYAML
           jq -er '.models[] | [.tokenizer.file, .tokenizer.url, .tokenizer.sha256] | @tsv' data/base-model-manifest.json |
             while IFS=$'\t' read -r file url sha256; do
               curl -fsSL --retry 3 -o "$RUNNER_TEMP/$file" "$url"
@@ -209,11 +209,12 @@ jobs:
           exit "$rc"
       - name: Check Llama-3 token ids and verify the gate rejects bad receipts and the historical 155/158 pack
         run: |
-          python3 -m pip install pytest PyYAML
           LLAMA3_TOKENIZER="$RUNNER_TEMP/llama3.json" QWEN2_TOKENIZER="$RUNNER_TEMP/qwen2.json" \
             python3 -m pytest -v tests/test_swap_replay.py -k 'real_llama3_token_ids or test_ci_'
       - name: Replay every base model in the manifest against the frozen baseline, and the negative control
         id: gate
+        # A regressed suite fails an earlier step too; this one names each deviation, so it still runs.
+        if: ${{ !cancelled() && steps.tokenizers.outcome == 'success' }}
         run: |
           rc=0
           python3 scripts/swap_replay_gate.py --tokenizer-dir "$RUNNER_TEMP" --out "$RUNNER_TEMP/gate.json" || rc=$?

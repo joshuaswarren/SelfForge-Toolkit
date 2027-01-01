@@ -21,7 +21,7 @@ drop a base model, add an entry. That change alone starts the `g07/swap-replay-p
 and again on `main`), which downloads every pinned tokenizer and replays every entry. A model without a
 token layout in `selfforge/swap_tokens.py` is refused, because its replay would match without tokenizing
 anything; add the layout in the same PR. The two-model steps and their live receipts stay on Llama-3-8B
-and Qwen2-7B, so those two entries must remain.
+and Qwen2-7B, so those two entries must remain, with the file names `llama3.json` and `qwen2.json`.
 
 The check fails when any suite deviates from `data/swap-replay-gate/baseline.json`. For each suite that
 file freezes the passed, failed and total counts every swap must give, and the SHA-256 of the inputs: the

@@ -117,14 +117,50 @@ tokens, the sixth never left its reasoning block and was dropped as `empty answe
 The two 512-token 12B-Dense rows of a first pass (GPU compute buffers, before `--device none`) and the
 collector summaries of every run are in the research notebook, not in the sample.
 
+## Training trigger: the harvest as the input of the next RSI iteration
+
+`corpus` turns a verified harvest into the input of the scheduled training triggers. For every loop model it
+writes a Gen-6 corpus under `<out-dir>/<model>/` from that model's own rows, so the next iteration of each model
+trains on what that model answered:
+
+```bash
+python3 scripts/rsi_trace_harvest.py corpus --out-dir corpus traces.jsonl
+```
+
+| File | Content |
+|---|---|
+| `train.jsonl` | the replay rows `replay_curator.py` keeps of the model's rows (`replay: true`, `replay_source: base-self-generated`, `replay_kind: general`, `model:` the proposer): the same gate as `curate`, so a cut-off answer (`finish_reason: length`), a loop or a chat without an answer is dropped and counted under `dropped` |
+| `rl_prompts.jsonl` | the prompt of every kept trace in the shape `gen6_rl_dryrun.py` reads, with `verifier.kind: none`: the harvest is not graded, so Stage-2 RL has nothing to verify and the loader counts each row under `no_verifier` |
+| `harvest.json` | the files with their sha256, the proposer, what was kept and dropped, and `next_rsi_iteration` |
+
+`next_rsi_iteration` is the loop turn after the latest one the rows carry (the harvester writes `turn: 1`, so
+the committed sample feeds iteration 2). The base the iteration trains is the one proposer name behind the
+model's rows; two names mean two generations are mixed and the run is refused (44). Every file is verified
+first: a finding, a model without a row, or a model without a kept row is `ok` false and nothing is written
+(exit 1); `--out-dir` must not exist (44).
+
+`scripts/g43_training_trigger_dryrun.py` runs this on `--harvest` (default `data/rsi_trace_harvest_sample/traces.jsonl`),
+hands each model's corpus to `scripts/colab_g4_notebook.py` once, with `--model` set to that model's proposer, and
+plans the Fireworks free-training request with the same files as its `dataset`. Its receipt,
+`g43-training-trigger-dryrun.json`, names the input under `input_source`: the kind (`local-trace-harvest`), the
+collector, each file with its sha256, what every model kept, and the iteration it feeds; each Colab G4 row
+carries the `train.jsonl` and `rl_prompts.jsonl` digests the pipeline saw. A harvest that does not verify fails
+the run (exit 1) and no trigger is invoked; nothing stands in for it. The real `colab-g4` scheduler runs the same
+two steps: `corpus`, then `colab_g4_notebook.py --corpus corpus/<model> --model <proposer> ...`.
+
 ## Tests
 
 `tests/test_rsi_trace_harvest.py` runs against fakes behind the `asker`/`lister` seams: rows pass
 `trace_verifier.rsi_findings` and both `clean_trace_loader` kinds, the replay curator keeps them as general
-replay, the slug check, the resume rules, every refusal, and the `verify` exit codes.
+replay, the slug check, the resume rules, every refusal, and the `verify` exit codes. `corpus` is covered on the
+same fakes: the replay rows match what `replay_curator.py` keeps, cut-off answers are dropped and counted, the RL
+shard carries no verifier, two proposers and an existing `--out-dir` refuse, and nothing is written unless every
+model keeps a row. `tests/test_g43_training_trigger_dryrun.py` runs the trigger on the committed sample and
+checks the receipt's `input_source` and the per-model Colab G4 rows, and that a damaged or one-model harvest
+fails the run without invoking the trigger.
 
 ```sh
-python3 -m pytest tests/test_rsi_trace_harvest.py -q
+python3 -m pytest tests/test_rsi_trace_harvest.py tests/test_g43_training_trigger_dryrun.py -q
 ```
 
 ## Limits

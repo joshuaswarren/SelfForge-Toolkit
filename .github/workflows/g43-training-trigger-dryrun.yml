@@ -1,8 +1,10 @@
 name: G43 training trigger dry-run
 
 # Daily scheduler rehearsal: no cloud job is launched and no provider credential
-# is used. The artifact proves the Colab G4 notebook wiring, the exact Fireworks
-# API-client request, and the exclusive 2027-01-07 UTC promo-expiry gate.
+# is used. Its input is the committed local trace harvest. The artifact proves
+# that the Colab G4 notebook driver runs on a corpus built from that harvest for
+# every loop model, that the exact Fireworks API-client request names the same
+# harvest as its dataset, and the exclusive 2027-01-07 UTC promo-expiry gate.
 on:
   schedule:
     - cron: "23 5 * * *"
@@ -15,10 +17,14 @@ on:
       - "scripts/colab_g4_notebook.py"
       - "scripts/gen6_pipeline.py"
       - "scripts/promote_flagship.py"
+      - "scripts/rsi_trace_harvest.py"
+      - "scripts/replay_curator.py"
+      - "scripts/trace_verifier.py"
       - "configs/fireworks-594b-lora.toml"
       - "selfforge/fireworks_594b.py"
       - "selfforge/fireworks_free.py"
       - "selfforge/rsi.py"
+      - "data/rsi_trace_harvest_sample/**"
       - "tests/test_g43_training_trigger_dryrun.py"
   pull_request:
     paths:
@@ -27,10 +33,14 @@ on:
       - "scripts/colab_g4_notebook.py"
       - "scripts/gen6_pipeline.py"
       - "scripts/promote_flagship.py"
+      - "scripts/rsi_trace_harvest.py"
+      - "scripts/replay_curator.py"
+      - "scripts/trace_verifier.py"
       - "configs/fireworks-594b-lora.toml"
       - "selfforge/fireworks_594b.py"
       - "selfforge/fireworks_free.py"
       - "selfforge/rsi.py"
+      - "data/rsi_trace_harvest_sample/**"
       - "tests/test_g43_training_trigger_dryrun.py"
 
 permissions:

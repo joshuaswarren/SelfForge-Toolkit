@@ -45,9 +45,9 @@ class TrainingConfig:
         # A partial final batch still needs a whole step slot.
         return (self.max_tokens + self.tokens_per_step - 1) // self.tokens_per_step
 
-    def plan(self, today: date | None = None) -> dict:
+    def plan(self, today: date | None = None, dataset: dict | None = None) -> dict:
         request = fw.plan_free_training_request(
-            self.base_model, rank=self.lora_rank, alpha=self.lora_alpha, today=today
+            self.base_model, rank=self.lora_rank, alpha=self.lora_alpha, today=today, dataset=dataset
         )
         # These are local limits, not SDK factory or sampler arguments.
         request["budget"] = {

@@ -78,22 +78,28 @@ def plan_free_training_request(
     rank: int = 32,
     alpha: int | None = None,
     today: date | None = None,
+    dataset: dict | None = None,
 ) -> dict[str, object]:
     """Offline invocation plan for one free training run, or a pre-connect refusal.
 
     The scheduled-trigger dry run uses this to prove which Fireworks API client
     call would be made without opening a network connection. It applies the same
     model and promo-expiry gate as ``FireworksFreeClient`` before returning the
-    exact factory arguments the real client uses.
+    exact factory arguments the real client uses. ``dataset`` is recorded in the
+    plan when given: what ``forward_backward`` would draw its batches from (the
+    scheduled trigger names the local trace harvest), never passed to the factory.
     """
     _require_free_training(base_model, today)
-    return {
+    plan: dict[str, object] = {
         "api_client": "fireworks.training.sdk.FiretitanServiceClient",
         "base_url": f"https://{_HOST}/training/v1/serverless",
         "method": "create_lora_training_client",
         "kwargs": training_client_kwargs(base_model, rank, alpha),
         "training_calls": ["forward_backward", "optim_step"],
     }
+    if dataset is not None:
+        plan["dataset"] = dataset
+    return plan
 
 
 def issue_plan_invocation(plan: dict[str, object], service) -> tuple[object, list[str]]:

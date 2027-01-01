@@ -613,6 +613,9 @@ licenses + provenance beside each tree):
   a matching local CUDA, Metal or unit pass; `ci` runs its positive and
   negative controls on every PR
 - `scripts/verify_model.py` — generation + 0/10 refusal gate
+- `scripts/fireworks_594b_client.py` — Fireworks 594B rollout sampling with
+  hard $0 free-tier quota tracking and a session receipt at 300+ rollouts
+  (`docs/fireworks-594b-sampling.md`)
 - `scripts/eval_heldout.py` — frozen held-out + safety/format probes
 - `scripts/heldout_math.py` — frozen held-out math split (56 tasks across 8
   domains, each a statement with its exact expected result) behind a loader

@@ -41,7 +41,7 @@ import torch
 
 REPO_OWNER = "joshuaswarren"
 REPO_NAME = "SelfForge-Toolkit"
-REF = "g54/gen83-12b-dense-forge-run"
+REF = "g54/gen83-12b-dense-dedup"
 CONFIG_PATH = "configs/gen83-12b-dense-run.json"
 CORPUS_PATH = "data/gen83_12b_dense_corpus.jsonl"
 

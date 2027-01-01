@@ -18,7 +18,8 @@
   "dataset": {
     "path": "data/gen83_12b_dense_corpus.jsonl",
     "builder": "scripts/gen83_12b_dense_corpus.py",
-    "sha256": "c60cd5fe8f39f3a0c79a120d3c9605431288dd7a644e9f2e92889a268478efab",
+    "sha256": "91768e0d8ff42a422ee41ac5a0d5b403c76cd326ca8f48e7c4215a56a41b4c02",
+    "supersedes_sha256": "c60cd5fe8f39f3a0c79a120d3c9605431288dd7a644e9f2e92889a268478efab",
     "rows": 729,
     "train_rows": 649,
     "val_rows": 80,
@@ -29,7 +30,7 @@
       "general-5-shaped synthetic rows (seeded)"
     ],
     "heldout_suites_used": [],
-    "note": "The corpus is family-agnostic and shared with the 12B-Dense run; its filename is the first Gen-8.3 run's. Every family trains on the same bytes (sha pinned above)."
+    "note": "The corpus is family-agnostic and shared with the 12B-Dense run; its filename is the first Gen-8.3 run's. Every family trains on the same bytes (sha pinned above). The committed 35B-A3B receipt trained on the superseded c60cd5fe build, which the Gen-8.3 holdout audit holds for 19 exact-duplicate rows; a retrain on this build is pending."
   },
   "training": {
     "seq_len": 2048,

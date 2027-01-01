@@ -239,6 +239,18 @@ def test_a_verified_pack_replays_at_full_parity_on_both_swaps(made):
         assert agg["evals"] == {"passed": 4, "cases": 6, "pass_rate": 4 / 6}
         assert agg["failures"] == {"passed": 4, "records": 4, "pass_rate": 1.0}
         assert agg["memory"] == {"passed": 4, "probes": 4, "pass_rate": 1.0}
+        # Parity is 100%, yet the reproduced frozen failure is still counted as failed in its suite.
+        for swap in receipt["swaps"]:
+            assert [(row["kind"], row["passed"], row["failed"], row["total"]) for row in swap["suites"]] == [
+                ("workflow_eval", 2, 1, 3), ("failure_dataset", 2, 0, 2), ("memory_recall", 2, 0, 2)]
+
+
+def test_baselines_of_one_suite_are_summed_and_kinds_stay_apart():
+    evals = {"detail": {"a": {"suite": "s", "cases": 3, "passed": 2}, "b": {"suite": "s", "cases": 3, "passed": 3}}}
+    failures = {"detail": {"s": {"records": 2, "passed": 0}}}
+    assert sr.suite_counts(evals, failures, {"detail": {}}) == [
+        {"kind": "workflow_eval", "suite": "s", "passed": 5, "failed": 1, "total": 6},
+        {"kind": "failure_dataset", "suite": "s", "passed": 0, "failed": 2, "total": 2}]
 
 
 def test_the_receipt_is_deterministic_at_a_pinned_time(made):
@@ -420,7 +432,8 @@ def test_ci_requires_a_perfect_pass_rate_from_each_swap(ci_gate):
     def swap(model, passed):
         # Even the negative controls have perfect parity with their frozen verdicts.
         evals = {"passed": passed, "cases": 3, "pass_rate": passed / 3}
-        return {"model": model, "pass": True, "parity": 1, "tokenization": {"evals": evals}}
+        suites = [{"kind": "workflow_eval", "suite": "s", "passed": passed, "failed": 3 - passed, "total": 3}]
+        return {"model": model, "pass": True, "parity": 1, "tokenization": {"evals": evals}, "suites": suites}
 
     assert check(swap(LLAMA, 3), swap(QWEN, 3)) == 0
     assert check(swap(LLAMA, 2), swap(QWEN, 3)) != 0
@@ -435,6 +448,9 @@ def test_ci_requires_a_perfect_pass_rate_from_each_swap(ci_gate):
     assert check(swap(LLAMA, 3), swap(QWEN, 3),
                  aggregate={"swaps": 2, "passed": 5, "total": 6, "pass_rate": 5 / 6}) != 0
     assert check(swap(LLAMA, 3), swap(QWEN, 3), aggregate=False) != 0
+    # Per-suite counts that are missing, empty, failing or short of the aggregate must all fail.
+    for suites in (None, [], [{"passed": 2, "failed": 1, "total": 3}], [{"passed": 2, "failed": 0, "total": 2}]):
+        assert check(swap(LLAMA, 3), {**swap(QWEN, 3), "suites": suites}) != 0, suites
     assert ci_gate(None) != 0
     assert ci_gate("") != 0
 

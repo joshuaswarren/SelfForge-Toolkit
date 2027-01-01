@@ -235,7 +235,10 @@ jobs:
               "- Aggregate: \(.aggregate.passed)/\(.aggregate.total) passed (\(.aggregate.pass_rate * 10000 | round / 100)%)"
             else empty end),
             (.swaps[] | .tokenization.evals as $e |
-              "- \(.model): \($e.passed)/\($e.cases) passed (\($e.pass_rate * 10000 | round / 100)%)")
+              "- \(.model): \($e.passed)/\($e.cases) passed (\($e.pass_rate * 10000 | round / 100)%)"),
+            "", "| Model | Kind | Suite | Passed | Failed | Total |", "|---|---|---|---:|---:|---:|",
+            (.swaps[] | .model as $model | (.suites // [])[] |
+              "| \($model) | \(.kind) | \(.suite) | \(.passed) | \(.failed) | \(.total) |")
           ' "$receipt" | tee -a "$GITHUB_STEP_SUMMARY"
           jq -e '
             .evals.cases as $cases |
@@ -247,9 +250,13 @@ jobs:
             [.swaps[].model] == ["meta-llama/Meta-Llama-3-8B", "Qwen/Qwen2-7B"] and
             $cases > 0 and all(.swaps[];
               .pass == true and .parity == 1 and
-              (.tokenization.evals | .cases == $cases and .passed == $cases and .pass_rate == 1))
+              (.tokenization.evals | .cases == $cases and .passed == $cases and .pass_rate == 1) and
+              (.suites | type == "array" and length > 0) and
+              all(.suites[]; .total > 0 and .passed == .total and .failed == 0)) and
+            # The per-suite counts must cover every check in the aggregate.
+            ([.swaps[].suites[].total] | add) == .aggregate.total
           ' "$receipt" || {
-            echo "::error::Both Llama-3-8B and Qwen2-7B must replay every eval and achieve 100% aggregate pass rate."
+            echo "::error::Both Llama-3-8B and Qwen2-7B must replay every eval, report per-suite counts and achieve 100% aggregate pass rate."
             exit 1
           }
       - name: Require present Remnic recall parity verdicts for both swaps

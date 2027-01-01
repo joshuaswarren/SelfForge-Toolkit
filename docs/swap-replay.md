@@ -121,7 +121,11 @@ on any new base-model artifact tag (`base-model-*` or `base-model/**`). It invok
 `Qwen/Qwen2-7B`), requires **both** to match every verdict **and** pass every regraded case, and
 records a single JSON receipt (`parity.json`, uploaded as the `g07-swap-replay-receipt` artifact)
 that includes the `aggregate` pass rate across both swaps (workflow evals, failure datasets, and
-Remnic memory recall). The job fails if the receipt or either model's Remnic recall parity verdict
+Remnic memory recall). Each entry in `swaps` has a `suites` list with the `passed`, `failed` and
+`total` counts of every eval suite, failure dataset and memory snapshot; a reproduced frozen eval
+failure counts as `failed` there even though it is at parity. The job summary shows the same table,
+and the job fails if the counts are missing or do not add up to the aggregate.
+The job also fails if the receipt or either model's Remnic recall parity verdict
 (`recall.json`, `verdict.json`, `verdict-qwen2.json`, or their `remnic_recall` fields) is missing,
 empty, or failing, or if the aggregate or either swap's pass rate is below 100%. Its offline input
 is `data/swap-replay-gate/request.json`

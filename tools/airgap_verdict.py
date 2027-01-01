@@ -81,6 +81,18 @@ def load(path: Path) -> tuple[dict | None, str | None]:
     return (data, None) if isinstance(data, dict) else (None, f"{path} is not a JSON object")
 
 
+def neuralsplice_steps_problem(steps: object) -> str | None:
+    # NeuralSplice's audit can exit 0 without every step passing.
+    if not isinstance(steps, list) or not steps:
+        return "its audit did not report steps"
+    for step in steps:
+        if not isinstance(step, dict) or not isinstance(step.get("step"), str):
+            return "its audit reported an invalid step"
+        if step.get("verdict") != "PASS":
+            return f"its audit step {step['step']!r} did not pass: {step.get('verdict')!r}"
+    return None
+
+
 def judge(receipt: object, shape: Shape) -> tuple[int | None, str | None]:
     """The outbound calls it counts (None: unknown), and why it fails (None: it passes)."""
     if not isinstance(receipt, dict):
@@ -95,12 +107,7 @@ def judge(receipt: object, shape: Shape) -> tuple[int | None, str | None]:
     result = receipt.get(shape.result)
     if type(result) is not type(shape.passed) or result != shape.passed:
         return calls, f"its audit did not pass: {shape.result} is {result!r}"
-    # NeuralSplice's audit exits 0 when it skips a step.
-    steps = receipt.get("steps")
-    for step in steps if isinstance(steps, list) else ():
-        if isinstance(step, dict) and step.get("verdict") == "SKIP":
-            return calls, f"its audit skipped a step: {step.get('step')}"
-    return calls, None
+    return calls, neuralsplice_steps_problem(receipt.get("steps")) if shape == RECEIPTS["neuralsplice"] else None
 
 
 def load_smoke(path: Path) -> tuple[dict, str | None]:

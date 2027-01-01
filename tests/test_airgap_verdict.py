@@ -19,7 +19,7 @@ import ci_airgap_smoke as egress
 NAMES = tuple(gate.RECEIPTS)
 COMMITS = {name: f"{number:x}" * 40 for number, name in enumerate(NAMES, 10)}
 CLEAN = {
-    "neuralsplice": {"exit": 0, "outbound_attempts": 0, "steps": []},
+    "neuralsplice": {"exit": 0, "outbound_attempts": 0, "steps": [{"step": "init", "verdict": "PASS"}]},
     "remnic": {"schema": "remnic.airgap-egress-receipt", "schemaVersion": 1, "result": "pass", "outboundCalls": 0},
     "darkhorse": {"schema": "darkhorse-airgap-receipt/1", "verdict": "PASS", "outbound_cloud_calls": 0},
     "coreglass": {"schema": "coreglass/airgap-audit-receipt/v1", "verdict": "pass", "external_calls": 0},
@@ -190,7 +190,7 @@ def test_a_step_that_neuralsplices_own_audit_skipped_fails(receipts):
     edit(receipts, "neuralsplice", steps=[{"step": "init", "verdict": "PASS"}, {"step": "native door", "verdict": "SKIP"}])
     code, result = run(receipts)
     assert (code, failed(result)) == (1, ["neuralsplice"])
-    assert result["components"]["neuralsplice"]["problem"] == "its audit skipped a step: native door"
+    assert result["components"]["neuralsplice"]["problem"] == "its audit step 'native door' did not pass: 'SKIP'"
 
 
 @pytest.mark.parametrize("text", [None, "", "[]", "{}", '{"schema": "selfforge-stack-airgap-receipt/1"}'])

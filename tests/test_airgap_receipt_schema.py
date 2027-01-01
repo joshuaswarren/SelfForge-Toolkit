@@ -89,6 +89,11 @@ def test_a_pass_without_clean_evidence_for_every_project_is_refused(name, tmp_pa
     (("components_passed",), 4), (("components_skipped",), 1), (("components_total",), 4), (("verdict",), "INCOMPLETE"),
     (("recorded_at",), "2026-12-31T10:22:07"), (("schema",), "other/1"),
     (("components", "neuralsplice", "receipt", "steps", 0, "verdict"), "SKIP"),
+    (("components", "neuralsplice", "receipt", "steps", 0, "verdict"), "FAIL"),
+    (("components", "neuralsplice", "receipt", "steps"), []),
+    (("components", "neuralsplice", "receipt", "steps"), None),
+    (("components", "neuralsplice", "receipt", "steps", 0), None),
+    (("components", "neuralsplice", "receipt", "steps", 0, "step"), None),
 ])
 def test_a_pass_without_a_clean_run_is_refused(path, value, tmp_path):
     receipt = changed(*path, value=value)

@@ -1,0 +1,56 @@
+{
+  "artifact_sha256": "c95ec56befa379d9dfb063d67dc1cc384ec5354d2208ca46420b47e1cd7b7ed0",
+  "decision": "hold",
+  "family": "30B-Dense",
+  "floors": {
+    "coding_canary_50": {
+      "min_passed": 48,
+      "ok": false,
+      "passed": 47,
+      "total": 50
+    },
+    "general_5": {
+      "min_passed": 5,
+      "ok": true,
+      "passed": 5,
+      "total": 5
+    }
+  },
+  "optbench": {
+    "optbench_v4": {
+      "baseline_only": 2,
+      "baseline_passed": 51,
+      "both_passed": 49,
+      "candidate_only": 2,
+      "candidate_passed": 51,
+      "delta_passes": 0,
+      "delta_percentage_points": 0.0,
+      "mcnemar_p_two_sided_exact": 1.0,
+      "min_delta_passes": 1,
+      "n_paired": 60,
+      "neither_passed": 7,
+      "strict_win": false
+    },
+    "optbench_v5h": {
+      "baseline_only": 0,
+      "baseline_passed": 41,
+      "both_passed": 41,
+      "candidate_only": 1,
+      "candidate_passed": 42,
+      "delta_passes": 1,
+      "delta_percentage_points": 2.380952380952381,
+      "mcnemar_p_two_sided_exact": 1.0,
+      "min_delta_passes": 1,
+      "n_paired": 42,
+      "neither_passed": 0,
+      "strict_win": true
+    }
+  },
+  "prefix_leaks": 0,
+  "reasons": [
+    "coding_canary_50: 47/50 below 48/50",
+    "optbench_v4: +0 vs Gen-8.2 is not a strict win (CI requires at least +1)"
+  ],
+  "receipt_sha256": "7cc3a62933e05a999fd190339d6076a0787e0e17ffefeb5d1be0333a567b7102",
+  "state": "evaluated"
+}

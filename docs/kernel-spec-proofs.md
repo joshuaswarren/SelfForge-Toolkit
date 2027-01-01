@@ -317,6 +317,50 @@ Two CI guards live beside the export in the `lean4-kernel-spec-proofs` job:
   real pinned kernel and, hermetically, the verdict arithmetic and receipt
   seal.
 
+## Verification-gated proof SFT recipe
+
+`scripts/lean_proof_sft_recipe.py` with `configs/lean-proof-sft-recipe.json`
+composes the proof SFT export, holdout leak check, SFT training, and Lean 4
+holdout validation into one runnable command:
+
+```sh
+# Production GPU QLoRA SFT (via scripts/train_qlora.py) validated against a local endpoint:
+python3 scripts/lean_proof_sft_recipe.py \
+  --model /path/to/base --trainer qlora \
+  --eval-endpoint http://127.0.0.1:8000/v1 --eval-model my-lean-sft \
+  --baseline-receipt data/receipts/lean_holdout_benchmark_receipt.json \
+  --out runs/lean-proof-sft
+
+# Self-contained local CPU/GPU PyTorch byte-LM SFT + holdout validation:
+python3 scripts/lean_proof_sft_recipe.py \
+  --trainer torch-sft --out /tmp/lean-proof-sft-local
+```
+
+Every run executes four gated stages in order:
+
+1. **Preflight & data gate** — verifies the recipe config, committed holdout
+   index, pinned Lean 4.5.0 toolchain, and any `--baseline-receipt` before
+   training starts; exports fresh `lean-spec-sft/1` rows from `--manifest` (or
+   loads `--dataset`), verifies every row's canonical `proof_receipt_sha256`,
+   `source_sha256`, axiom allowlist, and static Lean rules, and runs
+   `check_sft_holdout_leak` so zero holdout contamination reaches the trainer.
+2. **SFT training** — trains on the verified rows using `qlora`
+   (`scripts/train_qlora.py` with `--answer-only` and overfit guard),
+   `torch-sft` (built-in PyTorch causal LM SFT with assistant-only loss
+   masking), or `command` (`--train-cmd` for external trainers such as MLX).
+3. **Holdout validation** — scores the trained model against the fixed
+   10-theorem Lean 4 holdout at trust level 0 via
+   `scripts/run_lean_holdout_benchmark.py` (`--eval-endpoint`,
+   `--eval-candidates-dir`, or fresh greedy rollouts reloaded from the saved
+   `torch-sft` checkpoint).
+4. **Verification gate** — promotes (`PROMOTE`, exit 0) only when the holdout
+   run is `COMPLETE` (zero errored/skipped theorems), clears `min_pass_rate`,
+   and meets `min_gain_pp` against `--baseline-receipt` when supplied. Failures
+   at holdout validation exit 1 (`REJECT`); data/leak/baseline/training
+   refusals exit 44 (`REFUSED`); missing Lean toolchain exits 3
+   (`INCONCLUSIVE`). Every completed or refused run writes a sealed
+   `lean-proof-sft-recipe/1` receipt at `<out>/recipe_receipt.json`.
+
 ## Training use
 
 Training rows may cite a proof id and receive a binary reward only after this runner

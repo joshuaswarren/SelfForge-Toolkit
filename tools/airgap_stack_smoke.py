@@ -23,9 +23,11 @@ the kernel sees every packet that would leave, even when the caller hides the
 error. It must first catch attempts planted for it. Not counted: a UDP socket
 that connects and never sends, and Unix sockets to daemons on the host.
 
-Darkhorse is private. --without-darkhorse runs the other four, and the receipt
-then says INCOMPLETE, never PASS. --plant-outbound makes one swallowed attempt,
-to show that the run fails.
+Darkhorse is private. --without-darkhorse runs the other four and requires
+--darkhorse-receipt FILE, a fresh recorded audit and smoke from Darkhorse CI.
+The stack receipt says INCOMPLETE even when that record passes: it is not a
+shared run of all five. --plant-outbound makes one swallowed attempt to show
+that the run fails.
 
 --selfforge-receipt FILE adds the egress receipt of SelfForge's own audit
 (ci_airgap_smoke.py --receipt FILE) to SelfForge's row and to the total. The run
@@ -54,9 +56,11 @@ import time
 import types
 import urllib.request
 from collections.abc import Iterable, Iterator
+from datetime import datetime, timezone
 from pathlib import Path
 
 import airgap_stack_parts as parts
+from airgap_verdict import RECEIPTS, recorded_component
 from ci_airgap_smoke import OFFLINE_FLAGS
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -330,6 +334,21 @@ def add_egress_receipt(code: int, receipt: dict, path: Path) -> int:
     return code or (CANNOT_COUNT if calls is None else STEP_FAILED)
 
 
+def add_darkhorse_receipt(code: int, receipt: dict, path: Path) -> int:
+    recorded = recorded_component(path, RECEIPTS["darkhorse"], datetime.now(timezone.utc))
+    # Leave the local smoke row as NOT RUN; the private CI audit is separate evidence.
+    receipt["components"]["darkhorse"]["recorded_egress"] = recorded
+    if recorded["verdict"] == "PASS":
+        return code
+
+    # A rejected record can prove an outbound attempt, but it cannot vouch for zero.
+    calls, total = recorded["outbound_cloud_calls"], receipt["outbound_cloud_calls"]
+    receipt["outbound_cloud_calls"] = total + calls if calls and total is not None else None
+    receipt["verdict"] = "FAIL"
+    receipt["error"] = "; ".join(filter(None, (receipt["error"], f"darkhorse: {recorded['problem']}")))
+    return OUTBOUND if calls else code or CANNOT_COUNT
+
+
 def receipt_problem(path: Path, ran: Iterable[str]) -> str | None:
     """Why the receipt on disk does not show zero outbound calls, or None if it does."""
     receipt = json.loads(path.read_text(encoding="utf-8"))
@@ -348,12 +367,17 @@ def parse(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--repo", action="append", default=[], metavar="NAME=PATH")
     parser.add_argument("--receipt", type=Path, required=True)
     parser.add_argument("--selfforge-receipt", type=Path, metavar="FILE")
+    parser.add_argument("--darkhorse-receipt", type=Path, metavar="FILE")
     parser.add_argument("--without-darkhorse", action="store_true")
     parser.add_argument("--plant-outbound", action="store_true")
     parser.add_argument("--report", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--host-namespace", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     args.receipt.unlink(missing_ok=True)  # an interrupted run must not leave an earlier PASS behind
+    if args.without_darkhorse and args.darkhorse_receipt is None:
+        parser.error("--without-darkhorse requires --darkhorse-receipt")
+    if args.darkhorse_receipt is not None and not args.without_darkhorse:
+        parser.error("--darkhorse-receipt requires --without-darkhorse")
     args.repos = {"selfforge": ROOT}
     for item in args.repo:
         name, _, path = item.partition("=")
@@ -388,7 +412,9 @@ def main(argv: list[str]) -> int:
     code, receipt = build_receipt(report, {name: revision(repo) for name, repo in args.repos.items()}, error)
     if args.selfforge_receipt:
         code = add_egress_receipt(code, receipt, args.selfforge_receipt)
-        error = receipt["error"]
+    if args.darkhorse_receipt:
+        code = add_darkhorse_receipt(code, receipt, args.darkhorse_receipt)
+    error = receipt["error"]
     args.receipt.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     problem = receipt_problem(args.receipt, args.repos)
     if code == PASSED and problem:

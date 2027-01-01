@@ -217,8 +217,14 @@ missing, has no count, counts a call, or did not pass.
 
 Darkhorse is private, so the run of all five is in its own CI. The
 `g16/five-component-smoke` job here (workflow `airgap-stack-smoke`) runs the
-other four with SelfForge's egress receipt, and its own receipt says
-`INCOMPLETE`, not `PASS`. It runs daily and on every pull request.
+other four with SelfForge's egress receipt. It uses `--without-darkhorse` and
+requires `--darkhorse-receipt data/receipts/darkhorse_airgap.json`. The job
+fails if the record is missing, more than 30 days old, shows an outbound call,
+or does not show a passing audit and smoke at the same commit. On success the
+stack receipt still says `INCOMPLETE`, not `PASS`, because Darkhorse didn't
+run in the shared namespace. Its recorded audit is listed separately under
+`components.darkhorse.recorded_egress`. The job runs daily and on every pull
+request.
 
 ## One verdict from the five receipts
 

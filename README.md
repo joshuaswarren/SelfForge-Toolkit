@@ -609,9 +609,15 @@ licenses + provenance beside each tree):
   kwargs for one `autoscientist.create` iteration, not proof of remote readiness.
   Confirm the dataset ID, schema and minimum effective size (1,000 SFT rows or 12,000 DPO
   pairs). DPO requires adapted `preference_pairs`; a raw upload can fall back to SFT.
-- `scripts/distill_export.py` — verified 594B teacher-rollout traces →
-  SFT-ready JSONL in the SelfForge-12B / SelfForge-35B chat token formats
-  (G21); see `docs/distill-export.md`
+- `scripts/distill_export.py` — verified 594B teacher-rollout *wins* →
+  checksummed SFT JSONL in the SelfForge-12B / SelfForge-35B chat token
+  formats; a rollout is exported only with a passing receipt from all four
+  oracles, and every row carries its source line's SHA-256 (G21); see
+  `docs/distill-export.md`
+- `scripts/g21_sft_artifact.py` — the strict builder for a full captured
+  batch: gates on `scripts/g21_rollout_gate.py` (300+ rollouts, a passing
+  local receipt per line), then requires every rollout to render for both
+  students, and writes an artifact bound to both source files (G21)
 - `scripts/verify_594b_rollouts.py` — offline grades for captured Inkling 2
   Small (594B) rollouts: one `selfforge-594b-rollout-receipt/1` JSONL row
   per sample, verified by the local OptBench-v5 (CUDA), OptBench-Apple

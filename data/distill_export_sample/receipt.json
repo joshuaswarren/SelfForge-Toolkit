@@ -11,17 +11,35 @@
   },
   "families": {
     "SelfForge-12B": {
-      "out": "data/distill_export_sample/distill-sft-12b.jsonl",
+      "distinct_texts": 3,
+      "file": "distill-sft-12b.jsonl",
+      "out": "distill-sft-12b.jsonl",
       "rows": 3,
-      "sha256": "0db1d79c33fb33846c44a8b460eb5dfb3b6e62f11a2b9dff24ab3ee93e3cf1ab"
+      "sha256": "d7c2f0d64ef5f00365cd77d4fc95db286b7cd22cca7151c9cf0e421f4a5605b3"
     },
     "SelfForge-35B": {
-      "out": "data/distill_export_sample/distill-sft-35b.jsonl",
+      "distinct_texts": 4,
+      "file": "distill-sft-35b.jsonl",
+      "out": "distill-sft-35b.jsonl",
       "rows": 4,
-      "sha256": "8c9a99803ecdfa7b4d86c778dd934bf4d4e9a9539a507e649a8059ed8ce2c2f3"
+      "sha256": "9fef1bda0197aa22ddaf9d67a01efef00f97cbbe136331e48f05cea7b21e31e2"
     }
   },
   "ok": true,
+  "oracle": {
+    "admitted": 4,
+    "excluded": {},
+    "failing": {},
+    "oracles": [
+      "kernel",
+      "inference",
+      "rsi",
+      "remnic"
+    ],
+    "prescreened": null,
+    "receipts": 4,
+    "schema": "selfforge-594b-rollout-receipt/2"
+  },
   "schema": "selfforge-distill-export/1",
   "unrenderable": {
     "SelfForge-12B": {

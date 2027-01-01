@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 
@@ -340,6 +341,69 @@ def test_bad_darkhorse_evidence_fails_the_smoke(tmp_path, monkeypatch, darkhorse
     assert (got, receipt["verdict"], receipt["outbound_cloud_calls"]) == (code, "FAIL", calls)
     assert receipt["components"]["darkhorse"]["recorded_egress"]["verdict"] == "FAIL"
     assert receipt["error"].startswith("darkhorse: ") and reason in receipt["error"]
+
+
+@pytest.fixture
+def five_receipts(tmp_path, darkhorse_record):
+    """A clean receipt file for each project, as the public smoke job has them."""
+    directory = tmp_path / "egress-receipts"
+    directory.mkdir()
+    egress.write_receipt(directory / "selfforge.json", ["true"], 0, 0, [])
+    for name, receipt in {
+        "neuralsplice": {"exit": 0, "outbound_attempts": 0, "steps": [], "commit": "c" * 40},
+        "remnic": {"schema": "remnic.airgap-egress-receipt", "result": "pass", "outboundCalls": 0, "commit": "c" * 40},
+        "darkhorse": darkhorse_record,
+        "coreglass": {"schema": "coreglass/airgap-audit-receipt/v1", "verdict": "pass", "external_calls": 0,
+                      "commit": "c" * 40},
+    }.items():
+        (directory / f"{name}.json").write_text(json.dumps(receipt))
+    return directory
+
+
+def with_five_receipts(tmp_path, monkeypatch, directory):
+    files = [arg for name in stack.COMPONENTS for arg in (f"--{name}-receipt", str(directory / f"{name}.json"))]
+    return run_main(tmp_path, monkeypatch, options=("--without-darkhorse", *files))
+
+
+def test_control_the_smoke_exits_0_with_all_five_receipts(tmp_path, monkeypatch, five_receipts):
+    code, receipt = with_five_receipts(tmp_path, monkeypatch, five_receipts)
+    assert (code, receipt["verdict"], receipt["outbound_cloud_calls"], receipt["error"]) == (0, "INCOMPLETE", 0, None)
+    assert receipt["components"]["coreglass"]["egress_receipt"]["external_calls"] == 0
+
+
+@pytest.mark.parametrize("name", stack.COMPONENTS)
+def test_control_the_smoke_fails_when_any_one_receipt_is_missing(tmp_path, monkeypatch, five_receipts, name):
+    missing = five_receipts / f"{name}.json"
+    missing.unlink()
+    code, receipt = with_five_receipts(tmp_path, monkeypatch, five_receipts)
+    assert (code, receipt["verdict"], receipt["outbound_cloud_calls"]) == (2, "FAIL", None)
+    kind = "" if name == "darkhorse" else "egress receipt: "
+    assert receipt["error"] == f"{name}: {kind}no receipt at {missing}"  # and no other project
+
+
+@pytest.mark.parametrize("changed, code, calls, reason", [
+    ({"verdict": "fail", "external_calls": 2}, 3, 2, "2 outbound call(s)"),
+    ({"verdict": "fail"}, 1, 0, "its audit did not pass"),
+    ({"commit": "e" * 40}, 2, None, "but the smoke tested"),
+], ids=["outbound", "failed", "other-commit"])
+def test_a_bad_coreglass_egress_receipt_fails_the_run(tmp_path, monkeypatch, five_receipts, changed, code, calls, reason):
+    path = five_receipts / "coreglass.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), **changed}))
+    got, receipt = with_five_receipts(tmp_path, monkeypatch, five_receipts)
+    assert (got, receipt["verdict"], receipt["outbound_cloud_calls"]) == (code, "FAIL", calls)
+    assert receipt["error"].startswith("coreglass: egress receipt: ") and reason in receipt["error"]
+
+
+def test_the_ci_smoke_is_given_all_five_receipts_and_its_control_removes_each():
+    """A flag left out of the workflow would skip that receipt without failing."""
+    workflow = yaml.safe_load((stack.ROOT / ".github/workflows/airgap-stack-smoke.yml").read_text())
+    steps = {step.get("name"): step.get("run", "") for step in workflow["jobs"]["five-component-smoke"]["steps"]}
+    control = steps["the same run must fail when any one of the five egress receipts is missing"]
+    for name in stack.COMPONENTS:
+        assert f"--{name}-receipt " in steps["airgap_stack_smoke"]
+        assert f"--{name}-receipt " in control
+    removed = control.split("for missing in ", 1)[1].split(";", 1)[0].split()
+    assert sorted(removed) == sorted(stack.COMPONENTS)
 
 
 def test_a_run_that_cannot_start_still_writes_a_failing_receipt(tmp_path):

@@ -1,9 +1,9 @@
 name: airgap-stack-smoke
 
 # Goal G16: run the projects together in one network namespace with no way out,
-# and write one pass/fail receipt (tools/airgap_stack_smoke.py). SelfForge's,
-# Remnic's and NeuralSplice's own egress receipts are counted in it: the job fails
-# if one is missing, or if the aggregate shows an outbound cloud call.
+# and write one pass/fail receipt (tools/airgap_stack_smoke.py). The projects' own
+# egress receipts are counted in it: the job fails if any of the five is missing,
+# or if the aggregate shows an outbound cloud call.
 # Darkhorse is private and this repository is public, so the smoke runs the
 # other four and requires a fresh, zero-call Darkhorse receipt from private CI.
 # It still reports INCOMPLETE on success: only Darkhorse's CI runs all five together.
@@ -139,10 +139,36 @@ jobs:
             --selfforge-receipt "$RUNNER_TEMP/egress-receipts/selfforge.json" \
             --remnic-receipt "$RUNNER_TEMP/egress-receipts/remnic.json" \
             --neuralsplice-receipt "$RUNNER_TEMP/egress-receipts/neuralsplice.json" \
+            --coreglass-receipt "$RUNNER_TEMP/egress-receipts/coreglass.json" \
             --repo remnic=projects/remnic \
             --repo coreglass=projects/coreglass \
             --repo neuralsplice=projects/neuralsplice
-      - name: the same run must fail on one outbound call or a missing SelfForge, Remnic or NeuralSplice receipt
+      # Only the one file is gone, so nothing else can be what fails the run.
+      - name: the same run must fail when any one of the five egress receipts is missing
+        run: |
+          for missing in selfforge neuralsplice remnic darkhorse coreglass; do
+            receipts="$RUNNER_TEMP/without-$missing"
+            cp -r "$RUNNER_TEMP/egress-receipts" "$receipts"
+            cp data/receipts/darkhorse_airgap.json "$receipts/darkhorse.json"
+            rm "$receipts/$missing.json"
+            status=0
+            python tools/airgap_stack_smoke.py --receipt "$RUNNER_TEMP/bad.json" --without-darkhorse \
+              --darkhorse-receipt "$receipts/darkhorse.json" \
+              --selfforge-receipt "$receipts/selfforge.json" \
+              --remnic-receipt "$receipts/remnic.json" \
+              --neuralsplice-receipt "$receipts/neuralsplice.json" \
+              --coreglass-receipt "$receipts/coreglass.json" \
+              --repo remnic=projects/remnic \
+              --repo coreglass=projects/coreglass \
+              --repo neuralsplice=projects/neuralsplice || status=$?
+            kind="egress receipt: "
+            if [ "$missing" = darkhorse ]; then kind=""; fi  # its receipt is a record
+            want="2 FAIL null $missing: ${kind}no receipt at $receipts/$missing.json"
+            got="$status $(jq -r '"\(.verdict) \(.outbound_cloud_calls) \(.error)"' "$RUNNER_TEMP/bad.json")"
+            echo "want: $want; got: $got"
+            test "$got" = "$want"
+          done
+      - name: the same run must fail on one outbound call
         run: |
           must_fail() {  # EXIT_CODE TOTAL_CALLS SELFFORGE_CALLS REMNIC_CALLS NEURALSPLICE_CALLS OPTION...
             local want="$1 $2 $3 $4 $5" status=0
@@ -158,9 +184,6 @@ jobs:
             test "$got" = "$want"
           }
           must_fail 3 1 0 0 0 --selfforge-receipt "$RUNNER_TEMP/egress-receipts/selfforge.json" --plant-outbound
-          must_fail 2 null null 0 0 --selfforge-receipt "$RUNNER_TEMP/no-such-receipt.json"
-          must_fail 2 null 0 null 0 --remnic-receipt "$RUNNER_TEMP/no-such-receipt.json"
-          must_fail 2 null 0 0 null --neuralsplice-receipt "$RUNNER_TEMP/no-such-receipt.json"
           # A real blocked attempt, whose error the audited command hides.
           python tools/ci_airgap_smoke.py --receipt "$RUNNER_TEMP/leaky.json" \
             bash -c '(exec 3<>/dev/tcp/192.0.2.77/443) 2>/dev/null || true' && exit 1

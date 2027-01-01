@@ -202,11 +202,11 @@ jobs:
             echo "summary=$summary" >> "$GITHUB_OUTPUT"
           fi
           exit "$rc"
-      - name: Check Llama-3 token ids and verify the gate rejects the historical 155/158 pack
+      - name: Check Llama-3 token ids and verify the gate rejects bad receipts and the historical 155/158 pack
         run: |
           python3 -m pip install pytest PyYAML
           LLAMA3_TOKENIZER="$RUNNER_TEMP/llama3.json" QWEN2_TOKENIZER="$RUNNER_TEMP/qwen2.json" \
-            python3 -m pytest -q tests/test_swap_replay.py -k 'real_llama3_token_ids or test_ci_'
+            python3 -m pytest -v tests/test_swap_replay.py -k 'real_llama3_token_ids or test_ci_'
       - name: Run the one-command gate and its negative control
         run: |
           python3 -m pytest -q tests/test_swap_replay_gate.py
@@ -230,7 +230,8 @@ jobs:
           fi
           # Reproducing a frozen failure counts toward parity, not toward passes.
           echo '### G07: 2-model swap replay receipt (100% aggregate pass rate required)' >> "$GITHUB_STEP_SUMMARY"
-          jq -er '
+          # Display only. The check below decides, and has to run on a receipt this table cannot render.
+          jq -r '
             (if (.aggregate | type == "object" and (.pass_rate | type == "number")) then
               "- Aggregate: \(.aggregate.passed)/\(.aggregate.total) passed (\(.aggregate.pass_rate * 10000 | round / 100)%)"
             else empty end),
@@ -239,26 +240,59 @@ jobs:
             "", "| Model | Kind | Suite | Passed | Failed | Total |", "|---|---|---|---:|---:|---:|",
             (.swaps[] | .model as $model | (.suites // [])[] |
               "| \($model) | \(.kind) | \(.suite) | \(.passed) | \(.failed) | \(.total) |")
-          ' "$receipt" | tee -a "$GITHUB_STEP_SUMMARY"
-          jq -e '
-            .evals.cases as $cases |
-            (.aggregate | type == "object" and
-              (.total | type == "number" and . > 0) and
-              (.passed | type == "number") and
-              (.pass_rate | type == "number") and
-              .passed == .total and .pass_rate == 1) and
-            [.swaps[].model] == ["meta-llama/Meta-Llama-3-8B", "Qwen/Qwen2-7B"] and
-            $cases > 0 and all(.swaps[];
-              .pass == true and .parity == 1 and
-              (.tokenization.evals | .cases == $cases and .passed == $cases and .pass_rate == 1) and
-              (.suites | type == "array" and length > 0) and
-              all(.suites[]; .total > 0 and .passed == .total and .failed == 0)) and
-            # The per-suite counts must cover every check in the aggregate.
-            ([.swaps[].suites[].total] | add) == .aggregate.total
-          ' "$receipt" || {
-            echo "::error::Both Llama-3-8B and Qwen2-7B must replay every eval, report per-suite counts and achieve 100% aggregate pass rate."
+          ' "$receipt" | tee -a "$GITHUB_STEP_SUMMARY" || echo "::warning::The pass counts of this receipt cannot be rendered."
+          # Prints PASS, or one line per cause. Anything else, a jq error included, fails the gate.
+          verdict=$(jq -rs '
+            # The mirrors keep the name under another organisation, as in swap_tokens.canonical.
+            def base: ascii_downcase | split("/") | last;
+            ["meta-llama/Meta-Llama-3-8B", "Qwen/Qwen2-7B"] as $models |
+            ["workflow_eval", "failure_dataset", "memory_recall"] as $kinds |
+            if length != 1 then error("expected one JSON document, found \(length)") else .[0] end |
+            .evals.cases as $cases | .aggregate as $sum |
+            [.swaps[].model] as $listed |
+            [.swaps[] | select(.pass == true and .parity == 1) | .model] as $verified |
+            ([.swaps[] | (.suites // [])[] | .total] | add) as $counted |
+            [
+              ($listed | group_by(base)[] | select(length > 1) |
+                "the same base model is listed as \(length) swaps: \(tojson)"),
+              (if ($verified | length) < 2 then
+                "only \($verified | length) verified swap(s) \($verified | tojson), 2 required"
+              elif ($listed | map(base) | unique | length) == ($listed | length) and $listed != $models then
+                "the swaps are \($listed | tojson), required \($models | tojson)"
+              else empty end),
+              (if ($cases | type) != "number" or $cases <= 0 then "the receipt replayed zero workflow eval cases"
+              else empty end),
+              (.swaps[] | (.model | tojson) as $model |
+                (if .pass != true or .parity != 1 then "\($model) is not verified: parity \(.parity)" else empty end),
+                (.tokenization.evals |
+                  if .cases != $cases then "\($model) replayed \(.cases) of \($cases) workflow eval cases"
+                  elif .passed != $cases or .pass_rate != 1 then "\($model) passed \(.passed) of \($cases) workflow eval cases"
+                  else empty end),
+                ((.suites // []) as $suites |
+                  (($kinds - [$suites[].kind])[] | "\($model) is missing the \(.) suite"),
+                  ($suites[] | "\($model) \(.kind) suite \(.suite | tojson)" as $suite |
+                    if ([.passed, .failed, .total] | all(type == "number") | not) then "\($suite) has no pass counts"
+                    elif .total <= 0 then "\($suite) has zero cases"
+                    elif .failed != 0 or .passed != .total then "\($suite) failed \(.total - .passed) of \(.total) cases"
+                    else empty end))),
+              (if ($sum | type) != "object" or ([$sum.passed, $sum.total, $sum.pass_rate] | all(type == "number") | not) then
+                "the aggregate pass rate is missing"
+              elif $sum.total <= 0 or $sum.passed != $sum.total or $sum.pass_rate != 1 then
+                "the aggregate is \($sum.passed)/\($sum.total) passed, 100% required"
+              # The per-suite counts must cover every check in the aggregate.
+              elif $counted != $sum.total then "the suites count \($counted) checks, the aggregate \($sum.total)"
+              else empty end)
+            ] | if length == 0 then "PASS" else .[] end
+          ' "$receipt") || {
+            echo "::error::Swap replay receipt is malformed: $receipt"
             exit 1
           }
+          if [[ "$verdict" != PASS ]]; then
+            while IFS= read -r cause; do
+              echo "::error::Swap replay gate: $cause"
+            done <<< "$verdict"
+            exit 1
+          fi
       - name: Require present Remnic recall parity verdicts for both swaps
         id: remnic_recall_verdict
         shell: bash

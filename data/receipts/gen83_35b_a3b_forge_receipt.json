@@ -1,0 +1,216 @@
+{
+  "base_model": {
+    "architectures": [
+      "Qwen4MoeForConditionalGeneration"
+    ],
+    "config_sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+    "model_type": "qwen4_moe",
+    "ngram_table_cpu": [
+      "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight"
+    ],
+    "repo": "Qwen/Qwen4-35B-A3B",
+    "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+    "snapshot_bytes": 113646523896
+  },
+  "bootstrap_seconds": 83.3,
+  "checkpoint": {
+    "adapter_dir": "adapter",
+    "adapter_model_safetensors_sha256": "ac7eedc81d350155cc7ce0148cfa599de9446f25075d10a1216b81eb11770bf9",
+    "files_sha256": {
+      "adapter/README.md": "ea37f6a934e45c3ba8f9d1463b1d0e9b04d73a6981fddc1e4b712047fcedd149",
+      "adapter/adapter_config.json": "19e4b333c6057d7e8d4a0507ef47bad9951520e3efe412f8e4dfb0ecb865dad5",
+      "adapter/adapter_model.safetensors": "ac7eedc81d350155cc7ce0148cfa599de9446f25075d10a1216b81eb11770bf9",
+      "adapter/chat_template.jinja": "fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f",
+      "adapter/gen83_run_config.json": "c43d476dfbb38a9410d5ba9cf9b4ed6f9b1b734edaa5f580a2b69c59f52acf13",
+      "adapter/tokenizer.json": "56ca6598031f546fdcc96fe408ca07831404490b236b4b4c82c7e3e0f8bd8308",
+      "adapter/tokenizer_config.json": "1a48b7cb21c6791e80ddb3257f891227e9a9c4dcc8192e52e357d19552eb0318"
+    }
+  },
+  "checkpoint_tar_sha256": "092caca1c5310f61d9648d417f84681e9b402d4fe5744008f4f6bf30e9991bb1",
+  "config": {
+    "path": "configs/gen83-35b-a3b-run.json",
+    "sha256": "c43d476dfbb38a9410d5ba9cf9b4ed6f9b1b734edaa5f580a2b69c59f52acf13"
+  },
+  "dataset": {
+    "masking_modes": {
+      "assistant_tail": 729
+    },
+    "path": "data/gen83_12b_dense_corpus.jsonl",
+    "scaffold_masked_rows": 729,
+    "sha256": "c60cd5fe8f39f3a0c79a120d3c9605431288dd7a644e9f2e92889a268478efab",
+    "train_rows": 649,
+    "val_rows": 80,
+    "zero_target_rows": []
+  },
+  "dispatch": {
+    "first_choice_tier": {
+      "allow_paid": false,
+      "budget_usd": "0",
+      "gpu": "A100",
+      "queue_provider": "colab",
+      "tier_policy": "free_only"
+    },
+    "note": "The worker only reads public artifacts and cannot authorize or spend anything. The tier the Forge actually placed the job on and the provider-measured cost are merged from the queue row (forge_job); when that cost was settled from included credit, included_credit carries the provider ledger evidence.",
+    "worker_can_spend": false
+  },
+  "elapsed_seconds": 1627.8,
+  "environment": {
+    "bitsandbytes": "0.51.0",
+    "cuda_available": true,
+    "gpu": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+    "peft": "0.22.0",
+    "python": "3.12.3",
+    "torch": "2.16.0+cu132",
+    "transformers": "5.27.1"
+  },
+  "extracted_from_tar": false,
+  "family": "35B-A3B",
+  "forge_job": {
+    "cost": {
+      "allow_paid": true,
+      "budget_usd": "6.50",
+      "elapsed_seconds": 1676.91,
+      "estimated_cost_usd": "0.926959",
+      "tier_policy": "urgent",
+      "usd_per_hour": "1.99"
+    },
+    "digest": "96acba8085ab1d40255cf32b1a52164744189fa52c73e7cb01fe82819169a611",
+    "finished_heartbeat": "2027-01-01T06:19:09.273954+00:00",
+    "gpu_util_last": 2,
+    "id": "dh-57db786d6e114a63996f13a84abecf54",
+    "queued_at": "2027-01-01T05:51:05.133613+00:00",
+    "selected_gpu": "rtxpro6000-7-72-750-xam.1",
+    "selected_provider": "cloudrift",
+    "state": "succeeded",
+    "tier": "paid_cloud"
+  },
+  "forge_job_id": "dh-57db786d6e114a63996f13a84abecf54",
+  "generation": "8.3",
+  "generation_check": {
+    "direct_reply": true,
+    "greedy": true,
+    "max_new_tokens": 128,
+    "new_token_count": 128,
+    "output_sha256": "28ab81769e431cee68f339b1b042ebe71379d280eb74538e16c9eb014cb9e6f4",
+    "output_text": "# Speculative Decoding Family: Layer-Skip Self-Speculation, Medusa/Hydra, Lookahead, REST\n\nAll of these methods attack the same bottleneck: autoregressive decoding is memory-bandwidth-bound, so generating *k* tokens costs roughly the same as generating *1* token. If you can propose several tokens per forward pass and verify them in one pass, you get a speedup. The methods differ in **how they propose** and **how they verify**.\n\n---\n\n## 1. Layer-Skip Self-Speculation (Draft-by-Skipping)\n\n**Mechanism.**\nA single model",
+    "prompt": "Describe the mechanism and applicability of Layer-skip self-speculation, Medusa/Hydra, lookahead and REST (survey: not recommended) (speculative).",
+    "prompt_sha256": "0037ef4a3e4bfbb28a03499633a9cf8a51f7e3f6d72e06593192dc6e0237f007",
+    "reloaded_by": "fresh process (execv) from the saved adapter on disk",
+    "seconds": 8.89,
+    "val_row_id": "lxe/speculative/rejected-drafter-alternatives-survey"
+  },
+  "included_credit": {
+    "balance_after_cents": 41988,
+    "balance_before_at": "2027-01-01T05:51:04Z",
+    "balance_before_cents": 42090,
+    "covered_by_included_credit": true,
+    "forge_job_id": "dh-57db786d6e114a63996f13a84abecf54",
+    "holds": [],
+    "job_rentals": [
+      {
+        "created_at": "2027-01-01T05:51:16.953623Z",
+        "id": "5c6d8cae-05a7-11f2-8084-3f47e4697674",
+        "name": "fast-laugh-2581",
+        "resources_released": true,
+        "status": "Inactive"
+      }
+    ],
+    "job_usage_debits": [
+      {
+        "amount": -93,
+        "created_at": "2027-01-01T06:19:48.904453Z"
+      }
+    ],
+    "job_usage_total_cents": -93,
+    "ledger": {
+      "card_payment_entries": 0,
+      "credit_entries_by_kind": {
+        "PromoCode": [
+          {
+            "amount": 100000,
+            "created_at": "2026-12-07T22:37:16.036233Z"
+          }
+        ]
+      },
+      "credit_total_cents": 100000,
+      "usage_debits": 382,
+      "usage_total_cents": -58012
+    },
+    "observed_delta_cents": 102,
+    "pending": -49.94154507305556,
+    "provider": "cloudrift",
+    "schema": "selfforge-cloudrift-included-credit/1"
+  },
+  "placement": {
+    "disk_free_gib": 745.87,
+    "gpu": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+    "gpu_total_gib": 94.97,
+    "peak_gpu_allocated_gib": 66.59,
+    "ram_available_gib": 67.35
+  },
+  "repo_ref": "g54/gen83-35b-a3b-forge-run",
+  "schema": "selfforge-gen83-35b-a3b-forge-run/1",
+  "stage2_seconds": 59.9,
+  "training": {
+    "batch": 1,
+    "epochs": 1,
+    "eval_loss": 1.966571,
+    "eval_rows": 80,
+    "final_train_loss": 1.709399,
+    "grad_accum": 8,
+    "lora_alpha": 128,
+    "lora_dropout": 0.05,
+    "lora_r": 64,
+    "lora_target_layers": [
+      3,
+      7,
+      11,
+      15,
+      19,
+      23,
+      27,
+      31,
+      35,
+      39
+    ],
+    "lora_target_modules": 40,
+    "loss_curve_last": [
+      {
+        "lr": 2.123e-06,
+        "micro": 624,
+        "step": 78,
+        "train_loss": 2.350065
+      },
+      {
+        "lr": 2.069e-06,
+        "micro": 632,
+        "step": 79,
+        "train_loss": 1.747321
+      },
+      {
+        "lr": 2.031e-06,
+        "micro": 640,
+        "step": 80,
+        "train_loss": 1.657496
+      },
+      {
+        "lr": 2.008e-06,
+        "micro": 648,
+        "step": 81,
+        "train_loss": 1.867268
+      },
+      {
+        "lr": 2e-06,
+        "micro": 649,
+        "step": 82,
+        "train_loss": 0.006796
+      }
+    ],
+    "lr": 2e-05,
+    "micro_steps": 649,
+    "optimizer_steps": 82,
+    "seed": 10815,
+    "seq_len": 2048,
+    "train_seconds": 485.1
+  }
+}

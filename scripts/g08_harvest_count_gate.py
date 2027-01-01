@@ -7,10 +7,15 @@ receipt (``data/receipts/g08_rsi3_harvest_receipt.json``) records the measured
 count. This gate re-runs the receipt's own ``reproduce`` command on the
 committed inputs in a scratch directory and compares every recorded number
 against the fresh output: input SHA-256, manifest SHA-256, staged wins,
-matched ABBA receipts and medians, bit parity, and the trajectory count read
-back through the schema validator. A receipt edited after the fact, or reading
-inputs that moved, exits 1. Nothing is re-measured: the stager still runs zero
-experiments.
+matched ABBA receipts and medians, bit parity, the trajectory count read back
+through the schema validator, and the SHA-256 of the recomputed trajectory
+file. The committed trajectory artifact must be byte-identical to that fresh
+output. The recomputation is also semantically audited row by row against the
+harvested inputs and per-row ABBA receipts: loop fields, patch source, parity
+evidence, medians, and derived verdicts must link back to the same turn. A
+receipt edited after the fact, a stale trajectory artifact, a row that does not
+match its evidence, or reading inputs that moved exits 1. Nothing is
+re-measured: the stager still runs zero experiments.
 
     python3 scripts/g08_harvest_count_gate.py                      # honesty gate (CI)
     python3 scripts/g08_harvest_count_gate.py --require-target     # the 500-row goal gate
@@ -46,6 +51,7 @@ RECEIPT_SCHEMA = "selfforge-g08-harvest-receipt/1"
 REPORT_SCHEMA = "selfforge-g08-count-gate/1"
 TOOL = "scripts/rsi3_stage_verified_wins.py"
 DEFAULT_RECEIPT = "data/receipts/g08_rsi3_harvest_receipt.json"
+TRAJECTORY_ARTIFACT = "data/receipts/g08_rsi3_trajectories.jsonl"
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 # Flags the stager accepts, split by how they consume the next token(s).
@@ -150,6 +156,15 @@ def _rd_module(repo_root: Path) -> Any:
     return rd_trajectory
 
 
+def _audit_module(repo_root: Path) -> Any:
+    sys.path.insert(0, str(repo_root / "scripts"))
+    try:
+        import g08_final_evidence_audit
+    finally:
+        sys.path.pop(0)
+    return g08_final_evidence_audit
+
+
 def _input_counts(repo_root: Path, rel: str) -> tuple[str, int, dict[str, int]]:
     """SHA-256 of the input's text (as the stager hashes it), rows, and loop-field counts."""
     try:
@@ -205,14 +220,26 @@ def measure(receipt: dict[str, Any], repo_root: Path) -> dict[str, Any]:
         manifest_sha = hashlib.sha256(raw).hexdigest()
 
         verified = 0
+        trajectory_sha256 = None
+        semantic_problem_count = 0
+        semantic_first_problems: list[str] = []
         if repro.trajectory_out is not None:
             traj_path = workdir / repro.trajectory_out
             if traj_path.is_file():
+                trajectory_sha256 = hashlib.sha256(traj_path.read_bytes()).hexdigest()
                 rd = _rd_module(repo_root)
                 try:
-                    verified = len(rd.load(traj_path))
+                    trajectory_rows = rd.load(traj_path)
+                    verified = len(trajectory_rows)
                 except rd.TrajectoryError as why:
                     raise Refused(f"reproduce: the stager wrote an invalid trajectory file: {why}") from why
+                audit = _audit_module(repo_root)
+                semantic = audit.audit(
+                    [workdir / rel for rel in repro.traces], traj_path, out_dir / "receipts",
+                    target=verified,
+                    loop_context_path=(workdir / repro.loop_context) if repro.loop_context is not None else None)
+                semantic_problem_count = len(semantic["problems"])
+                semantic_first_problems = semantic["problems"][:5]
 
         receipts = [json.loads((out_dir / entry["receipt"]).read_text(encoding="utf-8"))
                     for entry in manifest["staged"]]
@@ -251,6 +278,10 @@ def measure(receipt: dict[str, Any], repo_root: Path) -> dict[str, Any]:
             },
             "bit_parity": {"ok": sum(1 for r in receipts if r["parity"]["ok"]), "of": len(receipts)},
             "trajectories": {
+                "artifact_path": TRAJECTORY_ARTIFACT,
+                "artifact_sha256": trajectory_sha256,
+                "semantic_audit_problem_count": semantic_problem_count,
+                "semantic_audit_first_problems": semantic_first_problems,
                 "verified": verified,
                 "target": target,
                 "previous": progress.get("previous"),
@@ -300,9 +331,13 @@ def compare(receipt: dict[str, Any], measured: dict[str, Any]) -> list[str]:
 
     traj = receipt.get("trajectories") or {}
     fresh_traj = measured["trajectories"]
-    for key in ("verified", "target", "previous", "added", "deferred", "skipped",
-                "skipped_reasons", "exit_code", "shortfall"):
+    for key in ("artifact_path", "artifact_sha256", "semantic_audit_problem_count",
+                "semantic_audit_first_problems", "verified", "target", "previous", "added",
+                "deferred", "skipped", "skipped_reasons", "exit_code", "shortfall"):
         check(f"trajectories.{key}", traj.get(key), fresh_traj[key])
+    if fresh_traj["semantic_audit_problem_count"]:
+        first = "; ".join(fresh_traj["semantic_audit_first_problems"])
+        problems.append(f"trajectories.semantic_audit: {fresh_traj['semantic_audit_problem_count']} problems: {first}")
     return problems
 
 
@@ -316,6 +351,17 @@ def check(receipt_path: Path, *, repo_root: Path = REPO_ROOT, target: int | None
         raise Refused(f"receipt {receipt_path}: schema must be {RECEIPT_SCHEMA!r}")
     measured = measure(receipt, Path(repo_root))
     problems = compare(receipt, measured)
+    fresh_sha = measured["trajectories"]["artifact_sha256"]
+    if fresh_sha is not None:
+        artifact_path = Path(repo_root) / TRAJECTORY_ARTIFACT
+        if not artifact_path.is_file():
+            problems.append(f"trajectories.artifact: {TRAJECTORY_ARTIFACT} is missing from the checkout")
+        else:
+            committed_sha = hashlib.sha256(artifact_path.read_bytes()).hexdigest()
+            if committed_sha != fresh_sha:
+                problems.append(
+                    "trajectories.artifact: committed sha256 "
+                    f"{committed_sha!r}, recomputed {fresh_sha!r}")
     verified = measured["trajectories"]["verified"]
     recorded_target = measured["trajectories"]["target"]
     if recorded_target is None:

@@ -1,5 +1,20 @@
 # Swap replay: a pack re-derived under swapped base models (G07)
 
+The whole two-model gate is one command from a clean checkout:
+
+```bash
+uv run scripts/swap_replay_gate.py --out parity.json
+```
+
+It exports the gate reference, downloads the two pinned tokenizers on first use, replays both swaps
+and writes the receipt. It exits 0 only when every workflow eval, failure record and recall probe
+passes on both swaps, and 4 when the replay ran below 100%. The gate reference is curated, with three
+verdicts corrected, and neither model is run: 100% here is not a model's score. The models' own
+answers score 48% and 60% (see [the live run](#the-live-run-the-models-own-pass-rates)).
+`--reference original` replays the reference before that correction and fails at 155/158.
+
+The rest of this page describes the parts.
+
 `selfforge/swap_replay.py` replays a BaseModelUpgradePack (specified by
 `specs/base_model_upgrade_pack.schema.json`; the reader is `selfforge/upgrade_pack.py`) under
 swapped base-model identities and reports replay parity — whether every frozen verdict re-derives
@@ -189,6 +204,16 @@ gate pack manifest SHA-256 it replayed
 (`720196e0a44ee5aee9a00a0fa671e977d4f02984663ed29ce8f1d4867ca10a95`), and aggregate pass rate
 `1.0` (330/330 across Llama-3-8B and Qwen2-7B). `tests/test_swap_parity_verdict.py` pins the entry
 to the receipt and the freshly exported gate pack.
+
+The second entry is the `base-model-2026-12-30` tag run
+[52878415153](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52878415153) at
+`04638700`: exit 0, 330/330, and a PASS parity verdict for each model, so **2/2 swaps verified**. The
+run's three artifact files are committed unchanged as
+`data/receipts/swap_replay_base_model_tag_52878415153*.json`. That commit predates the one-command
+gate (#620). [Run 52900372900](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52900372900),
+dispatched on `main` at `1ae953f4`, ran that gate too and passed; its verdicts are identical and its
+parity report differs only in `created_at`. As above, PASS is replay parity: neither model ran in
+these jobs, and it does not mean either model matches the baseline.
 
 `data/receipts/swap_replay_gate_52798309647.json` is the parity report of
 [run 52798309647](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/52798309647) on

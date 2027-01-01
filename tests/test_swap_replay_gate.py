@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -136,7 +137,9 @@ def test_absent_tokenizers_are_downloaded_once_and_checked(tmp_path, monkeypatch
 
 def test_the_manifest_pins_one_revision_and_digest_per_model():
     for name, url, digest in PINNED.values():
-        assert re.fullmatch(r"https://huggingface\.co/[\w.-]+/[\w.-]+/resolve/[0-9a-f]{40}/[\w./%-]+", url), url
+        parts = urlsplit(url)
+        assert (parts.scheme, parts.netloc) == ("https", "huggingface.co"), url
+        assert re.fullmatch(r"/[^/]+/[^/]+/resolve/[0-9a-f]{40}/.+", parts.path), url
         assert re.fullmatch(r"[0-9a-f]{64}", digest) and name.endswith(".json")
     assert "dependencies = [\"tokenizers==0.23.3\"]" in Path(gate.__file__).read_text()
     assert "'tokenizers==0.23.3'" in WORKFLOW.read_text()
@@ -159,6 +162,17 @@ def test_a_new_manifest_entry_is_replayed_with_no_other_change(folder, tmp_path,
     captured = capsys.readouterr()
     assert json.loads(captured.out)["gate"]["verified_swaps"] == 4
     assert f"DEVIATION: {fifth} memory_recall suite remnic" in captured.err
+
+
+def test_a_registered_model_is_not_taken_for_a_mirror_of_its_namesake(folder, tmp_path, monkeypatch, capsys):
+    namesake = "example/Qwen2-7B"
+    files = {model: folder / name for model, (name, _, _) in gate.load_models(gate.MANIFEST).items()}
+    pin(tmp_path, monkeypatch, {**files, namesake: qwen2_file(folder / "namesake.json")})
+    assert gate.main(["--tokenizer-dir", str(folder)]) == 1
+    assert "listed twice" in capsys.readouterr().err
+    monkeypatch.setitem(gate.swap_tokens.MODELS, namesake, gate.swap_tokens.MODELS[QWEN])
+    assert gate.main(["--tokenizer-dir", str(folder)]) == 0
+    assert [entry["model"] for entry in json.loads(capsys.readouterr().out)["swaps"]] == [*FOUR, namesake]
 
 
 @pytest.mark.parametrize("change, cause", [
@@ -240,6 +254,18 @@ def test_a_suite_that_still_passes_100_percent_but_is_not_the_frozen_one_fails(f
         assert any(suite in line for line in found), (suite, found)
     assert all(any(suite in line for suite in suites) for line in found), found
     assert captured.err.count("DEVIATION: ") == len(found)
+
+
+def test_a_request_without_its_workflow_eval_names_the_missing_suites(folder, inputs, capsys):
+    """The failure records pin the eval suite, so both go together."""
+    path = inputs / "swap-replay-gate/request.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "eval_suites": [], "baselines": [],
+                                "failure_datasets": []}))
+    assert gate.main(["--tokenizer-dir", str(folder)]) == 4
+    found = json.loads(capsys.readouterr().out)["gate"]["baseline_deviations"]
+    for model in FOUR:
+        for suite in ("workflow_eval suite preexec", "failure_dataset suite curated"):
+            assert any(line.startswith(f"{model} {suite}: passed/failed/total is None") for line in found), found
 
 
 @pytest.mark.parametrize("kind", ["workflow_eval", "failure_dataset", "memory_recall"])

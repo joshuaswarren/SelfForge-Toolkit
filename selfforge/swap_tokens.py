@@ -57,7 +57,9 @@ MODELS = {
 
 
 def canonical(model: str) -> str:
-    """The MODELS key `model` names, under any organisation (the mirrors keep the name), else `model`."""
+    """The MODELS key `model` is, or names under another organisation (the mirrors keep the name), else `model`."""
+    if model in MODELS:
+        return model
     name = model.strip().rsplit("/", 1)[-1].lower()
     return next((key for key, layout in MODELS.items() if name in layout.names), model)
 

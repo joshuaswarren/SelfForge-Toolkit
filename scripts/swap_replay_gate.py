@@ -159,7 +159,7 @@ def verified_swaps(receipt: dict[str, Any]) -> list[str]:
     """The swaps at parity on which every eval, failure record and recall probe also passed."""
     cases = receipt["evals"]["cases"]
     return [entry["model"] for entry in receipt["swaps"]
-            if entry["pass"] and entry["tokenization"]["evals"]["passed"] == cases
+            if entry["pass"] and entry["tokenization"]["evals"] and entry["tokenization"]["evals"]["passed"] == cases
             == entry["tokenization"]["evals"]["cases"] > 0
             and all(suite["failed"] == 0 for suite in entry["suites"])]
 
@@ -223,7 +223,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"REFUSED: {type(error).__name__}: {error}", file=sys.stderr)
         return sr.EXIT_REFUSED
     for entry in receipt["swaps"]:
-        evals = entry["tokenization"]["evals"]
+        evals = entry["tokenization"]["evals"] or receipt["evals"]  # None when the request has no eval suite
         print(f"{entry['model']}: workflow evals {evals['passed']}/{evals['cases']}, "
               f"failure records {entry['failures']['passed']}/{entry['failures']['records']}, "
               f"recall probes {entry['memory']['passed']}/{entry['memory']['probes']}, "

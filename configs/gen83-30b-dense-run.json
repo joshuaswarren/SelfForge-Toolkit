@@ -27,9 +27,9 @@
   "training": {
     "seq_len": 1024,
     "epochs": 1,
-    "lr": 0.000008,
-    "lora_r": 64,
-    "lora_alpha": 128,
+    "lr": 8e-06,
+    "lora_r": 32,
+    "lora_alpha": 64,
     "lora_dropout": 0.0,
     "target_modules": ".*language_model.*\\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)$",
     "batch": 1,
@@ -60,7 +60,8 @@
     "eval_suite_after_promotion": "scripts/gen83_compare_and_promote.py (outside this run)"
   },
   "notes": [
-    "Hyperparameters follow configs/five-domain.json SelfForge-30B-Dense (lr 8e-6, dropout 0.0) and the Forge defaults (LoRA r64/alpha128).",
+    "Hyperparameters follow configs/five-domain.json SelfForge-30B-Dense (lr 8e-6, dropout 0.0).",
+    "LoRA r32/alpha64 (alpha/r = 2, the Forge default ratio): the Forge-default r64/alpha128 on all seven language-model projections ran out of memory at the first training step on the Colab L4 (21.26 GiB allocated, 22.03 GiB card; the 689-row/87-step run's first backward). r32 halves the fp32 adapter weights, gradients and 8-bit optimizer states (~1.7 GiB); the Gen-7 run of this base on the same tier trained at r16 with a 20.33 GiB peak.",
     "Muse-Glimmer-1.5's 202k vocab exceeds L4 memory for a full-vocab CE, so training uses the Gen-7-r5-proven target-only chunked CE behind a hard parity gate against the stock HF loss.",
     "This run trains the candidate checkpoint; the Gen-8.3 vs Gen-8.2 release decision stays with the offline compare-and-promote gate."
   ]

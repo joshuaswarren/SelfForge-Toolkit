@@ -15,7 +15,7 @@ its run receipt.
 | family / generation | `30B-Dense` / `8.3` |
 | base model | `meta-models/Muse-Glimmer-1.5-30B` @ `4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa` (Apache-2.0, ungated; `configs/five-domain.json` SelfForge-30B-Dense) |
 | quantization | NF4 double-quant (bitsandbytes), bf16 compute |
-| LoRA | r 64, alpha 128, dropout 0.0 on the language-model attention/MLP projections only |
+| LoRA | r 32, alpha 64 (alpha/r = 2), dropout 0.0 on the language-model attention/MLP projections only — the r64/alpha128 default ran out of memory at the first training step on the L4 (21.26 GiB allocated); r32 halves the adapter footprint |
 | hyperparameters | lr 8e-6 (from `configs/five-domain.json` SelfForge-30B-Dense), seq 1024, 1 epoch, batch 1, grad-accum 8, seed 10830, PagedAdamW8bit |
 | loss masking | assistant tail only (template-rendered answer + `<|eot|>`; the template's `esc()` escaping of caller text is replicated so every row masks exactly) |
 | CE path | target-only chunked CE (chunk 128) behind a hard parity gate (|diff| <= 1e-2) against the stock HF loss — Muse-Glimmer's 202k vocab + `final_logit_softcapping` / `output_multiplier` head does not fit an L4 full-vocab |

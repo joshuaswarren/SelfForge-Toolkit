@@ -49,6 +49,10 @@ from pathlib import Path
 import torch
 import torch.utils.checkpoint  # noqa: F401 - ensure torch.utils.checkpoint resolves
 
+# Set before the first CUDA call: on a 22 GiB L4 the allocator's default segmented
+# reservation left ~380 MiB reserved-but-unallocated at the first training step.
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 REPO_OWNER = "joshuaswarren"
 REPO_NAME = "SelfForge-Toolkit"
 REF = "g54/gen83-30b-dense-forge-run"

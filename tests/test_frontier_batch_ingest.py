@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from scripts.gen5_dataset import episode_problem
+from scripts import gen8_dataset_hygiene as hygiene
 from selfforge import frontier_batch_ingest as batch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -74,7 +75,7 @@ def test_unordered_mixed_batches_exact_provenance_and_renderers(tmp_path):
     assert report["read"] == report["accepted"] == 3 and not report["rejected"]
     assert report["inputs"] == {"requests": [sha(req.read_bytes())], "results": [sha(first.read_bytes()),
                                  sha(second.read_bytes())], "holdouts": []}
-    assert set(report["benches"]) == {"optbench-v5h", "optbench-apple-heldout"}
+    assert set(report["benches"]) == set(hygiene.heldout_benches())
     assert set(report["files"]) == {"sft.jsonl", "distill-sft-12b.jsonl", "distill-sft-35b.jsonl"}
     assert {p.name for p in out.iterdir()} == {*report["files"], "manifest.json"}
     for name, receipt in report["files"].items():

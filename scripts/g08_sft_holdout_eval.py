@@ -2,9 +2,9 @@
 """G08: OptBench-v5h holdout evaluation of the trajectory SFT artifact.
 
 Goal G08 ships two SFT corpora rendered from the same verified
-``selfforge-rd-trajectory/1`` rows (``data/receipts/g08_rsi3_trajectories.jsonl``,
-one row per closed R&D loop turn; REQUIRED_ROWS pins the count this receipt
-was graded against and moves only when a new harvest re-grades the eval):
+``selfforge-rd-trajectory/1`` rows (one per closed R&D loop turn). The
+receipt and default input point to the graded milestone, not the rolling
+harvest export; update them and REQUIRED_ROWS when re-grading the eval:
 
 * ``trajectory``  - the full closed R&D turn: hypothesis, hardware, Coreglass
   counters, the patch, and the *measured* verdict (bit parity, keep/revert,
@@ -72,7 +72,7 @@ SCHEMA_RECEIPT = "selfforge-g08-sft-holdout-eval/1"
 SCHEMA_CORPUS = "selfforge-g08-sft-corpus/1"
 SCHEMA_MODEL = "selfforge-g08-sft-holdout-model/1"
 
-ARTIFACT_DEFAULT = Path("data/receipts/g08_rsi3_trajectories.jsonl")
+ARTIFACT_DEFAULT = Path("data/receipts/g08_rsi3_trajectories_550.jsonl")
 RECEIPT_DEFAULT = Path("data/receipts/g08_sft_holdout_eval.json")
 MODELS_DIR_DEFAULT = Path("data/receipts/g08_sft_models")
 

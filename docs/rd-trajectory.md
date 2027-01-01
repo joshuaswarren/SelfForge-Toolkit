@@ -177,10 +177,12 @@ contents of an external report.
 Goal G08 is 500 verified `selfforge-rd-trajectory/1` rows (met 2026-12-31; the artifact
 now grows in 25-row harvest increments past it). The committed receipt
 (`data/receipts/g08_rsi3_harvest_receipt.json`) records the measured count over its
-consolidated input (`g08_harvest_inputs.jsonl`): the turns the live loop recorded before
-the schema carry none of the four loop fields and are skipped, never backfilled, while
-every turn recorded in-band by the stamper closes (`g08_rsi3_trajectories.jsonl` holds
-the closed rows; the count grows with each harvest of the live loop).
+consolidated input (`g08_harvest_inputs.jsonl`). Turns recorded before the schema lack
+the four loop fields and are skipped, never backfilled. In-band turns are exported only
+when they satisfy the trajectory schema and the active harvest filter.
+`g08_rsi3_trajectories.jsonl` now holds **575 verified rows against the original
+500-row goal**. All 25 additions in the latest harvest matched 15 ABBA rounds, passed
+bit parity and carried an in-band Coreglass profile; the first 550 rows are unchanged.
 
 ```bash
 python3 scripts/g08_harvest_count_gate.py                 # honesty gate, runs in CI
@@ -195,8 +197,9 @@ parity-failed dead ends stay deferred for an unfiltered harvest), and
 `--trajectory-resume-from FILE` seeds the output from the previous committed artifact
 when the output does not exist yet, so the receipt's reproduce command regenerates the
 increment byte-for-byte from the committed inputs and the committed milestone alone
-(`g08_rsi3_trajectories_500.jsonl` and `g08_rsi3_trajectories_525.jsonl` are the
-byte-exact 500- and 525-row baselines the 525- and 550-row harvests resumed from).
+(`g08_rsi3_trajectories_500.jsonl`, `g08_rsi3_trajectories_525.jsonl`, and
+`g08_rsi3_trajectories_550.jsonl` are the byte-exact baselines for the 525-, 550-,
+and 575-row harvests).
 
 The gate re-runs the receipt's own `reproduce` command on the committed inputs in a
 scratch directory and compares every recorded number with the fresh output: the input

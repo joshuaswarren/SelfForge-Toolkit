@@ -179,6 +179,10 @@ def load_eval_run(path: Path, *, release: tuple[str, str] | None = None) -> Eval
                  f"expected {family} Gen-{generation}")
         if generation == "8.2":
             required = PAIRED
+    return _load_suites(path, receipt, receipt_sha, required)
+
+
+def _load_suites(path: Path, receipt: dict[str, Any], receipt_sha: str, required: tuple[str, ...]) -> EvalRun:
     artifact = _digest(receipt.get("artifact_sha256"), "evaluated artifact")
     summary_path = relative_path(path.parent, receipt.get("eval_summary"), "eval summary")
     text, summary_sha = _load(summary_path, "eval summary")

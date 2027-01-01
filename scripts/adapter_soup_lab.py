@@ -73,7 +73,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -669,7 +669,7 @@ def _breadcrumbs_mask_inplace(delta: torch.Tensor, beta: float, gamma: float) ->
 
 
 def _merge_ties_tensor(
-    tensors: Sequence[torch.Tensor],
+    tensors: Iterable[torch.Tensor],
     ws: Sequence[float],
     *,
     density: float,

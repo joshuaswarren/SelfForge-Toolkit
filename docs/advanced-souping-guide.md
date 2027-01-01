@@ -81,6 +81,53 @@ Exit 0 means the solve count held or improved. Exit 1 means a loss or a missed `
 Exit 2 means invalid arguments or evidence. The paired McNemar p-value describes the result.
 This check does not replace the [release gate](optbench-apple-heldout.md).
 
+## Compare DARE-TIES and SLERP offline
+
+```bash
+python scripts/lora_merge_eval.py build --sft sft --rl step20 --rl step40 \
+    --rank 16 --seed 42 --out-dir grid
+```
+
+Use local plain PEFT LoRA directories for the same base, revision and projections.
+The first adapter gets `--sft-weight` (default 0.8). The RL checkpoints split the rest equally.
+Each parent contributes its own `(lora_alpha / r) B @ A`. The command writes two adapters:
+
+- `grid/dare_ties` drops and rescales RL entries before sign election. The SFT anchor skips dropout.
+  `--drop-rate` defaults to 0.5. `--density` defaults to 0.4 and must be at least 0.30.
+- `grid/slerp` folds in each RL checkpoint in argument order. Each step uses the new weight
+  divided by the cumulative weight. Order matters. Zero or nearly collinear updates use linear interpolation.
+
+Both adapters use the requested rank (default: SFT rank) and `lora_alpha` equal to that rank.
+`grid/merge.json` records the recipe and each adapter's weight and config hashes.
+Its `rank_allocation` compares uniform rank with a per-module allocation using the spectrum **before** truncation.
+The diagnostic reserves one rank per module, then spends the remaining ranks on the largest squared singular values.
+`--rank-budget` sets the sum of ranks, not the parameter count. It defaults to the uniform rank times the module count.
+The retained fractions measure squared Frobenius energy. They do not predict task solves or change the saved adapters.
+
+Choose the recipe on practice data. For the SFT anchor and each candidate, supply a trusted `eval.json` from
+the run that measured that adapter. Record SHA-256 for `adapter_model.safetensors` and `adapter_config.json`
+at evaluation time. The corresponding fields in `merge.json` are `artifact_sha256` and `config_sha256`.
+
+```json
+{"family":"12B-Dense","artifact_sha256":"<weights SHA-256>","config_sha256":"<config SHA-256>","eval_summary":"eval/summary.json"}
+```
+
+```bash
+python scripts/lora_merge_eval.py score --grid-dir grid --baseline sft/eval.json \
+    --candidate dare_ties=dare/eval.json --candidate slerp=slerp/eval.json
+```
+
+Supply one or both candidates. The command reads the `optbench_v4` and `optbench_v5h` sections of the
+full-157 summary and the adjacent `optbench_v4.jsonl` and `optbench_v5h.jsonl` files.
+Each suite summary must match the rows for `passed`, `total` and `geomean_speedup` (rounded to three decimals).
+Each row needs `task_id`, boolean `passed`, matching `verdict` (`pass` or `fail`) and a positive `speedup` on passes.
+The JSON report compares solves and passing-task geometric mean speedups against SFT across all 60 and 42 tasks.
+Invalid evidence exits 2. A measured regression still produces a valid report (exit 0).
+Neither command runs inference or promotes a model.
+
+Run the positive and negative controls with
+`python -m pytest -q tests/test_lora_merge_eval.py -k negative_control`.
+
 ## Diagnostics & cross-generation Pareto (#15594)
 
 Before committing GPU eval budget to the grid, run

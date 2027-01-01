@@ -188,6 +188,32 @@ def test_the_git_and_no_git_walks_agree():
     assert gate.find_suites(ROOT) == gate._walk_suites(ROOT)
 
 
+def test_a_suite_in_a_gitignored_nested_dir_is_not_walked(repo):
+    """The walk must honour a nested ``.gitignore`` entry, not just bare names.
+
+    ``data/run/`` is line 1 of this repo's ``.gitignore``. A parser that stores
+    it as one string and compares it to single path components never matches,
+    so the walk would grade a scratch copy the checkout never sees. Plant one
+    and require both listings to stay put.
+    """
+    (repo / ".gitignore").write_text("data/run/\n", encoding="utf-8")
+    planted = repo / "data" / "run"
+    planted.mkdir(parents=True)
+    (planted / "suite.json").write_text((repo / "suite" / "suite.json").read_text())
+    assert planted / "suite.json" not in gate._walk_suites(repo)
+    assert gate._walk_suites(repo) == gate.find_suites(repo)
+
+
+def test_ignored_dirs_are_matched_as_path_components(tmp_path):
+    """A nested ``.gitignore`` entry matches its prefixes, not one part."""
+    (tmp_path / ".gitignore").write_text("data/run/\nmodels/\n", encoding="utf-8")
+    ignored = gate._ignored_dirs(tmp_path)
+    assert gate._hidden(("data", "run", "x.json"), ignored)
+    assert gate._hidden(("models", "w.gguf"), ignored)
+    assert not gate._hidden(("data", "runbook", "x.json"), ignored)
+    assert not gate._hidden(("tests", "suite.json"), ignored)
+
+
 # ------------------------------------------------------------ real Lean --
 
 @needs_lean

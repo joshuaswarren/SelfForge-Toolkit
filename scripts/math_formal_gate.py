@@ -44,31 +44,44 @@ lean_lib Submission
 
 # Directories a suite manifest is never found in on a filesystem walk, on top
 # of what ``.gitignore`` names. The git listing leaves these out for us; the
-# walk has to say so itself or it would grade a venv's copy of a suite.
+# walk has to say so itself or it would grade a venv's copy of a suite. This is
+# a floor, not the whole rule: an export that carries no ``.gitignore`` still
+# skips the model and run trees that must never hold a graded manifest.
 _WALK_SKIP = frozenset({
     ".git", "__pycache__", ".venv", ".pytest_cache", ".mypy_cache",
-    ".ruff_cache", ".tox", "node_modules", "vendor",
+    ".ruff_cache", ".tox", "node_modules", "vendor", "runs", "models",
+    "squeal-parts",
 })
 
 
-def _ignored_dirs(root: Path) -> frozenset[str]:
-    """Directory names ``.gitignore`` excludes by bare name.
+def _ignored_dirs(root: Path) -> frozenset[tuple[str, ...]]:
+    """``.gitignore`` directory entries, as path components, not names.
 
     The walk cannot evaluate gitignore patterns in full -- and does not try.
-    It honours the one form that actually hides a suite in practice, a bare
-    ``name/`` line, so a clone and an export agree on this repository's
-    ``data/run/``, ``runs/``, ``models/`` and ``squeal-parts/``.
+    It honours the one form that actually hides a suite in practice: a
+    directory entry (``name/`` or ``a/b/``). Entries are kept as component
+    tuples so a nested ``data/run/`` is matched against a path's leading
+    components instead of being compared, as a single string, to a single
+    element and never matching.
     """
     try:
         text = (root / ".gitignore").read_text(encoding="utf-8")
     except OSError:
         return frozenset()
-    names = set()
+    dirs = set()
     for line in text.splitlines():
         entry = line.strip()
         if entry and not entry.startswith(("#", "!")) and entry.endswith("/"):
-            names.add(entry.rstrip("/").lstrip("/"))
-    return frozenset(names)
+            parts = tuple(p for p in entry.rstrip("/").lstrip("/").split("/") if p)
+            if parts:
+                dirs.add(parts)
+    return frozenset(dirs)
+
+
+def _hidden(rel_parts: tuple[str, ...],
+            ignored: frozenset[tuple[str, ...]]) -> bool:
+    """Is any prefix of ``rel_parts`` an ignored directory?"""
+    return any(rel_parts[:len(entry)] == entry for entry in ignored)
 
 
 def _is_suite(path: Path) -> bool:
@@ -82,10 +95,14 @@ def _is_suite(path: Path) -> bool:
 
 def _walk_suites(root: Path) -> list[Path]:
     """Suite manifests under ``root`` without git: a source export, not a clone."""
-    skip = _WALK_SKIP | _ignored_dirs(root)
-    return sorted(p for p in root.rglob("*.json")
-                  if not skip.intersection(p.relative_to(root).parts)
-                  and _is_suite(p))
+    ignored = _ignored_dirs(root)
+    found = []
+    for path in root.rglob("*.json"):
+        parts = path.relative_to(root).parts
+        if not _WALK_SKIP.intersection(parts) and not _hidden(parts, ignored):
+            if _is_suite(path):
+                found.append(path)
+    return sorted(found)
 
 
 def find_suites(root: Path) -> list[Path]:

@@ -124,7 +124,7 @@ def kernel_checked(receipt_dir: Path) -> dict:
     the number of tasks Lean actually accepted; it is not "the number of formal
     tasks", which is the sum of every row.
     """
-    checked = required = unknown = 0
+    checked = required = refused = unknown = 0
     suites = []
     for path in sorted(receipt_dir.glob("*.json")):
         try:
@@ -132,19 +132,24 @@ def kernel_checked(receipt_dir: Path) -> dict:
         except (OSError, ValueError) as exc:
             return {"suites": [], "error": f"{path.name}: {exc}"}
         rows = receipt.get("tasks", ())
+        # Counted from the row, never derived by subtraction: a receipt that
+        # somehow carried both marks must not be able to report a negative
+        # refusal count and look like a smaller problem than it is.
         verified = sum(1 for r in rows if r.get("n_verified"))
-        refused = sum(1 for r in rows if not r.get("n_verified")
-                      and not r.get("n_unknown"))
+        suite_refused = sum(1 for r in rows if not r.get("n_verified")
+                            and not r.get("n_unknown"))
         suite_unknown = sum(1 for r in rows if r.get("n_unknown"))
         checked += verified
         required += len(rows)
+        refused += suite_refused
         unknown += suite_unknown
         suites.append({"receipt": path.name, "split": receipt.get("split"),
                        "n_tasks": len(rows), "n_verified": verified,
-                       "n_refused": refused, "n_unknown": suite_unknown})
+                       "n_refused": suite_refused,
+                       "n_unknown": suite_unknown})
     return {"suites": suites, "n_receipts": len(suites),
             "n_kernel_checked": checked, "n_formal_tasks": required,
-            "n_refused": required - checked - unknown, "n_unknown": unknown}
+            "n_refused": refused, "n_unknown": unknown}
 
 
 def stage_lean(receipt_dir: Path) -> dict:

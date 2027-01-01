@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""G08: OptBench-v5h holdout evaluation of the 500-trajectory SFT artifact.
+"""G08: OptBench-v5h holdout evaluation of the trajectory SFT artifact.
 
-Goal G08 ships two SFT corpora rendered from the same 500 verified
-``selfforge-rd-trajectory/1`` rows (``data/receipts/g08_rsi3_trajectories.jsonl``):
+Goal G08 ships two SFT corpora rendered from the same verified
+``selfforge-rd-trajectory/1`` rows (``data/receipts/g08_rsi3_trajectories.jsonl``,
+one row per closed R&D loop turn; REQUIRED_ROWS pins the count this receipt
+was graded against and moves only when a new harvest re-grades the eval):
 
 * ``trajectory``  - the full closed R&D turn: hypothesis, hardware, Coreglass
   counters, the patch, and the *measured* verdict (bit parity, keep/revert,
@@ -33,7 +35,7 @@ corpora and all three trained models, plus per-task selections and verdicts.
 What this eval is not: it does not grade generated kernels or GPU speedups -
 candidates are fixed deterministic edits of each held-out task's committed
 baseline, graded for parity on CPU. The claim it tests is exactly the one the
-500-turn harvest paid for: evidence-linked trajectory SFT teaches which edits
+harvest paid for: evidence-linked trajectory SFT teaches which edits
 the verifier accepts, static pairs do not.
 
 Usage:
@@ -74,7 +76,7 @@ ARTIFACT_DEFAULT = Path("data/receipts/g08_rsi3_trajectories.jsonl")
 RECEIPT_DEFAULT = Path("data/receipts/g08_sft_holdout_eval.json")
 MODELS_DIR_DEFAULT = Path("data/receipts/g08_sft_models")
 
-REQUIRED_ROWS = 500
+REQUIRED_ROWS = 525
 REQUIRED_GAIN_PP = 5.0
 BOOTSTRAP_ROUNDS = 2000
 BOOTSTRAP_SEED = 8
@@ -836,7 +838,7 @@ def report_from(r: Mapping[str, Any]) -> str:
     gain = res["gain_pp"]
     met = gain >= REQUIRED_GAIN_PP
     lines = [
-        "### G08: OptBench-v5h holdout - 500-trajectory SFT vs static code-pair baseline",
+        f"### G08: OptBench-v5h holdout - {REQUIRED_ROWS}-trajectory SFT vs static code-pair baseline",
         "",
         "| arm | solve rate | solved |",
         "|---|---:|---:|",

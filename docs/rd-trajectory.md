@@ -174,7 +174,8 @@ contents of an external report.
 
 ## Count gate (`scripts/g08_harvest_count_gate.py`)
 
-Goal G08 is 500 verified `selfforge-rd-trajectory/1` rows. The committed receipt
+Goal G08 is 500 verified `selfforge-rd-trajectory/1` rows (met 2026-12-31; the artifact
+now grows in 25-row harvest increments past it). The committed receipt
 (`data/receipts/g08_rsi3_harvest_receipt.json`) records the measured count over its
 consolidated input (`g08_harvest_inputs.jsonl`): the turns the live loop recorded before
 the schema carry none of the four loop fields and are skipped, never backfilled, while
@@ -183,9 +184,19 @@ the closed rows; the count grows with each harvest of the live loop).
 
 ```bash
 python3 scripts/g08_harvest_count_gate.py                 # honesty gate, runs in CI
-python3 scripts/g08_harvest_count_gate.py --require-target  # the 500-row goal gate
+python3 scripts/g08_harvest_count_gate.py --require-target  # the receipt's goal gate
 python3 scripts/g08_harvest_count_gate.py --json
 ```
+
+An incremental harvest resumes from recorded state: `--trajectory-target N` appends only
+turns the file does not yet carry, `--trajectory-require-matched-abba` restricts the
+additions to rows that closed all six stages (their matched ABBA medians measured — the
+parity-failed dead ends stay deferred for an unfiltered harvest), and
+`--trajectory-resume-from FILE` seeds the output from the previous committed artifact
+when the output does not exist yet, so the receipt's reproduce command regenerates the
+increment byte-for-byte from the committed inputs and the committed milestone alone
+(`g08_rsi3_trajectories_500.jsonl` is the byte-exact 500-row baseline the 525-row
+harvest resumed from).
 
 The gate re-runs the receipt's own `reproduce` command on the committed inputs in a
 scratch directory and compares every recorded number with the fresh output: the input
@@ -201,4 +212,4 @@ fails that evidence audit, and 2 when the reproduce command is not
 `scripts/rsi3_stage_verified_wins.py` or names a path outside the checkout.
 CI runs the honesty gate on every push; `--require-target` exits 1 while the recomputed
 count is short of the target, so the goal gate stays open until the loop's turn journal
-(or traces re-harvested with the four loop fields in-band) closes 500 turns.
+(or traces re-harvested with the four loop fields in-band) closes the rows.

@@ -56,8 +56,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 # Flags the stager accepts, split by how they consume the next token(s).
 _MULTI_PATH_FLAGS = ("--traces",)
-_ONE_PATH_FLAGS = ("--out", "--trajectory-out", "--loop-context")
+_ONE_PATH_FLAGS = ("--out", "--trajectory-out", "--loop-context", "--trajectory-resume-from")
 _VALUE_FLAGS = ("--trajectory-target", "--min-speedup")
+_BOOL_FLAGS = ("--trajectory-require-matched-abba",)
 _LOOP_FIELDS = ("hypothesis", "commit_sha", "coreglass_profile", "hardware_id")
 _TIMEOUT_S = 600
 
@@ -73,6 +74,7 @@ class Repro:
     out: str
     trajectory_out: str | None
     loop_context: str | None
+    resume_from: str | None
 
 
 def _check_relative(path: str) -> None:
@@ -99,6 +101,7 @@ def parse_reproduce(command: str) -> Repro:
     out: str | None = None
     trajectory_out: str | None = None
     loop_context: str | None = None
+    resume_from: str | None = None
     seen: set[str] = set()
     i = 0
     while i < len(args):
@@ -123,19 +126,23 @@ def parse_reproduce(command: str) -> Repro:
                 out = args[i + 1]
             elif flag == "--trajectory-out":
                 trajectory_out = args[i + 1]
-            else:
+            elif flag == "--loop-context":
                 loop_context = args[i + 1]
+            else:
+                resume_from = args[i + 1]
             i += 2
         elif flag in _VALUE_FLAGS:
             if i + 1 >= len(args) or args[i + 1].startswith("-"):
                 raise Refused(f"reproduce: {flag} needs a value")
             i += 2
+        elif flag in _BOOL_FLAGS:
+            i += 1
         else:
             raise Refused(f"reproduce: unknown argument {flag!r}")
     if not traces or out is None:
         raise Refused("reproduce: needs --traces and --out")
     return Repro(args=args, traces=traces, out=out, trajectory_out=trajectory_out,
-                 loop_context=loop_context)
+                 loop_context=loop_context, resume_from=resume_from)
 
 
 def _copy_input(repo_root: Path, workdir: Path, rel: str) -> None:
@@ -203,6 +210,8 @@ def measure(receipt: dict[str, Any], repo_root: Path) -> dict[str, Any]:
             _copy_input(repo_root, workdir, rel)
         if repro.loop_context is not None:
             _copy_input(repo_root, workdir, repro.loop_context)
+        if repro.resume_from is not None:
+            _copy_input(repo_root, workdir, repro.resume_from)
         try:
             done = subprocess.run(
                 [sys.executable, str(repo_root / TOOL), *repro.args],
@@ -256,6 +265,18 @@ def measure(receipt: dict[str, Any], repo_root: Path) -> dict[str, Any]:
         reasons = Counter(str(s.get("reason")) for s in skipped)
         target = progress.get("target")
         input_sha, input_rows, carrying = _input_counts(repo_root, repro.traces[0])
+        resume = traj.get("resume_from") or {}
+        if repro.resume_from is not None:
+            # The seed the recompute actually used is the checkout's own bytes.
+            recorded = (resume.get("path"), resume.get("sha256"))
+            expected = (repro.resume_from,
+                        hashlib.sha256((repo_root / repro.resume_from).read_bytes()).hexdigest())
+            if recorded != expected:
+                problems_resume = f"recorded {recorded!r}, expected {expected!r}"
+            else:
+                problems_resume = None
+        else:
+            problems_resume = None if not resume else "reproduce records no --trajectory-resume-from"
         return {
             "input_sha256": input_sha,
             "input_rows": input_rows,
@@ -282,11 +303,14 @@ def measure(receipt: dict[str, Any], repo_root: Path) -> dict[str, Any]:
                 "artifact_sha256": trajectory_sha256,
                 "semantic_audit_problem_count": semantic_problem_count,
                 "semantic_audit_first_problems": semantic_first_problems,
+                "resume_from": problems_resume,
+                "require_matched_abba": bool(traj.get("require_matched_abba")),
                 "verified": verified,
                 "target": target,
                 "previous": progress.get("previous"),
                 "added": progress.get("added"),
                 "deferred": progress.get("deferred"),
+                "deferred_no_matched_abba": progress.get("deferred_no_matched_abba"),
                 "skipped": len(skipped),
                 "skipped_reasons": dict(reasons),
                 "exit_code": done.returncode,
@@ -332,8 +356,10 @@ def compare(receipt: dict[str, Any], measured: dict[str, Any]) -> list[str]:
     traj = receipt.get("trajectories") or {}
     fresh_traj = measured["trajectories"]
     for key in ("artifact_path", "artifact_sha256", "semantic_audit_problem_count",
-                "semantic_audit_first_problems", "verified", "target", "previous", "added",
-                "deferred", "skipped", "skipped_reasons", "exit_code", "shortfall"):
+                "semantic_audit_first_problems", "resume_from", "require_matched_abba",
+                "verified", "target",
+                "previous", "added", "deferred", "deferred_no_matched_abba", "skipped",
+                "skipped_reasons", "exit_code", "shortfall"):
         check(f"trajectories.{key}", traj.get(key), fresh_traj[key])
     if fresh_traj["semantic_audit_problem_count"]:
         first = "; ".join(fresh_traj["semantic_audit_first_problems"])

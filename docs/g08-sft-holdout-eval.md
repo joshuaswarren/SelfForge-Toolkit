@@ -1,6 +1,6 @@
-# G08: OptBench-v5h holdout evaluation of the 500-trajectory SFT artifact
+# G08: OptBench-v5h holdout evaluation of the trajectory SFT artifact (525 rows)
 
-Goal G08 asks what the 500 verified `selfforge-rd-trajectory/1` rows bought
+Goal G08 asks what the verified `selfforge-rd-trajectory/1` rows bought
 over mining the same turns as static code pairs: does an SFT student trained
 on the **measured** turns beat an SFT student trained on the **bare code
 pairs** on the frozen OptBench-v5h holdout, by at least 5 percentage points?
@@ -14,8 +14,10 @@ and byte-compares — a receipt edited after the fact fails the build.
 
 ## The two corpora (one source of truth)
 
-Both arms render the same 500 rows (`data/receipts/g08_rsi3_trajectories.jsonl`,
-pinned by SHA-256 in the receipt); the only difference is which supervision
+Both arms render the same 525 rows (`data/receipts/g08_rsi3_trajectories.jsonl`,
+pinned by SHA-256 in the receipt; `REQUIRED_ROWS` pins the count the receipt
+was graded against and moves when a harvest re-grades the eval); the only
+difference is which supervision
 the arm's corpus carries:
 
 | arm | prompt | completion | verdict supervision |
@@ -60,24 +62,24 @@ CPU. The claim it tests is exactly the one the harvest paid for —
 evidence-linked trajectory SFT teaches which edits the verifier accepts, and
 static pairs do not — under a harness every CI run can reproduce.
 
-## Results (committed receipt, graded 2026-12-31)
+## Results (committed receipt, re-graded on the 525-row artifact, 2027-01-01)
 
 | arm | solve rate | solved |
 |---|---:|---:|
 | `trajectory` (verdict-supervised) | 0.429 | 18/42 |
 | `static_pair` (patch-likelihood) | 0.429 | 18/42 |
-| `shuffled` (control) | 0.143 | 6/42 |
+| `shuffled` (control) | 0.286 | 12/42 |
 
 Gain **+0.00 pp** (95% bootstrap CI -14.29..+16.67 pp), chance rate for a
-uniform-random selector 0.543, paired wins 6/6. Every hyperparameter variant
-of the trajectory student lands on the same 0.429 (the receipt's
-`robustness.pointwise_variants`), so the tie is a stable measurement, not a
-knife-edge draw.
+uniform-random selector 0.543, paired wins 6/6. Six of the seven
+hyperparameter variants of the trajectory student land on the same 0.429
+(`robustness.pointwise_variants`); `l2=1e-3` lands at 0.286 (-14.3 pp), so the
+tie is a stable measurement, not a knife-edge draw.
 
 Three things this measures precisely:
 
 * the verdict supervision is real - the trajectory student beats its
-  label-shuffled twin by +28.6 pp (0.429 vs 0.143);
+  label-shuffled twin by +14.3 pp (0.429 vs 0.286);
 * it adds nothing over patch-likelihood here - exactly 0.0 pp over the
   static-pair baseline, with a symmetric 6/6 paired split;
 * both students sit *below* chance: each is actively drawn toward the
@@ -85,8 +87,8 @@ Three things this measures precisely:
   precisely the failure mode the loop's 217 parity-mismatch reverts paid for.
 
 The receipt's `robustness` section also records the pairwise-within-task
-alternative and why it cannot supervise selection: only 8 of the corpus's 429
-train tasks carry both a measured keep and a measured parity-fail - 77 pairs,
+alternative and why it cannot supervise selection: only 12 of the corpus's
+train tasks carry both a measured keep and a measured parity-fail - 146 pairs,
 each pair differing by a whole kernel rather than by the micro-edits the
 pools discriminate on.
 
@@ -117,11 +119,12 @@ The verdict supervision is real but does not separate the arms on the
 holdout pools:
 
 * in-domain (the corpus's own rows, 5-fold), the structural features reach
-  ~75% against a 56.6% majority - the corpus carries real verdict signal;
+  0.859 against a 0.587 majority on this 525-row corpus - the corpus carries
+  real verdict signal;
 * the signal is confounded with churn volume (parity-fail attempts rewrote
   more), and churn volume is exactly the wrong instrument for candidates
   that differ by one or two tokens;
-* the shuffled-verdict control collapses (0.143), which shows the label
+* the shuffled-verdict control collapses (0.286), which shows the label
   linkage matters - but what the labels teach here is worth just as much as
   what static patch-likelihood teaches, so the arms tie.
 

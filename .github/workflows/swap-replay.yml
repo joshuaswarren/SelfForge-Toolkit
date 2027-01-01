@@ -88,7 +88,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/tokenizers"
           jq -er '.models[] | [.tokenizer.file, .tokenizer.url, .tokenizer.sha256] | @tsv' data/base-model-manifest.json |
             while IFS=$'\t' read -r file url sha256; do
-              curl -fsSL --retry 3 -o "$RUNNER_TEMP/tokenizers/$file" "$url"
+              curl -fsSL --retry 3 -o "$RUNNER_TEMP/tokenizers/$file" -- "$url"
               echo "$sha256  $RUNNER_TEMP/tokenizers/$file" | sha256sum -c
             done
       # Only these two have a live receipt. The one-command gate below replays every model in the manifest.

@@ -685,8 +685,12 @@ def _copy_in(source: Path, target: Path) -> list[Any]:
 def _source_files(root: Path) -> list[tuple[str, Path]]:
     if root.is_symlink() or not root.is_dir():
         raise PackError(f"{root}: not a directory")
+
+    def unreadable(error: OSError) -> None:  # os.walk skips such a folder unless told otherwise
+        raise PackError(f"{error.filename}: cannot be read ({error.strerror})")
+
     found = []
-    for folder, folders, names in os.walk(root, followlinks=False):
+    for folder, folders, names in os.walk(root, onerror=unreadable, followlinks=False):
         for name in folders:
             if os.path.islink(os.path.join(folder, name)):
                 raise PackError(f"{os.path.join(folder, name)}: a link; a pack holds regular files only")

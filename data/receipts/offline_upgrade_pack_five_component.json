@@ -1,0 +1,38 @@
+{
+  "schema": "selfforge-offline-upgrade-proof/1",
+  "recorded_on": "2027-01-01",
+  "tool": "scripts/offline_upgrade_pack.py",
+  "tool_commit": "f0db4bf",
+  "verdict": "PASS",
+  "contents": "committed source of each component; no build output, dependencies or model weights",
+  "signing_key": "throwaway test key, not a release key",
+  "components": {
+    "coreglass": "f426872b17f169473299485fbc061c0aa15b4968",
+    "darkhorse": "8246493adc964779e1a11d7f44c988f2ce8643a8",
+    "neuralsplice": "3d3795959dc70b392554df9dfc06c4fd380675e5",
+    "remnic": "9e984f5ed79aca6a5724978b4069610dba435468",
+    "selfforge": "c67d02266cd02a065b1c7b1a1976a07ea20b2ae9"
+  },
+  "excluded": ["remnic/THEORY.MD"],
+  "bundle": {
+    "version": "2027.1-proof",
+    "sequence": 1,
+    "files": 19607,
+    "tar_bytes": 455741440,
+    "sha256": "43f3da18cf0f346a48ea71a1a9058ee04d858216be70b78155b391e2063703a6",
+    "second_build_identical": true
+  },
+  "airgap_gate": {
+    "tool": "tools/ci_airgap_smoke.py",
+    "strace": "6.1",
+    "build": {"exit_code": 0, "outbound_cloud_calls": 0},
+    "verify": {"exit_code": 0, "outbound_cloud_calls": 0},
+    "apply": {"exit_code": 0, "outbound_cloud_calls": 0}
+  },
+  "installed_files_match_source": true,
+  "controls": {
+    "one_outbound_attempt": {"outbound_cloud_calls": 1, "verdict": "FAIL"},
+    "one_flipped_byte": "refused",
+    "other_public_key": "refused"
+  }
+}

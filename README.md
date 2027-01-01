@@ -851,6 +851,9 @@ licenses + provenance beside each tree):
   RSI rows and Remnic exports clear `scripts/trace_verifier.py` first, so a mutated trace refuses
   the load before the contamination check ever runs
 - `scripts/export_gguf.sh` — merged → Q4_K_M GGUF (gates included)
+- `scripts/offline_upgrade_pack.py`: builds, verifies and applies a signed
+  upgrade bundle for a stack with no internet access, from a file or a mirror on
+  the local network; see `docs/offline-upgrade-pack.md`
 - `tools/airgap_audit.py`: lists the call sites that can open an outbound
   connection; `docs/airgap-audit.md` says what air-gapped mode does to each
 - `tools/airgap_log.py`: writes one egress log for SelfForge and its sibling

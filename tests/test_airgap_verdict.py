@@ -266,7 +266,7 @@ def combined(receipts, **fields):
         "ci_run_url": "https://github.com/joshuaswarren/darkhorse/actions/runs/7",
         "recorded_at": (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(),
         "verdict": "PASS", "components_total": 5, "components_passed": 5, "components_skipped": 0,
-        "outbound_call_count": 0,
+        "outbound_call_count": 0, "network": {"interfaces": ["lo"], "counter_self_check": "passed"},
         "components": {name: {"commit": COMMITS[name], "smoke": smoke[name], "receipt": json.loads((receipts / f"{name}.json").read_text())}
                        for name in NAMES}, **fields}))
     return path
@@ -289,6 +289,8 @@ def test_a_clean_combined_receipt_passes(receipts, capsys):
     {"ci_run_url": "https://github.com/joshuaswarren/darkhorse/actions/runs/8"}, {"verdict": "INCOMPLETE"},
     {"components_passed": 4}, {"components_skipped": 1}, {"components_skipped": None}, {"components_skipped": False},
     {"outbound_call_count": 1}, {"outbound_call_count": None}, {"components": None}, {"components": []},
+    {"network": None}, {"network": {"interfaces": ["lo"]}},
+    {"network": {"interfaces": ["lo", "eth0"], "counter_self_check": "passed"}},
 ])
 def test_a_combined_receipt_that_is_not_one_clean_run_fails(receipts, fields):
     code, result = run_combined(combined(receipts, **fields))

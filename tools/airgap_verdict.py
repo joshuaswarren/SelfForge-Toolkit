@@ -25,8 +25,10 @@ MAX_AGE_DAYS old.
 
 COMBINED.json is one run of all five, recorded in one file: each project's row in
 the shared smoke and its own receipt. They are judged by the same rules, and so is
-the age of the run. It also fails if the smoke counts a call, or if the file's
-totals are not those of a clean run of all five.
+the age of the run. It also fails if the smoke counts a call, if the file's totals
+are not those of a clean run of all five, or if the run had an interface other than
+loopback or an unproven counter. docs/airgap-integration-receipt.md describes the
+file, and specs/airgap_integration_receipt.schema.json is its schema.
 
 This reads receipts and runs nothing. tools/airgap_stack_smoke.py is the run of
 the projects together.
@@ -154,7 +156,8 @@ def combined_problem(data: dict, now: datetime) -> str | None:
         return problem
     clean = {"ci_run_url": f"https://github.com/{data['repository']}/actions/runs/{data['run_id']}",
              "verdict": "PASS", "components_total": len(RECEIPTS), "components_passed": len(RECEIPTS),
-             "components_skipped": 0, "outbound_call_count": 0}
+             "components_skipped": 0, "outbound_call_count": 0,
+             "network": {"interfaces": ["lo"], "counter_self_check": "passed"}}
     for field, want in clean.items():
         if type(data.get(field)) is not type(want) or data[field] != want:
             return f"{field} is {data.get(field)!r}, not {want!r}"

@@ -499,3 +499,124 @@ def test_parse_target_modules():
     assert t.parse_target_modules(r".*\.(q_proj|o_proj)$") == r".*\.(q_proj|o_proj)$"
     with pytest.raises(ValueError):
         t.parse_target_modules("   ")
+
+
+def test_load_contrastive_dpo_31_refuses_whitespace_padded_heldout_task_id(tmp_path):
+    rows = _make_31_pairs()
+    rows[4] = _make_pair(4, task_id=" v5-hld-001")
+    path = _write_jsonl(tmp_path / "padded_leak.jsonl", rows)
+    with pytest.raises(ValueError, match="held-out|forbidden"):
+        t.load_contrastive_dpo_31(path)
+
+
+def test_load_contrastive_dpo_31_refuses_non_dict_meta_and_malformed_yaml(dpo_harness, tmp_path):
+    rows = _make_31_pairs()
+    rows[0]["meta"] = "corrupted"
+    bad_meta = _write_jsonl(tmp_path / "bad_meta.jsonl", rows)
+    with pytest.raises(ValueError, match="meta"):
+        t.load_contrastive_dpo_31(bad_meta)
+
+    bad_yaml = tmp_path / "broken.yaml"
+    bad_yaml.write_text("pairs:\n  - [unterminated\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="YAML"):
+        t.load_contrastive_dpo_31(bad_yaml)
+    rc = t.main([
+        "--model", "fake/gemma-4-12b-it",
+        "--dataset-31", str(bad_yaml),
+        "--out", str(tmp_path / "run_bad_yaml"),
+        "--device", "cpu",
+    ])
+    assert rc == 44
+    assert dpo_harness == []
+
+    dup_yaml = tmp_path / "dup.yaml"
+    dup_yaml.write_text("pair_count: 31\npair_count: 31\npairs: []\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate"):
+        t.load_contrastive_dpo_31(dup_yaml)
+
+
+def test_load_contrastive_dpo_31_verifies_bundle_dataset_sha256(tmp_path):
+    rows = _make_31_pairs()
+    canonical = json.dumps(
+        rows, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    )
+    valid_sha = _sha256_text(canonical)
+    bundle = {
+        "schema": "selfforge/contrastive-dpo-31-dataset/v1",
+        "pair_count": 31,
+        "target_pair_count": 31,
+        "pairs": rows,
+        "dataset_sha256": valid_sha,
+    }
+    good_path = tmp_path / "bundle_ok.json"
+    good_path.write_text(json.dumps(bundle), encoding="utf-8")
+    assert t.load_contrastive_dpo_31(good_path)["pair_count"] == 31
+
+    tampered = dict(bundle, dataset_sha256="0" * 64)
+    bad_path = tmp_path / "bundle_bad.json"
+    bad_path.write_text(json.dumps(tampered), encoding="utf-8")
+    with pytest.raises(ValueError, match="dataset_sha256"):
+        t.load_contrastive_dpo_31(bad_path)
+
+
+def test_compute_paired_pass_at_1_accepts_eval_heldout_pass_field_and_rejects_bad_json(tmp_path):
+    base_rows = [{"eval_id": f"v5-hld-{i:03d}", "pass": i < 2} for i in range(4)]
+    post_rows = [{"eval_id": f"v5-hld-{i:03d}", "pass": i < 3} for i in range(4)]
+    base_path = _write_jsonl(tmp_path / "eh_base.jsonl", base_rows)
+    post_path = _write_jsonl(tmp_path / "eh_post.jsonl", post_rows)
+    res = t.compute_paired_pass_at_1(base_path, post_path)
+    assert res["baseline_passed"] == 2
+    assert res["post_passed"] == 3
+    assert res["pass_at_1_delta"] == pytest.approx(0.25)
+
+    bad_json = tmp_path / "scalar.json"
+    bad_json.write_text("42\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="expected list"):
+        t.compute_paired_pass_at_1(bad_json, post_path)
+
+
+def test_main_corpus_require_lift_overlap_and_receipt_collision(dpo_harness, tmp_path):
+    rows = _make_31_pairs()[:12]
+    corpus = _write_jsonl(tmp_path / "corpus.jsonl", rows)
+
+    # --corpus + --require-lift emits a receipt instead of failing on receipt=None
+    out_lift = tmp_path / "run_corpus_lift"
+    rc = t.main([
+        "--model", "fake/gemma-4-12b-it",
+        "--corpus", str(corpus),
+        "--out", str(out_lift),
+        "--lr", "5e-2",
+        "--epochs", "3",
+        "--grad-accum", "1",
+        "--device", "cpu",
+        "--require-lift",
+    ])
+    assert rc == 0
+    assert (out_lift / "pass_at_1_delta_receipt.json").exists()
+
+    # --corpus + paired eval refuses train/eval task_id overlap
+    overlap_base = _write_jsonl(tmp_path / "ov_b.jsonl", [{"task_id": "oa-pub-001", "pass": False}])
+    overlap_post = _write_jsonl(tmp_path / "ov_p.jsonl", [{"task_id": "oa-pub-001", "pass": True}])
+    dpo_harness.clear()
+    rc_ov = t.main([
+        "--model", "fake/gemma-4-12b-it",
+        "--corpus", str(corpus),
+        "--baseline-eval", str(overlap_base),
+        "--post-eval", str(overlap_post),
+        "--out", str(tmp_path / "run_overlap"),
+        "--device", "cpu",
+    ])
+    assert rc_ov == 44
+    assert dpo_harness == []
+
+    # --receipt-out colliding with <out>/report.json fails closed before loading model
+    out_col = tmp_path / "run_col"
+    rc_col = t.main([
+        "--model", "fake/gemma-4-12b-it",
+        "--corpus", str(corpus),
+        "--out", str(out_col),
+        "--receipt-out", str(out_col / "report.json"),
+        "--device", "cpu",
+    ])
+    assert rc_col == 44
+    assert dpo_harness == []

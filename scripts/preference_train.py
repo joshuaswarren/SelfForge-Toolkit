@@ -125,6 +125,34 @@ def _assert_finite_tree(obj: Any, where: str = "root") -> None:
             _assert_finite_tree(v, f"{where}[{i}]")
 
 
+def _strict_yaml_loads(text: str) -> Any:
+    import yaml
+
+    class _StrictSafeLoader(yaml.SafeLoader):
+        pass
+
+    def _construct_mapping(loader: yaml.SafeLoader, node: yaml.MappingNode, deep: bool = False):
+        mapping: dict[Any, Any] = {}
+        for key_node, value_node in node.value:
+            key = loader.construct_object(key_node, deep=deep)
+            try:
+                is_dup = key in mapping
+            except TypeError as exc:
+                raise ValueError(f"unhashable YAML key: {key!r}") from exc
+            if is_dup:
+                raise ValueError(f"duplicate YAML key: {key!r}")
+            mapping[key] = loader.construct_object(value_node, deep=deep)
+        return mapping
+
+    _StrictSafeLoader.add_constructor(
+        yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_mapping
+    )
+    try:
+        return yaml.load(text, Loader=_StrictSafeLoader)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"invalid YAML: {exc}") from exc
+
+
 def _extract_raw_rows(path: Path, raw_bytes: bytes, expected_count: int) -> list[Any]:
     suffix = path.suffix.lower()
     text = raw_bytes.decode("utf-8")
@@ -133,9 +161,7 @@ def _extract_raw_rows(path: Path, raw_bytes: bytes, expected_count: int) -> list
     if suffix == ".json":
         obj = _strict_json_loads(text)
     elif suffix in (".yaml", ".yml"):
-        import yaml
-
-        obj = yaml.safe_load(text)
+        obj = _strict_yaml_loads(text)
         _assert_finite_tree(obj, path.name)
     else:
         raise ValueError(f"unsupported dataset extension {suffix!r} (expected .jsonl/.json/.yaml/.yml)")
@@ -143,9 +169,27 @@ def _extract_raw_rows(path: Path, raw_bytes: bytes, expected_count: int) -> list
     if isinstance(obj, list):
         return obj
     if isinstance(obj, dict) and isinstance(obj.get("pairs"), list):
-        declared = obj.get("pair_count")
-        if declared is not None and (type(declared) is not int or declared != expected_count):
-            raise ValueError(f"dataset declares pair_count={declared!r}, expected {expected_count}")
+        for count_key in ("pair_count", "target_pair_count"):
+            declared = obj.get(count_key)
+            if declared is not None and (type(declared) is not int or declared != expected_count):
+                raise ValueError(f"dataset declares {count_key}={declared!r}, expected {expected_count}")
+        declared_sha = obj.get("dataset_sha256")
+        if declared_sha is not None:
+            try:
+                canonical = json.dumps(
+                    obj["pairs"],
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                    allow_nan=False,
+                )
+            except TypeError as exc:
+                raise ValueError(f"non-JSON-serializable value in pairs: {exc}") from exc
+            actual_sha = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+            if declared_sha != actual_sha:
+                raise ValueError(
+                    f"dataset_sha256 mismatch (expected {declared_sha!r}, got {actual_sha})"
+                )
         return obj["pairs"]
     raise ValueError(f"{path}: expected a JSONL stream, list of pairs, or bundle with 'pairs' list")
 
@@ -154,16 +198,23 @@ def _validate_contrastive_row(row: Any, idx: int, expected_count: int) -> dict[s
     if not isinstance(row, dict):
         raise ValueError(f"row {idx}: expected JSON object")
 
-    meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
+    raw_meta = row.get("meta")
+    if raw_meta is not None and not isinstance(raw_meta, dict):
+        raise ValueError(f"row {idx}: meta must be a JSON object")
+    meta = raw_meta or {}
     top_tid, meta_tid = row.get("task_id"), meta.get("task_id")
-    if top_tid is not None and meta_tid is not None and top_tid != meta_tid:
+    if top_tid is not None and (not isinstance(top_tid, str) or not top_tid.strip()):
+        raise ValueError(f"row {idx}: invalid task_id {top_tid!r}")
+    if meta_tid is not None and (not isinstance(meta_tid, str) or not meta_tid.strip()):
+        raise ValueError(f"row {idx}: invalid meta.task_id {meta_tid!r}")
+    if top_tid is not None and meta_tid is not None and top_tid.strip() != meta_tid.strip():
         raise ValueError(
             f"row {idx}: conflicting task_id ({top_tid!r} vs meta.task_id {meta_tid!r})"
         )
-    task_id = top_tid if top_tid is not None else meta_tid
-    if task_id is not None:
-        if not isinstance(task_id, str) or not task_id.strip():
-            raise ValueError(f"row {idx}: invalid task_id {task_id!r}")
+    raw_task_id = top_tid if top_tid is not None else meta_tid
+    task_id: str | None = None
+    if raw_task_id is not None:
+        task_id = raw_task_id.strip()
         if task_id.lower().startswith(_FORBIDDEN_TASK_PREFIXES):
             raise ValueError(f"row {idx}: forbidden held-out task_id {task_id!r}")
 
@@ -174,7 +225,7 @@ def _validate_contrastive_row(row: Any, idx: int, expected_count: int) -> dict[s
         )
     split = top_split if top_split is not None else meta_split
     if split is not None:
-        if not isinstance(split, str) or split.strip().lower() in _FORBIDDEN_SPLITS:
+        if not isinstance(split, str) or not split.strip() or split.strip().lower() in _FORBIDDEN_SPLITS:
             raise ValueError(f"row {idx}: forbidden non-public split {split!r}")
 
     if "messages" in row and "chosen" in row and "rejected" in row:
@@ -342,9 +393,10 @@ def _extract_eval_outcome(row: Any, idx: int, source: Path) -> tuple[str, bool]:
     task_id = row.get("task_id") or row.get("id") or row.get("eval_id")
     if not isinstance(task_id, str) or not task_id.strip():
         raise ValueError(f"{source} row {idx}: missing task_id")
+    task_id = task_id.strip()
 
     outcomes: list[bool] = []
-    for key in ("passed", "solved"):
+    for key in ("pass", "passed", "solved"):
         if key in row and row[key] is not None:
             if not isinstance(row[key], bool):
                 raise ValueError(f"{source} row {idx}: {key} must be bool")
@@ -362,7 +414,7 @@ def _extract_eval_outcome(row: Any, idx: int, source: Path) -> tuple[str, bool]:
             raise ValueError(f"{source} row {idx}: unknown verdict {verdict!r}")
 
     if not outcomes:
-        raise ValueError(f"{source} row {idx}: missing passed/solved/verdict field")
+        raise ValueError(f"{source} row {idx}: missing pass/passed/solved/verdict field")
     if len(set(outcomes)) > 1:
         raise ValueError(f"{source} row {idx}: contradictory pass/fail fields for {task_id!r}")
     return task_id, outcomes[0]
@@ -376,7 +428,10 @@ def _load_eval_outcomes(path: Path) -> tuple[dict[str, bool], str]:
     text = raw.decode("utf-8")
     if path.suffix.lower() == ".json":
         obj = _strict_json_loads(text)
-        rows = obj if isinstance(obj, list) else obj.get("results", obj.get("tasks"))
+        rows = (
+            obj if isinstance(obj, list)
+            else (obj.get("results", obj.get("tasks")) if isinstance(obj, dict) else None)
+        )
         if not isinstance(rows, list):
             raise ValueError(f"{path}: expected list of per-task eval rows")
     else:
@@ -500,6 +555,23 @@ def pairs_from_rows(rows) -> tuple[list[dict], int]:
         else:
             skipped += 1
     return pairs, skipped
+
+
+def _corpus_task_ids(corpus: Path) -> set[str]:
+    files = [corpus] if corpus.is_file() else sorted(corpus.glob("*.jsonl"))
+    tids: set[str] = set()
+    for f in files:
+        for line in f.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if not isinstance(row, dict):
+                continue
+            meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
+            for cand in (row.get("task_id"), meta.get("task_id")):
+                if isinstance(cand, str) and cand.strip():
+                    tids.add(cand.strip())
+    return tids
 
 
 def load_pairs(corpus: Path) -> tuple[list[dict], int]:
@@ -1021,7 +1093,11 @@ def main(argv: list[str] | None = None) -> int:
             log("no preference pairs — nothing to train")
             return 1
 
-    train_task_ids = {p["task_id"] for p in pairs if p.get("task_id")}
+    train_task_ids = (
+        {p["task_id"] for p in pairs if p.get("task_id")}
+        if args.dataset_31
+        else (_corpus_task_ids(Path(args.corpus)) if args.baseline_eval else set())
+    )
     optbench_eval: dict[str, Any] | None = None
     if args.baseline_eval and args.post_eval:
         try:
@@ -1035,8 +1111,25 @@ def main(argv: list[str] | None = None) -> int:
             return GATE_REFUSAL_EXIT
 
     emit_receipt = bool(
-        args.dataset_31 or args.receipt_out or optbench_eval is not None
+        args.dataset_31 or args.receipt_out or optbench_eval is not None or args.require_lift
     )
+    out = Path(args.out)
+    receipt_path = (
+        Path(args.receipt_out)
+        if args.receipt_out
+        else out / "pass_at_1_delta_receipt.json"
+    ) if emit_receipt else None
+    if receipt_path is not None:
+        import eval_artifacts
+
+        try:
+            eval_artifacts.require_distinct_paths({
+                "receipt_out": receipt_path,
+                "report_out": out / "report.json",
+            })
+        except ValueError as exc:
+            log(f"receipt path refused: {exc}")
+            return GATE_REFUSAL_EXIT
 
     import torch
 
@@ -1149,14 +1242,12 @@ def main(argv: list[str] | None = None) -> int:
         history.append(row)
         log(json.dumps(row, sort_keys=True))
 
-    out = Path(args.out)
     save_dir = out / ("adapter" if args.lora else "model")
     save_dir.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(save_dir)
     tokenizer.save_pretrained(out)
 
     receipt: dict[str, Any] | None = None
-    receipt_path: Path | None = None
     if emit_receipt:
         import eval_artifacts
 
@@ -1196,11 +1287,7 @@ def main(argv: list[str] | None = None) -> int:
             post_eval=post_eval,
             optbench_eval=optbench_eval,
         )
-        receipt_path = (
-            Path(args.receipt_out)
-            if args.receipt_out
-            else out / "pass_at_1_delta_receipt.json"
-        )
+        assert receipt_path is not None
         with eval_artifacts.atomic_text(receipt_path) as fh:
             fh.write(json.dumps(receipt, indent=2, allow_nan=False) + "\n")
         log(f"wrote pass@1 delta receipt to {receipt_path} "

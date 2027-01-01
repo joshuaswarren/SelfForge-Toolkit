@@ -22,6 +22,26 @@ python3 scripts/offline_upgrade_pack.py build --secret-key release.key \
 Each component is a directory of files that are ready to run. Links are refused
 and empty directories are left out. `--sequence` must rise with every release.
 
+A release of the whole stack has five components: `coreglass`, `darkhorse`,
+`neuralsplice`, `remnic` and `selfforge`. Give `--full-stack` to `build`, `verify`
+or `apply` and a bundle with one missing, or with any other, is refused.
+
+Two files whose names differ only in case are refused, because some disks would
+write them to one place. The message names both; `--exclude remnic/THEORY.MD`
+leaves one out.
+
+To pack the commit a checkout is at, copy it out first and turn its links into
+files:
+
+```bash
+mkdir -p raw/remnic dist
+git -C ../remnic archive HEAD | tar -x -C raw/remnic
+cp -rL raw/remnic dist/remnic
+```
+
+That packs source only. Add build output and dependencies to `dist/remnic` if
+the target needs them: it cannot download any.
+
 Keep `release.key` off the target machines. Copy `release.key.pub` to them once,
 by a route you trust, and not along with a bundle: whoever can replace both can
 sign anything.

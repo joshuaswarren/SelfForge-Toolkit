@@ -32,7 +32,7 @@ import sys
 import tarfile
 import tempfile
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -50,6 +50,8 @@ CONTEXT = SCHEMA.encode() + b"\n"
 MIRROR_NETWORKS = [ipaddress.ip_network(net) for net in (
     "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "::1/128", "fc00::/7")]
 TIMEOUT_SECONDS = 60
+# What --full-stack requires. The same five as COMPONENTS in tools/airgap_stack_smoke.py.
+STACK = ("coreglass", "darkhorse", "neuralsplice", "remnic", "selfforge")
 
 _CHUNK = 1 << 20
 _VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -111,10 +113,15 @@ def _check_manifest(raw: bytes) -> dict[str, Any]:
                 or type(entry["bytes"]) is not int or entry["bytes"] < 0 or type(entry["executable"]) is not bool):
             raise PackError(f"{MANIFEST}: {entry['path']!r} has a sha256, size or executable flag that is not one")
     # A case-insensitive disk would write two such files, or a file and a folder, to one place.
-    folded = [path.casefold() for path in paths]
-    folders = {path[:cut] for path in folded for cut in range(len(path)) if path[cut] == "/"}
-    if len(set(folded)) != len(folded) or folders & set(folded):
-        raise PackError(f"{MANIFEST}: two files have the same place")
+    places: dict[str, str] = {}
+    for path in paths:
+        if (other := places.get(path.casefold())) is not None:
+            raise PackError(f"{MANIFEST}: two files have the same place: {other!r} and {path!r}")
+        places[path.casefold()] = path
+    for path in paths:
+        for cut in (at for at, letter in enumerate(path) if letter == "/"):
+            if (other := places.get(path[:cut].casefold())) is not None:
+                raise PackError(f"{MANIFEST}: two files have the same place: {other!r} and {path!r}")
     return manifest
 
 
@@ -122,22 +129,40 @@ def components(manifest: dict[str, Any]) -> list[str]:
     return sorted({entry["path"].split("/")[0] for entry in manifest["files"]})
 
 
+def check_full_stack(names: Any) -> None:
+    missing, extra = sorted(set(STACK) - set(names)), sorted(set(names) - set(STACK))
+    if missing or extra:
+        raise PackError("not the full stack: " + "; ".join(
+            f"{what} {', '.join(those)}" for what, those in (("missing", missing), ("unknown", extra)) if those))
+
+
 # ---- build ------------------------------------------------------------------------
 
-def build(sources: dict[str, Path], version: str, sequence: int, secret: bytes, out: Path) -> dict[str, Any]:
-    """Write the signed bundle at `out`. The same inputs and key give the same bytes."""
+def build(sources: dict[str, Path], version: str, sequence: int, secret: bytes, out: Path,
+          exclude: Iterable[str] = ()) -> dict[str, Any]:
+    """Write the signed bundle at `out`, without the files `exclude` names as `<component>/<path>`.
+    The same inputs and key give the same bytes."""
     if os.path.lexists(out):
         raise PackError(f"{out}: exists already")
     found: dict[str, Path] = {}
     files = []
+    excluded = set(exclude)
+    unused = set(excluded)
     for name, root in sorted(sources.items()):
         for inside, source in up._source_files(root):
+            if f"{name}/{inside}" in excluded:
+                unused.discard(f"{name}/{inside}")
+                continue
             path = _check_path(f"{name}/{inside}")
             stream, size = up._open_regular(source)
             with stream:
                 files.append({"path": path, "sha256": hashlib.file_digest(stream, "sha256").hexdigest(),
                               "bytes": size, "executable": bool(os.fstat(stream.fileno()).st_mode & 0o100)})
             found[path] = source
+    if unused:
+        raise PackError(f"--exclude names no file: {', '.join(sorted(unused))}")
+    if emptied := sorted(set(sources) - {path.split("/")[0] for path in found}):
+        raise PackError(f"--exclude leaves nothing of {', '.join(emptied)}")
     raw = up._canon({"schema": SCHEMA, "version": version, "sequence": sequence, "files": files})
     _check_manifest(raw)
     with tempfile.TemporaryDirectory(prefix=".offline-upgrade-", dir=out.parent) as stage:
@@ -296,7 +321,8 @@ def _intact(release: Path, manifest: dict[str, Any]) -> bool:
     return True
 
 
-def apply(source: str, public: bytes, into: Path, allow_downgrade: bool = False) -> tuple[dict[str, Any], bool]:
+def apply(source: str, public: bytes, into: Path, allow_downgrade: bool = False,
+          full_stack: bool = False) -> tuple[dict[str, Any], bool]:
     """Install the bundle and make it current: its manifest, and whether anything changed."""
     into.mkdir(parents=True, exist_ok=True)
     with open(into / ".lock", "w") as lock:
@@ -308,13 +334,13 @@ def apply(source: str, public: bytes, into: Path, allow_downgrade: bool = False)
             shutil.rmtree(stale)
         stage = Path(tempfile.mkdtemp(prefix=".stage-", dir=into))
         try:
-            return _apply_locked(source, public, into, stage, allow_downgrade)
+            return _apply_locked(source, public, into, stage, allow_downgrade, full_stack)
         finally:
             shutil.rmtree(stage, ignore_errors=True)
 
 
 def _apply_locked(source: str, public: bytes, into: Path, stage: Path,
-                  allow_downgrade: bool) -> tuple[dict[str, Any], bool]:
+                  allow_downgrade: bool, full_stack: bool) -> tuple[dict[str, Any], bool]:
     current, releases = into / "current", into / "releases"
     try:
         before = _installed(current)
@@ -326,6 +352,8 @@ def _apply_locked(source: str, public: bytes, into: Path, stage: Path,
     staged = stage / "release"
     staged.mkdir()
     manifest = read_bundle(fetch(source, stage), public, staged)
+    if full_stack:
+        check_full_stack(components(manifest))
     if before == manifest:
         if _intact(current, manifest):
             return manifest, False
@@ -364,16 +392,21 @@ def _run(args: argparse.Namespace) -> str:
         sources = dict(args.component)
         if len(sources) != len(args.component):
             raise PackError("a component is given twice")
-        manifest = build(sources, args.version, args.sequence, _read_hex(args.secret_key, 32, "a secret key"), args.out)
+        if args.full_stack:
+            check_full_stack(sources)
+        manifest = build(sources, args.version, args.sequence, _read_hex(args.secret_key, 32, "a secret key"),
+                         args.out, args.exclude)
         done = f"built {args.out}"
     else:
         public = _read_hex(args.public_key, 32, "a public key")
         if args.command == "verify":
             with tempfile.TemporaryDirectory() as folder:
                 manifest = read_bundle(fetch(args.source, Path(folder)), public)
+            if args.full_stack:
+                check_full_stack(components(manifest))
             done = "verified"
         else:
-            manifest, changed = apply(args.source, public, args.into, args.allow_downgrade)
+            manifest, changed = apply(args.source, public, args.into, args.allow_downgrade, args.full_stack)
             done = f"{'applied' if changed else 'already applied'}: {args.into / 'current'}"
     return (f"{done}: version {manifest['version']}, sequence {manifest['sequence']}, "
             f"{len(manifest['files'])} files, components {', '.join(components(manifest))}")
@@ -390,10 +423,13 @@ def main(argv: list[str] | None = None) -> int:
     command.add_argument("--sequence", type=int, required=True, help="a number that rises with every release")
     command.add_argument("--secret-key", type=Path, required=True)
     command.add_argument("--out", type=Path, required=True)
+    command.add_argument("--exclude", action="append", default=[], metavar="NAME/PATH", help="leave this file out")
+    command.add_argument("--full-stack", action="store_true", help=f"refuse unless it holds {', '.join(STACK)}")
     for name, text in (("verify", "check a bundle and install nothing"), ("apply", "fetch, check and install a bundle")):
         command = commands.add_parser(name, help=text)
         command.add_argument("source", help="path, file:// URL, or http:// URL of a mirror at a private address")
         command.add_argument("--public-key", type=Path, required=True)
+        command.add_argument("--full-stack", action="store_true", help=f"refuse unless it holds {', '.join(STACK)}")
     command.add_argument("--into", type=Path, required=True, help="the directory the stack is installed in")
     command.add_argument("--allow-downgrade", action="store_true", help="accept a sequence that is not higher")
     try:

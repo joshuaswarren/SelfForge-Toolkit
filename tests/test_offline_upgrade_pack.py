@@ -5,6 +5,7 @@ pytest only; the one server is on loopback.
 """
 from __future__ import annotations
 
+import ast
 import fcntl
 import functools
 import http.client
@@ -302,6 +303,78 @@ def test_other_sources_are_refused_before_any_connection(stack, source, monkeypa
 @pytest.mark.parametrize("path,reason", [("redirect", "302"), ("short", "100 of 5000"), ("absent.tar", "404")])
 def test_a_bad_answer_from_the_mirror_is_refused(stack, mirror, path, reason):
     refuse(f"{mirror}/{path}", stack, reason)
+
+
+# ---- all five components ---------------------------------------------------------------
+
+def five(tmp_path: Path, *left_out: str) -> dict[str, Path]:
+    sources = {name: tmp_path / "five" / name for name in oup.STACK if name not in left_out}
+    for name, source in sources.items():
+        source.mkdir(parents=True)
+        (source / "run").write_text(name)
+    return sources
+
+
+def test_the_full_stack_is_the_one_the_airgap_smoke_runs():
+    smoke = (ROOT / "tools" / "airgap_stack_smoke.py").read_text()
+    line = next(line for line in smoke.splitlines() if line.startswith("COMPONENTS = "))
+    assert sorted(ast.literal_eval(line.removeprefix("COMPONENTS = "))) == list(oup.STACK)
+
+
+def test_full_stack_takes_all_five(tmp_path):
+    key, out, into = tmp_path / "k", tmp_path / "b.tar", tmp_path / "stack"
+    cli("keygen", key)
+    given = [part for name, source in five(tmp_path).items() for part in ("--component", f"{name}={source}")]
+    built = cli("build", *given, "--version", "1", "--sequence", 1, "--secret-key", key, "--out", out, "--full-stack")
+    assert built.returncode == 0, built.stderr
+    assert cli("verify", out, "--public-key", f"{key}.pub", "--full-stack").returncode == 0
+    assert cli("apply", out, "--public-key", f"{key}.pub", "--into", into, "--full-stack").returncode == 0
+    assert all((into / "current" / name / "run").read_text() == name for name in oup.STACK)
+
+
+@pytest.mark.parametrize("absent", oup.STACK)
+def test_full_stack_refuses_a_bundle_without_one_of_the_five(tmp_path, stack, absent):
+    key, out = tmp_path / "k", tmp_path / "b.tar"
+    key.write_text(SECRET.hex())
+    (tmp_path / "k.pub").write_text(PUBLIC.hex())
+    sources = five(tmp_path, absent)
+    given = [part for name, source in sources.items() for part in ("--component", f"{name}={source}")]
+    built = cli("build", *given, "--version", "9", "--sequence", 9, "--secret-key", key, "--out", out, "--full-stack")
+    assert built.returncode == 1 and f"missing {absent}" in built.stderr and not out.exists()
+    oup.build(sources, "9", 9, SECRET, out)
+    before = snapshot(stack)
+    for command in (["verify", out], ["apply", out, "--into", stack]):
+        refused = cli(*command, "--public-key", f"{key}.pub", "--full-stack")
+        assert refused.returncode == 1 and f"missing {absent}" in refused.stderr
+    assert snapshot(stack) == before
+
+
+def test_full_stack_refuses_a_component_it_does_not_know():
+    with pytest.raises(oup.PackError, match="unknown extra"):
+        oup.check_full_stack([*oup.STACK, "extra"])
+
+
+def test_files_that_differ_in_case_are_named_and_one_can_be_left_out(tmp_path):
+    source, out = tmp_path / "src", tmp_path / "b.tar"
+    source.mkdir()
+    (source / "THEORY.MD").write_text("old")
+    (source / "THEORY.md").write_text("new")
+    if len(list(source.iterdir())) == 1:
+        pytest.skip("this disk ignores case")
+    with pytest.raises(oup.PackError, match="'remnic/THEORY.MD' and 'remnic/THEORY.md'"):
+        oup.build({"remnic": source}, "1", 1, SECRET, out)
+    assert not out.exists()
+    manifest = oup.build({"remnic": source}, "1", 1, SECRET, out, ["remnic/THEORY.MD"])
+    assert [entry["path"] for entry in manifest["files"]] == ["remnic/THEORY.md"]
+
+
+@pytest.mark.parametrize("exclude,reason", [("remnic/absent", "names no file"), ("remnic/f", "leaves nothing of remnic")])
+def test_an_exclude_that_does_not_fit_is_refused(tmp_path, exclude, reason):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "f").write_text("x")
+    with pytest.raises(oup.PackError, match=reason):
+        oup.build({"remnic": tmp_path / "src"}, "1", 1, SECRET, tmp_path / "b.tar", [exclude])
+    assert not (tmp_path / "b.tar").exists()
 
 
 # ---- command line --------------------------------------------------------------------

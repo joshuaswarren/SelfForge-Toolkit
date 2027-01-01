@@ -1,0 +1,62 @@
+{
+  "schema": "selfforge-scheduled-airgap-receipt/1",
+  "verdict": "PASS",
+  "outbound_cloud_calls": 0,
+  "recorded_at": "2027-01-01T13:23:02+00:00",
+  "repository": "joshuaswarren/SelfForge-Toolkit",
+  "commit": "b199fbc4b37c4dbd5cc701ad715cac3c63130305",
+  "event": "workflow_dispatch",
+  "run_id": 53144048008,
+  "run_attempt": 1,
+  "ci_run_url": "https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/53144048008",
+  "jobs": {
+    "five-component-smoke": "success",
+    "airgap-verdict": "success"
+  },
+  "problems": [],
+  "components": {
+    "selfforge": {
+      "verdict": "PASS",
+      "outbound_cloud_calls": 0,
+      "problem": null,
+      "source": {
+        "kind": "this run"
+      }
+    },
+    "neuralsplice": {
+      "verdict": "PASS",
+      "outbound_cloud_calls": 0,
+      "problem": null,
+      "source": {
+        "kind": "this run"
+      }
+    },
+    "remnic": {
+      "verdict": "PASS",
+      "outbound_cloud_calls": 0,
+      "problem": null,
+      "source": {
+        "kind": "this run"
+      }
+    },
+    "darkhorse": {
+      "verdict": "PASS",
+      "outbound_cloud_calls": 0,
+      "problem": null,
+      "source": {
+        "kind": "recorded",
+        "repository": "joshuaswarren/darkhorse",
+        "run_id": 52697796525,
+        "recorded_at": "2026-12-30T06:49:38+00:00"
+      }
+    },
+    "coreglass": {
+      "verdict": "PASS",
+      "outbound_cloud_calls": 0,
+      "problem": null,
+      "source": {
+        "kind": "this run"
+      }
+    }
+  }
+}

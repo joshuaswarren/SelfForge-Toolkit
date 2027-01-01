@@ -76,7 +76,7 @@ ARTIFACT_DEFAULT = Path("data/receipts/g08_rsi3_trajectories.jsonl")
 RECEIPT_DEFAULT = Path("data/receipts/g08_sft_holdout_eval.json")
 MODELS_DIR_DEFAULT = Path("data/receipts/g08_sft_models")
 
-REQUIRED_ROWS = 525
+REQUIRED_ROWS = 550
 REQUIRED_GAIN_PP = 5.0
 BOOTSTRAP_ROUNDS = 2000
 BOOTSTRAP_SEED = 8

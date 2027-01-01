@@ -1,4 +1,4 @@
-# G08: OptBench-v5h holdout evaluation of the trajectory SFT artifact (525 rows)
+# G08: OptBench-v5h holdout evaluation of the trajectory SFT artifact (550 rows)
 
 Goal G08 asks what the verified `selfforge-rd-trajectory/1` rows bought
 over mining the same turns as static code pairs: does an SFT student trained
@@ -14,7 +14,7 @@ and byte-compares — a receipt edited after the fact fails the build.
 
 ## The two corpora (one source of truth)
 
-Both arms render the same 525 rows (`data/receipts/g08_rsi3_trajectories.jsonl`,
+Both arms render the same 550 rows (`data/receipts/g08_rsi3_trajectories.jsonl`,
 pinned by SHA-256 in the receipt; `REQUIRED_ROWS` pins the count the receipt
 was graded against and moves when a harvest re-grades the eval); the only
 difference is which supervision
@@ -62,33 +62,46 @@ CPU. The claim it tests is exactly the one the harvest paid for —
 evidence-linked trajectory SFT teaches which edits the verifier accepts, and
 static pairs do not — under a harness every CI run can reproduce.
 
-## Results (committed receipt, re-graded on the 525-row artifact, 2027-01-01)
+## Results (committed receipt, re-graded on the 550-row artifact, 2027-01-01)
 
 | arm | solve rate | solved |
 |---|---:|---:|
 | `trajectory` (verdict-supervised) | 0.429 | 18/42 |
 | `static_pair` (patch-likelihood) | 0.429 | 18/42 |
-| `shuffled` (control) | 0.286 | 12/42 |
+| `shuffled` (control) | 1.000 | 42/42 |
 
 Gain **+0.00 pp** (95% bootstrap CI -14.29..+16.67 pp), chance rate for a
-uniform-random selector 0.543, paired wins 6/6. Six of the seven
-hyperparameter variants of the trajectory student land on the same 0.429
-(`robustness.pointwise_variants`); `l2=1e-3` lands at 0.286 (-14.3 pp), so the
-tie is a stable measurement, not a knife-edge draw.
+uniform-random selector 0.543, paired wins 6/6. Five of the seven
+hyperparameter variants of the trajectory student land on the same 0.429;
+`epochs=100` and `lr=0.2` land at 0.571 (+14.3 pp) (`robustness.pointwise_variants`).
 
-Three things this measures precisely:
+The control moved again, and this time to the ceiling: 0.143 on the 500-row
+corpus, 0.286 on the 525-row one, 1.000 here. That is the control being noise,
+not the student regressing: retraining the identical shuffled-label protocol
+on the 525-row artifact reproduces 12/42 and on the 550-row artifact 42/42,
+deterministically. The 550-row noise weights happen to rank the low-churn
+parity-preserving cosmetic edits top on every pool (42/42 cosmetic picks,
+zero first-pick fallbacks), and every pool always contains a passing cosmetic
+candidate, so a scorer with that taste solves everything. Two consequences,
+recorded honestly:
 
-* the verdict supervision is real - the trajectory student beats its
-  label-shuffled twin by +14.3 pp (0.429 vs 0.286);
-* it adds nothing over patch-likelihood here - exactly 0.0 pp over the
-  static-pair baseline, with a symmetric 6/6 paired split;
-* both students sit *below* chance: each is actively drawn toward the
-  parity-breaking edits (they look like "real optimization work"), which is
-  precisely the failure mode the loop's 217 parity-mismatch reverts paid for.
+* the shuffled-control comparison no longer demonstrates the verdict
+  supervision; across these three harvests the control swung 86 pp while the
+  real arms never moved off 0.429, which is itself the strongest evidence the
+  control measures nothing;
+* it does not rescue the goal gate either - the gate compares the
+  trajectory student with the *static-pair* baseline, and that comparison is
+  an exact tie for the third harvest in a row.
+
+The stable measurement is the tie: +0.0 pp over the static-pair baseline,
+with a symmetric 6/6 paired split, on every re-grade so far. Both supervised
+students sit *below* chance: each is actively drawn toward the
+parity-breaking edits (they look like "real optimization work"), which is
+precisely the failure mode the loop's 217 parity-mismatch reverts paid for.
 
 The receipt's `robustness` section also records the pairwise-within-task
-alternative and why it cannot supervise selection: only 12 of the corpus's
-train tasks carry both a measured keep and a measured parity-fail - 146 pairs,
+alternative and why it cannot supervise selection: only 14 of the corpus's
+train tasks carry both a measured keep and a measured parity-fail - 253 pairs,
 each pair differing by a whole kernel rather than by the micro-edits the
 pools discriminate on.
 
@@ -119,14 +132,15 @@ The verdict supervision is real but does not separate the arms on the
 holdout pools:
 
 * in-domain (the corpus's own rows, 5-fold), the structural features reach
-  0.859 against a 0.587 majority on this 525-row corpus - the corpus carries
+  0.845 against a 0.605 majority on this 550-row corpus - the corpus carries
   real verdict signal;
 * the signal is confounded with churn volume (parity-fail attempts rewrote
   more), and churn volume is exactly the wrong instrument for candidates
   that differ by one or two tokens;
-* the shuffled-verdict control collapses (0.286), which shows the label
-  linkage matters - but what the labels teach here is worth just as much as
-  what static patch-likelihood teaches, so the arms tie.
+* the shuffled-verdict control is noise whose picks swing wildly across
+  harvests (0.143 -> 0.286 -> 1.000 on 500 -> 525 -> 550 rows) while the real
+  arms stay at 0.429 - and what the real labels teach here is worth just as
+  much as what static patch-likelihood teaches, so the arms tie.
 
 So the G08 gate (`gain >= 5 pp`) is wired, real, and currently **short**:
 the workflow step fails loudly with the shortfall while the job itself stays

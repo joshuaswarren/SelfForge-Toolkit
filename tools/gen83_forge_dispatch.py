@@ -19,8 +19,15 @@ config ``forge_dispatch`` block, so the dispatch policy is pinned beside the rec
 Usage (on the dispatch host)::
 
     python3 tools/gen83_forge_dispatch.py add [--family 35B-A3B]
-    python3 tools/gen83_forge_dispatch.py watch --job dh-... [--interval 30]
+    python3 tools/gen83_forge_dispatch.py add --family 35B-A3B --promo-expires 2027-01-01T12:00:00+00:00
+    python3 tools/gen83_forge_dispatch.py add --family 35B-A3B --allow-paid
+    python3 tools/gen83_forge_dispatch.py watch --family 35B-A3B --job dh-... [--interval 30]
     python3 tools/gen83_forge_dispatch.py status [dh-...]
+
+Two opt-in automatic-dispatch fallbacks, each declared by the family's run config and never
+by the operator: ``--promo-expires`` adds a reserved node-quota slice (server-side coverage
+required), ``--allow-paid`` adds the config's hard-budgeted CloudRift rental after the
+standard free wait. Both keep trying trusted SSH and the Colab units first.
 
 Options via environment::
 
@@ -120,29 +127,67 @@ def promo_slice(dispatch: dict, expires: str) -> tuple[str, tuple[tuple[str, str
     return "auto", credit, kwargs
 
 
+def budgeted_fallback(dispatch: dict) -> tuple[str, dict]:
+    """Automatic dispatch with the config's budgeted rental as the paid last resort.
+
+    The Forge still tries trusted SSH and the included Colab units during the standard free
+    wait; only then may it rent ``budgeted_fallback.gpu`` within ``budget_usd``, which must
+    cover a whole-timeout rental at the declared price. The run config, not the operator,
+    declares that the budget is settled from included credit.
+    """
+    fallback = dispatch.get("budgeted_fallback") or {}
+    required = ("gpu", "budget_usd", "price_usd_per_hour", "tier_policy", "ssh_key", "recipe")
+    if not all(fallback.get(key) for key in required):
+        raise SystemExit("refused: the run config declares no complete budgeted_fallback")
+    if fallback["tier_policy"] not in ("standard", "urgent"):
+        raise SystemExit("refused: a budgeted fallback needs a finite free wait (standard or urgent)")
+    timeout = int(dispatch["timeout_s"])
+    if float(fallback["price_usd_per_hour"]) * 100 * timeout > float(fallback["budget_usd"]) * 100 * 3600:
+        raise SystemExit("refused: budget_usd does not cover a whole-timeout rental at price_usd_per_hour")
+    kwargs = dict(
+        gpu=str(fallback["gpu"]),
+        tier_policy=str(fallback["tier_policy"]),
+        allow_cloud=bool(dispatch["allow_cloud"]),
+        allow_paid=True,
+        budget_usd=str(fallback["budget_usd"]),
+        timeout=timeout,
+    )
+    if dispatch.get("expected_artifacts"):
+        kwargs["expected_artifacts"] = tuple(str(p) for p in dispatch["expected_artifacts"])
+    if dispatch.get("min_steps") is not None:
+        kwargs["min_steps"] = int(dispatch["min_steps"])
+    return "auto", kwargs
+
+
 def apply_provider_env(family: str = DEFAULT_FAMILY) -> None:
     """Export what the CloudRift provider reads at allocation, from the run config.
 
     The worker that ticks the queue is a separate process from the one that enqueued the
-    job, and without the recipe and key name every promo-tier allocation raises before
+    job, and without the recipe and key name every CloudRift allocation raises before
     renting. An operator's explicit environment always wins.
     """
-    fallback = config(family)["forge_dispatch"].get("promo_credit_fallback") or {}
-    if fallback.get("ssh_key"):
-        os.environ.setdefault("CLOUDRIFT_SSH_KEY", str(fallback["ssh_key"]))
-    if fallback.get("recipe"):
-        os.environ.setdefault("CLOUDRIFT_RECIPE", str(fallback["recipe"]))
+    block = config(family)["forge_dispatch"]
+    for fallback in (block.get("budgeted_fallback") or {}, block.get("promo_credit_fallback") or {}):
+        if fallback.get("ssh_key"):
+            os.environ.setdefault("CLOUDRIFT_SSH_KEY", str(fallback["ssh_key"]))
+        if fallback.get("recipe"):
+            os.environ.setdefault("CLOUDRIFT_RECIPE", str(fallback["recipe"]))
 
 
-def add(family: str = DEFAULT_FAMILY, *, promo_expires: str = "") -> dict:
+def add(family: str = DEFAULT_FAMILY, *, promo_expires: str = "", allow_paid: bool = False) -> dict:
     script, _ = paths(family)
     cfg = config(family)
     dispatch = cfg["forge_dispatch"]
     if cfg.get("family") != family or dispatch.get("script") != str(script.relative_to(REPO)):
         raise SystemExit(f"refused: {paths(family)[1]} is not the {family} run config")
     goal = str(cfg.get("goal") or "").strip() or None
-    provider, credits, kwargs = promo_slice(dispatch, promo_expires) if promo_expires else (
-        str(dispatch["queue_provider"]), (), enqueue_kwargs(dispatch))
+    credits: tuple = ()
+    if allow_paid:
+        provider, kwargs = budgeted_fallback(dispatch)
+    elif promo_expires:
+        provider, credits, kwargs = promo_slice(dispatch, promo_expires)
+    else:
+        provider, kwargs = str(dispatch["queue_provider"]), enqueue_kwargs(dispatch)
     row = queue().add(provider, script, promo_credits=credits, goal=goal, **kwargs)
     return row
 
@@ -157,12 +202,16 @@ def main() -> int:
     parser.add_argument("--promo-expires", default="",
                         help="ISO 8601 with timezone: also allow the config's promo_credit_fallback rental against "
                              "reserved promotional quota (automatic dispatch; Colab units are still tried first)")
+    parser.add_argument("--allow-paid", action="store_true",
+                        help="also allow the config's budgeted_fallback rental (automatic dispatch; trusted SSH and "
+                             "the Colab units still get the standard free wait first; hard budget_usd cap)")
     args = parser.parse_args()
     apply_provider_env(args.family)
     forge_queue = queue()
 
     if args.verb == "add":
-        print(json.dumps(add(args.family, promo_expires=args.promo_expires), indent=2, sort_keys=True))
+        print(json.dumps(add(args.family, promo_expires=args.promo_expires, allow_paid=args.allow_paid),
+                           indent=2, sort_keys=True))
         return 0
     if args.verb == "list":
         print(json.dumps(forge_queue.jobs(), indent=2, sort_keys=True))

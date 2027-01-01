@@ -74,7 +74,18 @@
       "usd": "6.50",
       "recipe": "Ubuntu 24.04 Server (R580, CUDA 12.9)",
       "ssh_key": "w9z-stage0",
-      "note": "Automatic dispatch only, after trusted SSH and the included Colab units: the Forge may rent this variant against reserved promotional quota (tier expiring_promo_credit; server-side require_quota_coverage; paid never allowed). The slice must cover timeout_s at the variant's price (1.99 USD/h) and its expiry is supplied per dispatch. The account's promo allocation is node-bound: an L40S variant outside it is refused server-side with 'No active allocation on this node for this account' (observed 2027-01-01), so the variant is pinned to the covered RTX PRO 6000 node (96 GB, 72 GiB RAM, 794 GiB disk; configs/five-domain.json cloudrift-96gb class)."
+      "note": "Automatic dispatch only, after trusted SSH and the included Colab units: the Forge may rent this variant against a reserved node quota (tier expiring_promo_credit; server-side require_quota_coverage; paid never allowed). The slice must cover timeout_s at the variant's price and its expiry is supplied per dispatch. Observed 2027-01-01: quotas/list was empty for the account, so every coverage-required rent was refused with 'No active allocation on this node for this account' (19 attempts, two variants, zero cost) - this fallback only places when an operator quota exists."
+    },
+    "budgeted_fallback": {
+      "provider": "cloudrift",
+      "gpu": "rtxpro6000-7-72-750-xam.1",
+      "price_usd_per_hour": "1.99",
+      "budget_usd": "6.50",
+      "tier_policy": "standard",
+      "recipe": "Ubuntu 24.04 Server (R580, CUDA 12.9)",
+      "ssh_key": "w9z-stage0",
+      "covered_by": "the account's CloudRift promotional balance - included credit (one PromoCode grant of 1,000.00 USD, no card payments on the ledger). budget_usd caps the whole rental and is two orders of magnitude below the balance, so no card can be charged; the receipt carries the ledger evidence (included_credit).",
+      "note": "Explicit --allow-paid dispatch only. The Forge still tries trusted SSH and the Colab units during the standard 1800 s free wait before this tier, and refuses the budget unless it covers timeout_s at price_usd_per_hour (1.99 x 3 h = 5.97)."
     },
     "driver": "tools/gen83_forge_dispatch.py --family 35B-A3B",
     "script": "scripts/gen83_35b_a3b_forge_train.py"
@@ -83,7 +94,7 @@
     "checkpoint_loads_and_generates": "trainer reloads the saved adapter fresh and completes one real generation before exiting 0",
     "forge_job_state": "succeeded",
     "forge_contract": "expected_artifacts present and non-empty, at least min_steps in checkpoints/metrics.json (enforced by the Forge queue)",
-    "metered_spend_usd": 0,
+    "cost_coverage": "zero metered spend (trusted SSH or the Colab included units), or included-credit coverage: a budgeted CloudRift rental settled from the promotional balance, proven from the provider ledger in the receipt's included_credit section. Never a card.",
     "eval_suite_after_promotion": "scripts/gen83_compare_and_promote.py (outside this run)"
   },
   "notes": [

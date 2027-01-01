@@ -593,14 +593,14 @@ def main() -> int:
         "generation": str(config["generation"]),
         "forge_job_id": forge_job_id,
         "dispatch": {
-            "queue_provider": str(dispatch["queue_provider"]),
-            "gpu": str(dispatch["gpu"]),
-            "tier_policy": str(dispatch["tier_policy"]),
-            "allow_paid": False,
-            "budget_usd": str(dispatch["budget_usd"]),
-            "spend_usd": 0,
-            "metered_spend": "none - an included-credit tier under the free_only policy (Colab units or "
-                             "reserved promo credit); the provider-measured cost is in forge_job.cost",
+            "first_choice_tier": {"queue_provider": str(dispatch["queue_provider"]), "gpu": str(dispatch["gpu"]),
+                                  "tier_policy": str(dispatch["tier_policy"]), "allow_paid": False,
+                                  "budget_usd": str(dispatch["budget_usd"])},
+            "worker_can_spend": False,
+            "note": "The worker only reads public artifacts and cannot authorize or spend anything. The tier the "
+                    "Forge actually placed the job on and the provider-measured cost are merged from the queue row "
+                    "(forge_job); when that cost was settled from included credit, included_credit carries the "
+                    "provider ledger evidence.",
         },
         "repo_ref": REF,
         "config": {"path": CONFIG_PATH, "sha256": sha256_bytes(config_bytes)},

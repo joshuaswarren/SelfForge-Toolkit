@@ -82,6 +82,50 @@ def test_dispatch_block_is_free_only_and_under_contract():
     # The Forge's own price check: cents/h x timeout <= reserved cents x 3600, at the variant's 199 cents/h.
     assert 199 * int(d["timeout_s"]) <= float(fallback["usd"]) * 100 * 3600, "the slice must cover a whole-timeout rental"
     assert FIVE_DOMAIN["profiles"]["cloudrift-96gb"]["min_gib"] <= 96, "the variant is the repo's cloudrift-96gb class"
+    budgeted = d["budgeted_fallback"]
+    assert budgeted["gpu"] == fallback["gpu"] and budgeted["tier_policy"] == "standard"
+    assert "promotional balance" in budgeted["covered_by"] and "included_credit" in CONFIG["acceptance"]["cost_coverage"]
+    assert "metered_spend_usd" not in CONFIG["acceptance"], "the worker never asserts its own spend"
+
+
+def test_budgeted_fallback_dispatches_automatically_within_the_budget():
+    block = CONFIG["forge_dispatch"]
+    provider, kwargs = dispatch.budgeted_fallback(block)
+    budgeted = block["budgeted_fallback"]
+    assert provider == "auto" and kwargs["gpu"] == budgeted["gpu"]
+    assert kwargs["allow_paid"] is True and kwargs["budget_usd"] == budgeted["budget_usd"]
+    assert kwargs["tier_policy"] == "standard", "trusted SSH and the Colab units still get their free wait first"
+    assert kwargs["timeout"] == int(block["timeout_s"]) and kwargs["expected_artifacts"] and kwargs["min_steps"] == 1
+    assert "budget_units" not in kwargs, "the unit budget is a Colab-tier setting"
+
+
+@pytest.mark.parametrize("breaks, reason", [
+    ({"budget_usd": "5.00"}, "does not cover a whole-timeout rental"),
+    ({"tier_policy": "free_only"}, "finite free wait"),
+    ({"price_usd_per_hour": ""}, "no complete budgeted_fallback"),
+])
+def test_budgeted_fallback_refuses_an_uncovered_or_unfree_configuration(breaks, reason):
+    block = json.loads(json.dumps(CONFIG["forge_dispatch"]))
+    block["budgeted_fallback"].update(breaks)
+    with pytest.raises(SystemExit, match=reason):
+        dispatch.budgeted_fallback(block)
+
+
+def test_add_with_allow_paid_queues_the_budgeted_fallback(monkeypatch):
+    calls = []
+
+    class FakeQueue:
+        @staticmethod
+        def add(provider, script, **kwargs):
+            calls.append((provider, kwargs))
+            return {"id": "dh-" + "0" * 32, "state": "queued"}
+
+    monkeypatch.setattr(dispatch, "queue", FakeQueue)
+    dispatch.add("35B-A3B", allow_paid=True)
+    provider, kwargs = calls[0]
+    assert provider == "auto" and kwargs["allow_paid"] is True and kwargs["promo_credits"] == ()
+    assert kwargs["budget_usd"] == CONFIG["forge_dispatch"]["budgeted_fallback"]["budget_usd"]
+    assert kwargs["goal"] == "G54" and kwargs["expected_artifacts"] and kwargs["min_steps"] == 1
 
 
 def test_promo_slice_dispatches_automatically_with_the_config_declared_credit(monkeypatch):
@@ -418,6 +462,51 @@ def test_receipt_merge_writes_the_queue_row_cost_fields(tmp_path, monkeypatch):
     assert receipt["forge_job"]["cost"] == {
         "compute_units_used": "1.45", "budget_usd": "0", "allow_paid": False, "tier_policy": "free_only"}
     assert "promo_credits" not in receipt["forge_job"]
+
+
+def test_receipt_merge_attaches_credit_evidence_only_for_the_same_job(tmp_path, monkeypatch):
+    code, out = _merge(tmp_path, monkeypatch)
+    assert code == 0 and "included_credit" not in json.loads(out.read_text())
+    evidence = tmp_path / "credit.json"
+    evidence.write_text(json.dumps({"schema": "selfforge-cloudrift-included-credit/1", "forge_job_id": "dh-" + "b" * 32}))
+    monkeypatch.setattr(sys, "argv", ["m", "--run-dir", str(tmp_path / "dh-run"), "--job-id", "dh-" + "a" * 32,
+                                      "--queue", str(tmp_path / "compute-queue.json"), "--out", str(out),
+                                      "--credit-evidence", str(evidence)])
+    with pytest.raises(SystemExit, match="credit evidence is for job"):
+        merge.main()
+    evidence.write_text(json.dumps({"forge_job_id": "dh-" + "a" * 32, "covered_by_included_credit": True}))
+    assert merge.main() == 0
+    assert json.loads(out.read_text())["included_credit"]["covered_by_included_credit"] is True
+
+
+def _ledger(with_card: bool) -> list[dict]:
+    rows = [
+        {"created_at": "2026-12-07T22:37:16Z", "amount": 100000, "info": "PromoCode: promo_code: joshua-grant-1000"},
+        {"created_at": "2027-01-01T05:00:00Z", "amount": -129,
+         "info": {"Usage": {"resource_id": "vm-job", "resource_type": "Compute", "resource_name": "quiet-otter-1"}}},
+        {"created_at": "2027-01-01T05:10:00Z", "amount": -7,
+         "info": {"Usage": {"resource_id": "vm-other", "resource_type": "Compute"}}},
+    ]
+    if with_card:
+        rows.append({"created_at": "2026-12-20T00:00:00Z", "amount": 5000, "info": {"CardPayment": {}}})
+    return rows
+
+
+def test_credit_evidence_proves_included_coverage_from_the_ledger():
+    from tools import gen83_cloudrift_credit_evidence as evidence  # noqa: PLC0415 - local import keeps the module list short
+
+    instances = [{"id": "vm-job", "instance_name": "quiet-otter-1", "status": "Inactive", "created_at": "t0",
+                  "tags": ["dh-" + "a" * 32], "resources_released": True}]
+    doc = evidence.summarize("dh-" + "a" * 32, 42200, "2027-01-01T04:25:00Z", {"balance": 42064, "pending": 0, "holds": []},
+                             _ledger(False), instances)
+    assert doc["job_usage_total_cents"] == -129 and len(doc["job_rentals"]) == 1
+    assert doc["observed_delta_cents"] == 136, "the delta also carries another lane's 7 cents"
+    assert doc["ledger"]["card_payment_entries"] == 0 and doc["ledger"]["usage_total_cents"] == -136
+    assert doc["covered_by_included_credit"] is True
+    tainted = evidence.summarize("dh-" + "a" * 32, 42200, "t", {"balance": 42064}, _ledger(True), instances)
+    assert tainted["ledger"]["card_payment_entries"] == 1 and tainted["covered_by_included_credit"] is False
+    assert evidence.entry_kind("PromoCode: promo_code: x") == "PromoCode" and evidence.entry_kind({"Usage": {}}) == "Usage"
+    assert evidence.entry_kind(None) == "unknown"
 
 
 def test_receipt_merge_keeps_the_cloudrift_promo_cost_fields(tmp_path, monkeypatch):

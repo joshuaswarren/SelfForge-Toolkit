@@ -62,6 +62,9 @@ def main() -> int:
     parser.add_argument("--job-id", required=True)
     parser.add_argument("--queue", type=Path, default=None,
                         help="compute-queue.json (default: live queue via DARKHORSE_SRC checkout)")
+    parser.add_argument("--credit-evidence", type=Path, default=None,
+                        help="included-credit ledger evidence for this job (tools/gen83_cloudrift_credit_evidence.py); "
+                             "attached as included_credit so a budgeted rental's coverage is proven, not asserted")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
 
@@ -108,6 +111,11 @@ def main() -> int:
     }
     if row.get("promo_credits"):
         receipt["forge_job"]["promo_credits"] = row["promo_credits"]
+    if args.credit_evidence is not None:
+        evidence = json.loads(args.credit_evidence.read_text())
+        if evidence.get("forge_job_id") != args.job_id:
+            raise SystemExit(f"44 refused: credit evidence is for job {evidence.get('forge_job_id')!r}")
+        receipt["included_credit"] = evidence
     receipt["checkpoint_tar_sha256"] = sha256_file(tar_path) if tar_path.is_file() else None
     receipt["extracted_from_tar"] = extracted_from_tar
     args.out.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")

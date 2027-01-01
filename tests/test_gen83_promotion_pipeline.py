@@ -183,8 +183,10 @@ def test_manifest_verify_cannot_be_weakened_by_dropping_12b_from_required_famili
     "path_traversal",
     "noncanonical_receipt_path",
     "missing_base_model_provenance",
+    "missing_training_keys",
     "config_digest_drift",
     "training_hyperparameter_drift",
+    "loose_base_revision",
     "null_checkpoint",
 ])
 def test_manifest_verify_rejects_broken_12b_checkpoint_evidence(tmp_path, monkeypatch, capsys, mutation):
@@ -221,6 +223,15 @@ def test_manifest_verify_rejects_broken_12b_checkpoint_evidence(tmp_path, monkey
         receipt = json.loads(rpath.read_text(encoding="utf-8"))
         receipt.pop("base_model")
         rpath.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    elif mutation == "missing_training_keys":
+        cfg = json.loads(cpath.read_text(encoding="utf-8"))
+        receipt = json.loads(rpath.read_text(encoding="utf-8"))
+        for key in ("lr", "lora_r", "seed"):
+            cfg["training"].pop(key)
+            receipt["training"].pop(key)
+        cpath.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+        rpath.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+        doc["checkpoints"]["12B-Dense"]["run_config_sha256"] = sha256(cpath.read_bytes()).hexdigest()
     elif mutation == "config_digest_drift":
         cfg = json.loads(cpath.read_text(encoding="utf-8"))
         cfg["notes"] = "post-manifest nontraining edit"
@@ -232,6 +243,8 @@ def test_manifest_verify_rejects_broken_12b_checkpoint_evidence(tmp_path, monkey
         # Even when the attacker refreshes the manifest's current-config digest,
         # the hyperparameters still must match the Forge receipt's training record.
         doc["checkpoints"]["12B-Dense"]["run_config_sha256"] = sha256(cpath.read_bytes()).hexdigest()
+    elif mutation == "loose_base_revision":
+        doc["checkpoints"]["12B-Dense"]["base_model_revision"] = "main"
     elif mutation == "null_checkpoint":
         doc["checkpoints"]["12B-Dense"] = None
 

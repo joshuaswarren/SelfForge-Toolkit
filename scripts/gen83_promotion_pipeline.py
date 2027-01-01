@@ -38,6 +38,7 @@ GOAL = "G54"
 DEFAULT_MANIFEST = Path("data") / "gen83-promotion-manifest.json"
 REQUIRED_FAMILIES: tuple[str, ...] = promote.FAMILIES
 SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
+GIT_REVISION_RE = re.compile(r"^[0-9a-f]{40}$")
 # Training hyperparameters present in every Forge receipt. A rebuilt manifest
 # cannot silently drift these away from the artifact's recorded training run.
 TRAINING_CONFIG_KEYS = (
@@ -160,6 +161,7 @@ def _entry_from_repo(repo: Path, family: str) -> dict[str, Any]:
         raise ValueError(f"{family}: Forge receipt config path does not match {pinned['run_config']}")
     training_config_sha = _sha256(receipt_config.get("sha256"), f"{family} receipt config.sha256")
     current_config_sha = _sha256_file(repo / pinned["run_config"], f"{family} run config")
+    _training_consistent(family, cfg, receipt)
     checkpoint = receipt.get("checkpoint") or {}
     adapter_sha = _sha256(
         checkpoint.get("adapter_model_safetensors_sha256"),
@@ -171,6 +173,15 @@ def _entry_from_repo(repo: Path, family: str) -> dict[str, Any]:
     tar_sha = _sha256(receipt.get("checkpoint_tar_sha256"), f"{family} checkpoint_tar_sha256")
     dataset_sha = _sha256((receipt.get("dataset") or {}).get("sha256"), f"{family} dataset_sha256")
     base = receipt.get("base_model") or {}
+    cfg_base = cfg.get("base_model") or {}
+    for source, record in (("Forge receipt", base), ("run config", cfg_base)):
+        if not isinstance(record, dict) or not isinstance(record.get("repo"), str) or not record["repo"].strip():
+            raise ValueError(f"{family}: {source} base_model.repo missing")
+        revision = record.get("revision")
+        if not isinstance(revision, str) or not GIT_REVISION_RE.fullmatch(revision):
+            raise ValueError(
+                f"{family}: {source} base_model.revision must be a pinned 40-hex git revision, got {revision!r}"
+            )
     return {
         "family": family,
         "generation": GENERATION,
@@ -181,12 +192,25 @@ def _entry_from_repo(repo: Path, family: str) -> dict[str, Any]:
         "forge_receipt": pinned["forge_receipt"],
         "forge_job_id": job_id,
         "forge_job_state": "succeeded",
-        "base_model_repo": str(base["repo"]),
-        "base_model_revision": str(base["revision"]),
+        "base_model_repo": base["repo"],
+        "base_model_revision": base["revision"],
         "dataset_sha256": dataset_sha,
         "adapter_model_safetensors_sha256": adapter_sha,
         "checkpoint_tar_sha256": tar_sha,
     }
+
+
+def _training_consistent(family: str, cfg: dict[str, Any], receipt: dict[str, Any]) -> None:
+    """Every pinned training hyperparameter must exist in both records and agree."""
+    cfg_training = cfg.get("training") or {}
+    receipt_training = receipt.get("training") or {}
+    if not isinstance(cfg_training, dict) or not isinstance(receipt_training, dict):
+        raise ValueError(f"{family}: training metadata must be an object in run_config and Forge receipt")
+    for key in TRAINING_CONFIG_KEYS:
+        if key not in cfg_training or key not in receipt_training:
+            raise ValueError(f"{family}: training.{key} missing from run_config or Forge receipt")
+        if cfg_training[key] != receipt_training[key]:
+            raise ValueError(f"{family}: training.{key} drifted between run_config and Forge receipt")
 
 
 def build_manifest(repo: Path) -> dict[str, Any]:
@@ -257,14 +281,10 @@ def _verify_entry(repo: Path, family: str, entry: Any) -> list[str]:
     except ValueError as exc:
         errors.append(f"{family}: {exc}")
 
-    cfg_training = cfg.get("training") or {}
-    receipt_training = receipt.get("training") or {}
-    if not isinstance(cfg_training, dict) or not isinstance(receipt_training, dict):
-        errors.append(f"{family}: training metadata must be an object in run_config and Forge receipt")
-    else:
-        for key in TRAINING_CONFIG_KEYS:
-            if cfg_training.get(key) != receipt_training.get(key):
-                errors.append(f"{family}: training.{key} drifted between run_config and Forge receipt")
+    try:
+        _training_consistent(family, cfg, receipt)
+    except ValueError as exc:
+        errors.append(str(exc))
     if entry.get("family") != family or entry.get("generation") != GENERATION:
         errors.append(f"{family}: manifest entry family/generation mismatch")
     if receipt.get("family") != family or receipt.get("generation") != GENERATION:
@@ -302,6 +322,8 @@ def _verify_entry(repo: Path, family: str, entry: Any) -> list[str]:
         for source, value in (("manifest", manifest_value), ("run_config", config_value), ("forge_receipt", receipt_value)):
             if not isinstance(value, str) or not value.strip():
                 errors.append(f"{family}: {source} missing required {key}")
+            elif key == "base_model_revision" and not GIT_REVISION_RE.fullmatch(value):
+                errors.append(f"{family}: {source} {key} must be a pinned 40-hex git revision, got {value!r}")
     if entry.get("base_model_repo") != cfg_base.get("repo") or entry.get("base_model_repo") != rec_base.get("repo"):
         errors.append(f"{family}: base_model_repo mismatch across manifest/config/receipt")
     if (

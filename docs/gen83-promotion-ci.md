@@ -82,6 +82,10 @@ python3 scripts/gen83_promotion_pipeline.py promote --base origin/main
   `tools/gen83_forge_dispatch.py`.
 - `manifest build` emits the same deterministic manifest in CI and uploads it
   as the `gen83-promotion-artifact-manifest` workflow artifact.
+- The manifest is checkpoint **provenance**, not a publishability
+  certificate: a listed checkpoint still cannot promote or publish until its
+  size's eval receipts clear `gen83_ci_gate.py` (the corpus audit refuses any
+  trained-on corpus with rejections).
 - `manifest verify` (and `gen83_ci_gate.py check` whenever the manifest is
   present or deleted in a PR) fails CI if the `12B-Dense` checkpoint — or any
   pinned Gen-8.3 family checkpoint — is missing from

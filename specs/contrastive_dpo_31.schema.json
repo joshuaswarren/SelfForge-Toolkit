@@ -1,0 +1,325 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/joshuaswarren/SelfForge-Toolkit/blob/main/specs/contrastive_dpo_31.schema.json",
+  "title": "SelfForge 31-pair contrastive DPO dataset for OptBench pass@1 lift (Goal G44)",
+  "description": "Schema for Goal G44 contrastive preference pairs harvested from public OptBench rollouts (OptBench-Apple's 31 families, OptBench-v5 public, and OptBench-v4 public). Validates both a complete 31-pair dataset bundle (JSON/YAML) and each individual JSONL preference pair consumable by preference_train.py, prepare_corpus.py, and dataset_rlvr_hygiene_gate.py. scripts/harvest_contrastive_dpo_31.py enforces every keyword here plus cross-field invariants (distinct chosen/rejected, SHA-256 digests, sequential pair_index 0..30, unique pair_id, no retry-feedback leakage, and coverage arithmetic).",
+  "oneOf": [
+    {"$ref": "#/$defs/dataset"},
+    {"$ref": "#/$defs/pair"}
+  ],
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "timestamp": {
+      "description": "UTC ISO-8601 timestamp to the second.",
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "benchmark": {
+      "type": "string",
+      "enum": ["optbench_apple", "optbench_v5", "optbench_v4"]
+    },
+    "contrast_source": {
+      "description": "How the pair was harvested: retry_self_repair contrasts an earlier failing turn (typically turn 1) against a later passing turn from the same rollout; cross_run_contrast contrasts a passing rollout against a failing rollout from another run on the same task.",
+      "type": "string",
+      "enum": ["retry_self_repair", "cross_run_contrast"]
+    },
+    "failure_signature": {
+      "description": "Failure cluster label emitted by scripts/optbench_apple_diagnostics.failure_signature.",
+      "type": "string",
+      "pattern": "^(compile_error|verify_crash(:[A-Za-z_][A-Za-z0-9_]*)?|runtime_error(:[A-Za-z_][A-Za-z0-9_]*)?|non_tensor|non_finite|numeric_mismatch|shape_mismatch|dtype_mismatch|below_speedup_floor|other)$"
+    },
+    "public_task_id": {
+      "description": "Public OptBench task id only. Held-out and private splits (v5-hld-*, v5-cfm-*, apl-hld-*, apl-knw-*, canary-*) are forbidden.",
+      "type": "string",
+      "pattern": "^(oa-pub-[0-9]{3}|v5-pub-[0-9]{3}|opt-[0-9]{3})$"
+    },
+    "system_message": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role", "content"],
+      "properties": {
+        "role": {"const": "system"},
+        "content": {"type": "string", "minLength": 1}
+      }
+    },
+    "user_message": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role", "content"],
+      "properties": {
+        "role": {"const": "user"},
+        "content": {"type": "string", "minLength": 1}
+      }
+    },
+    "assistant_message": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role", "content"],
+      "properties": {
+        "role": {"const": "assistant"},
+        "content": {"type": "string", "minLength": 1}
+      }
+    },
+    "prompt_messages": {
+      "description": "Initial turn-1 prompt only: [user] or [system, user]. Never includes assistant replies or retry feedback.",
+      "oneOf": [
+        {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "prefixItems": [{"$ref": "#/$defs/user_message"}],
+          "items": false
+        },
+        {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "prefixItems": [
+            {"$ref": "#/$defs/system_message"},
+            {"$ref": "#/$defs/user_message"}
+          ],
+          "items": false
+        }
+      ]
+    },
+    "pair_meta": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "chosen_run",
+        "chosen_turn",
+        "chosen_verdict",
+        "chosen_speedup",
+        "chosen_sha256",
+        "rejected_run",
+        "rejected_turn",
+        "rejected_verdict",
+        "rejected_reason",
+        "failure_signature",
+        "rejected_sha256",
+        "pass_at_1_gap"
+      ],
+      "properties": {
+        "chosen_run": {"type": "string", "minLength": 1, "maxLength": 120},
+        "chosen_turn": {"type": "integer", "minimum": 1},
+        "chosen_verdict": {"const": "pass"},
+        "chosen_speedup": {
+          "anyOf": [
+            {"type": "number", "exclusiveMinimum": 0},
+            {"type": "null"}
+          ]
+        },
+        "chosen_sha256": {"$ref": "#/$defs/sha256"},
+        "rejected_run": {"type": "string", "minLength": 1, "maxLength": 120},
+        "rejected_turn": {"type": "integer", "minimum": 1},
+        "rejected_verdict": {
+          "type": "string",
+          "enum": ["fail", "error", "timeout", "crash", "compile_error", "incorrect"]
+        },
+        "rejected_reason": {
+          "anyOf": [
+            {"type": "string", "maxLength": 2000},
+            {"type": "null"}
+          ]
+        },
+        "failure_signature": {"$ref": "#/$defs/failure_signature"},
+        "rejected_sha256": {"$ref": "#/$defs/sha256"},
+        "pass_at_1_gap": {
+          "description": "True when the rejected rollout failed on turn 1 (a direct pass@1 miss).",
+          "type": "boolean"
+        },
+        "tier": {
+          "anyOf": [
+            {"type": "string", "minLength": 1, "maxLength": 80},
+            {"type": "null"}
+          ]
+        },
+        "variant": {
+          "anyOf": [
+            {"type": "integer", "minimum": 0},
+            {"type": "null"}
+          ]
+        },
+        "regime": {
+          "anyOf": [
+            {"type": "string", "minLength": 1, "maxLength": 80},
+            {"type": "null"}
+          ]
+        },
+        "dataset": {
+          "anyOf": [
+            {"type": "string", "minLength": 1, "maxLength": 160},
+            {"type": "null"}
+          ]
+        },
+        "license": {
+          "anyOf": [
+            {"type": "string", "minLength": 1, "maxLength": 80},
+            {"type": "null"}
+          ]
+        }
+      }
+    },
+    "pair": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "pair_id",
+        "pair_index",
+        "task_id",
+        "benchmark",
+        "family",
+        "contrast_source",
+        "messages",
+        "chosen",
+        "rejected",
+        "meta"
+      ],
+      "properties": {
+        "schema": {"const": "selfforge/contrastive-dpo-pair/v1"},
+        "pair_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:/-]{3,160}$"
+        },
+        "pair_index": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 30
+        },
+        "task_id": {"$ref": "#/$defs/public_task_id"},
+        "benchmark": {"$ref": "#/$defs/benchmark"},
+        "family": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{1,80}$"
+        },
+        "contrast_source": {"$ref": "#/$defs/contrast_source"},
+        "messages": {"$ref": "#/$defs/prompt_messages"},
+        "chosen": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "items": {"$ref": "#/$defs/assistant_message"}
+        },
+        "rejected": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "items": {"$ref": "#/$defs/assistant_message"}
+        },
+        "meta": {"$ref": "#/$defs/pair_meta"}
+      }
+    },
+    "source_rollout": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "path",
+        "sha256",
+        "rows_read",
+        "rows_usable",
+        "rows_skipped_no_trace"
+      ],
+      "properties": {
+        "name": {"type": "string", "minLength": 1, "maxLength": 120},
+        "path": {"type": "string", "minLength": 1, "maxLength": 400},
+        "sha256": {"$ref": "#/$defs/sha256"},
+        "rows_read": {"type": "integer", "minimum": 0},
+        "rows_usable": {"type": "integer", "minimum": 0},
+        "rows_skipped_no_trace": {"type": "integer", "minimum": 0}
+      }
+    },
+    "coverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "unique_tasks",
+        "unique_families",
+        "pass_at_1_gap_pairs",
+        "by_contrast_source",
+        "by_benchmark",
+        "by_failure_signature"
+      ],
+      "properties": {
+        "unique_tasks": {"type": "integer", "minimum": 1, "maximum": 31},
+        "unique_families": {"type": "integer", "minimum": 1, "maximum": 31},
+        "pass_at_1_gap_pairs": {"type": "integer", "minimum": 0, "maximum": 31},
+        "by_contrast_source": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["retry_self_repair", "cross_run_contrast"],
+          "properties": {
+            "retry_self_repair": {"type": "integer", "minimum": 0, "maximum": 31},
+            "cross_run_contrast": {"type": "integer", "minimum": 0, "maximum": 31}
+          }
+        },
+        "by_benchmark": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": false,
+          "properties": {
+            "optbench_apple": {"type": "integer", "minimum": 1, "maximum": 31},
+            "optbench_v5": {"type": "integer", "minimum": 1, "maximum": 31},
+            "optbench_v4": {"type": "integer", "minimum": 1, "maximum": 31}
+          }
+        },
+        "by_failure_signature": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 31}
+        }
+      }
+    },
+    "dataset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "goal",
+        "objective",
+        "target_pair_count",
+        "pair_count",
+        "created_at",
+        "benchmarks",
+        "sources",
+        "coverage",
+        "pairs",
+        "dataset_sha256"
+      ],
+      "properties": {
+        "schema": {"const": "selfforge/contrastive-dpo-31-dataset/v1"},
+        "goal": {"const": "G44"},
+        "objective": {"const": "pass@1_lift"},
+        "target_pair_count": {"const": 31},
+        "pair_count": {"const": 31},
+        "created_at": {"$ref": "#/$defs/timestamp"},
+        "benchmarks": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/benchmark"}
+        },
+        "sources": {
+          "type": "array",
+          "minItems": 1,
+          "items": {"$ref": "#/$defs/source_rollout"}
+        },
+        "coverage": {"$ref": "#/$defs/coverage"},
+        "pairs": {
+          "type": "array",
+          "minItems": 31,
+          "maxItems": 31,
+          "items": {"$ref": "#/$defs/pair"}
+        },
+        "dataset_sha256": {
+          "description": "SHA-256 of canonical JSON of pairs (sorted keys, compact separators, UTF-8).",
+          "$ref": "#/$defs/sha256"
+        }
+      }
+    }
+  }
+}

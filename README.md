@@ -791,7 +791,7 @@ licenses + provenance beside each tree):
   harvested evidence (`scripts/g08_final_evidence_audit.py`); see
   `docs/rd-trajectory.md`
 - `scripts/g08_sft_holdout_eval.py`: what did the trajectory SFT artifact
-  (pinned to the graded 550-row milestone; 575 rows now harvested) buy over
+  (pinned to the graded 550-row milestone; 600 rows now harvested) buy over
   mining the same turns as static code pairs? Both corpora render
   from the same rows (the trajectory arm carries the measured verdicts, the
   static-pair arm carries nothing verdict-shaped); each trains a checksummed

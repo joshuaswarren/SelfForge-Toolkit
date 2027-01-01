@@ -1116,6 +1116,14 @@ def _sync_device(device: str) -> None:
         torch.cuda.synchronize()
 
 
+def verify_apple_pair_isolated(
+    candidate_src: str, task: TaskApple, *,
+    timeout_s: float = v5.DEFAULT_VERIFY_TIMEOUT_S, **options: Any,
+) -> dict[str, Any]:
+    """Run Apple parity/timing in a fresh process, not the caller's MPS context."""
+    return v5.run_verify_worker(__file__, candidate_src, task, timeout_s=timeout_s, **options)
+
+
 def verify_apple_pair(
     candidate_src: str,
     task: TaskApple,
@@ -1352,4 +1360,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--verify-worker"]:
+        raise SystemExit(v5.verify_worker_main(TaskApple, verify_apple_pair))
     raise SystemExit(main())

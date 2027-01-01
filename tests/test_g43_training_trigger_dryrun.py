@@ -37,6 +37,19 @@ def test_colab_g4_notebook_delegates_to_pipeline_dryrun(tmp_path):
     assert "--no-upload" in cmd
     assert "--no-gguf" in cmd
     assert cmd[cmd.index("--paid-fallback-usd") + 1] == "0"
+    # the dry run promotes nothing, so it carries none of the gate's evidence
+    assert not any(a.startswith("--release-") or a == "--incumbent-score" for a in cmd)
+
+
+def test_colab_g4_notebook_forwards_the_promotion_gate_evidence(tmp_path):
+    """G43: the pipeline refuses to promote without the gate's evidence, so a
+    real notebook run forwards every piece of it unchanged."""
+    receipt = tmp_path / "eval.json"
+    cmd = colab.build_command(_notebook_args(
+        tmp_path, release_receipt=receipt, incumbent_score="81", release_model="35B", release_tag="gen8.3"))
+    for flag, value in (("--release-receipt", str(receipt)), ("--incumbent-score", "81"),
+                        ("--release-model", "35B"), ("--release-tag", "gen8.3")):
+        assert cmd[cmd.index(flag) + 1] == value
 
 
 def test_trigger_dry_run_writes_receipt_and_log(tmp_path):
@@ -63,17 +76,19 @@ def test_trigger_dry_run_writes_receipt_and_log(tmp_path):
         row["date"]: row for row in receipt["invocations"]["fireworks_api_client"]
     }
     assert fireworks_rows["2027-01-06"]["allowed"] is True
-    assert fireworks_rows["2027-01-06"]["request"]["kwargs"] == {
+    request = fireworks_rows["2027-01-06"]["request"]
+    assert request["kwargs"] == {
         "base_model": "accounts/fireworks/models/inkling-2-small",
-        "rank": 32,
+        "rank": 16,
+        "alpha": 32,
         "training_tier": "free",
     }
+    assert request["budget"] == {
+        "max_tokens": 16384, "tokens_per_step": 4096, "max_steps": 4,
+        "step_timeout_seconds": 120, "sampling": False,
+    }
     assert fireworks_rows["2027-01-06"]["invoked"] == {
-        "create_lora_training_client": {
-            "base_model": "accounts/fireworks/models/inkling-2-small",
-            "rank": 32,
-            "training_tier": "free",
-        },
+        "create_lora_training_client": request["kwargs"],
         "training_calls": ["forward_backward", "optim_step"],
     }
     assert fireworks_rows["2027-01-07"]["allowed"] is False

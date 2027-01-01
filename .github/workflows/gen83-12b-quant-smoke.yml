@@ -1,0 +1,55 @@
+name: Gen-8.3 12B quant build and Mac Studio smoke
+
+# Called by a trusted runner repository that has the Forge adapter staged locally.
+# Never schedule pull_request code on a Mac that holds private checkpoint data.
+on:
+  workflow_call:
+    inputs:
+      toolkit_ref:
+        description: Full commit SHA of the trusted SelfForge-Toolkit checkout
+        type: string
+        required: true
+      adapter_dir:
+        description: Read-only adapter directory already staged on the Mac Studio
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gen83-12b-quant-mac-studio
+  cancel-in-progress: false
+
+jobs:
+  build-and-smoke:
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 30
+    steps:
+      - name: Validate pinned source ref
+        env:
+          TOOLKIT_REF: ${{ inputs.toolkit_ref }}
+        shell: bash
+        run: '[[ "$TOOLKIT_REF" =~ ^[0-9a-f]{40}$ ]]'
+      - uses: actions/checkout@v4
+        with:
+          repository: joshuaswarren/SelfForge-Toolkit
+          ref: ${{ inputs.toolkit_ref }}
+          persist-credentials: false
+      - name: Build and smoke both quant formats
+        env:
+          ADAPTER_DIR: ${{ inputs.adapter_dir }}
+          TOOLKIT_REF: ${{ inputs.toolkit_ref }}
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$TOOLKIT_REF"
+          evidence="$RUNNER_TEMP/g54-evidence-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          /usr/bin/arch -arm64 /bin/bash scripts/gen83_12b_dense_quant_ci.sh \
+            "$ADAPTER_DIR" "$RUNNER_TEMP" "$evidence"
+      - name: Upload receipts and build logs (not weights)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gen83-12b-dense-quant-receipts
+          path: ${{ runner.temp }}/g54-evidence-${{ github.run_id }}-${{ github.run_attempt }}/
+          if-no-files-found: error

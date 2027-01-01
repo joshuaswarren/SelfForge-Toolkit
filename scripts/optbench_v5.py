@@ -50,7 +50,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -1729,22 +1729,26 @@ def verify_v5_pair(
     Only a verdict from a worker that exited cleanly is accepted. A fresh
     process isolates device-context failures; it is not a security sandbox.
     """
+    return run_verify_worker(
+        __file__, candidate_src, task, timeout_s=timeout_s, device=device,
+        shapes_override=None if shapes_override is None else [[int(d) for d in s] for s in shapes_override],
+        dists=list(dists), timing_iters=timing_iters, min_speedup=min_speedup,
+    )
+
+
+def run_verify_worker(
+    script: str, candidate_src: str, task: Any, *, timeout_s: float, **options: Any,
+) -> dict[str, Any]:
+    """Run a toolkit OptBench verifier script with a bounded, private verdict channel."""
     if not math.isfinite(timeout_s) or timeout_s <= 0:
         raise ValueError("verification timeout must be finite and positive")
     payload = json.dumps({
-        "candidate": candidate_src,
-        "task": asdict(task),
-        "options": {
-            "device": device,
-            "shapes_override": None if shapes_override is None else [[int(d) for d in s] for s in shapes_override],
-            "dists": list(dists),
-            "timing_iters": timing_iters, "min_speedup": min_speedup,
-        },
+        "candidate": candidate_src, "task": asdict(task), "options": options,
     }).encode("utf-8")
     separate_group = os.name == "posix"
     try:
         proc = subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve()), "--verify-worker"],
+            [sys.executable, str(Path(script).resolve()), "--verify-worker"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             start_new_session=separate_group,
         )
@@ -1816,7 +1820,7 @@ def _worker_verdict_ok(verdict: Any) -> bool:
     )
 
 
-def _verify_worker() -> int:
+def verify_worker_main(task_type: type, verify: Callable[..., dict[str, Any]]) -> int:
     # Keep a private stdout pipe for JSON. Python print(), native diagnostics
     # and subprocess stdout go to stderr instead, not into the verdict.
     if os.name == "posix":
@@ -1830,7 +1834,7 @@ def _verify_worker() -> int:
         os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
         try:
             job = json.load(sys.stdin.buffer)
-            verdict = _verify_v5_pair_impl(job["candidate"], TaskV5(**job["task"]), **job["options"])
+            verdict = verify(job["candidate"], task_type(**job["task"]), **job["options"])
         except Exception as exc:  # noqa: BLE001 - no worker exception stops the campaign
             verdict = _verify_fail(f"verifier runtime error: {type(exc).__name__}: {exc}")
         result.write(json.dumps(verdict, allow_nan=False).encode("utf-8"))
@@ -2100,4 +2104,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(_verify_worker() if sys.argv[1:] == ["--verify-worker"] else main())
+    if sys.argv[1:] == ["--verify-worker"]:
+        raise SystemExit(verify_worker_main(TaskV5, _verify_v5_pair_impl))
+    raise SystemExit(main())

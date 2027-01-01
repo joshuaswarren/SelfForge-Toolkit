@@ -32,7 +32,14 @@ The manifest's `deliverables` key holds an array (bare arrays still work). The n
 
 The bundled manifest points to real merged [omarchy-mlx #2942](https://github.com/joshuaswarren/omarchy-mlx/pull/2942), [TensorFold #12109](https://github.com/ashhart/TensorFold/pull/12109), and [NeuralSplice #545](https://github.com/joshuaswarren/neuralsplice/pull/545) deliverables. An entry names `repo`, `pr`, the `source_check` that must have passed on the PR, and a nonempty `required_checks` list for evaluating new rollouts. These are different checks: a green source PR is not a grade for a new rollout. Omit `path` to use the merged PR diff; specify a changed `path` to use one kernel/config/file at the merge commit. The runner checks out the merge commit's first parent. Curate merge/squash PRs or single-commit rebase PRs; a multi-commit rebase can put part of the solution in that parent.
 
-#### Local kernel patches and config diffs
+For whole PRs, synthesis compares the pinned first parent with the merge commit and validates the unified diff.
+Use `test_oracles` as in the bundled manifest: map **each** `required_checks` name to one line describing the
+observable behavior its test expects. For example, `"partial_blocks": "A short final block must sum only the valid elements."`
+These are trusted descriptions, not executable tests, hidden fixtures or proof of a pass. The writer gets only the
+descriptions in check order. The task retains the check names for grading, not the descriptions.
+Omitting `test_oracles` preserves the original artifact-only adapter request.
+
+#### Local kernel, systems and config diffs
 
 Use a trusted check that records the SHA-256 of the exact UTF-8 diff it tested, including the final newline.
 Keep the check result in a JSON file with these fields:
@@ -51,7 +58,7 @@ jq -n --rawfile diff change.patch --slurpfile checks verification.json \
                     required_checks: ["parity", "partial_blocks"]}]}' > changes.json
 ```
 
-Use `config_diff` for config changes. Set `required_checks` to the tests for the new rollout.
+Use `systems_patch` for systems code and `config_diff` for config changes. Set `required_checks` to the tests for the new rollout.
 The CLI compares the digest and parses the diff with `git apply --numstat` without applying it.
 It rejects broken hunks, binary changes and added conflict markers.
 It trusts the check result. It does not authenticate the issuer, rerun the check or test applicability to the base.
@@ -75,7 +82,12 @@ python3 -m selfforge.frontier_sft synthesize changes.json \
 ```
 
 `--candidates` sets a maximum per deliverable (default: one). The writer rotates examples between calls.
-The toolkit rejects common boilerplate, copied examples, literal solution excerpts and multiline replies.
+The toolkit screens inputs and outputs against the same held-out benchmarks and reserved IDs as trajectory collection.
+It rejects duplicate changes within a run even when paths and hunk offsets differ. Candidates must contain at least
+three distinct words. The writer rejects boilerplate, multiline replies, check names and normalized five-word
+overlaps with the artifact, oracle descriptions, **all** seeds or previously selected prompts in this run.
+A rejected copy can be retried within the candidate budget; exhausting it aborts the batch without partial JSONL.
+These lexical checks do not catch every paraphrase.
 The limits are 40 words and 320 characters. The closest valid request to 26 words wins, with the first winning ties.
 An exact match ends sampling early. The toolkit never pads or truncates requests.
 The reported median counts each selected prompt once, before harness expansion.
@@ -93,7 +105,12 @@ A rollout only passes if the independently configured grader returns exactly the
 
 ### Hint isolation and export gate
 
-For a genuinely failing clean rollout, `distill` asks the teacher for a diagnostic hint and runs a fresh assisted attempt. If that attempt passes, it schedules a fresh clean replay of the original job and grades that replay independently. Only the clean replay can be exported. The implementation never removes a hint and then reuses any assistant/tool turn from the guided run: those turns could paraphrase or encode the guidance. This transfers the teacher's signal through **which tasks get another clean attempt**, not through direct imitation of a hinted trajectory. If the student can't solve the task unaided, there is no training row.
+Both exporters keep passing first attempts (`accepted`). Only a valid grade with at least one failed check triggers a diagnostic hint and a fresh assisted attempt. The grader checks the assisted attempt in its own workspace. The export policy determines what happens if it passes:
+
+- **Clean replay (`frontier_sft distill`):** run and independently grade a fresh, unassisted replay. Export only the passing replay (`recovered`). No assisted turns enter training.
+- **Hint/context distillation ([`trajectory_sft export --teacher`](../README.md#verification-suite)):** require the exact original request with only the retry ID and injected system suffix changed. Pair the original clean prompt and tools with the verified retry's unchanged assistant and tool turns (`distilled`). There is no third attempt. This is not on-policy: review samples for reasoning that depends on the removed context.
+
+The toolkit screens task text, hints and turns for known private data before forwarding them. A match aborts the export without printing the trace. Use only approved, de-identified inputs; screening cannot detect every disclosure.
 
 The final gate requires the exact original clean context and scans the entire row, including tool schemas, arguments and results, for the teacher marker and normalized four-word fragments of the hint (the whole hint if shorter). A hit drops the entire row; no redaction can turn a failed row into a pass. This is a backstop, not a semantic or encoded-secret detector. Zero hint leakage depends on isolation: each attempt starts in a different workspace, the clean replay receives no teacher text or guided artifacts, and adapters must not share mutable caches, state, remote sessions or working trees between attempts. Keep grader/teacher outputs and logs outside both the model context and the training corpus.
 
@@ -103,7 +120,7 @@ An adapter is a trusted executable, potentially a wrapper around an existing mod
 
 | Operation | Request | Response |
 |---|---|---|
-| `query` | `instruction`, `deliverable`, `seed_prompts` | `{"query":"…"}` |
+| `query` | `instruction`, `deliverable`, `seed_prompts`, optional `test_oracles` (array of behavior descriptions) | `{"query":"…"}` |
 | `rollout` | `rollout_id`, `checkpoint`, `checkout` (`repo`, `commit`), `messages`, `tools` | `{"rollout_id":"…","checkpoint":"…","turns":[…]}` |
 | `verify` | `task` (query, source, required checks), `rollout` (its request), `turns` | e.g. `{"correctness":true,"performance":false}` |
 | `hint` | `instruction`, `task`, failed `turns`, `failed_checks` | `{"hint":"…"}` |

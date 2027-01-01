@@ -2,6 +2,7 @@
 """Judge the five projects' own egress receipts and give one pass/fail verdict.
 
     python3 tools/airgap_verdict.py DIR --smoke STACK.json [--recorded NAME=FILE] [--out VERDICT.json]
+    python3 tools/airgap_verdict.py COMBINED.json [--out VERDICT.json]
 
 DIR holds `<project>.json` for each project, written by that project's own
 air-gap audit. The audits name the same facts differently; RECEIPTS says where
@@ -22,6 +23,11 @@ FILE is {"repository", "run_id", "recorded_at", "smoke", "receipt"}, where
 that the receipt is recorded and from which run. It fails once it is more than
 MAX_AGE_DAYS old.
 
+COMBINED.json is one run of all five, recorded in one file: each project's row in
+the shared smoke and its own receipt. They are judged by the same rules, and so is
+the age of the run. It also fails if the smoke counts a call, or if the file's
+totals are not those of a clean run of all five.
+
 This reads receipts and runs nothing. tools/airgap_stack_smoke.py is the run of
 the projects together.
 
@@ -37,6 +43,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 MAX_AGE_DAYS = 30
+COMBINED_SCHEMA = "selfforge-combined-airgap-receipt/1"
 SMOKE_SCHEMA = "selfforge-stack-airgap-receipt/1"  # what airgap_stack_smoke.py writes
 
 
@@ -138,7 +145,57 @@ def recorded_problem(record: dict, now: datetime) -> str | None:
     return None
 
 
-def verdict(directory: Path, smoke: Path, recorded: dict[str, Path], now: datetime) -> dict:
+def combined_problem(data: dict, now: datetime) -> str | None:
+    """Why the file as a whole does not record a clean run of all five, or None if it does."""
+    if data.get("schema") != COMBINED_SCHEMA:
+        return f"schema is {data.get('schema')!r}, not {COMBINED_SCHEMA!r}"
+    problem = recorded_problem(data, now)
+    if problem:
+        return problem
+    clean = {"ci_run_url": f"https://github.com/{data['repository']}/actions/runs/{data['run_id']}",
+             "verdict": "PASS", "components_total": len(RECEIPTS), "components_passed": len(RECEIPTS),
+             "components_skipped": 0, "outbound_call_count": 0}
+    for field, want in clean.items():
+        if type(data.get(field)) is not type(want) or data[field] != want:
+            return f"{field} is {data.get(field)!r}, not {want!r}"
+    return None
+
+
+def judge_combined(row: object, shape: Shape) -> tuple[int | None, str | None]:
+    """As judge(), for one project of a combined receipt: its own receipt and its row in the shared smoke."""
+    if not isinstance(row, dict):
+        return None, "the combined receipt does not have this project"
+    calls, problem = judge(row.get("receipt"), shape)
+    if problem:
+        return calls, problem
+    smoke = row.get("smoke")
+    problem = smoke_problem(smoke, row["receipt"].get("commit"))
+    if problem:
+        return calls, problem
+    if row.get("commit") != smoke["commit"]:
+        return calls, f"it is listed at commit {row.get('commit')!r}, but the smoke tested {smoke['commit']!r}"
+    smoke_calls = smoke.get("outbound_cloud_calls")
+    if type(smoke_calls) is not int or smoke_calls < 0:
+        return None, f"its smoke has no count: outbound_cloud_calls is {smoke_calls!r}"
+    return calls + smoke_calls, f"{smoke_calls} outbound call(s) in its smoke" if smoke_calls else None
+
+
+def combined_components(path: Path, now: datetime) -> dict:
+    data, unread = load(path)
+    data = data or {}
+    whole = unread or combined_problem(data, now)
+    rows = data.get("components")
+    source = {"kind": "recorded", **{field: data.get(field) for field in ("repository", "run_id", "recorded_at")}}
+    components = {}
+    for name, shape in RECEIPTS.items():
+        calls, problem = judge_combined(rows.get(name) if isinstance(rows, dict) else None, shape)
+        problem = unread or problem or whole
+        components[name] = {"verdict": "FAIL" if problem else "PASS", "outbound_cloud_calls": calls,
+                            "problem": problem, "source": source}
+    return components
+
+
+def directory_components(directory: Path, smoke: Path, recorded: dict[str, Path], now: datetime) -> dict:
     components = {}
     smoked, no_smoke = load_smoke(smoke)
     for name, shape in RECEIPTS.items():
@@ -155,6 +212,10 @@ def verdict(directory: Path, smoke: Path, recorded: dict[str, Path], now: dateti
             problem = problem or no_smoke or smoke_problem(smoked.get(name), data.get("commit"))
         components[name] = {"verdict": "FAIL" if problem else "PASS", "outbound_cloud_calls": calls,
                             "problem": problem, "source": source}
+    return components
+
+
+def verdict(components: dict) -> dict:
     counts = [row["outbound_cloud_calls"] for row in components.values()]
     return {
         "schema": "selfforge-airgap-verdict/1",
@@ -182,8 +243,8 @@ def table(result: dict) -> str:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("directory", type=Path, metavar="DIR")
-    parser.add_argument("--smoke", type=Path, required=True, metavar="STACK.json")
+    parser.add_argument("receipts", type=Path, metavar="DIR|COMBINED.json")
+    parser.add_argument("--smoke", type=Path, metavar="STACK.json", help="required with DIR")
     parser.add_argument("--recorded", action="append", default=[], metavar="NAME=FILE")
     parser.add_argument("--out", type=Path, metavar="VERDICT.json")
     args = parser.parse_args(argv)
@@ -195,7 +256,16 @@ def main(argv: list[str]) -> int:
         if name not in RECEIPTS or not path:
             parser.error(f"--recorded {item}: want NAME=FILE, NAME one of {', '.join(RECEIPTS)}")
         recorded[name] = Path(path)
-    result = verdict(args.directory, args.smoke, recorded, datetime.now(timezone.utc))
+    now = datetime.now(timezone.utc)
+    if args.receipts.is_file():
+        if args.smoke or recorded:
+            parser.error("--smoke and --recorded go with a directory: a combined receipt has both in it")
+        components = combined_components(args.receipts, now)
+    elif args.smoke:
+        components = directory_components(args.receipts, args.smoke, recorded, now)
+    else:
+        parser.error("a directory of receipts needs --smoke")
+    result = verdict(components)
     if args.out:
         args.out.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print(table(result))

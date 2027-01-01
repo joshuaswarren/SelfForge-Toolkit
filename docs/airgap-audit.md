@@ -256,6 +256,23 @@ Under `smoke`, put the `verdict` and `commit` of the `darkhorse` row in the
 "print the receipt" step of the same run.
 The other fields stay out because this repository is public.
 
+## One run of all five, recorded
+
+`data/receipts/five_component_airgap.json` records one run of all five on
+Darkhorse's self-hosted runner, with no network. It has the run's URL, each
+project's row in the shared smoke with the commit it tested, and the fields of its
+own egress receipt that the verdict reads. As above, NeuralSplice's and
+Coreglass's audits do not write their commit, so it is the one checked out for
+them in that job. The same tool judges the file, by the same rules:
+
+```bash
+python3 tools/airgap_verdict.py data/receipts/five_component_airgap.json
+```
+
+Darkhorse's workflow pins the other four projects, so their commits are on their
+main branches but are not the newest. The verdict fails once the run is more than
+30 days old. The run's page opens only for people with access to Darkhorse.
+
 ## Limits of the shared run
 
 What it does not show:

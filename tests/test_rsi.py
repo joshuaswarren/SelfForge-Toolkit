@@ -1,3 +1,4 @@
+from decimal import Decimal
 import json
 import re
 from datetime import UTC, date, datetime
@@ -301,3 +302,57 @@ def test_card_lint_only_specs_measurements_and_usage(
         r"#\s*\d+|(?:pull request|\bPR)\s*[-:]?\s*\d+|/pull/\d+",
         text,
     )
+
+
+# ---------------------------------------------------------------------------
+# The reusable gate. scripts/release_tag.py decides through these functions, so
+# the HF release and ``gate`` cannot drift apart.
+# ---------------------------------------------------------------------------
+
+def test_reasons_are_one_code_per_failed_check_in_gate_order(receipt):
+    data = rsi.read_receipt(receipt, "35B")
+    assert rsi.CANARY_FLOOR == 48 and rsi.CANARY_N == 50
+    assert rsi.reasons(data, Decimal("81")) == []
+    assert rsi.reasons(data, Decimal("81.5")) == [rsi.COMBINED_157_BELOW]  # a tie holds
+    assert rsi.reasons(data | {"coding_canary": 48}, Decimal("81")) == []
+    assert rsi.reasons(data | {"coding_canary": 47}, Decimal("81")) == [rsi.CANARY_BELOW_FLOOR]
+    assert rsi.reasons(data | {"prefix_leaks": 1}, Decimal("81")) == [rsi.PREFIX_LEAKS]
+    assert rsi.reasons(data | {"candidate_score": 70, "coding_canary": 0, "prefix_leaks": 4}, Decimal("81")) == [
+        rsi.COMBINED_157_BELOW, rsi.CANARY_BELOW_FLOOR, rsi.PREFIX_LEAKS]
+
+
+def test_decide_is_what_the_gate_cli_prints(clock, receipt, capsys):
+    data = rsi.read_receipt(receipt, "35B")
+    assert rsi.decide(data, Decimal("81")) == (True, [], "")
+    assert rsi.decide(data, Decimal("81.5")) == (False, [rsi.COMBINED_157_BELOW], "")
+    clock.now.return_value = AFTER_PROMO
+    held = rsi.decide(data, Decimal("81"))
+    assert held[0] is False and held[1] == [rsi.PROMO_WITHOUT_FALLBACK]
+    assert held[2].startswith(f"{ENDED}: ") and "the release needs a $0 paid fallback" in held[2]
+    assert rsi.decide(data, Decimal("81"), paid_fallback_usd=Decimal("0")) == (
+        True, [], f"{ENDED}: paid fallback declared at $0")
+    # the evidence holds first: a failing canary is never "promo refused"
+    assert rsi.decide(data | {"coding_canary": 47}, Decimal("81")) == (False, [rsi.CANARY_BELOW_FLOOR], "")
+    # and the CLI agrees with the function on the same inputs
+    assert gate(receipt) == 1
+    assert json.loads(capsys.readouterr().out) == {"model": "35B", "promote": rsi.decide(data, Decimal("81"))[0]}
+
+
+@pytest.mark.parametrize("model", ["30B-Dense", "35B", "12B-Dense"])
+def test_card_problems_accept_exactly_the_rendered_card(receipt, model):
+    card = rsi.render_card(rsi.read_receipt(receipt, "35B") | {"model": model})
+    assert rsi.card_problems(card, model) == []
+    assert rsi.card_problems(card, "35B") == ([] if model == "35B" else ["headings are not the fixed card sections"])
+
+
+@pytest.mark.parametrize("text, problems", [
+    ("\nSorry, experimental only.\n", ["banned card text: 'Sorry'"]),
+    ("\n## Limitations\n", ["headings are not the fixed card sections", "banned card text: 'Limitations'"]),
+    ("\nHowever, this is not production ready.\n", ["banned card text: 'However'"]),
+    ("\nSee PR #123 and /pull/123.\n", ["banned card text: '#123'"]),
+    ("\nUse at your own risk.\n", ["banned card text: 'Use at your own risk'"]),
+    ("\nno guarantees\n", ["banned card text: 'no guarantees'"]),
+])
+def test_card_problems_name_every_problem(receipt, text, problems):
+    card = rsi.render_card(rsi.read_receipt(receipt, "35B"))
+    assert rsi.card_problems(card + text, "35B") == problems

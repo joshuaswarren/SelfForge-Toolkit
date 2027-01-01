@@ -35,6 +35,69 @@ jobs:
       - run: pip install ruff==0.14.10
       - run: ruff check scripts tests selfforge
 
+  # Byte-compare the committed held-out math fixture against its two pins.
+  # Always runs: squeal's python selection never sees data/*.json edits, so
+  # without this job a fixture answer could be edited without the loader's
+  # pins moving, quietly redefining the benchmark a candidate is scored on.
+  # Stdlib only, so nothing to install.
+  heldout-math:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: fixture matches its pinned fixture and manifest sha256
+        run: python3 scripts/heldout_math.py --verify
+
+  # Always replay the recorded model outputs, regardless of Squeal's selection.
+  # The CLI exits nonzero for any verdict other than pass.
+  math-refusal-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Audit refusals on all 56 frozen math tasks
+        run: |
+          set -o pipefail
+          python3 scripts/refusal_audit.py \
+            --responses tests/fixtures/heldout_math/responses.jsonl \
+            --model Qwen/Qwen2.5-0.5B-Instruct-GGUF:q4_k_m \
+            | tee math-refusal-audit.json
+      - name: Benchmark report markdown carries per-task refusal verdicts
+        run: |
+          # A replay whose accuracy is inconclusive (exit 3) still publishes the
+          # audit section; the assertion below is this job's gate, so the replay
+          # exit code is deliberately not trusted to classify refusal evidence.
+          python3 scripts/run_math_benchmark.py \
+            --responses tests/fixtures/heldout_math/responses.jsonl || true
+          python3 - <<'EOF'
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, "scripts")
+          from run_math_benchmark import assert_refusal_audit_section
+
+          assert_refusal_audit_section(Path("benchmark_report.md").read_text())
+          print("Refusal Audit section: 56 per-task pass/fail verdicts present")
+          EOF
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: math-refusal-audit
+          path: |
+            math-refusal-audit.json
+            benchmark_report.md
+          if-no-files-found: error
+
   # Byte-compare the committed lxe corpus against a regeneration from the
   # pinned upstream rev. Always runs: squeal's python selection never sees
   # data/*.jsonl edits, so without this job a shipped response could be
@@ -100,6 +163,12 @@ jobs:
         run: |
           set -o pipefail
           python3 scripts/lean_kernel_proof_gate.py coreglass/out/lean-proof-evidence.json | tee -a "$GITHUB_STEP_SUMMARY"
+      # The SFT exporter's held-out index is hand-committed, so a transcription
+      # drift would silently disable leakage rejection for that one problem.
+      # Regenerate each required theorem's type from this exact checkout with
+      # the pinned kernel and fail on any drift.
+      - name: the SFT holdout index must match the pinned Coreglass kernel output
+        run: python3 scripts/check_benchmark_holdout.py --suite coreglass/proofs/lean
 
       # The committed receipt must recompute from this run: a missing receipt,
       # one pinned to an older ref or stale suite bytes, or one recording a
@@ -107,9 +176,143 @@ jobs:
       # the kernel spec proof verification step below.
       - name: committed Lean 4 receipt must be current and regression-free
         run: |
-          python3 scripts/lean_kernel_proof_gate.py --write coreglass/out/lean-proof-evidence.json --out /tmp/lean-kernel-proofs-receipt.json
-          python3 scripts/lean_kernel_proof_gate.py --check /tmp/lean-kernel-proofs-receipt.json
+          python3 scripts/lean_kernel_proof_gate.py --write coreglass/out/lean-proof-evidence.json --out coreglass/out/lean-kernel-proofs-receipt.json
+          python3 scripts/lean_kernel_proof_gate.py --check coreglass/out/lean-kernel-proofs-receipt.json
           python3 scripts/lean_kernel_proof_gate.py --check data/receipts/lean_kernel_proofs_receipt.json --suite coreglass/proofs/lean
+      - name: upload the Lean 4 kernel-proof benchmark output
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: lean4-kernel-proof-benchmark
+          path: |
+            coreglass/out/lean-proof-evidence.json
+            coreglass/out/lean-kernel-proofs-receipt.json
+          if-no-files-found: error
+
+      # Every math-suite task marked formal_lan is proved again here by the
+      # Lean kernel; no proof, a refused proof or a stale committed receipt
+      # fails the job. The tests then show the gate going red on sorry, wrong
+      # proofs and redefined statements, with the same real toolchain.
+      - name: formal_lan math tasks need a Lean 4 kernel receipt
+        if: ${{ !cancelled() }}
+        run: python3 scripts/math_formal_gate.py --out-dir "$RUNNER_TEMP/math-formal" --check-dir data/receipts/math_formal
+      - name: formal_lan gate tests against real Lean
+        if: ${{ !cancelled() }}
+        env:
+          MATH_FORMAL_REQUIRE_LEAN: "1"
+        run: |
+          python3 -m venv "$RUNNER_TEMP/formal-venv"
+          "$RUNNER_TEMP/formal-venv/bin/pip" install -q pytest
+          "$RUNNER_TEMP/formal-venv/bin/python" -m pytest -q tests/test_math_formal_gate.py
+
+      # The 56-task benchmark pipeline itself has to go red for a marked task
+      # with no passing kernel receipt. Two controls on the real kernel: the
+      # missing-receipt fixture (all `sorry`, every scored answer still right)
+      # must exit 44, and the real dummy proof must exit 0 -- a pipeline that
+      # always fails is not a gate either. The tests then pin the same
+      # behaviour per exit code and cover the run that checks nothing at all.
+      - name: formal_lan task with no receipt fails the 56-task pipeline
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          python3 scripts/math_formal_receipt_gate.py | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: 56-task pipeline receipt gate tests against real Lean
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/receipt-venv"
+          "$RUNNER_TEMP/receipt-venv/bin/pip" install -q pytest
+          MATH_FORMAL_REQUIRE_LEAN=1 \
+            "$RUNNER_TEMP/receipt-venv/bin/python" -m pytest -q \
+            tests/test_math_formal_receipt_gate.py tests/test_run_math_benchmark.py
+
+  # SelfForge's own Lean 4 kernel-spec track: specs/kernel/lean is proved by the
+  # pinned toolchain, the run writes a machine-checkable receipt, and the
+  # committed receipt must recompute from that same run. A PR that weakens a
+  # proof, edits a receipt, or lets the suite drift from the manifest fails
+  # here. Bumping Lean means updating lean.version and lean.archive_sha256 in
+  # specs/kernel/lean/manifest.json, the sha256 below, and regenerating
+  # data/receipts/lean_kernel_spec_proofs_receipt.json in the same change.
+  lean4-kernel-spec-proofs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: install pinned Lean 4
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/lean4"
+          mkdir -p "$work"
+          if ! command -v zstd >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y zstd
+          fi
+          archive="$work/lean.tar.zst"
+          curl -fL --retry 2 -o "$archive" \
+            https://github.com/leanprover/lean4/releases/download/v4.5.0/lean-4.5.0-linux.tar.zst
+          echo "54d43593431452809096b24d3588b222feb20c1f77367fb69a7ed3a34569affb  $archive" | sha256sum -c -
+          tar --zstd -xf "$archive" -C "$work"
+          echo "$work/lean-4.5.0-linux/bin" >> "$GITHUB_PATH"
+      - name: prove the kernel-spec suite and write this run's receipt
+        run: python3 scripts/lean_kernel_spec_prover.py verify --out "$RUNNER_TEMP/lean-kernel-spec-receipt.json"
+      - name: this run's receipt must machine-check
+        run: python3 scripts/lean_kernel_spec_prover.py check --receipt "$RUNNER_TEMP/lean-kernel-spec-receipt.json"
+      - name: committed kernel-spec receipt must be current
+        run: python3 scripts/lean_kernel_spec_prover.py check --receipt data/receipts/lean_kernel_spec_proofs_receipt.json
+      - name: upload the kernel-spec receipt
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: lean-kernel-spec-proofs-receipt
+          path: ${{ runner.temp }}/lean-kernel-spec-receipt.json
+      # The gate's own tests run against the real toolchain: sorry, wrong
+      # proofs and weakened statements must go red here, not only in CI.
+      - name: kernel-spec gate tests against real Lean
+        if: ${{ !cancelled() }}
+        env:
+          LEAN_KERNEL_SPEC_REQUIRE_LEAN: "1"
+        run: |
+          python3 -m venv "$RUNNER_TEMP/kernel-spec-venv"
+          "$RUNNER_TEMP/kernel-spec-venv/bin/pip" install -q pytest
+          "$RUNNER_TEMP/kernel-spec-venv/bin/python" -m pytest -q tests/test_lean_kernel_spec_prover.py
+          "$RUNNER_TEMP/kernel-spec-venv/bin/python" -m pytest -q tests/test_export_lean_spec_sft.py
+          "$RUNNER_TEMP/kernel-spec-venv/bin/python" -m pytest -q tests/test_check_benchmark_holdout.py
+
+      # The SFT export is offline and deterministic: the same small fixture is
+      # exported twice and the byte checksums must agree, while only proofs the
+      # pinned kernel accepts may appear in the output.
+      - name: export the Lean proof SFT fixture twice and compare checksums
+        run: |
+          set -euo pipefail
+          first="$RUNNER_TEMP/lean-sft-first.jsonl"
+          second="$RUNNER_TEMP/lean-sft-second.jsonl"
+          python3 scripts/export_lean_spec_sft.py \
+            --manifest tests/fixtures/lean_sft_export/accepted/manifest.json --out "$first"
+          python3 scripts/export_lean_spec_sft.py \
+            --manifest tests/fixtures/lean_sft_export/accepted/manifest.json --out "$second"
+          sha256sum "$first" "$second"
+          test "$(sha256sum < "$first")" = "$(sha256sum < "$second")"
+          test "$(wc -l < "$first")" -eq 1
+
+      # The goal product: the repository's own kernel-spec suite exported as
+      # the deduplicated SFT dataset. The command fails the job if nothing
+      # qualifies, and the dataset plus its checksum summary are uploaded as
+      # build artifacts so a merged run publishes exactly what was checked.
+      - name: export the canonical kernel-spec SFT dataset
+        run: |
+          set -euo pipefail
+          python3 scripts/export_lean_spec_sft.py \
+            --out "$RUNNER_TEMP/lean-spec-sft.jsonl" | tee "$RUNNER_TEMP/lean-spec-sft-summary.json"
+      - name: upload the canonical kernel-spec SFT dataset
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: lean-spec-sft-dataset
+          path: |
+            ${{ runner.temp }}/lean-spec-sft.jsonl
+            ${{ runner.temp }}/lean-spec-sft-summary.json
+          if-no-files-found: error
 
   python:
     runs-on: ubuntu-latest
@@ -167,9 +370,9 @@ jobs:
 
       # Always runs, whatever pytest files Squeal selects. Blocks and counts
       # every outbound attempt; one is enough to fail the job. Covers the
-      # Gen-5 fixture smoke, a dataset build with --offline, and real CPU
-      # inference on a tiny Qwen. The receipt lists the calls: none, or the
-      # job is red.
+      # Gen-5 fixture smoke, a dataset build with --offline, real CPU
+      # inference on a tiny Qwen, and the G21 free-only 594B training window
+      # (including TOML-only changes). Any outbound call fails the job.
       - name: airgap_audit_selfforge
         id: airgap_audit_selfforge
         run: |
@@ -183,6 +386,7 @@ jobs:
             bash tests/test_gen5_train.sh
             python scripts/fineenvs.py --offline --root tests/fixtures/fineenvs --out "$RUNNER_TEMP/fineenvs"
             python -m pytest -q \
+              tests/test_fireworks_free.py \
               tests/test_sf_self_rewrite.py::test_hf_reads_and_samples_real_tiny_qwen_without_downloading
           ' || status=$?
           cat "$receipt"
@@ -196,6 +400,27 @@ jobs:
           if-no-files-found: error
       - name: air-gap counter tests
         run: python -m pytest -q tests/test_ci_airgap_smoke.py tests/test_airgap_audit.py
+
+      # Keep the positive and negative controls independent of Squeal. The
+      # separate g21-rollout-gate workflow checks actual submitted batches.
+      - name: G21 local verifier, rollout receipt gate and SFT artifact controls
+        run: python -m pytest -q tests/test_verify_594b_rollouts.py tests/test_g21_rollout_gate.py tests/test_g21_sft_artifact.py
+
+      # G21 is not impact-scoped. Require 300 verified examples per student,
+      # not 300 lines summed across both renderings of the same teacher units.
+      - name: Fireworks 594B dry-run (3 rollouts, CUDA and Metal)
+        run: |
+          python tools/ci_airgap_smoke.py python scripts/fireworks_rollouts.py \
+            --dry-run --out-dir "$RUNNER_TEMP/g21"
+          for model in 12b 35b; do
+            test "$(wc -l < "$RUNNER_TEMP/g21/distill-sft-$model.jsonl")" -ge 300
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: g21-synthetic-verified-sft
+          path: ${{ runner.temp }}/g21/
+          if-no-files-found: error
+          retention-days: 7
 
       - name: impact-scoped pytest via squeal (pull_request)
         if: github.event_name == 'pull_request'
@@ -249,6 +474,21 @@ jobs:
           python scripts/kernel_spec_prover.py verify --split verification --out /tmp/kernel-spec-proof-receipt.json
           python scripts/kernel_spec_prover.py check --receipt /tmp/kernel-spec-proof-receipt.json
           python scripts/kernel_spec_prover.py check --receipt data/receipts/kernel_spec_proofs_receipt.json
+
+      # G08 count gate: the committed harvest receipt must recompute from the
+      # checkout and report the rd-trajectory/1 count the inputs actually close.
+      # It fails when the receipt was edited after the fact or its inputs moved;
+      # the 500-row target was met on 2026-12-31 and the receipt's target now
+      # moves up with each 25-row harvest increment (525/525).
+      - name: G08 harvest receipt must reproduce and count honestly
+        run: python scripts/g08_harvest_count_gate.py --receipt data/receipts/g08_rsi3_harvest_receipt.json
+
+      # G08 SFT holdout receipt: the committed evaluation receipt must recompute
+      # from the checkout (corpora, students, pools, selections, arithmetic)
+      # without touching a verifier. The graded recompute and the >= 5 pp goal
+      # gate live in the g08-sft-holdout-benchmark workflow.
+      - name: G08 SFT holdout receipt integrity
+        run: python scripts/g08_sft_holdout_eval.py verify --receipt data/receipts/g08_sft_holdout_eval.json --no-regrade
 
       # Squeal's python selection never sees .sh changes.
       - name: CloudRift launcher checks (stub rift, no GPU)

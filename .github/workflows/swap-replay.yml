@@ -1,33 +1,68 @@
 name: Swap replay
 
 on:
+  workflow_dispatch:
   pull_request:
-    paths:
+    paths: &replay_paths
       # Model selectors use several keys and filenames across recipes.
       - 'configs/**'
       - 'data/swap-replay/**'
+      - 'data/swap-replay-gate/**'
       - 'specs/base_model_upgrade_pack.schema.json'
       - 'selfforge/swap_replay.py'
       - 'selfforge/swap_tokens.py'
       - 'selfforge/upgrade_pack.py'
       - 'tests/test_swap_replay.py'
+      - 'tests/test_swap_replay_gate.py'
+      - 'tests/test_swap_replay_rates.py'
+      - 'tests/test_swap_failure_replay.py'
+      - 'tests/test_swap_recall_replay.py'
+      - 'tests/test_swap_parity_verdict.py'
       - 'scripts/replay_upgrade_pack.py'
+      - 'scripts/swap_replay_gate.py'
+      - 'scripts/swap_replay_rates.py'
+      - 'scripts/swap_failure_replay.py'
+      - 'scripts/swap_recall_replay.py'
+      - 'scripts/swap_parity_verdict.py'
+      - 'data/receipts/swap_replay_qwen2_pass_rate_2026-12-29.json'
+      - 'data/receipts/swap_replay_llama3_to_qwen2_2026-12-29.json'
+      - 'data/receipts/swap_live_replay_llama3_base_52755248292.json'
+      - 'data/receipts/swap_live_replay_qwen2_52755248292.json'
+      - 'data/receipts/swap_replay_gate_52798309647.json'
+      - 'data/receipts/swap_replay_base_model_tag_52850884126.json'
+      - 'data/receipts/swap_replay_base_model_tag_52878415153*.json'
+      - 'data/upgrade-pack-manifest.json'
       - '.github/workflows/swap-replay.yml'
+  push:
+    branches: [main]
+    # Path filters are not evaluated for tag pushes, so new base-model artifact
+    # tags always run the 2-model swap replay.
+    tags:
+      - 'base-model-*'
+      - 'base-model/**'
+    paths: *replay_paths
 
 permissions: {}
 concurrency:
-  group: swap-replay-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: swap-replay-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   replay:
+    name: g07/swap-replay-parity
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
     outputs:
       parity: ${{ steps.parity.outputs.summary }}
+      aggregate: ${{ steps.parity.outputs.aggregate }}
       rate: ${{ steps.rate.outputs.summary }}
+      qwen2: ${{ steps.qwen2.outputs.summary }}
+      failures: ${{ steps.failures.outputs.summary }}
+      recall: ${{ steps.recall.outputs.summary }}
+      verdict: ${{ steps.verdict.outputs.summary }}
+      verdict_qwen2: ${{ steps.verdict_qwen2.outputs.summary }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,12 +70,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Export checked-in reference evidence
+      - name: Export the frozen gate reference (same suite, grader, and memory as the negative control)
         id: pack
         run: |
-          python3 -m selfforge.upgrade_pack export --base data/swap-replay \
-            --request data/swap-replay/request.json --out "$RUNNER_TEMP/g07.tar" \
-            --created-at 2026-12-25T09:00:00Z
+          python3 -m selfforge.upgrade_pack export --base data \
+            --request data/swap-replay-gate/request.json --out "$RUNNER_TEMP/g07.tar"
       - name: Fetch the Llama-3-8B tokenizer (public mirror, pinned)
         run: |
           python3 -m pip install 'tokenizers==0.23.3'
@@ -66,7 +100,11 @@ jobs:
           if [[ $rc == 0 || $rc == 4 ]]; then
             summary=$(jq -ce '[.swaps[].parity]' "$RUNNER_TEMP/parity.json")
             echo "summary=$summary" >> "$GITHUB_OUTPUT"
+            aggregate=$(jq -ce '.aggregate | [.passed, .total, .pass_rate]' "$RUNNER_TEMP/parity.json")
+            echo "aggregate=$aggregate" >> "$GITHUB_OUTPUT"
             cat "$RUNNER_TEMP/parity.json"
+          else
+            rm -f "$RUNNER_TEMP/parity.json"
           fi
           exit "$rc"
       - name: Report frozen pass rate even on a parity miss
@@ -77,15 +115,248 @@ jobs:
           summary=$(jq -ce '.aggregate | [.passed, .cases, .pass_rate]' "$RUNNER_TEMP/rate.json")
           echo "summary=$summary" >> "$GITHUB_OUTPUT"
           cat "$RUNNER_TEMP/rate.json"
-      - name: Check frozen prompts keep the real Llama-3-8B token ids
+      - name: Assert the failure-dataset replay under each swap
+        id: failures
+        if: ${{ !cancelled() && steps.parity.outputs.summary != '' }}
         run: |
-          python3 -m pip install pytest
-          LLAMA3_TOKENIZER="$RUNNER_TEMP/llama3.json" python3 -m pytest -q tests/test_swap_replay.py -k real_llama3_token_ids
+          rc=0
+          python3 scripts/swap_failure_replay.py "$RUNNER_TEMP/parity.json" \
+            --swap meta-llama/Meta-Llama-3-8B --swap Qwen/Qwen2-7B \
+            --out "$RUNNER_TEMP/failure-replay.json" > "$RUNNER_TEMP/failure-replay.md" || rc=$?
+          # Exit 4 still carries the rates. Never mask the gate failure.
+          if [[ $rc == 0 || $rc == 4 ]]; then
+            tee -a "$GITHUB_STEP_SUMMARY" < "$RUNNER_TEMP/failure-replay.md"
+            summary=$(jq -ce '[.swaps[].rates.failure_datasets | .passed, .total]' "$RUNNER_TEMP/failure-replay.json")
+            echo "summary=$summary" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$rc"
+      - name: Log Qwen2-7B pass rates against the frozen baseline
+        id: qwen2
+        if: ${{ !cancelled() && steps.parity.outputs.summary != '' && steps.rate.outcome == 'success' }}
+        run: |
+          rc=0
+          python3 scripts/swap_replay_rates.py "$RUNNER_TEMP/parity.json" "$RUNNER_TEMP/rate.json" \
+            --model Qwen/Qwen2-7B --baseline data/receipts/swap_replay_qwen2_pass_rate_2026-12-29.json \
+            --out "$RUNNER_TEMP/qwen2-rates.json" > "$RUNNER_TEMP/qwen2-rates.md" || rc=$?
+          # Exit 4 still carries the rates. Never mask the gate failure.
+          if [[ $rc == 0 || $rc == 4 ]]; then
+            cat "$RUNNER_TEMP/qwen2-rates.md"
+            cat "$RUNNER_TEMP/qwen2-rates.md" >> "$GITHUB_STEP_SUMMARY"
+            summary=$(jq -ce '[.rates | .workflow_evals, .failure_datasets, .remnic_recall | .passed, .total]' "$RUNNER_TEMP/qwen2-rates.json")
+            echo "summary=$summary" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$rc"
+      - name: Assert Remnic memory recall under each swap
+        id: recall
+        if: ${{ !cancelled() && steps.parity.outputs.summary != '' }}
+        run: |
+          rc=0
+          python3 scripts/swap_recall_replay.py "$RUNNER_TEMP/parity.json" \
+            --swap meta-llama/Meta-Llama-3-8B --swap Qwen/Qwen2-7B \
+            --baseline data/receipts/swap_replay_llama3_to_qwen2_2026-12-29.json \
+            --out "$RUNNER_TEMP/recall.json" > "$RUNNER_TEMP/recall.md" || rc=$?
+          # Exit 4 still carries the rates. Never mask the gate failure.
+          if [[ $rc == 0 || $rc == 4 ]]; then
+            tee -a "$GITHUB_STEP_SUMMARY" < "$RUNNER_TEMP/recall.md"
+            summary=$(jq -ce '[.swaps[] | .passed, .total]' "$RUNNER_TEMP/recall.json")
+            echo "summary=$summary" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$rc"
+      - name: Give one parity verdict for the Llama-3-8B swap from the replay and the live receipt
+        id: verdict
+        if: ${{ !cancelled() && steps.parity.outputs.summary != '' }}
+        run: |
+          rc=0
+          # --revision is the weights digest swap-live-replay.yml pins for this model.
+          python3 scripts/swap_parity_verdict.py "$RUNNER_TEMP/parity.json" "$RUNNER_TEMP/g07.tar" \
+            --model meta-llama/Meta-Llama-3-8B \
+            --live data/receipts/swap_live_replay_llama3_base_52755248292.json \
+            --baseline data/receipts/swap_replay_llama3_to_qwen2_2026-12-29.json \
+            --revision 2a19e7532fb544cfd164c65a1b045bb415e14924890a8abee0ec84644f66f61f \
+            --tokenizer "$RUNNER_TEMP/llama3.json" --run-graders \
+            --out "$RUNNER_TEMP/verdict.json" > "$RUNNER_TEMP/verdict.md" || rc=$?
+          # Exit 4 still carries the verdict. Never mask the gate failure.
+          if [[ $rc == 0 || $rc == 4 ]]; then
+            tee -a "$GITHUB_STEP_SUMMARY" < "$RUNNER_TEMP/verdict.md"
+            summary=$(jq -ce '[(if .pass then 1 else 0 end), .live.passed, .live.cases, .remnic_recall.passed, .remnic_recall.total, .remnic_recall.baseline_passed, .remnic_recall.baseline_total]' "$RUNNER_TEMP/verdict.json")
+            echo "summary=$summary" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$rc"
+      - name: Give one parity verdict for the Qwen2-7B swap from the replay and the live receipt
+        id: verdict_qwen2
+        if: ${{ !cancelled() && steps.parity.outputs.summary != '' }}
+        run: |
+          rc=0
+          # --revision is the weights digest swap-live-replay.yml pins for this model.
+          python3 scripts/swap_parity_verdict.py "$RUNNER_TEMP/parity.json" "$RUNNER_TEMP/g07.tar" \
+            --model Qwen/Qwen2-7B \
+            --live data/receipts/swap_live_replay_qwen2_52755248292.json \
+            --baseline data/receipts/swap_replay_llama3_to_qwen2_2026-12-29.json \
+            --revision 07131a575483df7708c2f3035539c7638d8805a2feb76e6d10cb440f448b3fff \
+            --tokenizer "$RUNNER_TEMP/qwen2.json" --run-graders \
+            --out "$RUNNER_TEMP/verdict-qwen2.json" > "$RUNNER_TEMP/verdict-qwen2.md" || rc=$?
+          # Exit 4 still carries the verdict. Never mask the gate failure.
+          if [[ $rc == 0 || $rc == 4 ]]; then
+            tee -a "$GITHUB_STEP_SUMMARY" < "$RUNNER_TEMP/verdict-qwen2.md"
+            summary=$(jq -ce '[(if .pass then 1 else 0 end), .live.passed, .live.cases, .remnic_recall.passed, .remnic_recall.total, .remnic_recall.baseline_passed, .remnic_recall.baseline_total]' "$RUNNER_TEMP/verdict-qwen2.json")
+            echo "summary=$summary" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$rc"
+      - name: Check Llama-3 token ids and verify the gate rejects the historical 155/158 pack
+        run: |
+          python3 -m pip install pytest PyYAML
+          LLAMA3_TOKENIZER="$RUNNER_TEMP/llama3.json" QWEN2_TOKENIZER="$RUNNER_TEMP/qwen2.json" \
+            python3 -m pytest -q tests/test_swap_replay.py -k 'real_llama3_token_ids or test_ci_'
+      - name: Run the one-command gate and its negative control
+        run: |
+          python3 -m pytest -q tests/test_swap_replay_gate.py
+          python3 scripts/swap_replay_gate.py --tokenizer-dir "$RUNNER_TEMP" --out "$RUNNER_TEMP/gate.json"
+          rc=0
+          python3 scripts/swap_replay_gate.py --tokenizer-dir "$RUNNER_TEMP" --reference original \
+            --out "$RUNNER_TEMP/gate-original.json" || rc=$?
+          if [[ $rc != 4 ]]; then
+            echo "::error::The original 155/158 reference must fail the gate with exit 4, got $rc."
+            exit 1
+          fi
+      - name: Require a 100% aggregate pass rate and present receipt
+        id: pass_rates
+        shell: bash
+        run: |
+          set -euo pipefail
+          receipt="$RUNNER_TEMP/parity.json"
+          if [[ ! -f "$receipt" || ! -s "$receipt" ]]; then
+            echo "::error::Swap replay receipt is missing or empty: $receipt"
+            exit 1
+          fi
+          # Reproducing a frozen failure counts toward parity, not toward passes.
+          echo '### G07: 2-model swap replay receipt (100% aggregate pass rate required)' >> "$GITHUB_STEP_SUMMARY"
+          jq -er '
+            (if (.aggregate | type == "object" and (.pass_rate | type == "number")) then
+              "- Aggregate: \(.aggregate.passed)/\(.aggregate.total) passed (\(.aggregate.pass_rate * 10000 | round / 100)%)"
+            else empty end),
+            (.swaps[] | .tokenization.evals as $e |
+              "- \(.model): \($e.passed)/\($e.cases) passed (\($e.pass_rate * 10000 | round / 100)%)"),
+            "", "| Model | Kind | Suite | Passed | Failed | Total |", "|---|---|---|---:|---:|---:|",
+            (.swaps[] | .model as $model | (.suites // [])[] |
+              "| \($model) | \(.kind) | \(.suite) | \(.passed) | \(.failed) | \(.total) |")
+          ' "$receipt" | tee -a "$GITHUB_STEP_SUMMARY"
+          jq -e '
+            .evals.cases as $cases |
+            (.aggregate | type == "object" and
+              (.total | type == "number" and . > 0) and
+              (.passed | type == "number") and
+              (.pass_rate | type == "number") and
+              .passed == .total and .pass_rate == 1) and
+            [.swaps[].model] == ["meta-llama/Meta-Llama-3-8B", "Qwen/Qwen2-7B"] and
+            $cases > 0 and all(.swaps[];
+              .pass == true and .parity == 1 and
+              (.tokenization.evals | .cases == $cases and .passed == $cases and .pass_rate == 1) and
+              (.suites | type == "array" and length > 0) and
+              all(.suites[]; .total > 0 and .passed == .total and .failed == 0)) and
+            # The per-suite counts must cover every check in the aggregate.
+            ([.swaps[].suites[].total] | add) == .aggregate.total
+          ' "$receipt" || {
+            echo "::error::Both Llama-3-8B and Qwen2-7B must replay every eval, report per-suite counts and achieve 100% aggregate pass rate."
+            exit 1
+          }
+      - name: Require present Remnic recall parity verdicts for both swaps
+        id: remnic_recall_verdict
+        shell: bash
+        run: |
+          set -euo pipefail
+          parity="$RUNNER_TEMP/parity.json"
+          recall="$RUNNER_TEMP/recall.json"
+          verdict_llama="$RUNNER_TEMP/verdict.json"
+          verdict_qwen2="$RUNNER_TEMP/verdict-qwen2.json"
+          for file in "$parity" "$recall" "$verdict_llama" "$verdict_qwen2"; do
+            if [[ ! -f "$file" || ! -s "$file" ]]; then
+              echo "::error::Required G07 swap replay receipt or Remnic recall parity verdict is missing or empty: $file"
+              exit 1
+            fi
+          done
+          jq -e \
+            --slurpfile recall "$recall" \
+            --slurpfile vl "$verdict_llama" \
+            --slurpfile vq "$verdict_qwen2" '
+            . as $p |
+            $recall[0] as $r |
+            $vl[0] as $llama |
+            $vq[0] as $qwen |
+            ($p.pack.manifest_sha256 | type == "string" and length == 64) and
+            ($p.pack.manifest_sha256 as $manifest |
+              ($p.aggregate | type == "object" and
+                (.total | type == "number" and . > 0) and
+                (.passed | type == "number") and
+                (.pass_rate | type == "number") and
+                .passed == .total and .pass_rate == 1) and
+              [$p.swaps[].model] == ["meta-llama/Meta-Llama-3-8B", "Qwen/Qwen2-7B"] and
+              all($p.swaps[];
+                .pass == true and .parity == 1 and .memory_parity == 1 and
+                (.memory | type == "object" and
+                  (.probes | type == "number" and . > 0) and
+                  (.passed | type == "number") and .passed == .probes)) and
+              ($r | type == "object" and
+                .schema == "selfforge/swap-recall-replay/v1" and
+                .pack_manifest_sha256 == $manifest and
+                .pass == true and
+                [.swaps[].model] == ["meta-llama/Meta-Llama-3-8B", "Qwen/Qwen2-7B"] and
+                all(.swaps[];
+                  .pass == true and .below_baseline == false and
+                  (.total | type == "number" and . > 0) and
+                  (.passed | type == "number") and .passed == .total and .parity == 1)) and
+              ($llama.model == "meta-llama/Meta-Llama-3-8B") and
+              ($qwen.model == "Qwen/Qwen2-7B") and
+              all([$llama, $qwen][];
+                type == "object" and
+                .schema == "selfforge/swap-parity-verdict/v1" and
+                .pack_manifest_sha256 == $manifest and
+                .pass == true and
+                (.remnic_recall | type == "object" and
+                  .pass == true and .below_baseline == false and
+                  (.total | type == "number" and . > 0) and
+                  (.passed | type == "number") and .passed == .total and
+                  (.baseline_total | type == "number") and .baseline_total == .total and
+                  (.baseline_passed | type == "number") and .passed >= .baseline_passed and
+                  .parity == 1)))
+          ' "$parity" > /dev/null || {
+            echo "::error::G07 base-model drop gate failed: aggregate pass rate must be 100% and both Remnic recall parity verdicts must be present and passing."
+            exit 1
+          }
+          {
+            echo '### G07: Base-model drop gate (aggregate 100% + Remnic recall parity verdicts present)'
+            if [[ "${GITHUB_REF_TYPE:-}" == "tag" && -n "${GITHUB_REF_NAME:-}" ]]; then
+              printf -- '- Base-model artifact tag: `%s`\n' "$GITHUB_REF_NAME"
+            fi
+            jq -r '
+              "- Aggregate: \(.aggregate.passed)/\(.aggregate.total) passed (\(.aggregate.pass_rate * 10000 | round / 100)%)"
+            ' "$parity"
+            jq -r '
+              "- Remnic recall parity (\(.model)): \(.remnic_recall.passed)/\(.remnic_recall.total) (PASS, meets baseline \(.remnic_recall.baseline_passed)/\(.remnic_recall.baseline_total))"
+            ' "$verdict_llama" "$verdict_qwen2"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the two-model swap replay receipt
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: g07-swap-replay-receipt
+          path: ${{ runner.temp }}/parity.json
+          if-no-files-found: error
+      - name: Upload the parity verdicts, also when the gate fails
+        id: upload
+        if: ${{ !cancelled() && steps.parity.outputs.summary != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: g07-parity-verdict
+          path: |
+            ${{ runner.temp }}/parity.json
+            ${{ runner.temp }}/verdict.json
+            ${{ runner.temp }}/verdict-qwen2.json
+          if-no-files-found: error
 
   # Graders execute PR code. Never check out the PR in the write-capable job.
   comment:
     needs: replay
-    if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' }}
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' }}
     runs-on: ubuntu-latest
     timeout-minutes: 3
     permissions:
@@ -95,7 +366,13 @@ jobs:
         env:
           RESULT: ${{ needs.replay.result }}
           PARITY: ${{ needs.replay.outputs.parity }}
+          AGGREGATE: ${{ needs.replay.outputs.aggregate }}
           RATE: ${{ needs.replay.outputs.rate }}
+          QWEN2: ${{ needs.replay.outputs.qwen2 }}
+          FAILURES: ${{ needs.replay.outputs.failures }}
+          RECALL: ${{ needs.replay.outputs.recall }}
+          VERDICT: ${{ needs.replay.outputs.verdict }}
+          VERDICT_QWEN2: ${{ needs.replay.outputs.verdict_qwen2 }}
         with:
           script: |
             function numbers(raw, length) {
@@ -107,8 +384,15 @@ jobs:
               return null
             }
             const parity = numbers(process.env.PARITY, 2)
+            const aggregate = numbers(process.env.AGGREGATE, 3)
             const rate = numbers(process.env.RATE, 3)
+            const qwen2 = numbers(process.env.QWEN2, 6)
+            const failures = numbers(process.env.FAILURES, 4)
+            const recall = numbers(process.env.RECALL, 4)
+            const verdict = numbers(process.env.VERDICT, 7)
+            const verdictQwen2 = numbers(process.env.VERDICT_QWEN2, 7)
             const percent = n => `${(100 * n).toFixed(2)}%`
+            const share = (values, i) => values ? `${values[i]}/${values[i + 1]} (${percent(values[i] / values[i + 1])})` : 'unavailable'
             const pr = context.payload.pull_request
             const run = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${context.runId}`
             const marker = '<!-- g07-swap-replay -->'
@@ -116,10 +400,16 @@ jobs:
               marker,
               `### Swap replay: ${process.env.RESULT} · [${pr.head.sha.slice(0, 8)}](${run})`,
               '',
+              `**Llama 3 8B swap parity verdict: ${verdict ? (verdict[0] ? 'PASS' : 'FAIL') : 'unavailable'}** (PASS needs offline replay, Remnic recall >= frozen baseline, and live receipt re-derivation; Remnic recall: ${share(verdict, 3)} vs baseline ${share(verdict, 5)}). Live pass rate, not part of the verdict: ${share(verdict, 1)}`,
+              `**Qwen2 7B swap parity verdict: ${verdictQwen2 ? (verdictQwen2[0] ? 'PASS' : 'FAIL') : 'unavailable'}** (same rule; Remnic recall: ${share(verdictQwen2, 3)} vs baseline ${share(verdictQwen2, 5)}). Live pass rate, not part of the verdict: ${share(verdictQwen2, 1)}`,
               `Parity — Llama 3 8B: ${parity ? percent(parity[0]) : 'unavailable'} · Qwen2 7B: ${parity ? percent(parity[1]) : 'unavailable'}`,
-              `Frozen pass rate: ${rate ? `${rate[0]}/${rate[1]} (${percent(rate[2])})` : 'unavailable'}`,
+              `Aggregate 2-model pass rate: ${aggregate ? `${aggregate[0]}/${aggregate[1]} (${percent(aggregate[2])})` : 'unavailable'}`,
+              `Frozen gate reference (v2): ${rate ? `${rate[0]}/${rate[1]} (${percent(rate[2])})` : 'unavailable'}`,
+              `Qwen2 7B frozen pass rates — workflow evals: ${share(qwen2, 0)} · failure datasets: ${share(qwen2, 2)} · Remnic recall: ${share(qwen2, 4)}`,
+              `Failure-dataset replay — Llama 3 8B: ${share(failures, 0)} · Qwen2 7B: ${share(failures, 2)}`,
+              `Remnic memory recall under each swap — Llama 3 8B: ${share(recall, 0)} · Qwen2 7B: ${share(recall, 2)}`,
               '',
-              'Offline reference evidence only. Parity includes correctly reproduced failures; neither model ran.'
+              'Neither model ran in this job. The live pass rates come from committed receipts; every other line is offline reference evidence. Parity includes correctly reproduced failures.'
             ].join('\n')
             const issue = {...context.repo, issue_number: pr.number}
             for await (const {data} of github.paginate.iterator(github.rest.issues.listComments, {...issue, per_page: 100})) {

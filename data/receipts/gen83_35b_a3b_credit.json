@@ -1,0 +1,42 @@
+{
+  "balance_after_cents": 41988,
+  "balance_before_at": "2027-01-01T05:51:04Z",
+  "balance_before_cents": 42090,
+  "covered_by_included_credit": true,
+  "forge_job_id": "dh-57db786d6e114a63996f13a84abecf54",
+  "holds": [],
+  "job_rentals": [
+    {
+      "created_at": "2027-01-01T05:51:16.953623Z",
+      "id": "5c6d8cae-05a7-11f2-8084-3f47e4697674",
+      "name": "fast-laugh-2581",
+      "resources_released": true,
+      "status": "Inactive"
+    }
+  ],
+  "job_usage_debits": [
+    {
+      "amount": -93,
+      "created_at": "2027-01-01T06:19:48.904453Z"
+    }
+  ],
+  "job_usage_total_cents": -93,
+  "ledger": {
+    "card_payment_entries": 0,
+    "credit_entries_by_kind": {
+      "PromoCode": [
+        {
+          "amount": 100000,
+          "created_at": "2026-12-07T22:37:16.036233Z"
+        }
+      ]
+    },
+    "credit_total_cents": 100000,
+    "usage_debits": 382,
+    "usage_total_cents": -58012
+  },
+  "observed_delta_cents": 102,
+  "pending": -49.94154507305556,
+  "provider": "cloudrift",
+  "schema": "selfforge-cloudrift-included-credit/1"
+}

@@ -351,7 +351,8 @@ def _prune_stale(out_dir: Path, keep: set[str]) -> list[str]:
     return removed
 
 
-def _extend_trajectories(path: Path, candidates: dict[str, dict[str, Any]], target: int) -> dict[str, int]:
+def _extend_trajectories(path: Path, candidates: dict[str, dict[str, Any]], target: int,
+                         extra_deferred: int = 0) -> dict[str, int]:
     """Serialize incremental harvests across the atomic replacement of the JSONL."""
     import fcntl
 
@@ -374,7 +375,9 @@ def _extend_trajectories(path: Path, candidates: dict[str, dict[str, Any]], targ
         # schema checks on every Coreglass report digest and counter map.
         verified = _trajectory.load(path)
         return {"target": target, "previous": len(prior), "added": len(additions),
-                "replayed": len(candidates) - len(fresh), "deferred": len(fresh) - len(additions),
+                "replayed": len(candidates) - len(fresh),
+                "deferred": len(fresh) - len(additions) + extra_deferred,
+                "deferred_no_matched_abba": extra_deferred,
                 "verified": len(verified)}
 
 
@@ -387,6 +390,8 @@ def stage_wins(
     trajectory_out: Path | None = None,
     loop_context: Path | None = None,
     trajectory_target: int | None = None,
+    trajectory_require_matched_abba: bool = False,
+    trajectory_resume_from: Path | None = None,
 ) -> dict[str, Any]:
     """Stage graded wins whose matched ABBA medians also clear the promotion floor."""
     if not _positive_measurement(min_speedup) or min_speedup < 1:
@@ -394,7 +399,24 @@ def stage_wins(
     if trajectory_target is not None:
         if trajectory_out is None or type(trajectory_target) is not int or trajectory_target < 1:
             raise ValueError("trajectory_target requires trajectory_out and a positive integer target")
+    if trajectory_require_matched_abba and trajectory_target is None:
+        raise ValueError("trajectory_require_matched_abba requires trajectory_target")
+    if trajectory_resume_from is not None:
+        trajectory_resume_from = Path(trajectory_resume_from)
+    if trajectory_resume_from is not None and trajectory_out is None:
+        raise ValueError("trajectory_resume_from requires trajectory_out")
     out_dir = Path(out_dir)
+    if trajectory_resume_from is not None and not Path(trajectory_out).exists():
+        # A reproduce from a clean scratch (or a first run against a new file)
+        # starts from the recorded prior turns, so an incremental harvest's
+        # bytes are reproducible without the live checkout's state.
+        seed = Path(trajectory_resume_from)
+        seed_text = seed.read_text(encoding="utf-8")
+        for line in seed_text.splitlines():  # a broken prior stops the run before any write
+            if line.strip():
+                _trajectory.loads(line)
+        Path(trajectory_out).parent.mkdir(parents=True, exist_ok=True)
+        _write_atomic(Path(trajectory_out), seed_text)
     if loop_context is not None:
         loop_context = Path(loop_context)
         context = load_loop_context(loop_context)  # a broken journal stops the run, before any write
@@ -485,8 +507,24 @@ def stage_wins(
         if trajectory_target is None:
             manifest["trajectories"]["emitted"] = _trajectory.write(trajectory_out, trajectories.values())
         else:
-            progress = _extend_trajectories(Path(trajectory_out), trajectories, trajectory_target)
-            manifest["trajectories"].update(emitted=progress["added"], progress=progress)
+            extension, unmeasured = trajectories, 0
+            if trajectory_require_matched_abba:
+                # A harvest that extends only with fully measured turns: the
+                # parity-failed dead ends keep their honest rows out of this
+                # artifact until an unfiltered harvest closes them.
+                extension = {tid: t for tid, t in trajectories.items()
+                             if t["matched_abba"] is not None}
+                unmeasured = len(trajectories) - len(extension)
+            progress = _extend_trajectories(Path(trajectory_out), extension, trajectory_target,
+                                            extra_deferred=unmeasured)
+            manifest["trajectories"].update(emitted=progress["added"],
+                                            require_matched_abba=trajectory_require_matched_abba,
+                                            progress=progress)
+            if trajectory_resume_from is not None:
+                manifest["trajectories"]["resume_from"] = {
+                    "path": str(trajectory_resume_from),
+                    "sha256": _sha256(trajectory_resume_from.read_text(encoding="utf-8")),
+                }
         if loop_context is not None:
             manifest["trajectories"]["loop_context"] = {
                 "path": str(loop_context), "entries": len(context),
@@ -509,24 +547,37 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--trajectory-target", type=int,
                         help="extend --trajectory-out up to this many unique validated turns; "
                              "exit 1 if short (default: replace the file)")
+    parser.add_argument("--trajectory-require-matched-abba", action="store_true",
+                        help="with --trajectory-target, extend only with turns whose matched "
+                             "ABBA medians were measured (parity-failed dead ends stay deferred)")
+    parser.add_argument("--trajectory-resume-from", type=Path,
+                        help="seed --trajectory-out from this prior-trajectory JSONL when the "
+                             "output file does not exist yet, so an incremental harvest's bytes "
+                             "reproduce from recorded state alone")
     parser.add_argument("--loop-context", type=Path,
                         help="the loop's turn journal (JSONL, keyed by trace_id); fills only "
                              "the loop fields the trace rows lack")
     args = parser.parse_args(argv)
     if args.trajectory_target is not None and (args.trajectory_out is None or args.trajectory_target < 1):
         parser.error("--trajectory-target requires --trajectory-out and a positive integer target")
+    if args.trajectory_require_matched_abba and args.trajectory_target is None:
+        parser.error("--trajectory-require-matched-abba requires --trajectory-target")
     manifest = stage_wins(list(args.traces), args.out, min_speedup=args.min_speedup,
                           trajectory_out=args.trajectory_out, loop_context=args.loop_context,
-                          trajectory_target=args.trajectory_target)
+                          trajectory_target=args.trajectory_target,
+                          trajectory_require_matched_abba=args.trajectory_require_matched_abba,
+                          trajectory_resume_from=args.trajectory_resume_from)
     c = manifest["counts"]
     print(f"staged {c['staged']} win(s), skipped {c['skipped']}, pruned {c['pruned']} stale -> {args.out}")
     if args.trajectory_out is not None:
         t = manifest["trajectories"]
         if "progress" in t:
             p = t["progress"]
-            print(f"verified {p['verified']}/{p['target']} trajectories with schema-valid Coreglass profiles "
-                  f"(previous={p['previous']}, added={p['added']}, replayed={p['replayed']}, "
-                  f"deferred={p['deferred']}, skipped={len(t['skipped'])}) -> {args.trajectory_out}")
+            measured = "matched-ABBA " if t.get("require_matched_abba") else ""
+            print(f"verified {p['verified']}/{p['target']} {measured}trajectories with schema-valid "
+                  f"Coreglass profiles (previous={p['previous']}, added={p['added']}, "
+                  f"replayed={p['replayed']}, deferred={p['deferred']}, skipped={len(t['skipped'])})"
+                  f" -> {args.trajectory_out}")
             return 0 if p["verified"] >= p["target"] else 1
         print(f"wrote {t['emitted']} trajectories, {len(t['skipped'])} row(s) without one -> {args.trajectory_out}")
     return 0

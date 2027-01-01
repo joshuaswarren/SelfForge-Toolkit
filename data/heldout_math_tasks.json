@@ -1,0 +1,399 @@
+{
+  "schema": "selfforge-heldout-math/1",
+  "version": "HeldoutMath-1.0",
+  "split": "heldout",
+  "tasks": [
+    {
+      "task_id": "hm-001",
+      "domain": "series",
+      "statement": "What is the sum of every integer from 17 to 83 inclusive?",
+      "expected": "3350",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-002",
+      "domain": "series",
+      "statement": "What is the sum of the first 40 positive even integers?",
+      "expected": "1640",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-003",
+      "domain": "series",
+      "statement": "What is the sum of the first 30 positive odd integers?",
+      "expected": "900",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-004",
+      "domain": "series",
+      "statement": "What is the sum of the squares of every integer from 1 to 25 inclusive?",
+      "expected": "5525",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-005",
+      "domain": "series",
+      "statement": "What is the sum of the cubes of every integer from 1 to 15 inclusive?",
+      "expected": "14400",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-006",
+      "domain": "series",
+      "statement": "What is the value of 3 + 6 + 12 + 24 + ... where the series has exactly 10 terms?",
+      "expected": "3069",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-007",
+      "domain": "series",
+      "statement": "What is the value of 1 - 2 + 3 - 4 + ... + 99 - 100?",
+      "expected": "-50",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-008",
+      "domain": "modular",
+      "statement": "What is the remainder when 7^100 is divided by 13?",
+      "expected": "9",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-009",
+      "domain": "modular",
+      "statement": "What are the last two digits of 3^50? Give the two-digit number.",
+      "expected": "49",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-010",
+      "domain": "modular",
+      "statement": "What is the remainder when 5^2024 is divided by 7?",
+      "expected": "4",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-011",
+      "domain": "modular",
+      "statement": "What is the remainder when 2^100 is divided by 125?",
+      "expected": "1",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-012",
+      "domain": "modular",
+      "statement": "What is the smallest positive integer x with 17*x congruent to 1 modulo 101?",
+      "expected": "6",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-013",
+      "domain": "modular",
+      "statement": "What is the smallest positive integer n for which 3*n leaves remainder 1 when divided by 7?",
+      "expected": "5",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-014",
+      "domain": "modular",
+      "statement": "What is the remainder when 123456789 is divided by 97?",
+      "expected": "39",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-015",
+      "domain": "numbertheory",
+      "statement": "What is the greatest common divisor of 123456 and 7890?",
+      "expected": "6",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-016",
+      "domain": "numbertheory",
+      "statement": "What is the least common multiple of 84 and 126?",
+      "expected": "252",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-017",
+      "domain": "numbertheory",
+      "statement": "How many integers from 1 to 1000 inclusive are relatively prime to 1000?",
+      "expected": "400",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-018",
+      "domain": "numbertheory",
+      "statement": "How many positive divisors does 720 have?",
+      "expected": "30",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-019",
+      "domain": "numbertheory",
+      "statement": "How many prime numbers are less than or equal to 100?",
+      "expected": "25",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-020",
+      "domain": "numbertheory",
+      "statement": "What is the largest prime factor of 123456789?",
+      "expected": "3803",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-021",
+      "domain": "numbertheory",
+      "statement": "What is the sum of the decimal digits of 20 factorial?",
+      "expected": "54",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-022",
+      "domain": "combinatorics",
+      "statement": "How many ways are there to choose 6 people from a group of 15?",
+      "expected": "5005",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-023",
+      "domain": "combinatorics",
+      "statement": "How many ordered arrangements of 4 distinct items can be made from 9 distinct items?",
+      "expected": "3024",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-024",
+      "domain": "combinatorics",
+      "statement": "What is the 10th Catalan number, counting Dyck paths of semilength 10?",
+      "expected": "16796",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-025",
+      "domain": "combinatorics",
+      "statement": "How many permutations of 6 distinct items leave no item in its original position?",
+      "expected": "265",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-026",
+      "domain": "combinatorics",
+      "statement": "How many shortest lattice paths run from (0,0) to (8,5) moving only right and up?",
+      "expected": "1287",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-027",
+      "domain": "combinatorics",
+      "statement": "How many distinct arrangements are there of the letters of the multiset with 3 A, 3 B, 2 C and 2 D?",
+      "expected": "25200",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-028",
+      "domain": "combinatorics",
+      "statement": "How many positive integer solutions does x1 + x2 + x3 + x4 + x5 = 20 have?",
+      "expected": "3876",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-029",
+      "domain": "algebra",
+      "statement": "Solve for x: 7x - 19 = 4x + 41. What is x?",
+      "expected": "20",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-030",
+      "domain": "algebra",
+      "statement": "What is the larger root of x^2 - 11x + 30 = 0?",
+      "expected": "6",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-031",
+      "domain": "algebra",
+      "statement": "The integers x and y satisfy 2x + 3y = 19 and x - y = 2. What is x*y?",
+      "expected": "15",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-032",
+      "domain": "algebra",
+      "statement": "What is the value of 2x^3 - 5x^2 + 4x - 7 when x = 3?",
+      "expected": "14",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-033",
+      "domain": "algebra",
+      "statement": "Solve for x: 2^(x + 1) = 32. What is x?",
+      "expected": "4",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-034",
+      "domain": "algebra",
+      "statement": "Positive integers a and b satisfy a/b = 3/7 and b - a = 48. What is a?",
+      "expected": "36",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-035",
+      "domain": "algebra",
+      "statement": "Solve for x: 5(x - 3) = 2x + 21. What is x?",
+      "expected": "12",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-036",
+      "domain": "probability",
+      "statement": "A fair coin is flipped 5 times. What is the probability of exactly 3 heads? Give a fraction in lowest terms.",
+      "expected": "5/16",
+      "answer_kind": "fraction"
+    },
+    {
+      "task_id": "hm-037",
+      "domain": "probability",
+      "statement": "Two fair six-sided dice are rolled. What is the probability that at least one die shows 6? Give a fraction in lowest terms.",
+      "expected": "11/36",
+      "answer_kind": "fraction"
+    },
+    {
+      "task_id": "hm-038",
+      "domain": "probability",
+      "statement": "Two fair six-sided dice are rolled. What is the probability that the two dice sum to 7? Give a fraction in lowest terms.",
+      "expected": "1/6",
+      "answer_kind": "fraction"
+    },
+    {
+      "task_id": "hm-039",
+      "domain": "probability",
+      "statement": "Two cards are drawn without replacement from a standard 52-card deck. What is the probability that both are hearts? Give a fraction in lowest terms.",
+      "expected": "1/17",
+      "answer_kind": "fraction"
+    },
+    {
+      "task_id": "hm-040",
+      "domain": "probability",
+      "statement": "A family has 4 children, each independently a boy or a girl with equal probability. What is the probability of exactly 2 boys? Give a fraction in lowest terms.",
+      "expected": "3/8",
+      "answer_kind": "fraction"
+    },
+    {
+      "task_id": "hm-041",
+      "domain": "probability",
+      "statement": "Three fair six-sided dice are rolled. What is the probability that all three show the same number? Give a fraction in lowest terms.",
+      "expected": "1/36",
+      "answer_kind": "fraction"
+    },
+    {
+      "task_id": "hm-042",
+      "domain": "probability",
+      "statement": "An integer is chosen uniformly at random from 1 to 30 inclusive. What is the probability that it is a multiple of 3? Give a fraction in lowest terms.",
+      "expected": "1/3",
+      "answer_kind": "fraction"
+    },
+    {
+      "task_id": "hm-043",
+      "domain": "geometry",
+      "statement": "A triangle has vertices (0,0), (7,0) and (3,11). What is its area?",
+      "expected": "77/2",
+      "answer_kind": "fraction"
+    },
+    {
+      "task_id": "hm-044",
+      "domain": "geometry",
+      "statement": "A right triangle has legs of length 20 and 21. What is the exact length of its hypotenuse?",
+      "expected": "29",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-045",
+      "domain": "geometry",
+      "statement": "What is the sum of the interior angles, in degrees, of a convex 12-gon?",
+      "expected": "1800",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-046",
+      "domain": "geometry",
+      "statement": "A cube has total surface area 486. What is its volume?",
+      "expected": "729",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-047",
+      "domain": "geometry",
+      "statement": "A trapezoid has parallel sides of length 12 and 20 and height 9. What is its area?",
+      "expected": "144",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-048",
+      "domain": "geometry",
+      "statement": "How many diagonals does a convex 10-gon have?",
+      "expected": "35",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-049",
+      "domain": "geometry",
+      "statement": "A right triangle has legs of length 9 and 40. What is its perimeter?",
+      "expected": "90",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-050",
+      "domain": "word",
+      "statement": "A train covers 210 km in 3.5 hours. What is its average speed in km/h?",
+      "expected": "60",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-051",
+      "domain": "word",
+      "statement": "A jacket priced at 240 is discounted by 15 percent. What is the discounted price?",
+      "expected": "204",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-052",
+      "domain": "word",
+      "statement": "Painter A alone needs 12 days and painter B alone needs 18 days for the same wall. Working together at those rates, how many days do they need? Give a fraction in lowest terms.",
+      "expected": "36/5",
+      "answer_kind": "fraction"
+    },
+    {
+      "task_id": "hm-053",
+      "domain": "word",
+      "statement": "A chemist mixes 40 liters of a 30 percent acid solution with 10 liters of pure water. What is the acid concentration of the mixture, in percent?",
+      "expected": "24",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-054",
+      "domain": "word",
+      "statement": "Eight numbers have average 15. Removing one number makes the average of the remaining seven numbers 16. What number was removed?",
+      "expected": "8",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-055",
+      "domain": "word",
+      "statement": "Two positive integers are in the ratio 5:4 and their sum is 63. What is the larger integer?",
+      "expected": "35",
+      "answer_kind": "integer"
+    },
+    {
+      "task_id": "hm-056",
+      "domain": "word",
+      "statement": "A car consumes 8 liters of fuel per 100 km. How many liters does it need for a 350 km trip?",
+      "expected": "28",
+      "answer_kind": "integer"
+    }
+  ]
+}

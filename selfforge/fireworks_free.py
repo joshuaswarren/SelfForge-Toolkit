@@ -19,6 +19,7 @@ from http.client import HTTPSConnection
 import json
 import os
 import re
+from time import monotonic
 from typing import NoReturn
 
 # Exclusive UTC cutoff, conservative relative to the advertised "through January 7".
@@ -61,13 +62,22 @@ def _require_free_training(base_model: str, today: date | None = None) -> None:
         raise FreeTierError("Model ineligible or free training promo expired")
 
 
-def training_client_kwargs(base_model: str, rank: int) -> dict[str, object]:
+def training_client_kwargs(
+    base_model: str, rank: int, alpha: int | None = None
+) -> dict[str, object]:
     """Exact keyword arguments for the SDK's free LoRA training client factory."""
-    return {"base_model": base_model, "rank": rank, "training_tier": "free"}
+    kwargs = {"base_model": base_model, "rank": rank, "training_tier": "free"}
+    if alpha is not None:
+        kwargs["alpha"] = alpha
+    return kwargs
 
 
 def plan_free_training_request(
-    base_model: str = _FREE_MODELS[0], *, rank: int = 32, today: date | None = None
+    base_model: str = _FREE_MODELS[0],
+    *,
+    rank: int = 32,
+    alpha: int | None = None,
+    today: date | None = None,
 ) -> dict[str, object]:
     """Offline invocation plan for one free training run, or a pre-connect refusal.
 
@@ -81,7 +91,7 @@ def plan_free_training_request(
         "api_client": "fireworks.training.sdk.FiretitanServiceClient",
         "base_url": f"https://{_HOST}/training/v1/serverless",
         "method": "create_lora_training_client",
-        "kwargs": training_client_kwargs(base_model, rank),
+        "kwargs": training_client_kwargs(base_model, rank, alpha),
         "training_calls": ["forward_backward", "optim_step"],
     }
 
@@ -153,10 +163,20 @@ def _read_resource(name: str, key: str) -> dict:
     return resource
 
 
+def remaining_seconds(deadline: float) -> float:
+    """Check a monotonic step deadline after validation and before SDK calls."""
+    seconds = deadline - monotonic()
+    if seconds <= 0:
+        raise FreeTierError("Fireworks training step timed out")
+    return seconds
+
+
 class FireworksFreeClient:
     """Own a fresh session with exactly one explicitly free LoRA run."""
 
-    def __init__(self, base_model: str = _FREE_MODELS[0], *, rank: int = 32):
+    def __init__(
+        self, base_model: str = _FREE_MODELS[0], *, rank: int = 32, alpha: int | None = None
+    ):
         key = os.environ.get("FIREWORKS_FREE_API_KEY", "")
         if not re.fullmatch(r"fw_[!-~]+", key):
             raise FreeTierError(
@@ -176,7 +196,7 @@ class FireworksFreeClient:
         try:
             _require_free_training(base_model)
             self._training = self._service.create_lora_training_client(
-                **training_client_kwargs(base_model, rank)
+                **training_client_kwargs(base_model, rank, alpha)
             )
             self._session = self._service.training_session_name
             self._run = self._training.run_name
@@ -185,7 +205,7 @@ class FireworksFreeClient:
             self.close()
             raise
 
-    def validate_session(self) -> None:
+    def validate_session(self, *, deadline: float | None = None) -> None:
         """Require a live session and a $0 run, not just a valid account key.
 
         GetTrainingRun.trainingTier=free is the documented zero-price
@@ -195,6 +215,8 @@ class FireworksFreeClient:
         if self._closed:
             raise FreeTierError("Fireworks session is closed")
         _require_free_training(self._model)
+        if deadline is not None:
+            remaining_seconds(deadline)
         if (
             self._service.training_session_name != self._session
             or self._training.run_name != self._run
@@ -209,8 +231,10 @@ class FireworksFreeClient:
         ):
             raise FreeTierError("Missing or invalid Fireworks session/run identity")
         self._validate_resources(match[2])
-        # Control-plane round trips can cross the UTC cutoff.
+        # Control-plane round trips can cross the UTC cutoff or step deadline.
         _require_free_training(self._model)
+        if deadline is not None:
+            remaining_seconds(deadline)
 
     def _validate_resources(self, session_id: str) -> None:
         session = _read_resource(self._session, self._key)
@@ -225,12 +249,12 @@ class FireworksFreeClient:
         ):
             raise FreeTierError("No active, zero-cost run bound to this session")
 
-    def forward_backward(self, data, loss_fn, loss_fn_config=None):
-        self.validate_session()
+    def forward_backward(self, data, loss_fn, loss_fn_config=None, *, deadline=None):
+        self.validate_session(deadline=deadline)
         return self._training.forward_backward(data, loss_fn, loss_fn_config)
 
-    def optim_step(self, optim_params):
-        self.validate_session()
+    def optim_step(self, optim_params, *, deadline=None):
+        self.validate_session(deadline=deadline)
         return self._training.optim_step(optim_params)
 
     def sample(self, *args, **kwargs) -> NoReturn:

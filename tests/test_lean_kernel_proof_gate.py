@@ -159,3 +159,13 @@ def test_receipt_from_another_coreglass_ref_is_stale(tmp_path, capsys):
 def test_ci_checkout_ref_matches_the_gate_pin():
     ci = (REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert f"ref: {gate.COREGLASS_REF}" in ci
+
+
+def test_ci_uploads_benchmark_output_and_receipt_as_an_artifact():
+    ci = (REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    job = ci.split("  lean4-kernel-proofs:\n", 1)[1].split("\n  python:\n", 1)[0]
+    assert "uses: actions/upload-artifact@v4" in job
+    assert "name: lean4-kernel-proof-benchmark" in job
+    assert "coreglass/out/lean-proof-evidence.json" in job
+    assert "coreglass/out/lean-kernel-proofs-receipt.json" in job
+    assert "if-no-files-found: error" in job

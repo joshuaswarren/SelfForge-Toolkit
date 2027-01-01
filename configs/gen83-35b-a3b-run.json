@@ -1,0 +1,95 @@
+{
+  "schema": "selfforge-gen83-run-config/1",
+  "family": "35B-A3B",
+  "generation": "8.3",
+  "goal": "G54",
+  "purpose": "Gen-8.3 SelfForge-35B-A3B (Qwen4-35B-A3B MoE) supervised fine-tune dispatched through Darkhorse Forge on included-credit GPUs; zero metered spend",
+  "base_model": {
+    "repo": "Qwen/Qwen4-35B-A3B",
+    "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+    "license": "apache-2.0",
+    "model_type": "qwen4_moe",
+    "architectures": ["Qwen4MoeForConditionalGeneration"],
+    "quant": "nf4-double",
+    "attn_implementation": "sdpa",
+    "tokenizer": "tokenizer-compat/ (stock TokenizersBackend; the root auto_map needs trust_remote_code and is never used)",
+    "snapshot_bytes": 113646523896
+  },
+  "dataset": {
+    "path": "data/gen83_12b_dense_corpus.jsonl",
+    "builder": "scripts/gen83_12b_dense_corpus.py",
+    "sha256": "c60cd5fe8f39f3a0c79a120d3c9605431288dd7a644e9f2e92889a268478efab",
+    "rows": 729,
+    "train_rows": 649,
+    "val_rows": 80,
+    "sources": [
+      "data/lxe_inference_techniques_pairs.jsonl",
+      "data/applesilicon_m5m6_specialist_pairs.jsonl",
+      "data/agentic_safety_calib.jsonl",
+      "general-5-shaped synthetic rows (seeded)"
+    ],
+    "heldout_suites_used": [],
+    "note": "The corpus is family-agnostic and shared with the 12B-Dense run; its filename is the first Gen-8.3 run's. Every family trains on the same bytes (sha pinned above)."
+  },
+  "training": {
+    "seq_len": 2048,
+    "epochs": 1,
+    "lr": 0.00002,
+    "lora_r": 64,
+    "lora_alpha": 128,
+    "lora_dropout": 0.05,
+    "lora_targets": "q/k/v/o projections of the checkpoint-declared full-attention layers only; routers, routed and shared experts, linear-attention layers, the vision tower, the MTP head and the n-gram PLE table stay frozen",
+    "batch": 1,
+    "grad_accum": 8,
+    "optim": "adamw_fused",
+    "seed": 10815,
+    "train_on": "assistant_tokens_only",
+    "loss_mask": "assistant tail (content + <|im_end|>); the empty <think></think> scaffold the Qwen4 template emits before an answer-only turn is masked, never supervised",
+    "checkpoint": "peft adapter (safetensors), not merged"
+  },
+  "placement": {
+    "profile": "configs/five-domain.json colab-a100 (min_gib 38, seq_len 2048)",
+    "min_gpu_gib": 38,
+    "min_ram_gib": 48,
+    "disk_headroom_gib": 20,
+    "ngram_ple_table": "CPU, unmapped in device_map (38.15 GiB in bf16: 10,000,000 x 2048); every other tensor on GPU 0"
+  },
+  "forge_dispatch": {
+    "queue_provider": "colab",
+    "gpu": "A100",
+    "tier_policy": "free_only",
+    "allow_paid": false,
+    "budget_usd": "0",
+    "allow_cloud": true,
+    "budget_units": "40",
+    "timeout_s": 10800,
+    "expected_artifacts": [
+      "checkpoints/run_receipt.json",
+      "checkpoints/adapter/adapter_model.safetensors"
+    ],
+    "min_steps": 1,
+    "promo_credit_fallback": {
+      "provider": "cloudrift",
+      "gpu": "rtxpro6000-7-72-750-xam.1",
+      "usd": "6.50",
+      "recipe": "Ubuntu 24.04 Server (R580, CUDA 12.9)",
+      "ssh_key": "w9z-stage0",
+      "note": "Automatic dispatch only, after trusted SSH and the included Colab units: the Forge may rent this variant against reserved promotional quota (tier expiring_promo_credit; server-side require_quota_coverage; paid never allowed). The slice must cover timeout_s at the variant's price (1.99 USD/h) and its expiry is supplied per dispatch. The account's promo allocation is node-bound: an L40S variant outside it is refused server-side with 'No active allocation on this node for this account' (observed 2027-01-01), so the variant is pinned to the covered RTX PRO 6000 node (96 GB, 72 GiB RAM, 794 GiB disk; configs/five-domain.json cloudrift-96gb class)."
+    },
+    "driver": "tools/gen83_forge_dispatch.py --family 35B-A3B",
+    "script": "scripts/gen83_35b_a3b_forge_train.py"
+  },
+  "acceptance": {
+    "checkpoint_loads_and_generates": "trainer reloads the saved adapter fresh and completes one real generation before exiting 0",
+    "forge_job_state": "succeeded",
+    "forge_contract": "expected_artifacts present and non-empty, at least min_steps in checkpoints/metrics.json (enforced by the Forge queue)",
+    "metered_spend_usd": 0,
+    "eval_suite_after_promotion": "scripts/gen83_compare_and_promote.py (outside this run)"
+  },
+  "notes": [
+    "Hyperparameters follow configs/five-domain.json SelfForge-35B (Qwen/Qwen4-35B-A3B, lr 2e-5, dropout 0.05, colab-a100 profile seq 2048) and the Forge defaults (LoRA r64/alpha128); one epoch like the 12B-Dense Gen-8.3 run.",
+    "LoRA scope is the five-domain recipe's surgical policy (scripts/five_domain_recipe.py targets: attention projections on full_attention|indexed_attention layers), re-derived inside the standalone job from text_config.layer_types and verified against the trainable parameter names.",
+    "The worker preflight reads placement.* before downloading the 105.84 GiB snapshot, so an undersized runtime is refused at no training cost.",
+    "This run trains the candidate checkpoint; the Gen-8.3 vs Gen-8.2 release decision stays with the offline compare-and-promote gate."
+  ]
+}

@@ -91,7 +91,9 @@ def main() -> int:
     row = queue_row(args.job_id, args.queue)
     if row.get("state") != TERMINAL_OK:
         raise SystemExit(f"44 refused: Forge job state {row.get('state')!r} is not {TERMINAL_OK!r}")
-    cost_keys = ("compute_units_used", "budget_usd", "budget_units", "allow_paid", "tier_policy", "promo_usd")
+    # Colab rows carry compute_units_used; CloudRift rows carry the Forge's time x price estimate.
+    cost_keys = ("compute_units_used", "budget_usd", "budget_units", "allow_paid", "tier_policy", "promo_usd",
+                 "promo_expires", "elapsed_seconds", "usd_per_hour", "estimated_cost_usd")
     receipt["forge_job"] = {
         "id": row.get("id"),
         "state": row.get("state"),
@@ -104,6 +106,8 @@ def main() -> int:
         "gpu_util_last": row.get("gpu_util"),
         "cost": {k: row.get(k) for k in cost_keys if k in row},
     }
+    if row.get("promo_credits"):
+        receipt["forge_job"]["promo_credits"] = row["promo_credits"]
     receipt["checkpoint_tar_sha256"] = sha256_file(tar_path) if tar_path.is_file() else None
     receipt["extracted_from_tar"] = extracted_from_tar
     args.out.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")

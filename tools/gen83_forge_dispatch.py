@@ -1,15 +1,24 @@
 #!/usr/bin/env python3
-"""Dispatch the Gen-8.3 12B-Dense Forge job through the Darkhorse Forge compute queue.
+"""Dispatch a Gen-8.3 Forge job through the Darkhorse Forge compute queue.
 
 Runs on the machine that owns the Forge queue state (a box with the ``colab`` CLI
 authenticated and the Darkhorse checkout available). The job is pinned to the
-included-credit Colab provider (``L4``) under the ``free_only`` tier policy: no paid
-quota is ever authorized (``--budget-usd 0``, ``allow_paid`` false), so metered spend
-is zero by construction.
+included-credit Colab provider under the ``free_only`` tier policy: no paid quota is
+ever authorized (``--budget-usd 0``, ``allow_paid`` false), so metered spend is zero by
+construction.
+
+Families (``--family``, default ``12B-Dense``):
+
+- ``12B-Dense``: ``configs/gen83-12b-dense-run.json`` + ``scripts/gen83_12b_dense_forge_train.py``
+- ``35B-A3B``:   ``configs/gen83-35b-a3b-run.json`` + ``scripts/gen83_35b_a3b_forge_train.py``
+
+Everything the queue needs (provider, GPU tier, tier policy, budgets, timeout, the
+optional artifact/step contract and the crew goal) is read from the family's run
+config ``forge_dispatch`` block, so the dispatch policy is pinned beside the recipe.
 
 Usage (on the dispatch host)::
 
-    python3 tools/gen83_forge_dispatch.py add
+    python3 tools/gen83_forge_dispatch.py add [--family 35B-A3B]
     python3 tools/gen83_forge_dispatch.py watch --job dh-... [--interval 30]
     python3 tools/gen83_forge_dispatch.py status [dh-...]
 
@@ -30,12 +39,29 @@ import json
 import os
 import sys
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-SCRIPT = REPO / "scripts" / "gen83_12b_dense_forge_train.py"
-CONFIG = REPO / "configs" / "gen83-12b-dense-run.json"
+FAMILIES = {
+    "12B-Dense": {
+        "script": "scripts/gen83_12b_dense_forge_train.py",
+        "config": "configs/gen83-12b-dense-run.json",
+    },
+    "35B-A3B": {
+        "script": "scripts/gen83_35b_a3b_forge_train.py",
+        "config": "configs/gen83-35b-a3b-run.json",
+    },
+}
+DEFAULT_FAMILY = "12B-Dense"
 TERMINAL = ("succeeded", "failed", "cancelled", "cleanup_required")
+# Free-tier by construction; a config that says otherwise is refused before anything is queued.
+FREE_ONLY = {"tier_policy": "free_only", "allow_paid": False, "budget_usd": "0"}
+
+
+def paths(family: str) -> tuple[Path, Path]:
+    entry = FAMILIES[family]
+    return REPO / entry["script"], REPO / entry["config"]
 
 
 def queue():
@@ -47,13 +73,14 @@ def queue():
     return forge_queue
 
 
-def config() -> dict:
-    return json.loads(CONFIG.read_text())
+def config(family: str = DEFAULT_FAMILY) -> dict:
+    return json.loads(paths(family)[1].read_text())
 
 
-def add() -> dict:
-    cfg = config()
-    dispatch = cfg["forge_dispatch"]
+def enqueue_kwargs(dispatch: dict) -> dict:
+    """The queue.add() options for one run config's forge_dispatch block, refusing a paid policy."""
+    if any(dispatch.get(key) != value for key, value in FREE_ONLY.items()):
+        raise SystemExit("refused: Gen-8.3 Forge jobs are free_only with a 0 USD budget and paid never allowed")
     kwargs = dict(
         gpu=str(dispatch["gpu"]),
         tier_policy=str(dispatch["tier_policy"]),
@@ -64,21 +91,78 @@ def add() -> dict:
     )
     if dispatch.get("budget_units"):
         kwargs["budget_units"] = str(dispatch["budget_units"])
-    row = queue().add(str(dispatch["queue_provider"]), SCRIPT, **kwargs)
+    if dispatch.get("expected_artifacts"):
+        kwargs["expected_artifacts"] = tuple(str(p) for p in dispatch["expected_artifacts"])
+    if dispatch.get("min_steps") is not None:
+        kwargs["min_steps"] = int(dispatch["min_steps"])
+    return kwargs
+
+
+def promo_slice(dispatch: dict, expires: str) -> tuple[str, tuple[tuple[str, str, str], ...], dict]:
+    """Automatic dispatch with one reserved promo slice, exactly as the config declares it.
+
+    The Forge tries trusted SSH, then the included Colab units, then this slice on every
+    tick; it rents only with server-side quota coverage and never allows paid fallback.
+    """
+    fallback = dispatch.get("promo_credit_fallback") or {}
+    if not fallback.get("gpu") or not fallback.get("usd"):
+        raise SystemExit("refused: the run config declares no promo_credit_fallback")
+    try:
+        expiry = datetime.fromisoformat(expires)
+    except ValueError as error:
+        raise SystemExit(f"refused: --promo-expires must be ISO 8601 ({error})") from None
+    if expiry.tzinfo is None or expiry <= datetime.now(UTC) + timedelta(seconds=int(dispatch["timeout_s"])):
+        raise SystemExit("refused: the promo slice must carry a timezone and cover the whole job timeout")
+    kwargs = enqueue_kwargs(dispatch)
+    kwargs.pop("budget_units", None)  # Colab-only; the Forge refuses it on automatic dispatch
+    kwargs.pop("gpu")  # automatic dispatch takes the GPU from each offer
+    credit = ((str(fallback["gpu"]), str(fallback["usd"]), expires),)
+    return "auto", credit, kwargs
+
+
+def apply_provider_env(family: str = DEFAULT_FAMILY) -> None:
+    """Export what the CloudRift provider reads at allocation, from the run config.
+
+    The worker that ticks the queue is a separate process from the one that enqueued the
+    job, and without the recipe and key name every promo-tier allocation raises before
+    renting. An operator's explicit environment always wins.
+    """
+    fallback = config(family)["forge_dispatch"].get("promo_credit_fallback") or {}
+    if fallback.get("ssh_key"):
+        os.environ.setdefault("CLOUDRIFT_SSH_KEY", str(fallback["ssh_key"]))
+    if fallback.get("recipe"):
+        os.environ.setdefault("CLOUDRIFT_RECIPE", str(fallback["recipe"]))
+
+
+def add(family: str = DEFAULT_FAMILY, *, promo_expires: str = "") -> dict:
+    script, _ = paths(family)
+    cfg = config(family)
+    dispatch = cfg["forge_dispatch"]
+    if cfg.get("family") != family or dispatch.get("script") != str(script.relative_to(REPO)):
+        raise SystemExit(f"refused: {paths(family)[1]} is not the {family} run config")
+    goal = str(cfg.get("goal") or "").strip() or None
+    provider, credits, kwargs = promo_slice(dispatch, promo_expires) if promo_expires else (
+        str(dispatch["queue_provider"]), (), enqueue_kwargs(dispatch))
+    row = queue().add(provider, script, promo_credits=credits, goal=goal, **kwargs)
     return row
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("verb", choices=("add", "watch", "status", "list"))
+    parser.add_argument("--family", choices=tuple(FAMILIES), default=DEFAULT_FAMILY)
     parser.add_argument("--job", default="")
     parser.add_argument("--interval", type=int, default=30)
     parser.add_argument("--max-seconds", type=int, default=9000)
+    parser.add_argument("--promo-expires", default="",
+                        help="ISO 8601 with timezone: also allow the config's promo_credit_fallback rental against "
+                             "reserved promotional quota (automatic dispatch; Colab units are still tried first)")
     args = parser.parse_args()
+    apply_provider_env(args.family)
     forge_queue = queue()
 
     if args.verb == "add":
-        print(json.dumps(add(), indent=2, sort_keys=True))
+        print(json.dumps(add(args.family, promo_expires=args.promo_expires), indent=2, sort_keys=True))
         return 0
     if args.verb == "list":
         print(json.dumps(forge_queue.jobs(), indent=2, sort_keys=True))

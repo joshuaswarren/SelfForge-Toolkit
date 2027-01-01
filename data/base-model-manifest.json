@@ -18,7 +18,7 @@
       }
     },
     {
-      "id": "Qwen/Qwen4-35B-A3B",
+      "id": "Qwen/Qwen9-35B-A3B",
       "tokenizer": {
         "file": "qwen4.json",
         "url": "https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/c93e56b88723044caa5fb44d752795e41f7a0cc8/tokenizer-compat/tokenizer.json",

@@ -1,12 +1,11 @@
 # SelfForge Gen-8.3 model cards
 
 Scaffold for the three Gen-8.3 Hugging Face model cards. Card structure comes
-from the fixed template (`selfforge/model_card.py`: `TEMPLATE`,
-`CARD_HEADINGS`; `selfforge.rsi.render_card` renders through it): the
-promotion gate (`scripts/gen83_compare_and_promote.py`) decides per family,
-then `scripts/release_tag.py` renders and publishes each card from its
-validated receipt (docs/g43-hf-release-tag.md). This file stays a template
-until receipts land, and every unknown value is a `{{placeholder}}`.
+from `selfforge/rsi.py` (`render_card`, `CARD_HEADINGS`): the promotion gate
+(`scripts/gen83_compare_and_promote.py`) decides per family, then
+`scripts/release_tag.py` renders and publishes each card from its validated
+receipt (docs/g43-hf-release-tag.md). This file stays a template until
+receipts land, and every unknown value is a `{{placeholder}}`.
 
 | Gate family | Release model | Architecture | Parameters |
 |---|---|---|---|

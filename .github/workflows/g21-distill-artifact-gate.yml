@@ -1,0 +1,90 @@
+name: G21 four-oracle distill artifact gate
+
+# Goal G21: fail CI whenever a four-oracle 12B/35B SFT distill artifact is
+# missing its checksums (SHA256SUMS or receipt family sha256) or its
+# source-rollout-hash bindings (input_sha256 / trace_sha256 verified against
+# the source rollout batch and four-oracle receipts).
+# Runs on every pull request and push to main regardless of Squeal selection.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      artifact_dir:
+        description: Repo-relative directory containing the four-oracle distill artifact
+        type: string
+        default: data/distill_export_sample
+      run_id:
+        description: Optional workflow run ID containing a g21-distill-artifact upload
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: g21-distill-artifact-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  g21-distill-artifact-gate:
+    name: g21/distill-artifact-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        if: inputs.run_id != ''
+        with:
+          name: g21-distill-artifact
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/g21-distill-artifact
+      - run: pip install pytest
+
+      - name: Negative controls (missing 12B/35B checksum or source-rollout-hash binding must fail)
+        run: |
+          python3 scripts/g21_distill_artifact_gate.py negative-control \
+            --artifact-dir data/distill_export_sample
+
+      - name: Assert four-oracle 12B/35B distill artifact is checksummed and source-bound
+        env:
+          ARTIFACT_DIR: ${{ inputs.artifact_dir || 'data/distill_export_sample' }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          target="$ARTIFACT_DIR"
+          if [[ -n "$RUN_ID" ]]; then
+            target="$RUNNER_TEMP/g21-distill-artifact"
+          fi
+          python3 scripts/g21_distill_artifact_gate.py check \
+            --artifact-dir "$target" | tee -a "$GITHUB_STEP_SUMMARY"
+          (cd "$target" && sha256sum -c SHA256SUMS)
+
+      - name: Gate unit tests (zero skips)
+        run: |
+          PYTHONPATH=. python3 -m pytest -v -rs -W error \
+            --junitxml="$RUNNER_TEMP/g21-distill-artifact-gate.xml" \
+            tests/test_g21_distill_artifact_gate.py
+          python3 - "$RUNNER_TEMP/g21-distill-artifact-gate.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          suite = ET.parse(sys.argv[1]).find(".//testsuite")
+          assert suite is not None, "missing junit testsuite"
+          total = int(suite.attrib["tests"])
+          skipped = int(suite.attrib["skipped"])
+          failures = int(suite.attrib["failures"])
+          errors = int(suite.attrib["errors"])
+          assert total >= 15, f"expected >=15 tests, got {total}"
+          assert skipped == 0, f"G21 distill artifact gate must not skip tests (skipped={skipped})"
+          assert failures == 0 and errors == 0
+          print(f"G21 distill artifact gate tests: {total} passed, 0 skipped")
+          PY

@@ -1,0 +1,194 @@
+{
+  "by_family": {
+    "cuda": {
+      "n": 4,
+      "n_error": 0,
+      "n_fail": 2,
+      "n_pass": 2,
+      "pass_rate": 0.5
+    },
+    "metal": {
+      "n": 5,
+      "n_error": 0,
+      "n_fail": 2,
+      "n_pass": 3,
+      "pass_rate": 0.6
+    },
+    "unit": {
+      "n": 4,
+      "n_error": 0,
+      "n_fail": 2,
+      "n_pass": 2,
+      "pass_rate": 0.5
+    }
+  },
+  "devices": {
+    "cuda_available": false,
+    "cuda_verify_device": "cpu",
+    "mps_available": false,
+    "torch": "2.16.0+cpu"
+  },
+  "failures": null,
+  "min_pass_rate": null,
+  "min_rollouts": 10,
+  "n_error": 0,
+  "n_fail": 6,
+  "n_pass": 7,
+  "n_rollouts": 13,
+  "n_scored": 13,
+  "pass_rate": 0.5385,
+  "rollouts": [
+    {
+      "device": "cpu",
+      "failed_dists": null,
+      "family": "cuda",
+      "max_abs_err": 4.76837158203125e-07,
+      "note": "sample known-good: hand-rolled fused residual+RMSNorm rewrite of the pinned reference",
+      "reason": null,
+      "rollout_id": "smp-cuda-001",
+      "task_id": "v5-pub-013",
+      "verdict": "pass"
+    },
+    {
+      "device": "cpu",
+      "failed_dists": null,
+      "family": "cuda",
+      "max_abs_err": 3.0517578125e-05,
+      "note": "sample known-good: F.silu formulation of the pinned SwiGLU projection",
+      "reason": null,
+      "rollout_id": "smp-cuda-002",
+      "task_id": "v5-pub-031",
+      "verdict": "pass"
+    },
+    {
+      "device": "cpu",
+      "failed_dists": [
+        "uniform"
+      ],
+      "family": "cuda",
+      "max_abs_err": null,
+      "note": "sample known-bad: exact-erf GELU instead of the pinned tanh approximation",
+      "reason": "uniform: max_abs_err=4.732e-04 > tol=0.0001",
+      "rollout_id": "smp-cuda-003",
+      "task_id": "v5-pub-007",
+      "verdict": "fail"
+    },
+    {
+      "device": "cpu",
+      "failed_dists": [
+        "uniform"
+      ],
+      "family": "cuda",
+      "max_abs_err": null,
+      "note": "sample known-bad: cross-entropy loss sign flipped (picked - lse)",
+      "reason": "uniform: max_abs_err=2.185e+01 > tol=0.0001",
+      "rollout_id": "smp-cuda-004",
+      "task_id": "v5-pub-001",
+      "verdict": "fail"
+    },
+    {
+      "failed_rules": null,
+      "family": "metal",
+      "live_ok": null,
+      "note": "sample known-good: pinned OptBench-Apple reference + its python twin (passes rules and oracle)",
+      "oracle_ok": true,
+      "reason": null,
+      "rollout_id": "smp-metal-001",
+      "task_id": "apl-hld-004",
+      "verdict": "pass"
+    },
+    {
+      "failed_rules": null,
+      "family": "metal",
+      "live_ok": null,
+      "note": "sample known-good: pinned reference + twin, golden vectors and seeded oracle agree",
+      "oracle_ok": true,
+      "reason": null,
+      "rollout_id": "smp-metal-002",
+      "task_id": "apl-hld-001",
+      "verdict": "pass"
+    },
+    {
+      "failed_rules": null,
+      "family": "metal",
+      "live_ok": null,
+      "note": "sample known-good: pinned MSL simdgroup argmax reference + twin",
+      "oracle_ok": true,
+      "reason": null,
+      "rollout_id": "smp-metal-003",
+      "task_id": "apl-hld-006",
+      "verdict": "pass"
+    },
+    {
+      "failed_rules": null,
+      "family": "metal",
+      "live_ok": null,
+      "note": "sample known-bad: twin computes the exclusive scan (off by one) against the pinned inclusive reference",
+      "oracle_ok": false,
+      "reason": "oracle: seeded: twin output differs from the reference (got shape [9], want [9])",
+      "rollout_id": "smp-metal-004",
+      "task_id": "apl-hld-008",
+      "verdict": "fail"
+    },
+    {
+      "failed_rules": [
+        "if\\s*\\([^)\\n]*(>=|<|>)[^)\\n]*\\)\\s*(return|\\{)"
+      ],
+      "family": "metal",
+      "live_ok": null,
+      "note": "sample known-bad: bounds guard dropped; static rule layer fails while the oracle still passes",
+      "oracle_ok": true,
+      "reason": "rule:if\\s*\\([^)\\n]*(>=|<|>)[^)\\n]*\\)\\s*(return|\\{): bounds guard: out-of-range threads must return or skip",
+      "rollout_id": "smp-metal-005",
+      "task_id": "apl-hld-005",
+      "verdict": "fail"
+    },
+    {
+      "answered": null,
+      "expected": "27d69a9a44b35d9130af900a91431d8e0b1a0e183acee943c6d19d17234fedb1",
+      "family": "unit",
+      "note": "sample known-good: reply quotes the pinned OptBench-v5 manifest digest",
+      "reason": null,
+      "rollout_id": "smp-unit-001",
+      "task_id": "unit-v5-manifest-sha256",
+      "verdict": "pass"
+    },
+    {
+      "answered": null,
+      "expected": "180",
+      "family": "unit",
+      "note": "sample known-good: reply quotes the frozen public task count",
+      "reason": null,
+      "rollout_id": "smp-unit-002",
+      "task_id": "unit-v5-task-count",
+      "verdict": "pass"
+    },
+    {
+      "answered": null,
+      "expected": "20",
+      "family": "unit",
+      "note": "sample known-bad: 24 (the knowledge-suite size) instead of the 20 held-out tasks",
+      "reason": "exact_short miss against pinned '20'",
+      "rollout_id": "smp-unit-003",
+      "task_id": "unit-apple-task-count",
+      "verdict": "fail"
+    },
+    {
+      "answered": null,
+      "expected": "179a70a1ffca192ec0cf749929b55042a1b634c32ae819982d11671b424dd253",
+      "family": "unit",
+      "note": "sample known-bad: manifest digest with a corrupted final hex digit",
+      "reason": "exact_short miss against pinned '179a70a1ffca192e'",
+      "rollout_id": "smp-unit-004",
+      "task_id": "unit-apple-manifest-sha256",
+      "verdict": "fail"
+    }
+  ],
+  "schema": "rollout-verify/1",
+  "source": {
+    "path": "data/rollouts/teacher_594b_sample_rollouts.jsonl",
+    "record_schema": "rollout-record/1",
+    "sha256": "45b5a925940858599d685b7d123b4630f9d812c765d5fbf5730aa401d9495a7f"
+  },
+  "verdict": "PASS"
+}

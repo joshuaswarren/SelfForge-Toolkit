@@ -485,6 +485,11 @@ licenses + provenance beside each tree):
 - `scripts/general_replay_log.py`: picks general prompts from OASST2 and records
   the base model's own answers, as input for the replay curator
 - `scripts/export_gguf.sh` — merged → Q4_K_M GGUF (gates included)
+- `scripts/rollout_verifier.py` — local rollout verifier harness: scores
+  recorded teacher rollouts against the CUDA (OptBench-v5 parity), Metal
+  (OptBench-Apple rules + oracle) and unit (pinned exact answers) verifiers
+  and emits a `rollout-verify/1` receipt; G21 receipt in
+  `docs/rollout-verifier-receipt.md`
 - `tests/` — pytest suite covering DPG, GSQ-RCO quantization, whole-program
   speedup-coverage grading, ArtRL + RSI-Audit, DPG A/B eval, and GGUF
   LoRA training

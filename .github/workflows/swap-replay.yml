@@ -6,6 +6,8 @@ on:
     paths: &replay_paths
       # Model selectors use several keys and filenames across recipes.
       - 'configs/**'
+      # A base-model drop is a new entry here; the gate replays every entry.
+      - 'data/base-model-manifest.json'
       - 'data/swap-replay/**'
       - 'data/swap-replay-gate/**'
       - 'specs/base_model_upgrade_pack.schema.json'
@@ -77,36 +79,27 @@ jobs:
         run: |
           python3 -m selfforge.upgrade_pack export --base data \
             --request data/swap-replay-gate/request.json --out "$RUNNER_TEMP/g07.tar"
-      - name: Fetch the Llama-3-8B tokenizer (public mirror, pinned)
+      - name: Fetch every tokenizer the base-model manifest pins
+        id: tokenizers
+        shell: bash
         run: |
-          python3 -m pip install 'tokenizers==0.23.3'
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/llama3.json" \
-            https://huggingface.co/NousResearch/Meta-Llama-3-8B/resolve/315b20096dc791d381d514deb5f8bd9c8d6d3061/tokenizer.json
-          echo "e134af98b985517b4f068e3755ae90d4e9cd2d45d328325dc503f1c6b2d06cc7  $RUNNER_TEMP/llama3.json" | sha256sum -c
-      - name: Fetch the Qwen2-7B tokenizer (pinned)
-        run: |
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/qwen2.json" \
-            https://huggingface.co/Qwen/Qwen2-7B/resolve/453ed1575b739b5b03ce3758b23befdb0967f40e/tokenizer.json
-          echo "f7c9b2dba4a296b1aa76c16a34b8225c0c118978400d4bb66bff0902d702f5b8  $RUNNER_TEMP/qwen2.json" | sha256sum -c
-      - name: Fetch the Qwen4-35B-A3B tokenizer (pinned)
-        run: |
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/qwen4.json" \
-            https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/c93e56b88723044caa5fb44d752795e41f7a0cc8/tokenizer-compat/tokenizer.json
-          echo "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e  $RUNNER_TEMP/qwen4.json" | sha256sum -c
-      - name: Fetch the Gemma-4-12B-it tokenizer (pinned)
-        run: |
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/gemma4.json" \
-            https://huggingface.co/google/gemma-4-12B-it/resolve/43c9d014b231474fa7212dbb48a762566c2b255d/tokenizer.json
-          echo "9788bdb6a021b3170357cd3587b5d622b1177561ad3c5bf43d73728fd71aeacb  $RUNNER_TEMP/gemma4.json" | sha256sum -c
-      # Qwen4-35B-A3B and Gemma-4-12B-it have no live receipt, so only the one-command gate below replays them.
+          set -euo pipefail
+          python3 -m pip install 'tokenizers==0.23.3' pytest PyYAML
+          mkdir -p "$RUNNER_TEMP/tokenizers"
+          jq -er '.models[] | [.tokenizer.file, .tokenizer.url, .tokenizer.sha256] | @tsv' data/base-model-manifest.json |
+            while IFS=$'\t' read -r file url sha256; do
+              curl -fsSL --retry 3 -o "$RUNNER_TEMP/tokenizers/$file" -- "$url"
+              echo "$sha256  $RUNNER_TEMP/tokenizers/$file" | sha256sum -c
+            done
+      # Only these two have a live receipt. The one-command gate below replays every model in the manifest.
       - name: Check parity under both reference swaps
         id: parity
         run: |
           rc=0
           python3 -m selfforge.swap_replay "$RUNNER_TEMP/g07.tar" \
             --swap meta-llama/Meta-Llama-3-8B --swap Qwen/Qwen2-7B \
-            --tokenizer "meta-llama/Meta-Llama-3-8B=$RUNNER_TEMP/llama3.json" \
-            --tokenizer "Qwen/Qwen2-7B=$RUNNER_TEMP/qwen2.json" \
+            --tokenizer "meta-llama/Meta-Llama-3-8B=$RUNNER_TEMP/tokenizers/llama3.json" \
+            --tokenizer "Qwen/Qwen2-7B=$RUNNER_TEMP/tokenizers/qwen2.json" \
             --probes data/swap-replay/recall-probes.jsonl --run-graders \
             > "$RUNNER_TEMP/parity.json" || rc=$?
           # Exit 4 still carries a useful receipt. Never mask the gate failure.
@@ -186,7 +179,7 @@ jobs:
             --live data/receipts/swap_live_replay_llama3_base_52755248292.json \
             --baseline data/receipts/swap_replay_llama3_to_qwen2_2026-12-29.json \
             --revision 2a19e7532fb544cfd164c65a1b045bb415e14924890a8abee0ec84644f66f61f \
-            --tokenizer "$RUNNER_TEMP/llama3.json" --run-graders \
+            --tokenizer "$RUNNER_TEMP/tokenizers/llama3.json" --run-graders \
             --out "$RUNNER_TEMP/verdict.json" > "$RUNNER_TEMP/verdict.md" || rc=$?
           # Exit 4 still carries the verdict. Never mask the gate failure.
           if [[ $rc == 0 || $rc == 4 ]]; then
@@ -206,7 +199,7 @@ jobs:
             --live data/receipts/swap_live_replay_qwen2_52755248292.json \
             --baseline data/receipts/swap_replay_llama3_to_qwen2_2026-12-29.json \
             --revision 07131a575483df7708c2f3035539c7638d8805a2feb76e6d10cb440f448b3fff \
-            --tokenizer "$RUNNER_TEMP/qwen2.json" --run-graders \
+            --tokenizer "$RUNNER_TEMP/tokenizers/qwen2.json" --run-graders \
             --out "$RUNNER_TEMP/verdict-qwen2.json" > "$RUNNER_TEMP/verdict-qwen2.md" || rc=$?
           # Exit 4 still carries the verdict. Never mask the gate failure.
           if [[ $rc == 0 || $rc == 4 ]]; then
@@ -217,20 +210,34 @@ jobs:
           exit "$rc"
       - name: Check Llama-3 token ids and verify the gate rejects bad receipts and the historical 155/158 pack
         run: |
-          python3 -m pip install pytest PyYAML
-          LLAMA3_TOKENIZER="$RUNNER_TEMP/llama3.json" QWEN2_TOKENIZER="$RUNNER_TEMP/qwen2.json" \
+          LLAMA3_TOKENIZER="$RUNNER_TEMP/tokenizers/llama3.json" QWEN2_TOKENIZER="$RUNNER_TEMP/tokenizers/qwen2.json" \
             python3 -m pytest -v tests/test_swap_replay.py -k 'real_llama3_token_ids or test_ci_'
-      - name: Run the one-command gate on all four swaps and its negative control
+      - name: Replay every base model in the manifest against the frozen baseline, and the negative control
+        id: gate
+        # A regressed suite fails an earlier step too; this one names each deviation, so it still runs.
+        if: ${{ !cancelled() && steps.tokenizers.outcome == 'success' }}
         run: |
-          python3 -m pytest -q tests/test_swap_replay_gate.py
-          python3 scripts/swap_replay_gate.py --tokenizer-dir "$RUNNER_TEMP" --out "$RUNNER_TEMP/gate.json"
           rc=0
-          python3 scripts/swap_replay_gate.py --tokenizer-dir "$RUNNER_TEMP" --reference original \
+          python3 scripts/swap_replay_gate.py --tokenizer-dir "$RUNNER_TEMP/tokenizers" --out "$RUNNER_TEMP/gate.json" || rc=$?
+          # Exit 4 still wrote the receipt, which names each deviation. Never mask the gate failure.
+          if [[ $rc == 0 || $rc == 4 ]]; then
+            jq -r '
+              "### G07: every base model in the manifest against the frozen baseline: \(if .gate.pass then "PASS" else "FAIL" end)",
+              "- \(.gate.verified_swaps)/\(.gate.required_swaps) swaps verified: \([.swaps[].model] | join(", "))",
+              (.gate.baseline_deviations[] | "- Deviation: \(.)")
+            ' "$RUNNER_TEMP/gate.json" >> "$GITHUB_STEP_SUMMARY"
+            jq -r '.gate.baseline_deviations[] | "::error::Swap replay gate: \(.)"' "$RUNNER_TEMP/gate.json"
+          fi
+          if [[ $rc != 0 ]]; then
+            exit "$rc"
+          fi
+          python3 scripts/swap_replay_gate.py --tokenizer-dir "$RUNNER_TEMP/tokenizers" --reference original \
             --out "$RUNNER_TEMP/gate-original.json" || rc=$?
           if [[ $rc != 4 ]]; then
             echo "::error::The original 155/158 reference must fail the gate with exit 4, got $rc."
             exit 1
           fi
+          python3 -m pytest -q tests/test_swap_replay_gate.py
       - name: Require a 100% aggregate pass rate and present receipt
         id: pass_rates
         shell: bash

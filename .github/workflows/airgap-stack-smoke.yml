@@ -12,6 +12,8 @@ name: airgap-stack-smoke
 # the one recorded in data/receipts/darkhorse_airgap.json from its own CI. The
 # verdict also needs each project's smoke to have run, at its receipt's commit.
 # Every PR needs fresh receipts and a verdict, regardless of which files changed.
+# A run on main, daily or by hand, also commits its PASS or FAIL to the
+# airgap-receipts branch (tools/airgap_record.py).
 on:
   pull_request:
   schedule:
@@ -23,7 +25,7 @@ permissions:
 
 concurrency:
   group: airgap-stack-smoke-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   five-component-smoke:
@@ -212,14 +214,55 @@ jobs:
             --smoke "$RUNNER_TEMP/stack-receipt/airgap-stack-receipt.json" \
             --recorded darkhorse=data/receipts/darkhorse_airgap.json | tee -a "$GITHUB_STEP_SUMMARY"
       # Give the smoke and the verdict failing receipts, one fault at a time.
-      - name: negative controls for the smoke and verdict
+      - name: negative controls for the smoke, the verdict and the recorded receipt
         if: ${{ !cancelled() }}
         run: |
           pip install pytest pyyaml
-          python -m pytest -v tests/test_airgap_verdict.py tests/test_airgap_stack_smoke.py
+          python -m pytest -v tests/test_airgap_verdict.py tests/test_airgap_stack_smoke.py tests/test_airgap_record.py
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
           name: airgap-verdict
           path: airgap-verdict.json
           if-no-files-found: error
+
+  # Also after a failed smoke or verdict: the receipt then says FAIL and why.
+  # main takes no direct pushes, so the receipts have their own branch.
+  record-receipt:
+    name: g16/record-receipt
+    needs: [five-component-smoke, airgap-verdict]
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: airgap-receipts
+          path: receipts
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # Without this file the receipt is a FAIL that says so.
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: airgap-verdict
+          path: ${{ runner.temp }}/verdict
+      - name: commit the receipt
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          subject=$(python tools/airgap_record.py "$RUNNER_TEMP/verdict/airgap-verdict.json" \
+            --out receipts/five_component_smoke.json)
+          echo "$subject" >> "$GITHUB_STEP_SUMMARY"
+          cd receipts
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add five_component_smoke.json
+          git commit -m "$subject"
+          git push origin HEAD:airgap-receipts

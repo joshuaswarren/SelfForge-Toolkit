@@ -13,6 +13,17 @@ verdicts corrected, and neither model is run: 100% here is not a model's score. 
 answers score 48% and 60% (see [the live run](#the-live-run-the-models-own-pass-rates)).
 `--reference original` replays the reference before that correction and fails at 155/158.
 
+[`data/receipts/swap_replay_two_model_2027-01-01.json`](../data/receipts/swap_replay_two_model_2027-01-01.json)
+records that command on a fresh clone of `main` at `0625e448`, exit 0:
+
+| Swap | Tokenizer revision | Workflow evals | Failure datasets | Remnic recall | Failed |
+|---|---|---:|---:|---:|---:|
+| Meta-Llama-3-8B | `NousResearch/Meta-Llama-3-8B` (public mirror) at `315b2009` | 158/158 | 3/3 | 4/4 | 0 |
+| Qwen2-7B | `Qwen/Qwen2-7B` at `453ed157` | 158/158 | 3/3 | 4/4 | 0 |
+
+Its `receipt` is the command's output unchanged. The fields around it (command, commit, revisions,
+exit code) were added when it was recorded; the command does not write them.
+
 The rest of this page describes the parts.
 
 `selfforge/swap_replay.py` replays a BaseModelUpgradePack (specified by

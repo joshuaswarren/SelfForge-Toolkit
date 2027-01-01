@@ -1,0 +1,51 @@
+{
+  "schema": "gen83-promotion-gate-run/2",
+  "goal": "G54",
+  "date": "2027-01-01",
+  "decision": "pending",
+  "promoted": false,
+  "supersedes": "data/receipts/gen83-promotion-gate-run-2027-01-01.json",
+  "summary": "The missing producer half of the G54 promotion gates now exists (scripts/gen83_eval_bundle.py) and is CPU-verified end to end, but no live eval evidence exists: no GPU host is reachable from this worker (all SSH aliases time out, no colab CLI, no CloudRift key), and no Gen-8.2 baseline bundles exist. The 35B-A3B Forge adapter has never been evaluated. Decision stays pending/hold; nothing here promotes Gen-8.3.",
+  "base_commit": "bb75e03bf35df6a7fe021a6c81d56fffe65f6d63",
+  "producer": {
+    "script": "scripts/gen83_eval_bundle.py",
+    "tests": "tests/test_gen83_eval_bundle.py (8 tests, all pass)",
+    "verified": [
+      "bundle build self-validates against gen83_compare_and_promote.load_eval_run + _audit",
+      "holdout audit screens all four gate benches with real hygiene counts (synthetic clean corpus: 1/1, 0 hits)",
+      "synthetic candidate (26/60, 26/42) vs baseline (20/60, 20/42), canary 48/50, General-5 5/5, 0 leaks -> gate decision promote",
+      "Gen-8.2 bundles carry only the two OptBench legs",
+      "contaminated audit is refused at build time"
+    ]
+  },
+  "capacity_probes": [
+    {
+      "target": "spark/esper/tyrell/codex-a/b/c (SSH)",
+      "result": "all connections timed out / no route"
+    },
+    {
+      "target": "esper-ts/tyrell-ts/codex-a-ts (Tailscale)",
+      "result": "connection timed out; no tailscale binary on this host"
+    },
+    {
+      "target": "colab provider",
+      "result": "no colab CLI installed; probe fails before any allocation"
+    },
+    {
+      "target": "cloudrift provider",
+      "result": "no CLOUDRIFT_API_KEY / secret-tool unavailable"
+    },
+    {
+      "target": "this host (worker-j8)",
+      "result": "no GPU, no torch, 20 GiB RAM, no HF cache"
+    }
+  ],
+  "blocking_missing_evidence": [
+    "data/receipts/gen83/35b-a3b/receipt.json (producer needs a GPU host with the adapter served + a v4 receipt)",
+    "data/receipts/gen82/35b-a3b/receipt.json (Gen-8.2 baseline OptBench legs; no Gen-8.2 artifact identified in the repo)",
+    "candidate + baseline bundles for 12B-Dense and 30B-Dense (batch promotion requires all three)",
+    "coding canary-50 task file (canary-01..50 prompts + expected substrings) \u2014 not committed anywhere",
+    "speed-leg v4p task checkout (~/scratch/speed-leg/v4p on the serving host)"
+  ],
+  "next_run": "On a GPU host with the 35B-A3B adapter served: run muse_glimmer_optbench_v4_endpoint.py, then gen83_eval_bundle.py --family 35B-A3B --generation 8.3 --artifact-sha256 <adapter sha> (dh-57db786d adapter_model.safetensors ac7eedc8...), then the same with --generation 8.2 for the pinned baseline, then scripts/gen83_ci_gate.py check --base origin/main."
+}

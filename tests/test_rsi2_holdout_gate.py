@@ -777,3 +777,217 @@ def test_bad_settings_stop_the_gate(change):
 
 def test_the_shipped_settings_are_valid():
     gate.parse_settings((ROOT / gate.CONFIG).read_text(), gate.CONFIG)
+
+
+def run_retire(repo, capsys, outcomes_dir, receipt_out=None):
+    capsys.readouterr()
+    args = ["--repo", str(repo), "retire", "--outcomes-dir", str(outcomes_dir)]
+    if receipt_out is not None:
+        args += ["--receipt-out", str(receipt_out)]
+    code = gate.main(args)
+    out = capsys.readouterr().out
+    rows = [json.loads(line) for line in out.splitlines() if line.startswith("{")]
+    return code, rows, out
+
+
+def write_outcomes_dir(base, mapping):
+    outcomes_dir = base / "pawl-outcomes"
+    outcomes_dir.mkdir(parents=True, exist_ok=True)
+    for name, rows in mapping.items():
+        (outcomes_dir / f"{name}.jsonl").write_text(
+            "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8"
+        )
+    return outcomes_dir
+
+
+def test_retire_removes_failing_skills_from_active_pool_and_emits_receipts(repo, capsys, monkeypatch, tmp_path):
+    summary_file = tmp_path / "summary.md"
+    receipt_file = tmp_path / "receipts.jsonl"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary_file))
+
+    promote(repo, outcomes((8, 8), (2, 8), age_days=1), name="healthy")
+    write(repo, "rsi2/skills/triage/steps/one.md", "nested\n")
+    promote(repo, outcomes((8, 8), (2, 8), age_days=1), name="triage")
+    git(repo, "tag", "promoted")
+    assert active(repo, capsys) == ["healthy", "triage"]
+
+    failed = outcomes((3, 8), (7, 8))
+    passed = outcomes((8, 8), (2, 8))
+    outcomes_dir = write_outcomes_dir(repo.parent, {"healthy": passed, "triage": failed})
+
+    code, rows, _ = run_retire(repo, capsys, outcomes_dir, receipt_out=receipt_file)
+    assert code == 0
+    by_skill = {r["skill_id"]: r for r in rows}
+    assert by_skill["healthy"]["action"] == "promote"
+    triage = by_skill["triage"]
+    expected_receipt = {"status": "retired", "eval_score": -0.4, "threshold": 0.05, "timestamp": failed[0]["at"]}
+    assert triage["action"] == "retire"
+    assert triage["retirement"] == expected_receipt
+    assert triage["removed_files"] == ["rsi2/skills/triage/BODY.md", "rsi2/skills/triage/steps/one.md"]
+    assert triage["ledger_path"] == "rsi2/promotions/skills/triage.json"
+    assert not (repo / "rsi2/skills/triage").exists()
+    assert active(repo, capsys) == ["healthy"]
+
+    receipt_rows = [json.loads(line) for line in receipt_file.read_text(encoding="utf-8").splitlines()]
+    assert len(receipt_rows) == 1
+    assert receipt_rows[0]["skill_id"] == "triage"
+    assert receipt_rows[0]["retirement"] == expected_receipt
+    assert "| skill | triage | -0.4000 | +0.0500 | retire |" in summary_file.read_text(encoding="utf-8")
+
+    commit(repo)
+    check_code, check_rows = run(repo, capsys, base="promoted")
+    assert check_code == 0
+    assert {r["skill_id"]: r["action"] for r in check_rows} == {"healthy": "promote", "triage": "retire"}
+
+
+def test_retire_is_idempotent_before_and_after_commit(repo, capsys):
+    promote(repo, outcomes((8, 8), (2, 8), age_days=1), name="triage")
+    failed = outcomes((3, 8), (7, 8))
+    outcomes_dir = write_outcomes_dir(repo.parent, {"triage": failed})
+
+    code1, [row1], _ = run_retire(repo, capsys, outcomes_dir)
+    assert (code1, row1["action"], row1["removed_files"]) == (0, "retire", ["rsi2/skills/triage/BODY.md"])
+    ledger_bytes = gate.request_path(repo, "skill", "triage").read_text(encoding="utf-8")
+
+    # Second run before committing the retirement must be a clean idempotent no-op.
+    code2, [row2], _ = run_retire(repo, capsys, outcomes_dir)
+    assert (code2, row2["action"], row2["removed_files"]) == (0, "retire", [])
+    assert row2["retirement"] == row1["retirement"]
+    assert gate.request_path(repo, "skill", "triage").read_text(encoding="utf-8") == ledger_bytes
+
+    # Third run after committing must also be idempotent.
+    commit(repo)
+    code3, [row3], _ = run_retire(repo, capsys, outcomes_dir)
+    assert (code3, row3["action"], row3["removed_files"]) == (0, "retire", [])
+    assert row3["retirement"] == row1["retirement"]
+    assert gate.request_path(repo, "skill", "triage").read_text(encoding="utf-8") == ledger_bytes
+
+
+def test_retire_refuses_repromoting_a_retired_skill(repo, capsys):
+    promote(repo, outcomes((8, 8), (2, 8), age_days=2), name="triage")
+    outcomes_dir = write_outcomes_dir(repo.parent, {"triage": outcomes((3, 8), (7, 8), age_days=1)})
+    assert run_retire(repo, capsys, outcomes_dir)[0] == 0
+    commit(repo)
+    ledger_bytes = gate.request_path(repo, "skill", "triage").read_text(encoding="utf-8")
+
+    retry_dir = write_outcomes_dir(repo.parent / "retry", {"triage": outcomes((8, 8), (2, 8))})
+    code, [row], _ = run_retire(repo, capsys, retry_dir)
+    assert (code, row["action"]) == (1, "reject")
+    assert "retired" in row["reason"]
+    assert gate.request_path(repo, "skill", "triage").read_text(encoding="utf-8") == ledger_bytes
+
+
+def test_retire_rejects_unknown_skill_and_holds_undersampled_without_mutating(repo, capsys):
+    promote(repo, outcomes((8, 8), (2, 8), age_days=1), name="triage")
+    ledger_before = gate.request_path(repo, "skill", "triage").read_text(encoding="utf-8")
+    outcomes_dir = write_outcomes_dir(repo.parent, {
+        "ghost": outcomes((3, 8), (7, 8)),
+        "triage": outcomes((7, 7), (0, 8)),
+    })
+
+    code, rows, _ = run_retire(repo, capsys, outcomes_dir)
+    assert code == 1
+    by_skill = {r["skill_id"]: r for r in rows}
+    assert by_skill["ghost"]["action"] == "reject"
+    assert "active pool" in by_skill["ghost"]["reason"]
+    assert by_skill["triage"]["action"] == "hold"
+    assert active(repo, capsys) == ["triage"]
+    assert gate.request_path(repo, "skill", "triage").read_text(encoding="utf-8") == ledger_before
+
+
+def test_retire_audits_untouched_regressed_active_skills(repo, capsys):
+    promote(repo, outcomes((8, 8), (2, 8), age_days=1), name="healthy")
+    land_regression(repo)
+    outcomes_dir = write_outcomes_dir(repo.parent, {"healthy": outcomes((8, 8), (2, 8))})
+
+    code, rows, _ = run_retire(repo, capsys, outcomes_dir)
+    assert code == 1
+    by_skill = {r["skill_id"]: r for r in rows}
+    assert by_skill["healthy"]["action"] == "promote"
+    assert by_skill["triage"]["action"] == "reject"
+    assert "below the holdout threshold" in by_skill["triage"]["reason"]
+
+
+def test_retire_handles_empty_pool_and_bad_outcomes_dir(repo, capsys, tmp_path):
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    code, rows, out = run_retire(repo, capsys, empty)
+    assert (code, rows) == (0, [])
+    assert "no active RSI-2 skills" in out
+
+    assert run_retire(repo, capsys, tmp_path / "missing")[0] == 2
+
+    stray = tmp_path / "stray"
+    stray.mkdir()
+    (stray / "notes.txt").write_text("x", encoding="utf-8")
+    assert run_retire(repo, capsys, stray)[0] == 2
+
+    bad_name = tmp_path / "bad_name"
+    bad_name.mkdir()
+    (bad_name / "Bad Name.jsonl").write_text("{}\n", encoding="utf-8")
+    assert run_retire(repo, capsys, bad_name)[0] == 2
+
+    link_dir = tmp_path / "link_dir"
+    link_dir.mkdir()
+    target = tmp_path / "target.jsonl"
+    target.write_text("{}\n", encoding="utf-8")
+    (link_dir / "triage.jsonl").symlink_to(target)
+    assert run_retire(repo, capsys, link_dir)[0] == 2
+
+
+def test_retire_cannot_be_weakened_by_uncommitted_threshold_lowering_but_applies_raises(repo, capsys):
+    promote(repo, outcomes((8, 8), (2, 8), age_days=1), name="triage")
+    # Working tree tries to lower threshold to 0.0; HEAD threshold 0.05 still retires a 0.0 score.
+    write(repo, gate.CONFIG, json.dumps({**SETTINGS, "threshold": 0.0}))
+    outcomes_dir = write_outcomes_dir(repo.parent, {"triage": outcomes((10, 20), (10, 20))})
+    code, [row], _ = run_retire(repo, capsys, outcomes_dir)
+    assert (code, row["action"], row["threshold"]) == (0, "retire", 0.05)
+    assert active(repo, capsys) == []
+
+
+def test_retire_applies_raised_threshold_immediately(repo, capsys):
+    promote(repo, outcomes((8, 8), (2, 8), age_days=1), name="triage")
+    write(repo, gate.CONFIG, json.dumps({**SETTINGS, "threshold": 0.5}))
+    outcomes_dir = write_outcomes_dir(repo.parent, {"triage": outcomes((18, 20), (4, 8))})
+    code, [row], _ = run_retire(repo, capsys, outcomes_dir)
+    assert (code, row["action"], row["threshold"]) == (0, "retire", 0.5)
+    assert active(repo, capsys) == []
+
+
+def test_retire_rejects_retired_skill_with_leftover_files_or_tampered_receipt(repo, capsys):
+    promote(repo, outcomes((8, 8), (2, 8), age_days=1), name="triage")
+    failed = outcomes((3, 8), (7, 8))
+    outcomes_dir = write_outcomes_dir(repo.parent, {"triage": failed})
+    assert run_retire(repo, capsys, outcomes_dir)[0] == 0
+
+    # Leftover file in rsi2/skills/triage/ must be rejected even with matching outcomes.
+    leftover = write(repo, "rsi2/skills/triage/BODY.md", "leftover\n")
+    code, [row], _ = run_retire(repo, capsys, outcomes_dir)
+    assert (code, row["action"]) == (1, "reject")
+    assert "active pool" in row["reason"]
+    leftover.unlink()
+
+    # Tampering with the retirement receipt score must be rejected on re-run.
+    path = gate.request_path(repo, "skill", "triage")
+    tampered = {**json.loads(path.read_text(encoding="utf-8")), "eval_score": -0.99}
+    path.write_text(json.dumps(tampered), encoding="utf-8")
+    code, [row], _ = run_retire(repo, capsys, outcomes_dir)
+    assert (code, row["action"]) == (1, "reject")
+    assert "invalid retirement receipt" in row["reason"]
+
+
+def test_negative_control_proves_live_retirement_and_blocks_all_controls(capsys, monkeypatch, tmp_path):
+    summary_file = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary_file))
+    capsys.readouterr()
+    code = gate.main(["--repo", str(ROOT), "negative-control"])
+    out = capsys.readouterr().out
+    assert code == 0
+    rows = [json.loads(line) for line in out.splitlines() if line.startswith("{")]
+    retire_rows = [r for r in rows if r.get("action") == "retire"]
+    assert len(retire_rows) == 1
+    receipt = retire_rows[0]
+    assert receipt["skill_id"] == "regressed"
+    assert receipt["retirement"]["status"] == "retired"
+    assert receipt["removed_files"] == ["rsi2/skills/regressed/BODY.md"]
+    assert "| skill | regressed |" in summary_file.read_text(encoding="utf-8")

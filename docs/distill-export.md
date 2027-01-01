@@ -58,6 +58,26 @@ codes, per-family row counts, unrenderable counts and output digests.
 Exit 0 on success, 44 on refuse. A worked sample (4 verified + 1 corrupted
 trace) lives in `data/distill_export_sample/` with its receipt and digests.
 
+## Source-bound artifact
+
+`distill_export.py` skips rejected rows and does not record its source file.
+To train from a full captured batch, use the strict builder:
+
+```sh
+python3 scripts/g21_sft_artifact.py --samples samples.jsonl --receipts receipts.jsonl --out-dir out
+python3 scripts/g21_sft_artifact.py --samples samples.jsonl --receipts receipts.jsonl --verify out
+(cd out && sha256sum -c SHA256SUMS)
+```
+
+The batch must clear `scripts/g21_rollout_gate.py` (300+ rollouts, a local pass
+for every line) and every rollout must render for both students; otherwise
+nothing is written and the exit code is 44. `receipt.json`
+(`selfforge-g21-sft-artifact/1`) records the SHA-256 of both source files, each
+rollout's `input_sha256` and `trace_sha256` in source order, and each SFT file's
+digest, row count and `distinct_texts`. `--verify` rebuilds the artifact from
+the source files and compares every byte. `sha256sum -c` checks integrity only.
+Receipts are unsigned, so neither check proves who sampled or graded a rollout.
+
 ## Tests
 
 `tests/test_distill_export.py` — CPU-only tests cover both pinned token

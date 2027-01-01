@@ -612,6 +612,9 @@ licenses + provenance beside each tree):
   submitted `samples.jsonl` + `receipts.jsonl` batch (300+ rollouts) has
   a matching local CUDA, Metal or unit pass; `ci` runs its positive and
   negative controls on every PR
+- `scripts/g21_sft_artifact.py` — turns a batch that clears that gate into
+  SelfForge-12B and SelfForge-35B SFT files with `SHA256SUMS` and a receipt
+  that lists every source rollout hash; `--verify` rebuilds and compares
 - `scripts/verify_model.py` — generation + 0/10 refusal gate
 - `scripts/fireworks_594b_client.py` — Fireworks 594B rollout sampling with
   hard $0 free-tier quota tracking and a session receipt at 300+ rollouts

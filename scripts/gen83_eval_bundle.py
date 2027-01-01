@@ -57,10 +57,16 @@ Usage (GPU host, endpoint already serving the candidate):
         --family 35B-A3B --generation 8.3 \
         --endpoint http://127.0.0.1:8220/v1 --model 35b-a3b \
         --artifact-sha256 <64-hex> \
-        --v4p ~/scratch/speed-leg/v4p \
-        --canary data/canary-50.jsonl --canary-grade substring \
+        --v4-receipt receipts/v4.jsonl --v4-tasks ~/scratch/speed-leg/v4p/v4-tasks.jsonl \
+        --canary data/canary-50.jsonl \
         --corpus data/gen83_12b_dense_corpus.jsonl \
         --out data/receipts/gen83/35b-a3b
+
+    The OptBench-v4 receipt is produced first by the existing evaluator:
+
+        python3 scripts/muse_glimmer_optbench_v4_endpoint.py \
+            --v4p ~/scratch/speed-leg/v4p --endpoint ... --model ... \
+            --out receipts/v4.jsonl
 
 Exit 0 when the bundle is written and self-checks against
 ``gen83_compare_and_promote.load_eval_run``; 1 when any leg fails to run

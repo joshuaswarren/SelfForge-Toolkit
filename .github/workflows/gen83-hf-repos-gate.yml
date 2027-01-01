@@ -1,0 +1,73 @@
+name: Gen-8.3 HF model repos gate
+
+# Goal G54: verifies all three Gen-8.3 Hugging Face model repositories exist,
+# are publicly live, pass the fact-only model-card schema gate
+# (selfforge.model_card), and are listed in a verified JSON receipt:
+#   - joshua-swarren/selfforge-gen83-12B-dense
+#   - joshua-swarren/selfforge-gen83-30B-dense
+#   - joshua-swarren/selfforge-gen83-35B-A3B-moe
+#
+# Manual dispatches (strict defaults to true), workflow_call, and scheduled runs
+# fail unless all three HF repos are live with passing fact-only cards. Pull
+# requests and pushes run negative-control, verify the committed receipt, probe
+# all three HF repos live, upload the receipt artifact, and fail whenever the
+# Gen-8.3 publishing surface changes or the committed receipt claims pass.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+    inputs:
+      strict:
+        description: "Fail unless all 3 Gen-8.3 HF repos are live with passing fact-only cards"
+        required: false
+        default: true
+        type: boolean
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gen83-hf-repos-gate-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  hf-repos-gate:
+    name: g54/gen83-hf-repos-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Negative control (loopback HTTP controls for every gate rule)
+        run: python3 scripts/gen83_hf_repos_gate.py negative-control
+      - name: Verify committed Gen-8.3 HF repos receipt
+        run: python3 scripts/gen83_hf_repos_gate.py verify-receipt data/receipts/gen83_hf_repos_receipt.json
+      - name: Probe all 3 Gen-8.3 HF repos live and verify fact-only cards
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
+          STRICT_INPUT: ${{ inputs.strict }}
+        run: |
+          args=(--receipt-out "$RUNNER_TEMP/gen83_hf_repos_receipt.json")
+          if [ "$EVENT_NAME" = "schedule" ] || [ "$EVENT_NAME" = "workflow_call" ] || { [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$STRICT_INPUT" != "false" ]; }; then
+            args+=(--strict)
+          else
+            args+=(--base "$BASE")
+          fi
+          python3 scripts/gen83_hf_repos_gate.py check "${args[@]}"
+      - name: Upload live HF repos verification receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gen83-hf-repos-receipt
+          path: ${{ runner.temp }}/gen83_hf_repos_receipt.json
+          if-no-files-found: error

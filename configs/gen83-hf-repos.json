@@ -1,0 +1,19 @@
+{
+  "schema": "gen83-hf-repos-ci/1",
+  "hf_base_url": "https://huggingface.co",
+  "receipt": "data/receipts/gen83_hf_repos_receipt.json",
+  "repos": {
+    "12B-Dense": {
+      "repo_id": "joshua-swarren/selfforge-gen83-12B-dense",
+      "model": "12B-Dense"
+    },
+    "30B-Dense": {
+      "repo_id": "joshua-swarren/selfforge-gen83-30B-dense",
+      "model": "30B-Dense"
+    },
+    "35B-A3B": {
+      "repo_id": "joshua-swarren/selfforge-gen83-35B-A3B-moe",
+      "model": "35B"
+    }
+  }
+}

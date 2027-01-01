@@ -29,17 +29,60 @@ Usage:
     python3 scripts/preference_train.py \
         --model /path/to/base --corpus /path/to/pairs.jsonl \
         --objective dpo --out /path/to/run
+
+    # Goal G44 strict 31-pair contrastive DPO with pass@1 delta receipt:
+    python3 scripts/preference_train.py \
+        --model /path/to/base --dataset-31 /path/to/dpo31.jsonl \
+        --objective dpo --lora 6 --target-modules q_proj,o_proj \
+        --out /path/to/run
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import math
 import random
 import re
+import sys
 import time
 from collections import Counter
 from pathlib import Path
+from typing import Any
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+CONTRASTIVE_DPO_31_COUNT = 31
+PASS_AT_1_RECEIPT_SCHEMA = "selfforge/contrastive-dpo-pass-at-1-receipt/v1"
+GATE_REFUSAL_EXIT = 44
+
+_FORBIDDEN_TASK_PREFIXES = (
+    "v5-hld-",
+    "v5-cfm-",
+    "apl-hld-",
+    "apl-knw-",
+    "canary-",
+)
+_FORBIDDEN_SPLITS = frozenset({
+    "heldout",
+    "held_out",
+    "held-out",
+    "holdout",
+    "confirm",
+    "private",
+    "canary",
+})
+_FAIL_VERDICTS = frozenset({
+    "fail",
+    "error",
+    "timeout",
+    "crash",
+    "compile_error",
+    "incorrect",
+    "skipped",
+})
 
 
 def log(msg: str) -> None:
@@ -48,6 +91,386 @@ def log(msg: str) -> None:
 
 def _assistant_text(msgs) -> str:
     return "".join(m.get("content", "") for m in msgs)
+
+
+def _reject_non_finite_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant not allowed: {token}")
+
+
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key: {k!r}")
+        out[k] = v
+    return out
+
+
+def _strict_json_loads(text: str) -> Any:
+    return json.loads(
+        text,
+        parse_constant=_reject_non_finite_constant,
+        object_pairs_hook=_no_duplicate_keys,
+    )
+
+
+def _assert_finite_tree(obj: Any, where: str = "root") -> None:
+    if isinstance(obj, float) and not math.isfinite(obj):
+        raise ValueError(f"non-finite float at {where}: {obj!r}")
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            _assert_finite_tree(v, f"{where}.{k}")
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            _assert_finite_tree(v, f"{where}[{i}]")
+
+
+def _extract_raw_rows(path: Path, raw_bytes: bytes, expected_count: int) -> list[Any]:
+    suffix = path.suffix.lower()
+    text = raw_bytes.decode("utf-8")
+    if suffix == ".jsonl":
+        return [_strict_json_loads(line) for line in text.splitlines() if line.strip()]
+    if suffix == ".json":
+        obj = _strict_json_loads(text)
+    elif suffix in (".yaml", ".yml"):
+        import yaml
+
+        obj = yaml.safe_load(text)
+        _assert_finite_tree(obj, path.name)
+    else:
+        raise ValueError(f"unsupported dataset extension {suffix!r} (expected .jsonl/.json/.yaml/.yml)")
+
+    if isinstance(obj, list):
+        return obj
+    if isinstance(obj, dict) and isinstance(obj.get("pairs"), list):
+        declared = obj.get("pair_count")
+        if declared is not None and (type(declared) is not int or declared != expected_count):
+            raise ValueError(f"dataset declares pair_count={declared!r}, expected {expected_count}")
+        return obj["pairs"]
+    raise ValueError(f"{path}: expected a JSONL stream, list of pairs, or bundle with 'pairs' list")
+
+
+def _validate_contrastive_row(row: Any, idx: int, expected_count: int) -> dict[str, Any]:
+    if not isinstance(row, dict):
+        raise ValueError(f"row {idx}: expected JSON object")
+
+    meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
+    top_tid, meta_tid = row.get("task_id"), meta.get("task_id")
+    if top_tid is not None and meta_tid is not None and top_tid != meta_tid:
+        raise ValueError(
+            f"row {idx}: conflicting task_id ({top_tid!r} vs meta.task_id {meta_tid!r})"
+        )
+    task_id = top_tid if top_tid is not None else meta_tid
+    if task_id is not None:
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise ValueError(f"row {idx}: invalid task_id {task_id!r}")
+        if task_id.lower().startswith(_FORBIDDEN_TASK_PREFIXES):
+            raise ValueError(f"row {idx}: forbidden held-out task_id {task_id!r}")
+
+    top_split, meta_split = row.get("split"), meta.get("split")
+    if top_split is not None and meta_split is not None and top_split != meta_split:
+        raise ValueError(
+            f"row {idx}: conflicting split ({top_split!r} vs meta.split {meta_split!r})"
+        )
+    split = top_split if top_split is not None else meta_split
+    if split is not None:
+        if not isinstance(split, str) or split.strip().lower() in _FORBIDDEN_SPLITS:
+            raise ValueError(f"row {idx}: forbidden non-public split {split!r}")
+
+    if "messages" in row and "chosen" in row and "rejected" in row:
+        msgs, chosen_raw, rejected_raw = row["messages"], row["chosen"], row["rejected"]
+        if (not isinstance(msgs, list) or not msgs
+                or not all(isinstance(m, dict) and isinstance(m.get("role"), str)
+                           and isinstance(m.get("content"), str) and m["content"].strip()
+                           for m in msgs)):
+            raise ValueError(f"row {idx}: invalid messages list")
+        if (not isinstance(chosen_raw, list) or not chosen_raw
+                or not all(isinstance(m, dict) and isinstance(m.get("content"), str)
+                           for m in chosen_raw)):
+            raise ValueError(f"row {idx}: invalid chosen messages list")
+        if (not isinstance(rejected_raw, list) or not rejected_raw
+                or not all(isinstance(m, dict) and isinstance(m.get("content"), str)
+                           for m in rejected_raw)):
+            raise ValueError(f"row {idx}: invalid rejected messages list")
+        prompt: Any = list(msgs)
+        chosen_text = _assistant_text(chosen_raw)
+        rejected_text = _assistant_text(rejected_raw)
+        prompt_is_messages = True
+    elif all(isinstance(row.get(k), str) for k in ("prompt", "chosen", "rejected")):
+        if not row["prompt"].strip():
+            raise ValueError(f"row {idx}: empty prompt")
+        prompt = row["prompt"]
+        chosen_text = row["chosen"]
+        rejected_text = row["rejected"]
+        prompt_is_messages = False
+    else:
+        raise ValueError(f"row {idx}: missing required contrastive pair fields")
+
+    if not chosen_text.strip() or not rejected_text.strip():
+        raise ValueError(f"row {idx}: chosen and rejected completions must be non-empty")
+    if chosen_text.strip() == rejected_text.strip():
+        raise ValueError(f"row {idx}: chosen and rejected completions must be distinct")
+
+    for side, text in (("chosen", chosen_text), ("rejected", rejected_text)):
+        expected_sha = meta.get(f"{side}_sha256")
+        if expected_sha is not None:
+            actual_sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            if expected_sha != actual_sha:
+                raise ValueError(
+                    f"row {idx}: {side}_sha256 mismatch (expected {expected_sha}, got {actual_sha})"
+                )
+
+    pair_index = row.get("pair_index")
+    if pair_index is not None and (
+        type(pair_index) is not int or not 0 <= pair_index < expected_count
+    ):
+        raise ValueError(f"row {idx}: pair_index {pair_index!r} out of range 0..{expected_count - 1}")
+
+    raw_pair_id = row.get("pair_id")
+    if raw_pair_id is not None and (not isinstance(raw_pair_id, str) or not raw_pair_id.strip()):
+        raise ValueError(f"row {idx}: invalid pair_id {raw_pair_id!r}")
+
+    pass_at_1_gap = meta.get("pass_at_1_gap")
+    if pass_at_1_gap is not None and not isinstance(pass_at_1_gap, bool):
+        raise ValueError(f"row {idx}: meta.pass_at_1_gap must be bool")
+
+    return {
+        "prompt": prompt,
+        "chosen": chosen_text,
+        "rejected": rejected_text,
+        "prompt_is_messages": prompt_is_messages,
+        "pair_id": raw_pair_id or f"pair-{idx:02d}",
+        "pair_index": pair_index if pair_index is not None else idx,
+        "has_explicit_pair_id": raw_pair_id is not None,
+        "has_explicit_pair_index": pair_index is not None,
+        "task_id": task_id,
+        "family": row.get("family"),
+        "contrast_source": row.get("contrast_source"),
+        "pass_at_1_gap": pass_at_1_gap,
+    }
+
+
+def load_contrastive_dpo_31(
+    dataset_path: Path,
+    expected_count: int = CONTRASTIVE_DPO_31_COUNT,
+) -> dict[str, Any]:
+    """Fail-closed loader for the Goal G44 31-pair contrastive DPO dataset.
+
+    Accepts a 31-row JSONL file or a JSON/YAML bundle containing ``pairs``
+    (matching specs/contrastive_dpo_31.schema.json). Refuses wrong pair counts,
+    skipped rows, duplicate pair IDs/indices, identical chosen/rejected text,
+    tampered completion SHA-256 digests, non-finite numbers, and held-out
+    contamination.
+    """
+    if expected_count < 1:
+        raise ValueError(f"expected_count must be >= 1, got {expected_count}")
+    if not dataset_path.is_file():
+        raise ValueError(f"31-pair dataset file not found: {dataset_path}")
+
+    raw_bytes = dataset_path.read_bytes()
+    dataset_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    raw_rows = _extract_raw_rows(dataset_path, raw_bytes, expected_count)
+    if len(raw_rows) != expected_count:
+        raise ValueError(
+            f"expected exactly {expected_count} contrastive pairs, got {len(raw_rows)}"
+        )
+
+    pairs: list[dict[str, Any]] = []
+    seen_pair_ids: set[str] = set()
+    seen_indices: set[int] = set()
+    task_ids: set[str] = set()
+    families: set[str] = set()
+    pass_at_1_gap_pairs = 0
+
+    for idx, row in enumerate(raw_rows):
+        pair = _validate_contrastive_row(row, idx, expected_count)
+        pid = pair["pair_id"]
+        if pid in seen_pair_ids:
+            raise ValueError(f"row {idx}: duplicate pair_id {pid!r}")
+        seen_pair_ids.add(pid)
+        if pair["has_explicit_pair_index"]:
+            pidx = pair["pair_index"]
+            if pidx in seen_indices:
+                raise ValueError(f"row {idx}: duplicate pair_index {pidx}")
+            seen_indices.add(pidx)
+        if pair["task_id"]:
+            task_ids.add(pair["task_id"])
+        if pair["family"]:
+            families.add(str(pair["family"]))
+        if pair["pass_at_1_gap"] is True:
+            pass_at_1_gap_pairs += 1
+        pair.pop("has_explicit_pair_id", None)
+        pair.pop("has_explicit_pair_index", None)
+        pairs.append(pair)
+
+    if seen_indices and len(seen_indices) != expected_count:
+        raise ValueError(
+            f"explicit pair_index values must cover 0..{expected_count - 1} cleanly"
+        )
+
+    log(f"loaded {len(pairs)}/{expected_count} contrastive DPO pairs from {dataset_path} "
+        f"(sha256={dataset_sha256[:12]})")
+    return {
+        "path": str(dataset_path),
+        "sha256": dataset_sha256,
+        "pair_count": len(pairs),
+        "pairs": pairs,
+        "coverage": {
+            "unique_tasks": len(task_ids),
+            "unique_families": len(families),
+            "pass_at_1_gap_pairs": pass_at_1_gap_pairs,
+        },
+    }
+
+
+def parse_target_modules(spec: str) -> str | list[str]:
+    """Parse --target-modules into either a PEFT string/regex or module list."""
+    cleaned = spec.strip()
+    if not cleaned:
+        raise ValueError("--target-modules must not be empty")
+    if "," in cleaned:
+        modules = [part.strip() for part in cleaned.split(",") if part.strip()]
+        if not modules:
+            raise ValueError("--target-modules must contain at least one module name")
+        return modules
+    return cleaned
+
+
+def _extract_eval_outcome(row: Any, idx: int, source: Path) -> tuple[str, bool]:
+    if not isinstance(row, dict):
+        raise ValueError(f"{source} row {idx}: expected JSON object")
+    task_id = row.get("task_id") or row.get("id") or row.get("eval_id")
+    if not isinstance(task_id, str) or not task_id.strip():
+        raise ValueError(f"{source} row {idx}: missing task_id")
+
+    outcomes: list[bool] = []
+    for key in ("passed", "solved"):
+        if key in row and row[key] is not None:
+            if not isinstance(row[key], bool):
+                raise ValueError(f"{source} row {idx}: {key} must be bool")
+            outcomes.append(row[key])
+    if "verdict" in row and row["verdict"] is not None:
+        verdict = row["verdict"]
+        if not isinstance(verdict, str):
+            raise ValueError(f"{source} row {idx}: verdict must be str")
+        v = verdict.strip().lower()
+        if v == "pass":
+            outcomes.append(True)
+        elif v in _FAIL_VERDICTS:
+            outcomes.append(False)
+        else:
+            raise ValueError(f"{source} row {idx}: unknown verdict {verdict!r}")
+
+    if not outcomes:
+        raise ValueError(f"{source} row {idx}: missing passed/solved/verdict field")
+    if len(set(outcomes)) > 1:
+        raise ValueError(f"{source} row {idx}: contradictory pass/fail fields for {task_id!r}")
+    return task_id, outcomes[0]
+
+
+def _load_eval_outcomes(path: Path) -> tuple[dict[str, bool], str]:
+    if not path.is_file():
+        raise ValueError(f"eval results file not found: {path}")
+    raw = path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    text = raw.decode("utf-8")
+    if path.suffix.lower() == ".json":
+        obj = _strict_json_loads(text)
+        rows = obj if isinstance(obj, list) else obj.get("results", obj.get("tasks"))
+        if not isinstance(rows, list):
+            raise ValueError(f"{path}: expected list of per-task eval rows")
+    else:
+        rows = [_strict_json_loads(line) for line in text.splitlines() if line.strip()]
+    if not rows:
+        raise ValueError(f"{path}: eval results file is empty")
+    outcomes: dict[str, bool] = {}
+    for idx, row in enumerate(rows):
+        tid, passed = _extract_eval_outcome(row, idx, path)
+        if tid in outcomes:
+            raise ValueError(f"{path}: duplicate task_id {tid!r}")
+        outcomes[tid] = passed
+    return outcomes, digest
+
+
+def compute_paired_pass_at_1(
+    baseline_path: Path,
+    post_path: Path,
+    train_task_ids: set[str] | None = None,
+) -> dict[str, Any]:
+    """Compute paired OptBench pass@1 delta and exact two-sided McNemar test."""
+    import eval_artifacts
+    import winners_curse
+
+    eval_artifacts.require_distinct_paths({
+        "baseline_eval": baseline_path,
+        "post_eval": post_path,
+    })
+    base_map, base_sha = _load_eval_outcomes(baseline_path)
+    post_map, post_sha = _load_eval_outcomes(post_path)
+
+    base_ids, post_ids = set(base_map), set(post_map)
+    if base_ids != post_ids:
+        missing_post = sorted(base_ids - post_ids)[:5]
+        missing_base = sorted(post_ids - base_ids)[:5]
+        raise ValueError(
+            f"baseline and post eval task sets differ "
+            f"(missing_in_post={missing_post}, missing_in_baseline={missing_base})"
+        )
+
+    overlap = sorted((train_task_ids or set()) & base_ids)
+    if overlap:
+        raise ValueError(
+            f"train/eval task_id overlap detected ({len(overlap)} tasks): {overlap[:5]}"
+        )
+
+    task_ids = sorted(base_ids)
+    b_gain = 0
+    c_reg = 0
+    base_passed = 0
+    post_passed = 0
+    per_task: list[dict[str, Any]] = []
+    for tid in task_ids:
+        bp, pp = base_map[tid], post_map[tid]
+        base_passed += int(bp)
+        post_passed += int(pp)
+        if not bp and pp:
+            b_gain += 1
+            transition = "gain"
+        elif bp and not pp:
+            c_reg += 1
+            transition = "regression"
+        elif bp and pp:
+            transition = "both_pass"
+        else:
+            transition = "both_fail"
+        per_task.append({
+            "task_id": tid,
+            "baseline_passed": bp,
+            "post_passed": pp,
+            "transition": transition,
+        })
+
+    n = len(task_ids)
+    base_rate = base_passed / n
+    post_rate = post_passed / n
+    return {
+        "measured": True,
+        "baseline_path": str(baseline_path),
+        "baseline_sha256": base_sha,
+        "post_path": str(post_path),
+        "post_sha256": post_sha,
+        "tasks_evaluated": n,
+        "train_eval_overlap_count": 0,
+        "baseline_passed": base_passed,
+        "post_passed": post_passed,
+        "baseline_pass_at_1": base_rate,
+        "post_pass_at_1": post_rate,
+        "pass_at_1_delta": post_rate - base_rate,
+        "mcnemar_b_gain": b_gain,
+        "mcnemar_c_regression": c_reg,
+        "mcnemar_p_value": winners_curse.mcnemar_exact_two_sided(b_gain, c_reg),
+        "per_task": per_task,
+    }
 
 
 def pairs_from_rows(rows) -> tuple[list[dict], int]:
@@ -294,6 +717,190 @@ def _seq_logp(model, input_ids: list[int], n_completion: int, device):
     return token_lp[0, -n_completion:].sum()
 
 
+def evaluate_pairwise_policy(
+    model,
+    ref,
+    encoded: list[dict[str, Any]],
+    device: str,
+) -> dict[str, Any]:
+    """Score policy preference pass@1 and DPO margins across encoded pairs."""
+    import torch
+
+    if not encoded:
+        raise ValueError("cannot evaluate empty encoded pair list")
+
+    was_training = model.training
+    model.eval()
+    rows: list[dict[str, Any]] = []
+    try:
+        with torch.no_grad():
+            for enc in sorted(encoded, key=lambda e: e["pair_index"]):
+                pol_c = _seq_logp(
+                    model, enc["prompt_ids"] + enc["chosen_ids"],
+                    len(enc["chosen_ids"]), device,
+                )
+                pol_r = _seq_logp(
+                    model, enc["prompt_ids"] + enc["rejected_ids"],
+                    len(enc["rejected_ids"]), device,
+                )
+                pol_c_val, pol_r_val = float(pol_c.item()), float(pol_r.item())
+                raw_margin = pol_c_val - pol_r_val
+                logratio_margin: float | None = None
+                if ref is not None:
+                    if "ref_logps" not in enc:
+                        enc["ref_logps"] = (
+                            _seq_logp(
+                                ref, enc["prompt_ids"] + enc["chosen_ids"],
+                                len(enc["chosen_ids"]), device,
+                            ),
+                            _seq_logp(
+                                ref, enc["prompt_ids"] + enc["rejected_ids"],
+                                len(enc["rejected_ids"]), device,
+                            ),
+                        )
+                    ref_c, ref_r = enc["ref_logps"]
+                    logratio_margin = float(
+                        ((pol_c - ref_c) - (pol_r - ref_r)).item()
+                    )
+                for label, val in (
+                    ("pol_c", pol_c_val),
+                    ("pol_r", pol_r_val),
+                    ("raw_margin", raw_margin),
+                ):
+                    if not math.isfinite(val):
+                        raise ValueError(f"non-finite {label} on {enc['pair_id']}")
+                if logratio_margin is not None and not math.isfinite(logratio_margin):
+                    raise ValueError(f"non-finite logratio_margin on {enc['pair_id']}")
+                rows.append({
+                    "pair_index": enc["pair_index"],
+                    "pair_id": enc["pair_id"],
+                    "task_id": enc.get("task_id"),
+                    "logp_chosen": pol_c_val,
+                    "logp_rejected": pol_r_val,
+                    "raw_margin": raw_margin,
+                    "dpo_logratio_margin": logratio_margin,
+                    "prefers_chosen": pol_c_val > pol_r_val,
+                })
+    finally:
+        model.train(was_training)
+
+    n = len(rows)
+    pref_pass = sum(1 for r in rows if r["prefers_chosen"]) / n
+    mean_raw = sum(r["raw_margin"] for r in rows) / n
+    mean_logratio = (
+        sum(r["dpo_logratio_margin"] for r in rows) / n
+        if ref is not None else None
+    )
+    return {
+        "pairs_evaluated": n,
+        "preference_pass_at_1": pref_pass,
+        "mean_raw_margin": mean_raw,
+        "mean_dpo_logratio_margin": mean_logratio,
+        "per_pair": rows,
+    }
+
+
+def build_pass_at_1_delta_receipt(
+    *,
+    dataset_info: dict[str, Any],
+    encoded_count: int,
+    training_cfg: dict[str, Any],
+    history: list[dict[str, Any]],
+    pre_eval: dict[str, Any],
+    post_eval: dict[str, Any],
+    optbench_eval: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Assemble a strict, finite pass@1 delta receipt for contrastive DPO."""
+    if not history:
+        raise ValueError("training history must be non-empty")
+    initial_loss = float(history[0]["loss"])
+    final_loss = float(history[-1]["loss"])
+    if not (math.isfinite(initial_loss) and math.isfinite(final_loss)):
+        raise ValueError("non-finite training loss")
+
+    pre_by_id = {r["pair_id"]: r for r in pre_eval["per_pair"]}
+    per_pair: list[dict[str, Any]] = []
+    for post_r in post_eval["per_pair"]:
+        pre_r = pre_by_id[post_r["pair_id"]]
+        per_pair.append({
+            "pair_index": post_r["pair_index"],
+            "pair_id": post_r["pair_id"],
+            "task_id": post_r["task_id"],
+            "pre_raw_margin": pre_r["raw_margin"],
+            "post_raw_margin": post_r["raw_margin"],
+            "raw_margin_delta": post_r["raw_margin"] - pre_r["raw_margin"],
+            "post_dpo_logratio_margin": post_r["dpo_logratio_margin"],
+            "pre_prefers_chosen": pre_r["prefers_chosen"],
+            "post_prefers_chosen": post_r["prefers_chosen"],
+        })
+
+    pw_delta = post_eval["preference_pass_at_1"] - pre_eval["preference_pass_at_1"]
+    pairwise_block = {
+        "pairs_evaluated": post_eval["pairs_evaluated"],
+        "pre_preference_pass_at_1": pre_eval["preference_pass_at_1"],
+        "post_preference_pass_at_1": post_eval["preference_pass_at_1"],
+        "preference_pass_at_1_delta": pw_delta,
+        "pre_mean_raw_margin": pre_eval["mean_raw_margin"],
+        "post_mean_raw_margin": post_eval["mean_raw_margin"],
+        "mean_raw_margin_delta": post_eval["mean_raw_margin"] - pre_eval["mean_raw_margin"],
+        "post_mean_dpo_logratio_margin": post_eval["mean_dpo_logratio_margin"],
+        "per_pair": per_pair,
+    }
+
+    if optbench_eval is not None:
+        optbench_block = optbench_eval
+        summary = {
+            "metric_source": "optbench_paired_eval",
+            "pre_pass_at_1": optbench_eval["baseline_pass_at_1"],
+            "post_pass_at_1": optbench_eval["post_pass_at_1"],
+            "delta": optbench_eval["pass_at_1_delta"],
+            "lift_observed": optbench_eval["pass_at_1_delta"] > 0.0,
+        }
+    else:
+        optbench_block = {
+            "measured": False,
+            "reason": (
+                "no external --baseline-eval/--post-eval JSONL supplied; "
+                "pairwise_contrastive_eval reports in-loop preference pass@1 delta only"
+            ),
+            "baseline_pass_at_1": None,
+            "post_pass_at_1": None,
+            "pass_at_1_delta": None,
+        }
+        summary = {
+            "metric_source": "pairwise_policy_preference",
+            "pre_pass_at_1": pre_eval["preference_pass_at_1"],
+            "post_pass_at_1": post_eval["preference_pass_at_1"],
+            "delta": pw_delta,
+            "lift_observed": pw_delta > 0.0,
+        }
+
+    receipt = {
+        "schema": PASS_AT_1_RECEIPT_SCHEMA,
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "dataset": {
+            "path": dataset_info["path"],
+            "sha256": dataset_info["sha256"],
+            "pair_count": dataset_info["pair_count"],
+            "encoded_count": encoded_count,
+            "coverage": dataset_info["coverage"],
+        },
+        "training": {
+            **training_cfg,
+            "initial_loss": initial_loss,
+            "final_loss": final_loss,
+            "loss_delta": final_loss - initial_loss,
+            "epoch_history": history,
+        },
+        "pairwise_contrastive_eval": pairwise_block,
+        "optbench_pass_at_1": optbench_block,
+        "pass_at_1_delta_summary": summary,
+        "status": "pass" if summary["lift_observed"] else "fail_no_lift",
+    }
+    _assert_finite_tree(receipt, "receipt")
+    return receipt
+
+
 # ------------------------------------------------------------------ main
 
 def sha256_file(p: Path) -> str:
@@ -339,8 +946,22 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--model", required=True)
     ap.add_argument("--ref-model", default=None,
                     help="DPO reference; defaults to a frozen copy of --model")
-    ap.add_argument("--corpus", required=True, help="file or dir of .jsonl")
+    ap.add_argument("--corpus", default=None, help="file or dir of .jsonl")
+    ap.add_argument("--dataset-31", default=None,
+                    help="strict Goal G44 31-pair contrastive DPO dataset "
+                    "(.jsonl, .json, or .yaml/.yml); fails closed (exit 44) "
+                    "on count, integrity, or contamination errors")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--receipt-out", default=None,
+                    help="path for the pass@1 delta receipt JSON "
+                    "(defaults to <out>/pass_at_1_delta_receipt.json in "
+                    "--dataset-31 or eval-receipt mode)")
+    ap.add_argument("--baseline-eval", default=None,
+                    help="pre-DPO per-task OptBench eval JSONL/JSON for paired pass@1 delta")
+    ap.add_argument("--post-eval", default=None,
+                    help="post-DPO per-task OptBench eval JSONL/JSON for paired pass@1 delta")
+    ap.add_argument("--require-lift", action="store_true",
+                    help="exit 44 if the emitted pass@1 delta receipt shows no positive lift")
     ap.add_argument("--objective", choices=["dpo", "simpo"], default="dpo")
     ap.add_argument("--beta", type=float, default=None,
                     help="logit scale (default 0.1 dpo / 10.0 simpo)")
@@ -352,6 +973,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="think-block word cap for the shaping reward")
     ap.add_argument("--lora", type=int, default=16,
                     help="LoRA rank (0 = full fine-tune)")
+    ap.add_argument("--target-modules", default="all-linear",
+                    help="LoRA target modules (default all-linear; comma-separated "
+                    "names like q_proj,o_proj or a PEFT regex)")
     ap.add_argument("--lr", type=float, default=5e-7)
     ap.add_argument("--optimizer", choices=["adamw", "rc-muon", "wave-muon"],
                     default="adamw",
@@ -370,17 +994,56 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--seed", type=int, default=10815)
     args = ap.parse_args(argv)
 
+    if bool(args.corpus) == bool(args.dataset_31):
+        ap.error("specify exactly one of --corpus or --dataset-31")
+    if bool(args.baseline_eval) != bool(args.post_eval):
+        ap.error("--baseline-eval and --post-eval must be supplied together")
+    if args.epochs < 1 or args.grad_accum < 1:
+        ap.error("--epochs and --grad-accum must be >= 1")
+
+    try:
+        target_modules = parse_target_modules(args.target_modules)
+    except ValueError as exc:
+        ap.error(str(exc))
+
+    dataset_info: dict[str, Any] | None = None
+    if args.dataset_31:
+        try:
+            dataset_info = load_contrastive_dpo_31(Path(args.dataset_31))
+        except (ValueError, OSError) as exc:
+            log(f"31-pair dataset refused: {exc}")
+            return GATE_REFUSAL_EXIT
+        pairs = dataset_info["pairs"]
+        skipped = 0
+    else:
+        pairs, skipped = load_pairs(Path(args.corpus))
+        if not pairs:
+            log("no preference pairs — nothing to train")
+            return 1
+
+    train_task_ids = {p["task_id"] for p in pairs if p.get("task_id")}
+    optbench_eval: dict[str, Any] | None = None
+    if args.baseline_eval and args.post_eval:
+        try:
+            optbench_eval = compute_paired_pass_at_1(
+                Path(args.baseline_eval),
+                Path(args.post_eval),
+                train_task_ids=train_task_ids,
+            )
+        except (ValueError, OSError) as exc:
+            log(f"paired eval refused: {exc}")
+            return GATE_REFUSAL_EXIT
+
+    emit_receipt = bool(
+        args.dataset_31 or args.receipt_out or optbench_eval is not None
+    )
+
     import torch
 
     device = args.device
     if device == "auto":
         device = ("cuda" if torch.cuda.is_available()
                   else "mps" if torch.backends.mps.is_available() else "cpu")
-
-    pairs, skipped = load_pairs(Path(args.corpus))
-    if not pairs:
-        log("no preference pairs — nothing to train")
-        return 1
 
     from transformers import AutoModelForCausalLM, AutoTokenizer
     tokenizer = AutoTokenizer.from_pretrained(args.model)
@@ -390,7 +1053,7 @@ def main(argv: list[str] | None = None) -> int:
         from peft import LoraConfig, get_peft_model
         model = get_peft_model(model, LoraConfig(
             r=args.lora, lora_alpha=args.lora * 2,
-            target_modules="all-linear"))
+            target_modules=target_modules))
     model.train()
 
     ref = None
@@ -406,18 +1069,36 @@ def main(argv: list[str] | None = None) -> int:
     opt, opt_step = make_optimizer(model.named_parameters(), args)
 
     encoded = []
-    for pair in pairs:
+    for idx, pair in enumerate(pairs):
         enc = encode_pair(tokenizer, pair, args.max_prompt,
                           args.max_completion)
         if enc is None:
             skipped += 1
             continue
+        enc["pair_index"] = pair.get("pair_index", idx)
+        enc["pair_id"] = pair.get("pair_id", f"pair-{idx:02d}")
+        enc["task_id"] = pair.get("task_id")
         enc["margin"] = args.shape_weight * shaping_margin(
             _prompt_text(pair), pair["chosen"], pair["rejected"],
             cap_words=args.think_cap)
         encoded.append(enc)
     log(f"{len(encoded)} pairs encoded ({skipped} skipped), "
         f"objective={args.objective} beta={beta:g} device={device}")
+
+    if args.dataset_31 and len(encoded) != CONTRASTIVE_DPO_31_COUNT:
+        log(
+            f"31-pair encoding refused: expected {CONTRASTIVE_DPO_31_COUNT} "
+            f"encoded pairs, got {len(encoded)}"
+        )
+        return GATE_REFUSAL_EXIT
+    if not encoded:
+        log("no encoded preference pairs — nothing to train")
+        return 1
+
+    pre_eval = (
+        evaluate_pairwise_policy(model, ref, encoded, device)
+        if emit_receipt else None
+    )
 
     def lp(enc, name, m=model):
         ids = enc["prompt_ids"] + enc[name + "_ids"]
@@ -430,11 +1111,13 @@ def main(argv: list[str] | None = None) -> int:
         opt.zero_grad()
         window_tokens = 0
         for i, enc in enumerate(encoded):
-
             if args.objective == "dpo":
-                if epoch == 0:
+                if "ref_logps" not in enc:
                     with torch.no_grad():
-                        enc["ref_logps"] = (lp(enc, "chosen", ref), lp(enc, "rejected", ref))
+                        enc["ref_logps"] = (
+                            lp(enc, "chosen", ref),
+                            lp(enc, "rejected", ref),
+                        )
                 ref_c, ref_r = enc["ref_logps"]
                 loss, m = dpo_loss(
                     lp(enc, "chosen"), lp(enc, "rejected"),
@@ -447,8 +1130,12 @@ def main(argv: list[str] | None = None) -> int:
                     torch.as_tensor(float(len(enc["rejected_ids"])),
                                     device=device),
                     beta, args.gamma, enc["margin"])
+            loss_val = loss.item()
+            if not math.isfinite(loss_val):
+                log(f"non-finite loss on epoch {epoch} step {i}: {loss_val!r}")
+                return GATE_REFUSAL_EXIT
             (loss / args.grad_accum).backward()
-            losses.append(loss.item())
+            losses.append(loss_val)
             accs.append(m["acc"])
             margins.append(m["margin"])
             window_tokens += len(enc["chosen_ids"]) + len(enc["rejected_ids"])
@@ -467,6 +1154,58 @@ def main(argv: list[str] | None = None) -> int:
     save_dir.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(save_dir)
     tokenizer.save_pretrained(out)
+
+    receipt: dict[str, Any] | None = None
+    receipt_path: Path | None = None
+    if emit_receipt:
+        import eval_artifacts
+
+        post_eval = evaluate_pairwise_policy(model, ref, encoded, device)
+        if dataset_info is None:
+            corpus_path = Path(args.corpus)
+            dataset_info = {
+                "path": str(corpus_path),
+                "sha256": sha256_file(corpus_path) if corpus_path.is_file() else None,
+                "pair_count": len(pairs),
+                "coverage": {
+                    "unique_tasks": len(train_task_ids),
+                    "unique_families": len({p["family"] for p in pairs if p.get("family")}),
+                    "pass_at_1_gap_pairs": sum(1 for p in pairs if p.get("pass_at_1_gap") is True),
+                },
+            }
+        receipt = build_pass_at_1_delta_receipt(
+            dataset_info=dataset_info,
+            encoded_count=len(encoded),
+            training_cfg={
+                "model": args.model,
+                "ref_model": args.ref_model or args.model if args.objective == "dpo" else None,
+                "objective": args.objective,
+                "beta": beta,
+                "gamma": args.gamma if args.objective == "simpo" else None,
+                "shape_weight": args.shape_weight,
+                "lr": args.lr,
+                "optimizer": args.optimizer,
+                "epochs": args.epochs,
+                "grad_accum": args.grad_accum,
+                "seed": args.seed,
+                "lora_r": args.lora,
+                "target_modules": target_modules,
+            },
+            history=history,
+            pre_eval=pre_eval,
+            post_eval=post_eval,
+            optbench_eval=optbench_eval,
+        )
+        receipt_path = (
+            Path(args.receipt_out)
+            if args.receipt_out
+            else out / "pass_at_1_delta_receipt.json"
+        )
+        with eval_artifacts.atomic_text(receipt_path) as fh:
+            fh.write(json.dumps(receipt, indent=2, allow_nan=False) + "\n")
+        log(f"wrote pass@1 delta receipt to {receipt_path} "
+            f"(status={receipt['status']}, delta={receipt['pass_at_1_delta_summary']['delta']:+.4f})")
+
     report = {
         "model": args.model,
         "ref_model": args.ref_model or args.model
@@ -477,6 +1216,7 @@ def main(argv: list[str] | None = None) -> int:
         "shape_weight": args.shape_weight,
         "think_cap": args.think_cap,
         "lora": args.lora,
+        "target_modules": target_modules,
         "lr": args.lr,
         "pairs_in": len(pairs),
         "skipped": skipped,
@@ -486,8 +1226,19 @@ def main(argv: list[str] | None = None) -> int:
                   for p in sorted(out.rglob("*")) if p.is_file()
                   and p.name != "report.json"},
     }
-    (out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+    if receipt_path is not None:
+        report["pass_at_1_receipt"] = {
+            "path": str(receipt_path),
+            "sha256": sha256_file(receipt_path),
+            "status": receipt["status"],
+        }
+    (out / "report.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
     log(f"saved to {save_dir} + report.json")
+
+    if args.require_lift and (
+        receipt is None or not receipt["pass_at_1_delta_summary"]["lift_observed"]
+    ):
+        return GATE_REFUSAL_EXIT
     return 0
 
 

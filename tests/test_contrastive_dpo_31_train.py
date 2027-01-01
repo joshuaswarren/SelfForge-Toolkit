@@ -1,0 +1,501 @@
+"""Tests for Goal G44: 31-pair contrastive DPO dataset loader, training loop,
+and pass@1 delta receipt emission in scripts/preference_train.py.
+
+Run: python3 -m pytest tests/test_contrastive_dpo_31_train.py
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import sys
+import types
+from pathlib import Path
+
+import pytest
+import torch
+import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+import preference_train as t
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _make_pair(idx: int, *, task_id: str | None = None,
+               chosen_text: str | None = None,
+               rejected_text: str | None = None,
+               split: str | None = None,
+               include_hashes: bool = True) -> dict:
+    tid = task_id or f"oa-pub-{idx + 1:03d}"
+    chosen = chosen_text if chosen_text is not None else f"good kernel_{idx:02d} fast pass"
+    rejected = rejected_text if rejected_text is not None else f"bad kernel_{idx:02d} slow fail"
+    meta = {
+        "chosen_run": "gen8-35b",
+        "chosen_turn": 2,
+        "chosen_verdict": "pass",
+        "chosen_speedup": 1.4,
+        "rejected_run": "gen8-12b",
+        "rejected_turn": 1,
+        "rejected_verdict": "fail",
+        "rejected_reason": "numeric_mismatch",
+        "failure_signature": "numeric_mismatch",
+        "pass_at_1_gap": True,
+    }
+    if include_hashes:
+        meta["chosen_sha256"] = _sha256_text(chosen)
+        meta["rejected_sha256"] = _sha256_text(rejected)
+    if split is not None:
+        meta["split"] = split
+    return {
+        "schema": "selfforge/contrastive-dpo-pair/v1",
+        "pair_id": f"{tid}:retry:{idx:02d}",
+        "pair_index": idx,
+        "task_id": tid,
+        "benchmark": "optbench_apple",
+        "family": f"apple_op_{idx:02d}",
+        "contrast_source": "retry_self_repair",
+        "messages": [
+            {"role": "system", "content": "Write a verified kernel."},
+            {"role": "user", "content": f"Optimize operator family_{idx:02d}."},
+        ],
+        "chosen": [{"role": "assistant", "content": chosen}],
+        "rejected": [{"role": "assistant", "content": rejected}],
+        "meta": meta,
+    }
+
+
+def _make_31_pairs() -> list[dict]:
+    return [_make_pair(i) for i in range(31)]
+
+
+def _write_jsonl(path: Path, rows: list[dict]) -> Path:
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    return path
+
+
+class _DeterministicTokenizer:
+    """Deterministic word-to-id tokenizer with distinct tokens for good/bad."""
+
+    eos_token_id = 999
+
+    def __init__(self) -> None:
+        self._vocab: dict[str, int] = {}
+
+    def _tok_id(self, word: str) -> int:
+        if word not in self._vocab:
+            self._vocab[word] = len(self._vocab) + 1
+        return self._vocab[word]
+
+    def __call__(self, text: str, add_special_tokens: bool = False) -> dict:
+        return {"input_ids": [self._tok_id(w) for w in text.split()]}
+
+    def apply_chat_template(self, messages, tokenize: bool,
+                            add_generation_prompt: bool) -> str:
+        assert tokenize is False and add_generation_prompt is True
+        return " ".join(m["content"] for m in messages) + " <|im|>"
+
+    def save_pretrained(self, path: Path) -> None:
+        (Path(path) / "tokenizer.json").write_text("{}", encoding="utf-8")
+
+
+class _TinyLM(torch.nn.Module):
+    """Real autograd LM initialized with a fixed seed for deterministic DPO."""
+
+    def __init__(self, vocab: int = 1024, dim: int = 16, seed: int = 7) -> None:
+        super().__init__()
+        gen = torch.Generator().manual_seed(seed)
+        self.emb = torch.nn.Embedding(vocab, dim)
+        self.head = torch.nn.Linear(dim, vocab)
+        with torch.no_grad():
+            self.emb.weight.copy_(torch.randn(vocab, dim, generator=gen) * 0.1)
+            self.head.weight.copy_(torch.randn(vocab, dim, generator=gen) * 0.1)
+            self.head.bias.zero_()
+
+    def forward(self, input_ids: torch.Tensor):
+        return types.SimpleNamespace(logits=self.head(self.emb(input_ids)))
+
+
+@pytest.fixture
+def dpo_harness(monkeypatch):
+    calls: list[tuple] = []
+
+    class FakeAutoModel:
+        @staticmethod
+        def from_pretrained(path, torch_dtype=None):
+            calls.append(("load", path))
+            m = _TinyLM()
+            m.save_pretrained = lambda d: (
+                Path(d).mkdir(parents=True, exist_ok=True),
+                (Path(d) / "adapter_model.safetensors").write_text("weights"),
+            )
+            return m
+
+    class FakeAutoTokenizer:
+        @staticmethod
+        def from_pretrained(path):
+            return _DeterministicTokenizer()
+
+    class FakeLoraConfig:
+        def __init__(self, r, lora_alpha, target_modules):
+            self.r = r
+            self.lora_alpha = lora_alpha
+            self.target_modules = target_modules
+
+    def fake_get_peft_model(model, cfg):
+        calls.append(("peft", cfg.r, cfg.lora_alpha, cfg.target_modules))
+        return model
+
+    monkeypatch.setitem(sys.modules, "transformers", types.SimpleNamespace(
+        AutoModelForCausalLM=FakeAutoModel,
+        AutoTokenizer=FakeAutoTokenizer,
+    ))
+    monkeypatch.setitem(sys.modules, "peft", types.SimpleNamespace(
+        LoraConfig=FakeLoraConfig,
+        get_peft_model=fake_get_peft_model,
+    ))
+    return calls
+
+
+# ------------------------------------------------ 31-pair dataset loader tests
+
+def test_load_contrastive_dpo_31_loads_jsonl_json_and_yaml(tmp_path):
+    rows = _make_31_pairs()
+    jsonl_path = _write_jsonl(tmp_path / "dpo31.jsonl", rows)
+    json_path = tmp_path / "dpo31.json"
+    json_path.write_text(json.dumps({
+        "schema": "selfforge/contrastive-dpo-31/v1",
+        "pair_count": 31,
+        "pairs": rows,
+    }), encoding="utf-8")
+    yaml_path = tmp_path / "dpo31.yaml"
+    yaml_path.write_text(yaml.safe_dump({
+        "schema": "selfforge/contrastive-dpo-31/v1",
+        "pair_count": 31,
+        "pairs": rows,
+    }), encoding="utf-8")
+
+    for path in (jsonl_path, json_path, yaml_path):
+        loaded = t.load_contrastive_dpo_31(path)
+        assert loaded["pair_count"] == 31
+        assert len(loaded["pairs"]) == 31
+        assert loaded["sha256"] == t.sha256_file(path)
+        assert loaded["coverage"]["unique_tasks"] == 31
+        assert loaded["coverage"]["unique_families"] == 31
+        assert loaded["coverage"]["pass_at_1_gap_pairs"] == 31
+        assert loaded["pairs"][0]["pair_id"] == "oa-pub-001:retry:00"
+        assert loaded["pairs"][0]["task_id"] == "oa-pub-001"
+        assert loaded["pairs"][0]["prompt_is_messages"] is True
+
+
+def test_load_contrastive_dpo_31_accepts_flat_31_pairs(tmp_path):
+    rows = [
+        {"prompt": f"opt {i}", "chosen": f"fast {i}", "rejected": f"slow {i}"}
+        for i in range(31)
+    ]
+    path = _write_jsonl(tmp_path / "flat31.jsonl", rows)
+    loaded = t.load_contrastive_dpo_31(path)
+    assert loaded["pair_count"] == 31
+    assert loaded["pairs"][30]["prompt_is_messages"] is False
+    assert loaded["pairs"][30]["pair_index"] == 30
+
+
+@pytest.mark.parametrize("count", [0, 30, 32])
+def test_load_contrastive_dpo_31_rejects_wrong_pair_count(tmp_path, count):
+    rows = [_make_pair(i) for i in range(count)]
+    path = _write_jsonl(tmp_path / f"dpo_{count}.jsonl", rows)
+    with pytest.raises(ValueError, match="31"):
+        t.load_contrastive_dpo_31(path)
+
+
+def test_load_contrastive_dpo_31_rejects_identical_chosen_and_rejected(tmp_path):
+    rows = _make_31_pairs()
+    rows[5] = _make_pair(5, chosen_text="same code", rejected_text="same code")
+    path = _write_jsonl(tmp_path / "dup_side.jsonl", rows)
+    with pytest.raises(ValueError, match="distinct"):
+        t.load_contrastive_dpo_31(path)
+
+
+def test_load_contrastive_dpo_31_rejects_duplicate_pair_id(tmp_path):
+    rows = _make_31_pairs()
+    rows[10]["pair_id"] = rows[0]["pair_id"]
+    path = _write_jsonl(tmp_path / "dup_id.jsonl", rows)
+    with pytest.raises(ValueError, match="duplicate pair_id"):
+        t.load_contrastive_dpo_31(path)
+
+
+@pytest.mark.parametrize("bad_task_id", [
+    "v5-hld-001", "v5-cfm-002", "apl-hld-003", "apl-knw-004", "canary-005",
+])
+def test_load_contrastive_dpo_31_refuses_heldout_contamination(tmp_path, bad_task_id):
+    rows = _make_31_pairs()
+    rows[3] = _make_pair(3, task_id=bad_task_id)
+    path = _write_jsonl(tmp_path / "leak.jsonl", rows)
+    with pytest.raises(ValueError, match="held-out|contaminated|forbidden"):
+        t.load_contrastive_dpo_31(path)
+
+
+def test_load_contrastive_dpo_31_refuses_non_public_split(tmp_path):
+    rows = _make_31_pairs()
+    rows[2] = _make_pair(2, split="heldout")
+    path = _write_jsonl(tmp_path / "bad_split.jsonl", rows)
+    with pytest.raises(ValueError, match="split"):
+        t.load_contrastive_dpo_31(path)
+
+
+def test_load_contrastive_dpo_31_refuses_tampered_sha256(tmp_path):
+    rows = _make_31_pairs()
+    rows[0]["meta"]["chosen_sha256"] = "0" * 64
+    path = _write_jsonl(tmp_path / "tampered.jsonl", rows)
+    with pytest.raises(ValueError, match="sha256"):
+        t.load_contrastive_dpo_31(path)
+
+
+def test_load_contrastive_dpo_31_refuses_non_finite_json(tmp_path):
+    rows = _make_31_pairs()
+    raw_lines = [json.dumps(r) for r in rows]
+    raw_lines[0] = raw_lines[0].replace("1.4", "NaN")
+    path = tmp_path / "nan.jsonl"
+    path.write_text("\n".join(raw_lines) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="non-finite|NaN"):
+        t.load_contrastive_dpo_31(path)
+
+
+# ------------------------------------------- paired OptBench pass@1 & McNemar
+
+def test_compute_paired_pass_at_1_computes_delta_and_mcnemar(tmp_path):
+    base_rows = [{"task_id": f"v5-hld-{i:03d}", "passed": i < 10} for i in range(20)]
+    post_rows = [{"task_id": f"v5-hld-{i:03d}", "passed": i < 16} for i in range(20)]
+    base_path = _write_jsonl(tmp_path / "base.jsonl", base_rows)
+    post_path = _write_jsonl(tmp_path / "post.jsonl", post_rows)
+
+    res = t.compute_paired_pass_at_1(
+        base_path, post_path, train_task_ids={f"oa-pub-{i:03d}" for i in range(1, 32)}
+    )
+    assert res["measured"] is True
+    assert res["tasks_evaluated"] == 20
+    assert res["baseline_passed"] == 10
+    assert res["post_passed"] == 16
+    assert res["baseline_pass_at_1"] == pytest.approx(0.5)
+    assert res["post_pass_at_1"] == pytest.approx(0.8)
+    assert res["pass_at_1_delta"] == pytest.approx(0.3)
+    assert res["mcnemar_b_gain"] == 6
+    assert res["mcnemar_c_regression"] == 0
+    assert res["mcnemar_p_value"] == pytest.approx(2 / 64)
+    assert res["train_eval_overlap_count"] == 0
+
+
+def test_compute_paired_pass_at_1_refuses_train_eval_overlap(tmp_path):
+    base_rows = [{"task_id": "oa-pub-001", "verdict": "fail"}]
+    post_rows = [{"task_id": "oa-pub-001", "verdict": "pass"}]
+    base_path = _write_jsonl(tmp_path / "base.jsonl", base_rows)
+    post_path = _write_jsonl(tmp_path / "post.jsonl", post_rows)
+    with pytest.raises(ValueError, match="overlap"):
+        t.compute_paired_pass_at_1(base_path, post_path, train_task_ids={"oa-pub-001"})
+
+
+# ------------------------------------------- end-to-end 31-pair DPO training
+
+def test_main_contrastive_dpo_31_loads_trains_and_emits_receipt(dpo_harness, tmp_path):
+    dataset = _write_jsonl(tmp_path / "dpo31.jsonl", _make_31_pairs())
+    out = tmp_path / "run_dpo31"
+    rc = t.main([
+        "--model", "fake/gemma-4-12b-it",
+        "--dataset-31", str(dataset),
+        "--out", str(out),
+        "--objective", "dpo",
+        "--lora", "6",
+        "--target-modules", "q_proj,o_proj",
+        "--lr", "5e-2",
+        "--epochs", "3",
+        "--grad-accum", "1",
+        "--device", "cpu",
+        "--seed", "42",
+    ])
+    assert rc == 0
+
+    # Verify LoRA target modules wired without k_proj
+    assert ("peft", 6, 12, ["q_proj", "o_proj"]) in dpo_harness
+
+    receipt_path = out / "pass_at_1_delta_receipt.json"
+    assert receipt_path.exists()
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert receipt["schema"] == "selfforge/contrastive-dpo-pass-at-1-receipt/v1"
+    assert receipt["dataset"]["pair_count"] == 31
+    assert receipt["dataset"]["encoded_count"] == 31
+    assert receipt["dataset"]["sha256"] == t.sha256_file(dataset)
+    assert receipt["training"]["lora_r"] == 6
+    assert receipt["training"]["target_modules"] == ["q_proj", "o_proj"]
+    assert math.isfinite(receipt["training"]["initial_loss"])
+    assert math.isfinite(receipt["training"]["final_loss"])
+    assert receipt["training"]["final_loss"] < receipt["training"]["initial_loss"]
+
+    pw = receipt["pairwise_contrastive_eval"]
+    assert pw["pairs_evaluated"] == 31
+    assert len(pw["per_pair"]) == 31
+    assert pw["post_preference_pass_at_1"] > pw["pre_preference_pass_at_1"]
+    assert pw["preference_pass_at_1_delta"] > 0.0
+    assert pw["post_mean_dpo_logratio_margin"] > 0.0
+
+    summary = receipt["pass_at_1_delta_summary"]
+    assert summary["metric_source"] == "pairwise_policy_preference"
+    assert summary["delta"] == pytest.approx(pw["preference_pass_at_1_delta"])
+    assert summary["lift_observed"] is True
+    assert receipt["status"] == "pass"
+
+    report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    assert report["pairs_in"] == 31
+    assert report["encoded"] == 31
+    assert report["pass_at_1_receipt"]["sha256"] == t.sha256_file(receipt_path)
+
+
+def test_main_contrastive_dpo_31_with_paired_optbench_eval_receipt(dpo_harness, tmp_path):
+    dataset = _write_jsonl(tmp_path / "dpo31.jsonl", _make_31_pairs())
+    base_eval = _write_jsonl(
+        tmp_path / "base_eval.jsonl",
+        [{"task_id": f"v5-hld-{i:03d}", "verdict": "pass" if i < 5 else "fail"}
+         for i in range(10)],
+    )
+    post_eval = _write_jsonl(
+        tmp_path / "post_eval.jsonl",
+        [{"task_id": f"v5-hld-{i:03d}", "verdict": "pass" if i < 8 else "fail"}
+         for i in range(10)],
+    )
+    receipt_out = tmp_path / "custom_receipt.json"
+    rc = t.main([
+        "--model", "fake/gemma-4-12b-it",
+        "--dataset-31", str(dataset),
+        "--baseline-eval", str(base_eval),
+        "--post-eval", str(post_eval),
+        "--receipt-out", str(receipt_out),
+        "--out", str(tmp_path / "run_eval"),
+        "--lr", "1e-2",
+        "--epochs", "1",
+        "--grad-accum", "1",
+        "--device", "cpu",
+        "--require-lift",
+    ])
+    assert rc == 0
+    receipt = json.loads(receipt_out.read_text(encoding="utf-8"))
+    ob = receipt["optbench_pass_at_1"]
+    assert ob["measured"] is True
+    assert ob["tasks_evaluated"] == 10
+    assert ob["pass_at_1_delta"] == pytest.approx(0.3)
+    assert ob["train_eval_overlap_count"] == 0
+    assert receipt["pass_at_1_delta_summary"]["metric_source"] == "optbench_paired_eval"
+    assert receipt["pass_at_1_delta_summary"]["delta"] == pytest.approx(0.3)
+    assert receipt["pass_at_1_delta_summary"]["lift_observed"] is True
+    assert receipt["status"] == "pass"
+
+
+def test_main_contrastive_dpo_31_records_no_lift_as_fail_and_gates(dpo_harness, tmp_path):
+    dataset = _write_jsonl(tmp_path / "dpo31.jsonl", _make_31_pairs())
+    base_eval = _write_jsonl(
+        tmp_path / "base_eval.jsonl",
+        [{"task_id": f"v5-hld-{i:03d}", "passed": i < 5} for i in range(10)],
+    )
+    post_eval = _write_jsonl(
+        tmp_path / "post_eval.jsonl",
+        [{"task_id": f"v5-hld-{i:03d}", "passed": i < 5} for i in range(10)],
+    )
+    out = tmp_path / "run_nolift"
+    rc = t.main([
+        "--model", "fake/gemma-4-12b-it",
+        "--dataset-31", str(dataset),
+        "--baseline-eval", str(base_eval),
+        "--post-eval", str(post_eval),
+        "--out", str(out),
+        "--epochs", "1",
+        "--grad-accum", "1",
+        "--device", "cpu",
+        "--require-lift",
+    ])
+    assert rc == 44
+    receipt = json.loads((out / "pass_at_1_delta_receipt.json").read_text(encoding="utf-8"))
+    assert receipt["pass_at_1_delta_summary"]["delta"] == pytest.approx(0.0)
+    assert receipt["pass_at_1_delta_summary"]["lift_observed"] is False
+    assert receipt["status"] == "fail_no_lift"
+
+
+def test_main_contrastive_dpo_31_fails_closed_on_30_pairs(dpo_harness, tmp_path):
+    dataset = _write_jsonl(tmp_path / "dpo30.jsonl", _make_31_pairs()[:30])
+    out = tmp_path / "run_30"
+    rc = t.main([
+        "--model", "fake/gemma-4-12b-it",
+        "--dataset-31", str(dataset),
+        "--out", str(out),
+        "--device", "cpu",
+    ])
+    assert rc == 44
+    assert not (out / "pass_at_1_delta_receipt.json").exists()
+    assert dpo_harness == []  # failed before loading any model weights
+
+
+def test_load_contrastive_dpo_31_refuses_conflicting_task_id_and_split(tmp_path):
+    rows = _make_31_pairs()
+    rows[0]["meta"]["task_id"] = "v5-hld-001"
+    p1 = _write_jsonl(tmp_path / "conflict_tid.jsonl", rows)
+    with pytest.raises(ValueError, match="conflicting task_id"):
+        t.load_contrastive_dpo_31(p1)
+
+    rows2 = _make_31_pairs()
+    rows2[0]["split"] = "public"
+    rows2[0]["meta"]["split"] = "heldout"
+    p2 = _write_jsonl(tmp_path / "conflict_split.jsonl", rows2)
+    with pytest.raises(ValueError, match="conflicting split"):
+        t.load_contrastive_dpo_31(p2)
+
+
+def test_compute_paired_pass_at_1_refuses_same_file_and_errored_never_passes(tmp_path):
+    base_rows = [
+        {"task_id": "v5-hld-001", "verdict": "error"},
+        {"task_id": "v5-hld-002", "verdict": "skipped"},
+    ]
+    post_rows = [
+        {"task_id": "v5-hld-001", "verdict": "pass"},
+        {"task_id": "v5-hld-002", "verdict": "error"},
+    ]
+    p_base = _write_jsonl(tmp_path / "b.jsonl", base_rows)
+    p_post = _write_jsonl(tmp_path / "p.jsonl", post_rows)
+    with pytest.raises(ValueError, match="same file"):
+        t.compute_paired_pass_at_1(p_base, p_base)
+    res = t.compute_paired_pass_at_1(p_base, p_post)
+    assert res["baseline_passed"] == 0
+    assert res["post_passed"] == 1
+    assert res["pass_at_1_delta"] == pytest.approx(0.5)
+
+
+def test_main_contrastive_dpo_31_scores_frozen_ref_once_across_epochs(
+    dpo_harness, monkeypatch, tmp_path
+):
+    dataset = _write_jsonl(tmp_path / "dpo31.jsonl", _make_31_pairs())
+    orig_forward = _TinyLM.forward
+    ref_calls = 0
+
+    def counting_forward(self, input_ids):
+        nonlocal ref_calls
+        if not any(p.requires_grad for p in self.parameters()):
+            ref_calls += 1
+        return orig_forward(self, input_ids)
+
+    monkeypatch.setattr(_TinyLM, "forward", counting_forward)
+    rc = t.main([
+        "--model", "fake/gemma-4-12b-it",
+        "--dataset-31", str(dataset),
+        "--out", str(tmp_path / "run_refcache"),
+        "--epochs", "3",
+        "--grad-accum", "1",
+        "--device", "cpu",
+    ])
+    assert rc == 0
+    assert ref_calls == 62  # 31 pairs x 2 sides, cached across pre-eval, 3 epochs, post-eval
+
+
+def test_parse_target_modules():
+    assert t.parse_target_modules("all-linear") == "all-linear"
+    assert t.parse_target_modules("q_proj, o_proj") == ["q_proj", "o_proj"]
+    assert t.parse_target_modules(r".*\.(q_proj|o_proj)$") == r".*\.(q_proj|o_proj)$"
+    with pytest.raises(ValueError):
+        t.parse_target_modules("   ")

@@ -130,7 +130,9 @@ def run_gguf(path: Path, server: Path, log: Path) -> tuple[str, int]:
         command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
     ) as process:
         try:
-            deadline = time.monotonic() + 300
+            # The 34 GiB GGUF can take more than five minutes to page in
+            # from external scratch before the server reports readiness.
+            deadline = time.monotonic() + 900
             while process.poll() is None and time.monotonic() < deadline:
                 try:
                     with urlopen(base + "/health", timeout=2) as response:

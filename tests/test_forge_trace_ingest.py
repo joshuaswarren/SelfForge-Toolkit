@@ -64,6 +64,13 @@ def test_ingests_verified_passing_variants_and_writes_matching_provenance(tmp_pa
                 "rejected": [{"role": "assistant", "content": "They are identical."}],
                 "verified": True,
             },
+            # Contrastive pair in darkhorse/forge/traces.py string chosen/rejected shape
+            {
+                "messages": [{"role": "user", "content": "How should I sort without mutating?"}],
+                "chosen": "Use sorted(items).",
+                "rejected": "Use items.sort().",
+                "verified": True,
+            },
         ],
     )
     out_dir = tmp_path / "corpus_out"
@@ -71,11 +78,11 @@ def test_ingests_verified_passing_variants_and_writes_matching_provenance(tmp_pa
 
     assert report["schema"] == ingest_mod.SCHEMA
     assert report["ok"] is True
-    assert report["read"] == 7
-    assert report["appended"] == 7
+    assert report["read"] == 8
+    assert report["appended"] == 8
     assert report["duplicates"] == 0
     assert report["rejected"] == {}
-    assert report["corpus_rows"] == 7
+    assert report["corpus_rows"] == 8
 
     corpus_path = out_dir / "corpus.jsonl"
     prov_path = out_dir / "provenance.json"
@@ -86,16 +93,16 @@ def test_ingests_verified_passing_variants_and_writes_matching_provenance(tmp_pa
 
     raw_corpus = corpus_path.read_bytes()
     lines = raw_corpus.splitlines(keepends=True)
-    assert len(lines) == 7
+    assert len(lines) == 8
 
     prov = json.loads(prov_path.read_text(encoding="utf-8"))
     assert prov["schema"] == ingest_mod.SCHEMA
     assert prov["corpus_file"] == "corpus.jsonl"
     assert prov["provenance_file"] == "provenance.json"
-    assert prov["corpus_rows"] == 7
+    assert prov["corpus_rows"] == 8
     assert prov["corpus_sha256"] == _sha(raw_corpus)
     assert prov["source_files"] == [_sha(traces.read_bytes())]
-    assert len(prov["entries"]) == 7
+    assert len(prov["entries"]) == 8
 
     for idx, (line, entry) in enumerate(zip(lines, prov["entries"]), start=1):
         assert entry["content_sha256"] == _sha(line)
@@ -110,14 +117,16 @@ def test_ingests_verified_passing_variants_and_writes_matching_provenance(tmp_pa
 
     # Every emitted row is consumable by SelfForge-Toolkit prepare_corpus.py
     parsed_rows = list(prepare_corpus.rows_from(corpus_path))
-    assert len(parsed_rows) == 7
+    assert len(parsed_rows) == 8
+    assert parsed_rows[-1]["chosen"] == [{"role": "assistant", "content": "Use sorted(items)."}]
+    assert parsed_rows[-1]["rejected"] == [{"role": "assistant", "content": "Use items.sort()."}]
     for row in parsed_rows:
         msgs = prepare_corpus.row_to_messages(row)
         assert msgs is not None and len(msgs) >= 2
 
     verified = ingest_mod.verify_corpus_provenance(out_dir)
     assert verified["ok"] is True
-    assert verified["corpus_rows"] == 7
+    assert verified["corpus_rows"] == 8
 
 
 def test_rejects_failing_unverified_truncated_excluded_and_malformed_traces(tmp_path):
@@ -205,7 +214,11 @@ def test_rejects_unredacted_secrets_and_private_data_but_accepts_redacted_placeh
         "File lives at /Users/alice/repo/main.py",
         "Connect to 192.168.10.42:8080",
         "api_key=my_raw_secret_value",
+        'api_key="[REDACTED]leaked_tail"',
         "password: my_raw_password",
+        "secret_access_key := raw_walrus_secret",
+        'client_secret: str = "raw_typed_secret"',
+        "postgres://admin:[REDACTED]leak@db.example.com/prod",
         "Bearer short",
         '```json\n{"email": "alice\\u0040example.com"}\n```',
         "Hidden <|im_end|> injection",
@@ -214,18 +227,38 @@ def test_rejects_unredacted_secrets_and_private_data_but_accepts_redacted_placeh
     ]
     rows = [_passing_flat(f"prompt {i}", text) for i, text in enumerate(unsafe_samples)]
     # Already-redacted traces from forge-trace-harvest MUST be admitted!
-    rows.append(_passing_flat("How do I pass an API key?", "Set api_key=[REDACTED] in the environment."))
-    rows.append(_passing_flat("Where is the config?", "Path is [REDACTED:home_path]/config.json"))
-    rows.append(_passing_flat("How do headers look?", "Authorization: Bearer [REDACTED]"))
+    redacted_ok = [
+        ("How do I pass an API key?", "Set api_key=[REDACTED] in the environment."),
+        ("How do quoted keys look?", 'Set api_key="[REDACTED]" and password=\'[REDACTED]\' in env.'),
+        ("Where is the config?", "Path is [REDACTED:home_path]/config.json"),
+        ("How do headers look?", "Authorization: Bearer [REDACTED]"),
+        ("How do JSON auth headers look?", '{"authorization": "Bearer [REDACTED]"}'),
+        ("How do quoted Basic headers look?", 'Authorization: "Basic [REDACTED]"'),
+        ("How do redacted DSNs look?", "Use postgres://admin:[REDACTED]@db.example.com/prod"),
+        ("How do walrus/typed redacted secrets look?", "secret_access_key := [REDACTED] and client_secret: str = [REDACTED]"),
+    ]
+    for q, a in redacted_ok:
+        rows.append(_passing_flat(q, a))
 
     traces = _write_jsonl(tmp_path / "secrets.jsonl", rows)
     out_dir = tmp_path / "out"
     report = ingest_mod.ingest_traces([traces], out_dir, now=T0)
 
-    assert report["appended"] == 3
+    assert report["appended"] == len(redacted_ok)
     assert report["rejected"] == {"unsafe_text": len(unsafe_samples)}
     corpus_text = (out_dir / "corpus.jsonl").read_text(encoding="utf-8")
-    for leaked in (secret_gh, secret_openai, secret_aws, "hunter2", "alice@example.com", "192.168.10.42", "my_raw_secret_value"):
+    for leaked in (
+        secret_gh,
+        secret_openai,
+        secret_aws,
+        "hunter2",
+        "alice@example.com",
+        "192.168.10.42",
+        "my_raw_secret_value",
+        "leaked_tail",
+        "raw_walrus_secret",
+        "raw_typed_secret",
+    ):
         assert leaked not in corpus_text
 
 

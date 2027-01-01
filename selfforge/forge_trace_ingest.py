@@ -49,6 +49,8 @@ _FAIL_STATUS_RE = re.compile(
     re.IGNORECASE,
 )
 
+_REDACTED_URL_PASS = re.compile(r"://[^/\s:@]+:\[REDACTED(?::[A-Za-z0-9_]+)?\]@")
+
 _UNSAFE_TEXT = re.compile(
     r"<\||\|>|"
     r"</?(?:think(?:ing)?|analysis|reasoning|redacted_thinking|signature|bos|eos|s)\b|"
@@ -59,8 +61,10 @@ _UNSAFE_TEXT = re.compile(
     r"\.(?:internal|lan|local|home\.arpa)\b|"
     r"\bbearer\s+(?!\[REDACTED(?::[A-Za-z0-9_]+)?\](?:[\s'\",;}\])]|$))\S|"
     r"""(?<![a-z0-9])(?:api[_-]?key|secret(?:_access_key)?|password|passwd|"""
-    r"""access[_-]?token|client[_-]?secret|authorization)["']?\s*[:=]\s*"""
-    r"""(?!(?:(?:bearer|basic|token)\s+)?\[REDACTED(?::[A-Za-z0-9_]+)?\](?:[\s'",;}\])]|$))\S""",
+    r"""access[_-]?token|client[_-]?secret|authorization)["']?\s*"""
+    r"""(?>(?::\s*(?:str|bytes|string)\s*=|:=|=>|[:=])\s*)"""
+    r"""(?!(?:(?P<q>['"])(?:(?:bearer|basic|token)\s+)?\[REDACTED(?::[A-Za-z0-9_]+)?\](?P=q)|"""
+    r"""(?:(?:bearer|basic|token)\s+)?\[REDACTED(?::[A-Za-z0-9_]+)?\])(?:[\s'",;}\])]|$))\S""",
     re.IGNORECASE,
 )
 
@@ -149,6 +153,17 @@ def _check_finish_reason(row: Mapping[str, Any], meta: Mapping[str, Any] | None)
         raise TraceValidationError("truncated")
 
 
+def _has_privacy_leak(text: str) -> bool:
+    for finding in privacy.scan_text(text):
+        if finding["kind"] == "url_password":
+            span = text[finding["start"] : finding["end"]]
+            # forge-trace-harvest scrubs URL passwords in place to ://user:[REDACTED]@
+            if _REDACTED_URL_PASS.fullmatch(span):
+                continue
+        return True
+    return False
+
+
 def _check_safe_text(value: Any) -> str:
     if not isinstance(value, str) or not value.strip():
         raise TraceValidationError("invalid_payload")
@@ -160,7 +175,7 @@ def _check_safe_text(value: Any) -> str:
         visible = unicodedata.normalize("NFKC", doc)
         if any(unicodedata.category(ch) in ("Cc", "Cf", "Cs") and ch not in "\t\r\n" for ch in visible):
             raise TraceValidationError("unsafe_text")
-        if privacy.scan_text(visible) or _UNSAFE_TEXT.search(visible):
+        if _has_privacy_leak(visible) or _UNSAFE_TEXT.search(visible):
             raise TraceValidationError("unsafe_text")
     return value
 
@@ -180,17 +195,22 @@ def _clean_messages(raw_messages: Any) -> list[dict[str, str]]:
     return cleaned
 
 
+def _clean_contrastive_branch(raw_branch: Any) -> list[dict[str, str]]:
+    if isinstance(raw_branch, str):
+        return [{"role": "assistant", "content": _check_safe_text(raw_branch)}]
+    cleaned = _clean_messages(raw_branch)
+    if not any(m["role"] == "assistant" for m in cleaned):
+        raise TraceValidationError("invalid_payload")
+    return cleaned
+
+
 def _normalize_payload(row: Mapping[str, Any]) -> tuple[dict[str, Any], list[dict[str, str]]]:
     if "messages" in row:
         messages = _clean_messages(row["messages"])
         if "chosen" in row or "rejected" in row:
-            chosen = _clean_messages(row.get("chosen"))
-            rejected = _clean_messages(row.get("rejected"))
-            if (
-                not any(m["role"] == "user" for m in messages)
-                or not any(m["role"] == "assistant" for m in chosen)
-                or not any(m["role"] == "assistant" for m in rejected)
-            ):
+            chosen = _clean_contrastive_branch(row.get("chosen"))
+            rejected = _clean_contrastive_branch(row.get("rejected"))
+            if not any(m["role"] == "user" for m in messages):
                 raise TraceValidationError("invalid_payload")
             normalized = {
                 "messages": messages,

@@ -247,6 +247,11 @@ def build_holdout_audit(corpus: Path, *, v4_tasks: Path | None, canary: Path,
     benches = hygiene.heldout_benches()  # optbench-v5h, apple-heldout, held-out-math
     benches[gate.V4] = hygiene.load_bench(v4_tasks)
     benches[gate.CANARY] = hygiene.load_bench(canary)
+    # The gate also requires a screened General-5 bench; the five pinned
+    # prompts are the leak surface (ids + prompt text only).
+    benches[gate.GENERAL] = hygiene._benchmark(
+        {t["id"] for t in GENERAL_TASKS}, [t["prompt"] for t in GENERAL_TASKS],
+        hygiene.DEFAULT_NGRAM)
     report = hygiene.run_hygiene([corpus], benches, near_dedup=False)
     counts = report["counts"]
     # Map hygiene benches onto the gate's AUDIT_BENCHES names, copying the
@@ -324,7 +329,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--canary", type=Path, help="canary-50 task JSONL (Gen-8.3 only)")
     ap.add_argument("--corpus", type=Path, help="training corpus JSONL (Gen-8.3 only)")
-    ap.add_argument("--v4-tasks", type=Path, required=True,
+    ap.add_argument("--v4-tasks", type=Path,
                     help="OptBench-v4 task file (JSONL with task_id rows) screened by the holdout audit (Gen-8.3 only)")
     args = ap.parse_args(argv)
     try:

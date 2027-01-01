@@ -102,6 +102,26 @@ def test_canary_rejects_wrong_id_set(tmp_path):
         producer._load_canary(bad)
 
 
+def test_holdout_audit_screens_all_four_gate_benches(tmp_path):
+    """A synthetic clean corpus produces a gate-shaped audit with real counts."""
+    v4 = tmp_path / "v4.jsonl"
+    v4.write_text("".join(json.dumps({"task_id": t, "spec": f"kernel task {t} unique spec text"}) + "\n"
+                          for t in sorted(gate.EXPECTED[gate.V4])))
+    canary = tmp_path / "canary.jsonl"
+    canary.write_text("".join(json.dumps({"id": t, "prompt": f"canary prompt {t} unique"}) + "\n"
+                              for t in sorted(gate.EXPECTED[gate.CANARY])))
+    corpus = tmp_path / "corpus.jsonl"
+    corpus.write_text(json.dumps({"id": "r1", "messages": [
+        {"role": "user", "content": "unrelated training row about inference techniques"},
+        {"role": "assistant", "content": "answer text unrelated"}]}) + "\n")
+    audit = producer.build_holdout_audit(corpus, v4_tasks=v4, canary=canary,
+                                         corpus_sha256=hashlib.sha256(b"x").hexdigest())
+    assert audit["counts"] == {"input": 1, "clean": 1, "contaminated": 0}
+    assert {k: v["task_ids"] for k, v in audit["benches"].items()} == {
+        "general_5": 5, "coding_canary_50": 50, "optbench_v4": 60, "optbench-v5h": 42}
+    assert all(v["hits"] == 0 for v in audit["benches"].values())
+
+
 def test_run_canary_scores_substring_and_never_fabricates(tmp_path, monkeypatch):
     good = tmp_path / "canary.jsonl"
     good.write_text("".join(json.dumps({"id": f"canary-{i:02d}", "prompt": "p", "expected": "42"}) + "\n"

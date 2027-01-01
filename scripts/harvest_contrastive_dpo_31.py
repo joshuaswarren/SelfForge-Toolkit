@@ -52,6 +52,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from eval_artifacts import atomic_texts, require_distinct_paths  # noqa: E402
+import gen8_dataset_hygiene as hygiene  # noqa: E402
 import optbench_apple as oa  # noqa: E402
 import optbench_apple_diagnostics as diag  # noqa: E402
 import optbench_apple_eval as apple_ev  # noqa: E402
@@ -145,9 +146,42 @@ def _norm_ws(text: str) -> str:
     return " ".join(text.split())
 
 
+def _strict_json_loads(text: str) -> Any:
+    """Parse JSON while rejecting NaN/Infinity constants and duplicate object keys."""
+    def _no_dupes(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key {k!r}")
+            out[k] = v
+        return out
+
+    def _no_nonfinite(tok: str) -> Any:
+        raise ValueError(f"non-finite JSON constant {tok!r}")
+
+    return json.loads(text, object_pairs_hook=_no_dupes, parse_constant=_no_nonfinite)
+
+
+def _valid_utc_timestamp(value: Any) -> bool:
+    if not isinstance(value, str) or not _TIMESTAMP_RE.match(value):
+        return False
+    try:
+        datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return False
+    return True
+
+
 def canonical_pairs_sha256(pairs: Sequence[Mapping[str, Any]]) -> str:
-    payload = json.dumps(list(pairs), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    payload = json.dumps(
+        list(pairs), sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    )
     return _sha256_text(payload)
+
+
+@lru_cache(maxsize=1)
+def _heldout_benches() -> dict[str, dict[str, Any]]:
+    return hygiene.heldout_benches()
 
 
 def benchmark_for_task_id(task_id: str) -> str | None:
@@ -234,44 +268,69 @@ def _prompt_has_retry_feedback(messages: Sequence[Mapping[str, Any]]) -> bool:
     return any(_RETRY_FEEDBACK_RE.search(str(m.get("content") or "")) for m in messages)
 
 
-def _normalize_verdict(row: Mapping[str, Any], solved: bool | None) -> tuple[bool | None, str]:
+def _normalize_verdict(row: Mapping[str, Any], solved: bool | None, *, where: str = "row") -> tuple[bool | None, str]:
     raw = row.get("verdict") if row.get("verdict") is not None else row.get("outcome")
     label = str(raw).strip().lower() if isinstance(raw, str) and raw.strip() else ""
+    parsed: bool | None = None
+    norm_label = label or "fail"
     if label in ("pass", "passed", "success", "ok"):
-        return True, "pass"
-    if label in REJECTED_VERDICTS:
-        return False, label
-    if label == "failed":
-        return False, "fail"
+        parsed, norm_label = True, "pass"
+    elif label in REJECTED_VERDICTS:
+        parsed, norm_label = False, label
+    elif label == "failed":
+        parsed, norm_label = False, "fail"
+
+    if parsed is not None and solved is not None and parsed != solved:
+        raise RefusalError(f"{where}: conflicting verdict {raw!r} and solved/passed flag {solved!r}")
+    if parsed is not None:
+        return parsed, norm_label
     if solved is True:
         return True, "pass"
     if solved is False:
         return False, "fail"
-    return None, label or "fail"
+    return None, norm_label
 
 
-def _row_solved_flag(row: Mapping[str, Any]) -> bool | None:
+def _row_solved_flag(row: Mapping[str, Any], *, where: str = "row") -> bool | None:
+    flags: list[bool] = []
     for key in ("solved", "passed"):
         val = row.get(key)
-        if isinstance(val, bool):
-            return val
-    return None
+        if val is not None:
+            if type(val) is not bool:
+                raise RefusalError(f"{where}: {key!r} must be a boolean")
+            flags.append(val)
+    if len(set(flags)) > 1:
+        raise RefusalError(f"{where}: conflicting 'solved' and 'passed' flags")
+    return flags[0] if flags else None
 
 
 def _check_public_row(row: Mapping[str, Any], where: str) -> tuple[str, str]:
-    """Ensure the rollout row is strictly from a public OptBench split."""
+    """Ensure the rollout row is strictly from a public OptBench split with zero held-out leaks."""
     split = row.get("split")
     if split is not None:
         if not isinstance(split, str) or split.strip().lower() not in PUBLIC_SPLITS:
             raise RefusalError(f"{where}: non-public split {split!r} is forbidden in DPO harvest")
     trace = row.get("trace")
-    raw_tid = (trace.get("task_id") if isinstance(trace, Mapping) else None) or row.get("task_id")
-    if not isinstance(raw_tid, str) or not raw_tid.strip():
+    top_tid = row.get("task_id")
+    trace_tid = trace.get("task_id") if isinstance(trace, Mapping) else None
+    tids: list[str] = []
+    for label, candidate in (("task_id", top_tid), ("trace.task_id", trace_tid)):
+        if candidate is not None:
+            if not isinstance(candidate, str) or not candidate.strip():
+                raise InputError(f"{where}: invalid {label!r}")
+            tids.append(candidate.strip())
+    if not tids:
         raise InputError(f"{where}: missing 'task_id'")
-    task_id = raw_tid.strip()
+    if len(set(tids)) > 1:
+        raise RefusalError(f"{where}: conflicting task_id {top_tid!r} vs trace.task_id {trace_tid!r}")
+    task_id = tids[0]
     benchmark = benchmark_for_task_id(task_id)
     if benchmark is None:
         raise RefusalError(f"{where}: task_id {task_id!r} is not a public OptBench task id")
+    hits = hygiene.contamination_hits(row, _heldout_benches())
+    if hits:
+        benches = ", ".join(sorted({h["bench"] for h in hits}))
+        raise RefusalError(f"{where}: held-out contamination detected ({benches})")
     return task_id, benchmark
 
 
@@ -293,8 +352,8 @@ def load_rollout_file(path: Path, run_name: str) -> tuple[list[dict[str, Any]], 
                 continue
             rows_read += 1
             try:
-                row = json.loads(line)
-            except (json.JSONDecodeError, RecursionError) as exc:
+                row = _strict_json_loads(line)
+            except (ValueError, RecursionError) as exc:
                 raise InputError(f"{path}:{lineno}: invalid JSON: {exc}") from exc
             if not isinstance(row, dict):
                 raise InputError(f"{path}:{lineno}: rollout row must be a JSON object")
@@ -386,6 +445,8 @@ def _build_candidate(
         return None
     if _prompt_has_retry_feedback(messages):
         return None
+    if _RETRY_FEEDBACK_RE.search(chosen_text) or _RETRY_FEEDBACK_RE.search(rejected_text):
+        return None
 
     chosen_sha = _sha256_text(chosen_text)
     rejected_sha = _sha256_text(rejected_text)
@@ -440,6 +501,7 @@ def _extract_attempts(row: Mapping[str, Any]) -> tuple[list[dict[str, Any]], lis
     passes: list[dict[str, Any]] = []
     fails: list[dict[str, Any]] = []
     run = row["_run"]
+    where = row.get("_where", "row")
     row_speedup = _clean_speedup(row.get("speedup"))
     trace = row.get("trace")
     if isinstance(trace, Mapping) and isinstance(trace.get("turns_detail"), list):
@@ -450,11 +512,17 @@ def _extract_attempts(row: Mapping[str, Any]) -> tuple[list[dict[str, Any]], lis
             code = _extract_code(str(turn.get("response") or ""))
             if not code:
                 continue
-            is_pass, verdict = _normalize_verdict(turn, None)
+            turn_where = f"{where}.turns_detail[{idx - 1}]"
+            is_pass, verdict = _normalize_verdict(
+                turn, _row_solved_flag(turn, where=turn_where), where=turn_where
+            )
             if is_pass is True:
+                turn_speedup = _clean_speedup(turn.get("speedup"))
                 passes.append({
                     "run": run, "turn": turn_no, "code": code,
-                    "verdict": "pass", "speedup": row_speedup, "reason": None,
+                    "verdict": "pass",
+                    "speedup": turn_speedup if turn_speedup is not None else row_speedup,
+                    "reason": None,
                 })
             elif is_pass is False:
                 fails.append({
@@ -471,7 +539,7 @@ def _extract_attempts(row: Mapping[str, Any]) -> tuple[list[dict[str, Any]], lis
     code = _extract_code(code_raw)
     if not code:
         return passes, fails
-    is_pass, verdict = _normalize_verdict(row, _row_solved_flag(row))
+    is_pass, verdict = _normalize_verdict(row, _row_solved_flag(row, where=where), where=where)
     turn_no = row.get("turn") if _is_int(row.get("turn")) and row["turn"] >= 1 else 1
     if is_pass is True:
         passes.append({
@@ -741,13 +809,15 @@ def validate_pair(pair: Mapping[str, Any], *, ctx: str = "pair") -> None:
         raise RefusalError(f"{ctx}: rejected must contain exactly 1 assistant message")
     chosen_text = _validate_message(pair["chosen"][0], "assistant", f"{ctx}.chosen[0]")
     rejected_text = _validate_message(pair["rejected"][0], "assistant", f"{ctx}.rejected[0]")
+    if _RETRY_FEEDBACK_RE.search(chosen_text) or _RETRY_FEEDBACK_RE.search(rejected_text):
+        raise RefusalError(f"{ctx}: completions must not contain retry feedback")
     if _norm_ws(chosen_text) == _norm_ws(rejected_text):
         raise RefusalError(f"{ctx}: chosen and rejected completions must differ")
 
     meta = pair["meta"]
     _require_keys(meta, _PAIR_META_REQUIRED, _PAIR_META_ALLOWED, f"{ctx}.meta")
     for k in ("chosen_run", "rejected_run"):
-        if not isinstance(meta[k], str) or not (1 <= len(meta[k]) <= 120):
+        if not isinstance(meta[k], str) or not meta[k].strip() or not (1 <= len(meta[k]) <= 120):
             raise RefusalError(f"{ctx}.meta.{k}: must be a non-empty string")
     for k in ("chosen_turn", "rejected_turn"):
         if not _is_int(meta[k]) or meta[k] < 1:
@@ -775,11 +845,15 @@ def validate_pair(pair: Mapping[str, Any], *, ctx: str = "pair") -> None:
             raise RefusalError(f"{ctx}: retry_self_repair requires same run and chosen_turn > rejected_turn")
     for key, max_len in (("tier", 80), ("regime", 80), ("dataset", 160), ("license", 80)):
         if key in meta and meta[key] is not None:
-            if not isinstance(meta[key], str) or not (1 <= len(meta[key]) <= max_len):
+            if not isinstance(meta[key], str) or not meta[key].strip() or not (1 <= len(meta[key]) <= max_len):
                 raise RefusalError(f"{ctx}.meta.{key}: invalid optional string")
     if "variant" in meta and meta["variant"] is not None:
         if not _is_int(meta["variant"]) or meta["variant"] < 0:
             raise RefusalError(f"{ctx}.meta.variant: must be a non-negative integer or null")
+    hits = hygiene.contamination_hits(pair, _heldout_benches())
+    if hits:
+        benches = ", ".join(sorted({h["bench"] for h in hits}))
+        raise RefusalError(f"{ctx}: held-out contamination detected ({benches})")
 
 
 def validate_dataset(doc: Mapping[str, Any]) -> None:
@@ -794,23 +868,27 @@ def validate_dataset(doc: Mapping[str, Any]) -> None:
         raise RefusalError(f"dataset: target_pair_count must be {TARGET_PAIR_COUNT}")
     if not _is_int(doc["pair_count"]) or doc["pair_count"] != TARGET_PAIR_COUNT:
         raise RefusalError(f"dataset: pair_count must be {TARGET_PAIR_COUNT}")
-    if not isinstance(doc["created_at"], str) or not _TIMESTAMP_RE.match(doc["created_at"]):
-        raise RefusalError(f"dataset: created_at must be UTC ISO-8601 seconds, got {doc['created_at']!r}")
+    if not _valid_utc_timestamp(doc["created_at"]):
+        raise RefusalError(f"dataset: created_at must be a valid UTC ISO-8601 timestamp, got {doc['created_at']!r}")
 
     sources = doc["sources"]
     if not isinstance(sources, list) or not sources:
         raise RefusalError("dataset: sources must be a non-empty list")
     for i, src in enumerate(sources):
         _require_keys(src, _SOURCE_KEYS, _SOURCE_KEYS, f"dataset.sources[{i}]")
-        if not isinstance(src["name"], str) or not (1 <= len(src["name"]) <= 120):
+        if not isinstance(src["name"], str) or not src["name"].strip() or not (1 <= len(src["name"]) <= 120):
             raise RefusalError(f"dataset.sources[{i}].name: invalid")
-        if not isinstance(src["path"], str) or not (1 <= len(src["path"]) <= 400):
+        if not isinstance(src["path"], str) or not src["path"].strip() or not (1 <= len(src["path"]) <= 400):
             raise RefusalError(f"dataset.sources[{i}].path: invalid")
         if not isinstance(src["sha256"], str) or not _SHA256_RE.match(src["sha256"]):
             raise RefusalError(f"dataset.sources[{i}].sha256: invalid")
         for k in ("rows_read", "rows_usable", "rows_skipped_no_trace"):
             if not _is_int(src[k]) or src[k] < 0:
                 raise RefusalError(f"dataset.sources[{i}].{k}: must be integer >= 0")
+        if src["rows_usable"] + src["rows_skipped_no_trace"] != src["rows_read"]:
+            raise RefusalError(
+                f"dataset.sources[{i}]: rows_usable + rows_skipped_no_trace must equal rows_read"
+            )
 
     pairs = doc["pairs"]
     if not isinstance(pairs, list) or len(pairs) != TARGET_PAIR_COUNT:
@@ -861,7 +939,7 @@ def _dump_dataset(dataset: Mapping[str, Any], path: Path) -> str:
         import yaml
 
         return yaml.safe_dump(dict(dataset), sort_keys=False, allow_unicode=True)
-    return json.dumps(dataset, indent=2, ensure_ascii=False) + "\n"
+    return json.dumps(dataset, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
 
 
 def _cmd_harvest(args: argparse.Namespace) -> int:
@@ -897,7 +975,7 @@ def _cmd_harvest(args: argparse.Namespace) -> int:
     with atomic_texts(*targets) as streams:
         jsonl_stream = streams[0]
         for pair in selected:
-            jsonl_stream.write(json.dumps(pair, ensure_ascii=False) + "\n")
+            jsonl_stream.write(json.dumps(pair, ensure_ascii=False, allow_nan=False) + "\n")
         if args.dataset_out is not None:
             streams[1].write(_dump_dataset(dataset, args.dataset_out))
 
@@ -930,9 +1008,9 @@ def _cmd_validate(args: argparse.Namespace) -> int:
                 if not line.strip():
                     continue
                 try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError as exc:
-                    raise InputError(f"{path}:{lineno}: invalid JSON: {exc.msg}") from exc
+                    obj = _strict_json_loads(line)
+                except (ValueError, RecursionError) as exc:
+                    raise InputError(f"{path}:{lineno}: invalid JSON: {exc}") from exc
                 if not isinstance(obj, dict):
                     raise RefusalError(f"{path}:{lineno}: expected a JSON object")
                 rows.append(obj)
@@ -953,9 +1031,9 @@ def _cmd_validate(args: argparse.Namespace) -> int:
             raise InputError(f"{path}: invalid YAML: {exc}") from exc
     else:
         try:
-            doc = json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise InputError(f"{path}: invalid JSON: {exc.msg}") from exc
+            doc = _strict_json_loads(text)
+        except (ValueError, RecursionError) as exc:
+            raise InputError(f"{path}: invalid JSON: {exc}") from exc
     if not isinstance(doc, Mapping):
         raise RefusalError(f"{path}: top-level document must be an object")
     if doc.get("schema") == PAIR_SCHEMA:

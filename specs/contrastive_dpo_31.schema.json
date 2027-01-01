@@ -270,6 +270,7 @@
         "by_failure_signature": {
           "type": "object",
           "minProperties": 1,
+          "propertyNames": {"$ref": "#/$defs/failure_signature"},
           "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 31}
         }
       }

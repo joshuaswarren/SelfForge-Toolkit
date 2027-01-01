@@ -465,3 +465,110 @@ def test_validator_edges_system_prompt_and_cli_errors(tmp_path):
     assert g44.main(["harvest", "--rollouts", str(short), "--names", "a", "b", "--out", str(tmp_path / "x.jsonl")]) == 2
 
 
+def test_task_id_mismatch_and_conflicting_verdict_refused(tmp_path):
+    """Conflicting top-level vs trace task_id or verdict vs solved flags must fail closed (exit 44)."""
+    tasks = _apple_tasks_one_per_family()
+
+    # Top-level held-out task_id disguised by a public trace.task_id.
+    rows = [_trace_retry_row(t) for t in tasks]
+    rows[0]["task_id"] = "v5-hld-001"
+    p_mismatch = _write_jsonl(tmp_path / "mismatch.jsonl", rows)
+    assert g44.main(["harvest", "--rollouts", str(p_mismatch), "--out", str(tmp_path / "o1.jsonl")]) == g44.REFUSE
+
+    # Contradictory verdict="pass" with solved=False on a flat rollout.
+    rows_conflict = [_trace_retry_row(t) for t in tasks]
+    rows_conflict.append({
+        "task_id": "oa-pub-001",
+        "family": tasks[0].family,
+        "verdict": "pass",
+        "solved": False,
+        "source": "def forward(x):\n    return x + 5",
+    })
+    p_conflict = _write_jsonl(tmp_path / "conflict.jsonl", rows_conflict)
+    assert g44.main(["harvest", "--rollouts", str(p_conflict), "--out", str(tmp_path / "o2.jsonl")]) == g44.REFUSE
+
+
+def test_renamed_heldout_content_leak_refused_during_harvest(tmp_path):
+    """Held-out OptBench-v5h code disguised under a public oa-pub-* task_id is refused (exit 44)."""
+    import optbench_v5h as v5h
+
+    tasks = _apple_tasks_one_per_family()
+    rows = [_trace_retry_row(t) for t in tasks]
+    heldout_ref = v5h.load_tasks_v5h()[0].ref_impl
+    rows[0]["trace"]["turns_detail"][1]["response"] = f"```python\n{heldout_ref}\n```"
+    p_leak = _write_jsonl(tmp_path / "renamed_leak.jsonl", rows)
+    out_jsonl = tmp_path / "should_not_exist.jsonl"
+    assert g44.main(["harvest", "--rollouts", str(p_leak), "--out", str(out_jsonl)]) == g44.REFUSE
+    assert not out_jsonl.exists()
+
+
+def test_per_turn_speedup_and_strict_validator_and_rlvr_gate(tmp_path):
+    """Per-turn speedup takes precedence, strict validator checks dates/counts/whitespace, and RLVR gate passes."""
+    import dataset_rlvr_hygiene_gate as rlvr_gate
+
+    tasks = _apple_tasks_one_per_family()
+    rows = [_trace_retry_row(t, speedup=2.0) for t in tasks]
+    rows[0]["trace"]["turns_detail"][1]["speedup"] = 7.75
+    p = _write_jsonl(tmp_path / "turns.jsonl", rows)
+    out_jsonl = tmp_path / "dpo31.jsonl"
+    out_ds = tmp_path / "dpo31.json"
+    assert g44.main([
+        "harvest", "--rollouts", str(p), "--out", str(out_jsonl), "--dataset-out", str(out_ds),
+        "--created-at", "2027-01-01T07:00:00Z",
+    ]) == 0
+    ds = json.loads(out_ds.read_text(encoding="utf-8"))
+    by_task = {pair["task_id"]: pair for pair in ds["pairs"]}
+    assert by_task[tasks[0].task_id]["meta"]["chosen_speedup"] == 7.75
+
+    # Impossible calendar date in created_at is refused.
+    bad_date = copy.deepcopy(ds)
+    bad_date["created_at"] = "2027-99-99T99:99:99Z"
+    with pytest.raises(ValueError, match="created_at"):
+        g44.validate_dataset(bad_date)
+
+    # Inconsistent source row accounting is refused.
+    bad_src = copy.deepcopy(ds)
+    bad_src["sources"][0]["rows_skipped_no_trace"] = 5
+    with pytest.raises(ValueError, match="rows_read"):
+        g44.validate_dataset(bad_src)
+
+    # Whitespace-only chosen_run is refused.
+    bad_run = copy.deepcopy(ds["pairs"][0])
+    bad_run["meta"]["chosen_run"] = "   "
+    with pytest.raises(ValueError, match="chosen_run"):
+        g44.validate_pair(bad_run)
+
+    # Retry feedback leaked into chosen completion is refused.
+    bad_chosen = copy.deepcopy(ds["pairs"][0])
+    bad_chosen["chosen"][0]["content"] = "The submitted kernel did not pass verification.\ndef forward(x): return x"
+    bad_chosen["meta"]["chosen_sha256"] = g44._sha256_text(bad_chosen["chosen"][0]["content"])
+    with pytest.raises(ValueError, match="retry"):
+        g44.validate_pair(bad_chosen)
+
+    # Unknown failure_signature key in coverage is rejected by JSON Schema too.
+    jsonschema = pytest.importorskip("jsonschema")
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    bad_cov_key = copy.deepcopy(ds)
+    bad_cov_key["coverage"]["by_failure_signature"] = {"bogus_sig": 31}
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.Draft202012Validator(schema).validate(bad_cov_key)
+
+    # Non-finite JSON (NaN) in rollout input exits 2.
+    nan_file = tmp_path / "nan.jsonl"
+    nan_file.write_text('{"task_id": "oa-pub-001", "speedup": NaN}\n', encoding="utf-8")
+    assert g44.main(["harvest", "--rollouts", str(nan_file), "--out", str(tmp_path / "o_nan.jsonl")]) == 2
+
+    # Downstream dataset_rlvr_hygiene_gate.py accepts all 31 pairs cleanly under --kind dpo.
+    bench = tmp_path / "bench.jsonl"
+    bench.write_text(json.dumps({"task_id": "v5-hld-001", "prompt": "unrelated heldout prompt"}) + "\n")
+    gate_out = tmp_path / "rlvr_gate"
+    assert rlvr_gate.main([
+        "--input", str(out_jsonl), "--out-dir", str(gate_out), "--bench", str(bench), "--kind", "dpo",
+    ]) == 0
+    gate_report = json.loads((gate_out / "report.json").read_text(encoding="utf-8"))
+    assert gate_report["ok"] is True
+    assert gate_report["counts"]["clean"] == 31
+    assert gate_report["counts"]["quarantine"] == 0
+
+
+

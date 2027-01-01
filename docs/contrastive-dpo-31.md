@@ -17,7 +17,7 @@ Two contrastive pair sources target `pass@1` lift directly:
 
 ## Contamination & Fail-Closed Guarantees
 
-- **Public OptBench IDs only:** `task_id` must match `^(oa-pub-[0-9]{3}|v5-pub-[0-9]{3}|opt-[0-9]{3})$` and `split` must be public. Any held-out or private-confirm row (`v5-hld-*`, `v5-cfm-*`, `apl-hld-*`, `apl-knw-*`, `canary-*`, or non-public `split`) fails closed with exit `44` and writes nothing.
+- **Public OptBench IDs & held-out content firewall:** `task_id` must match `^(oa-pub-[0-9]{3}|v5-pub-[0-9]{3}|opt-[0-9]{3})$` (agreeing between top-level and `trace.task_id`) and `split` must be public. Any held-out or private-confirm row (`v5-hld-*`, `v5-cfm-*`, `apl-hld-*`, `apl-knw-*`, `canary-*`, non-public `split`), contradictory `verdict`/`solved` judgment, or held-out 13-gram/AST overlap (`gen8_dataset_hygiene.heldout_benches()`) fails closed with exit `44` and writes nothing.
 - **Exact 31-pair contract:** fewer than 31 distinct contrastive pairs fails closed with exit `44` and writes no partial dataset.
 - **Downstream training compatibility:** the emitted 31-line JSONL uses the canonical `{"messages": [...], "chosen": [...], "rejected": [...], "meta": {...}}` row shape accepted directly by `scripts/preference_train.py`, `scripts/prepare_corpus.py`, `scripts/gen8_dataset_hygiene.py`, and `scripts/dataset_rlvr_hygiene_gate.py`.
 

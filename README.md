@@ -748,6 +748,15 @@ licenses + provenance beside each tree):
   byte-recomputes the committed artifact and audits every row back to its
   harvested evidence (`scripts/g08_final_evidence_audit.py`); see
   `docs/rd-trajectory.md`
+- `scripts/g08_sft_holdout_eval.py`: what did the 500-trajectory SFT artifact
+  buy over mining the same turns as static code pairs? Both corpora render
+  from the same rows (the trajectory arm carries the measured verdicts, the
+  static-pair arm carries nothing verdict-shaped); each trains a checksummed
+  student and both are scored on the frozen OptBench-v5h holdout by selecting
+  among deterministic candidate pools graded live by the real `verify_v5_pair`
+  parity gate, with a shuffled-verdict control and full hyperparameter
+  robustness probes in the receipt. The >= 5 pp goal gate is wired and
+  honestly short so far; see `docs/g08-sft-holdout-eval.md`
 - `scripts/sample_efficiency_ablation.py`: does step-level credit need fewer
   verified traces than outcome reward? Same three budgets, scored by solve rate
   on the OptBench-v5h and OptBench-Apple held-out tasks, with a shuffled-credit

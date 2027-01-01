@@ -405,6 +405,13 @@ jobs:
       - name: G08 harvest receipt must reproduce and count honestly
         run: python scripts/g08_harvest_count_gate.py --receipt data/receipts/g08_rsi3_harvest_receipt.json
 
+      # G08 SFT holdout receipt: the committed evaluation receipt must recompute
+      # from the checkout (corpora, students, pools, selections, arithmetic)
+      # without touching a verifier. The graded recompute and the >= 5 pp goal
+      # gate live in the g08-sft-holdout-benchmark workflow.
+      - name: G08 SFT holdout receipt integrity
+        run: python scripts/g08_sft_holdout_eval.py verify --receipt data/receipts/g08_sft_holdout_eval.json --no-regrade
+
       # Squeal's python selection never sees .sh changes.
       - name: CloudRift launcher checks (stub rift, no GPU)
         run: bash tests/test_cloudrift_gen5.sh

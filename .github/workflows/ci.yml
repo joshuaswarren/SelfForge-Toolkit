@@ -547,8 +547,19 @@ jobs:
 
       # Keep the positive and negative controls independent of Squeal. The
       # separate g21-rollout-gate workflow checks actual submitted batches.
-      - name: G21 local verifier, rollout receipt gate and SFT artifact controls
-        run: python -m pytest -q tests/test_verify_594b_rollouts.py tests/test_g21_rollout_gate.py tests/test_g21_sft_artifact.py tests/test_distill_export.py
+      # test_fireworks_rollouts.py feeds the sampler a wrong synthetic answer:
+      # it must abort the SFT export and leave a receipt naming the oracle.
+      # The unit-test oracle needs user namespaces, which the runner image
+      # restricts; without them its real tests cannot run. Only for this step.
+      - name: G21 local verifier, sampler export and rollout receipt gate controls
+        env:
+          GAUNTLET_REQUIRE_SANDBOX: "1"   # fail, not skip, if the sandbox is missing
+        run: |
+          key=kernel.apparmor_restrict_unprivileged_userns
+          before=$(sysctl -n "$key")
+          trap 'sudo sysctl -w "$key=$before"' EXIT
+          sudo sysctl -w "$key=0"
+          python -m pytest -q -rs tests/test_verify_594b_rollouts.py tests/test_fireworks_rollouts.py tests/test_g21_rollout_gate.py tests/test_g21_sft_artifact.py tests/test_distill_export.py
 
       # G21 is not impact-scoped. Require 300 verified examples per student,
       # not 300 lines summed across both renderings of the same teacher units.

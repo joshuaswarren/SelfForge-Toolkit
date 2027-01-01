@@ -662,6 +662,11 @@ jobs:
       - name: G27 12B 16 GB quant profile receipt integrity
         run: python3 scripts/g27_12b_quant_profile_16gb.py verify --receipt data/receipts/g27_12b_quant_profile_16gb.json
 
+      # G27 compact 12B-30B domain-specialized training config: validate schema,
+      # corpus pin, and 16 GB zero-swap memory budget so JSON-only edits cannot drift.
+      - name: G27 compact 12B-30B training config 16 GB budget validation
+        run: python3 scripts/g27_compact_training_config.py validate --config configs/g27-compact-12b-30b-training.json
+
       # G43 model cards: the fixed fact-only template must render all three
       # standing cards (30B-Dense, 35B, 12B-Dense) byte-exactly, with a clean
       # lint. Fails when a card or the template was edited by hand without

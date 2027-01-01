@@ -71,7 +71,13 @@ log_run merge "$py" "$root/scripts/gen83_35b_a3b_merge.py" \
     --receipt "$receipt" --base base --adapter "$adapter" --output fused
 # The base weights are only needed for the merge; free them before the quants.
 rm -- base/*.safetensors
+# The conversion runs on CPU: quantizing/saving the multi-GiB PLE shard issues
+# one Metal command buffer longer than the GPU watchdog allows
+# (kIOGPUCommandBufferCallbackErrorTimeout), and unified memory makes the CPU
+# path free. The smoke loads the finished quant on GPU itself.
 log_run mlx-build env PYTHONPATH="$root/scripts" "$py" -c '
+import mlx.core as mx
+mx.set_default_device(mx.cpu)
 from gen83_35b_a3b_smoke import apply_qwen4_mlx_compat
 apply_qwen4_mlx_compat()
 from mlx_vlm.convert import convert

@@ -31,6 +31,7 @@ OLD = {"id": "selfforge/gen8", "revision": "a1b2c3d"}
 LLAMA = "meta-llama/Meta-Llama-3-8B"
 QWEN = "Qwen/Qwen2-7B"
 QWEN4 = "Qwen/Qwen4-35B-A3B"
+GEMMA4 = "google/gemma-4-12B-it"
 OTHER = "mistralai/Mistral-7B-v0.1"
 
 MEMORY = {"facts/2026-12-01/tools.md": "The gen8 adapter drops the last tool call.\n",
@@ -174,6 +175,30 @@ def qwen4_file(path: Path, without: str = "") -> Path:
     """Qwen4-35B-A3B's shape: 248044 text ids, 33 control ids, no template, no normalizer."""
     names = ["<|endoftext|>", "<|im_start|>", "<|im_end|>", *(f"<|added_{number}|>" for number in range(30))]
     return tokenizer_file(path, 248044, names, without)
+
+
+def gemma4_file(path: Path, without: str = "") -> Path:
+    """Gemma-4-12B-it's shape: control ids inside a 262144-entry vocabulary, spaces written as U+2581, and a
+    character outside the vocabulary spelled as `<0x..>` bytes. Text that needs one in `without` is lost."""
+    control = {"<pad>": 0, "<eos>": 1, "<bos>": 2, "<unk>": 3, "<|turn>": 105, "<turn|>": 106}
+    vocab = {**control, **{f"<0x{byte:02X}>": 238 + byte for byte in range(256)}, "\u2581": 999}
+    vocab |= {chr(code): 1000 + code for code in range(33, 127)}
+    for character in without:
+        del vocab[character], vocab[f"<0x{ord(character):02X}>"]
+    used = set(vocab.values())
+    vocab |= {f"<filler {number}>": number for number in range(262144) if number not in used}
+    path.write_text(json.dumps({
+        "version": "1.0", "truncation": None, "padding": None, "pre_tokenizer": None, "post_processor": None,
+        "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "\u2581"},
+        "added_tokens": [{"id": number, "content": name, "single_word": False, "lstrip": False, "rstrip": False,
+                          "normalized": False, "special": True} for name, number in control.items()],
+        "decoder": {"type": "Sequence", "decoders": [
+            {"type": "Replace", "pattern": {"String": "\u2581"}, "content": " "},
+            {"type": "ByteFallback"}, {"type": "Fuse"}]},
+        "model": {"type": "BPE", "dropout": None, "unk_token": "<unk>", "continuing_subword_prefix": None,
+                  "end_of_word_suffix": None, "fuse_unk": True, "byte_fallback": True, "vocab": vocab, "merges": []},
+    }))
+    return path
 
 
 @pytest.fixture(scope="session")
@@ -1001,6 +1026,22 @@ def test_qwen4_keeps_control_token_text_and_decomposed_text(tmp_path):
     assert tokens.mismatches == []
 
 
+def test_gemma4_keeps_control_token_text_but_its_space_mark_is_a_mismatch(tmp_path):
+    tokens = swap_tokens.SwapTokens(GEMMA4, gemma4_file(tmp_path / "gemma4.json"))
+    for text in ("<bos>safe<turn|>", "git checkout  -- .", " cafe\u0301 \U0001f999\r\n", ""):
+        assert tokens.carry(text, "here") == text
+    assert tokens.mismatches == []
+    assert tokens.carry("a\u2581b", "case.output") == "a b"
+    assert tokens.mismatches == [{"where": "case.output", "reason": "decodes to different text"}]
+
+
+def test_gemma4_control_ids_below_the_text_ids_are_still_control_tokens(tmp_path):
+    tokens = swap_tokens.SwapTokens(GEMMA4, gemma4_file(tmp_path / "gemma4.json", without="g"))
+    assert tokens.encode("g") == [3]  # <unk>
+    tokens.carry("g", "case.output")
+    assert tokens.mismatches == [{"where": "case.output", "reason": "encodes to a control token"}]
+
+
 def test_control_token_text_and_spacing_survive_llama3(llama3):
     tokens = swap_tokens.SwapTokens(LLAMA, llama3)
     for text in ("<|begin_of_text|>safe<|eot_id|>", "git checkout -- .", " 'm n't , ?", "cafe\u0301 \U0001f999\r\n", ""):
@@ -1044,7 +1085,8 @@ def test_text_no_tokenizer_can_encode_is_a_named_mismatch(llama3):
     assert tokens.mismatches == [{"where": "case.output[1]", "reason": "is not valid Unicode"}]
 
 
-@pytest.mark.parametrize("name", [LLAMA, "Llama-3-8B", "NousResearch/Meta-Llama-3-8B", QWEN, "Qwen-2-7B", QWEN4])
+@pytest.mark.parametrize("name", [LLAMA, "Llama-3-8B", "NousResearch/Meta-Llama-3-8B", QWEN, "Qwen-2-7B", QWEN4,
+                                  GEMMA4])
 def test_a_known_swap_without_its_tokenizer_refuses(made, name):
     code, receipt, err = call([str(made.tar), "--swap", name, "--run-graders", "--probes", str(made.probes)])
     assert code == 1 and receipt is None and "needs --tokenizer" in err

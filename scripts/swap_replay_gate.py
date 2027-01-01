@@ -52,7 +52,8 @@ REFERENCES = {
 # The swaps, in order: a base-model drop is a new entry in the manifest.
 MANIFEST = DATA / "base-model-manifest.json"
 MANIFEST_SCHEMA = "selfforge/base-model-manifest/v1"
-# The swaps that ran, what every suite of the gate reference gave, and the digests of what it was given, when frozen.
+# When frozen: the swaps that ran, how many texts each tokenized, what every suite of the gate reference gave,
+# and the digests of what it was given.
 BASELINE = DATA / "swap-replay-gate" / "baseline.json"
 BASELINE_SCHEMA = "selfforge/swap-replay-baseline/v1"
 COUNTS = ("passed", "failed", "total")
@@ -61,7 +62,7 @@ KINDS = {"workflow_eval", "failure_dataset", "memory_recall"}
 
 def load_models(path: Path) -> dict[str, tuple[str, str, str]]:
     """model -> (tokenizer file name, URL, SHA-256) of each manifest entry; refuses one the replay cannot check."""
-    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest = up._loads(path.read_bytes(), str(path))  # strict: a second `models` key would hide the first
     if manifest.get("schema") != MANIFEST_SCHEMA:
         raise up.PackError(f"{path}: schema is {manifest.get('schema')!r}, not {MANIFEST_SCHEMA!r}")
     models: dict[str, tuple[str, str, str]] = {}
@@ -117,6 +118,10 @@ def deviations(receipt: dict[str, Any], inputs: dict[tuple[str, str], dict[str, 
         found += [f"{kind} suite {suite}: {part} SHA-256 is {now.get(part)}, the frozen baseline has {then.get(part)}"
                   for part in sorted(now.keys() | then.keys()) if now.get(part) != then.get(part)]
     for entry in receipt["swaps"]:
+        # A suite replayed without the swap's tokenizer has the right counts, but too few texts.
+        if (texts := entry["tokenization"]["texts"]) != baseline["texts"]:
+            found.append(f"{entry['model']}: {texts} texts went through its tokenizer, "
+                         f"the frozen baseline has {baseline['texts']}")
         ran = {(suite["kind"], suite["suite"]): suite for suite in entry["suites"]}
         for kind, suite in sorted(frozen.keys() | ran.keys()):
             now, then = ([counts[key] for key in COUNTS] if counts else None
@@ -179,7 +184,7 @@ def run_gate(reference: str, tokenizer_dir: Path, created_at: str | None = None)
         inputs = suite_inputs(up.verify_pack(pack).manifest, probes)
     receipt["pack"]["path"] = pack.name  # the scratch directory is gone
     # The original reference is the pass-rate control: it has to fail on its 155/158 alone.
-    found = deviations(receipt, inputs, json.loads(BASELINE.read_text(encoding="utf-8"))) if reference == "gate" else None
+    found = deviations(receipt, inputs, up._loads(BASELINE.read_bytes(), str(BASELINE))) if reference == "gate" else None
     receipt["gate"] = {
         "reference": reference,
         "request": request_path.relative_to(ROOT).as_posix(),

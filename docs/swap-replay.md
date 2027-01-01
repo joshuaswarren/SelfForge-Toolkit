@@ -36,7 +36,8 @@ eval, a failure dataset and a memory recall suite is refused, so a suite cannot 
 
 The baseline also freezes the list of `swaps`. An entry that is removed or replaced in the manifest fails
 the check, because none of its suites ran. A new entry passes without being listed; add it to `swaps` in the
-same PR so that a later removal fails too.
+same PR so that a later removal fails too. `texts` is how many strings each swap carries through its own
+tokenizer, so a suite replayed without the tokenizer fails although its counts are right.
 
 `data/upgrade-pack-manifest.json` is a different file: the log of past base-model tag runs.
 

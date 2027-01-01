@@ -6,6 +6,7 @@
     "Qwen/Qwen4-35B-A3B",
     "google/gemma-4-12B-it"
   ],
+  "texts": 1697,
   "suites": [
     {
       "failed": 0,

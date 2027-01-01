@@ -137,7 +137,7 @@ def test_absent_tokenizers_are_downloaded_once_and_checked(tmp_path, monkeypatch
 def test_the_manifest_pins_one_revision_and_digest_per_model():
     for name, url, digest in PINNED.values():
         assert re.fullmatch(r"https://huggingface\.co/[\w.-]+/[\w.-]+/resolve/[0-9a-f]{40}/[\w./-]+", url), url
-        assert re.fullmatch(r"[0-9a-f]{64}", digest) and re.fullmatch(r"[\w.-]+\.json", name)
+        assert re.fullmatch(r"[0-9a-f]{64}", digest) and name.endswith(".json")
     assert "dependencies = [\"tokenizers==0.23.3\"]" in Path(gate.__file__).read_text()
     assert "'tokenizers==0.23.3'" in WORKFLOW.read_text()
 
@@ -223,7 +223,8 @@ def dropped_probe(data: Path) -> None:
     (easier_case, ["workflow_eval suite preexec: suite", "failure_dataset suite curated: records"]),
     (renamed_record, ["failure_dataset suite curated: records"]),
     (easier_probe, ["memory_recall suite remnic: probes"]),
-    (dropped_probe, ["memory_recall suite remnic: probes", "memory_recall suite remnic: passed/failed/total"]),
+    (dropped_probe, ["memory_recall suite remnic: probes", "memory_recall suite remnic: passed/failed/total",
+                     "texts went through its tokenizer, the frozen baseline has 1697"]),
 ])
 def test_a_suite_that_still_passes_100_percent_but_is_not_the_frozen_one_fails(folder, inputs, capsys, change, suites):
     assert gate.main(["--tokenizer-dir", str(folder)]) == 0, capsys.readouterr().err
@@ -262,6 +263,32 @@ def test_a_suite_missing_from_either_side_is_a_deviation(kind):
     assert len(found) == 1 and found[0].startswith(f"{LLAMA} {kind} suite ")
     with pytest.raises(gate.up.PackError, match="with suites"):
         gate.deviations(receipt, inputs, {**baseline, "suites": []})
+
+
+def test_a_second_models_key_is_refused_and_does_not_hide_the_first(folder, capsys):
+    text = gate.MANIFEST.read_text()
+    gate.MANIFEST.write_text(text.replace('"models":', '"models": [{"id": "example/Unknown-9B"}], "models":', 1))
+    assert gate.main(["--tokenizer-dir", str(folder)]) == 1
+    assert "the key 'models' is given twice" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("part", ["evals", "failures", "memory"])
+def test_a_suite_replayed_without_the_tokenizer_of_one_swap_fails(folder, monkeypatch, capsys, part):
+    """Its counts are the frozen ones, so only the number of tokenized texts shows it."""
+    name = f"replay_{part}"
+    replay = getattr(gate.sr, name)
+    gemma4 = gate.load_models(gate.MANIFEST)[GEMMA4][2]
+
+    def untokenized(*args):
+        *rest, tokens = args
+        skip = isinstance(tokens, gate.swap_tokens.SwapTokens) and tokens.sha256 == gemma4
+        return replay(*rest) if skip else replay(*args)
+    monkeypatch.setattr(gate.sr, name, untokenized)
+    assert gate.main(["--tokenizer-dir", str(folder)]) == 4
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["gate"]["verified_swaps"] == 4
+    found = receipt["gate"]["baseline_deviations"]
+    assert len(found) == 1 and re.fullmatch(rf"{GEMMA4}: \d+ texts went through its tokenizer, .* has 1697", found[0])
 
 
 @pytest.mark.parametrize("replaced", [False, True])
@@ -352,7 +379,7 @@ def test_ci_fetches_each_manifest_tokenizer_and_stops_on_another_digest(tmp_path
     done, _, temp = run_step(tmp_path, "tokenizers", {
         "python3": "exit 0\n",
         "curl": 'echo "${@: -1}" > "$5"\n',
-        "sha256sum": f'read -r line; echo "$line" >> "$MOCK/checked"; [[ {int(bad)} == 0 || $line != *qwen2.json ]]\n'})
+        "sha256sum": f'read -r line; echo "$line" >> "$MOCK/checked"; [[ {int(bad)} == 0 || $line != */qwen2.json ]]\n'})
     checked = (tmp_path / "checked").read_text().splitlines()
     pins = list(PINNED.values())
     if bad:

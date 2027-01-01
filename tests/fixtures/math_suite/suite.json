@@ -1,0 +1,20 @@
+{
+  "schema": "selfforge-math-suite/1",
+  "suite": "g45-smoke",
+  "tasks": [
+    {
+      "task_id": "lean/mini",
+      "split": "heldout",
+      "challenge": "challenges/Mini.lean",
+      "instruction": "instructions/mini.md",
+      "challenge_sha256": "250be781b315fd03cddf8dde6aea0ee74eededa1a890135495bfa3388258c20e"
+    },
+    {
+      "task_id": "lean/extra",
+      "split": "heldout",
+      "challenge": "challenges/Extra.lean",
+      "instruction": "instructions/extra.md",
+      "challenge_sha256": "0b40b68d5ce76da7a318a41aa2b30de46885b08012127edf4f610f48ee55b0c5"
+    }
+  ]
+}

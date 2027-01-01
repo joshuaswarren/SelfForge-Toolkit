@@ -1,0 +1,113 @@
+"""Tests for scripts/swap_replay_gate.py: the two-model swap replay as one command (G07).
+
+Offline, on the checked-in references. The tokenizers are the ones tests/test_swap_replay.py builds, so
+their digests replace the pinned ones; CI runs the command on the real files.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "tests")]
+
+import swap_replay_gate as gate
+from test_swap_replay import LLAMA, QWEN, llama3_file, qwen2_file
+
+pytest.importorskip("tokenizers")
+WHEN = "2026-12-30T00:00:00Z"
+PINNED = dict(gate.TOKENIZERS)
+
+
+@pytest.fixture
+def folder(tmp_path, monkeypatch):
+    """A --tokenizer-dir holding both files, pinned to what they are. A download is an error."""
+    path = tmp_path / "tokenizers"
+    path.mkdir()
+    pin(monkeypatch, {LLAMA: llama3_file(path / "llama3.json"), QWEN: qwen2_file(path / "qwen2.json")})
+
+    def no_network(*args, **kwargs):
+        raise AssertionError("the network was used")
+    monkeypatch.setattr(gate.urllib.request, "urlopen", no_network)
+    return path
+
+
+def pin(monkeypatch, files: dict[str, Path]) -> None:
+    monkeypatch.setattr(gate, "TOKENIZERS", {
+        model: (path.name, path.as_uri(), hashlib.sha256(path.read_bytes()).hexdigest())
+        for model, path in files.items()})
+
+
+def test_one_command_writes_a_receipt_at_100_percent_for_both_swaps(folder, tmp_path, capsys):
+    out = tmp_path / "parity.json"
+    code = gate.main(["--out", str(out), "--tokenizer-dir", str(folder), "--created-at", WHEN])
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    assert captured.out == ""
+    receipt = json.loads(out.read_text())
+    assert [entry["model"] for entry in receipt["swaps"]] == [LLAMA, QWEN]
+    for entry in receipt["swaps"]:
+        evals = entry["tokenization"]["evals"]
+        assert (evals["passed"], evals["cases"], entry["parity"]) == (158, 158, 1.0)
+    assert receipt["aggregate"]["pass_rate"] == 1.0
+    assert receipt["gate"]["pass"] is True
+    # The receipt says on its own that no model produced these verdicts.
+    assert receipt["gate"]["models_run"] is False
+    assert "Not model answers" in receipt["gate"]["reference_descriptions"][0]
+
+
+def test_the_original_reference_is_at_parity_and_still_fails(folder, capsys):
+    code = gate.main(["--reference", "original", "--tokenizer-dir", str(folder)])
+    captured = capsys.readouterr()
+    assert code == 4, captured.err
+    receipt = json.loads(captured.out)
+    assert receipt["pass"] is True and receipt["gate"]["pass"] is False
+    assert [entry["tokenization"]["evals"]["passed"] for entry in receipt["swaps"]] == [155, 155]
+
+
+def test_one_swap_losing_text_fails_the_gate(folder, monkeypatch, capsys):
+    pin(monkeypatch, {LLAMA: folder / "llama3.json", QWEN: qwen2_file(folder / "qwen2.json", without="g")})
+    assert gate.main(["--tokenizer-dir", str(folder)]) == 4
+    receipt = json.loads(capsys.readouterr().out)
+    assert [entry["pass"] for entry in receipt["swaps"]] == [True, False]
+    assert receipt["gate"]["pass"] is False
+
+
+def test_another_tokenizer_file_is_refused_and_leaves_no_earlier_receipt(folder, tmp_path, capsys):
+    out = tmp_path / "parity.json"
+    out.write_text('{"pass": true}')
+    (folder / "qwen2.json").write_text("{}")
+    assert gate.main(["--out", str(out), "--tokenizer-dir", str(folder)]) == 1
+    assert "SHA-256" in capsys.readouterr().err
+    assert not out.exists()
+    assert (folder / "qwen2.json").read_text() == "{}"  # refused, not replaced
+
+
+def test_absent_tokenizers_are_downloaded_once_and_checked(tmp_path, monkeypatch):
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    pin(monkeypatch, {LLAMA: llama3_file(origin / "llama3.json"), QWEN: qwen2_file(origin / "qwen2.json")})
+    cache = tmp_path / "cache"
+    paths = gate.fetch_tokenizers(cache)
+    assert sorted(path.name for path in cache.iterdir()) == ["llama3.json", "qwen2.json"]
+    origin.rename(tmp_path / "offline")
+    assert gate.fetch_tokenizers(cache) == paths
+    (tmp_path / "offline").rename(origin)
+
+    model, (name, url, _) = QWEN, gate.TOKENIZERS[QWEN]
+    monkeypatch.setitem(gate.TOKENIZERS, model, (name, url, "0" * 64))
+    with pytest.raises(gate.up.PackError, match="SHA-256"):
+        gate.fetch_tokenizers(tmp_path / "other")
+    assert not (tmp_path / "other" / name).exists() and not list((tmp_path / "other").glob("*.part"))
+
+
+def test_the_pins_are_the_workflows():
+    workflow = (ROOT / ".github/workflows/swap-replay.yml").read_text()
+    for name, url, digest in PINNED.values():
+        assert url in workflow and f"{digest}  $RUNNER_TEMP/{name}" in workflow
+    assert "dependencies = [\"tokenizers==0.23.3\"]" in Path(gate.__file__).read_text()
+    assert "'tokenizers==0.23.3'" in workflow

@@ -3,21 +3,19 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import shutil
 import subprocess
 import sys
-import unicodedata
 from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from .frontier_hygiene import HINT_MARKER, strings, words
 from .frontier_sources import COMMIT, REPO, check_names, reverse_queries, text
 from .reverse_query import check_public
 
-HINT_MARKER = "[FRONTIER_SFT_TEACHER_HINT]"
 HARNESS_TEMPLATES = (
     ("Work in the checked-out repository. Verify changes with run_tests.", (
         ("read_file", "Read a repository file.", ("path",)),
@@ -45,11 +43,13 @@ def _validate_task(task):
     if not REPO.fullmatch(source.get("repo", "")) or not COMMIT.fullmatch(source.get("base_commit", "")):
         raise ValueError("task needs a repository and a pinned checkout commit")
     check_names(task.get("required_checks"))
+    _screen(task)
 
 
 def _schedule(tasks, checkpoint, samples):
     if not text(checkpoint) or type(samples) is not int or samples < 1:
         raise ValueError("checkpoint must be pinned by the runner and samples must be positive")
+    check_public(checkpoint)
     for i, task in enumerate(tasks):
         _validate_task(task)
         source = task["source"]
@@ -147,9 +147,11 @@ def _attempt(task, job, run, verify):
     # The grader sees the live workspace, but no other rollout can inherit it.
     with TemporaryDirectory(prefix="frontier-sft-") as directory:
         workspace = Path(directory)
-        turns = _turns(job, run(deepcopy(job), workspace))
+        # A runner can reuse its response buffer. Freeze the exact turns being graded.
+        turns = deepcopy(_turns(job, run(deepcopy(job), workspace)))
         if turns is None:
             return None
+        _screen(turns)
         results = verify(deepcopy({"task": task, "rollout": job, "turns": turns}), workspace)
     required = task["required_checks"]
     if _object_fields(results, set(required)) and all(type(v) is bool for v in results.values()):
@@ -157,43 +159,36 @@ def _attempt(task, job, run, verify):
     return None
 
 
-def _words(value):
-    normalized = unicodedata.normalize("NFKC", value).casefold()
-    visible = "".join(c for c in normalized if unicodedata.category(c) != "Cf")
-    return re.findall(r"[^\W_]+", visible)
-
-
-def _strings(value):
-    if isinstance(value, dict):
-        yield from value.keys()
-        for child in value.values():
-            yield from _strings(child)
-    elif isinstance(value, list):
-        for child in value:
-            yield from _strings(child)
-    elif isinstance(value, str):
-        yield value
+def _screen(record):
+    for field in strings(record):
+        check_public(field)
 
 
 def _fingerprints(hint):
-    words = _words(hint)
-    width = min(len(words), 4)
-    return {"".join(words[i:i + width]) for i in range(len(words) - width + 1)} if width else set()
+    tokens = words(hint)
+    width = min(len(tokens), 4)
+    return {"".join(tokens[i:i + width]) for i in range(len(tokens) - width + 1)} if width else set()
 
 
 def _has_hint(row, hint):
-    denied = _fingerprints(hint) | {"".join(_words(HINT_MARKER))}
-    fields = list(_strings(row))
+    denied = _fingerprints(hint) | {"".join(words(HINT_MARKER))}
+    fields = list(strings(row))
     fields.append(" ".join(fields))
     fields.append(" ".join(m["content"] for m in row["messages"]))
-    normalized = ("".join(_words(field)) for field in fields)
+    normalized = ("".join(words(field)) for field in fields)
     return any(phrase in field for field in normalized for phrase in denied)
+
+
+def _guided_job(job, hint, suffix=":hint"):
+    system, user = job["messages"]
+    guided = system | {"content": f"{system['content']}\n\n{HINT_MARKER}\n{hint}"}
+    return job | {"rollout_id": job["rollout_id"] + suffix, "messages": [guided, user]}
 
 
 def verify_hint_stripped(clean_job, attempt, hint=""):
     """Require the original clean context and reject all known hint fingerprints."""
     context = ("messages", "tools", "checkout", "checkpoint")
-    if any(attempt.request[key] != clean_job[key] for key in context):
+    if attempt.failed_checks or any(attempt.request[key] != clean_job[key] for key in context):
         return None
     row = {"messages": clean_job["messages"] + attempt.turns, "tools": clean_job["tools"]}
     return None if _has_hint(row, hint) else row
@@ -204,7 +199,8 @@ def _hint(task, original, teacher):
                               "failed_checks": original.failed_checks,
                               "instruction": "Give a short diagnostic hint, not the solution. "
                                              "Return one JSON string field: hint."}))
-    if _object_fields(reply, {"hint"}) and text(reply["hint"]) and _words(reply["hint"]):
+    if _object_fields(reply, {"hint"}) and text(reply["hint"]) and words(reply["hint"]):
+        _screen(reply)
         return reply["hint"].strip()
     return None
 
@@ -213,10 +209,7 @@ def _recover(task, job, original, run, verify, teacher):
     hint = _hint(task, original, teacher)
     if hint is None:
         return None, "invalid_hint"
-    guidance = deepcopy(job)
-    guidance["rollout_id"] += ":1"
-    guidance["messages"][0]["content"] += f"\n\n{HINT_MARKER}\n{hint}"
-    guided = _attempt(task, guidance, run, verify)
+    guided = _attempt(task, _guided_job(job, hint, ":1"), run, verify)
     if guided is None or guided.failed_checks:
         return None, "guided_failed"
     # Never redact and reuse an assisted suffix: it can paraphrase the hint.
@@ -294,7 +287,7 @@ def _local_generator(model: Path):
                     model_kwargs={"local_files_only": True}, device_map="auto")
 
     def generate(request):
-        data = {"deliverable": request["deliverable"], "seed_prompts": request["seed_prompts"]}
+        data = {key: value for key, value in request.items() if key != "instruction"}
         # Keep template delimiters in untrusted examples out of the chat control stream.
         content = json.dumps(data).replace("<", r"\u003c").replace(">", r"\u003e")
         messages = [{"role": "system", "content": request["instruction"]}, {"role": "user", "content": content}]

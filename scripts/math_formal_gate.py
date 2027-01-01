@@ -59,15 +59,24 @@ _WALK_SKIP = frozenset({
 _WALK_SKIP_PATHS = frozenset({("data", "run")})
 
 
-def _ignored_dirs(root: Path) -> frozenset[tuple[str, ...]]:
-    """``.gitignore`` directory entries, as path components, not names.
+def _ignored_dirs(root: Path) -> frozenset[tuple[tuple[str, ...], bool]]:
+    """``.gitignore`` directory entries as ``(components, anchored)`` pairs.
 
     The walk cannot evaluate gitignore patterns in full -- and does not try.
-    It honours the one form that actually hides a suite in practice: a
-    directory entry (``name/`` or ``a/b/``). Entries are kept as component
-    tuples so a nested ``data/run/`` is matched against a path's leading
-    components instead of being compared, as a single string, to a single
-    element and never matching.
+    It honours the form that actually hides a suite in practice: a *directory*
+    entry, a line ending in ``/``. Each entry is kept as components plus whether
+    git would anchor it at the repository root, because git treats these three
+    differently and flattening them silently grades the wrong trees:
+
+    * ``build/``    -- no slash, applies at every depth;
+    * ``a/b/``      -- has a slash, anchored at the root;
+    * ``/build/``   -- a leading slash, anchored at the root too (stripping it
+      and then treating the entry as depth-free would hide ``sub/build/``,
+      which git does not ignore).
+
+    A line ending in ``/`` describes a directory, so it never hides a *file*
+    that happens to share the name: ``manifest.json/`` ignores the directory
+    ``manifest.json``, not the suite file ``manifest.json``.
     """
     try:
         text = (root / ".gitignore").read_text(encoding="utf-8")
@@ -76,31 +85,37 @@ def _ignored_dirs(root: Path) -> frozenset[tuple[str, ...]]:
     dirs = set()
     for line in text.splitlines():
         entry = line.strip()
-        if entry and not entry.startswith(("#", "!")) and entry.endswith("/"):
-            parts = tuple(p for p in entry.rstrip("/").lstrip("/").split("/") if p)
-            if parts:
-                dirs.add(parts)
+        if not entry or entry.startswith(("#", "!")) or not entry.endswith("/"):
+            continue
+        body = entry.rstrip("/")
+        anchored = "/" in body
+        parts = tuple(p for p in body.split("/") if p)
+        if parts:
+            dirs.add((parts, anchored))
     return frozenset(dirs)
 
 
 def _hidden(rel_parts: tuple[str, ...],
-            ignored: frozenset[tuple[str, ...]]) -> bool:
-    """Does ``.gitignore`` exclude ``rel_parts``?
+            ignored: frozenset[tuple[tuple[str, ...], bool]]) -> bool:
+    """Does ``.gitignore`` exclude the *file* at ``rel_parts``?
 
-    Two git rules, both needed:
+    ``rel_parts`` includes the filename, so an entry is compared against the
+    leading path components only -- a directory entry never matches the file it
+    names. Three git rules, all needed:
 
-    * a **nested** entry (``data/run/``) is anchored at the repository root,
-      so it matches only as a leading prefix;
-    * a **bare** entry (``build/``) carries no slash, and git applies it at
-      every depth -- ``sub/build/`` is ignored too. Comparing a 1-tuple only
-      against ``rel_parts[:1]`` would grade a gitignored ``sub/build/`` in an
-      export, which is the same fail-open this walk exists to avoid.
+    * a **bare** entry (``build/``) carries no slash and applies at every
+      depth -- ``sub/build/`` is ignored too;
+    * a **nested** entry (``data/run/``) is anchored at the repository root, so
+      it matches only as a leading prefix;
+    * a **leading-slash** entry (``/build/``) is anchored as well, and must not
+      become depth-free when the slash is stripped.
     """
-    for entry in ignored:
-        if len(entry) == 1:
-            if entry[0] in rel_parts:
+    dirs = rel_parts[:-1]
+    for entry, anchored in ignored:
+        if not anchored:
+            if entry[0] in dirs or dirs[:len(entry)] == entry:
                 return True
-        elif rel_parts[:len(entry)] == entry:
+        elif dirs[:len(entry)] == entry:
             return True
     return False
 
@@ -116,7 +131,8 @@ def _is_suite(path: Path) -> bool:
 
 def _walk_suites(root: Path) -> list[Path]:
     """Suite manifests under ``root`` without git: a source export, not a clone."""
-    ignored = _ignored_dirs(root) | _WALK_SKIP_PATHS
+    ignored = _ignored_dirs(root) | frozenset(
+        (entry, True) for entry in _WALK_SKIP_PATHS)
     found = []
     for path in root.rglob("*.json"):
         parts = path.relative_to(root).parts

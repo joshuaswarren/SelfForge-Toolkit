@@ -204,25 +204,60 @@ def test_a_suite_in_a_gitignored_nested_dir_is_not_walked(repo):
     assert gate._walk_suites(repo) == gate.find_suites(repo)
 
 
-def test_ignored_dirs_follow_gits_anchoring_rules(tmp_path):
-    """``data/run/`` is anchored at the root; ``build/`` applies at any depth.
+def test_a_leading_slash_entry_stays_anchored(repo):
+    """``/build/`` ignores the root ``build/`` only, never ``sub/build/``.
 
-    Both rules are git's, and both matter: a walk that anchored a bare name at
-    the root would grade a gitignored ``sub/build/`` in an export.
+    Stripping the slash and then treating the entry as depth-free hides a
+    directory git tracks -- the same class of silent mismatch as the bare-name
+    bug, in the other direction.
+    """
+    for rel in ("build", "sub/build", "keep"):
+        (repo / rel).mkdir(parents=True, exist_ok=True)
+        (repo / rel / "suite.json").write_text((repo / "suite" / "suite.json").read_text())
+    (repo / ".gitignore").write_text("/build/\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    walk = sorted(str(p.relative_to(repo)) for p in gate._walk_suites(repo))
+    assert "sub/build/suite.json" in walk
+    assert "build/suite.json" not in walk
+    assert walk == sorted(str(p.relative_to(repo)) for p in gate.find_suites(repo))
+
+
+def test_a_directory_entry_does_not_hide_a_file_of_that_name(repo):
+    """``manifest.json/`` ignores the directory, not the suite file beside it."""
+    (repo / ".gitignore").write_text("manifest.json/\n", encoding="utf-8")
+    (repo / "manifest.json").write_text((repo / "suite" / "suite.json").read_text())
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    assert repo / "manifest.json" in gate._walk_suites(repo)
+    assert repo / "manifest.json" in gate.find_suites(repo)
+
+
+def test_ignored_dirs_follow_gits_anchoring_rules(tmp_path):
+    """The three anchoring rules git applies to a directory entry.
+
+    ``build/`` applies at every depth; ``data/run/`` is anchored at the root;
+    ``/cache/`` is anchored too (a leading slash must not be stripped into a
+    depth-free name). A walk that flattened these would grade a gitignored
+    ``sub/build/`` in an export, or hide a tracked ``sub/cache/``.
     """
     (tmp_path / ".gitignore").write_text(
-        "build/\ndata/run/\nmodels/\n", encoding="utf-8")
+        "build/\ndata/run/\nmodels/\n/cache/\n", encoding="utf-8")
     ignored = gate._ignored_dirs(tmp_path)
     assert gate._hidden(("build", "x.json"), ignored)
     assert gate._hidden(("sub", "build", "x.json"), ignored)        # bare, deeper
     assert gate._hidden(("data", "run", "x.json"), ignored)
     assert gate._hidden(("models", "w.gguf"), ignored)
-    # A nested entry is anchored: it does not match below the root.
+    assert gate._hidden(("cache", "x.json"), ignored)               # leading slash
+    # Anchored entries do not match below the root.
     assert not gate._hidden(("sub", "data", "run", "x.json"), ignored)
+    assert not gate._hidden(("sub", "cache", "x.json"), ignored)
     # Whole components only -- no prefix bleed.
     assert not gate._hidden(("data", "runbook", "x.json"), ignored)
     assert not gate._hidden(("sub", "buildx", "x.json"), ignored)
     assert not gate._hidden(("tests", "suite.json"), ignored)
+    # A directory entry never hides a *file* of that name.
+    assert not gate._hidden(("manifest.json",), ignored)
 
 
 def test_the_walk_agrees_with_git_through_a_real_repo(tmp_path):

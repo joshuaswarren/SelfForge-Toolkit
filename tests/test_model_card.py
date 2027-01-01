@@ -292,9 +292,9 @@ def test_the_release_workflow_verifies_the_cards_before_trusting_a_release():
     assert step["name"] in gate_names  # the gate job verifies before any release
 
 
-def test_ci_runs_the_card_verification():
+def test_ci_runs_the_card_verification_without_waiting_for_pytest():
     ci = yaml.safe_load(CI.read_text(encoding="utf-8"))
-    steps = [s for job in ci["jobs"].values() for s in job.get("steps", [])]
+    steps = ci["jobs"]["lint"]["steps"]
     card_steps = [s for s in steps if s.get("name", "").startswith("G43 model cards")]
     assert len(card_steps) == 1
     assert card_steps[0]["run"] == "python3 scripts/release_tag.py cards"

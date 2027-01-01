@@ -32,6 +32,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      # Check independently of the standing copies and pytest selection.
+      - name: G43 model cards match the pinned fact-only schema and standing copies
+        run: python3 scripts/release_tag.py cards
       - run: pip install ruff==0.14.10
       - run: ruff check scripts tests selfforge
 
@@ -661,11 +664,6 @@ jobs:
       # 12B geometry so JSON-only edits cannot drift silently.
       - name: G27 12B 16 GB quant profile receipt integrity
         run: python3 scripts/g27_12b_quant_profile_16gb.py verify --receipt data/receipts/g27_12b_quant_profile_16gb.json
-
-      # Check the pinned output schema independently of the standing copies:
-      # re-rendering those copies must not silently approve extra fields.
-      - name: G43 model cards match the pinned fact-only schema and standing copies
-        run: python3 scripts/release_tag.py cards
 
       # Squeal's python selection never sees .sh changes.
       - name: CloudRift launcher checks (stub rift, no GPU)

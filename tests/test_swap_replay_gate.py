@@ -285,18 +285,20 @@ def test_a_drop_that_loses_a_frozen_swap_fails(folder, tmp_path, monkeypatch, ca
     assert f"DEVIATION: {GEMMA4}: " in captured.err
 
 
+@pytest.mark.parametrize("result", [None, {}])
 @pytest.mark.parametrize("part", ["evals", "failures", "memory"])
-def test_a_suite_skipped_for_one_swap_is_refused_and_not_filled_in(folder, tmp_path, monkeypatch, capsys, part):
+def test_a_suite_skipped_for_one_swap_is_refused_and_not_filled_in(folder, tmp_path, monkeypatch, capsys, part, result):
     """The untokenized results pass, so standing in for the skipped ones they would read as 100%."""
     replay = gate.sr.replay_tokens
 
     def skipping(*args):
         skip = args[-1].sha256 == gate.load_models(gate.MANIFEST)[GEMMA4][2]
-        return {**replay(*args), **({part: None} if skip else {})}
+        return {**replay(*args), **({part: result} if skip else {})}
     monkeypatch.setattr(gate.sr, "replay_tokens", skipping)
     out = tmp_path / "parity.json"
     assert gate.main(["--out", str(out), "--tokenizer-dir", str(folder)]) == 1
-    assert f"{GEMMA4}: the {part} were not replayed through its tokenizer" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert (f"{GEMMA4}: the {part} were not replayed through its tokenizer" if result is None else "REFUSED: ") in err
     assert not out.exists()
 
 
@@ -356,8 +358,9 @@ def test_ci_fetches_each_manifest_tokenizer_and_stops_on_another_digest(tmp_path
     if bad:
         pins = pins[:[name for name, _, _ in pins].index("qwen2.json") + 1]
     assert (done.returncode != 0) is bad, done.stderr
-    assert checked == [f"{digest}  {temp / name}" for name, _, digest in pins]
-    assert [(temp / name).read_text().strip() for name, _, _ in pins] == [url for _, url, _ in pins]
+    # Their own directory: a pinned file name cannot collide with a receipt the job writes.
+    assert checked == [f"{digest}  {temp / 'tokenizers' / name}" for name, _, digest in pins]
+    assert [(temp / "tokenizers" / name).read_text().strip() for name, _, _ in pins] == [url for _, url, _ in pins]
 
 
 @pytest.mark.parametrize("gate_exit, original_exit, fails", [(0, 4, False), (4, 4, True), (1, 4, True), (0, 0, True)])

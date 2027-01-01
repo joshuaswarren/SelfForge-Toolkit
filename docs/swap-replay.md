@@ -1,14 +1,14 @@
 # Swap replay: a pack re-derived under swapped base models (G07)
 
-The whole four-model gate is one command from a clean checkout:
+The whole gate is one command from a clean checkout:
 
 ```bash
 uv run scripts/swap_replay_gate.py --out parity.json
 ```
 
-It exports the gate reference, downloads the four pinned tokenizers on first use, replays every swap
+It exports the gate reference, downloads each pinned tokenizer on first use, replays every swap
 and writes the receipt. It exits 0 only when every workflow eval, failure record and recall probe
-passes on all four swaps as frozen, and 4 when the replay ran below 100% or deviates from the baseline. The gate reference is curated, with three
+passes on every swap as frozen, and 4 when the replay ran below 100% or deviates from the baseline. The gate reference is curated, with three
 verdicts corrected, and no model is run: 100% here is not a model's score. The answers of
 Llama-3-8B and Qwen2-7B score 48% and 60% (see [the live run](#the-live-run-the-models-own-pass-rates));
 Qwen4-35B-A3B and Gemma-4-12B-it have no live run.
@@ -28,7 +28,9 @@ file freezes the passed, failed and total counts every swap must give, and the S
 eval suite and its reference, the failure records, the memory snapshot and the recall probes. So an
 easier case, record or probe fails although it still passes 100%. Each deviation is named on stderr, in
 the receipt's `gate.baseline_deviations`, and in the job summary. To change a suite on purpose, put the
-digest and counts the failure prints into the baseline in the same PR. A baseline without a workflow
+digest and counts the failure prints into the baseline in the same PR. New counts need more than that: the
+two-model steps and the tests compare them with the committed receipts under `data/receipts/`, so record
+new receipts too. A baseline without a workflow
 eval, a failure dataset and a memory recall suite is refused, so a suite cannot be dropped from both sides.
 
 The baseline also freezes the list of `swaps`. An entry that is removed or replaced in the manifest fails

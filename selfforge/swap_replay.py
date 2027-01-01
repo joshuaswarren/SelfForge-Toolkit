@@ -388,8 +388,10 @@ def replay_pack(pack: Path | str, swaps: list[str], probes_path: Path | str | No
             for name, part in (("evals", evals), ("failures", failures), ("memory", memory)):
                 if part["parity"] is not None and tokenization[name] is None:
                     raise SwapError(f"{model}: the {name} were not replayed through its tokenizer")
-            swap_evals = tokenization["evals"] or evals
-            swap_failures = tokenization.pop("failures") or failures
+            # Only None, so the pack has no such part. Any other result stands for itself, an empty one too.
+            swap_evals = evals if tokenization["evals"] is None else tokenization["evals"]
+            tokenized_failures = tokenization.pop("failures")
+            swap_failures = failures if tokenized_failures is None else tokenized_failures
             swap_memory = tokenization.pop("memory")
         parity = min(part["parity"] for part in (swap_evals, swap_failures, swap_memory, tokenization)
                      if part is not None and part["parity"] is not None)

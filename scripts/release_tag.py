@@ -10,8 +10,9 @@ The release step of the G43 promotion gate. ``plan`` is the offline rehearsal
      >= 48/50, zero prefix leaks - then the Fireworks promo gate. A held
      candidate exits 1 with one gate-reason code per failed check; evidence
      that cannot be trusted exits 2.
-  2. The model card is rendered from the validated measurements only and
-     linted; a card that fails the lint is never published (exit 2).
+  2. The model card is rendered from ``selfforge.model_card``'s fixed
+     fact-only template and linted; a card that fails the lint is never
+     published (exit 2).
   3. ``publish`` only: an existing tag is refused before anything is written,
      the card is committed to the repository's main branch unless those exact
      bytes are already there, and that commit is tagged.
@@ -24,9 +25,13 @@ promoted (or plan written), 1 held, 2 refused or invalid.
     python3 scripts/release_tag.py publish --model 35B --receipt eval.json \\
         --incumbent-score 81 --tag gen8.3 --paid-fallback-usd 0
     python3 scripts/release_tag.py negative-control
+    python3 scripts/release_tag.py cards
 
 ``publish --dry-run`` is the same command with no Hugging Face access, so a
-rehearsal proves the exact publish command line.
+rehearsal proves the exact publish command line. ``cards`` renders the three
+standing model cards from the fact sheets in ``data/model-cards`` through the
+same fixed template and verifies the committed cards byte-match it, so a
+release card never needs a manual edit.
 """
 from __future__ import annotations
 
@@ -51,7 +56,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from promote_flagship import DEFAULT_FLAGSHIP_REPO, usd_arg  # noqa: E402
-from selfforge import rsi  # noqa: E402
+from selfforge import model_card, rsi  # noqa: E402
 
 SCHEMA = "selfforge-hf-release-tag/1"
 CARD_PATH = "README.md"
@@ -214,6 +219,62 @@ def resolve_token() -> str | None:
     return tok.read_text().strip() if tok.is_file() else None
 
 
+def cards_command(facts_dir: Path, out_dir: Path | None) -> int:
+    """Render the three standing model cards from the fixed fact-only
+    template and verify the committed ones byte-match it.
+
+    For every model in ``selfforge.rsi.MODELS`` the fact sheet
+    ``<facts-dir>/<model>.facts.json`` is validated, its card is rendered
+    from ``selfforge.model_card``'s fixed template, and the committed card at
+    ``<facts-dir>/<model>/README.md`` must be exactly those bytes with a
+    clean lint - the zero-manual-edits contract. ``--out-dir`` writes the
+    renders to a new directory as well.
+
+    Exit status: 0 verified, 1 a committed card needs manual work, 2 an
+    invalid or missing fact sheet.
+    """
+    rendered: dict[str, str] = {}
+    entries: dict[str, dict[str, Any]] = {}
+    problems_any, refused = False, False
+    for model in rsi.MODELS:
+        facts_path = facts_dir / f"{model}.facts.json"
+        committed_path = facts_dir / model / "README.md"
+        entry: dict[str, Any] = {"facts": str(facts_path), "committed_card": str(committed_path)}
+        try:
+            facts = model_card.facts_from_file(facts_path, model)
+            card = model_card.render(facts)
+        except (OSError, ValueError) as exc:
+            entry["problems"] = [str(exc)]
+            refused = True
+        else:
+            rendered[model] = card
+            entry["sha256"] = hashlib.sha256(card.encode("utf-8")).hexdigest()
+            try:
+                committed = committed_path.read_text(encoding="utf-8")
+            except OSError:
+                problems = [f"missing committed card {committed_path}"]
+            else:
+                problems = model_card.verify(committed, model, facts)
+            entry["problems"] = problems
+            problems_any = problems_any or bool(problems)
+        entries[model] = entry
+    if out_dir is not None:
+        try:
+            out_dir.mkdir(parents=True, exist_ok=False)
+            for model, card in rendered.items():
+                path = out_dir / model / "README.md"
+                path.parent.mkdir(parents=True, exist_ok=False)
+                path.write_text(card, encoding="utf-8")
+        except OSError as exc:
+            print(f"REFUSED: {exc}", file=sys.stderr)
+            return REFUSE
+    _json({"schema": SCHEMA, "command": "cards",
+           "template": "selfforge.model_card:TEMPLATE",
+           "models": entries,
+           "verified": not problems_any and not refused and bool(rendered)})
+    return REFUSE if refused else (HOLD if problems_any else 0)
+
+
 def _json(out: dict[str, Any]) -> None:
     print(json.dumps(out, indent=2, sort_keys=True))
 
@@ -248,6 +309,15 @@ def build_parser() -> argparse.ArgumentParser:
                                 help="the same gate and card lint, printed as the publish plan; no HF access")
     commands.add_parser("negative-control", allow_abbrev=False,
                         help="prove the release refuses every broken receipt before it is trusted")
+    cards = commands.add_parser(
+        "cards", allow_abbrev=False,
+        help="render the three standing model cards from the fixed fact-only template "
+             "and verify the committed ones byte-match it (zero manual edits)")
+    cards.add_argument("--facts-dir", type=Path, default=Path("data/model-cards"),
+                       help="directory holding <model>.facts.json and <model>/README.md "
+                            "(default: data/model-cards)")
+    cards.add_argument("--out-dir", type=Path, default=None,
+                       help="also write each rendered card to OUT/<model>/README.md in this new directory")
     return ap
 
 
@@ -259,6 +329,8 @@ def main(argv: list[str] | None = None, *, today: date | None = None) -> int:
         result = negative_control()
         _json(result)
         return 0 if result["gate_caught"] else 1
+    if args.command == "cards":
+        return cards_command(args.facts_dir, args.out_dir)
     try:
         release = prepare(args.model, args.receipt, args.incumbent_score, repo=args.repo,
                           tag=args.tag, paid_fallback_usd=args.paid_fallback_usd, today=today)

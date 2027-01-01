@@ -34,7 +34,7 @@ NaN or infinity, a boolean or float where a count is expected, `coding_canary` o
 | Step | Offline? | What happens |
 |---|---|---|
 | gate | yes | `decide` over the receipt; a held candidate exits 1 with one `REFUSED: <reason>` per failed check |
-| card | yes | `render_card` from the validated measurements only, then `card_problems`: the headings must be the four fixed sections and the text must carry no disclaimer, hedging or internal reference. A dirty card exits 2 |
+| card | yes | `render_card` through `selfforge.model_card`'s fixed fact-only template, then `card_problems`: the headings must be the four fixed sections and the text must carry no disclaimer, hedging or internal reference. A dirty card exits 2 |
 | tag exists? | Hub | `list_repo_refs`; an existing tag is refused before anything is written |
 | card commit | Hub | `create_commit` of `README.md`, skipped when those exact bytes are already on `main` |
 | tag | Hub | `create_tag` on that commit (or on `main`'s head when nothing was committed) |
@@ -62,6 +62,26 @@ python3 scripts/release_tag.py publish --model 35B --receipt eval.json \
   against a recording Hub, which must see nothing for a refused release. Exit 0 only when every
   broken receipt is refused with its reason and the honest one releases. Run it after every edit to
   the gate; the workflow runs it before it trusts a candidate.
+- `cards` renders the standing model cards and verifies them. For every model in
+  `selfforge.rsi.MODELS` (30B-Dense, 35B, 12B-Dense) it validates
+  `data/model-cards/<model>.facts.json` (`selfforge-model-card-facts/1`: the model, the three
+  measurements and the `facts_source` provenance, nothing else), renders the card from
+  `selfforge.model_card`'s fixed template, and requires the committed
+  `data/model-cards/<model>/README.md` to be exactly those bytes with a clean lint. Exit 0
+  verified, 1 a card needs manual work, 2 an invalid or missing fact sheet; `--out-dir` writes the
+  renders to a new directory. CI runs it on every push, and both jobs of the release workflow run
+  it before they trust a candidate.
+
+## The fixed fact-only template
+
+`selfforge/model_card.py` is one artifact: `TEMPLATE` (four fixed headings, every value a fact),
+`FACT_FIELDS` (exactly the seven facts a card may carry), `facts_of` (a validated receipt or fact
+sheet becomes the fact set; parameters and architecture are derived, never stored),
+`render` (refuses a fact set that misses a field or carries an unknown one - no prose can enter a
+card without editing the template itself), `lint` (the four fixed sections, no disclaimers,
+hedging or internal references), and `verify` (lint-clean and byte-identical to the rendering -
+the zero-manual-edits contract). `selfforge.rsi.render_card` and `card_problems` are thin paths to
+it, so a release publishes exactly what `cards` and CI verify.
 
 ## The workflow
 

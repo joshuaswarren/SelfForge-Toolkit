@@ -104,6 +104,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      # The fixed fact-only template must render all three standing cards
+      # byte-exactly before any release is trusted through it.
+      - name: The fixed template renders all three model cards with zero manual edits
+        run: python3 scripts/release_tag.py cards
       - name: Write the candidate receipt
         run: printf '%s' "$RELEASE_RECEIPT_JSON" > "$RUNNER_TEMP/receipt.json"
       # The release is only trusted once it has refused every broken receipt.
@@ -148,6 +152,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      # The fixed fact-only template must render all three standing cards
+      # byte-exactly before any release is trusted through it.
+      - name: The fixed template renders all three model cards with zero manual edits
+        run: python3 scripts/release_tag.py cards
       - name: Write the candidate receipt
         run: printf '%s' "$RELEASE_RECEIPT_JSON" > "$RUNNER_TEMP/receipt.json"
       # publish re-runs the gate on these same bytes, so the tag binds to the

@@ -3,11 +3,11 @@
 import argparse
 from datetime import date
 import json
-import re
 import sys
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from pathlib import Path
 
+from . import model_card
 from .distill_export import _no_duplicate_keys
 from .fireworks_free import (
     FIREWORKS_FREE_PROMO_END,
@@ -17,8 +17,11 @@ from .fireworks_free import (
     is_zero_paid_fallback,
 )
 
-MODELS = ("30B-Dense", "35B", "12B-Dense")
-CANARY_N = 50
+# The three model families and the card's canary count live with the fixed
+# fact-only model-card template; the gate reads them from there.
+MODELS = model_card.MODELS
+CANARY_N = model_card.CANARY_N
+CARD_HEADINGS = model_card.CARD_HEADINGS
 # The coding canary floor of the promotion gate (passes out of CANARY_N).
 CANARY_FLOOR = 48
 # Gate-reason codes, one per evidence check, in the order the gate applies them.
@@ -26,24 +29,9 @@ COMBINED_157_BELOW = "combined_157_not_above_incumbent"
 CANARY_BELOW_FLOOR = "coding_canary_below_floor"
 PREFIX_LEAKS = "prefix_leaks_present"
 PROMO_WITHOUT_FALLBACK = "fireworks_promo_ended_without_zero_paid_fallback"
-CARD_HEADINGS = ("## Specifications", "## Measured benchmarks", "## Usage")
-# A card carries specifications, measurements and usage, nothing else: no
-# disclaimers, no hedging, no internal references.
-_BANNED_CARD_TEXT = re.compile(
-    r"(?i)\b(sorry|apolog\w*|unfortunately|disclaimer|caveat|limitations?|however|"
-    r"experimental|only|not|no guarantees?|use at your own risk)\b|"
-    r"#\s*\d+|(?:pull request|\bPR)\s*[-:]?\s*\d+|/pull/\d+"
-)
 
 
-def number_arg(text: str) -> Decimal:
-    try:
-        value = Decimal(text)
-    except InvalidOperation as exc:
-        raise ValueError("expected a number") from exc
-    if not value.is_finite() or "_" in text:
-        raise ValueError("expected a finite number")
-    return value
+number_arg = model_card.number_arg
 
 
 def route(
@@ -161,45 +149,11 @@ def decide(
 
 
 def render_card(data: dict) -> str:
-    """A Hugging Face card from the validated measurements only."""
-    model = data["model"]
-    architecture = "Mixture of experts" if model == "35B" else "Dense"
-    return f"""# SelfForge-{model}
+    """A Hugging Face card from the validated measurements only.
 
-## Specifications
-
-- Parameters: {model.split("-")[0]}
-- Architecture: {architecture}
-
-## Measured benchmarks
-
-| Metric | Result |
-| --- | ---: |
-| Candidate score | {data["candidate_score"]} |
-| Coding canary | {data["coding_canary"]}/{CANARY_N} |
-| Prefix leaks | {data["prefix_leaks"]} |
-
-## Usage
-
-PEFT
-
-```python
-from peft import AutoPeftModelForCausalLM
-
-model = AutoPeftModelForCausalLM.from_pretrained("./adapter")
-```
-
-MLX-LM
-
-```sh
-mlx_lm.generate --model ./mlx --prompt "Write a Python factorial function."
-```
-
-GGUF
-
-```sh
-llama-cli -m ./model.gguf -p "Write a Python factorial function."
-```"""
+    The template is the fixed one in ``selfforge.model_card``; a card is its
+    rendering of the fact set and nothing else."""
+    return model_card.render(model_card.facts_of(data))
 
 
 def card_problems(text: str, model: str) -> list[str]:
@@ -207,15 +161,9 @@ def card_problems(text: str, model: str) -> list[str]:
 
     The card's headings are exactly the four ``render_card`` writes, the first
     being the model, and the text carries none of the banned wording or
-    internal references. A card that fails this is never published.
-    """
-    problems = []
-    if re.findall(r"^#+ .+$", text, re.M) != [f"# SelfForge-{model}", *CARD_HEADINGS]:
-        problems.append("headings are not the fixed card sections")
-    match = _BANNED_CARD_TEXT.search(text)
-    if match:
-        problems.append(f"banned card text: {match.group(0)!r}")
-    return problems
+    internal references. A card that fails this is never published. The lint
+    lives with the fixed template in ``selfforge.model_card``."""
+    return model_card.lint(text, model)
 
 
 def main(argv: list[str] | None = None) -> int:

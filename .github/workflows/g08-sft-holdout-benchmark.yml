@@ -16,13 +16,14 @@ on:
       - '.github/workflows/g08-sft-holdout-benchmark.yml'
       - 'scripts/g08_sft_holdout_eval.py'
       - 'tests/test_g08_sft_holdout_eval.py'
-      - 'data/receipts/g08_rsi3_trajectories.jsonl'
+      - 'data/receipts/g08_rsi3_trajectories*.jsonl'
       - 'data/receipts/g08_sft_holdout_eval.json'
       - 'data/receipts/g08_sft_models/**'
       - 'docs/g08-sft-holdout-eval.md'
   push:
     branches: [main]
     paths:
+      - 'data/receipts/g08_rsi3_trajectories*.jsonl'
       - 'data/receipts/g08_sft_holdout_eval.json'
       - 'data/receipts/g08_sft_models/**'
       - 'scripts/g08_sft_holdout_eval.py'

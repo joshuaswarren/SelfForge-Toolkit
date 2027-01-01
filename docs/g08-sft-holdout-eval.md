@@ -64,6 +64,10 @@ static pairs do not — under a harness every CI run can reproduce.
 
 ## Results (committed receipt, re-graded on the 550-row artifact, 2027-01-01)
 
+The receipt remains pinned to the byte-identical 550-row milestone
+(`data/receipts/g08_rsi3_trajectories_550.jsonl`) as the rolling harvest reaches 575.
+These results do not grade the 25 new trajectories.
+
 | arm | solve rate | solved |
 |---|---:|---:|
 | `trajectory` (verdict-supervised) | 0.429 | 18/42 |

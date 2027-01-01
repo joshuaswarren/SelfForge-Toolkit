@@ -1,6 +1,6 @@
 {
  "artifact": {
-  "path": "data/receipts/g08_rsi3_trajectories.jsonl",
+  "path": "data/receipts/g08_rsi3_trajectories_550.jsonl",
   "rows": 550,
   "schema": "selfforge-rd-trajectory/1",
   "sha256": "15ecac8b25fb4f31e21f109f6c986dab7cfeb7eb430dfdb9c50f5f2fa161d358"

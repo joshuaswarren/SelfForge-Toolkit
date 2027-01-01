@@ -6,9 +6,8 @@ responses for the py-token-ledger gauntlet unit - no network, no GPU, no
 secret) to stdout, for the G21 done-condition receipt:
 
     python3 tools/rollout_capture/grade_local.py > samples.jsonl
-    # grade them locally, then split receipts by verdict:
-    python3 scripts/verify_594b_rollouts.py --allow-kernel-execution samples.jsonl \\
-        > receipts.jsonl
+    # Grade locally; exit 1 is expected for the negative controls.
+    python3 scripts/verify_594b_rollouts.py samples.jsonl > receipts.jsonl
 
 The committed receipt lives in ``data/receipts/g21_local_verifier_receipt/``;
 keep it out of ``data/g21/`` - that directory feeds the 300-rollout promotion

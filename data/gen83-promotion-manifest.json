@@ -12,7 +12,9 @@
       "forge_receipt": "data/receipts/gen83_12b_dense_forge_receipt.json",
       "generation": "8.3",
       "run_config": "configs/gen83-12b-dense-run.json",
-      "train_script": "scripts/gen83_12b_dense_forge_train.py"
+      "run_config_sha256": "3d4d9d2d9164c20fa4fb05760141cfaa82fac08bf127205af657308b6df7c6f9",
+      "train_script": "scripts/gen83_12b_dense_forge_train.py",
+      "training_run_config_sha256": "bcbc7b08fe8ddeb781372318a81c6607b4dbd7aafd80bd87aa9b4d12b18dc681"
     },
     "30B-Dense": {
       "adapter_model_safetensors_sha256": "6eaea6b0ae71efb0c9a271b225d31e7fcfe254117d9fe09ed21c85edc880b89a",
@@ -26,7 +28,9 @@
       "forge_receipt": "data/receipts/gen83_30b_dense_forge_receipt.json",
       "generation": "8.3",
       "run_config": "configs/gen83-30b-dense-run.json",
-      "train_script": "scripts/gen83_30b_dense_forge_train.py"
+      "run_config_sha256": "b04186274154422dc8d3b7cc1b6ed4c91f0f768903efbfdf72dc7b9737b0f093",
+      "train_script": "scripts/gen83_30b_dense_forge_train.py",
+      "training_run_config_sha256": "b04186274154422dc8d3b7cc1b6ed4c91f0f768903efbfdf72dc7b9737b0f093"
     },
     "35B-A3B": {
       "adapter_model_safetensors_sha256": "ac7eedc81d350155cc7ce0148cfa599de9446f25075d10a1216b81eb11770bf9",
@@ -40,7 +44,9 @@
       "forge_receipt": "data/receipts/gen83_35b_a3b_forge_receipt.json",
       "generation": "8.3",
       "run_config": "configs/gen83-35b-a3b-run.json",
-      "train_script": "scripts/gen83_35b_a3b_forge_train.py"
+      "run_config_sha256": "aecf33066da3d656128ebd0e7d253e7fc79a3df24c3736f095a9bffa688ffaaf",
+      "train_script": "scripts/gen83_35b_a3b_forge_train.py",
+      "training_run_config_sha256": "c43d476dfbb38a9410d5ba9cf9b4ed6f9b1b734edaa5f580a2b69c59f52acf13"
     }
   },
   "generation": "8.3",

@@ -55,6 +55,7 @@ by; raising a floor binds on the raising PR itself.
 ```
 python3 scripts/gen83_ci_gate.py negative-control     # one planted-broken bundle per rule; each must hold
 python3 scripts/gen83_promotion_pipeline.py negative-control
+python3 scripts/gen83_promotion_pipeline.py manifest build --out "$RUNNER_TEMP/gen83-promotion-manifest.json"
 python3 scripts/gen83_promotion_pipeline.py manifest verify
 python3 scripts/gen83_promotion_pipeline.py train --size 12B-Dense --dry-run
 python3 scripts/gen83_ci_gate.py check --base origin/main
@@ -79,11 +80,16 @@ python3 scripts/gen83_promotion_pipeline.py promote --base origin/main
   (`scripts/gen83_12b_dense_forge_train.py` under `configs/gen83-12b-dense-run.json`,
   `free_only` / `budget_usd: "0"` / `allow_paid: false`) via
   `tools/gen83_forge_dispatch.py`.
+- `manifest build` emits the same deterministic manifest in CI and uploads it
+  as the `gen83-promotion-artifact-manifest` workflow artifact.
 - `manifest verify` (and `gen83_ci_gate.py check` whenever the manifest is
   present or deleted in a PR) fails CI if the `12B-Dense` checkpoint — or any
   pinned Gen-8.3 family checkpoint — is missing from
-  `data/gen83-promotion-manifest.json` or disagrees with its committed Forge
-  receipt and run config.
+  `data/gen83-promotion-manifest.json` or disagrees with its pinned canonical
+  Forge receipt and run config. The manifest also pins the current run-config
+  SHA-256 and the training-time run-config SHA-256 recorded by the Forge
+  receipt; hyperparameters common to both records must match, and base-model
+  repo/revision provenance is mandatory in all three records.
 
 `negative-control` plants a broken bundle for every gate rule — an OptBench
 tie on either suite, a regression, a 47/50 canary (with and without a

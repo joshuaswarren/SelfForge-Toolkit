@@ -20,6 +20,7 @@ import json
 import re
 import shutil
 import sys
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -37,6 +38,19 @@ GOAL = "G54"
 DEFAULT_MANIFEST = Path("data") / "gen83-promotion-manifest.json"
 REQUIRED_FAMILIES: tuple[str, ...] = promote.FAMILIES
 SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
+# Training hyperparameters present in every Forge receipt. A rebuilt manifest
+# cannot silently drift these away from the artifact's recorded training run.
+TRAINING_CONFIG_KEYS = (
+    "seq_len",
+    "epochs",
+    "lr",
+    "lora_r",
+    "lora_alpha",
+    "lora_dropout",
+    "batch",
+    "grad_accum",
+    "seed",
+)
 
 PIPELINE_FAMILIES: dict[str, dict[str, str]] = {
     "12B-Dense": {
@@ -70,6 +84,15 @@ def _sha256(value: Any, label: str) -> str:
     if not isinstance(value, str) or not SHA256_RE.fullmatch(value):
         raise ValueError(f"{label} must be a 64-hex lowercase SHA-256 digest")
     return value
+
+
+def _sha256_file(path: Path, label: str) -> str:
+    if not path.is_file():
+        raise ValueError(f"{label} missing at {path}")
+    try:
+        return sha256(path.read_bytes()).hexdigest()
+    except OSError as exc:
+        raise ValueError(f"cannot read {label}: {exc}") from exc
 
 
 def _load_json(path: Path, label: str) -> dict[str, Any]:
@@ -132,6 +155,11 @@ def _entry_from_repo(repo: Path, family: str) -> dict[str, Any]:
     job_id = receipt.get("forge_job_id")
     if not isinstance(job_id, str) or not job_id or job_id != forge_job.get("id"):
         raise ValueError(f"{family}: inconsistent forge_job_id in Forge receipt")
+    receipt_config = receipt.get("config") or {}
+    if receipt_config.get("path") != pinned["run_config"]:
+        raise ValueError(f"{family}: Forge receipt config path does not match {pinned['run_config']}")
+    training_config_sha = _sha256(receipt_config.get("sha256"), f"{family} receipt config.sha256")
+    current_config_sha = _sha256_file(repo / pinned["run_config"], f"{family} run config")
     checkpoint = receipt.get("checkpoint") or {}
     adapter_sha = _sha256(
         checkpoint.get("adapter_model_safetensors_sha256"),
@@ -147,6 +175,8 @@ def _entry_from_repo(repo: Path, family: str) -> dict[str, Any]:
         "family": family,
         "generation": GENERATION,
         "run_config": pinned["run_config"],
+        "run_config_sha256": current_config_sha,
+        "training_run_config_sha256": training_config_sha,
         "train_script": pinned["train_script"],
         "forge_receipt": pinned["forge_receipt"],
         "forge_job_id": job_id,
@@ -208,6 +238,33 @@ def _verify_entry(repo: Path, family: str, entry: Any) -> list[str]:
         errors.append(f"{family}: run_config family/generation mismatch")
     if (cfg.get("forge_dispatch") or {}).get("script") != train_script_rel:
         errors.append(f"{family}: run_config forge_dispatch.script != {train_script_rel!r}")
+
+    try:
+        current_config_sha = _sha256_file(repo / run_config_rel, f"{family} run_config")
+        if entry.get("run_config_sha256") != current_config_sha:
+            errors.append(f"{family}: run_config_sha256 is stale; rebuild the manifest after validating config drift")
+    except ValueError as exc:
+        errors.append(f"{family}: {exc}")
+    receipt_config = receipt.get("config") or {}
+    try:
+        training_config_sha = _sha256(
+            entry.get("training_run_config_sha256"), f"{family}.training_run_config_sha256"
+        )
+        if receipt_config.get("path") != run_config_rel:
+            errors.append(f"{family}: Forge receipt config.path != {run_config_rel!r}")
+        if training_config_sha != receipt_config.get("sha256"):
+            errors.append(f"{family}: training_run_config_sha256 mismatch with Forge receipt")
+    except ValueError as exc:
+        errors.append(f"{family}: {exc}")
+
+    cfg_training = cfg.get("training") or {}
+    receipt_training = receipt.get("training") or {}
+    if not isinstance(cfg_training, dict) or not isinstance(receipt_training, dict):
+        errors.append(f"{family}: training metadata must be an object in run_config and Forge receipt")
+    else:
+        for key in TRAINING_CONFIG_KEYS:
+            if cfg_training.get(key) != receipt_training.get(key):
+                errors.append(f"{family}: training.{key} drifted between run_config and Forge receipt")
     if entry.get("family") != family or entry.get("generation") != GENERATION:
         errors.append(f"{family}: manifest entry family/generation mismatch")
     if receipt.get("family") != family or receipt.get("generation") != GENERATION:
@@ -238,6 +295,13 @@ def _verify_entry(repo: Path, family: str, entry: Any) -> list[str]:
 
     cfg_base = cfg.get("base_model") or {}
     rec_base = receipt.get("base_model") or {}
+    for key, manifest_value, config_value, receipt_value in (
+        ("base_model_repo", entry.get("base_model_repo"), cfg_base.get("repo"), rec_base.get("repo")),
+        ("base_model_revision", entry.get("base_model_revision"), cfg_base.get("revision"), rec_base.get("revision")),
+    ):
+        for source, value in (("manifest", manifest_value), ("run_config", config_value), ("forge_receipt", receipt_value)):
+            if not isinstance(value, str) or not value.strip():
+                errors.append(f"{family}: {source} missing required {key}")
     if entry.get("base_model_repo") != cfg_base.get("repo") or entry.get("base_model_repo") != rec_base.get("repo"):
         errors.append(f"{family}: base_model_repo mismatch across manifest/config/receipt")
     if (

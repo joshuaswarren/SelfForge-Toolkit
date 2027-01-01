@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
@@ -181,6 +182,9 @@ def test_manifest_verify_cannot_be_weakened_by_dropping_12b_from_required_famili
     "missing_receipt_file",
     "path_traversal",
     "noncanonical_receipt_path",
+    "missing_base_model_provenance",
+    "config_digest_drift",
+    "training_hyperparameter_drift",
     "null_checkpoint",
 ])
 def test_manifest_verify_rejects_broken_12b_checkpoint_evidence(tmp_path, monkeypatch, capsys, mutation):
@@ -188,6 +192,7 @@ def test_manifest_verify_rejects_broken_12b_checkpoint_evidence(tmp_path, monkey
     mpath = repo / pipeline.DEFAULT_MANIFEST
     doc = json.loads(mpath.read_text(encoding="utf-8"))
     rpath = repo / "data/receipts/gen83_12b_dense_forge_receipt.json"
+    cpath = repo / "configs/gen83-12b-dense-run.json"
 
     if mutation == "tamper_adapter_sha":
         doc["checkpoints"]["12B-Dense"]["adapter_model_safetensors_sha256"] = "0" * 64
@@ -205,6 +210,28 @@ def test_manifest_verify_rejects_broken_12b_checkpoint_evidence(tmp_path, monkey
         alternate = repo / "data/receipts/copied-12b-forge-receipt.json"
         shutil.copy2(rpath, alternate)
         doc["checkpoints"]["12B-Dense"]["forge_receipt"] = alternate.relative_to(repo).as_posix()
+    elif mutation == "missing_base_model_provenance":
+        entry = doc["checkpoints"]["12B-Dense"]
+        entry.pop("base_model_repo")
+        entry.pop("base_model_revision")
+        cfg = json.loads(cpath.read_text(encoding="utf-8"))
+        cfg.pop("base_model")
+        cpath.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+        entry["run_config_sha256"] = sha256(cpath.read_bytes()).hexdigest()
+        receipt = json.loads(rpath.read_text(encoding="utf-8"))
+        receipt.pop("base_model")
+        rpath.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    elif mutation == "config_digest_drift":
+        cfg = json.loads(cpath.read_text(encoding="utf-8"))
+        cfg["notes"] = "post-manifest nontraining edit"
+        cpath.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    elif mutation == "training_hyperparameter_drift":
+        cfg = json.loads(cpath.read_text(encoding="utf-8"))
+        cfg["training"]["lr"] = 0.00002
+        cpath.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+        # Even when the attacker refreshes the manifest's current-config digest,
+        # the hyperparameters still must match the Forge receipt's training record.
+        doc["checkpoints"]["12B-Dense"]["run_config_sha256"] = sha256(cpath.read_bytes()).hexdigest()
     elif mutation == "null_checkpoint":
         doc["checkpoints"]["12B-Dense"] = None
 
@@ -261,5 +288,7 @@ def test_negative_control_passes(capsys):
 def test_workflow_wires_manifest_gate_and_12b_schedule():
     workflow = (ROOT / ".github/workflows/gen83-promotion-gate.yml").read_text(encoding="utf-8")
     assert "scripts/gen83_promotion_pipeline.py negative-control" in workflow
+    assert "scripts/gen83_promotion_pipeline.py manifest build --out" in workflow
     assert "scripts/gen83_promotion_pipeline.py manifest verify" in workflow
     assert "scripts/gen83_promotion_pipeline.py train --size 12B-Dense --dry-run" in workflow
+    assert "gen83-promotion-artifact-manifest" in workflow

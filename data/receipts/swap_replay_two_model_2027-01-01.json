@@ -1,7 +1,7 @@
 {
   "schema": "selfforge/swap-replay-run/v1",
   "command": "uv run scripts/swap_replay_gate.py --out parity.json",
-  "commit": "0625e44837a0e69b315204b9af44a49aa1fd5de7",
+  "commit": "642ea7d6a2e00e5f120de561e39aabdd59981b59",
   "checkout": "fresh clone of main, clean work tree, empty tokenizer cache",
   "exit_code": 0,
   "limits": "revision is the Hugging Face commit of revision_repo that the tokenizer was read from. No weights were loaded and neither model was run: the counts score curated frozen verdicts, not model answers.",
@@ -65,7 +65,7 @@
       ]
     }
   ],
-  "receipt_sha256": "eeb3ad7f2599a857b51c232b1ffc39d1c3c38fa3cf9d851f96824d4945bb80e8",
+  "receipt_sha256": "04cb55a5d3fcb777fe04f54650172481cad02d1b5cb21456ffe88504971508e6",
   "receipt": {
     "aggregate": {
       "evals": {
@@ -88,7 +88,7 @@
       "swaps": 2,
       "total": 330
     },
-    "created_at": "2027-01-01T10:03:13Z",
+    "created_at": "2027-01-01T10:42:54Z",
     "evals": {
       "baselines": 1,
       "cases": 158,

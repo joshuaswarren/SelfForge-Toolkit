@@ -14,7 +14,7 @@ answers score 48% and 60% (see [the live run](#the-live-run-the-models-own-pass-
 `--reference original` replays the reference before that correction and fails at 155/158.
 
 [`data/receipts/swap_replay_two_model_2027-01-01.json`](../data/receipts/swap_replay_two_model_2027-01-01.json)
-records that command on a fresh clone of `main` at `0625e448`, exit 0:
+records that command on a fresh clone of `main` at `642ea7d`, exit 0:
 
 | Swap | Tokenizer revision | Workflow evals | Failure datasets | Remnic recall | Failed |
 |---|---|---:|---:|---:|---:|

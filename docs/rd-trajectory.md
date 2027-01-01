@@ -190,9 +190,15 @@ python3 scripts/g08_harvest_count_gate.py --json
 The gate re-runs the receipt's own `reproduce` command on the committed inputs in a
 scratch directory and compares every recorded number with the fresh output: the input
 SHA-256 and loop-field counts, the manifest SHA-256, staged wins, matched ABBA receipts
-and medians, bit parity, and the trajectory count read back through the schema validator.
-It exits 1 when the receipt disagrees with the recomputation, and 2 when the reproduce
-command is not `scripts/rsi3_stage_verified_wins.py` or names a path outside the checkout.
+and medians, bit parity, the trajectory count read back through the schema validator,
+and the SHA-256 of the recomputed trajectory file. The committed
+`g08_rsi3_trajectories.jsonl` must be byte-identical to that scratch output. The gate
+also runs `scripts/g08_final_evidence_audit.py` over the scratch result: every row must
+link back to the same harvested turn for its loop fields, exact patch source, parity
+evidence, ABBA medians, and derived verdict, and every keep row must match its per-row
+ABBA receipt. It exits 1 when the receipt disagrees with the recomputation or any row
+fails that evidence audit, and 2 when the reproduce command is not
+`scripts/rsi3_stage_verified_wins.py` or names a path outside the checkout.
 CI runs the honesty gate on every push; `--require-target` exits 1 while the recomputed
 count is short of the target, so the goal gate stays open until the loop's turn journal
 (or traces re-harvested with the four loop fields in-band) closes 500 turns.

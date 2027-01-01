@@ -1,0 +1,68 @@
+{
+  "schema": "selfforge-gen83-run-config/1",
+  "family": "30B-Dense",
+  "generation": "8.3",
+  "purpose": "Gen-8.3 SelfForge-30B-Dense supervised fine-tune dispatched through Darkhorse Forge on included-credit GPUs; zero metered spend",
+  "base_model": {
+    "repo": "meta-models/Muse-Glimmer-1.5-30B",
+    "revision": "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+    "license": "apache-2.0",
+    "quant": "nf4-double"
+  },
+  "dataset": {
+    "path": "data/gen83_30b_dense_corpus.jsonl",
+    "builder": "scripts/gen83_30b_dense_corpus.py",
+    "sha256": "b54b32c168a24e7c1eda990bdab7de6bd456995ff10a649902d0146aebc34163",
+    "rows": 769,
+    "train_rows": 689,
+    "val_rows": 80,
+    "sources": [
+      "data/lxe_inference_techniques_pairs.jsonl",
+      "data/applesilicon_m5m6_specialist_pairs.jsonl",
+      "data/agentic_safety_calib.jsonl",
+      "general-5-shaped synthetic rows (seeded)"
+    ],
+    "heldout_suites_used": []
+  },
+  "training": {
+    "seq_len": 1024,
+    "epochs": 1,
+    "lr": 8e-06,
+    "lora_r": 32,
+    "lora_alpha": 64,
+    "lora_dropout": 0.0,
+    "target_modules": ".*language_model.*\\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)$",
+    "batch": 1,
+    "grad_accum": 8,
+    "optim": "paged_adamw_8bit",
+    "ce_chunk": 128,
+    "seed": 10830,
+    "train_on": "assistant_tokens_only",
+    "checkpoint": "peft adapter (safetensors), not merged"
+  },
+  "forge_dispatch": {
+    "queue_provider": "colab",
+    "gpu": "L4",
+    "tier_policy": "free_only",
+    "allow_paid": false,
+    "budget_usd": "0",
+    "allow_cloud": true,
+    "budget_units": "60",
+    "timeout_s": 10800,
+    "driver": "tools/gen83_30b_forge_dispatch.py",
+    "script": "scripts/gen83_30b_dense_forge_train.py"
+  },
+  "acceptance": {
+    "checkpoint_loads_and_generates": "trainer reloads the saved adapter and completes one real generation before exiting 0",
+    "ce_parity_gate": "target-only chunked CE matches the stock HF loss within 1e-2 on probe rows before training",
+    "forge_job_state": "succeeded",
+    "metered_spend_usd": 0,
+    "eval_suite_after_promotion": "scripts/gen83_compare_and_promote.py (outside this run)"
+  },
+  "notes": [
+    "Hyperparameters follow configs/five-domain.json SelfForge-30B-Dense (lr 8e-6, dropout 0.0).",
+    "LoRA r32/alpha64 (alpha/r = 2, the Forge default ratio): the Forge-default r64/alpha128 on all seven language-model projections ran out of memory at the first training step on the Colab L4 (21.26 GiB allocated, 22.03 GiB card; the 689-row/87-step run's first backward). r32 halves the fp32 adapter weights, gradients and 8-bit optimizer states (~1.7 GiB); the Gen-7 run of this base on the same tier trained at r16 with a 20.33 GiB peak.",
+    "Muse-Glimmer-1.5's 202k vocab exceeds L4 memory for a full-vocab CE, so training uses the Gen-7-r5-proven target-only chunked CE behind a hard parity gate against the stock HF loss.",
+    "This run trains the candidate checkpoint; the Gen-8.3 vs Gen-8.2 release decision stays with the offline compare-and-promote gate."
+  ]
+}

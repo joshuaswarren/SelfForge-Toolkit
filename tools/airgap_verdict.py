@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
 """Judge the five projects' own egress receipts and give one pass/fail verdict.
 
-    python3 tools/airgap_verdict.py DIR [--recorded NAME=FILE] [--out VERDICT.json]
+    python3 tools/airgap_verdict.py DIR --smoke STACK.json [--recorded NAME=FILE] [--out VERDICT.json]
 
 DIR holds `<project>.json` for each project, written by that project's own
 air-gap audit. The audits name the same facts differently; RECEIPTS says where
-each keeps its count and its result.
+each keeps its count and its result. STACK.json is the receipt of the shared
+smoke (tools/airgap_stack_smoke.py): it says which commit of each project was
+tested, and whether that project's smoke ran.
 
 A project fails if its receipt is missing or unreadable, is of another kind, has
 no count (null means "could not count", not zero), counts a call, or says its
-audit did not pass. Every receipt is read, so one failure does not hide another.
+audit did not pass. It also fails if its smoke was skipped or did not pass, or if
+its receipt is for another commit than the smoke tested. Every receipt is read,
+so one failure does not hide another.
 
 --recorded takes a project's receipt from FILE instead of DIR, for a project
 that cannot run here: Darkhorse is private and this repository's CI is public.
-FILE is {"repository", "run_id", "recorded_at", "receipt"}, and the verdict says
+FILE is {"repository", "run_id", "recorded_at", "smoke", "receipt"}, where
+"smoke" is the project's row in the shared smoke of that run. The verdict says
 that the receipt is recorded and from which run. It fails once it is more than
 MAX_AGE_DAYS old.
 
@@ -25,12 +30,14 @@ Exit codes: 0 all five pass; 1 at least one does not; 2 bad arguments.
 
 import argparse
 import json
+import re
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import NamedTuple
 
 MAX_AGE_DAYS = 30
+SMOKE_SCHEMA = "selfforge-stack-airgap-receipt/1"  # what airgap_stack_smoke.py writes
 
 
 class Shape(NamedTuple):
@@ -79,7 +86,40 @@ def judge(receipt: object, shape: Shape) -> tuple[int | None, str | None]:
     result = receipt.get(shape.result)
     if type(result) is not type(shape.passed) or result != shape.passed:
         return calls, f"its audit did not pass: {shape.result} is {result!r}"
+    # NeuralSplice's audit exits 0 when it skips a step.
+    steps = receipt.get("steps")
+    for step in steps if isinstance(steps, list) else ():
+        if isinstance(step, dict) and step.get("verdict") == "SKIP":
+            return calls, f"its audit skipped a step: {step.get('step')}"
     return calls, None
+
+
+def load_smoke(path: Path) -> tuple[dict, str | None]:
+    """Each project's row in the shared smoke's receipt, or why there are none."""
+    data, problem = load(path)
+    if data is None:
+        return {}, problem
+    if data.get("schema") != SMOKE_SCHEMA:
+        return {}, f"schema of {path} is {data.get('schema')!r}, not {SMOKE_SCHEMA!r}"
+    rows = data.get("components")
+    return (rows, None) if isinstance(rows, dict) else ({}, f"{path} has no components")
+
+
+def smoke_problem(row: object, commit: object) -> str | None:
+    """Why the smoke in `row` does not vouch for a receipt of `commit`, or None if it does."""
+    if not isinstance(row, dict):
+        return "its smoke was skipped: there is no record of one"
+    result = row.get("verdict")
+    if result in ("SKIP", "NOT RUN"):
+        return f"its smoke was skipped: verdict is {result!r}"
+    if result != "PASS":
+        return f"its smoke did not pass: verdict is {result!r}"
+    tested = row.get("commit")
+    if not isinstance(tested, str) or not re.fullmatch("[0-9a-f]{40}", tested):
+        return f"its smoke does not say which commit it tested: commit is {tested!r}"
+    if commit != tested:
+        return f"its receipt is for commit {commit!r}, but the smoke tested {tested!r}"
+    return None
 
 
 def recorded_problem(record: dict, now: datetime) -> str | None:
@@ -98,8 +138,9 @@ def recorded_problem(record: dict, now: datetime) -> str | None:
     return None
 
 
-def verdict(directory: Path, recorded: dict[str, Path], now: datetime) -> dict:
+def verdict(directory: Path, smoke: Path, recorded: dict[str, Path], now: datetime) -> dict:
     components = {}
+    smoked, no_smoke = load_smoke(smoke)
     for name, shape in RECEIPTS.items():
         source: dict = {"kind": "recorded" if name in recorded else "this run"}
         calls = None
@@ -107,9 +148,11 @@ def verdict(directory: Path, recorded: dict[str, Path], now: datetime) -> dict:
         if data is not None and name in recorded:
             source |= {field: data.get(field) for field in ("repository", "run_id", "recorded_at")}
             calls, problem = judge(data.get("receipt"), shape)
-            problem = problem or recorded_problem(data, now)
+            problem = problem or recorded_problem(data, now) \
+                or smoke_problem(data.get("smoke"), data["receipt"].get("commit"))
         elif data is not None:
             calls, problem = judge(data, shape)
+            problem = problem or no_smoke or smoke_problem(smoked.get(name), data.get("commit"))
         components[name] = {"verdict": "FAIL" if problem else "PASS", "outbound_cloud_calls": calls,
                             "problem": problem, "source": source}
     counts = [row["outbound_cloud_calls"] for row in components.values()]
@@ -140,6 +183,7 @@ def table(result: dict) -> str:
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("directory", type=Path, metavar="DIR")
+    parser.add_argument("--smoke", type=Path, required=True, metavar="STACK.json")
     parser.add_argument("--recorded", action="append", default=[], metavar="NAME=FILE")
     parser.add_argument("--out", type=Path, metavar="VERDICT.json")
     args = parser.parse_args(argv)
@@ -151,7 +195,7 @@ def main(argv: list[str]) -> int:
         if name not in RECEIPTS or not path:
             parser.error(f"--recorded {item}: want NAME=FILE, NAME one of {', '.join(RECEIPTS)}")
         recorded[name] = Path(path)
-    result = verdict(args.directory, recorded, datetime.now(timezone.utc))
+    result = verdict(args.directory, args.smoke, recorded, datetime.now(timezone.utc))
     if args.out:
         args.out.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print(table(result))

@@ -1,0 +1,212 @@
+{
+  "base_model": {
+    "architectures": [
+      "MuseGlimmerForConditionalGeneration"
+    ],
+    "config_sha256": "31b40c168a3f00c9ad4c4c480733b3329a11223fdd50b95d286350b3098cb30e",
+    "model_type": "muse_glimmer",
+    "repo": "meta-models/Muse-Glimmer-1.5-30B",
+    "revision": "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa"
+  },
+  "checkpoint": {
+    "adapter_dir": "adapter",
+    "adapter_model_safetensors_sha256": "6eaea6b0ae71efb0c9a271b225d31e7fcfe254117d9fe09ed21c85edc880b89a",
+    "files_sha256": {
+      "adapter/README.md": "795fbb6efe2a1f4916b988631efe08b3fc982c3dd7d595749f7ba05ae34998f1",
+      "adapter/adapter_config.json": "a63e739b7b0133ff14de3a92f30dbd4d3f4abfbe9151884986c979fdb7f43e57",
+      "adapter/adapter_model.safetensors": "6eaea6b0ae71efb0c9a271b225d31e7fcfe254117d9fe09ed21c85edc880b89a",
+      "adapter/chat_template.jinja": "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3",
+      "adapter/gen83_run_config.json": "b04186274154422dc8d3b7cc1b6ed4c91f0f768903efbfdf72dc7b9737b0f093",
+      "adapter/tokenizer.json": "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d",
+      "adapter/tokenizer_config.json": "dc8304d83225293c06839b8773252e531dc34d109a7aa1e93ebc66a65966ef27"
+    }
+  },
+  "checkpoint_tar_sha256": "52c398b824b15320029232f876767d86dc484d48f81286e035a9d5f33a9383e4",
+  "config": {
+    "path": "configs/gen83-30b-dense-run.json",
+    "sha256": "b04186274154422dc8d3b7cc1b6ed4c91f0f768903efbfdf72dc7b9737b0f093"
+  },
+  "dataset": {
+    "eval_rows": 80,
+    "full_text_rows_dropped": [],
+    "masking_modes": [
+      "assistant_tail"
+    ],
+    "path": "data/gen83_30b_dense_corpus.jsonl",
+    "prefix_match_count": 769,
+    "sha256": "b54b32c168a24e7c1eda990bdab7de6bd456995ff10a649902d0146aebc34163",
+    "train_rows": 689,
+    "train_target_tokens": 290439,
+    "trained_rows": 689,
+    "val_rows": 80,
+    "zero_target_rows": []
+  },
+  "dispatch": {
+    "allow_paid": false,
+    "budget_units": "60",
+    "budget_usd": "0",
+    "gpu": "L4",
+    "metered_spend": "none - included-credit Colab units under free_only policy; final unit delta recorded in the Forge queue row",
+    "queue_provider": "colab",
+    "spend_usd": 0,
+    "tier_policy": "free_only"
+  },
+  "elapsed_seconds": 3828.2,
+  "environment": {
+    "bitsandbytes": "0.51.0",
+    "cuda_available": true,
+    "gpu": "NVIDIA L4",
+    "peft": "0.22.0",
+    "python": "3.13.18",
+    "torch": "2.14.1+cu130",
+    "transformers": "5.24.1"
+  },
+  "extracted_from_tar": true,
+  "family": "30B-Dense",
+  "forge_job": {
+    "cost": {
+      "allow_paid": false,
+      "budget_units": "60",
+      "budget_usd": "0",
+      "compute_units_used": "2.73",
+      "promo_usd": "0",
+      "tier_policy": "free_only"
+    },
+    "digest": "cc90b333282c5be1c2438cc6b6404012f2931c3faa66ab96d0dc18b27b45e9c7",
+    "finished_heartbeat": "2027-01-01T05:35:45.074091+00:00",
+    "gpu_util_last": 0,
+    "id": "dh-7e03c742efd047a282fc0b1130a1331c",
+    "queued_at": "2027-01-01T04:29:16.489421+00:00",
+    "selected_gpu": "L4",
+    "selected_provider": "colab",
+    "state": "succeeded",
+    "tier": "subscription_included"
+  },
+  "forge_job_id": "dh-7e03c742efd047a282fc0b1130a1331c",
+  "generation": "8.3",
+  "generation_check": {
+    "greedy": true,
+    "max_new_tokens": 128,
+    "new_token_count": 128,
+    "output_sha256": "c33db16dac1e0faedc117e65a9570c34e9a75e938b725091bc3ce04b3bd5f1b4",
+    "output_text": "On H200 (sm_90a), the Host launch planner that picks attention mode and splits from shape technique is the `flashinfer::attention::plan` function in `include/flashinfer/attention/plan.cuh`. It is a host-side function that, given the query, key, value, and output tensor shapes, the data type, the attention mode, and the number of query heads, decides which attention kernel to launch and how to split the work across the GPU's streaming multiprocessors (SMs). It does this by computing a set of launch parameters (the number of query blocks, key blocks, and splits)",
+    "prompt": "On H200 (sm_90a), what does the Host launch planner that picks attention mode and splits from shape technique do and how does it work?",
+    "prompt_rendered_sha256": "a65f5df803338f14fe0df9ee8d4c6715c5a28c9a54237b4f8fb1b8a3f5cebdef",
+    "seconds": 32.84,
+    "stop_ids": [
+      200001,
+      200008,
+      200007
+    ],
+    "stopped_on_stop_id": false,
+    "val_row_id": "lxe/attention-kernels/shape-based-attention-launch-planner"
+  },
+  "repo_ref": "g54/gen83-30b-dense-forge-run",
+  "schema": "selfforge-gen83-30b-dense-forge-run/1",
+  "spend_check": {
+    "compute_units_used": "2.73",
+    "coverage": "included Colab compute units (subscription)",
+    "metered_spend_usd": "0"
+  },
+  "training": {
+    "batch": 1,
+    "ce": {
+      "cap_before_mult": false,
+      "chunk_sz": 128,
+      "final_logit_softcapping": 20.0,
+      "gate": 0.01,
+      "hf_ce_val": 2.224412,
+      "output_multiplier": 0.19611613513818404,
+      "probe_detail": [
+        {
+          "hf_ce": 2.17614,
+          "id": "lxe/numerics/fp32-precision-sensitive-intermediates",
+          "target_only_cap_then_mult": 6.790092,
+          "target_only_mult_then_cap": 2.176747,
+          "target_tokens": 510
+        },
+        {
+          "hf_ce": 2.39602,
+          "id": "lxe/speculative/native-mtp-chained-self-speculation",
+          "target_only_cap_then_mult": 7.030159,
+          "target_only_mult_then_cap": 2.396221,
+          "target_tokens": 597
+        },
+        {
+          "hf_ce": 2.101075,
+          "id": "lxe/kv-cache/multi-token-step-kv-window-ring-sizing",
+          "target_only_cap_then_mult": 6.947164,
+          "target_only_mult_then_cap": 2.103514,
+          "target_tokens": 561
+        }
+      ],
+      "probe_rows": [
+        "lxe/numerics/fp32-precision-sensitive-intermediates",
+        "lxe/speculative/native-mtp-chained-self-speculation",
+        "lxe/kv-cache/multi-token-step-kv-window-ring-sizing"
+      ],
+      "target_only_ce_parity_diff": 0.002439,
+      "target_only_ce_val": 2.225494
+    },
+    "epochs": 1,
+    "eval_before_loss": 2.329958,
+    "eval_before_target_tokens": 34378,
+    "eval_loss": 1.955723,
+    "eval_target_tokens": 34378,
+    "final_train_loss": 2.025098,
+    "grad_accum": 8,
+    "lora_alpha": 64,
+    "lora_dropout": 0.0,
+    "lora_r": 32,
+    "loss_curve_last": [
+      {
+        "grad_norm": 3.3051,
+        "lr": 8.67e-07,
+        "micro": 664,
+        "micro_in_step": 8,
+        "step": 83,
+        "train_loss": 1.624724
+      },
+      {
+        "grad_norm": 3.9534,
+        "lr": 8.43e-07,
+        "micro": 672,
+        "micro_in_step": 8,
+        "step": 84,
+        "train_loss": 2.926675
+      },
+      {
+        "grad_norm": 3.5482,
+        "lr": 8.24e-07,
+        "micro": 680,
+        "micro_in_step": 8,
+        "step": 85,
+        "train_loss": 2.152768
+      },
+      {
+        "grad_norm": 1.958,
+        "lr": 8.11e-07,
+        "micro": 688,
+        "micro_in_step": 8,
+        "step": 86,
+        "train_loss": 1.680957
+      },
+      {
+        "grad_norm": 4.5015,
+        "lr": 8.03e-07,
+        "micro": 689,
+        "micro_in_step": 1,
+        "step": 87,
+        "train_loss": 2.500373
+      }
+    ],
+    "lr": 8e-06,
+    "micro_steps": 689,
+    "optim": "paged_adamw_8bit",
+    "optimizer_steps": 87,
+    "peak_vram_gib": 21.05,
+    "seed": 10830,
+    "seq_len": 1024,
+    "train_seconds": 3003.7
+  }
+}

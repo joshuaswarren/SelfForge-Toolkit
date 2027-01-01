@@ -14,7 +14,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from scripts import gen83_compare_and_promote as gate  # noqa: E402
-from selfforge import rsi  # noqa: E402
+from selfforge import model_card, rsi  # noqa: E402
 
 SCAFFOLD = ROOT / "docs" / "model_cards" / "gen8.3" / "model_card.md"
 # Goal order, flagship first; the same set as the promotion gate's FAMILIES.
@@ -52,7 +52,7 @@ def test_families_match_the_promotion_gate_and_release_names():
 
 def test_scaffold_text_passes_the_fact_only_card_lint():
     text = _text()
-    assert rsi._BANNED_CARD_TEXT.search(text) is None
+    assert model_card.banned_text(text) is None
     for family in FAMILIES:
         assert rsi.card_problems(_block(text, family), family) == []
 

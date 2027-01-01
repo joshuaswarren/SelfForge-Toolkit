@@ -97,6 +97,13 @@ def test_facts_refuse_a_model_outside_the_three():
         model_card.facts_of(HONEST | {"model": "SelfForge-135B"})
 
 
+def test_banned_text_scans_text_that_holds_several_cards():
+    clean = "\n\n".join(model_card.render(model_card.facts_from_file(
+        FACTS_DIR / f"{m}.facts.json", m)) for m in rsi.MODELS)
+    assert model_card.banned_text(clean) is None
+    assert model_card.banned_text(clean + "\nSee PR #123.") == "#123"
+
+
 @pytest.mark.parametrize("change", [
     {"candidate_score": True},
     {"candidate_score": "81.5"},

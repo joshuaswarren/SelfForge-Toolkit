@@ -132,6 +132,17 @@ def render(facts: dict) -> str:
     return TEMPLATE.format(**facts)
 
 
+def banned_text(text: str) -> str | None:
+    """The first banned word or internal reference in ``text``, or ``None``.
+
+    A card carries specifications, measurements and usage, nothing else: no
+    disclaimers, no hedging, no internal references. Scaffold documents that
+    hold several cards scan their whole text with this before their blocks
+    are linted per card."""
+    match = _BANNED_CARD_TEXT.search(text)
+    return match.group(0) if match else None
+
+
 def lint(text: str, model: str) -> list[str]:
     """Why ``text`` is not a clean model card for ``model``; empty when it is.
 

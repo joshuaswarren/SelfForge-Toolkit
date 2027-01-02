@@ -6,7 +6,7 @@
     "Qwen/Qwen4-35B-A3B",
     "google/gemma-4-12B-it"
   ],
-  "texts": 1697,
+  "texts": 1943,
   "suites": [
     {
       "failed": 0,
@@ -17,6 +17,17 @@
       "inputs": {
         "suite": "fefd0b5ec68d9350016253652c44245d3c677d97a9b4d3f769a0059aab53d281",
         "reference preexec-reference-v2": "7393ef2b1f6e65a9920b88ff8f189375b58f41907816099ffa39a2ea1a5fd6f7"
+      }
+    },
+    {
+      "failed": 0,
+      "kind": "workflow_eval",
+      "passed": 12,
+      "suite": "workflows",
+      "total": 12,
+      "inputs": {
+        "suite": "8642cb90e7f75a73dde92f71a624ba1ed93bae37c5547bafd9b31852c8dd8f44",
+        "reference workflows-reference-v1": "e2d3354eeeb2e52fd23c224b0d6c9d22f163d2388665111f7ea35c0358c44f59"
       }
     },
     {

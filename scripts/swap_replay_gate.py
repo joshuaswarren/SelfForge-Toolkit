@@ -11,7 +11,7 @@ Exports the frozen reference to a pack, fetches each manifest model's pinned tok
 --tokenizer-dir, checked by SHA-256 on every run), replays the pack under all of them with
 selfforge/swap_replay.py and writes that receipt with a `gate` block added. The block names the commit
 under test and gives each swap's passed and total counts for workflow evals, failure datasets and Remnic
-memory recall.
+memory recall. `aggregate.suites` has one verdict per suite over all swaps.
 
 `python3 -m selfforge.swap_replay` exits 0 on parity, which a reproduced frozen failure satisfies. This
 command also needs every eval, failure record and recall probe to pass on every swap, every suite to
@@ -49,7 +49,7 @@ DATA = ROOT / "data"
 PROBES = DATA / "swap-replay" / "recall-probes.jsonl"
 # name -> (request, the directory its paths start from)
 REFERENCES = {
-    "gate": (DATA / "swap-replay-gate" / "request.json", DATA),
+    "gate": (DATA / "swap-replay-gate" / "request-workflows.json", DATA),
     "original": (DATA / "swap-replay" / "request.json", DATA / "swap-replay"),
 }
 # The swaps, in order: a base-model drop is a new entry in the manifest.
@@ -178,18 +178,26 @@ def fetch_tokenizers(folder: Path, models: dict[str, tuple[str, str, str]]) -> d
     return paths
 
 
+def replayed_suites(swaps: list[dict[str, Any]]) -> set[tuple[str, str]]:
+    """(kind, suite) of every suite with at least one case on some swap in `swaps`."""
+    return {(suite["kind"], suite["suite"]) for entry in swaps for suite in entry["suites"] if suite["total"] > 0}
+
+
 def swap_counts(receipt: dict[str, Any], required: Iterable[str]) -> list[dict[str, Any]]:
-    """Passed, total and parity per swap in `required` and entry of SUITES; None where nothing was replayed."""
+    """Passed, total and parity per swap in `required` and entry of SUITES; None where a suite was not replayed."""
     ran = {entry["model"]: entry for entry in receipt["swaps"]}
+    every = replayed_suites(receipt["swaps"])
     table = []
     for model in required:
         entry = ran.get(model, {"suites": [], "pass": False})
         row: dict[str, Any] = {}
+        # The sum over a kind would hide that one of its suites did not run on this swap.
+        absent = {kind for kind, _ in every - replayed_suites([entry])}
         for key, (kind, parity, _) in SUITES.items():
             suites = [suite for suite in entry["suites"] if suite["kind"] == kind]
             total = sum(suite["total"] for suite in suites)
             row[key] = {"passed": sum(suite["passed"] for suite in suites), "total": total,
-                        "parity": entry[parity]} if total else None
+                        "parity": entry[parity]} if total and kind not in absent else None
         complete = all(counts and counts["passed"] == counts["total"] and counts["parity"] == 1.0
                        for counts in row.values())
         table.append({"model": model, **row, "pass": entry["pass"] and complete})
@@ -198,11 +206,11 @@ def swap_counts(receipt: dict[str, Any], required: Iterable[str]) -> list[dict[s
 
 def verified_swaps(receipt: dict[str, Any]) -> list[str]:
     """The swaps at parity on which every eval, failure record and recall probe also passed."""
-    cases = receipt["evals"]["cases"]
+    cases, every = receipt["evals"]["cases"], replayed_suites(receipt["swaps"])
     return [entry["model"] for entry in receipt["swaps"]
             if entry["pass"] and entry["tokenization"]["evals"] and entry["tokenization"]["evals"]["passed"] == cases
             == entry["tokenization"]["evals"]["cases"] > 0
-            and {suite["kind"] for suite in entry["suites"] if suite["total"] > 0} >= KINDS
+            and replayed_suites([entry]) == every and {kind for kind, _ in every} >= KINDS
             and all(suite["failed"] == 0 and suite["passed"] == suite["total"] > 0 for suite in entry["suites"])]
 
 
@@ -243,7 +251,8 @@ def run_gate(reference: str, tokenizer_dir: Path, created_at: str | None = None)
         "verified_swaps": len(verified_swaps(receipt)),
         "swaps": swaps,
         "baseline_deviations": found,
-        "pass": full_pass(receipt, required) and all(swap["pass"] for swap in swaps) and not found,
+        "pass": (full_pass(receipt, required) and all(swap["pass"] for swap in swaps)
+                 and all(suite["pass"] for suite in receipt["aggregate"]["suites"]) and not found),
     }
     return receipt
 
@@ -275,6 +284,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{swap['model']}: " + ", ".join(
             f"{label} {swap[key]['passed']}/{swap[key]['total']} (parity {swap[key]['parity']:.4f})"
             if swap[key] else f"{label} NOT REPLAYED" for key, (_, _, label) in SUITES.items()), file=sys.stderr)
+    for suite in receipt["aggregate"]["suites"]:
+        print(f"{suite['kind']} suite {suite['suite']} over {suite['swaps']} swaps: {suite['passed']}/{suite['total']} "
+              f"passed, parity {suite['parity']:.4f}"
+              + (f", BELOW 100% ON {', '.join(suite['below_parity'])}" if suite["below_parity"] else ""), file=sys.stderr)
     for line in receipt["gate"]["baseline_deviations"] or []:
         print(f"DEVIATION: {line}", file=sys.stderr)
     passed = receipt["gate"]["pass"]

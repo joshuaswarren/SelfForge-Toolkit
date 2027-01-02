@@ -279,11 +279,28 @@ def test_a_verified_pack_replays_at_full_parity_on_both_swaps(made):
 
 
 def test_baselines_of_one_suite_are_summed_and_kinds_stay_apart():
-    evals = {"detail": {"a": {"suite": "s", "cases": 3, "passed": 2}, "b": {"suite": "s", "cases": 3, "passed": 3}}}
+    evals = {"detail": {"a": {"suite": "s", "cases": 3, "matched": 3, "passed": 2},
+                        "b": {"suite": "s", "cases": 3, "matched": 3, "passed": 3}}}
     failures = {"detail": {"s": {"records": 2, "passed": 0}}}
+    # A reproduced frozen eval failure is at parity; a failed record is not.
     assert sr.suite_counts(evals, failures, {"detail": {}}) == [
-        {"kind": "workflow_eval", "suite": "s", "passed": 5, "failed": 1, "total": 6},
-        {"kind": "failure_dataset", "suite": "s", "passed": 0, "failed": 2, "total": 2}]
+        {"kind": "workflow_eval", "suite": "s", "passed": 5, "failed": 1, "total": 6, "parity": 1.0},
+        {"kind": "failure_dataset", "suite": "s", "passed": 0, "failed": 2, "total": 2, "parity": 0.0}]
+
+
+def test_the_aggregate_has_one_verdict_per_suite_and_names_the_swap_that_missed():
+    def suite(name, passed, parity):
+        return {"kind": "workflow_eval", "suite": name, "passed": passed, "failed": 4 - passed, "total": 4, "parity": parity}
+    swaps = [{"model": "a", "suites": [suite("x", 4, 1.0), suite("y", 3, 1.0), suite("z", 4, 1.0)]},
+             {"model": "b", "suites": [suite("x", 3, 0.75), suite("y", 3, 1.0)]}]
+    verdicts = {entry.pop("suite"): entry for entry in sr.aggregate_suites(swaps)}
+    assert verdicts == {
+        "x": {"kind": "workflow_eval", "swaps": 2, "passed": 7, "failed": 1, "total": 8, "parity": 0.75,
+              "below_parity": ["b"], "pass": False},
+        "y": {"kind": "workflow_eval", "swaps": 2, "passed": 6, "failed": 2, "total": 8, "parity": 1.0,
+              "below_parity": [], "pass": True},
+        "z": {"kind": "workflow_eval", "swaps": 1, "passed": 4, "failed": 0, "total": 4, "parity": 0.0,
+              "below_parity": ["b"], "pass": False}}
 
 
 def test_the_receipt_is_deterministic_at_a_pinned_time(made):
@@ -494,7 +511,8 @@ def settle(receipt: dict) -> None:
     """Make the aggregate agree with the suites the receipt lists."""
     suites = [suite for entry in receipt["swaps"] for suite in entry["suites"]]
     passed, total = (sum(suite[key] for suite in suites) for key in ("passed", "total"))
-    receipt["aggregate"].update(swaps=len(receipt["swaps"]), passed=passed, total=total, pass_rate=passed / total)
+    receipt["aggregate"].update(swaps=len(receipt["swaps"]), passed=passed, total=total, pass_rate=passed / total,
+                                suites=sr.aggregate_suites(receipt["swaps"]))
 
 
 def test_ci_gate_passes_two_distinct_swaps_with_all_three_suites_at_100_percent(ci_gate_run, good_receipt):
@@ -526,7 +544,9 @@ def test_ci_negative_control_missing_suite(ci_gate_run, good_receipt, swap, mode
     entry["suites"] = [suite for suite in entry["suites"] if suite["kind"] != kind]
     settle(good_receipt)
     code, causes = ci_gate_run(good_receipt)
-    assert code != 0 and causes == [f'"{model}" is missing the {kind} suite']
+    assert code != 0 and causes == [
+        f'"{model}" is missing the {kind} suite',
+        f'{kind} suite "{SUITES[kind]}" is at parity 0 over all swaps, 1 required; below on ["{model}"]']
 
 
 @pytest.mark.parametrize("swap,model", [(0, LLAMA), (1, QWEN)])
@@ -564,6 +584,27 @@ def test_ci_negative_control_same_base_model_listed_as_two_swaps(ci_gate_run, go
 
 
 @pytest.mark.parametrize("swap,model", [(0, LLAMA), (1, QWEN)])
+@pytest.mark.parametrize("kind", SUITES)
+def test_ci_negative_control_suite_below_parity_in_the_aggregate(ci_gate_run, good_receipt, swap, model, kind):
+    suite = next(suite for suite in good_receipt["swaps"][swap]["suites"] if suite["kind"] == kind)
+    suite["parity"] = 0.99
+    settle(good_receipt)
+    code, causes = ci_gate_run(good_receipt)
+    assert code != 0
+    assert causes == [f'{kind} suite "{SUITES[kind]}" is at parity 0.99 over all swaps, 1 required; below on ["{model}"]']
+
+
+def test_ci_negative_control_aggregate_without_a_verdict_on_every_suite(ci_gate_run, good_receipt):
+    dropped = copy.deepcopy(good_receipt)
+    dropped["aggregate"]["suites"].pop()
+    code, causes = ci_gate_run(dropped)
+    assert code != 0 and len(causes) == 1 and causes[0].startswith("the aggregate gives a verdict on ")
+    del good_receipt["aggregate"]["suites"]
+    code, causes = ci_gate_run(good_receipt)
+    assert code != 0 and causes == ["the aggregate has no verdict per suite"]
+
+
+@pytest.mark.parametrize("swap,model", [(0, LLAMA), (1, QWEN)])
 def test_ci_negative_control_suites_not_a_list(ci_gate_run, good_receipt, swap, model):
     entry = good_receipt["swaps"][swap]
     entry["suites"] = {suite["kind"]: suite for suite in entry["suites"]}  # jq's .[] also walks an object
@@ -584,6 +625,8 @@ def test_ci_requires_a_perfect_pass_rate_from_each_swap(ci_gate):
             total = sum(suite["total"] for s in swaps for suite in s["suites"] or [])
             aggregate = {"swaps": len(swaps), "passed": passed, "total": total,
                          "pass_rate": passed / total if total else None}
+        if aggregate:
+            aggregate = {**aggregate, "suites": sr.aggregate_suites([{**s, "suites": s["suites"] or []} for s in swaps])}
         payload = {"evals": {"cases": 3}, "swaps": swaps}
         if aggregate is not False:
             payload["aggregate"] = aggregate
@@ -592,9 +635,9 @@ def test_ci_requires_a_perfect_pass_rate_from_each_swap(ci_gate):
     def swap(model, passed):
         # Even the negative controls have perfect parity with their frozen verdicts.
         evals = {"passed": passed, "cases": 3, "pass_rate": passed / 3}
-        suites = [{"kind": "workflow_eval", "suite": "s", "passed": passed, "failed": 3 - passed, "total": 3},
-                  {"kind": "failure_dataset", "suite": "f", "passed": 1, "failed": 0, "total": 1},
-                  {"kind": "memory_recall", "suite": "m", "passed": 1, "failed": 0, "total": 1}]
+        suites = [{"kind": "workflow_eval", "suite": "s", "passed": passed, "failed": 3 - passed, "total": 3, "parity": 1},
+                  {"kind": "failure_dataset", "suite": "f", "passed": 1, "failed": 0, "total": 1, "parity": 1},
+                  {"kind": "memory_recall", "suite": "m", "passed": 1, "failed": 0, "total": 1, "parity": 1}]
         return {"model": model, "pass": True, "parity": 1, "tokenization": {"evals": evals}, "suites": suites}
 
     assert check(swap(LLAMA, 3), swap(QWEN, 3)) == 0

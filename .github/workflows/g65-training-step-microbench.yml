@@ -32,7 +32,7 @@ jobs:
       - name: Install CPU PyTorch and validation dependencies
         run: |
           python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.6"
-          python -m pip install jsonschema pytest
+          python -m pip install numpy jsonschema pytest
       - name: Run QLoRA and GRPO micro-benchmark on CPU and validate receipt
         run: |
           python3 scripts/bench_training_step.py --device cpu --seed 42 --steps 3 --warmup-steps 1 --out "$RUNNER_TEMP/g65-cpu-receipt.json"

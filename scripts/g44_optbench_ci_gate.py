@@ -40,6 +40,7 @@ else:
 SCHEMA = "g44-12b-qo-optbench-ci/1"
 CONFIG = Path("configs") / "g44-12b-qo-optbench-ci.json"
 FAMILY = "12B-Dense"
+DEFAULT_BASELINE = "data/receipts/gen83-12b-dense-evidence/gen82-12b-dense/receipt.json"
 SURFACE = "data/receipts/g44/"
 COMBINED = "combined_157"
 COMBINED_TOTAL = sum(len(ids) for ids in promote.EXPECTED.values())
@@ -50,6 +51,7 @@ _OK_RUN_STATUSES = frozenset({"ok", "pass", "passed", "complete", "completed", "
 _OK_ROW_STATUSES = _OK_RUN_STATUSES | frozenset({"fail", "failed"})
 _OK_RUN_VERDICTS = frozenset({"ok", "pass"})
 _OK_ROW_VERDICTS = frozenset({"pass", "fail"})
+_VERIFIER_ERROR_PREFIXES = ("verifier worker ", "verifier runtime error:")
 _FIXTURE_KINDS = frozenset({"fixture", "synthetic", "mock", "negative-control"})
 _ZERO_OID = "0" * 40
 
@@ -92,8 +94,8 @@ def _check_status_and_counts(doc: dict[str, Any], where: str, *, is_task_row: bo
             f"{where}: invalid verdict {verdict!r} (skipped, errored, or unrecognized)",
         )
     reason = doc.get("reason")
-    if isinstance(reason, str) and reason.strip().lower().startswith("verifier worker "):
-        raise ValueError(f"{where}: verifier worker error/timeout not allowed ({reason!r})")
+    if isinstance(reason, str) and reason.strip().lower().startswith(_VERIFIER_ERROR_PREFIXES):
+        raise ValueError(f"{where}: verifier error/timeout not allowed ({reason!r})")
     for key in ("skipped", "skip"):
         promote._require(
             not _is_nonzero_count_or_flag(doc.get(key)),
@@ -176,8 +178,8 @@ def load_config(text: str, where: str) -> dict[str, Any]:
     for variant, spec in candidates.items():
         parent = Path(spec["receipt"]).parent
         promote._require(
-            parent != surface_root and parent != Path("."),
-            f"{where}: candidates.{variant}.receipt must live in a dedicated subdirectory, not directly in {SURFACE}",
+            parent.is_relative_to(surface_root) and parent != surface_root,
+            f"{where}: candidates.{variant}.receipt must live in a dedicated subdirectory under {SURFACE}",
         )
         candidate_parents.append(parent)
     for i, p1 in enumerate(candidate_parents):
@@ -226,8 +228,24 @@ def _validate_base(repo: Path, base: str) -> str:
     return base
 
 
-def _rows_fingerprint(rows_sha256: dict[str, str]) -> str:
-    return sha256(json.dumps(rows_sha256, sort_keys=True).encode("utf-8")).hexdigest()
+def _rows_fingerprint(rows: dict[str, dict[str, dict[str, Any]]]) -> str:
+    payload = json.dumps(rows, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return sha256(payload).hexdigest()
+
+
+def _parse_suite_rows(text: str, suite: str) -> dict[str, dict[str, Any]]:
+    rows: dict[str, dict[str, Any]] = {}
+    id_key = "task_id" if suite in promote.PAIRED else "id"
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        row = promote._object(line)
+        task = row.get(id_key)
+        if not isinstance(task, str) or task not in promote.EXPECTED[suite]:
+            raise ValueError("unexpected or missing task ID")
+        rows[task] = row
+    promote._require(rows.keys() == promote.EXPECTED[suite], f"{suite}: incomplete task coverage")
+    return rows
 
 
 def _git_bytes(repo: Path, *args: str) -> bytes:
@@ -251,16 +269,16 @@ def _git_bundle_evidence(repo: Path, base: str, rel: str) -> tuple[str | None, s
         if isinstance(summary_rel, str) and summary_rel.strip() and not Path(summary_rel).is_absolute():
             summary_rel_path = Path(rel).parent / summary_rel
             if ".." not in summary_rel_path.parts:
-                rows_sha: dict[str, str] = {}
+                parsed_rows: dict[str, dict[str, dict[str, Any]]] = {}
                 for suite in promote.EXPECTED:
                     suite_rel = summary_rel_path.with_name(f"{suite}.jsonl").as_posix()
                     if not ci.git(repo, "ls-tree", "--name-only", base, "--", suite_rel).strip():
-                        rows_sha = {}
+                        parsed_rows = {}
                         break
-                    raw = _git_bytes(repo, "show", f"{base}:{suite_rel}")
-                    rows_sha[suite] = sha256(raw).hexdigest()
-                if len(rows_sha) == len(promote.EXPECTED):
-                    rows_fp = _rows_fingerprint(rows_sha)
+                    text = _git_bytes(repo, "show", f"{base}:{suite_rel}").decode("utf-8")
+                    parsed_rows[suite] = _parse_suite_rows(text, suite)
+                if len(parsed_rows) == len(promote.EXPECTED):
+                    rows_fp = _rows_fingerprint(parsed_rows)
     except (ValueError, UnicodeDecodeError, ci.GateError):
         return artifact_sha, None
     return artifact_sha, rows_fp
@@ -367,7 +385,7 @@ def evaluate_receipt(
         run = promote.load_eval_run(path)
         artifact_sha = run.evidence["artifact_sha256"]
         receipt_sha = run.evidence["receipt_sha256"]
-        rows_fp = _rows_fingerprint(run.evidence["rows_sha256"])
+        rows_fp = _rows_fingerprint(run.rows)
         evidence_kind = _classify_evidence_kind(run.receipt, run.summary)
         if evidence_kind == "fixture" and not allow_fixture:
             raise ValueError("fixture receipt cannot be reported as a measured 12B score")
@@ -505,12 +523,15 @@ def run_check(repo: Path, base: str) -> int:
     if baseline_row["rows_fingerprint"]:
         disallowed_rows[baseline_row["rows_fingerprint"]] = "the Gen-8.2 baseline"
     if resolved_base:
-        base_baseline_rel = pinned["baseline"] if pinned is not None else own["baseline"]
-        pinned_sha, pinned_rows = _git_bundle_evidence(repo, resolved_base, base_baseline_rel)
-        if pinned_sha and pinned_sha not in disallowed_shas:
-            disallowed_shas[pinned_sha] = "the pinned Gen-8.2 baseline"
-        if pinned_rows and pinned_rows not in disallowed_rows:
-            disallowed_rows[pinned_rows] = "the pinned Gen-8.2 baseline"
+        base_baseline_paths = {DEFAULT_BASELINE, own["baseline"]}
+        if pinned is not None:
+            base_baseline_paths.add(pinned["baseline"])
+        for base_baseline_rel in sorted(base_baseline_paths):
+            pinned_sha, pinned_rows = _git_bundle_evidence(repo, resolved_base, base_baseline_rel)
+            if pinned_sha and pinned_sha not in disallowed_shas:
+                disallowed_shas[pinned_sha] = "the pinned Gen-8.2 baseline"
+            if pinned_rows and pinned_rows not in disallowed_rows:
+                disallowed_rows[pinned_rows] = "the pinned Gen-8.2 baseline"
 
     prior_cand_evidence: dict[str, tuple[str | None, str | None]] = {}
     if resolved_base:

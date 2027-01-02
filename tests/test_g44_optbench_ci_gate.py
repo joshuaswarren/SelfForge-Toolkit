@@ -706,6 +706,74 @@ def test_null_fixture_status_verdict_and_verifier_worker_timeout_reason_fail(rep
         assert f"invalid {field}" in "; ".join(parsed["12b-qo-r6"]["reasons"])
 
 
+def test_pre_g44_baseline_retarget_still_protects_default_baseline(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    r = tmp_path / "pre_g44_retarget"
+    r.mkdir()
+    git(r, "init", "-q")
+    land_baseline(r, combined=133)
+    commit(r)
+    git(r, "tag", "pre-g44")
+
+    base_dir = r / "data/receipts/gen83-12b-dense-evidence/gen82-12b-dense"
+    orig_sha = json.loads((base_dir / "receipt.json").read_text(encoding="utf-8"))["artifact_sha256"]
+    orig_eval = tmp_path / "orig_eval"
+    shutil.copytree(base_dir / "eval", orig_eval)
+
+    # Retarget baseline to a brand-new path on a PR introducing G44 config,
+    # then try to give r6 the original baseline digest and r8 its CRLF-reformatted rows.
+    gate._bundle(r / "data/receipts/new-baseline", combined=134, fixture=False)
+    cfg = json.loads(CONFIG_SOURCE.read_text(encoding="utf-8"))
+    cfg["baseline"] = "data/receipts/new-baseline/receipt.json"
+    write(r, gate.CONFIG, cfg)
+
+    land_candidate(r, "12b-qo-r6", combined=133)
+    r6_path = r / "data/receipts/g44/12b-qo-r6/receipt.json"
+    r6 = json.loads(r6_path.read_text(encoding="utf-8"))
+    r6["artifact_sha256"] = orig_sha
+    r6_path.write_text(json.dumps(r6) + "\n", encoding="utf-8")
+
+    land_candidate(r, "12b-qo-r8", combined=133)
+    r8_eval = r / "data/receipts/g44/12b-qo-r8/eval"
+    shutil.rmtree(r8_eval)
+    shutil.copytree(orig_eval, r8_eval)
+    for p in r8_eval.glob("*.jsonl"):
+        p.write_bytes(p.read_bytes().replace(b"\n", b"\r\n"))
+    commit(r)
+
+    assert gate.main(["check", "--base", "pre-g44", "--repo", str(r)]) == 1
+    parsed = {row["name"]: row for row in rows(capsys)}
+    assert parsed["12b-qo-r6"]["decision"] == "fail"
+    assert "artifact_sha256 must differ" in "; ".join(parsed["12b-qo-r6"]["reasons"])
+    assert parsed["12b-qo-r8"]["decision"] == "fail"
+    assert "copied bundle" in "; ".join(parsed["12b-qo-r8"]["reasons"])
+
+
+def test_candidate_outside_g44_surface_and_verifier_runtime_error_fail(repo, capsys):
+    # Candidate receipt outside data/receipts/g44/ must fail config validation (exit 2).
+    cfg = json.loads((repo / gate.CONFIG).read_text(encoding="utf-8"))
+    cfg["candidates"]["12b-qo-r6"]["receipt"] = "data/receipts/receipt.json"
+    write(repo, gate.CONFIG, cfg)
+    assert gate.main(["check", "--base", "base", "--repo", str(repo)]) == 2
+    assert "under data/receipts/g44/" in capsys.readouterr().err
+
+    # Restore valid config and verify verifier runtime error reason is rejected.
+    write(repo, gate.CONFIG, config_text())
+    land_candidate(repo, "12b-qo-r6", combined=133)
+    r6_v5h = repo / "data/receipts/g44/12b-qo-r6/eval/optbench_v5h.jsonl"
+    v5h_rows = [json.loads(line) for line in r6_v5h.read_text(encoding="utf-8").splitlines() if line.strip()]
+    fail_row = next(row for row in v5h_rows if not row["passed"])
+    fail_row["reason"] = "verifier runtime error: OSError: device unavailable"
+    r6_v5h.write_text("".join(json.dumps(r) + "\n" for r in v5h_rows), encoding="utf-8")
+    commit(repo)
+
+    assert gate.main(["check", "--base", "base", "--repo", str(repo)]) == 1
+    parsed = {row["name"]: row for row in rows(capsys)}
+    assert parsed["12b-qo-r6"]["decision"] == "fail"
+    assert "verifier error/timeout" in "; ".join(parsed["12b-qo-r6"]["reasons"])
+
+
 def test_workflow_file_structure_and_safety():
     raw = WORKFLOW_PATH.read_text(encoding="utf-8")
     workflow = yaml.safe_load(raw)

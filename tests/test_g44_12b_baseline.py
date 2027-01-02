@@ -3,6 +3,7 @@
 import json
 import math
 from hashlib import sha256
+from zipfile import ZipFile
 
 import numpy as np
 import pytest
@@ -43,6 +44,9 @@ def evidence(tmp_path, monkeypatch):
     prompts = {tid: [int(bit) for bit in f"{i:08b}"] for i, tid in enumerate(ids)}
     prefixes = [sha256(json.dumps(prompts[tid], separators=(",", ":")).encode()).hexdigest() for tid in ids]
     scores = np.zeros((len(ids), 2), dtype=np.float32)
+    # An identical, nonuniform row in both arms contributes zero only when
+    # aligned by task ID; the adapted export is saved in reverse order.
+    scores[-1] = [math.log(7), 0.0]
     base, adapted = tmp_path / "base.npz", tmp_path / "adapted.npz"
     np.savez(base, task_ids=ids, prefix_sha256=prefixes, logits=scores,
              base_weights_sha256=g44.WEIGHTS_SHA, adapter_sha256="")
@@ -100,6 +104,30 @@ def test_bad_logits_are_rejected(evidence, tamper, error):
     _write(evidence[1], receipt)
     with pytest.raises(ValueError, match=error):
         g44.build_receipt(*evidence)
+
+
+@pytest.mark.parametrize("name", ["base_weights_sha256", "logits"])
+def test_non_array_npz_member_is_rejected(evidence, tmp_path, capsys, name):
+    path = evidence[2]
+    with ZipFile(path, "a") as archive:
+        archive.writestr(name, b"not a NumPy array")
+    receipt = json.loads(evidence[0].read_text())
+    receipt["logits_sha256"] = sha256(path.read_bytes()).hexdigest()
+    _write(evidence[0], receipt)
+
+    out = tmp_path / "output.json"
+    assert g44.main(_args(evidence, out)) == 1
+    assert f"expected {name} to be a NumPy array" in capsys.readouterr().err
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("missing", ["receipt.json", "summary.json", "optbench_v4.jsonl", "base.npz"])
+def test_missing_unadapted_files_cannot_produce_a_measured_receipt(evidence, tmp_path, missing):
+    path = evidence[2] if missing == "base.npz" else evidence[0].with_name(missing)
+    path.unlink()
+    out = tmp_path / "output.json"
+    assert g44.main(_args(evidence, out)) == 1
+    assert not out.exists()
 
 
 def test_missing_adapter_identity_leaves_blocked_receipt_untouched(evidence, tmp_path):

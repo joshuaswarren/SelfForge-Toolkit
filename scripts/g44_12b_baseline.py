@@ -54,6 +54,13 @@ VOCAB_SIZE = 262144
 TASK_IDS = frozenset().union(*gate.EXPECTED.values())
 
 
+def _npz_array(data: np.lib.npyio.NpzFile, name: str, path: Path) -> np.ndarray:
+    field = data[name]
+    if not isinstance(field, np.ndarray):
+        raise ValueError(f"{path}: expected {name} to be a NumPy array")
+    return field
+
+
 def _load_logits(path: Path, run: gate.EvalRun, adapter: str) -> dict[str, np.ndarray]:
     raw = path.read_bytes()
     if sha256(raw).hexdigest() != run.receipt.get("logits_sha256"):
@@ -63,10 +70,10 @@ def _load_logits(path: Path, run: gate.EvalRun, adapter: str) -> dict[str, np.nd
         raise ValueError(f"{path}: expected an NPZ archive")
     with data:
         for name, value in (("base_weights_sha256", WEIGHTS_SHA), ("adapter_sha256", adapter)):
-            field = data[name]
+            field = _npz_array(data, name, path)
             if field.ndim != 0 or field.item() != value:
                 raise ValueError(f"{path}: unexpected {name}")
-        ids, prefixes, logits = data["task_ids"], data["prefix_sha256"], data["logits"]
+        ids, prefixes, logits = (_npz_array(data, name, path) for name in ("task_ids", "prefix_sha256", "logits"))
     n = len(TASK_IDS)
     if ids.shape != (n,) or ids.dtype.kind != "U" or set(ids.tolist()) != TASK_IDS:
         raise ValueError(f"{path}: logits must cover the 157 unique task IDs")

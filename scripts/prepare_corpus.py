@@ -17,6 +17,9 @@ Corpus hygiene (opt-in, CS336-A4-style):
   --eval-corpus   held-out eval rows (.jsonl/.txt); any train row sharing a
                   single normalized word --ngram (default 13) with an eval
                   document is dropped before the split
+  --forge-traces  forge-trace-harvest JSONL file(s) or dir(s): validate and
+                  atomically append passing traces to corpus.jsonl +
+                  provenance.json before building splits
 All stages run in input order before the seeded shuffle, so output is a
 pure function of (corpus, flags, seed) — deterministic across runs.
 
@@ -34,6 +37,7 @@ import json
 import multiprocessing
 import random
 import struct
+import sys
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from itertools import combinations
@@ -354,10 +358,78 @@ def ngrams_sha256(grams: frozenset) -> str:
     return h.hexdigest()
 
 
-def main() -> int:
+def _load_forge_trace_ingest():
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from selfforge import forge_trace_ingest
+    return forge_trace_ingest
+
+
+def _forge_corpus_dir(corpus_path: Path, *, for_ingest: bool) -> Path | None:
+    if for_ingest:
+        if corpus_path.is_dir() or (not corpus_path.exists() and corpus_path.suffix != ".jsonl"):
+            return corpus_path
+        return corpus_path.parent if corpus_path.name == "corpus.jsonl" else None
+    if corpus_path.is_dir() and (corpus_path / "corpus.jsonl").is_file():
+        return corpus_path
+    if corpus_path.is_file() and corpus_path.name == "corpus.jsonl":
+        return corpus_path.parent
+    return None
+
+
+def _eval_holdout_files(eval_corpus: str | None) -> list[Path]:
+    if not eval_corpus:
+        return []
+    path = Path(eval_corpus)
+    if not path.exists() or path.is_file():
+        return [path]
+    return sorted(path.glob("*.jsonl")) + sorted(path.glob("*.txt"))
+
+
+def _run_forge_trace_stage(
+    corpus_path: Path,
+    forge_traces: list[str],
+    eval_corpus: str | None,
+) -> tuple[str | None, dict | None]:
+    if forge_traces:
+        fti = _load_forge_trace_ingest()
+        corpus_dir = _forge_corpus_dir(corpus_path, for_ingest=True)
+        if corpus_dir is None:
+            raise fti.IngestRefused(
+                "--forge-traces requires --corpus to be a directory or a corpus.jsonl path"
+            )
+        report = fti.ingest_traces(
+            forge_traces,
+            corpus_dir,
+            holdouts=_eval_holdout_files(eval_corpus),
+        )
+        return "forge_trace_ingest", report
+
+    corpus_dir = _forge_corpus_dir(corpus_path, for_ingest=False)
+    if corpus_dir is None:
+        return None, None
+    prov_path = corpus_dir / "provenance.json"
+    if not prov_path.is_file():
+        return None, None
+    fti = _load_forge_trace_ingest()
+    try:
+        prov = json.loads(prov_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
+        raise fti.IngestRefused(f"unreadable provenance.json: {exc}") from None
+    if not isinstance(prov, dict) or prov.get("schema") != fti.SCHEMA:
+        return None, None
+    return "forge_trace_provenance", fti.verify_corpus_provenance(corpus_dir)
+
+
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--corpus", required=True, help="file or dir of .jsonl")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--forge-traces", action="append", default=[],
+                    help="forge-trace-harvest JSONL file or dir (repeatable): "
+                         "validate and atomically append passing traces to "
+                         "corpus.jsonl + provenance.json before building splits")
     ap.add_argument("--valid-frac", type=float, default=0.02)
     ap.add_argument("--seed", type=int, default=10815)
     ap.add_argument("--dedup", choices=("none", "exact", "near"),
@@ -378,7 +450,7 @@ def main() -> int:
     ap.add_argument("--active-params", type=int, default=None,
                     help="trainable/active parameter count; the report "
                          "logs estimated tokens per active param")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     if not 0 < args.jaccard <= 1:
         ap.error("--jaccard must be in (0, 1]")
@@ -389,12 +461,21 @@ def main() -> int:
     if not 0 <= args.valid_frac < 1:
         ap.error("--valid-frac must be in [0, 1)")
 
+    corpus_path = Path(args.corpus)
+    try:
+        forge_key, forge_report = _run_forge_trace_stage(
+            corpus_path, args.forge_traces, args.eval_corpus)
+    except (OSError, ValueError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, sort_keys=True),
+              file=sys.stderr)
+        return 44
+
     out = Path(args.out)
     (out / "mlx").mkdir(parents=True, exist_ok=True)
 
     records = []
     skipped = 0
-    for row in rows_from(Path(args.corpus)):
+    for row in rows_from(corpus_path):
         msgs = row_to_messages(row)
         if msgs is None or len(msgs) < 2:
             skipped += 1
@@ -498,6 +579,8 @@ def main() -> int:
         "files": {str(p.relative_to(out)): sha256_file(p)
                   for p in (train_p, valid_p, mtrain_p)},
     }
+    if forge_key is not None:
+        report[forge_key] = forge_report
     (out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))
     return 0

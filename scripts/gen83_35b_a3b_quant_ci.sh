@@ -2,12 +2,13 @@
 # Build both Gen-8.3 35B-A3B quants on a trusted Mac Studio and keep only
 # logs/manifests in evidence. The fused BF16 checkpoint never fits beside the
 # base twice, so base and fused weights are freed as soon as each step no
-# longer needs them. Usage: gen83_35b_a3b_quant_ci.sh ADAPTER_DIR WORK_PARENT EVIDENCE_DIR
+# longer needs them. Usage:
+# gen83_35b_a3b_quant_ci.sh ADAPTER_DIR WORK_PARENT EVIDENCE_DIR EXPECTED_CHECKPOINT_TAG
 set -euo pipefail
 umask 077
 
-if [[ $# != 3 ]]; then
-    echo "usage: $0 ADAPTER_DIR WORK_PARENT EVIDENCE_DIR" >&2
+if [[ $# != 4 ]]; then
+    echo "usage: $0 ADAPTER_DIR WORK_PARENT EVIDENCE_DIR EXPECTED_CHECKPOINT_TAG" >&2
     exit 2
 fi
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -21,8 +22,10 @@ export PATH="/opt/homebrew/bin:$PATH"
 python=/opt/homebrew/bin/python3.13
 llama_commit=7b923e60af99239b876f33c192b736623ab573cf
 receipt="$root/data/receipts/gen83_35b_a3b_forge_receipt.json"
-[[ -f "$adapter/adapter_model.safetensors" && -f "$adapter/adapter_config.json" ]]
-version_tag=$("$python" "$root/scripts/gen83_35b_a3b_manifest.py" version-tag --forge-receipt "$receipt")
+# Compare the independently pinned tag and check the staged checkpoint before
+# downloading a base model, fusing weights, or invoking either quantizer.
+version_tag=$("$python" "$root/scripts/gen83_35b_a3b_manifest.py" preflight \
+    --forge-receipt "$receipt" --adapter-dir "$adapter" --expected-tag "$4")
 PYTHONPATH="$root/scripts" "$python" -c 'from gen83_35b_a3b_smoke import studio_model; print(studio_model())'
 llama-server --version >"$evidence/llama-version.log" 2>&1
 grep -Fq "commit ${llama_commit:0:9})" "$evidence/llama-version.log"

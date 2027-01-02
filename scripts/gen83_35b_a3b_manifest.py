@@ -14,9 +14,14 @@ from pathlib import Path
 from typing import Any
 
 if __package__:
-    from .gen83_35b_a3b_merge import SHA256_RE, sha256, verify_forge_receipt
+    from .gen83_35b_a3b_merge import (
+        SHA256_RE,
+        sha256,
+        verify_checkpoint_files,
+        verify_forge_receipt,
+    )
 else:
-    from gen83_35b_a3b_merge import SHA256_RE, sha256, verify_forge_receipt
+    from gen83_35b_a3b_merge import SHA256_RE, sha256, verify_checkpoint_files, verify_forge_receipt
 
 SCHEMA = "selfforge-gen83-35b-a3b-quant-smoke/1"
 TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -82,26 +87,37 @@ def _check_relpath(raw: Any) -> str:
     if (
         rel.is_absolute()
         or ".." in rel.parts
-        or rel.parts == ()
-        or rel.parts == (".",)
+        or not rel.parts
         or rel.as_posix() != raw
     ):
         raise ValueError(f"unsafe artifact path: {raw!r}")
     return raw
 
 
-def _reject_symlinks(path: Path, root: Path) -> None:
-    if root.is_symlink():
-        raise ValueError(f"symlinked artifact root is not allowed: {root}")
+def _normalize_root(path: Path) -> Path:
+    if ".." in path.parts:
+        raise ValueError(f"unsafe artifact root: {path}")
+    abs_path = Path(os.path.abspath(path))
+    parent = abs_path.parent.resolve()
+    return parent / abs_path.name
+
+
+def _reject_symlinks(path: Path, root_abs: Path) -> Path:
+    if root_abs.is_symlink():
+        raise ValueError(f"symlinked artifact root is not allowed: {root_abs}")
+    if ".." in path.parts:
+        raise ValueError(f"unsafe artifact path: {path}")
+    path_abs = path if path.is_absolute() else root_abs / path
     try:
-        rel_parts = path.relative_to(root).parts
+        rel_parts = path_abs.relative_to(root_abs).parts
     except ValueError as exc:
         raise ValueError(f"artifact escapes work root: {path}") from exc
-    current = root
+    current = root_abs
     for part in rel_parts:
         current = current / part
         if current.is_symlink():
             raise ValueError(f"symlinked artifact path is not allowed: {path}")
+    return current
 
 
 def _check_llama_commit(value: Any) -> str:
@@ -149,11 +165,14 @@ def validate_inference_record(record: dict[str, Any], backend: str) -> None:
 
 
 def _file_entries(paths: list[Path], work_root: Path) -> list[dict[str, Any]]:
-    root = work_root.resolve()
+    root_abs = _normalize_root(work_root)
+    if root_abs.is_symlink():
+        raise ValueError(f"symlinked artifact root is not allowed: {work_root}")
+    root = root_abs.resolve()
     entries = []
     for path in paths:
-        _reject_symlinks(path, work_root)
-        resolved = path.resolve()
+        checked = _reject_symlinks(path, root_abs)
+        resolved = checked.resolve()
         if not resolved.is_file():
             raise ValueError(f"missing quant artifact file: {path}")
         rel = _check_relpath(resolved.relative_to(root).as_posix())
@@ -229,22 +248,22 @@ def build_manifest(
     forge = _load_json_object(forge_receipt_path)
     adapter_sha = verify_forge_receipt(forge)
     llama_commit = _check_llama_commit(llama_commit)
-    work_base = work_root or Path.cwd()
+    raw_root = work_root or Path.cwd()
+    work_base = _normalize_root(raw_root)
     if work_base.is_symlink():
-        raise ValueError(f"symlinked artifact root is not allowed: {work_base}")
+        raise ValueError(f"symlinked artifact root is not allowed: {raw_root}")
     root = work_base.resolve()
 
-    if mlx_dir.is_symlink() or not mlx_dir.is_dir():
+    mlx_checked = _reject_symlinks(mlx_dir, work_base)
+    if not mlx_checked.is_dir():
         raise ValueError(f"missing MLX artifact directory: {mlx_dir}")
-    mlx_paths = sorted(p for p in mlx_dir.iterdir() if p.name != "README.md")
-    for p in mlx_paths:
-        _reject_symlinks(p, work_base)
-        if not p.is_file():
-            raise ValueError(f"unexpected non-file entry in MLX directory: {p}")
+    mlx_paths = sorted(
+        p for p in mlx_checked.iterdir() if p.name != "README.md" and (p.is_symlink() or p.is_file())
+    )
     if not mlx_paths:
         raise ValueError(f"no MLX artifact files found in {mlx_dir}")
-    _reject_symlinks(gguf_file, work_base)
-    if not gguf_file.is_file():
+    gguf_checked = _reject_symlinks(gguf_file, work_base)
+    if not gguf_checked.is_file():
         raise ValueError(f"missing GGUF artifact file: {gguf_file}")
 
     mlx_inference = _load_json_object(mlx_inference_path)
@@ -269,14 +288,14 @@ def build_manifest(
             "mlx": {
                 "version_tag": checkpoint_version_tag(forge, "mlx"),
                 "recipe": QUANT_RECIPES["mlx"][0],
-                "files": _file_entries(mlx_paths, root),
+                "files": _file_entries(mlx_paths, work_base),
                 "inference": mlx_inference,
                 "build_exit_code": 0,
             },
             "gguf": {
                 "version_tag": checkpoint_version_tag(forge, "gguf"),
                 "recipe": QUANT_RECIPES["gguf"][0],
-                "files": _file_entries([gguf_file], root),
+                "files": _file_entries([gguf_checked], work_base),
                 "inference": gguf_inference,
                 "build_exit_code": 0,
             },
@@ -327,9 +346,14 @@ def _verify_quant_section(
         raise ValueError(f"{backend}: files manifest must be non-empty")
 
     entries: list[tuple[str, str]] = []
-    if artifacts_root is not None and artifacts_root.is_symlink():
-        raise ValueError(f"{backend}: symlinked artifact root is not allowed: {artifacts_root}")
-    root = artifacts_root.resolve() if artifacts_root is not None else None
+    if artifacts_root is not None:
+        root_abs = _normalize_root(artifacts_root)
+        if root_abs.is_symlink():
+            raise ValueError(f"{backend}: symlinked artifact root is not allowed: {artifacts_root}")
+        root = root_abs.resolve()
+    else:
+        root_abs = None
+        root = None
     for item in files:
         if not isinstance(item, dict):
             raise ValueError(f"{backend}: file entry must be an object")
@@ -340,10 +364,9 @@ def _verify_quant_section(
             raise ValueError(f"{backend}: invalid byte size for {rel}")
         if not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
             raise ValueError(f"{backend}: invalid sha256 for {rel}")
-        if root is not None:
-            candidate = root / rel
-            _reject_symlinks(candidate, root)
-            target = candidate.resolve()
+        if root is not None and root_abs is not None:
+            checked = _reject_symlinks(root_abs / rel, root_abs)
+            target = checked.resolve()
             if root not in target.parents or not target.is_file():
                 raise ValueError(f"{backend}: missing artifact on disk: {rel}")
             if target.stat().st_size != size:
@@ -413,7 +436,11 @@ def verify_manifest(
         raise ValueError("duplicate artifact paths across quant formats")
 
     if checksums_path is not None:
-        actual = parse_sha256sums(checksums_path.read_text(encoding="utf-8"))
+        try:
+            checksums_text = checksums_path.read_bytes().decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"SHA256SUMS is not valid UTF-8: {exc}") from exc
+        actual = parse_sha256sums(checksums_text)
         expected = sorted(all_entries, key=lambda pair: pair[0])
         if actual != expected:
             raise ValueError("SHA256SUMS mismatch against quant receipt")
@@ -427,6 +454,11 @@ def main(argv: list[str] | None = None) -> int:
     p_tag = sub.add_parser("version-tag", help="print deterministic checkpoint-bound version tag")
     p_tag.add_argument("--forge-receipt", required=True, type=Path)
     p_tag.add_argument("--format", choices=("mlx", "gguf"), default=None)
+
+    p_preflight = sub.add_parser("preflight", help="verify the expected tag and adapter before quantizing")
+    p_preflight.add_argument("--forge-receipt", required=True, type=Path)
+    p_preflight.add_argument("--expected-tag", required=True)
+    p_preflight.add_argument("--adapter-dir", required=True, type=Path)
 
     p_build = sub.add_parser("build", help="emit receipt.json, SHA256SUMS and VERSION_TAG")
     p_build.add_argument("--forge-receipt", required=True, type=Path)
@@ -454,6 +486,16 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "version-tag":
             forge = _load_json_object(args.forge_receipt)
             print(checkpoint_version_tag(forge, args.format))
+            return 0
+        if args.command == "preflight":
+            forge = _load_json_object(args.forge_receipt)
+            tag = checkpoint_version_tag(forge)
+            if args.expected_tag != tag:
+                raise ValueError(
+                    f"checkpoint version tag mismatch (expected {args.expected_tag!r}, derived {tag!r})"
+                )
+            verify_checkpoint_files(forge, args.adapter_dir)
+            print(tag)
             return 0
         if args.command == "build":
             receipt = build_manifest(

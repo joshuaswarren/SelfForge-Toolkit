@@ -40,7 +40,13 @@ def inputs(tmp_path):
     (base / "config.json").write_bytes(b"base config fixture")
     receipt["base_model"]["config_sha256"] = hashlib.sha256(b"base config fixture").hexdigest()
     checkpoint = receipt["checkpoint"]
-    for name in ("adapter_config.json", "adapter_model.safetensors"):
+    for name in (
+        "adapter_config.json",
+        "adapter_model.safetensors",
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json",
+    ):
         (adapter / name).write_text(name)
         checkpoint["files_sha256"][f"adapter/{name}"] = hashlib.sha256(name.encode()).hexdigest()
     checkpoint["adapter_model_safetensors_sha256"] = checkpoint["files_sha256"][
@@ -73,6 +79,39 @@ def test_conflicting_adapter_digest_is_rejected(inputs):
     receipt["checkpoint"]["adapter_model_safetensors_sha256"] = "0" * 64
     with pytest.raises(ValueError, match="inconsistent adapter hashes"):
         verify_inputs(*inputs)
+
+
+@pytest.mark.parametrize(
+    "corrupted_file", [None, "adapter_model.safetensors", "tokenizer.json"]
+)
+def test_preflight_checks_pinned_tag_and_checkpoint_bytes(inputs, tmp_path, corrupted_file):
+    receipt, _, adapter = inputs
+    path = tmp_path / "forge.json"
+    path.write_text(json.dumps(receipt))
+    digest = receipt["checkpoint"]["adapter_model_safetensors_sha256"]
+    expected_tag = f"gen8.3-35b-a3b-ckpt-{digest[:12]}"
+    preflight = [
+        sys.executable, str(MANIFEST_CLI), "preflight",
+        "--forge-receipt", str(path), "--adapter-dir", str(adapter), "--expected-tag",
+    ]
+    valid = subprocess.run([*preflight, expected_tag], capture_output=True, text=True)
+    assert valid.returncode == 0, valid.stderr
+    assert valid.stdout.strip() == expected_tag
+
+    if corrupted_file is None:
+        bad_tag = "gen8.3-35b-a3b-ckpt-000000000000"
+        invalid = subprocess.run([*preflight, bad_tag], capture_output=True, text=True)
+        assert "checkpoint version tag mismatch" in invalid.stderr
+    else:
+        file = adapter / corrupted_file
+        contents = file.read_bytes()
+        file.write_bytes(bytes([contents[0] ^ 1]) + contents[1:])
+        invalid = subprocess.run([*preflight, expected_tag], capture_output=True, text=True)
+        assert f"checkpoint hash mismatch: {corrupted_file}" in invalid.stderr
+    assert invalid.returncode == 1
+    assert not invalid.stdout
+
+
 @pytest.fixture
 def quant_workspace(tmp_path):
     work = tmp_path / "work"
@@ -295,7 +334,9 @@ def test_verify_rejects_tampered_artifact_checksum_and_version_tag(quant_workspa
         verify_manifest(FORGE_RECEIPT, bad_path_receipt, require_version_tag=True)
 
 
-def test_verify_and_build_reject_symlinks_and_malformed_inputs(quant_workspace, tmp_path):
+def test_verify_and_build_reject_symlinks_and_malformed_inputs(
+    quant_workspace, tmp_path, monkeypatch
+):
     ws = quant_workspace
     build_manifest(
         forge_receipt_path=FORGE_RECEIPT,
@@ -309,6 +350,95 @@ def test_verify_and_build_reject_symlinks_and_malformed_inputs(quant_workspace, 
     )
     receipt_path = ws["evidence"] / "receipt.json"
     sums_path = ws["evidence"] / "SHA256SUMS"
+
+    # Relative mlx_dir/gguf_file/work_root paths work cleanly, including omitted work_root via cwd
+    # and symlinked ancestor directories (e.g. macOS /var -> /private/var).
+    rel_evidence = tmp_path / "ev-relative"
+    build_manifest(
+        forge_receipt_path=FORGE_RECEIPT,
+        mlx_dir=Path("mlx-4bit"),
+        gguf_file=Path("model-Q4_K_M.gguf"),
+        mlx_inference_path=ws["mlx_inference"],
+        gguf_inference_path=ws["gguf_inference"],
+        evidence_dir=rel_evidence,
+        llama_commit=LLAMA_COMMIT,
+        work_root=ws["work"],
+    )
+    verify_manifest(
+        FORGE_RECEIPT,
+        rel_evidence / "receipt.json",
+        artifacts_root=ws["work"],
+        checksums_path=rel_evidence / "SHA256SUMS",
+        version_tag_path=rel_evidence / "VERSION_TAG",
+        require_version_tag=True,
+    )
+
+    real_parent = tmp_path / "real-parent"
+    real_parent.mkdir()
+    ws["work"].rename(real_parent / "work")
+    link_parent = tmp_path / "link-parent"
+    link_parent.symlink_to(real_parent)
+    ancestor_work = link_parent / "work"
+    ancestor_ev = tmp_path / "ev-ancestor"
+    build_manifest(
+        forge_receipt_path=FORGE_RECEIPT,
+        mlx_dir=Path("mlx-4bit"),
+        gguf_file=Path("model-Q4_K_M.gguf"),
+        mlx_inference_path=ws["mlx_inference"],
+        gguf_inference_path=ws["gguf_inference"],
+        evidence_dir=ancestor_ev,
+        llama_commit=LLAMA_COMMIT,
+        work_root=ancestor_work,
+    )
+    verify_manifest(
+        FORGE_RECEIPT,
+        ancestor_ev / "receipt.json",
+        artifacts_root=ancestor_work,
+        checksums_path=ancestor_ev / "SHA256SUMS",
+        version_tag_path=ancestor_ev / "VERSION_TAG",
+        require_version_tag=True,
+    )
+    link_parent.unlink()
+    (real_parent / "work").rename(ws["work"])
+
+    # Symlinked work_root / artifacts_root itself is rejected.
+    ws["work"].rename(real_parent / "work")
+    ws["work"].symlink_to(real_parent / "work")
+    with pytest.raises(ValueError, match="symlinked artifact root"):
+        build_manifest(
+            forge_receipt_path=FORGE_RECEIPT,
+            mlx_dir=ws["work"] / "mlx-4bit",
+            gguf_file=ws["work"] / "model-Q4_K_M.gguf",
+            mlx_inference_path=ws["mlx_inference"],
+            gguf_inference_path=ws["gguf_inference"],
+            evidence_dir=tmp_path / "ev-symroot",
+            llama_commit=LLAMA_COMMIT,
+            work_root=ws["work"],
+        )
+    with pytest.raises(ValueError, match="symlinked artifact root"):
+        verify_manifest(FORGE_RECEIPT, receipt_path, artifacts_root=ws["work"])
+    ws["work"].unlink()
+    (real_parent / "work").rename(ws["work"])
+
+    monkeypatch.chdir(ws["work"])
+    cwd_evidence = tmp_path / "ev-cwd"
+    build_manifest(
+        forge_receipt_path=FORGE_RECEIPT,
+        mlx_dir=Path("mlx-4bit"),
+        gguf_file=Path("model-Q4_K_M.gguf"),
+        mlx_inference_path=ws["mlx_inference"],
+        gguf_inference_path=ws["gguf_inference"],
+        evidence_dir=cwd_evidence,
+        llama_commit=LLAMA_COMMIT,
+    )
+    verify_manifest(
+        FORGE_RECEIPT,
+        cwd_evidence / "receipt.json",
+        artifacts_root=Path.cwd(),
+        checksums_path=cwd_evidence / "SHA256SUMS",
+        version_tag_path=cwd_evidence / "VERSION_TAG",
+        require_version_tag=True,
+    )
 
     # In-root symlink aliasing an existing artifact is rejected by verify_manifest.
     alias = ws["work"] / "alias.gguf"
@@ -387,6 +517,10 @@ def test_verify_and_build_reject_symlinks_and_malformed_inputs(quant_workspace, 
         parse_sha256sums(f"{'0' * 64}  bad\\name.bin\n")
     with pytest.raises(ValueError, match="unsafe artifact path"):
         parse_sha256sums(f"{'0' * 64}  .\n")
+    crlf_sums = ws["evidence"] / "CRLF_SHA256SUMS"
+    crlf_sums.write_bytes((sums_path.read_text().replace("\n", "\r\n")).encode("utf-8"))
+    with pytest.raises(ValueError, match="LF line endings"):
+        verify_manifest(FORGE_RECEIPT, receipt_path, checksums_path=crlf_sums)
 
 
 @pytest.mark.parametrize(
@@ -507,7 +641,10 @@ def test_cli_build_verify_and_build_script_contract(quant_workspace):
     syntax = subprocess.run(["bash", "-n", str(QUANT_CI_SCRIPT)], capture_output=True, text=True)
     assert syntax.returncode == 0, syntax.stderr
     script_text = QUANT_CI_SCRIPT.read_text()
-    assert "gen83_35b_a3b_manifest.py" in script_text
+    preflight = script_text.index('gen83_35b_a3b_manifest.py" preflight')
+    assert preflight < script_text.index("log_run base-download")
+    assert preflight < script_text.index("log_run mlx-build")
+    assert preflight < script_text.index("log_run gguf-build")
     assert '--model-name "SelfForge-${version_tag}"' in script_text
     assert '--expected-model-name "SelfForge-${version_tag}"' in script_text
 

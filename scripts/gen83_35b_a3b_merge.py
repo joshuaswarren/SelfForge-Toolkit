@@ -22,6 +22,13 @@ from pathlib import Path
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 ADAPTER_PREFIX = "base_model.model."
+ADAPTER_INPUTS = (
+    "adapter_config.json",
+    "adapter_model.safetensors",
+    "chat_template.jinja",
+    "tokenizer.json",
+    "tokenizer_config.json",
+)
 
 
 def sha256(path: Path) -> str:
@@ -61,15 +68,22 @@ def verify_forge_receipt(receipt: dict) -> str:
     return adapter_sha
 
 
-def verify_inputs(receipt: dict, base: Path, adapter: Path) -> None:
+def verify_checkpoint_files(receipt: dict, adapter: Path) -> None:
+    """Verify every adapter file used to build the fused checkpoint."""
     verify_forge_receipt(receipt)
-    if sha256(base / "config.json") != receipt["base_model"]["config_sha256"]:
-        raise ValueError("base config differs from the pinned snapshot")
-    checkpoint = receipt["checkpoint"]
-    for name in ("adapter_config.json", "adapter_model.safetensors"):
-        expected = checkpoint["files_sha256"][f"adapter/{name}"]
+    files_sha = receipt["checkpoint"]["files_sha256"]
+    for name in ADAPTER_INPUTS:
+        expected = files_sha.get(f"adapter/{name}")
+        if not isinstance(expected, str) or not SHA256_RE.fullmatch(expected):
+            raise ValueError(f"missing or invalid checkpoint digest: {name}")
         if sha256(adapter / name) != expected:
             raise ValueError(f"checkpoint hash mismatch: {name}")
+
+
+def verify_inputs(receipt: dict, base: Path, adapter: Path) -> None:
+    verify_checkpoint_files(receipt, adapter)
+    if sha256(base / "config.json") != receipt["base_model"].get("config_sha256"):
+        raise ValueError("base config differs from the pinned snapshot")
 
 
 def load_adapter(adapter: Path) -> tuple[dict, dict]:
@@ -189,7 +203,7 @@ def copy_support_files(base: Path, adapter: Path, output: Path) -> None:
     adapter (what the training run actually tokenized with)."""
     from_base = ["config.json", "generation_config.json", "preprocessor_config.json",
                  "processor_config.json", "video_preprocessor_config.json"]
-    from_adapter = ["chat_template.jinja", "tokenizer.json", "tokenizer_config.json"]
+    from_adapter = ADAPTER_INPUTS[2:]
     for name in from_base:
         if (base / name).is_file():
             stripped = _without_remote_code(base / name)

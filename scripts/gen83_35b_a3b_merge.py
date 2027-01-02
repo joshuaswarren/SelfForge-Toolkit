@@ -31,15 +31,28 @@ def sha256(path: Path) -> str:
 
 def verify_forge_receipt(receipt: dict) -> str:
     """Validate a Gen-8.3 35B-A3B Forge receipt and return its adapter SHA-256."""
+    if not isinstance(receipt, dict):
+        raise ValueError("expected a successful Gen-8.3 35B-A3B Forge receipt")
+    forge_job = receipt.get("forge_job")
     if (
         receipt.get("schema") != "selfforge-gen83-35b-a3b-forge-run/1"
         or receipt.get("family") != "35B-A3B"
         or receipt.get("generation") != "8.3"
-        or receipt.get("forge_job", {}).get("state") != "succeeded"
+        or not isinstance(forge_job, dict)
+        or forge_job.get("state") != "succeeded"
     ):
         raise ValueError("expected a successful Gen-8.3 35B-A3B Forge receipt")
-    checkpoint = receipt.get("checkpoint", {})
-    files_sha = checkpoint.get("files_sha256", {})
+    forge_job_id = receipt.get("forge_job_id")
+    if not isinstance(forge_job_id, str) or not forge_job_id.strip():
+        raise ValueError("invalid forge_job_id in Forge receipt")
+    if not isinstance(receipt.get("base_model"), dict):
+        raise ValueError("invalid base_model in Forge receipt")
+    checkpoint = receipt.get("checkpoint")
+    if not isinstance(checkpoint, dict):
+        raise ValueError("invalid checkpoint in Forge receipt")
+    files_sha = checkpoint.get("files_sha256")
+    if not isinstance(files_sha, dict):
+        raise ValueError("invalid files_sha256 in Forge receipt")
     adapter_sha = checkpoint.get("adapter_model_safetensors_sha256")
     if not isinstance(adapter_sha, str) or not SHA256_RE.fullmatch(adapter_sha):
         raise ValueError("invalid adapter_model_safetensors_sha256 in Forge receipt")

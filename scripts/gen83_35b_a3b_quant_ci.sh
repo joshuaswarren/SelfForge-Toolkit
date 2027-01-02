@@ -93,6 +93,7 @@ rm -- fused/*.safetensors
 log_run gguf-build llama-quantize model-bf16.gguf model-Q4_K_M.gguf Q4_K_M 4
 rm -- model-bf16.gguf
 log_run gguf-smoke "$py" "$root/scripts/gen83_35b_a3b_smoke.py" gguf model-Q4_K_M.gguf \
+    --expected-model-name "SelfForge-${version_tag}" \
     --receipt "$evidence/gguf-inference.json"
 
 # Hash the exact model files exercised above, bind checkpoint version tags,

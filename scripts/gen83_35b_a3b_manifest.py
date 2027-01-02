@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -37,11 +38,21 @@ def _load_json_object(path: Path) -> dict[str, Any]:
     def no_nonfinite(token: str) -> Any:
         raise ValueError(f"non-finite JSON constant in {path}: {token}")
 
-    data = json.loads(
-        path.read_text(encoding="utf-8"),
-        object_pairs_hook=no_dupes,
-        parse_constant=no_nonfinite,
-    )
+    def finite_float(token: str) -> float:
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError(f"non-finite JSON float in {path}: {token}")
+        return value
+
+    try:
+        data = json.loads(
+            path.read_text(encoding="utf-8"),
+            object_pairs_hook=no_dupes,
+            parse_constant=no_nonfinite,
+            parse_float=finite_float,
+        )
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON in {path}: {exc}") from exc
     if not isinstance(data, dict):
         raise ValueError(f"expected JSON object in {path}")
     return data
@@ -61,12 +72,42 @@ def _atomic_write_text(path: Path, text: str) -> None:
 
 
 def _check_relpath(raw: Any) -> str:
-    if not isinstance(raw, str) or not raw or "\n" in raw or "\r" in raw:
+    if (
+        not isinstance(raw, str)
+        or not raw
+        or any(ch in raw for ch in ("\n", "\r", "\x00", "\\"))
+    ):
         raise ValueError(f"unsafe artifact path: {raw!r}")
     rel = Path(raw)
-    if rel.is_absolute() or ".." in rel.parts or rel.as_posix() != raw:
+    if (
+        rel.is_absolute()
+        or ".." in rel.parts
+        or rel.parts == ()
+        or rel.parts == (".",)
+        or rel.as_posix() != raw
+    ):
         raise ValueError(f"unsafe artifact path: {raw!r}")
     return raw
+
+
+def _reject_symlinks(path: Path, root: Path) -> None:
+    if root.is_symlink():
+        raise ValueError(f"symlinked artifact root is not allowed: {root}")
+    try:
+        rel_parts = path.relative_to(root).parts
+    except ValueError as exc:
+        raise ValueError(f"artifact escapes work root: {path}") from exc
+    current = root
+    for part in rel_parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f"symlinked artifact path is not allowed: {path}")
+
+
+def _check_llama_commit(value: Any) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}", value):
+        raise ValueError(f"invalid llama_cpp_commit: {value!r}")
+    return value
 
 
 def checkpoint_version_tag(forge_receipt: dict[str, Any], fmt: str | None = None) -> str:
@@ -101,12 +142,17 @@ def validate_inference_record(record: dict[str, Any], backend: str) -> None:
     tokens = record.get("completion_tokens")
     if type(tokens) is not int or tokens <= 0:
         raise ValueError(f"{backend}: smoke record completion_tokens must be a positive int")
+    if "coherence" in record:
+        coherence = record["coherence"]
+        if not isinstance(coherence, dict) or coherence.get("passed") is not True:
+            raise ValueError(f"{backend}: smoke record coherence.passed must be true")
 
 
 def _file_entries(paths: list[Path], work_root: Path) -> list[dict[str, Any]]:
     root = work_root.resolve()
     entries = []
     for path in paths:
+        _reject_symlinks(path, work_root)
         resolved = path.resolve()
         if not resolved.is_file():
             raise ValueError(f"missing quant artifact file: {path}")
@@ -138,9 +184,15 @@ def format_sha256sums(receipt: dict[str, Any]) -> str:
 
 def parse_sha256sums(text: str) -> list[tuple[str, str]]:
     """Parse sha256sum -c lines strictly as sorted (path, sha256) pairs."""
+    if not text:
+        raise ValueError("SHA256SUMS is empty")
+    if "\r" in text:
+        raise ValueError("SHA256SUMS must use LF line endings")
+    if not text.endswith("\n"):
+        raise ValueError("SHA256SUMS must end with a trailing newline")
     pairs: list[tuple[str, str]] = []
     seen: set[str] = set()
-    for line in text.splitlines():
+    for line in text[:-1].split("\n"):
         if not line:
             raise ValueError("SHA256SUMS contains a blank line")
         parts = line.split("  ", 1)
@@ -154,7 +206,9 @@ def parse_sha256sums(text: str) -> list[tuple[str, str]]:
             raise ValueError(f"duplicate path in SHA256SUMS: {rel}")
         seen.add(rel)
         pairs.append((rel, digest))
-    return sorted(pairs, key=lambda pair: pair[0])
+    if pairs != sorted(pairs, key=lambda pair: pair[0]):
+        raise ValueError("SHA256SUMS must be sorted by path")
+    return pairs
 
 
 def build_manifest(
@@ -174,13 +228,22 @@ def build_manifest(
     """Hash smoke-tested MLX and GGUF artifacts, bind version tags, and write evidence files."""
     forge = _load_json_object(forge_receipt_path)
     adapter_sha = verify_forge_receipt(forge)
-    root = (work_root or Path.cwd()).resolve()
+    llama_commit = _check_llama_commit(llama_commit)
+    work_base = work_root or Path.cwd()
+    if work_base.is_symlink():
+        raise ValueError(f"symlinked artifact root is not allowed: {work_base}")
+    root = work_base.resolve()
 
-    if not mlx_dir.is_dir():
+    if mlx_dir.is_symlink() or not mlx_dir.is_dir():
         raise ValueError(f"missing MLX artifact directory: {mlx_dir}")
-    mlx_paths = sorted(p for p in mlx_dir.iterdir() if p.is_file() and p.name != "README.md")
+    mlx_paths = sorted(p for p in mlx_dir.iterdir() if p.name != "README.md")
+    for p in mlx_paths:
+        _reject_symlinks(p, work_base)
+        if not p.is_file():
+            raise ValueError(f"unexpected non-file entry in MLX directory: {p}")
     if not mlx_paths:
         raise ValueError(f"no MLX artifact files found in {mlx_dir}")
+    _reject_symlinks(gguf_file, work_base)
     if not gguf_file.is_file():
         raise ValueError(f"missing GGUF artifact file: {gguf_file}")
 
@@ -220,12 +283,16 @@ def build_manifest(
         },
     }
 
+    receipt_json = json.dumps(receipt, indent=2, allow_nan=False) + "\n"
+    sums_text = format_sha256sums(receipt)
+    tag_text = f"{version_tag}\n"
+
     receipt_path = evidence_dir / "receipt.json"
     sums_path = evidence_dir / "SHA256SUMS"
     tag_path = evidence_dir / "VERSION_TAG"
-    _atomic_write_text(receipt_path, json.dumps(receipt, indent=2) + "\n")
-    _atomic_write_text(sums_path, format_sha256sums(receipt))
-    _atomic_write_text(tag_path, f"{version_tag}\n")
+    _atomic_write_text(receipt_path, receipt_json)
+    _atomic_write_text(sums_path, sums_text)
+    _atomic_write_text(tag_path, tag_text)
 
     verify_manifest(
         forge_receipt_path,
@@ -260,6 +327,8 @@ def _verify_quant_section(
         raise ValueError(f"{backend}: files manifest must be non-empty")
 
     entries: list[tuple[str, str]] = []
+    if artifacts_root is not None and artifacts_root.is_symlink():
+        raise ValueError(f"{backend}: symlinked artifact root is not allowed: {artifacts_root}")
     root = artifacts_root.resolve() if artifacts_root is not None else None
     for item in files:
         if not isinstance(item, dict):
@@ -272,7 +341,9 @@ def _verify_quant_section(
         if not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
             raise ValueError(f"{backend}: invalid sha256 for {rel}")
         if root is not None:
-            target = (root / rel).resolve()
+            candidate = root / rel
+            _reject_symlinks(candidate, root)
+            target = candidate.resolve()
             if root not in target.parents or not target.is_file():
                 raise ValueError(f"{backend}: missing artifact on disk: {rel}")
             if target.stat().st_size != size:
@@ -307,6 +378,8 @@ def verify_manifest(
         raise ValueError("adapter_sha256 does not match Forge receipt")
     if receipt.get("base_model") != forge["base_model"]:
         raise ValueError("base_model does not match Forge receipt")
+    if "llama_cpp_commit" in receipt:
+        _check_llama_commit(receipt["llama_cpp_commit"])
 
     expected_tag = checkpoint_version_tag(forge)
     if require_version_tag or "version_tag" in receipt:

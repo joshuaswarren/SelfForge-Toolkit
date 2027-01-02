@@ -18,9 +18,10 @@ import pytest
 from scripts.gen83_35b_a3b_manifest import (
     build_manifest,
     checkpoint_version_tag,
+    parse_sha256sums,
     verify_manifest,
 )
-from scripts.gen83_35b_a3b_merge import verify_inputs
+from scripts.gen83_35b_a3b_merge import verify_forge_receipt, verify_inputs
 
 ROOT = Path(__file__).resolve().parents[1]
 FORGE_RECEIPT = ROOT / "data/receipts/gen83_35b_a3b_forge_receipt.json"
@@ -270,13 +271,20 @@ def test_verify_rejects_tampered_artifact_checksum_and_version_tag(quant_workspa
         )
     tag_path.write_text(orig_tag)
 
-    # 4. Tampered version_tag in receipt.json.
+    # 4. Tampered top-level and per-quant version_tag in receipt.json.
     data = json.loads(receipt_path.read_text())
     data["version_tag"] = "gen8.3-35b-a3b-ckpt-000000000000"
     bad_receipt = ws["evidence"] / "bad-receipt.json"
     bad_receipt.write_text(json.dumps(data))
     with pytest.raises(ValueError, match="version_tag mismatch"):
         verify_manifest(FORGE_RECEIPT, bad_receipt, require_version_tag=True)
+
+    bad_qtag = json.loads(receipt_path.read_text())
+    bad_qtag["quants"]["gguf"]["version_tag"] = bad_qtag["quants"]["mlx"]["version_tag"]
+    bad_qtag_receipt = ws["evidence"] / "bad-qtag-receipt.json"
+    bad_qtag_receipt.write_text(json.dumps(bad_qtag))
+    with pytest.raises(ValueError, match="gguf: version_tag mismatch"):
+        verify_manifest(FORGE_RECEIPT, bad_qtag_receipt, require_version_tag=True)
 
     # 5. Path traversal entry in receipt.json.
     traversal = json.loads(receipt_path.read_text())
@@ -285,6 +293,121 @@ def test_verify_rejects_tampered_artifact_checksum_and_version_tag(quant_workspa
     bad_path_receipt.write_text(json.dumps(traversal))
     with pytest.raises(ValueError, match="unsafe artifact path"):
         verify_manifest(FORGE_RECEIPT, bad_path_receipt, require_version_tag=True)
+
+
+def test_verify_and_build_reject_symlinks_and_malformed_inputs(quant_workspace, tmp_path):
+    ws = quant_workspace
+    build_manifest(
+        forge_receipt_path=FORGE_RECEIPT,
+        mlx_dir=ws["mlx_dir"],
+        gguf_file=ws["gguf_file"],
+        mlx_inference_path=ws["mlx_inference"],
+        gguf_inference_path=ws["gguf_inference"],
+        evidence_dir=ws["evidence"],
+        llama_commit=LLAMA_COMMIT,
+        work_root=ws["work"],
+    )
+    receipt_path = ws["evidence"] / "receipt.json"
+    sums_path = ws["evidence"] / "SHA256SUMS"
+
+    # In-root symlink aliasing an existing artifact is rejected by verify_manifest.
+    alias = ws["work"] / "alias.gguf"
+    alias.symlink_to(ws["gguf_file"])
+    symlink_receipt = json.loads(receipt_path.read_text())
+    symlink_receipt["quants"]["gguf"]["files"][0]["path"] = "alias.gguf"
+    symlink_receipt_path = ws["evidence"] / "symlink-receipt.json"
+    symlink_receipt_path.write_text(json.dumps(symlink_receipt))
+    with pytest.raises(ValueError, match="symlinked artifact path"):
+        verify_manifest(FORGE_RECEIPT, symlink_receipt_path, artifacts_root=ws["work"])
+    alias.unlink()
+
+    # Symlink inside mlx_dir (even pointing at README.md or another file) is rejected by build.
+    mlx_link = ws["mlx_dir"] / "extra.json"
+    mlx_link.symlink_to(ws["mlx_dir"] / "config.json")
+    with pytest.raises(ValueError, match="symlinked artifact path"):
+        build_manifest(
+            forge_receipt_path=FORGE_RECEIPT,
+            mlx_dir=ws["mlx_dir"],
+            gguf_file=ws["gguf_file"],
+            mlx_inference_path=ws["mlx_inference"],
+            gguf_inference_path=ws["gguf_inference"],
+            evidence_dir=tmp_path / "ev-symlink",
+            llama_commit=LLAMA_COMMIT,
+            work_root=ws["work"],
+        )
+    mlx_link.unlink()
+
+    # Non-finite float overflow (1e400) and duplicate JSON keys fail closed cleanly.
+    overflow_inf = ws["evidence"] / "overflow-mlx.json"
+    overflow_inf.write_text(ws["mlx_inference"].read_text().replace("1.25", "1e400"))
+    with pytest.raises(ValueError, match="non-finite JSON float"):
+        build_manifest(
+            forge_receipt_path=FORGE_RECEIPT,
+            mlx_dir=ws["mlx_dir"],
+            gguf_file=ws["gguf_file"],
+            mlx_inference_path=overflow_inf,
+            gguf_inference_path=ws["gguf_inference"],
+            evidence_dir=tmp_path / "ev-overflow",
+            llama_commit=LLAMA_COMMIT,
+            work_root=ws["work"],
+        )
+
+    dup_receipt = ws["evidence"] / "dup.json"
+    dup_receipt.write_text('{"schema": "a", "schema": "b"}')
+    with pytest.raises(ValueError, match="duplicate JSON key"):
+        verify_manifest(FORGE_RECEIPT, dup_receipt)
+
+    # Failed coherence.passed in smoke record is rejected.
+    bad_coh = ws["evidence"] / "bad-coherence.json"
+    coh_data = json.loads(ws["mlx_inference"].read_text())
+    coh_data["coherence"] = {"passed": False, "reason": "degenerate"}
+    bad_coh.write_text(json.dumps(coh_data))
+    with pytest.raises(ValueError, match="coherence.passed"):
+        build_manifest(
+            forge_receipt_path=FORGE_RECEIPT,
+            mlx_dir=ws["mlx_dir"],
+            gguf_file=ws["gguf_file"],
+            mlx_inference_path=bad_coh,
+            gguf_inference_path=ws["gguf_inference"],
+            evidence_dir=tmp_path / "ev-coh",
+            llama_commit=LLAMA_COMMIT,
+            work_root=ws["work"],
+        )
+
+    # Strict SHA256SUMS parsing rejects CRLF, unsorted lines, blank lines, backslashes, and ".".
+    lines = sums_path.read_text().splitlines()
+    assert len(lines) >= 2
+    with pytest.raises(ValueError, match="LF line endings"):
+        parse_sha256sums("\r\n".join(lines) + "\r\n")
+    with pytest.raises(ValueError, match="sorted by path"):
+        parse_sha256sums("\n".join(reversed(lines)) + "\n")
+    with pytest.raises(ValueError, match="blank line"):
+        parse_sha256sums(lines[0] + "\n\n" + lines[1] + "\n")
+    with pytest.raises(ValueError, match="unsafe artifact path"):
+        parse_sha256sums(f"{'0' * 64}  bad\\name.bin\n")
+    with pytest.raises(ValueError, match="unsafe artifact path"):
+        parse_sha256sums(f"{'0' * 64}  .\n")
+
+
+@pytest.mark.parametrize(
+    "mutator,match",
+    [
+        (lambda r: r.update({"forge_job": None}), "expected a successful"),
+        (lambda r: r.update({"checkpoint": None}), "invalid checkpoint"),
+        (lambda r: r["checkpoint"].update({"files_sha256": []}), "invalid files_sha256"),
+        (lambda r: r.update({"forge_job_id": ""}), "invalid forge_job_id"),
+        (lambda r: r.update({"base_model": None}), "invalid base_model"),
+    ],
+)
+def test_malformed_forge_receipt_types_raise_value_error(mutator, match, tmp_path):
+    forge = json.loads(FORGE_RECEIPT.read_text())
+    mutator(forge)
+    with pytest.raises(ValueError, match=match):
+        verify_forge_receipt(forge)
+    bad_path = tmp_path / "bad-forge.json"
+    bad_path.write_text(json.dumps(forge))
+    with pytest.raises(ValueError, match=match):
+        verify_manifest(bad_path, ARCHIVED_QUANT_RECEIPT)
 
 
 def test_archived_mac_studio_quant_receipt_matches_forge_checkpoint():
@@ -358,11 +481,45 @@ def test_cli_build_verify_and_build_script_contract(quant_workspace):
     )
     assert verify_proc.returncode == 0, verify_proc.stderr
 
+    # CLI verify fails closed (exit 1) when a tag file mismatches.
+    bad_tag_file = ws["evidence"] / "BAD_VERSION_TAG"
+    bad_tag_file.write_text("gen8.3-35b-a3b-ckpt-deadbeef0000\n")
+    fail_proc = subprocess.run(
+        [
+            sys.executable,
+            str(MANIFEST_CLI),
+            "verify",
+            "--forge-receipt",
+            str(FORGE_RECEIPT),
+            "--quant-receipt",
+            str(ws["evidence"] / "receipt.json"),
+            "--version-tag-file",
+            str(bad_tag_file),
+            "--require-version-tag",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert fail_proc.returncode == 1
+    assert "VERSION_TAG mismatch" in fail_proc.stderr
+
     syntax = subprocess.run(["bash", "-n", str(QUANT_CI_SCRIPT)], capture_output=True, text=True)
     assert syntax.returncode == 0, syntax.stderr
     script_text = QUANT_CI_SCRIPT.read_text()
     assert "gen83_35b_a3b_manifest.py" in script_text
     assert '--model-name "SelfForge-${version_tag}"' in script_text
+    assert '--expected-model-name "SelfForge-${version_tag}"' in script_text
+
+    smoke_syntax = subprocess.run(
+        [sys.executable, "-m", "py_compile", str(ROOT / "scripts/gen83_35b_a3b_smoke.py")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert smoke_syntax.returncode == 0, smoke_syntax.stderr
+    smoke_text = (ROOT / "scripts/gen83_35b_a3b_smoke.py").read_text()
+    assert 'reader.get_field("general.name")' in smoke_text
 
 
 # A shrunken copy of the pinned Qwen4-35B-A3B config: 8 hybrid layers (3, 4 and

@@ -109,13 +109,22 @@ def run_mlx(path: Path) -> tuple[str, int]:
     return result.text, result.generation_tokens
 
 
-def run_gguf(path: Path, server: Path, log: Path) -> tuple[str, int]:
+def run_gguf(
+    path: Path, server: Path, log: Path, *, expected_model_name: str | None = None
+) -> tuple[str, int]:
     import gguf
 
     reader = gguf.GGUFReader(path)
     file_type = reader.get_field("general.file_type")
     if file_type is None or file_type.contents() != gguf.LlamaFileType.MOSTLY_Q4_K_M:
         raise ValueError("expected a Q4_K_M GGUF")
+    if expected_model_name is not None:
+        model_name = reader.get_field("general.name")
+        actual_name = model_name.contents() if model_name is not None else None
+        if actual_name != expected_model_name:
+            raise ValueError(
+                f"expected GGUF general.name {expected_model_name!r}, got {actual_name!r}"
+            )
     del reader
     with socket.socket() as endpoint:
         endpoint.bind(("127.0.0.1", 0))
@@ -180,6 +189,7 @@ def main() -> None:
     parser.add_argument("model", type=Path)
     parser.add_argument("--receipt", required=True, type=Path)
     parser.add_argument("--llama-server", type=Path, default=Path("/opt/homebrew/bin/llama-server"))
+    parser.add_argument("--expected-model-name", default=None)
     args = parser.parse_args()
     machine = studio_model()
     start = time.monotonic()
@@ -187,7 +197,12 @@ def main() -> None:
         text, tokens = run_mlx(args.model.resolve())
     else:
         log = args.receipt.with_suffix(".server.log")
-        text, tokens = run_gguf(args.model.resolve(), args.llama_server, log)
+        text, tokens = run_gguf(
+            args.model.resolve(),
+            args.llama_server,
+            log,
+            expected_model_name=args.expected_model_name,
+        )
     if not isinstance(text, str) or not 0 < tokens <= MAX_TOKENS:
         raise RuntimeError(f"{args.backend}: no completion within token budget")
     check = coherence(text)

@@ -1,0 +1,107 @@
+{
+  "schema": "selfforge-gen83-35b-a3b-gate-evidence/1",
+  "decision": "hold",
+  "candidate_evaluation": "not_run",
+  "policy": {
+    "min_optbench_delta_passes": 1,
+    "min_coding_canary_50": 48
+  },
+  "ci_family_verdict": {
+    "family": "35B-A3B",
+    "state": "unevaluated",
+    "decision": "hold",
+    "reasons": [
+      "no candidate receipt at the pinned path data/receipts/gen83/35b-a3b/receipt.json"
+    ],
+    "optbench": {},
+    "floors": {},
+    "prefix_leaks": null,
+    "artifact_sha256": null,
+    "receipt_sha256": null
+  },
+  "candidate_training": {
+    "forge_receipt": "data/receipts/gen83_35b_a3b_forge_receipt.json",
+    "forge_receipt_sha256": "1df7318316ee8117ed8667f06b4f85fe0e938831f4b6b916574408b39de3615d",
+    "forge_job_id": "dh-57db786d6e114a63996f13a84abecf54",
+    "adapter_sha256": "ac7eedc81d350155cc7ce0148cfa599de9446f25075d10a1216b81eb11770bf9",
+    "checkpoint_tar_sha256": "092caca1c5310f61d9648d417f84681e9b402d4fe5744008f4f6bf30e9991bb1",
+    "corpus_sha256": "c60cd5fe8f39f3a0c79a120d3c9605431288dd7a644e9f2e92889a268478efab"
+  },
+  "as_trained_holdout_audit": {
+    "path": "data/receipts/gen83-12b-dense-evidence/holdout-audit/c60cd5fe-first-build.json",
+    "sha256": "96b55357abf4450906740de9a46a17ea70f38c08421004b1ad13f4799634c2f7",
+    "decision": "hold",
+    "reason": "holdout audit must pass every training row with no rejections",
+    "counts": {
+      "ast_duplicates": 0,
+      "clean": 710,
+      "contaminated": 0,
+      "exact_duplicates": 19,
+      "input": 729,
+      "near_dup_pairs_verified": 0,
+      "near_duplicates": 0
+    },
+    "benchmark_hits": {
+      "apple-public": 0,
+      "coding_canary_50": 0,
+      "general_5": 0,
+      "optbench-apple-heldout": 0,
+      "optbench-v5h": 0,
+      "optbench_v4": 0,
+      "python-bpb": 0,
+      "v5-public+confirm": 0,
+      "v5h-prompts": 0
+    },
+    "rejected_rows": 19
+  },
+  "rebuilt_corpus_audit_not_used_for_this_checkpoint": {
+    "path": "data/receipts/gen83-12b-dense-evidence/holdout-audit/91768e0d-rebuild.json",
+    "receipt_sha256": "416a5c3ac5e762c17b8173adf7d177f35bb6aae20c7811077572eda9905c7e23",
+    "corpus_sha256": "91768e0d8ff42a422ee41ac5a0d5b403c76cd326ca8f48e7c4215a56a41b4c02",
+    "rows_scanned": 729,
+    "contaminated": 0
+  },
+  "baseline": {
+    "path": "data/receipts/gen83-35b-a3b-evidence/gen82-35b-a3b/receipt.json",
+    "artifact_sha256": "66988b61393bedce077d7ab8e21dadd51f09f1d30c7e1026bc65d9cc32de2617",
+    "receipt_sha256": "d42211952fa2b0bb550af031f6e43d35a4ad16f8692f7916ce1d1b74577b0730",
+    "summary_sha256": "d68487d6a31ec3559ef095a20366151a9ce5768a6431b8261ea131c253fa1124",
+    "rows_sha256": {
+      "optbench_v4": "766dd175d9b027d0a840c667a979df4d01d41be0b15205c0137b5f2c8a6daa4d",
+      "optbench_v5h": "16863694a7b5701a162621d5906ecc189d635879cf2cb3e7ae09957179892dcd"
+    },
+    "scores": {
+      "general_5": {
+        "passed": 4,
+        "total": 5,
+        "pass_at_1": 4
+      },
+      "coding_canary_50": {
+        "passed": 50,
+        "total": 50,
+        "pass_at_1": 50
+      },
+      "optbench_v4": {
+        "passed": 50,
+        "total": 60,
+        "pass_at_1": 44
+      },
+      "optbench_v5h": {
+        "passed": 38,
+        "total": 42,
+        "pass_at_1": 38
+      },
+      "combined_157": {
+        "passed": 142,
+        "total": 157,
+        "pass_at_1": 136
+      }
+    }
+  },
+  "required_candidate_scores": {
+    "general_5": 5,
+    "coding_canary_50": 48,
+    "optbench_v4": 51,
+    "optbench_v5h": 39
+  }
+}

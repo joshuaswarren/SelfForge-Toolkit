@@ -1,0 +1,19 @@
+{
+  "schema": "gen83-eval-receipt/1",
+  "family": "35B-A3B",
+  "generation": "8.2",
+  "artifact_sha256": "66988b61393bedce077d7ab8e21dadd51f09f1d30c7e1026bc65d9cc32de2617",
+  "eval_summary": "eval/summary.json",
+  "source": {
+    "tag": "gen-8.2",
+    "revision": "6b908430f7390882fa17a858bb9ec9c6668eae41",
+    "eval_receipt": "https://huggingface.co/joshuaswarren/SelfForge-35B/resolve/6b908430f7390882fa17a858bb9ec9c6668eae41/gen8.2/eval_receipt.json",
+    "sha256sums": "https://huggingface.co/joshuaswarren/SelfForge-35B/resolve/6b908430f7390882fa17a858bb9ec9c6668eae41/gen8.2/SHA256SUMS",
+    "eval_receipt_sha256": "c8ffcc84e4a490f5bcfa791cffd5c64db9622d30ea74428184f292e83dc3e1c7",
+    "base_model": "Qwen/Qwen4-35B-A3B",
+    "base_revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+    "backend": "RTX PRO 6000 Blackwell CUDA",
+    "seed": 20261228,
+    "verdict_normalization": "Published passed=true maps to pass, false maps to fail; no timings inferred."
+  }
+}

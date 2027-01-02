@@ -107,7 +107,7 @@ def _reject_symlinks(path: Path, root_abs: Path) -> Path:
         raise ValueError(f"symlinked artifact root is not allowed: {root_abs}")
     if ".." in path.parts:
         raise ValueError(f"unsafe artifact path: {path}")
-    path_abs = path if path.is_absolute() else root_abs / path
+    path_abs = _normalize_root(path) if path.is_absolute() else root_abs / path
     try:
         rel_parts = path_abs.relative_to(root_abs).parts
     except ValueError as exc:

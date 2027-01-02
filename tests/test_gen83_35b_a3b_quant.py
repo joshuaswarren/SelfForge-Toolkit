@@ -398,6 +398,26 @@ def test_verify_and_build_reject_symlinks_and_malformed_inputs(
         version_tag_path=ancestor_ev / "VERSION_TAG",
         require_version_tag=True,
     )
+    # Absolute mlx_dir/gguf_file paths under a symlinked ancestor (matching quant_ci.sh) also pass.
+    ancestor_abs_ev = tmp_path / "ev-ancestor-abs"
+    build_manifest(
+        forge_receipt_path=FORGE_RECEIPT,
+        mlx_dir=ancestor_work / "mlx-4bit",
+        gguf_file=ancestor_work / "model-Q4_K_M.gguf",
+        mlx_inference_path=ws["mlx_inference"],
+        gguf_inference_path=ws["gguf_inference"],
+        evidence_dir=ancestor_abs_ev,
+        llama_commit=LLAMA_COMMIT,
+        work_root=ancestor_work,
+    )
+    verify_manifest(
+        FORGE_RECEIPT,
+        ancestor_abs_ev / "receipt.json",
+        artifacts_root=ancestor_work,
+        checksums_path=ancestor_abs_ev / "SHA256SUMS",
+        version_tag_path=ancestor_abs_ev / "VERSION_TAG",
+        require_version_tag=True,
+    )
     link_parent.unlink()
     (real_parent / "work").rename(ws["work"])
 

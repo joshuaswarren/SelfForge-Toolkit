@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import sys
 from hashlib import sha256
 from pathlib import Path
@@ -76,20 +77,23 @@ def _is_nonzero_count_or_flag(value: Any) -> bool:
 
 
 def _check_status_and_counts(doc: dict[str, Any], where: str, *, is_task_row: bool = False) -> None:
-    if "status" in doc and doc["status"] is not None:
+    if "status" in doc:
         status = doc["status"]
         allowed_statuses = _OK_ROW_STATUSES if is_task_row else _OK_RUN_STATUSES
         promote._require(
             isinstance(status, str) and status.strip().lower() in allowed_statuses,
             f"{where}: invalid status {status!r} (skipped, errored, or unrecognized)",
         )
-    if "verdict" in doc and doc["verdict"] is not None:
+    if "verdict" in doc:
         verdict = doc["verdict"]
         allowed_verdicts = _OK_ROW_VERDICTS if is_task_row else _OK_RUN_VERDICTS
         promote._require(
             isinstance(verdict, str) and verdict.strip().lower() in allowed_verdicts,
             f"{where}: invalid verdict {verdict!r} (skipped, errored, or unrecognized)",
         )
+    reason = doc.get("reason")
+    if isinstance(reason, str) and reason.strip().lower().startswith("verifier worker "):
+        raise ValueError(f"{where}: verifier worker error/timeout not allowed ({reason!r})")
     for key in ("skipped", "skip"):
         promote._require(
             not _is_nonzero_count_or_flag(doc.get(key)),
@@ -118,13 +122,13 @@ def _classify_evidence_kind(receipt: dict[str, Any], summary: dict[str, Any]) ->
     is_fixture = False
     for doc_name, doc in (("receipt", receipt), ("eval_summary", summary)):
         for key in ("fixture", "synthetic", "is_fixture"):
-            if key in doc and doc[key] is not None:
+            if key in doc:
                 val = doc[key]
                 promote._require(type(val) is bool, f"{doc_name}: {key} must be a boolean, got {val!r}")
                 if val:
                     is_fixture = True
         for key in ("evidence_kind", "kind", "source"):
-            if key in doc and doc[key] is not None:
+            if key in doc:
                 val = doc[key]
                 promote._require(
                     isinstance(val, str) and bool(val.strip()),
@@ -167,6 +171,22 @@ def load_config(text: str, where: str) -> dict[str, Any]:
     data["candidates"] = candidates
     pinned_paths = [data["baseline"], *(c["receipt"] for c in candidates.values())]
     promote._require(len(set(pinned_paths)) == len(pinned_paths), f"{where}: receipt paths must be distinct")
+    surface_root = Path(SURFACE.rstrip("/"))
+    candidate_parents: list[Path] = []
+    for variant, spec in candidates.items():
+        parent = Path(spec["receipt"]).parent
+        promote._require(
+            parent != surface_root and parent != Path("."),
+            f"{where}: candidates.{variant}.receipt must live in a dedicated subdirectory, not directly in {SURFACE}",
+        )
+        candidate_parents.append(parent)
+    for i, p1 in enumerate(candidate_parents):
+        for j, p2 in enumerate(candidate_parents):
+            if i != j:
+                promote._require(
+                    not p1.is_relative_to(p2),
+                    f"{where}: candidate receipt directories must be disjoint",
+                )
 
     policy = data.get("policy")
     promote._require(isinstance(policy, dict), f"{where}: policy must be an object")
@@ -210,20 +230,26 @@ def _rows_fingerprint(rows_sha256: dict[str, str]) -> str:
     return sha256(json.dumps(rows_sha256, sort_keys=True).encode("utf-8")).hexdigest()
 
 
-def _pinned_baseline_evidence(repo: Path, base: str, pinned: dict[str, Any] | None) -> tuple[str | None, str | None]:
-    if pinned is None or not base or not ci._resolves(repo, base):
+def _git_bytes(repo: Path, *args: str) -> bytes:
+    proc = subprocess.run(("git", "-C", str(repo), *args), capture_output=True)
+    if proc.returncode != 0:
+        raise ci.GateError(f"git {' '.join(args)} failed: {proc.stderr.decode('utf-8', errors='replace').strip()}")
+    return proc.stdout
+
+
+def _git_bundle_evidence(repo: Path, base: str, rel: str) -> tuple[str | None, str | None]:
+    if not base or not rel or not ci._resolves(repo, base):
         return None, None
-    rel = pinned["baseline"]
     if not ci.git(repo, "ls-tree", "--name-only", base, "--", rel).strip():
         return None, None
     artifact_sha: str | None = None
     rows_fp: str | None = None
     try:
-        receipt = promote._object(ci.git(repo, "show", f"{base}:{rel}"))
-        artifact_sha = promote._digest(receipt.get("artifact_sha256"), "pinned baseline artifact")
+        receipt = promote._object(_git_bytes(repo, "show", f"{base}:{rel}").decode("utf-8"))
+        artifact_sha = promote._digest(receipt.get("artifact_sha256"), "base bundle artifact")
         summary_rel = receipt.get("eval_summary")
         if isinstance(summary_rel, str) and summary_rel.strip() and not Path(summary_rel).is_absolute():
-            summary_rel_path = (Path(rel).parent / summary_rel)
+            summary_rel_path = Path(rel).parent / summary_rel
             if ".." not in summary_rel_path.parts:
                 rows_sha: dict[str, str] = {}
                 for suite in promote.EXPECTED:
@@ -231,11 +257,11 @@ def _pinned_baseline_evidence(repo: Path, base: str, pinned: dict[str, Any] | No
                     if not ci.git(repo, "ls-tree", "--name-only", base, "--", suite_rel).strip():
                         rows_sha = {}
                         break
-                    raw = ci.git(repo, "show", f"{base}:{suite_rel}").encode("utf-8")
+                    raw = _git_bytes(repo, "show", f"{base}:{suite_rel}")
                     rows_sha[suite] = sha256(raw).hexdigest()
                 if len(rows_sha) == len(promote.EXPECTED):
                     rows_fp = _rows_fingerprint(rows_sha)
-    except (ValueError, ci.GateError):
+    except (ValueError, UnicodeDecodeError, ci.GateError):
         return artifact_sha, None
     return artifact_sha, rows_fp
 
@@ -454,6 +480,11 @@ def _check_surface(repo: Path, own: dict[str, Any], touched: frozenset[str]) -> 
 def run_check(repo: Path, base: str) -> int:
     try:
         config_path = repo / CONFIG
+        _check_no_symlink_components(config_path, repo, str(CONFIG))
+        promote._require(
+            config_path.resolve().is_relative_to(repo.resolve()),
+            f"{CONFIG} must stay inside the repository",
+        )
         promote._require(config_path.is_file(), f"{CONFIG} is missing; cannot run G44 gate")
         own = load_config(config_path.read_text(encoding="utf-8"), str(CONFIG))
     except (OSError, ValueError) as exc:
@@ -473,12 +504,23 @@ def run_check(repo: Path, base: str) -> int:
         disallowed_shas[baseline_row["artifact_sha256"]] = "the Gen-8.2 baseline"
     if baseline_row["rows_fingerprint"]:
         disallowed_rows[baseline_row["rows_fingerprint"]] = "the Gen-8.2 baseline"
-    if pinned is not None:
-        pinned_sha, pinned_rows = _pinned_baseline_evidence(repo, resolved_base, pinned)
+    if resolved_base:
+        base_baseline_rel = pinned["baseline"] if pinned is not None else own["baseline"]
+        pinned_sha, pinned_rows = _git_bundle_evidence(repo, resolved_base, base_baseline_rel)
         if pinned_sha and pinned_sha not in disallowed_shas:
             disallowed_shas[pinned_sha] = "the pinned Gen-8.2 baseline"
         if pinned_rows and pinned_rows not in disallowed_rows:
             disallowed_rows[pinned_rows] = "the pinned Gen-8.2 baseline"
+
+    prior_cand_evidence: dict[str, tuple[str | None, str | None]] = {}
+    if resolved_base:
+        for variant in REQUIRED_VARIANTS:
+            base_cand_rel = (
+                pinned["candidates"][variant]["receipt"]
+                if pinned is not None
+                else own["candidates"][variant]["receipt"]
+            )
+            prior_cand_evidence[variant] = _git_bundle_evidence(repo, resolved_base, base_cand_rel)
 
     rows: list[dict[str, Any]] = [baseline_row]
     for variant in REQUIRED_VARIANTS:
@@ -494,12 +536,22 @@ def run_check(repo: Path, base: str) -> int:
         except ValueError:
             has_symlink_ancestor = True
 
+        variant_disallowed_shas = dict(disallowed_shas)
+        variant_disallowed_rows = dict(disallowed_rows)
+        for other_variant, (other_sha, other_rows) in prior_cand_evidence.items():
+            if other_variant == variant:
+                continue
+            if other_sha and other_sha not in variant_disallowed_shas:
+                variant_disallowed_shas[other_sha] = f"prior {other_variant}"
+            if other_rows and other_rows not in variant_disallowed_rows:
+                variant_disallowed_rows[other_rows] = f"prior {other_variant}"
+
         if receipt_path.is_file() or has_symlink_ancestor:
             row = evaluate_receipt(
                 variant, receipt_path, min_score=min_score,
                 lora_rank=spec["lora_rank"], lora_targets=spec["lora_targets"],
-                disallow_artifact_sha256s=disallowed_shas,
-                disallow_rows_fingerprints=disallowed_rows,
+                disallow_artifact_sha256s=variant_disallowed_shas,
+                disallow_rows_fingerprints=variant_disallowed_rows,
                 repo=repo,
             )
             if row["artifact_sha256"] and row["artifact_sha256"] not in disallowed_shas:

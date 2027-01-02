@@ -568,6 +568,144 @@ def test_cancelled_status_and_non_string_verdict_fail(repo, capsys):
     assert "invalid verdict" in "; ".join(parsed["12b-qo-r8"]["reasons"])
 
 
+def test_pre_g44_base_protects_baseline_digest_and_rows(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    r = tmp_path / "pre_g44"
+    r.mkdir()
+    git(r, "init", "-q")
+    land_baseline(r, combined=133)
+    commit(r)
+    git(r, "tag", "pre-g44")
+
+    # Introduce G44 config while editing baseline digest in place and copying old rows to r6.
+    write(r, gate.CONFIG, config_text())
+    base_dir = r / "data/receipts/gen83-12b-dense-evidence/gen82-12b-dense"
+    orig_sha = json.loads((base_dir / "receipt.json").read_text(encoding="utf-8"))["artifact_sha256"]
+    orig_eval = tmp_path / "orig_eval"
+    shutil.copytree(base_dir / "eval", orig_eval)
+
+    # Replace baseline with a new bundle, then assign orig_sha to r6 and orig_eval to r8.
+    shutil.rmtree(base_dir)
+    gate._bundle(base_dir, combined=134, fixture=False)
+    land_candidate(r, "12b-qo-r6", combined=133)
+    r6_path = r / "data/receipts/g44/12b-qo-r6/receipt.json"
+    r6 = json.loads(r6_path.read_text(encoding="utf-8"))
+    r6["artifact_sha256"] = orig_sha
+    r6_path.write_text(json.dumps(r6) + "\n", encoding="utf-8")
+
+    land_candidate(r, "12b-qo-r8", combined=133)
+    r8_eval = r / "data/receipts/g44/12b-qo-r8/eval"
+    shutil.rmtree(r8_eval)
+    shutil.copytree(orig_eval, r8_eval)
+    commit(r)
+
+    assert gate.main(["check", "--base", "pre-g44", "--repo", str(r)]) == 1
+    parsed = {row["name"]: row for row in rows(capsys)}
+    assert parsed["12b-qo-r6"]["decision"] == "fail"
+    assert "artifact_sha256 must differ" in "; ".join(parsed["12b-qo-r6"]["reasons"])
+    assert parsed["12b-qo-r8"]["decision"] == "fail"
+    assert "copied bundle" in "; ".join(parsed["12b-qo-r8"]["reasons"])
+
+
+def test_crlf_base_rows_and_prior_candidate_rows_cannot_be_copied(repo, capsys):
+    # Convert baseline JSONLs to CRLF and commit a prior r6 bundle at base.
+    base_eval = repo / "data/receipts/gen83-12b-dense-evidence/gen82-12b-dense/eval"
+    for p in base_eval.glob("*.jsonl"):
+        p.write_bytes(p.read_bytes().replace(b"\n", b"\r\n"))
+    land_candidate(repo, "12b-qo-r6", combined=133)
+    commit(repo)
+    git(repo, "tag", "base-with-crlf-and-r6")
+
+    orig_base_crlf = repo.parent / "orig_base_crlf"
+    orig_r6_eval = repo.parent / "orig_r6_eval"
+    shutil.copytree(base_eval, orig_base_crlf)
+    shutil.copytree(repo / "data/receipts/g44/12b-qo-r6/eval", orig_r6_eval)
+
+    # Replace baseline and r6; copy old CRLF baseline to r6 and old r6 to r8.
+    shutil.rmtree(base_eval.parent)
+    gate._bundle(base_eval.parent, combined=134, fixture=False)
+    shutil.rmtree(repo / "data/receipts/g44/12b-qo-r6/eval")
+    shutil.copytree(orig_base_crlf, repo / "data/receipts/g44/12b-qo-r6/eval")
+    land_candidate(repo, "12b-qo-r8", combined=133)
+    shutil.rmtree(repo / "data/receipts/g44/12b-qo-r8/eval")
+    shutil.copytree(orig_r6_eval, repo / "data/receipts/g44/12b-qo-r8/eval")
+    commit(repo)
+
+    assert gate.main(["check", "--base", "base-with-crlf-and-r6", "--repo", str(repo)]) == 1
+    parsed = {row["name"]: row for row in rows(capsys)}
+    assert parsed["12b-qo-r6"]["decision"] == "fail"
+    assert "copied bundle" in "; ".join(parsed["12b-qo-r6"]["reasons"])
+    assert parsed["12b-qo-r8"]["decision"] == "fail"
+    assert "copied bundle" in "; ".join(parsed["12b-qo-r8"]["reasons"])
+
+
+def test_config_symlink_and_surface_root_candidate_retarget_fail(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+
+    # Symlinked configs/ ancestor must exit 2 before reading external config.
+    ext_cfg = tmp_path / "ext_configs"
+    ext_cfg.mkdir()
+    (ext_cfg / "g44-12b-qo-optbench-ci.json").write_text(config_text(), encoding="utf-8")
+    sym_repo = tmp_path / "sym_cfg_repo"
+    sym_repo.mkdir()
+    git(sym_repo, "init", "-q")
+    (sym_repo / "configs").symlink_to(ext_cfg)
+    land_baseline(sym_repo, combined=133)
+    commit(sym_repo)
+    assert gate.main(["check", "--repo", str(sym_repo)]) == 2
+    assert "symlink" in capsys.readouterr().err
+
+    # Retargeting a candidate directly to data/receipts/g44/receipt.json exits 2.
+    bad_repo = tmp_path / "surface_root_retarget"
+    bad_repo.mkdir()
+    git(bad_repo, "init", "-q")
+    cfg = json.loads(CONFIG_SOURCE.read_text(encoding="utf-8"))
+    cfg["candidates"]["12b-qo-r6"]["receipt"] = "data/receipts/g44/receipt.json"
+    write(bad_repo, gate.CONFIG, cfg)
+    land_baseline(bad_repo, combined=133)
+    commit(bad_repo)
+    assert gate.main(["check", "--repo", str(bad_repo)]) == 2
+    assert "dedicated subdirectory" in capsys.readouterr().err
+
+
+def test_null_fixture_status_verdict_and_verifier_worker_timeout_reason_fail(repo, capsys):
+    land_candidate(repo, "12b-qo-r6", combined=133)
+    r6_path = repo / "data/receipts/g44/12b-qo-r6/receipt.json"
+    r6 = json.loads(r6_path.read_text(encoding="utf-8"))
+    r6["fixture"] = None
+    r6_path.write_text(json.dumps(r6) + "\n", encoding="utf-8")
+
+    land_candidate(repo, "12b-qo-r8", combined=133)
+    r8_v5h = repo / "data/receipts/g44/12b-qo-r8/eval/optbench_v5h.jsonl"
+    v5h_rows = [json.loads(line) for line in r8_v5h.read_text(encoding="utf-8").splitlines() if line.strip()]
+    fail_row = next(row for row in v5h_rows if not row["passed"])
+    fail_row["reason"] = "verifier worker timed out after 2s"
+    r8_v5h.write_text("".join(json.dumps(r) + "\n" for r in v5h_rows), encoding="utf-8")
+    commit(repo)
+
+    assert gate.main(["check", "--base", "base", "--repo", str(repo)]) == 1
+    parsed = {row["name"]: row for row in rows(capsys)}
+    assert parsed["12b-qo-r6"]["decision"] == "fail"
+    assert "must be a boolean" in "; ".join(parsed["12b-qo-r6"]["reasons"])
+    assert parsed["12b-qo-r8"]["decision"] == "fail"
+    assert "verifier worker" in "; ".join(parsed["12b-qo-r8"]["reasons"])
+
+    # Also confirm explicit null status/verdict fail.
+    for field in ("status", "verdict"):
+        r6 = json.loads(r6_path.read_text(encoding="utf-8"))
+        r6.pop("fixture", None)
+        r6.pop("status", None)
+        r6.pop("verdict", None)
+        r6[field] = None
+        r6_path.write_text(json.dumps(r6) + "\n", encoding="utf-8")
+        assert gate.main(["check", "--base", "base", "--repo", str(repo)]) == 1
+        parsed = {row["name"]: row for row in rows(capsys)}
+        assert parsed["12b-qo-r6"]["decision"] == "fail"
+        assert f"invalid {field}" in "; ".join(parsed["12b-qo-r6"]["reasons"])
+
+
 def test_workflow_file_structure_and_safety():
     raw = WORKFLOW_PATH.read_text(encoding="utf-8")
     workflow = yaml.safe_load(raw)

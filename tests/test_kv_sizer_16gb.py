@@ -79,13 +79,36 @@ def test_safe_context_is_optimal_on_real_budgets(profile):
 
 def test_safe_context_matches_brute_force_on_small_budgets(profile):
     base = profile["models"][0]
-    small = dict(base, max_context_tokens=4096)
-    for budget in (0, 1, 4096, 999_999, 4_000_000, 16 * 1024**2, 2**28):
+    # 8192 lets the 2**29/2**30 budgets cross the 4096-token sliding window,
+    # so the above-window solver segment runs against brute force too.
+    small = dict(base, max_context_tokens=8192)
+    for budget in (0, 1, 4096, 999_999, 4_000_000, 16 * 1024**2, 2**28,
+                   2**29, 2**30):
         expected = 0
-        for ctx in range(4096 + 1):
+        for ctx in range(8192 + 1):
             if ksz.kv_bytes_at(small, ctx) <= budget:
                 expected = ctx
-        assert ksz.safe_context_tokens(small, budget, 4096) == expected
+        assert ksz.safe_context_tokens(small, budget, 8192) == expected
+
+
+def test_verdict_uses_recommended_not_raw_safe(profile):
+    """A safe context inside the granularity window floors below min usable.
+
+    safe 4095 with a 4096 granularity floors the recommendation to 0 tokens:
+    the row must read not-viable, never "viable" next to a 0-token plan.
+    """
+    machine = profile["machine"]
+    dflash = next(m for m in profile["models"] if m["id"] == "dflash2-fp8-block")
+    target_safe = machine["context_granularity_tokens"] - 1
+    budget = target_safe * ksz.kv_per_token_bytes(dflash)
+    edge = dict(dflash, id="edge-inside-granularity-window",
+                weights_bytes=ksz.usable_bytes(machine)
+                - machine["runtime_overhead_bytes"]
+                - machine["kv_reserve_bytes"] - budget)
+    row = ksz.size_model(edge, machine)
+    assert row["safe_context_tokens"] == target_safe
+    assert row["recommended_context_tokens"] == 0
+    assert row["verdict"] == "not-viable"
 
 
 def test_safe_context_caps_at_artifact_max(profile):

@@ -22,7 +22,8 @@ Budget model (see ``docs/apple-silicon-sizing.md``):
 
 ``safe_context_tokens`` is the largest context whose exact KV footprint fits
 the kv_budget, capped by the artifact's ``max_context_tokens``. A model is
-viable only when that context reaches ``min_usable_context_tokens`` - on a
+viable only when its granularity-floored recommended context reaches
+``min_usable_context_tokens`` - on a
 16 GB machine that honesty gate is what rules the 30B/35B artifacts out
 (matching the sizing doc's "not viable" tier) instead of hand-waving them in.
 
@@ -210,20 +211,22 @@ def size_model(model: dict[str, Any], machine: dict[str, Any]) -> dict[str, Any]
                      + machine["kv_reserve_bytes"] + kv_at_rec)
     fits = planned_total <= usable_bytes(machine)
     min_ctx = machine["min_usable_context_tokens"]
+    viable = recommended >= min_ctx
     if budget <= 0:
         reason = "weights+overhead+reserve exceed the usable budget"
-    elif safe < min_ctx:
-        reason = f"safe context {safe} < min usable {min_ctx} tokens"
+    elif recommended < min_ctx:
+        reason = (f"granularity-floored context {recommended} < min usable "
+                  f"{min_ctx} tokens (safe context {safe})")
     else:
-        reason = f"safe context {safe} >= min usable {min_ctx} tokens"
+        reason = f"recommended context {recommended} >= min usable {min_ctx} tokens"
     return {
         "id": model["id"],
         "artifact": model["artifact"],
-        "verdict": "viable" if safe >= min_ctx else "not-viable",
+        "verdict": "viable" if viable else "not-viable",
         "reason": reason,
         "weights_bytes": model["weights_bytes"],
         "kv_full_per_token_bytes": kv_per_token_bytes(model),
-        "swa_fixed_bytes": swa_fixed_bytes(model, safe),
+        "swa_fixed_bytes": swa_fixed_bytes(model, recommended),
         "fixed_state_bytes": model["fixed_state_bytes"],
         "kv_budget_bytes": max(0, budget),
         "max_context_tokens": model["max_context_tokens"],

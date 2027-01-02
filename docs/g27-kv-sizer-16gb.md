@@ -43,13 +43,16 @@ cross-checks a synthetic model against brute force.
 |---|---|---|---|---|---|
 | `selfforge-9b-q4-k-m` | 5.53 GiB | **viable** | 46776 | 45056 (44K) | 4.31 GiB |
 | `selfforge-9b-q8-0` | 9.77 GiB | not-viable | 1658 | — | — |
-| `dflash2-fp8-block` standalone | 0.60 GiB | **viable** | 131072 (capped) | 131072 | 192 MiB |
-| `selfforge-30b-dense-iq3-xxs` | 11.14 GiB | not-viable | 0 | — | — |
-| `selfforge-30b-dense-q4-k-m` | 16.94 GiB | not-viable | 0 | — | — |
-| `selfforge-35b-gen6-mlx-4bit` | 31.26 GiB | not-viable | 0 | — | — |
+| `dflash2-fp8-block` standalone | 0.60 GB | **viable** | 131072 (capped) | 131072 | 192 MiB |
+| `selfforge-30b-dense-iq3-xxs` | 11.14 GB | not-viable | 0 | — | — |
+| `selfforge-30b-dense-q4-k-m` | 16.94 GB | not-viable | 0 | — | — |
+| `selfforge-35b-gen6-mlx-4bit` | 31.26 GB | not-viable | 0 | — | — |
 
-A model is only **viable** when its safe context reaches
-`min_usable_context_tokens` (2048). That gate is what turns "the 30B/35B
+A model is only **viable** when its recommended context — the safe context
+floored to the 4096-token granularity — reaches `min_usable_context_tokens`
+(2048). The floor matters: a safe context of 2048-4095 floors to a 0-token
+plan, so such a row reads not-viable instead of "viable" next to a plan that
+serves nothing. That gate is what turns "the 30B/35B
 artifacts don't run on 16 GB" from the doc's prose into a computed, tested
 fact — the 30B-Dense IQ3_XXS artifact leaves a *negative* KV budget after
 weights and overhead, exactly the "~0 ctx — not viable" tier entry.

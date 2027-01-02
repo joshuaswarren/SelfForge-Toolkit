@@ -39,8 +39,11 @@ REQUIRED_GEN83_CONFIGS = (
     "gen83-35b-a3b-run.json",
 )
 R6_CONFIG_NAME = "gen83-12b-dense-run.json"
+DENSE_30B_CONFIG_NAME = "gen83-30b-dense-run.json"
 EXPECTED_R6_RANK = 6
 EXPECTED_R6_BASE_REPO = "google/gemma-4-12B-it"
+EXPECTED_30B_BASE_REPO = "meta-models/Muse-Glimmer-1.5-30B"
+EXPECTED_30B_ALLOWED_SUFFIXES = ("q_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
 # Pinned google/gemma-4-12B-it text architecture: 40 sliding + 8 full = 48 layers.
 EXPECTED_12B_NUM_LAYERS = 48
 # Pinned meta-models/Muse-Glimmer-1.5-30B text architecture: 52 decoder layers.
@@ -104,14 +107,43 @@ def _canonical_modules_for_layers(num_layers: int) -> list[str]:
             f"model.language_model.layers.{layer}.self_attn.k_proj",
             f"model.language_model.layers.{layer}.self_attn.v_proj",
             f"model.language_model.layers.{layer}.self_attn.o_proj",
+            f"model.language_model.layers.{layer}.self_attn.gate_proj",
             f"model.language_model.layers.{layer}.mlp.gate_proj",
             f"model.language_model.layers.{layer}.mlp.up_proj",
             f"model.language_model.layers.{layer}.mlp.down_proj",
         ))
+    # Non-language-model modules across all three Gen-8.3 base architectures
+    # (Gemma-4 12B embed_vision, Muse-Glimmer 30B vision_tower/adapter/projection,
+    # Qwen4 35B visual blocks/merger, and lm_head) must never match target_modules.
+    for block in range(27):
+        modules.extend((
+            f"model.visual.blocks.{block}.attn.q_proj",
+            f"model.visual.blocks.{block}.attn.k_proj",
+            f"model.visual.blocks.{block}.attn.v_proj",
+            f"model.visual.blocks.{block}.attn.o_proj",
+            f"model.visual.blocks.{block}.attn.qkv",
+            f"model.visual.blocks.{block}.attn.proj",
+        ))
+    for vlayer in range(50):
+        modules.extend((
+            f"model.vision_tower.layers.{vlayer}.attn.q_proj",
+            f"model.vision_tower.layers.{vlayer}.attn.k_proj",
+            f"model.vision_tower.layers.{vlayer}.attn.v_proj",
+            f"model.vision_tower.layers.{vlayer}.attn.o_proj",
+            f"model.vision_tower.layers.{vlayer}.attn.proj",
+            f"model.vision_tower.layers.{vlayer}.mlp.fc1",
+            f"model.vision_tower.layers.{vlayer}.mlp.fc2",
+        ))
     modules.extend((
-        "model.visual.blocks.0.attn.q_proj",
-        "model.visual.blocks.0.attn.k_proj",
-        "model.visual.blocks.0.attn.o_proj",
+        "model.vision_tower.patch_embedder.patch_embedding",
+        "model.vision_adapter.fc1",
+        "model.vision_adapter.fc2",
+        "model.vision_projection",
+        "model.visual.merger.linear_fc1",
+        "model.visual.merger.linear_fc2",
+        "model.embed_vision.patch_dense",
+        "model.embed_vision.multimodal_embedder.embedding_projection",
+        "lm_head",
     ))
     return modules
 
@@ -136,9 +168,9 @@ def validate_target_regex(
     all_matched = [name for name in all_candidates if rx.fullmatch(name)]
     if not all_matched:
         raise ValueError(f"{label}: target_modules matches zero canonical language_model modules")
-    vision_hits = [name for name in all_matched if ".visual." in name]
-    if vision_hits:
-        raise ValueError(f"{label}: target_modules must not match vision modules: {vision_hits}")
+    non_lm_hits = [name for name in all_matched if ".language_model." not in name]
+    if non_lm_hits:
+        raise ValueError(f"{label}: target_modules must not match vision or non-language_model modules: {non_lm_hits[:6]}")
     for suffix in forbidden_suffixes:
         bad = [name for name in all_matched if name.endswith(f".{suffix}")]
         if bad:
@@ -359,6 +391,10 @@ def validate_adapter_tensors(
         m for m in sorted(sides)
         if ".language_model." not in m
         or ".visual." in m
+        or ".vision_tower." in m
+        or ".vision_adapter." in m
+        or ".vision_projection" in m
+        or ".embed_vision." in m
         or not any(m.endswith(f".{suffix}") for suffix in allowed_suffixes)
     ]
     if disallowed:
@@ -540,6 +576,80 @@ def validate_r6_model_graph(config_path: Path) -> dict[str, Any]:
     }
 
 
+def validate_30b_meta_graph(config_path: Path) -> dict[str, Any]:
+    """Attach the 30B-Dense LoRA config to MuseGlimmerForConditionalGeneration on meta device and verify zero k_proj/vision."""
+    import torch
+    from peft import LoraConfig, get_peft_model, get_peft_model_state_dict
+    from transformers import MuseGlimmerConfig, MuseGlimmerForConditionalGeneration
+
+    cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    base_repo = cfg.get("base_model", {}).get("repo")
+    if base_repo != EXPECTED_30B_BASE_REPO:
+        raise ValueError(f"{config_path.name}: expected base_model.repo {EXPECTED_30B_BASE_REPO!r}, got {base_repo!r}")
+
+    training = cfg["training"]
+    lora_r = training.get("lora_r")
+    lora_alpha = training.get("lora_alpha")
+    if type(lora_r) is not int or lora_r <= 0:
+        raise ValueError(f"{config_path.name}: expected positive int lora_r, got {lora_r!r}")
+    if type(lora_alpha) is not int or lora_alpha <= 0:
+        raise ValueError(f"{config_path.name}: expected positive int lora_alpha, got {lora_alpha!r}")
+    lora_dropout = float(training["lora_dropout"])
+    target_modules = str(training["target_modules"])
+
+    with torch.device("meta"):
+        meta_base = MuseGlimmerForConditionalGeneration(MuseGlimmerConfig())
+    expected_modules = sorted(
+        f"base_model.model.{name}"
+        for name, mod in meta_base.named_modules()
+        if isinstance(mod, torch.nn.Linear)
+        and ".language_model." in name
+        and not name.endswith(".k_proj")
+        and any(name.endswith(f".{suffix}") for suffix in EXPECTED_30B_ALLOWED_SUFFIXES)
+    )
+    if len(expected_modules) != EXPECTED_30B_NUM_LAYERS * 7:
+        raise ValueError(
+            f"30B MuseGlimmer meta graph has {len(expected_modules)} expected modules, "
+            f"expected {EXPECTED_30B_NUM_LAYERS * 7}"
+        )
+    lora = LoraConfig(
+        r=lora_r,
+        lora_alpha=lora_alpha,
+        lora_dropout=lora_dropout,
+        bias="none",
+        task_type="CAUSAL_LM",
+        target_modules=target_modules,
+    )
+    meta_peft = get_peft_model(meta_base, lora)
+    trainable_names = [n for n, p in meta_peft.named_parameters() if p.requires_grad]
+    if not trainable_names:
+        raise ValueError("30B MuseGlimmer PEFT meta graph has zero trainable parameters")
+    k_trainable = [n for n in trainable_names if "k_proj" in n.lower()]
+    if k_trainable:
+        raise ValueError(f"30B MuseGlimmer PEFT meta graph has trainable k_proj parameters: {k_trainable[:6]}")
+    meta_sd = get_peft_model_state_dict(meta_peft)
+    meta_info = validate_adapter_tensors(
+        meta_sd,
+        expected_rank=lora_r,
+        allowed_suffixes=EXPECTED_30B_ALLOWED_SUFFIXES,
+        check_finite=False,
+    )
+    if meta_info["adapted_modules"] != expected_modules:
+        missing = sorted(set(expected_modules) - set(meta_info["adapted_modules"]))
+        extra = sorted(set(meta_info["adapted_modules"]) - set(expected_modules))
+        raise ValueError(
+            f"30B MuseGlimmer PEFT meta graph adapted modules mismatch: missing={missing[:4]} extra={extra[:4]}"
+        )
+    return {
+        "base_model": base_repo,
+        "lora_r": lora_r,
+        "lora_alpha": lora_alpha,
+        "k_proj_tensors": 0,
+        "adapted_module_count": len(meta_info["adapted_modules"]),
+        "adapter_tensor_count": meta_info["tensor_count"],
+    }
+
+
 def _expect_failure(label: str, fn) -> str:
     try:
         fn()
@@ -657,6 +767,17 @@ def run_negative_controls(configs_dir: Path) -> list[str]:
                 ),
             )),
         ))
+        results.append(_expect_failure(
+            "30b-vision-tower-k_proj",
+            lambda: validate_gen83_configs(mutated_dir(
+                "c12", "gen83-30b-dense-run.json",
+                lambda d: d["training"].__setitem__(
+                    "target_modules",
+                    r".*language_model.*\.(q_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)$"
+                    r"|.*\.layers\.\d+\.attn\.[qkv]_proj$",
+                ),
+            )),
+        ))
 
     return results
 
@@ -687,6 +808,7 @@ def main(argv: list[str] | None = None) -> int:
         report: dict[str, Any] = {"configs": config_report}
         if not args.skip_graph:
             report["r6_model_graph"] = validate_r6_model_graph(args.configs_dir / R6_CONFIG_NAME)
+            report["dense_30b_meta_graph"] = validate_30b_meta_graph(args.configs_dir / DENSE_30B_CONFIG_NAME)
         print(json.dumps(report, indent=2))
         return 0
     except Exception as exc:

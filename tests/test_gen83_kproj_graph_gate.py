@@ -72,6 +72,35 @@ def test_30b_late_layer_48_51_kproj_is_rejected(tmp_path):
         gate.validate_gen83_configs(cfg_dir)
 
 
+def test_30b_vision_tower_kproj_is_rejected_by_config_and_meta_graph(tmp_path):
+    """Muse-Glimmer vision_tower layers.*.attn k_proj must fail closed in config and real-PEFT meta graph."""
+    cfg_dir = _copy_gen83_configs(tmp_path / "configs")
+    p = cfg_dir / "gen83-30b-dense-run.json"
+    data = json.loads(p.read_text(encoding="utf-8"))
+    data["training"]["target_modules"] = (
+        r".*language_model.*\.(q_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)$"
+        r"|.*\.layers\.\d+\.attn\.[qkv]_proj$"
+    )
+    p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    with pytest.raises(ValueError, match="vision"):
+        gate.validate_gen83_configs(cfg_dir)
+
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    if os.environ.get("GEN83_REQUIRE_PEFT") == "1":
+        import peft  # noqa: F401
+    else:
+        pytest.importorskip("peft")
+
+    summary = gate.validate_30b_meta_graph(CONFIGS / "gen83-30b-dense-run.json")
+    assert summary["k_proj_tensors"] == 0
+    assert summary["adapted_module_count"] == 364
+    assert summary["adapter_tensor_count"] == 728
+
+    with pytest.raises(ValueError, match="k_proj"):
+        gate.validate_30b_meta_graph(p)
+
+
 def test_12b_config_rank_drift_from_r6_fails(tmp_path):
     cfg_dir = _copy_gen83_configs(tmp_path / "configs")
     p = cfg_dir / "gen83-12b-dense-run.json"

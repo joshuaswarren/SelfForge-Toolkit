@@ -1,0 +1,21 @@
+{
+  "alpha": 64,
+  "corpus": "939c157dbf3c59920a170c277baf75757cd4755b8b19627421fd720e8c63a7f0",
+  "key": "35b-a3b",
+  "layers": [
+    19,
+    23,
+    27,
+    31,
+    35,
+    39
+  ],
+  "lr": 2e-05,
+  "precision": "int8-experts/bf16-ple",
+  "r": 32,
+  "repo": "Qwen/Qwen4-35B-A3B",
+  "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+  "seed": 20261228,
+  "sha256": "8b05dcf93bc5e0a9431369bb424c8a163827158f535929df9095817b00769ffb",
+  "step": 44
+}

@@ -1,0 +1,5 @@
+{"id": "arithmetic", "passed": true, "gen_s": 0.96, "tokens": {"prompt_tokens": 38, "completion_tokens": 5, "reasoning_tokens": 0, "total_tokens": 43, "estimated": false}, "response": "391\n"}
+{"id": "capital", "passed": true, "gen_s": 0.96, "tokens": {"prompt_tokens": 37, "completion_tokens": 3, "reasoning_tokens": 0, "total_tokens": 40, "estimated": false}, "response": "Paris\n"}
+{"id": "extract_year", "passed": true, "gen_s": 0.96, "tokens": {"prompt_tokens": 48, "completion_tokens": 6, "reasoning_tokens": 0, "total_tokens": 54, "estimated": false}, "response": "1848\n"}
+{"id": "format_list", "passed": true, "gen_s": 0.96, "tokens": {"prompt_tokens": 35, "completion_tokens": 7, "reasoning_tokens": 0, "total_tokens": 42, "estimated": false}, "response": "Red, blue, green\n"}
+{"id": "summary_bound", "passed": true, "gen_s": 0.96, "tokens": {"prompt_tokens": 122, "completion_tokens": 23, "reasoning_tokens": 0, "total_tokens": 145, "estimated": false}, "response": "Trajectory fragments are batched, scored, and benchmarked with kernel parity checks and detailed timing receipts.\n"}

@@ -1,0 +1,55 @@
+{
+  "artifact_sha256": "8b05dcf93bc5e0a9431369bb424c8a163827158f535929df9095817b00769ffb",
+  "decision": "hold",
+  "family": "35B-A3B",
+  "floors": {
+    "coding_canary_50": {
+      "min_passed": 48,
+      "ok": true,
+      "passed": 48,
+      "total": 50
+    },
+    "general_5": {
+      "min_passed": 5,
+      "ok": true,
+      "passed": 5,
+      "total": 5
+    }
+  },
+  "optbench": {
+    "optbench_v4": {
+      "baseline_only": 0,
+      "baseline_passed": 50,
+      "both_passed": 50,
+      "candidate_only": 4,
+      "candidate_passed": 54,
+      "delta_passes": 4,
+      "delta_percentage_points": 6.666666666666667,
+      "mcnemar_p_two_sided_exact": 0.125,
+      "min_delta_passes": 1,
+      "n_paired": 60,
+      "neither_passed": 6,
+      "strict_win": true
+    },
+    "optbench_v5h": {
+      "baseline_only": 4,
+      "baseline_passed": 38,
+      "both_passed": 34,
+      "candidate_only": 3,
+      "candidate_passed": 37,
+      "delta_passes": -1,
+      "delta_percentage_points": -2.380952380952381,
+      "mcnemar_p_two_sided_exact": 1.0,
+      "min_delta_passes": 1,
+      "n_paired": 42,
+      "neither_passed": 1,
+      "strict_win": false
+    }
+  },
+  "prefix_leaks": 0,
+  "reasons": [
+    "optbench_v5h: solve-count regression vs Gen-8.2 (-1)"
+  ],
+  "receipt_sha256": "ba10c7090aff2b2ccb988347690dc10ea35aa4820e3ccca56a0847060108f0a4",
+  "state": "evaluated"
+}

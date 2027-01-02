@@ -209,6 +209,31 @@ the models with live receipts. The same job also runs the one-command gate, whic
 baseline, and uploads its receipt as `g07-four-swap-gate-receipt`. The original receipts and the baseline
 used for live measurements have not changed. Neither reference measures model accuracy.
 
+## One parity receipt from several swap receipts
+
+`scripts/swap_parity_receipt.py` combines two or more swap receipts of the same pack into one parity
+receipt with a pass or fail per suite. It reads receipts only: no pack, tokenizer or model.
+
+```bash
+python3 scripts/swap_parity_receipt.py \
+    data/receipts/swap_replay_gate_52798309647.json \
+    data/receipts/swap_replay_four_model_2027-01-01.json --out parity.json
+```
+
+An input is the output of `selfforge.swap_replay` or of the one-command gate, or a committed run record
+that holds one under `receipt`. A suite passes when every swap in every input replayed it over the same number
+of checks and matched every frozen verdict; `reasons` names each swap that did not. The counts come from
+the per-suite detail of each input, not from its summary. Exit 0 on a pass, 4 when something is below
+parity (the receipt is still written), 1 when refused, with no receipt: inputs of different packs, the same
+replay twice, a run record that does not match its `receipt_sha256`, or a receipt that does not name its pack
+or has no per-suite detail, such as `swap_replay_2026-12-25.json`. 2 is a usage error.
+
+`tokenized` is false where a swap's own tokenizer was not applied to a suite. Receipts from before
+2026-12-30 have such results; they match whatever the model is.
+
+[`data/receipts/swap_parity_receipt_2027-01-01.json`](../data/receipts/swap_parity_receipt_2027-01-01.json)
+is the output of the command above: `preexec` 158/158, `curated` 3/3 and `remnic` 4/4 on all six swap replays.
+
 ## The checked-in run
 
 `scripts/build_swap_replay_pack.py` writes `data/swap-replay/` (suite, reference baseline, curated

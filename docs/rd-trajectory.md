@@ -180,9 +180,11 @@ now grows in 25-row harvest increments past it). The committed receipt
 consolidated input (`g08_harvest_inputs.jsonl`). Turns recorded before the schema lack
 the four loop fields and are skipped, never backfilled. In-band turns are exported only
 when they satisfy the trajectory schema and the active harvest filter.
-`g08_rsi3_trajectories.jsonl` now holds **575 verified rows against the original
+`g08_rsi3_trajectories.jsonl` now holds **600 verified rows against the original
 500-row goal**. All 25 additions in the latest harvest matched 15 ABBA rounds, passed
-bit parity and carried an in-band Coreglass profile; the first 550 rows are unchanged.
+bit parity and carried an in-band Coreglass profile; the first 575 rows are unchanged
+(this increment re-exported previously deferred fully measured turns from the committed
+inputs — no new rows and no reruns).
 
 ```bash
 python3 scripts/g08_harvest_count_gate.py                 # honesty gate, runs in CI
@@ -197,9 +199,9 @@ parity-failed dead ends stay deferred for an unfiltered harvest), and
 `--trajectory-resume-from FILE` seeds the output from the previous committed artifact
 when the output does not exist yet, so the receipt's reproduce command regenerates the
 increment byte-for-byte from the committed inputs and the committed milestone alone
-(`g08_rsi3_trajectories_500.jsonl`, `g08_rsi3_trajectories_525.jsonl`, and
-`g08_rsi3_trajectories_550.jsonl` are the byte-exact baselines for the 525-, 550-,
-and 575-row harvests).
+(`g08_rsi3_trajectories_500.jsonl`, `g08_rsi3_trajectories_525.jsonl`,
+`g08_rsi3_trajectories_550.jsonl`, and `g08_rsi3_trajectories_575.jsonl` are the
+byte-exact baselines for the 525-, 550-, 575-, and 600-row harvests).
 
 The gate re-runs the receipt's own `reproduce` command on the committed inputs in a
 scratch directory and compares every recorded number with the fresh output: the input

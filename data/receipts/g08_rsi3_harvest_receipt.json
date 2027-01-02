@@ -3,8 +3,8 @@
     "of": 189,
     "ok": 189
   },
-  "closed_by": "In-band stamped turns from the Apple Silicon Vulkan and CUDA RTX 5060 Ti RSI-3 loops. Both export watchers supplied 147 new input rows (52 Vulkan and 95 CUDA), appended without changing the previous 2846 rows. The matched-ABBA stager resumed from the byte-exact 550-row artifact and exported 25 previously unexported CUDA turns: four from the new inputs and 21 previously deferred by the export limit. All 25 carry measured Coreglass profiles, pass bit parity and record 15 matched ABBA rounds in milliseconds. The increment includes one keep (1.0409x), 18 reverts with no gain, and six reverts below the 1.02x keep threshold. No measurements were rerun.",
-  "commit": "642ea7d6a2e00e5f120de561e39aabdd59981b59",
+  "closed_by": "In-band stamped turns from the Apple Silicon Vulkan and CUDA RTX 5060 Ti RSI-3 loops. No new input rows this harvest: the matched-ABBA stager re-ran the committed 2993-row consolidated input, resumed from the byte-exact 575-row artifact and exported the next 25 previously deferred fully measured CUDA turns (jw16-linux-rtx5060ti-cuda). All 25 carry measured Coreglass profiles, pass bit parity and record [15] matched ABBA rounds in milliseconds. The increment includes 5 keeps (1.0250x-1.2423x) and 20 reverts with no gain. No measurements were rerun.",
+  "commit": "4c079a3380cc98307bdff2e051b93206a2f668b0",
   "goal": "G08",
   "input_traces": {
     "path": "data/receipts/g08_harvest_inputs.jsonl",
@@ -15,7 +15,7 @@
     "rows_carrying_hypothesis": 2937,
     "sha256": "371315a49283f5b635bce31329fae14b76f603178c18b828626bbcaa8e3a57c9"
   },
-  "manifest_sha256": "c5b83c640a8b23d5833b4b2d21a34dfb620c66f2bdac9a22d6a47a904b285091",
+  "manifest_sha256": "1f316a17e8f2844a13f9fe1eec63c79f155edc401cb98f35e5b2da90e287323d",
   "matched_abba": {
     "abba_rounds": [
       1,
@@ -126,18 +126,18 @@
     "speedup_min": 1.02,
     "speedup_vs_compiled_median": 1.27
   },
-  "reproduce": "python3 scripts/rsi3_stage_verified_wins.py --traces data/receipts/g08_harvest_inputs.jsonl --out staged --trajectory-out staged/trajectories.jsonl --trajectory-target 575 --trajectory-require-matched-abba --trajectory-resume-from data/receipts/g08_rsi3_trajectories_550.jsonl",
+  "reproduce": "python3 scripts/rsi3_stage_verified_wins.py --traces data/receipts/g08_harvest_inputs.jsonl --out staged --trajectory-out staged/trajectories.jsonl --trajectory-target 600 --trajectory-require-matched-abba --trajectory-resume-from data/receipts/g08_rsi3_trajectories_575.jsonl",
   "schema": "selfforge-g08-harvest-receipt/1",
-  "timestamp_utc": "2027-01-01T11:26:24Z",
+  "timestamp_utc": "2027-01-01T13:46:39Z",
   "tool": "scripts/rsi3_stage_verified_wins.py",
   "trajectories": {
     "added": 25,
     "artifact_path": "data/receipts/g08_rsi3_trajectories.jsonl",
-    "artifact_sha256": "253e293e72be7a9249ed3b75578a5b6c33b40eef16d54193268a4da1c9b8ebf5",
-    "deferred": 1150,
+    "artifact_sha256": "3f2dc74b6bcb27696ab7a9b0d99942c378e3040371165a2f8e3cd56ef6db766f",
+    "deferred": 1125,
     "deferred_no_matched_abba": 774,
     "exit_code": 0,
-    "previous": 550,
+    "previous": 575,
     "require_matched_abba": true,
     "resume_from": null,
     "semantic_audit_first_problems": [],
@@ -151,8 +151,8 @@
       "missing_hypothesis+commit_sha+coreglass_profile+hardware_id": 56,
       "patch_missing": 603
     },
-    "target": 575,
-    "verified": 575
+    "target": 600,
+    "verified": 600
   },
   "wins": {
     "patches_written": 378,

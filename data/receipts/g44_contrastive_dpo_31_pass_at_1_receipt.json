@@ -1,0 +1,49 @@
+{
+  "schema": "selfforge/contrastive-dpo-pass-at-1-receipt/v1",
+  "goal": "G44",
+  "status": "pending",
+  "real_training_run": false,
+  "pending_reason": "No real 12B contrastive DPO training run on the 31-pair dataset and paired OptBench holdout evaluation backs this receipt yet. Run scripts/preference_train.py --dataset-31 ... --baseline-eval ... --post-eval ... --receipt-out data/receipts/g44_contrastive_dpo_31_pass_at_1_receipt.json to populate tested_commit, base_checksum, adapter_checksum, and per_task_results.",
+  "tested_commit": null,
+  "base_checksum": null,
+  "adapter_checksum": null,
+  "dataset": {
+    "path": null,
+    "sha256": null,
+    "target_pair_count": 31,
+    "pair_count": 0,
+    "encoded_count": 0,
+    "coverage": null
+  },
+  "training": {
+    "model": "google/gemma-4-12B-it",
+    "objective": "dpo",
+    "lora_r": 6,
+    "target_modules": [
+      "q_proj",
+      "o_proj"
+    ],
+    "initial_loss": null,
+    "final_loss": null,
+    "loss_delta": null,
+    "epoch_history": []
+  },
+  "pairwise_contrastive_eval": null,
+  "optbench_pass_at_1": {
+    "measured": false,
+    "status": "pending",
+    "reason": "No real 12B contrastive DPO training run and paired OptBench holdout evaluation has been executed yet.",
+    "baseline_pass_at_1": null,
+    "post_pass_at_1": null,
+    "pass_at_1_delta": null,
+    "per_task": []
+  },
+  "per_task_results": [],
+  "pass_at_1_delta_summary": {
+    "metric_source": "pending_optbench_eval",
+    "pre_pass_at_1": null,
+    "post_pass_at_1": null,
+    "delta": null,
+    "lift_observed": false
+  }
+}

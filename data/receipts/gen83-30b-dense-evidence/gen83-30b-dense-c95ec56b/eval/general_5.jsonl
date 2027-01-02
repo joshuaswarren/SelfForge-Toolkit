@@ -1,0 +1,5 @@
+{"id": "arithmetic", "passed": true, "gen_s": 0.413, "tokens": {"prompt_tokens": 168, "completion_tokens": 2, "reasoning_tokens": 0, "total_tokens": 170, "estimated": false}, "response": "391"}
+{"id": "capital", "passed": true, "gen_s": 0.413, "tokens": {"prompt_tokens": 169, "completion_tokens": 2, "reasoning_tokens": 0, "total_tokens": 171, "estimated": false}, "response": "Paris"}
+{"id": "extract_year", "passed": true, "gen_s": 0.413, "tokens": {"prompt_tokens": 178, "completion_tokens": 3, "reasoning_tokens": 0, "total_tokens": 181, "estimated": false}, "response": "1848"}
+{"id": "format_list", "passed": true, "gen_s": 0.413, "tokens": {"prompt_tokens": 167, "completion_tokens": 6, "reasoning_tokens": 0, "total_tokens": 173, "estimated": false}, "response": "red, green, blue"}
+{"id": "summary_bound", "passed": true, "gen_s": 0.413, "tokens": {"prompt_tokens": 251, "completion_tokens": 30, "reasoning_tokens": 0, "total_tokens": 281, "estimated": false}, "response": "Coordinator batches by prompt-hash, dispatches scoring, writes receipts with token counts; kernels parity-checked, benchmarks record endpoint, alias, timing split."}

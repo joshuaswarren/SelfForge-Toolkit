@@ -54,18 +54,70 @@ by; raising a floor binds on the raising PR itself.
 
 ```
 python3 scripts/gen83_ci_gate.py negative-control     # one planted-broken bundle per rule; each must hold
+python3 scripts/gen83_promotion_pipeline.py negative-control
+python3 scripts/gen83_promotion_pipeline.py manifest build --out "$RUNNER_TEMP/gen83-promotion-manifest.json"
+python3 scripts/gen83_promotion_pipeline.py manifest verify
+python3 scripts/gen83_promotion_pipeline.py train --size 12B-Dense --dry-run
 python3 scripts/gen83_ci_gate.py check --base origin/main
+python3 scripts/gen83_ci_gate.py check --require-all --bundle-out "$RUNNER_TEMP/gen83-publish"
 ```
+
+## Promotion pipeline Forge training and artifact manifest
+
+`scripts/gen83_promotion_pipeline.py` wires the Forge GPU training jobs for all
+three Gen-8.3 sizes (`12B-Dense`, `30B-Dense`, `35B-A3B`) into the promotion
+pipeline and enforces the committed promotion artifact manifest at
+`data/gen83-promotion-manifest.json`:
+
+```
+python3 scripts/gen83_promotion_pipeline.py train --size 12B-Dense [--dry-run]
+python3 scripts/gen83_promotion_pipeline.py manifest build
+python3 scripts/gen83_promotion_pipeline.py manifest verify
+python3 scripts/gen83_promotion_pipeline.py promote --base origin/main
+```
+
+- `train --size 12B-Dense` schedules the `12B-Dense` Forge GPU training job
+  (`scripts/gen83_12b_dense_forge_train.py` under `configs/gen83-12b-dense-run.json`,
+  `free_only` / `budget_usd: "0"` / `allow_paid: false`) via
+  `tools/gen83_forge_dispatch.py`.
+- `manifest build` emits the same deterministic manifest in CI and uploads it
+  as the `gen83-promotion-artifact-manifest` workflow artifact.
+- The manifest is checkpoint **provenance**, not a publishability
+  certificate: a listed checkpoint still cannot promote or publish until its
+  size's eval receipts clear `gen83_ci_gate.py` (the corpus audit refuses any
+  trained-on corpus with rejections).
+- `manifest verify` (and `gen83_ci_gate.py check` whenever the manifest is
+  present or deleted in a PR) fails CI if the `12B-Dense` checkpoint — or any
+  pinned Gen-8.3 family checkpoint — is missing from
+  `data/gen83-promotion-manifest.json` or disagrees with its pinned canonical
+  Forge receipt and run config. The manifest also pins the current run-config
+  SHA-256 and the training-time run-config SHA-256 recorded by the Forge
+  receipt; hyperparameters common to both records must match, and base-model
+  repo/revision provenance is mandatory in all three records.
 
 `negative-control` plants a broken bundle for every gate rule — an OptBench
 tie on either suite, a regression, a 47/50 canary (with and without a
 publishing change), a 4/5 General, a one-hit prefix leak, a missing baseline,
-a missing candidate receipt — and requires every one to hold before the
-honest batch is believed. Run it after every edit to the gate.
+a missing candidate receipt, and `--require-all` holds on pending/partial
+trees — and requires every one to hold before the honest batch is believed.
+Run it after every edit to the gate.
 
 Exit status: `0` no blocked promotion (including a vacuous pass); `1`
-blocked; `2` the gate could not run. One JSON row per family lands on stdout;
-a decision table lands in `$GITHUB_STEP_SUMMARY`.
+blocked; `2` the gate could not run. One JSON row per family lands on stdout,
+a decision table lands in `$GITHUB_STEP_SUMMARY`, and `decision` / `promoted`
+land in `$GITHUB_OUTPUT` (`promoted=true` only when all three sizes pass).
+
+## Publish job gating
+
+`.github/workflows/gen83-promotion-gate.yml` declares a `publish` job with
+`needs: promotion-gate` that runs only on `workflow_dispatch` or
+`workflow_call` in the home repository when `promotion-gate` succeeds and
+emits `promoted=true`. On those triggers `promotion-gate` runs with
+`--require-all`, so any missing size or failed OptBench, canary, or
+prefix-leak check fails `promotion-gate`, sets `promoted=false`, and blocks
+`publish`. Inside `publish`, the workflow re-runs `negative-control` and
+`check --require-all --bundle-out` plus `scripts/release_tag.py cards` before
+uploading the verified `gen83-publish-bundle` artifact.
 
 ## Landing the receipts
 

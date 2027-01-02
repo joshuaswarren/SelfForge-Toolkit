@@ -1,0 +1,74 @@
+{
+  "schema": "selfforge-gen83-hf-repos-receipt/1",
+  "goal": "G54",
+  "checked_at_utc": "2027-01-01T19:43:55Z",
+  "hf_base_url": "https://huggingface.co",
+  "decision": "hold",
+  "passed": false,
+  "all_live": false,
+  "all_schema_passed": false,
+  "failed_repos": [
+    "joshua-swarren/selfforge-gen83-12B-dense",
+    "joshua-swarren/selfforge-gen83-30B-dense",
+    "joshua-swarren/selfforge-gen83-35B-A3B-moe"
+  ],
+  "repos": [
+    {
+      "family": "12B-Dense",
+      "model": "12B-Dense",
+      "repo_id": "joshua-swarren/selfforge-gen83-12B-dense",
+      "repo_url": "https://huggingface.co/joshua-swarren/selfforge-gen83-12B-dense",
+      "exists": false,
+      "public": false,
+      "api_http_status": 401,
+      "repo_sha": null,
+      "card_url": "https://huggingface.co/joshua-swarren/selfforge-gen83-12B-dense/raw/main/README.md",
+      "card_http_status": null,
+      "card_sha256": null,
+      "schema_gate_passed": false,
+      "facts": null,
+      "problems": [
+        "HF repo not live: GET /api/models/joshua-swarren/selfforge-gen83-12B-dense returned HTTP 401"
+      ],
+      "passed": false
+    },
+    {
+      "family": "30B-Dense",
+      "model": "30B-Dense",
+      "repo_id": "joshua-swarren/selfforge-gen83-30B-dense",
+      "repo_url": "https://huggingface.co/joshua-swarren/selfforge-gen83-30B-dense",
+      "exists": false,
+      "public": false,
+      "api_http_status": 401,
+      "repo_sha": null,
+      "card_url": "https://huggingface.co/joshua-swarren/selfforge-gen83-30B-dense/raw/main/README.md",
+      "card_http_status": null,
+      "card_sha256": null,
+      "schema_gate_passed": false,
+      "facts": null,
+      "problems": [
+        "HF repo not live: GET /api/models/joshua-swarren/selfforge-gen83-30B-dense returned HTTP 401"
+      ],
+      "passed": false
+    },
+    {
+      "family": "35B-A3B",
+      "model": "35B",
+      "repo_id": "joshua-swarren/selfforge-gen83-35B-A3B-moe",
+      "repo_url": "https://huggingface.co/joshua-swarren/selfforge-gen83-35B-A3B-moe",
+      "exists": false,
+      "public": false,
+      "api_http_status": 401,
+      "repo_sha": null,
+      "card_url": "https://huggingface.co/joshua-swarren/selfforge-gen83-35B-A3B-moe/raw/main/README.md",
+      "card_http_status": null,
+      "card_sha256": null,
+      "schema_gate_passed": false,
+      "facts": null,
+      "problems": [
+        "HF repo not live: GET /api/models/joshua-swarren/selfforge-gen83-35B-A3B-moe returned HTTP 401"
+      ],
+      "passed": false
+    }
+  ]
+}

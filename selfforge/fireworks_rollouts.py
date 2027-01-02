@@ -210,6 +210,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 output["out"] = str(out / Path(output["out"]).name)
             result = json.dumps(receipt, sort_keys=True, indent=2)
             (stage / "receipt.json").write_text(result + "\n", encoding="utf-8")
+            # write_outputs sealed SHA256SUMS over its own draft of the receipt,
+            # before dry_run and the out paths above were final. Seal again over
+            # the files as published, or sha256sum -c fails on receipt.json.
+            distill_export.write_sums(stage, distill_export.artifact_files(families))
             stage.rename(out)
     except rollout_gate.ExportAborted as exc:
         abort.write_text(json.dumps(exc.receipt, sort_keys=True, indent=2) + "\n", encoding="utf-8")

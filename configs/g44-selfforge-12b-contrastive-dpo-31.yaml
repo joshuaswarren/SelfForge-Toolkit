@@ -1,0 +1,81 @@
+# Goal G44 — 31-pair contrastive DPO training config for SelfForge-12B pass@1 lift.
+#
+# Targets surgical attention-only q_proj / o_proj LoRA (rank 6, k_proj excluded)
+# over exactly 31 public-split contrastive preference pairs, with a fail-closed
+# holdout/canary contamination firewall and single-pass frozen reference log-prob
+# caching (zero second 12B reference copy in memory).
+schema: selfforge-g44-contrastive-dpo-31/1
+goal: G44
+seed: 10815
+
+base_model:
+  repo: google/gemma-4-12B-it
+  revision: 43c9d014b231474fa7212dbb48a762566c2b255d
+  flagship_repo: joshuaswarren/SelfForge-12B-Dense
+  license: apache-2.0
+
+dataset:
+  target_pair_count: 31
+  allowed_splits:
+    - public
+    - train
+    - dev
+  forbidden_task_prefixes:
+    - v5-hld-
+    - v5-cfm-
+    - apl-hld-
+    - apl-knw-
+    - oa-cfm-
+    - hm-
+    - canary-
+    - canary_
+  forbidden_splits:
+    - heldout
+    - held_out
+    - held-out
+    - held_out_expansion
+    - apple_held_out
+    - holdout
+    - confirm
+    - private
+    - private_confirm_manifest
+    - canary
+    - coding_canary_50
+    - coding-canary-50
+    - rsi3-print-50
+
+lora:
+  r: 6
+  alpha: 12
+  dropout: 0.0
+  target_modules:
+    - q_proj
+    - o_proj
+  excluded_modules:
+    - k_proj
+    - v_proj
+
+training:
+  objective: dpo
+  beta: 0.1
+  lr: 5.0e-7
+  epochs: 3
+  grad_accum: 4
+  max_prompt: 1024
+  max_completion: 1024
+  cache_ref_logps: true
+  device: auto
+
+# Scaled-down Gemma-style decoder stub for zero-download verification on any
+# CPU/MPS/CUDA host (--smoke-stub). Never claims real 12B weights or holdout
+# OptBench pass@1 lift.
+smoke_stub:
+  num_layers: 2
+  hidden_size: 64
+  num_heads: 4
+  num_kv_heads: 2
+  head_dim: 16
+  intermediate_size: 128
+  vocab_size: 256
+  lr: 5.0e-3
+  epochs: 3

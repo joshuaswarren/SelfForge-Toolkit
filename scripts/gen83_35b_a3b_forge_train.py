@@ -20,8 +20,8 @@ Pipeline
 3. Download the base snapshot at the pinned revision (ungated, Apache-2.0) and the
    stock ``tokenizer-compat/`` tokenizer. The root tokenizer carries a
    ``trust_remote_code`` auto_map and is never used: no remote code runs.
-4. NF4 double-quantized QLoRA on the q/k/v/o projections of the full-attention
-   layers only (routers, experts, linear-attention layers, the vision tower, the
+4. NF4 double-quantized QLoRA on the q/v/o projections of the full-attention
+   layers only (key projections, routers, experts, linear-attention layers, the vision tower, the
    MTP head and the n-gram table stay frozen), assistant-only loss masking, one
    epoch over the train split. The Qwen4 template renders an empty ``<think></think>``
    scaffold before every answer-only turn; it is masked, never supervised.

@@ -97,7 +97,7 @@ def validate_target_regex(
     except re.error as exc:
         raise ValueError(f"{label}: invalid target_modules regex: {exc}") from exc
 
-    matched = [name for name in CANONICAL_LM_MODULES if rx.search(name)]
+    matched = [name for name in CANONICAL_LM_MODULES if rx.fullmatch(name)]
     if not matched:
         raise ValueError(f"{label}: target_modules matches zero canonical language_model modules")
     vision_hits = [name for name in matched if ".visual." in name]
@@ -300,14 +300,24 @@ def validate_r6_model_graph(config_path: Path) -> dict[str, Any]:
         raise ValueError(f"{config_path.name}: expected base_model.repo {EXPECTED_R6_BASE_REPO!r}, got {base_repo!r}")
 
     training = cfg["training"]
-    lora_r = int(training["lora_r"])
-    lora_alpha = int(training["lora_alpha"])
+    lora_r = training.get("lora_r")
+    lora_alpha = training.get("lora_alpha")
+    if type(lora_r) is not int or lora_r != EXPECTED_R6_RANK:
+        raise ValueError(f"{config_path.name}: expected lora_r == {EXPECTED_R6_RANK}, got {lora_r!r}")
+    if type(lora_alpha) is not int or lora_alpha <= 0:
+        raise ValueError(f"{config_path.name}: expected positive int lora_alpha, got {lora_alpha!r}")
     lora_dropout = float(training["lora_dropout"])
     target_modules = str(training["target_modules"])
-    if lora_r != EXPECTED_R6_RANK:
-        raise ValueError(f"{config_path.name}: expected lora_r == {EXPECTED_R6_RANK}, got {lora_r}")
 
     base = build_tiny_gemma4_unified(seed=44)
+    expected_modules = sorted(
+        f"base_model.model.{name}"
+        for name, mod in base.named_modules()
+        if isinstance(mod, torch.nn.Linear)
+        and ".language_model." in name
+        and ".visual." not in name
+        and name.endswith((".q_proj", ".o_proj"))
+    )
     torch.manual_seed(44)
     input_ids = torch.randint(0, 256, (1, 8))
     with torch.no_grad():
@@ -340,6 +350,10 @@ def validate_r6_model_graph(config_path: Path) -> dict[str, Any]:
 
     live_sd = get_peft_model_state_dict(peft_model)
     live_info = validate_adapter_tensors(live_sd, expected_rank=EXPECTED_R6_RANK)
+    if live_info["adapted_modules"] != expected_modules:
+        raise ValueError(
+            f"r=6 PEFT graph adapted modules {live_info['adapted_modules']} != expected {expected_modules}"
+        )
 
     with torch.no_grad():
         logits_before = peft_model(input_ids=input_ids).logits
@@ -359,7 +373,11 @@ def validate_r6_model_graph(config_path: Path) -> dict[str, Any]:
             raise ValueError(f"saved adapter_config.json references k_proj: {saved_cfg}")
 
         saved_sd = load_file(str(adapter_dir / "adapter_model.safetensors"))
-        validate_adapter_tensors(saved_sd, expected_rank=EXPECTED_R6_RANK)
+        saved_info = validate_adapter_tensors(saved_sd, expected_rank=EXPECTED_R6_RANK)
+        if saved_info["adapted_modules"] != expected_modules:
+            raise ValueError(
+                f"saved r=6 adapter modules {saved_info['adapted_modules']} != expected {expected_modules}"
+            )
 
         fresh_base = build_tiny_gemma4_unified(seed=44)
         reloaded = PeftModel.from_pretrained(fresh_base, adapter_dir, local_files_only=True)
@@ -381,6 +399,8 @@ def validate_r6_model_graph(config_path: Path) -> dict[str, Any]:
             logits_merged = merged(input_ids=input_ids).logits
         if tuple(logits_merged.shape) != (1, 8, 256) or not bool(torch.isfinite(logits_merged).all()):
             raise ValueError("merged r=6 model graph forward pass produced invalid logits")
+        if not bool(torch.allclose(logits_before, logits_merged, atol=1e-4)):
+            raise ValueError("merged r=6 model graph logits diverge from pre-merge logits")
 
     return {
         "base_model": base_repo,
@@ -476,6 +496,10 @@ def run_negative_controls(configs_dir: Path) -> list[str]:
         results.append(_expect_failure(
             "regex-wildcard-matching-k_proj",
             lambda: validate_target_regex(r".*language_model.*_proj$", label="wildcard"),
+        ))
+        results.append(_expect_failure(
+            "regex-unanchored-fails-peft-fullmatch",
+            lambda: validate_target_regex(r"language_model\..*\.(q_proj|o_proj)$", label="unanchored"),
         ))
 
     return results

@@ -121,7 +121,7 @@ def test_real_tiny_gemma4_unified_module_tree_matches_only_q_and_o_proj():
     model = gate.build_tiny_gemma4_unified(seed=44)
     matched = [
         name for name, mod in model.named_modules()
-        if isinstance(mod, torch.nn.Linear) and pattern.search(name)
+        if isinstance(mod, torch.nn.Linear) and pattern.fullmatch(name)
     ]
     assert matched == [
         "model.language_model.layers.0.self_attn.q_proj",
@@ -172,6 +172,37 @@ def test_validate_r6_model_graph_fails_when_kproj_reintroduced_with_peft(tmp_pat
         gate.validate_r6_model_graph(bad_cfg)
 
 
+@pytest.mark.parametrize("bad_rank", [8, 64, 6.5, "6"])
+def test_validate_r6_model_graph_rejects_incorrect_rank_with_peft(tmp_path, bad_rank):
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    if os.environ.get("GEN83_REQUIRE_PEFT") == "1":
+        import peft  # noqa: F401
+    else:
+        pytest.importorskip("peft")
+    cfg = json.loads((CONFIGS / "gen83-12b-dense-run.json").read_text(encoding="utf-8"))
+    cfg["training"]["lora_r"] = bad_rank
+    bad_cfg = tmp_path / "gen83-12b-dense-run.json"
+    bad_cfg.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    with pytest.raises(ValueError, match="expected lora_r == 6"):
+        gate.validate_r6_model_graph(bad_cfg)
+
+
+def test_validate_r6_model_graph_rejects_partial_layer_targeting_with_peft(tmp_path):
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    if os.environ.get("GEN83_REQUIRE_PEFT") == "1":
+        import peft  # noqa: F401
+    else:
+        pytest.importorskip("peft")
+    cfg = json.loads((CONFIGS / "gen83-12b-dense-run.json").read_text(encoding="utf-8"))
+    cfg["training"]["target_modules"] = r".*language_model\.layers\.0\.self_attn\.(q_proj|o_proj)$"
+    bad_cfg = tmp_path / "gen83-12b-dense-run.json"
+    bad_cfg.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    with pytest.raises(ValueError, match="adapted modules"):
+        gate.validate_r6_model_graph(bad_cfg)
+
+
 def test_validate_r6_model_graph_rejects_kproj_in_fake_peft(monkeypatch, tmp_path):
     """Exercise validate_r6_model_graph save/reload/k_proj-guard even when peft is absent."""
     torch = pytest.importorskip("torch")
@@ -193,7 +224,7 @@ def test_validate_r6_model_graph_rejects_kproj_in_fake_peft(monkeypatch, tmp_pat
             else:
                 r = int(lora_cfg.r)
                 for name, mod in base.named_modules():
-                    if isinstance(mod, torch.nn.Linear) and rx.search(name):
+                    if isinstance(mod, torch.nn.Linear) and rx.fullmatch(name):
                         self._state[f"base_model.model.{name}.lora_A.weight"] = torch.zeros(r, mod.in_features, requires_grad=True)
                         self._state[f"base_model.model.{name}.lora_B.weight"] = torch.zeros(mod.out_features, r, requires_grad=True)
 
@@ -235,7 +266,7 @@ def test_validate_r6_model_graph_rejects_kproj_in_fake_peft(monkeypatch, tmp_pat
 
         def merge_and_unload(self, safe_merge=True):
             assert safe_merge is True
-            return self.base
+            return self
 
     fake_peft = SimpleNamespace(
         LoraConfig=FakeLoraConfig,
@@ -272,8 +303,27 @@ def test_validate_r6_model_graph_rejects_kproj_in_fake_peft(monkeypatch, tmp_pat
     with pytest.raises(ValueError, match="disallowed modules"):
         gate.validate_r6_model_graph(with_v)
 
+    # Incorrect rank and partial-layer targeting must also fail validate_r6_model_graph.
+    bad_rank = json.loads((CONFIGS / "gen83-12b-dense-run.json").read_text(encoding="utf-8"))
+    bad_rank["training"]["lora_r"] = 8
+    bad_rank_path = tmp_path / "bad-rank.json"
+    bad_rank_path.write_text(json.dumps(bad_rank, indent=2), encoding="utf-8")
+    with pytest.raises(ValueError, match="expected lora_r == 6"):
+        gate.validate_r6_model_graph(bad_rank_path)
+
+    partial = json.loads((CONFIGS / "gen83-12b-dense-run.json").read_text(encoding="utf-8"))
+    partial["training"]["target_modules"] = r".*language_model\.layers\.0\.self_attn\.(q_proj|o_proj)$"
+    partial_path = tmp_path / "partial-layers.json"
+    partial_path.write_text(json.dumps(partial, indent=2), encoding="utf-8")
+    with pytest.raises(ValueError, match="adapted modules"):
+        gate.validate_r6_model_graph(partial_path)
+
 
 def test_ci_workflow_runs_gen83_kproj_and_r6_graph_gate():
     text = WORKFLOW.read_text(encoding="utf-8")
-    assert "scripts/gen83_kproj_graph_gate.py negative-control" in text
-    assert "scripts/gen83_kproj_graph_gate.py check" in text
+    py_start = text.index("\n  python:\n")
+    next_job = text.find("\n  g27-kv-sizer:\n", py_start)
+    python_job = text[py_start:] if next_job == -1 else text[py_start:next_job]
+    assert "scripts/gen83_kproj_graph_gate.py negative-control" in python_job
+    assert "scripts/gen83_kproj_graph_gate.py check" in python_job
+    assert "tests/test_gen83_kproj_graph_gate.py" in python_job

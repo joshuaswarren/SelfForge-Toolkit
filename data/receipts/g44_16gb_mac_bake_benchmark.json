@@ -1,0 +1,99 @@
+{
+  "schema": "selfforge-g44-16gb-mac-bake-benchmark/1",
+  "goal": "G44",
+  "family": "12B-Dense",
+  "generation": "8.3",
+  "status": "blocked",
+  "verdict": "BLOCKED",
+  "failures": [],
+  "provenance": {
+    "smoke_receipt_path": "data/receipts/gen83_12b_dense_quant_smoke.json",
+    "smoke_receipt_sha256": "1d10a784199607706a0c6182fe07c0517cdcc3d8717542c3d1da9381501f68ab",
+    "g27_profile_receipt_path": "data/receipts/g27_12b_quant_profile_16gb.json",
+    "g27_profile_receipt_sha256": "4e8e5f42817722362d14945954782336ae4d914b9db3bf1152f3b0505e5c1ecc",
+    "bilateral_gate_receipt_path": "data/receipts/g44_12b_bilateral_gguf_gate.json",
+    "bilateral_gate_receipt_sha256": "1a0f00968f7d4db9bf01c0f1e7c5f14ad57d949c2588ce2a4a91f53f040a25ef",
+    "base_model": {
+      "architectures": [
+        "Gemma4UnifiedForConditionalGeneration"
+      ],
+      "config_sha256": "478c46e8d2c52d5c2d85bf67e3b3e8c90e7c9d91086cee27e3c267907e936bd9",
+      "model_type": "gemma4_unified",
+      "repo": "google/gemma-4-12B-it",
+      "revision": "43c9d014b231474fa7212dbb48a762566c2b255d"
+    },
+    "forge_job_id": "dh-3de9aac8acc644fb844ba32e0d0ad1f8",
+    "base_gguf_path": "model-Q4_K_M.gguf",
+    "base_gguf_bytes": 7381391200,
+    "base_gguf_sha256": "1331228a37c8a121157a4071c712712feb6d7b54a541642944f28660a6ebec4d",
+    "gen82_baseline_reference": {
+      "receipt_path": "data/receipts/gen83-12b-dense-evidence/gen82-12b-dense/receipt.json",
+      "receipt_sha256": "02ff0e5f4209b32598919bdc34570b21a63d8e5277ab36f882e08522a67a4f54",
+      "summary_sha256": "70f4d7ee6ebb9b6c4a27c649e8ecb587ba160218defcfc30a9566c9bf15f00c4",
+      "generation": "8.2",
+      "artifact_sha256": "2d836286be8bd4d7ba3adbb8cdad066e7fb94daa78ba987aee9651b49bc5a26f",
+      "scores": {
+        "general_5": 5,
+        "coding_canary_50": 50,
+        "optbench_v4": 47,
+        "optbench_v5h": 31,
+        "combined_157": 133,
+        "combined_157_total": 157
+      }
+    }
+  },
+  "bilateral_ulp": null,
+  "benchmark_16gb_mac": null,
+  "offline_memory_bound": {
+    "weights_bytes": 7381391200,
+    "kv_dtype": "bf16",
+    "context_tokens": 16384,
+    "kv_bytes": 603979776,
+    "workspace_bytes": 268435456,
+    "required_bytes": 8857669440,
+    "unified_16gb": {
+      "budget_bytes": 12884901888,
+      "headroom_bytes": 4027232448,
+      "swap_bytes": 0,
+      "fits": true,
+      "max_context": 262144
+    },
+    "rss_16gb_zero_swap": {
+      "budget_bytes": 10737418240,
+      "required_bytes": 8253806432,
+      "headroom_bytes": 2483611808,
+      "swap_bytes": 0,
+      "fits": true,
+      "reason": ""
+    }
+  },
+  "blockers": [
+    {
+      "id": "no_physical_16gb_mac_online",
+      "summary": "No physical 16 GB Apple Silicon Mac is online/reachable to run live hardware telemetry and eval.",
+      "evidence": "Verified against the lab fleet: all 16 GB Mac laptops are offline on Tailscale and unreachable over SSH (16 GB M1 macOS laptop offline 17d on Tailscale and SSH banner timed out on LAN; 16 GB macOS laptop port 2222 closed and offline 29d; 32 GB M2 macOS host offline 94d). Reachable Apple Silicon macOS hardware is a 128 GiB M1 Ultra Mac Studio (137,438,953,472 bytes), which #696 check-16gb-regression correctly rejects as a non-16 GB RAM tier.",
+      "unblock_action": "Bring a physical 16 GB Apple Silicon Mac online (15-16 GiB hw.memsize), run the baked 12B GGUF with llama-server --device MTL0 --gpu-layers all --ctx-size >= 8192 to capture peak_rss_bytes, swap_growth_bytes, oom_events, crashes, and decode_tok_s."
+    },
+    {
+      "id": "no_real_12b_qo_r6_adapter",
+      "summary": "No trained Gen-8.3 12B full-attention q/o r=6 alpha=12 LoRA adapter exists yet.",
+      "evidence": "configs/gen83-12b-dense-run.json (PR #689) specifies lora_r=6, lora_alpha=12 on q_proj and o_proj only (16 full-attention target tensors across layers 5, 11, 17, 23, 29, 35, 41, 47), but data/receipts/gen83_12b_dense_forge_receipt.json (job dh-3de9aac8acc644fb844ba32e0d0ad1f8, adapter 63df10ab...) was trained with superseded all-linear r=64 alpha=128 weights including k_proj, v_proj, and MLP projections. The published Gen-8.2 LoRA GGUF on Hugging Face (606bbe2e...) is r=16 alpha=32 and includes k_proj on all 8 full-attention layers, which #696 refuses by default.",
+      "unblock_action": "Train the Gen-8.3 12B q/o r=6 alpha=12 adapter under configs/gen83-12b-dense-run.json (full-attention layers 5, 11, 17, 23, 29, 35, 41, 47; zero k_proj), export to Gemma-4 LoRA GGUF via convert_lora_to_gguf.py, bake onto pinned base model-Q4_K_M.gguf (1331228a..., 7,381,391,200 bytes) with scripts/g44_bilateral_gguf_gate.py bake --seed 42, and verify with verify-checksum."
+    },
+    {
+      "id": "no_matched_base_and_baked_regression_harness",
+      "summary": "Matched same-harness baseline and baked 157-task regression bundles are unavailable.",
+      "evidence": "The archived Gen-8.2 133/157 baseline (data/receipts/gen83-12b-dense-evidence/gen82-12b-dense/) is BF16 CUDA-only (RTX PRO 6000, harness bundle e5775db3...) and the coding_canary_50 task prompts (canary-01..50) are not committed in the repo. scripts/g44_bilateral_gguf_gate.py check-16gb-regression requires a distinct base GGUF artifact_sha256 from the baked GGUF and matched General-5 (5/5), Coding Canary-50 (50/50), OptBench-v4 (60), and OptBench-v5h (42) outcomes with zero task regressions.",
+      "unblock_action": "Run the matched full-157 evaluation harness (general_5, coding_canary_50, optbench_v4, optbench_v5h) against both the pinned base 12B Q4_K_M GGUF (1331228a...) and the 1-ULP bilateral baked 12B GGUF with identical prompts, tokenizer, and decode settings, then reduce via scripts/g44_16gb_mac_benchmark.py."
+    }
+  ],
+  "scope": {
+    "builder_and_gate_pr": 696,
+    "offline_builder_and_gate_verified": true,
+    "physical_16gb_mac_measured": false,
+    "real_12b_artifact_measured": false,
+    "max_ulp_allowed": 1,
+    "note": "Goal G44 live 16 GB Mac bake-and-benchmark gate is NOT complete. No physical 16 GB Mac, trained Gen-8.3 12B q/o r=6 adapter, or matched base-vs-baked GGUF regression runs exist yet. Nothing is fabricated, promoted, or published."
+  },
+  "next_step": "1) Train the Gen-8.3 12B full-attention q/o r=6 alpha=12 adapter (configs/gen83-12b-dense-run.json). 2) Bake onto pinned base model-Q4_K_M.gguf (1331228a..., 7,381,391,200 B) with scripts/g44_bilateral_gguf_gate.py bake --seed 42 and export the bilateral ULP report. 3) Run live telemetry (>=8192 ctx, 0 swap growth, peak RSS <= 12 GiB) and matched base-vs-baked General-5 / Canary-50 / OptBench-v4 / OptBench-v5h evaluations on a real 16 GB Apple Silicon Mac. 4) Reduce with scripts/g44_16gb_mac_benchmark.py and replace data/receipts/g44_16gb_mac_bake_benchmark.json."
+}

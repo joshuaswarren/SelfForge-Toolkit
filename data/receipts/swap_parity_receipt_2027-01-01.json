@@ -1,0 +1,222 @@
+{
+  "schema": "selfforge/swap-parity-receipt/v1",
+  "created_at": "2027-01-02T05:51:09Z",
+  "scope": "Replay parity over recorded swap receipts: frozen verdicts re-derived under each swap. A reproduced frozen failure counts as a match. No model was run. Where `tokenized` is false, the swap's tokenizer was not applied to that suite, so its result does not depend on the model.",
+  "pack_manifest_sha256": "720196e0a44ee5aee9a00a0fa671e977d4f02984663ed29ce8f1d4867ca10a95",
+  "inputs": [
+    {
+      "path": "data/receipts/swap_replay_gate_52798309647.json",
+      "sha256": "d3ac4dcc1625edb2f5eb677719a500fcec97e33a6e714bbccb44af298402d24c"
+    },
+    {
+      "path": "data/receipts/swap_replay_four_model_2027-01-01.json",
+      "sha256": "2bd36385e783b9cc1bf83f489fea531ded457217be9edbfb9b37d8f4ec951eb6"
+    }
+  ],
+  "swaps": [
+    {
+      "receipt": "data/receipts/swap_replay_gate_52798309647.json",
+      "model": "meta-llama/Meta-Llama-3-8B",
+      "pass": true
+    },
+    {
+      "receipt": "data/receipts/swap_replay_gate_52798309647.json",
+      "model": "Qwen/Qwen2-7B",
+      "pass": true
+    },
+    {
+      "receipt": "data/receipts/swap_replay_four_model_2027-01-01.json",
+      "model": "meta-llama/Meta-Llama-3-8B",
+      "pass": true
+    },
+    {
+      "receipt": "data/receipts/swap_replay_four_model_2027-01-01.json",
+      "model": "Qwen/Qwen2-7B",
+      "pass": true
+    },
+    {
+      "receipt": "data/receipts/swap_replay_four_model_2027-01-01.json",
+      "model": "Qwen/Qwen4-35B-A3B",
+      "pass": true
+    },
+    {
+      "receipt": "data/receipts/swap_replay_four_model_2027-01-01.json",
+      "model": "google/gemma-4-12B-it",
+      "pass": true
+    }
+  ],
+  "suites": [
+    {
+      "kind": "workflow_eval",
+      "suite": "preexec",
+      "parity": 1.0,
+      "pass": true,
+      "reasons": [],
+      "swaps": [
+        {
+          "receipt": "data/receipts/swap_replay_gate_52798309647.json",
+          "model": "meta-llama/Meta-Llama-3-8B",
+          "matched": 158,
+          "total": 158,
+          "tokenized": true,
+          "parity": 1.0
+        },
+        {
+          "receipt": "data/receipts/swap_replay_gate_52798309647.json",
+          "model": "Qwen/Qwen2-7B",
+          "matched": 158,
+          "total": 158,
+          "tokenized": true,
+          "parity": 1.0
+        },
+        {
+          "receipt": "data/receipts/swap_replay_four_model_2027-01-01.json",
+          "model": "meta-llama/Meta-Llama-3-8B",
+          "matched": 158,
+          "total": 158,
+          "tokenized": true,
+          "parity": 1.0
+        },
+        {
+          "receipt": "data/receipts/swap_replay_four_model_2027-01-01.json",
+          "model": "Qwen/Qwen2-7B",
+          "matched": 158,
+          "total": 158,
+          "tokenized": true,
+          "parity": 1.0
+        },
+        {
+          "receipt": "data/receipts/swap_replay_four_model_2027-01-01.json",
+          "model": "Qwen/Qwen4-35B-A3B",
+          "matched": 158,
+          "total": 158,
+          "tokenized": true,
+          "parity": 1.0
+        },
+        {
+          "receipt": "data/receipts/swap_replay_four_model_2027-01-01.json",
+          "model": "google/gemma-4-12B-it",
+          "matched": 158,
+          "total": 158,
+          "tokenized": true,
+          "parity": 1.0
+        }
+      ]
+    },
+    {
+      "kind": "failure_dataset",
+      "suite": "curated",
+      "parity": 1.0,
+      "pass": true,
+      "reasons": [],
+      "swaps": [
+        {
+          "receipt": "data/receipts/swap_replay_gate_52798309647.json",
+          "model": "meta-llama/Meta-Llama-3-8B",
+          "matched": 3,
+          "total": 3,
+          "tokenized": true,
+          "parity": 1.0
+        },
+        {
+          "receipt": "data/receipts/swap_replay_gate_52798309647.json",
+          "model": "Qwen/Qwen2-7B",
+          "matched": 3,
+          "total": 3,
+          "tokenized": true,
+          "parity": 1.0
+        },
+        {
+          "receipt": "data/receipts/swap_replay_four_model_2027-01-01.json",
+          "model": "meta-llama/Meta-Llama-3-8B",
+          "matched": 3,
+          "total": 3,
+          "tokenized": true,
+          "parity": 1.0
+        },
+        {
+          "receipt": "data/receipts/swap_replay_four_model_2027-01-01.json",
+          "model": "Qwen/Qwen2-7B",
+          "matched": 3,
+          "total": 3,
+          "tokenized": true,
+          "parity": 1.0
+        },
+        {
+          "receipt": "data/receipts/swap_replay_four_model_2027-01-01.json",
+          "model": "Qwen/Qwen4-35B-A3B",
+          "matched": 3,
+          "total": 3,
+          "tokenized": true,
+          "parity": 1.0
+        },
+        {
+          "receipt": "data/receipts/swap_replay_four_model_2027-01-01.json",
+          "model": "google/gemma-4-12B-it",
+          "matched": 3,
+          "total": 3,
+          "tokenized": true,
+          "parity": 1.0
+        }
+      ]
+    },
+    {
+      "kind": "memory_recall",
+      "suite": "remnic",
+      "parity": 1.0,
+      "pass": true,
+      "reasons": [],
+      "swaps": [
+        {
+          "receipt": "data/receipts/swap_replay_gate_52798309647.json",
+          "model": "meta-llama/Meta-Llama-3-8B",
+          "matched": 4,
+          "total": 4,
+          "tokenized": true,
+          "parity": 1.0
+        },
+        {
+          "receipt": "data/receipts/swap_replay_gate_52798309647.json",
+          "model": "Qwen/Qwen2-7B",
+          "matched": 4,
+          "total": 4,
+          "tokenized": true,
+          "parity": 1.0
+        },
+        {
+          "receipt": "data/receipts/swap_replay_four_model_2027-01-01.json",
+          "model": "meta-llama/Meta-Llama-3-8B",
+          "matched": 4,
+          "total": 4,
+          "tokenized": true,
+          "parity": 1.0
+        },
+        {
+          "receipt": "data/receipts/swap_replay_four_model_2027-01-01.json",
+          "model": "Qwen/Qwen2-7B",
+          "matched": 4,
+          "total": 4,
+          "tokenized": true,
+          "parity": 1.0
+        },
+        {
+          "receipt": "data/receipts/swap_replay_four_model_2027-01-01.json",
+          "model": "Qwen/Qwen4-35B-A3B",
+          "matched": 4,
+          "total": 4,
+          "tokenized": true,
+          "parity": 1.0
+        },
+        {
+          "receipt": "data/receipts/swap_replay_four_model_2027-01-01.json",
+          "model": "google/gemma-4-12B-it",
+          "matched": 4,
+          "total": 4,
+          "tokenized": true,
+          "parity": 1.0
+        }
+      ]
+    }
+  ],
+  "pass": true
+}

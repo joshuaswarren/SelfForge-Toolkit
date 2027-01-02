@@ -20,12 +20,15 @@ on:
       - 'tests/test_swap_failure_replay.py'
       - 'tests/test_swap_recall_replay.py'
       - 'tests/test_swap_parity_verdict.py'
+      - 'tests/test_swap_parity_receipt.py'
       - 'scripts/replay_upgrade_pack.py'
       - 'scripts/swap_replay_gate.py'
       - 'scripts/swap_replay_rates.py'
       - 'scripts/swap_failure_replay.py'
       - 'scripts/swap_recall_replay.py'
       - 'scripts/swap_parity_verdict.py'
+      - 'scripts/swap_parity_receipt.py'
+      - 'data/receipts/swap_parity_receipt_2027-01-01.json'
       - 'data/receipts/swap_replay_qwen2_pass_rate_2026-12-29.json'
       - 'data/receipts/swap_replay_llama3_to_qwen2_2026-12-29.json'
       - 'data/receipts/swap_live_replay_llama3_base_52755248292.json'
@@ -242,7 +245,7 @@ jobs:
             echo "::error::The original 155/158 reference must fail the gate with exit 4, got $rc."
             exit 1
           fi
-          python3 -m pytest -q tests/test_swap_replay_gate.py
+          python3 -m pytest -q tests/test_swap_replay_gate.py tests/test_swap_parity_receipt.py
       - name: Require a 100% aggregate pass rate and present receipt
         id: pass_rates
         shell: bash

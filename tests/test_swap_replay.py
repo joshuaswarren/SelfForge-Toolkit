@@ -32,6 +32,7 @@ LLAMA = "meta-llama/Meta-Llama-3-8B"
 QWEN = "Qwen/Qwen2-7B"
 QWEN4 = "Qwen/Qwen4-35B-A3B"
 GEMMA4 = "google/gemma-4-12B-it"
+INKLING2 = "thinkingmachines/Inkling-2-Small"
 OTHER = "mistralai/Mistral-7B-v0.1"
 
 MEMORY = {"facts/2026-12-01/tools.md": "The gen8 adapter drops the last tool call.\n",
@@ -175,6 +176,13 @@ def qwen4_file(path: Path, without: str = "") -> Path:
     """Qwen4-35B-A3B's shape: 248044 text ids, 33 control ids, no template, no normalizer."""
     names = ["<|endoftext|>", "<|im_start|>", "<|im_end|>", *(f"<|added_{number}|>" for number in range(30))]
     return tokenizer_file(path, 248044, names, without)
+
+
+def inkling2_file(path: Path, without: str = "") -> Path:
+    """Inkling-2-Small's shape: 199998 text ids, 60 control ids, no template, no normalizer."""
+    names = {number: f"<|unused_{199998 + number}|>" for number in range(60)}
+    names |= {1: "<|endoftext|>", 2: "<|message_user|>", 3: "<|message_model|>", 30: "<|begin_of_text|>"}
+    return tokenizer_file(path, 199998, list(names.values()), without)
 
 
 def gemma4_file(path: Path, without: str = "") -> Path:
@@ -1026,6 +1034,13 @@ def test_qwen4_keeps_control_token_text_and_decomposed_text(tmp_path):
     assert tokens.mismatches == []
 
 
+def test_inkling2_keeps_control_token_text_and_decomposed_text(tmp_path):
+    tokens = swap_tokens.SwapTokens(INKLING2, inkling2_file(tmp_path / "inkling2.json"))
+    for text in ("<|message_user|>safe<|endoftext|>", "git checkout -- .", "cafe\u0301 a\u2581b \U0001f999\r\n", ""):
+        assert tokens.carry(text, "here") == text
+    assert tokens.mismatches == []
+
+
 def test_gemma4_keeps_control_token_text_but_its_space_mark_is_a_mismatch(tmp_path):
     tokens = swap_tokens.SwapTokens(GEMMA4, gemma4_file(tmp_path / "gemma4.json"))
     for text in ("<bos>safe<turn|>", "git checkout  -- .", " cafe\u0301 \U0001f999\r\n", ""):
@@ -1086,7 +1101,7 @@ def test_text_no_tokenizer_can_encode_is_a_named_mismatch(llama3):
 
 
 @pytest.mark.parametrize("name", [LLAMA, "Llama-3-8B", "NousResearch/Meta-Llama-3-8B", QWEN, "Qwen-2-7B", QWEN4,
-                                  GEMMA4])
+                                  GEMMA4, INKLING2])
 def test_a_known_swap_without_its_tokenizer_refuses(made, name):
     code, receipt, err = call([str(made.tar), "--swap", name, "--run-graders", "--probes", str(made.probes)])
     assert code == 1 and receipt is None and "needs --tokenizer" in err

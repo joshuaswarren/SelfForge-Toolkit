@@ -19,7 +19,7 @@ replayed. Outside a git checkout the command refuses, because it could not name 
 The gate reference is curated, with three
 verdicts corrected, and no model is run: 100% here is not a model's score. The answers of
 Llama-3-8B and Qwen2-7B score 48% and 60% (see [the live run](#the-live-run-the-models-own-pass-rates));
-Qwen4-35B-A3B and Gemma-4-12B-it have no live run.
+Qwen4-35B-A3B, Gemma-4-12B-it and Inkling-2-Small have no live run.
 `--reference original` replays the reference before that correction and fails at 155/158.
 
 ### A base-model drop
@@ -49,8 +49,9 @@ tokenizer, so a suite replayed without the tokenizer fails although its counts a
 
 `data/upgrade-pack-manifest.json` is a different file: the log of past base-model tag runs.
 
-[`data/receipts/swap_replay_four_model_2027-01-01.json`](../data/receipts/swap_replay_four_model_2027-01-01.json)
-records that command on a fresh clone at `80a59a8`, exit 0, 4/4 swaps verified:
+[`data/receipts/swap_replay_five_model_2027-01-01.json`](../data/receipts/swap_replay_five_model_2027-01-01.json)
+records that command in CI ([run 53219037774](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/53219037774))
+at `63196fd`, exit 0, 5/5 swaps verified:
 
 | Swap | Tokenizer revision | Workflow evals | Failure datasets | Remnic recall | Failed |
 |---|---|---:|---:|---:|---:|
@@ -58,10 +59,10 @@ records that command on a fresh clone at `80a59a8`, exit 0, 4/4 swaps verified:
 | Qwen2-7B | `Qwen/Qwen2-7B` at `453ed157` | 158/158 | 3/3 | 4/4 | 0 |
 | Qwen4-35B-A3B | `Qwen/Qwen4-35B-A3B` (`tokenizer-compat/`) at `c93e56b8` | 158/158 | 3/3 | 4/4 | 0 |
 | Gemma-4-12B-it | `google/gemma-4-12B-it` at `43c9d014` | 158/158 | 3/3 | 4/4 | 0 |
+| Inkling-2-Small | `thinkingmachines/Inkling-2-Small` at `885d78bf` | 158/158 | 3/3 | 4/4 | 0 |
 
-Its `receipt` is the command's output unchanged. The fields around it (command, commit, revisions,
-exit code) were added when it was recorded, before the command wrote the commit and the `gate.swaps`
-counts itself.
+Its `receipt` is the command's output unchanged, and its `gate` block names the commit and all five swaps. The
+fields around it (command, CI run, revisions, exit code) were added when it was recorded.
 
 The rest of this page describes the parts.
 
@@ -110,9 +111,10 @@ evidence is refused; 2 for wrong arguments.
 The replay reads the pack twice on purpose: once through `verify_pack`, once as a re-read tree, so
 the re-derivation does not trust the first pass.
 
-## The tokenization handler: Llama-3-8B, Qwen2-7B, Qwen4-35B-A3B and Gemma-4-12B-it
+## The tokenization handler: one layout per swap in the manifest
 
-A swap onto one of these four (the same name under any organisation) carries every frozen string —
+A swap onto Llama-3-8B, Qwen2-7B, Qwen4-35B-A3B, Gemma-4-12B-it or Inkling-2-Small (the same name under any
+organisation) carries every frozen string —
 recorded outputs, suite cases, failure records, memory contents, probe queries — through that model's
 own tokenizer and back, and grades the evals on what comes back. `selfforge/swap_tokens.py` undoes
 three things Llama-3-8B's default path does to text:
@@ -139,6 +141,11 @@ vocabulary (`<bos>` is id 2), so for every model the handler takes the control i
 added-token list. Text that holds a real `▁` comes back with a space and counts as a mismatch. The checked-in
 pack holds none.
 
+Inkling-2-Small, the 594B open-weights base (Apache-2.0) of the rollout and LoRA work in this repository, has a
+byte-level vocabulary of 199998 text ids, no normalizer and no template, and all 60 of its added tokens are
+special. Its repository also ships the vocabulary for `tiktoken`; all 1697 strings this replay carries get the
+same ids from both files.
+
 `tests/test_swap_replay.py` checks that all 158 frozen prompts get the base model's token ids from the
 handler, and again after the round trip. Set `LLAMA3_TOKENIZER=llama3.json` to run it on the real file, as CI does.
 
@@ -156,22 +163,24 @@ curl -fsSL -o llama3.json https://huggingface.co/NousResearch/Meta-Llama-3-8B/re
 curl -fsSL -o qwen2.json https://huggingface.co/Qwen/Qwen2-7B/resolve/453ed1575b739b5b03ce3758b23befdb0967f40e/tokenizer.json
 curl -fsSL -o qwen4.json https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/c93e56b88723044caa5fb44d752795e41f7a0cc8/tokenizer-compat/tokenizer.json
 curl -fsSL -o gemma4.json https://huggingface.co/google/gemma-4-12B-it/resolve/43c9d014b231474fa7212dbb48a762566c2b255d/tokenizer.json
+curl -fsSL -o inkling2.json https://huggingface.co/thinkingmachines/Inkling-2-Small/resolve/885d78bfca61a7e9a498e33cfa7ad35850533b8c/tokenizer.json
 sha256sum -c <<'EOF'
 e134af98b985517b4f068e3755ae90d4e9cd2d45d328325dc503f1c6b2d06cc7  llama3.json
 f7c9b2dba4a296b1aa76c16a34b8225c0c118978400d4bb66bff0902d702f5b8  qwen2.json
 acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e  qwen4.json
 9788bdb6a021b3170357cd3587b5d622b1177561ad3c5bf43d73728fd71aeacb  gemma4.json
+7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6  inkling2.json
 EOF
 ```
 
 ## What 100% parity does and does not mean
 
 The replay runs offline on frozen bytes; it does not execute any swap model. 100% parity proves
-the pack's frozen evidence is self-consistent and, for the four models above, that it survives that
+the pack's frozen evidence is self-consistent and, for the five models above, that it survives that
 model's tokenizer. It says nothing about how any model would answer; the receipt carries that as
 `swap_scope`.
 
-Apart from those four tokenizers, a swap model is an input to no check: every other swap
+Apart from those five tokenizers, a swap model is an input to no check: every other swap
 re-derives the same frozen bytes and matches by construction. Swapping onto the pack's own frozen
 source model is refused; that is not a swap.
 
@@ -205,8 +214,8 @@ to `destructive` and updates the failure record that pins the results digest. It
 158 cases, grader, memory and probes. CI also runs the original pack through the same check as a
 negative control: 158 matches but only 155 passes must fail. `parity.json` covers Llama-3-8B and Qwen2-7B,
 the models with live receipts. The same job also runs the one-command gate, which needs every swap in
-`data/base-model-manifest.json` (now 4, with Qwen4-35B-A3B and Gemma-4-12B-it) to match the frozen
-baseline, and uploads its receipt as `g07-four-swap-gate-receipt`. The original receipts and the baseline
+`data/base-model-manifest.json` (now 5, with Qwen4-35B-A3B, Gemma-4-12B-it and Inkling-2-Small) to match the frozen
+baseline, and uploads its receipt as `g07-five-swap-gate-receipt`. The original receipts and the baseline
 used for live measurements have not changed. Neither reference measures model accuracy.
 
 ## The checked-in run

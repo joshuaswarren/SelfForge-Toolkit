@@ -32,6 +32,14 @@
         "url": "https://huggingface.co/google/gemma-4-12B-it/resolve/43c9d014b231474fa7212dbb48a762566c2b255d/tokenizer.json",
         "sha256": "9788bdb6a021b3170357cd3587b5d622b1177561ad3c5bf43d73728fd71aeacb"
       }
+    },
+    {
+      "id": "thinkingmachines/Inkling-2-Small",
+      "tokenizer": {
+        "file": "inkling2.json",
+        "url": "https://huggingface.co/thinkingmachines/Inkling-2-Small/resolve/885d78bfca61a7e9a498e33cfa7ad35850533b8c/tokenizer.json",
+        "sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6"
+      }
     }
   ]
 }

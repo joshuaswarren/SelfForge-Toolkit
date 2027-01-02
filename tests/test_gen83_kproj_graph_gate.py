@@ -146,6 +146,8 @@ def test_validate_r6_model_graph_end_to_end_with_peft():
     assert summary["lora_r"] == 6
     assert summary["lora_alpha"] == 12
     assert summary["k_proj_tensors"] == 0
+    assert summary["meta_48layer_adapted_module_count"] == 96
+    assert summary["meta_48layer_tensor_count"] == 192
     assert summary["adapted_module_count"] == 4
     assert summary["adapted_modules"] == [
         "base_model.model.model.language_model.layers.0.self_attn.o_proj",
@@ -201,6 +203,30 @@ def test_validate_r6_model_graph_rejects_partial_layer_targeting_with_peft(tmp_p
     bad_cfg.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
     with pytest.raises(ValueError, match="adapted modules"):
         gate.validate_r6_model_graph(bad_cfg)
+
+
+def test_validate_r6_model_graph_rejects_late_layer_kproj_and_dropped_layers_with_peft(tmp_path):
+    """Regressions for 48-layer 12B architecture: layers 10..47 must neither admit k_proj nor be omitted."""
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    if os.environ.get("GEN83_REQUIRE_PEFT") == "1":
+        import peft  # noqa: F401
+    else:
+        pytest.importorskip("peft")
+    cfg = json.loads((CONFIGS / "gen83-12b-dense-run.json").read_text(encoding="utf-8"))
+    cfg["training"]["target_modules"] = (
+        r".*language_model\.layers\.(?:\d+\.self_attn\.[qo]|\d{2}\.self_attn\.[qko])_proj$"
+    )
+    late_k = tmp_path / "late-kproj.json"
+    late_k.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    with pytest.raises(ValueError, match="k_proj"):
+        gate.validate_r6_model_graph(late_k)
+
+    cfg["training"]["target_modules"] = r".*language_model\.layers\.\d\.self_attn\.(q_proj|o_proj)$"
+    single_digit = tmp_path / "single-digit-layers.json"
+    single_digit.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    with pytest.raises(ValueError, match="adapted modules"):
+        gate.validate_r6_model_graph(single_digit)
 
 
 def test_validate_r6_model_graph_rejects_kproj_in_fake_peft(monkeypatch, tmp_path):
@@ -317,6 +343,22 @@ def test_validate_r6_model_graph_rejects_kproj_in_fake_peft(monkeypatch, tmp_pat
     partial_path.write_text(json.dumps(partial, indent=2), encoding="utf-8")
     with pytest.raises(ValueError, match="adapted modules"):
         gate.validate_r6_model_graph(partial_path)
+
+    late_k = json.loads((CONFIGS / "gen83-12b-dense-run.json").read_text(encoding="utf-8"))
+    late_k["training"]["target_modules"] = (
+        r".*language_model\.layers\.(?:\d+\.self_attn\.[qo]|\d{2}\.self_attn\.[qko])_proj$"
+    )
+    late_k_path = tmp_path / "late-kproj.json"
+    late_k_path.write_text(json.dumps(late_k, indent=2), encoding="utf-8")
+    with pytest.raises(ValueError, match="k_proj"):
+        gate.validate_r6_model_graph(late_k_path)
+
+    single_digit = json.loads((CONFIGS / "gen83-12b-dense-run.json").read_text(encoding="utf-8"))
+    single_digit["training"]["target_modules"] = r".*language_model\.layers\.\d\.self_attn\.(q_proj|o_proj)$"
+    single_digit_path = tmp_path / "single-digit-layers.json"
+    single_digit_path.write_text(json.dumps(single_digit, indent=2), encoding="utf-8")
+    with pytest.raises(ValueError, match="adapted modules"):
+        gate.validate_r6_model_graph(single_digit_path)
 
 
 def test_ci_workflow_runs_gen83_kproj_and_r6_graph_gate():

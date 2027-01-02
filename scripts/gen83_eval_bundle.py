@@ -190,6 +190,32 @@ def run_canary(endpoint: str, model: str, path: Path, *, check: Any | None = Non
     return out
 
 
+_OK_ROW_STATUSES = frozenset({"ok", "pass", "passed", "fail", "failed", "complete", "completed", "success", "succeeded", "done"})
+
+
+def _is_nonzero_marker(value: Any) -> bool:
+    if value is None or value is False:
+        return False
+    if type(value) is int:
+        return value != 0
+    if isinstance(value, (list, dict, str)):
+        return bool(value)
+    return True
+
+
+def _validate_optbench_row(row: dict[str, Any], where: str) -> None:
+    verdict = row.get("verdict")
+    if verdict not in ("pass", "fail"):
+        raise ValueError(f"{where}: verdict must be 'pass' or 'fail', got {verdict!r}")
+    if "status" in row:
+        status = row["status"]
+        if not (isinstance(status, str) and status.strip().lower() in _OK_ROW_STATUSES):
+            raise ValueError(f"{where}: invalid status {status!r}")
+    for key in ("skipped", "skip", "errored", "errors", "error"):
+        if key in row and _is_nonzero_marker(row[key]):
+            raise ValueError(f"{where}: skipped/errored row not allowed ({key}={row[key]!r})")
+
+
 def run_v5h(endpoint: str, model: str, *, device: str = "cuda") -> list[dict[str, Any]]:
     """Run the 42 held-out tasks through optbench_v5_eval.run_task_eval.
 
@@ -215,6 +241,7 @@ def run_v5h(endpoint: str, model: str, *, device: str = "cuda") -> list[dict[str
             task, lambda messages, max_tokens: v5_eval.chat_with_usage(
                 endpoint, model, messages, max_tokens),
             verify_fn, turns=1, max_tokens=8192)
+        _validate_optbench_row(result, f"OptBench-v5h row {task.task_id!r}")
         row = {"task_id": task.task_id,
                "passed": result.get("verdict") == "pass",
                "verdict": result.get("verdict"),
@@ -236,7 +263,8 @@ def load_v4_receipt(path: Path) -> list[dict[str, Any]]:
         raise ValueError(f"OptBench-v4 receipt must cover exactly {sorted(gate.EXPECTED[gate.V4])}")
     normalized: list[dict[str, Any]] = []
     for r in rows:
-        passed = r.get("verdict") == "pass"
+        _validate_optbench_row(r, f"OptBench-v4 row {r.get('task_id')!r}")
+        passed = r["verdict"] == "pass"
         if "solved" in r:
             if type(r["solved"]) is not bool:
                 raise ValueError(f"OptBench-v4 row {r.get('task_id')!r}: solved must be a boolean")

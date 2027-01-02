@@ -96,6 +96,24 @@ def test_load_v4_receipt_normalizes_verdict_and_rejects_short(tmp_path):
         producer.load_v4_receipt(short)
 
 
+@pytest.mark.parametrize("bad_patch,match", [
+    ({"verdict": "skipped"}, "verdict must be"),
+    ({"verdict": "error"}, "verdict must be"),
+    ({"status": "skipped"}, "invalid status"),
+    ({"status": None}, "invalid status"),
+    ({"skipped": True}, "skipped/errored"),
+    ({"error": "worker crash"}, "skipped/errored"),
+])
+def test_load_v4_receipt_rejects_skipped_errored_and_unrecognized_rows(tmp_path, bad_patch, match):
+    raw = [{"task_id": tid, "verdict": "pass", "solved": True, "speedup": 2.0}
+           for tid in sorted(gate.EXPECTED[gate.V4])]
+    raw[-1].update(bad_patch)
+    path = tmp_path / "bad_v4.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in raw), encoding="utf-8")
+    with pytest.raises(ValueError, match=match):
+        producer.load_v4_receipt(path)
+
+
 def test_run_v5h_preserves_verifier_error_reason(monkeypatch):
     import types
 

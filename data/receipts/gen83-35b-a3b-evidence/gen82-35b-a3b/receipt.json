@@ -1,0 +1,7 @@
+{
+  "schema": "gen83-eval-receipt/1",
+  "family": "35B-A3B",
+  "generation": "8.2",
+  "artifact_sha256": "66988b61393bedce077d7ab8e21dadd51f09f1d30c7e1026bc65d9cc32de2617",
+  "eval_summary": "eval/summary.json"
+}

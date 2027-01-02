@@ -1,0 +1,17 @@
+{
+  "adapter_sha256": "66988b61393bedce077d7ab8e21dadd51f09f1d30c7e1026bc65d9cc32de2617",
+  "base": "Qwen/Qwen4-35B-A3B",
+  "canary_ok": true,
+  "coding_canary_50": 50,
+  "general_5": 4,
+  "name": "r6_70_15_15_d35",
+  "optbench_v4": 50,
+  "optbench_v5h": 38,
+  "p1": 136,
+  "p2": 142,
+  "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+  "seconds": 586.2,
+  "total": 157,
+  "voice": 9,
+  "voice_ok": false
+}

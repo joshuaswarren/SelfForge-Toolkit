@@ -44,6 +44,21 @@ jobs:
       # The gate is only trusted once it has held every planted-broken bundle.
       - name: negative-control (one broken bundle per rule, each must hold)
         run: python3 scripts/gen83_ci_gate.py negative-control
+      - name: promotion artifact manifest negative-control (missing 12B checkpoint must fail)
+        run: python3 scripts/gen83_promotion_pipeline.py negative-control
+      - name: emit Gen-8.3 promotion artifact manifest
+        run: python3 scripts/gen83_promotion_pipeline.py manifest build --out "$RUNNER_TEMP/gen83-promotion-manifest.json"
+      - name: upload Gen-8.3 promotion artifact manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: gen83-promotion-artifact-manifest
+          path: ${{ runner.temp }}/gen83-promotion-manifest.json
+          retention-days: 14
+          if-no-files-found: error
+      - name: verify committed Gen-8.3 promotion artifact manifest (12B-Dense, 30B-Dense, 35B-A3B checkpoints)
+        run: python3 scripts/gen83_promotion_pipeline.py manifest verify
+      - name: verify 12B-Dense Forge training schedule dry-run
+        run: python3 scripts/gen83_promotion_pipeline.py train --size 12B-Dense --dry-run
       - name: check all three Gen-8.3 sizes (OptBench > Gen-8.2, canary >= 48/50, 0 prefix leaks)
         id: gate
         env:

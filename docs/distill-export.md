@@ -193,7 +193,9 @@ before the next one is read. The first unit without a pass aborts the run: exit
 before it and the verifier's receipt for the failed unit. A later run to the
 same directory removes that file first. On success, `receipt.json` names the
 gate as the prescreened oracle (`oracle.prescreened`) and counts the passes
-per oracle under `sampler.oracle`.
+per oracle under `sampler.oracle`. The artifact carries the same
+`SHA256SUMS`, sealed over the SFT files and that final `receipt.json`, so
+`(cd runs/sft && sha256sum -c SHA256SUMS)` verifies it without the sources.
 
 CUDA and Metal units need `--allow-kernel-execution` on an isolated host with
 that device, so one run cannot mix the two backends. `--dry-run` uses synthetic

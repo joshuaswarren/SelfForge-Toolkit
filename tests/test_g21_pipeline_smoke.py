@@ -209,6 +209,9 @@ def test_sampler_to_verifier_to_distill_end_to_end_dry_run(tmp_path, monkeypatch
         sft_rows = [json.loads(line) for line in data.splitlines()]
         assert len(sft_rows) == 6
         assert [row["trace_sha256"] for row in sft_rows] == [t["trace_sha256"] for t in sampled_traces]
+    # The sampler export finalises its receipt after the exporter sealed the
+    # sums; the published SHA256SUMS must still verify against every file.
+    _verify_sha256sums(replay_dir)
 
     # Stage 3a: 300-unit CUDA + Metal dry-run sampler-to-distill export.
     dry_run_dir = tmp_path / "dry-run-sft"
@@ -231,6 +234,7 @@ def test_sampler_to_verifier_to_distill_end_to_end_dry_run(tmp_path, monkeypatch
         sft_bytes = (dry_run_dir / Path(entry["out"]).name).read_bytes()
         assert hashlib.sha256(sft_bytes).hexdigest() == entry["sha256"]
         assert len(sft_bytes.splitlines()) == 300
+    _verify_sha256sums(dry_run_dir)
 
     # Stage 3b: 300-rollout gate -> checksummed, source-bound 12B/35B SFT artifact + --verify.
     # Expand the 6 sandbox-verified passes to 300 uniquely keyed rollouts preserving

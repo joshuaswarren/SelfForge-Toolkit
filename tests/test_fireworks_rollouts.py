@@ -81,6 +81,35 @@ def test_dry_run_writes_300_distinct_verified_examples_per_student(tmp_path):
             assert row["text"] == row["prompt"] + row["completion"]
 
 
+def test_dry_run_publishes_sums_that_verify_against_every_file(tmp_path):
+    """SHA256SUMS must describe the artifact as published, receipt included.
+
+    main() finalises receipt.json (sampler.dry_run, absolute out paths) after
+    write_outputs has already sealed the sums. Without a second seal the
+    published SHA256SUMS fails sha256sum -c on the artifact's own receipt, so
+    integrity cannot be checked without the sources.
+    """
+    out = tmp_path / "g21"
+    subprocess.run(
+        [sys.executable, str(ROOT / "scripts/fireworks_rollouts.py"),
+         "--dry-run", "--out-dir", str(out)],
+        cwd=tmp_path, capture_output=True, text=True, check=True,
+    )
+    # The published receipt is the finalised one, not the exporter's draft.
+    assert json.loads((out / "receipt.json").read_text())["sampler"]["dry_run"] is True
+    # SHA256SUMS lists exactly the files it can verify: the SFTs and the receipt.
+    listed = {line.split("  ", 1)[1]: line.split("  ", 1)[0] for line in
+              (out / "SHA256SUMS").read_text().splitlines()}
+    assert set(listed) == {p.name for p in out.iterdir() if p.name != "SHA256SUMS"}
+    for name, digest in listed.items():
+        assert hashlib.sha256((out / name).read_bytes()).hexdigest() == digest, name
+    # sha256sum -c reads the file the same way it would in a shell.
+    checked = subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=out,
+                             capture_output=True, text=True)
+    assert checked.returncode == 0, checked.stderr + checked.stdout
+    assert "receipt.json: OK" in checked.stdout
+
+
 def test_failed_oracle_aborts_the_export_with_a_named_receipt(monkeypatch, tmp_path, capsys):
     sample = rollouts._synthetic_rollout
     asked = []

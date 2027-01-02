@@ -651,6 +651,15 @@ jobs:
           python scripts/gen83_kproj_graph_gate.py check
           python -m pytest -v tests/test_gen83_kproj_graph_gate.py
 
+      # G21 train config: the committed 594B Inkling 2 Small attention-only LoRA
+      # YAML must satisfy its JSON Schema (all four trace sources, attention-only
+      # scope), agree with the Fireworks preset, and every pin, cross-receipt,
+      # verified row count, the split fingerprint and the zero-overlap audit must
+      # recompute from the checkout. Always runs, whatever pytest files Squeal
+      # selects, so a YAML-, schema- or trace-only edit cannot skip it.
+      - name: G21 594B attention-only LoRA training config validates against its schema
+        run: python scripts/validate_g21_train_config.py --receipt "$RUNNER_TEMP/g21-train-config-validation.json"
+
   # G27 zero-OOM KV gate: the committed sizing receipt must recompute from the
   # checkout and every recommended 16 GB plan must stay inside the usable
   # budget. Always runs (stdlib only): squeal's python selection never sees

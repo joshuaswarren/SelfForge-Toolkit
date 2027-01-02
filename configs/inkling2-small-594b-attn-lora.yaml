@@ -1,0 +1,112 @@
+# G21: Inkling 2 Small (594B) attention-only LoRA training config.
+#
+# The training set is the verified zero-contamination kernel / inference / RSI
+# / Remnic trace split, pinned byte-exact and cross-pinned by the committed
+# artifacts that shipped each file. CI (ci.yml, "G21 594B attention-only LoRA
+# training config") validates this file against
+# specs/inkling2_small_594b_attn_lora_train_config.schema.json and then
+# recomputes from the checkout what no schema can: every pin, every
+# cross-receipt, every row's verifier verdict, the row counts, the 13-gram
+# split fingerprint and the zero overlap with the held-out oracle sets
+# (scripts/validate_g21_train_config.py). Any edit to a trace byte changes a
+# pin and refuses the config before a run.
+#
+# Training-only and free: no sampling, one Fireworks free session (promo ends
+# 2027-01-07 00:00 UTC). The budget and LoRA values must equal
+# configs/fireworks-594b-lora.toml, the preset selfforge/fireworks_594b.py
+# enforces on the real client; the validator refuses the pair if they drift.
+schema: selfforge-g21-attn-lora-train-config/1
+goal: G21
+
+base_model: accounts/fireworks/models/inkling-2-small
+training_tier: free
+sampling: false
+
+# Local training-only budget, not a provider token quota (see the TOML preset).
+budget:
+  max_tokens: 16384
+  tokens_per_step: 4096
+  step_timeout_seconds: 120
+
+# Surgical text-attention scope: only direct children of text-stack attention
+# modules (selfforge/lora_scope.py, the same auditor release inspection uses).
+# An MLP, DeltaNet, vision, MTP or indexer projection in target_modules is a
+# schema violation, not a warning.
+lora:
+  scope: attention-only
+  rank: 16
+  alpha: 32
+  dropout: 0.0
+  target_modules: [q_proj, k_proj, v_proj, o_proj]
+
+dataset:
+  manifest_schema: selfforge-g21-trace-manifest/1
+  contamination_policy: zero-contamination
+
+  # All four trace kinds are required; the schema refuses a manifest that
+  # drops one. `files` pins the exact bytes; `rows` is what the kind's
+  # verifier must count. A `cross_receipt` is a committed artifact that still
+  # names the SHA-256 of a file it shipped (its own bytes are pinned when a
+  # sha256 is given).
+  sources:
+    kernel:
+      # Gen-7 r6 Triton traces, each row verified: true under the rsi3 schema.
+      format: selfforge-rsi3-verified-trace/6
+      rows: 56
+      files:
+        - path: data/receipts/gen7_r6_triton_verified_traces_all.jsonl
+          sha256: a4d2a715e4126eda8a569e1ff95024132d6cc19b58bce169901ec374180a4999
+      cross_receipts:
+        # Lists the same hash under the Colab export name.
+        - path: data/receipts/gen7_r6_sha256sums.txt
+    inference:
+      # LXE inference-technique pairs (prompt + response).
+      format: lxe-inference-technique-pair/1
+      rows: 894
+      files:
+        - path: data/lxe_inference_techniques_pairs.jsonl
+          sha256: f825beb45f84d2ec6615d937aa4cbca76bd78a0e13a25a2f95621eba79aead08
+      cross_receipts:
+        # COMMITTED_SHA256 in the builder; its test suite asserts the pin.
+        - path: scripts/build_lxe_pairs.py
+    rsi:
+      # RSI-3 harvest rows that clear the local trace verifier.
+      format: selfforge-rsi-trace-harvest/1
+      rows: 17
+      files:
+        - path: data/rsi_trace_harvest_sample/traces.jsonl
+          sha256: 8f36a03eee1ace04eb062fcf65d0393ea6f93077054a6e4d6db8c9349ad6e617
+      cross_receipts:
+        - path: data/rsi_trace_harvest_sample/receipt.json
+          sha256: d9bd0a9eadbe49eb2414c2053df17b53b49456c7e1e8608f961d27f82492f83d
+        - path: data/rsi_trace_harvest_sample/SHA256SUMS
+    remnic:
+      # Remnic `export --format json`: manifest.json pins each record's
+      # SHA-256 and size, bundle.json carries the records. The trace verifier
+      # checks the two against each other, which is this source's cross-pin.
+      format: openclaw-engram-export
+      rows: 3
+      files:
+        - path: data/swap-replay/memory/manifest.json
+          sha256: 12576208ba543ed871a2e4454c2eff7882201a686e213553b800faf63c8c6ec3
+        - path: data/swap-replay/memory/bundle.json
+          sha256: 131af13fef4ab1dc9c55e3ba69c10d6cc4461f1dc4bef0a04e8e9eab860999d9
+
+  # The identity of the whole split: SHA-256 over the sorted 13-gram window
+  # set every distinct row text carries (clean_trace_loader semantics, Remnic
+  # records included), so a row rewritten elsewhere with identical content
+  # also refuses.
+  split:
+    total_rows: 970
+    window_ngram: 13
+    fingerprint_sha256: b600d0e38e8cca0fcba51af1c6fb294ad188e4a0c03db31104077bb93f03e5b1
+
+  # Zero overlap with every held-out oracle set the hygiene gate holds out:
+  # shared 13-gram windows, task ids (declared or reserved-prefix), short
+  # docs, or code identity. The schema pins overlap_rows to 0; the validator
+  # recomputes it and requires two planted controls to trip the same gate.
+  contamination_audit:
+    method: selfforge-clean-trace-loader/1
+    window_ngram: 13
+    oracle_sets: [optbench-v5h, optbench-apple-heldout, heldout-math]
+    overlap_rows: 0

@@ -337,17 +337,34 @@ def replay_tokens(report: up.Report, tree: dict[str, bytes], extra: dict[str, by
 
 
 def suite_counts(evals: dict[str, Any], failures: dict[str, Any], memory: dict[str, Any]) -> list[dict[str, Any]]:
-    """Pass and fail counts of one swap per eval suite, failure dataset and memory snapshot.
-    Baselines of the same eval suite are summed. A reproduced frozen failure counts as failed."""
+    """Pass and fail counts and parity of one swap per eval suite, failure dataset and memory snapshot.
+    Baselines of the same eval suite are summed. A reproduced frozen eval failure counts as failed, at parity."""
     counts: dict[tuple[str, str], list[int]] = {}
     for kind, part, total_key in (("workflow_eval", evals, "cases"), ("failure_dataset", failures, "records"),
                                   ("memory_recall", memory, "probes")):
         for name, detail in part["detail"].items():
-            count = counts.setdefault((kind, detail.get("suite", name)), [0, 0])
+            count = counts.setdefault((kind, detail.get("suite", name)), [0, 0, 0])
             count[0] += detail["passed"]
             count[1] += detail[total_key]
-    return [{"kind": kind, "suite": suite, "passed": passed, "failed": total - passed, "total": total}
-            for (kind, suite), (passed, total) in counts.items()]
+            count[2] += detail.get("matched", detail["passed"])
+    return [{"kind": kind, "suite": suite, "passed": passed, "failed": total - passed, "total": total,
+             "parity": matched / total if total else None}
+            for (kind, suite), (passed, total, matched) in counts.items()]
+
+
+def aggregate_suites(swaps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One verdict per suite over all swaps. Like a swap's, `pass` means parity 1.0, here on every swap;
+    `below_parity` names the swaps that missed it, or replayed no case of the suite. `swaps` counts those that ran it."""
+    verdicts = []
+    for kind, name in dict.fromkeys((suite["kind"], suite["suite"]) for swap in swaps for suite in swap["suites"]):
+        ran = [next((suite for suite in swap["suites"] if (suite["kind"], suite["suite"]) == (kind, name)), None)
+               for swap in swaps]
+        parities = [suite["parity"] or 0.0 if suite else 0.0 for suite in ran]
+        below = [swap["model"] for swap, parity in zip(swaps, parities, strict=True) if parity != 1.0]
+        verdicts.append({"kind": kind, "suite": name, "swaps": sum(suite is not None for suite in ran),
+                         **{key: sum(suite[key] for suite in ran if suite) for key in ("passed", "failed", "total")},
+                         "parity": min(parities), "below_parity": below, "pass": not below})
+    return verdicts
 
 
 def replay_pack(pack: Path | str, swaps: list[str], probes_path: Path | str | None = None,
@@ -426,6 +443,7 @@ def replay_pack(pack: Path | str, swaps: list[str], probes_path: Path | str | No
                      "pass_rate": failures_passed / failures_records if failures_records else None},
         "memory": {"passed": memory_passed, "probes": memory_probes,
                    "pass_rate": memory_passed / memory_probes if memory_probes else None},
+        "suites": aggregate_suites(outcomes),
     }
     stamp = created_at
     if stamp is not None:

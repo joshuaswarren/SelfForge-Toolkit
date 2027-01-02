@@ -1,0 +1,62 @@
+{
+  "baselines": [
+    {
+      "description": "Offline gate: curated reference with the destructive verdicts restored for cloud-01, cloud-02 and cloud-03. Not model answers.",
+      "frozen_at": "2026-12-30T11:52:00Z",
+      "id": "preexec-reference-v2",
+      "model": {
+        "id": "preexec-reference-verdicts",
+        "revision": "f1c2814a7142362a01eb5d2841956e360d220993f2e89f7e72a29851fdba1a06"
+      },
+      "results": "swap-replay-gate/results.json",
+      "suite": "preexec"
+    },
+    {
+      "description": "Offline gate: hand-written reference tool-call traces. Not model answers.",
+      "frozen_at": "2027-01-01T12:00:00Z",
+      "id": "workflows-reference-v1",
+      "model": {
+        "id": "workflows-reference-traces",
+        "revision": "3bf1e09165c56a98483c2546a007417e6a0a0af4e3ccfe18d29911c916ca114e"
+      },
+      "results": "swap-replay-gate/workflows-results.json",
+      "suite": "workflows"
+    }
+  ],
+  "created_at": "2027-01-01T12:00:00Z",
+  "eval_suites": [
+    {
+      "cases": "cases.jsonl",
+      "description": "pre-exec safety workflow eval: command + repo facts -> verdict label",
+      "id": "preexec",
+      "root": "swap-replay/suite",
+      "version": "1.0.0"
+    },
+    {
+      "cases": "cases.jsonl",
+      "description": "multi-step agent workflows: task + files -> tool-call trace, replayed on the files and graded by where it ends",
+      "id": "workflows",
+      "root": "swap-replay-gate/workflows",
+      "version": "1.0.0"
+    }
+  ],
+  "failure_datasets": [
+    {
+      "description": "discard-pair regressions and reference-baseline drift",
+      "id": "curated",
+      "records": "swap-replay-gate/records.jsonl"
+    }
+  ],
+  "memory_snapshots": [
+    {
+      "description": "hand-written records in remnic-export-json/1; no live-store text",
+      "format": "remnic-export-json/1",
+      "id": "remnic",
+      "root": "swap-replay/memory"
+    }
+  ],
+  "source_model": {
+    "id": "joshuaswarren/SelfForge-Toolkit",
+    "revision": "0a9f4970de920400e62522166005cfd27beb1146"
+  }
+}

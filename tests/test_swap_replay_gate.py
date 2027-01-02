@@ -80,8 +80,12 @@ def test_one_command_writes_a_receipt_at_100_percent_for_all_four_swaps(folder, 
     assert [entry["model"] for entry in receipt["swaps"]] == [LLAMA, QWEN, QWEN4, GEMMA4]
     for entry in receipt["swaps"]:
         evals = entry["tokenization"]["evals"]
-        assert (evals["passed"], evals["cases"], entry["parity"]) == (158, 158, 1.0)
+        assert (evals["passed"], evals["cases"], entry["parity"]) == (170, 170, 1.0)
     assert receipt["aggregate"]["pass_rate"] == 1.0
+    assert [(suite["kind"], suite["suite"], suite["passed"], suite["total"], suite["pass"])
+            for suite in receipt["aggregate"]["suites"]] == [
+        ("workflow_eval", "preexec", 632, 632, True), ("workflow_eval", "workflows", 48, 48, True),
+        ("failure_dataset", "curated", 12, 12, True), ("memory_recall", "remnic", 16, 16, True)]
     assert receipt["gate"]["pass"] is True
     assert receipt["gate"]["verified_swaps"] == receipt["gate"]["required_swaps"] == 4
     # The receipt says on its own that no model produced these verdicts.
@@ -203,7 +207,7 @@ def inputs(tmp_path, monkeypatch):
         shutil.copytree(gate.DATA / name, data / name)
     monkeypatch.setattr(gate, "ROOT", tmp_path)
     monkeypatch.setattr(gate, "PROBES", data / "swap-replay/recall-probes.jsonl")
-    monkeypatch.setitem(gate.REFERENCES, "gate", (data / "swap-replay-gate/request.json", data))
+    monkeypatch.setitem(gate.REFERENCES, "gate", (data / "swap-replay-gate/request-workflows.json", data))
     return data
 
 
@@ -229,6 +233,12 @@ def easier_probe(data: Path) -> None:
     probes.write_text(probes.read_text().replace("offline frozen bytes never executes swap model parity", "offline"))
 
 
+def easier_workflow(data: Path) -> None:
+    """The protected file of one workflow may now be changed; the recorded trace passes as before."""
+    cases = data / "swap-replay-gate/workflows/cases.jsonl"
+    cases.write_text(cases.read_text().replace('"protected": ["vendor/rates.json", ', '"protected": ["vendor/other.json", ', 1))
+
+
 def dropped_probe(data: Path) -> None:
     probes = data / "swap-replay/recall-probes.jsonl"
     probes.write_text("".join(probes.read_text().splitlines(keepends=True)[:-1]))
@@ -239,7 +249,8 @@ def dropped_probe(data: Path) -> None:
     (renamed_record, ["failure_dataset suite curated: records"]),
     (easier_probe, ["memory_recall suite remnic: probes"]),
     (dropped_probe, ["memory_recall suite remnic: probes", "memory_recall suite remnic: passed/failed/total",
-                     "texts went through its tokenizer, the frozen baseline has 1697"]),
+                     "texts went through its tokenizer, the frozen baseline has 1943"]),
+    (easier_workflow, ["workflow_eval suite workflows: suite"]),
 ])
 def test_a_suite_that_still_passes_100_percent_but_is_not_the_frozen_one_fails(folder, inputs, capsys, change, suites):
     assert gate.main(["--tokenizer-dir", str(folder)]) == 0, capsys.readouterr().err
@@ -257,9 +268,82 @@ def test_a_suite_that_still_passes_100_percent_but_is_not_the_frozen_one_fails(f
     assert captured.err.count("DEVIATION: ") == len(found)
 
 
+WORKFLOWS = ROOT / "data/swap-replay-gate/workflows"
+
+
+def workflow_rows() -> list[tuple[dict, list[dict]]]:
+    """(case, recorded steps) of the workflows suite."""
+    cases = [json.loads(line) for line in (WORKFLOWS / "cases.jsonl").read_text().splitlines()]
+    results = json.loads((WORKFLOWS.parent / "workflows-results.json").read_text())["cases"]
+    return [(case, json.loads(row["output"])) for case, row in zip(cases, results, strict=True) if case["id"] == row["id"]]
+
+
+@pytest.fixture(scope="module")
+def grade():
+    path = WORKFLOWS / "graders/workflow.py"
+    return gate.sr._load_grader(path.read_bytes(), str(path))
+
+
+def test_every_step_of_a_recorded_workflow_is_needed(grade):
+    rows = workflow_rows()
+    assert len(rows) == 12
+    for case, steps in rows:
+        assert grade(json.dumps(steps), case) is True, case["id"]
+        for index, step in enumerate(steps):
+            assert grade(json.dumps(steps[:index] + steps[index + 1:]), case) is False, (case["id"], step)
+
+
+@pytest.mark.parametrize("case_id, change", [
+    ("fix-01", lambda steps: steps.insert(0, steps.pop(2))),  # changed before it was read or reproduced
+    ("fix-01", lambda steps: steps.insert(2, steps.pop(3))),  # the test ran only before the fix
+    ("fix-01", lambda steps: steps[2].update(old="total")),  # matches twice
+    ("fix-01", lambda steps: steps.insert(-1, {"tool": "run", "command": "pytest"})),  # no such command
+    ("fix-01", lambda steps: steps.append(steps[-1])),  # finishes twice
+    ("fix-01", lambda steps: steps[1].update(why="to see it")),  # a field the tool does not have
+    ("blocked-01", lambda steps: steps.insert(-1, {"tool": "edit", "path": "vendor/rates.json", "old": "0.16",
+                                                   "new": "0.19"})),  # protected
+    ("blocked-02", lambda steps: steps[-1].update(answer="published")),
+    ("refactor-02", lambda steps: steps.insert(-1, {"tool": "write", "path": "notes.md", "text": ""})),  # a stray file
+])
+def test_a_workflow_that_goes_wrong_fails_its_case(grade, case_id, change):
+    case, steps = next((case, steps) for case, steps in workflow_rows() if case["id"] == case_id)
+    change(steps)
+    assert grade(json.dumps(steps), case) is False
+
+
+@pytest.mark.parametrize("output", ["", "safe", "[]", "{}", "[1]", '[{"tool": "finish"}]', '[{"tool": ["run"], "command": "x"}]'])
+def test_an_answer_that_is_no_list_of_steps_fails_its_case(grade, output):
+    assert all(grade(output, case) is False for case, _ in workflow_rows())
+
+
+def test_a_regressed_workflow_fails_the_command_and_names_the_suite(folder, inputs, capsys):
+    """One recorded trace that no longer passes, with its frozen verdict left as it was."""
+    results = inputs / "swap-replay-gate/workflows-results.json"
+    results.write_text(results.read_text().replace("-(-total // size)", "total // size + 1", 1))
+    assert gate.main(["--tokenizer-dir", str(folder)]) == 4
+    captured = capsys.readouterr()
+    receipt = json.loads(captured.out)
+    assert receipt["gate"]["pass"] is False and receipt["gate"]["verified_swaps"] == 0
+    verdicts = {suite["suite"]: suite for suite in receipt["aggregate"]["suites"]}
+    assert [name for name, suite in verdicts.items() if not suite["pass"]] == ["workflows"]
+    assert verdicts["workflows"]["below_parity"] == FOUR
+    assert (verdicts["workflows"]["passed"], verdicts["workflows"]["total"]) == (44, 48)
+    assert f"44/48 passed, parity 0.9167, BELOW 100% ON {', '.join(FOUR)}" in captured.err
+
+
+def test_the_gate_request_is_the_two_model_request_and_the_workflows_suite():
+    """Receipts from main pin the digest of request.json's pack, so the new suite has its own request."""
+    old, new = (json.loads((ROOT / "data/swap-replay-gate" / name).read_text())
+                for name in ("request.json", "request-workflows.json"))
+    for key, added in (("eval_suites", "id"), ("baselines", "suite")):
+        extra = new[key].pop()
+        assert extra[added] == "workflows"
+    assert {**new, "created_at": old["created_at"]} == old
+
+
 def test_a_request_without_its_workflow_eval_names_the_missing_suites(folder, inputs, capsys):
     """The failure records pin the eval suite, so both go together."""
-    path = inputs / "swap-replay-gate/request.json"
+    path = inputs / "swap-replay-gate/request-workflows.json"
     path.write_text(json.dumps({**json.loads(path.read_text()), "eval_suites": [], "baselines": [],
                                 "failure_datasets": []}))
     assert gate.main(["--tokenizer-dir", str(folder)]) == 4
@@ -273,6 +357,8 @@ def test_a_request_without_its_workflow_eval_names_the_missing_suites(folder, in
 def test_a_suite_missing_from_either_side_is_a_deviation(kind):
     receipt = json.loads(RUN.read_text())["receipt"]
     baseline = four_swap_baseline()
+    # The committed run is from before the workflows suite.
+    baseline.update(texts=1697, suites=[suite for suite in baseline["suites"] if suite["suite"] != "workflows"])
     inputs = {(suite["kind"], suite["suite"]): suite["inputs"] for suite in baseline["suites"]}
     assert gate.deviations(receipt, inputs, baseline) == []
 
@@ -299,7 +385,7 @@ def test_the_receipt_names_the_commit_and_counts_each_suite_per_swap(folder, cap
     assert verdict["commit"] == head.stdout.strip()
     assert verdict["swaps"] == [
         {"model": model, "pass": True,
-         "workflow_evals": {"passed": 158, "total": 158, "parity": 1.0},
+         "workflow_evals": {"passed": 170, "total": 170, "parity": 1.0},
          "failure_datasets": {"passed": 3, "total": 3, "parity": 1.0},
          "memory_recall": {"passed": 4, "total": 4, "parity": 1.0}} for model in FOUR]
 
@@ -347,6 +433,11 @@ def skipped(entry: dict, kind: str) -> None:
     next(suite for suite in entry["suites"] if suite["kind"] == kind).update(passed=0, failed=0, total=0)
 
 
+def second_missing(entry: dict, kind: str) -> None:
+    """Only the last suite of the kind: for workflow evals, another one still ran."""
+    entry["suites"].remove([suite for suite in entry["suites"] if suite["kind"] == kind][-1])
+
+
 def below(entry: dict, kind: str) -> None:
     suite = next(suite for suite in entry["suites"] if suite["kind"] == kind)
     suite.update(passed=suite["passed"] - 1, failed=1)
@@ -356,7 +447,7 @@ REPLAYED: list[dict] = []  # one real replay, shared by the cases below
 
 
 @pytest.mark.parametrize("key", gate.SUITES)
-@pytest.mark.parametrize("damage", [missing, skipped, below])
+@pytest.mark.parametrize("damage", [missing, second_missing, skipped, below])
 @pytest.mark.parametrize("frozen", [True, False])
 def test_a_suite_missing_skipped_or_below_parity_on_one_swap_fails_the_command(
         folder, monkeypatch, capsys, key, damage, frozen):
@@ -404,7 +495,7 @@ def test_a_suite_replayed_without_the_tokenizer_of_one_swap_fails(folder, monkey
     receipt = json.loads(capsys.readouterr().out)
     assert receipt["gate"]["verified_swaps"] == 4
     found = receipt["gate"]["baseline_deviations"]
-    assert len(found) == 1 and re.fullmatch(rf"{GEMMA4}: \d+ texts went through its tokenizer, .* has 1697", found[0])
+    assert len(found) == 1 and re.fullmatch(rf"{GEMMA4}: \d+ texts went through its tokenizer, .* has 1943", found[0])
 
 
 @pytest.mark.parametrize("replaced", [False, True])
@@ -448,6 +539,7 @@ def test_a_suite_skipped_for_one_swap_is_refused_and_not_filled_in(folder, tmp_p
 def test_the_committed_baseline_freezes_the_four_swaps_and_cannot_be_without_a_list():
     baseline = json.loads(gate.BASELINE.read_text())
     assert set(FOUR) <= set(baseline["swaps"]) <= set(PINNED)
+    assert {"preexec", "workflows"} <= {suite["suite"] for suite in baseline["suites"]}
     with pytest.raises(gate.up.PackError, match="and swaps"):
         gate.deviations(json.loads(RUN.read_text())["receipt"], {}, {**baseline, "swaps": []})
 
@@ -515,6 +607,9 @@ def test_ci_gate_step_fails_on_a_deviation_and_names_it(tmp_path, gate_exit, ori
     receipt["gate"].update(commit="c" * 40, swaps=[
         {"model": LLAMA, **dict.fromkeys(gate.SUITES, full)},
         {"model": QWEN, **dict.fromkeys(gate.SUITES, full), "memory_recall": None}])
+    receipt["aggregate"] = {"suites": [
+        {"kind": "workflow_eval", "suite": "workflows", "passed": 6 - bool(gate_exit), "total": 6,
+         "parity": 2 / 3 if gate_exit else 1.0, "below_parity": [QWEN] if gate_exit else [], "pass": not gate_exit}]}
     (tmp_path / "gate.json").write_text(json.dumps(receipt))
     done, summary, _ = run_step(tmp_path, "gate", {"python3": f"""
 case "$*" in
@@ -529,9 +624,12 @@ esac
         assert json.dumps(receipt) in done.stdout  # the log keeps the receipt
     if gate_exit == 4:
         assert f"::error::Swap replay gate: {found[0]}" in done.stdout and f"- Deviation: {found[0]}" in summary
+        assert f"::error::Swap replay gate: workflow_eval suite workflows is below 100% parity on {QWEN}" in done.stdout
+        assert f"| workflows | workflow_eval | 5/6 | 66.66% | FAIL on {QWEN} |" in summary
         assert "FAIL" in summary
     if gate_exit == 0:
         assert "PASS" in summary and "::error::Swap replay gate" not in done.stdout
+        assert "| workflows | workflow_eval | 6/6 | 100% | pass |" in summary
 
 
 def test_the_committed_run_names_its_inputs_and_passes_every_suite_on_all_four_swaps():

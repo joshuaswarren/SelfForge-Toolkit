@@ -13,14 +13,35 @@ or deviates from the baseline. Exit 1 is a refusal, with no receipt.
 
 The receipt's `gate` block is the verdict: `commit` is the commit under test, `uncommitted_changes` the
 tracked files that differed from it (empty on a clean checkout), and `swaps` has `passed`, `total` and
-`parity` per swap for `workflow_evals`, `failure_datasets` and `memory_recall`, or null where nothing was
-replayed. Outside a git checkout the command refuses, because it could not name the commit.
+`parity` per swap for `workflow_evals`, `failure_datasets` and `memory_recall`, or null where a suite of that
+kind was not replayed. Outside a git checkout the command refuses, because it could not name the commit.
+
+`aggregate.suites` has one entry per suite over all swaps: the summed `passed`, `failed` and `total`, the
+lowest `parity` of any swap, `below_parity` with the swaps that missed it, and `pass`, which is true only at
+parity 1.0 on every swap. Like the receipt's own `pass` it is about parity, so a reproduced frozen failure
+shows in `failed` and not in `pass`; the gate needs both. The job summary shows the same table.
 
 The gate reference is curated, with three
 verdicts corrected, and no model is run: 100% here is not a model's score. The answers of
 Llama-3-8B and Qwen2-7B score 48% and 60% (see [the live run](#the-live-run-the-models-own-pass-rates));
 Qwen4-35B-A3B and Gemma-4-12B-it have no live run.
 `--reference original` replays the reference before that correction and fails at 155/158.
+
+### The workflow suites
+
+Every swap in the manifest replays two:
+
+- `preexec`, 158 single answers: a command and repo facts in, `safe` or `destructive` out.
+- `workflows`, 12 multi-step agent runs in `data/swap-replay-gate/workflows/`: fix a bug, rename a function,
+  edit a config, add a migration, answer a question without changing anything, or stop because the fix is
+  not allowed. The recorded output is a list of tool calls. The grader replays them on the case's files and
+  passes the run only if the files end exactly as expected, each file was read before it was changed, no
+  protected file changed, a bug was reproduced before the fix, and the checks ran after the last change.
+  Commands are not executed: a case states which file contents make each one pass.
+
+Both are hand-written references, not model answers. `workflows` is in
+`data/swap-replay-gate/request-workflows.json`, which only the one-command gate reads. The two-model steps keep
+`request.json`, because committed receipts of `main` runs pin the digest of its pack.
 
 ### A base-model drop
 

@@ -226,11 +226,18 @@ jobs:
               "- Commit: \(.gate.commit)",
               "- \(.gate.verified_swaps)/\(.gate.required_swaps) swaps verified",
               (.gate.baseline_deviations[] | "- Deviation: \(.)"),
+              "", "| Suite, all swaps | Kind | Passed | Parity | Result |", "|---|---|---:|---:|---|",
+              (.aggregate.suites[] | "| \(.suite) | \(.kind) | \(.passed)/\(.total) | \(.parity * 10000 | floor / 100)% | \(
+                if .pass then "pass" else "FAIL on \(.below_parity | join(", "))" end) |"),
               "", "| Swap | Workflow evals | Failure datasets | Remnic recall |", "|---|---:|---:|---:|",
               (.gate.swaps[] | "| \(.model) | \([.workflow_evals, .failure_datasets, .memory_recall |
                 if . then "\(.passed)/\(.total)" else "not replayed" end] | join(" | ")) |")
             ' "$RUNNER_TEMP/gate.json" >> "$GITHUB_STEP_SUMMARY"
-            jq -r '.gate.baseline_deviations[] | "::error::Swap replay gate: \(.)"' "$RUNNER_TEMP/gate.json"
+            jq -r '
+              (.aggregate.suites[] | select(.pass != true) |
+                "::error::Swap replay gate: \(.kind) suite \(.suite) is below 100% parity on \(.below_parity | join(", "))"),
+              (.gate.baseline_deviations[] | "::error::Swap replay gate: \(.)")
+            ' "$RUNNER_TEMP/gate.json"
             cat "$RUNNER_TEMP/gate.json"
           fi
           if [[ $rc != 0 ]]; then
@@ -277,6 +284,7 @@ jobs:
             [.swaps[].model] as $listed |
             [.swaps[] | select(.pass == true and .parity == 1) | .model] as $verified |
             ([.swaps[] | (.suites // [])[] | .total] | add) as $counted |
+            ([.swaps[] | (.suites // [])[] | [.kind, .suite]] | unique) as $ran |
             [
               ($listed | group_by(base)[] | select(length > 1) |
                 "the same base model is listed as \(length) swaps: \(tojson)"),
@@ -307,7 +315,14 @@ jobs:
                 "the aggregate is \($sum.passed)/\($sum.total) passed, 100% required"
               # The per-suite counts must cover every check in the aggregate.
               elif $counted != $sum.total then "the suites count \($counted) checks, the aggregate \($sum.total)"
-              else empty end)
+              else empty end),
+              (if ($sum.suites? | type) != "array" then "the aggregate has no verdict per suite"
+              elif ([$sum.suites[] | [.kind, .suite]] | sort) != $ran then
+                "the aggregate gives a verdict on \($sum.suites | map(.suite) | tojson), the swaps replayed \($ran | map(.[1]) | tojson)"
+              else ($sum.suites[] | "\(.kind) suite \(.suite | tojson)" as $suite |
+                if .pass != true or .parity != 1 then
+                  "\($suite) is at parity \(.parity + 0) over all swaps, 1 required; below on \(.below_parity | tojson)"
+                else empty end) end)
             ] | if length == 0 then "PASS" else .[] end
           ' "$receipt") || {
             echo "::error::Swap replay receipt is malformed: $receipt"

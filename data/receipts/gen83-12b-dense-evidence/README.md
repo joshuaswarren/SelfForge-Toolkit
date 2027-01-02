@@ -12,7 +12,7 @@ at its pinned path (docs/gen83-promotion-ci.md). Nothing here publishes anything
 | `gen82-12b-dense/` | The pinned Gen-8.2 12B-Dense baseline bundle (`gen83-eval-receipt/1`, generation 8.2): adapter `2d836286…`, full-157 evaluator outputs | final, validated with the gate's loader (v4 47/60, v5h 31/42) |
 | `holdout-audit/c60cd5fe-first-build.json` | Holdout audit of the corpus the first Gen-8.3 checkpoints trained on | final: 0 contamination hits, 19 exact duplicates → the gate's `_audit` **holds** |
 | `holdout-audit/91768e0d-rebuild.json` | Holdout audit of the rebuilt corpus (PR #647) | final: 729 in = 729 clean, 0 hits → `_audit` **passes** |
-| `gen83-12b-dense/` | The candidate bundle for the retrained 12B-Dense checkpoint | pending: the retrain and its full-157 eval (see below) |
+| `../gen83_12b_dense_forge_receipt.json` | Training receipt for the retrained 12B-Dense checkpoint | complete: Forge job `dh-b3b95143…` on corpus `91768e0d…`; recorded in the artifact manifest |
 
 ## Gen-8.2 baseline provenance
 
@@ -57,19 +57,15 @@ not yet fixed.
 
 ## Candidate: retrained 12B-Dense on the rebuilt corpus
 
-- Dispatched through the Forge queue with `configs/gen83-12b-dense-run.json`
-  (`free_only`, `budget_usd: 0`, Colab L4, `--budget-units 40`), job script
-  fetching config + corpus from the PR #647 branch. The merged receipt lands at
-  `data/receipts/gen83_12b_dense_forge_receipt.json`; the first checkpoint's
-  receipt (trained on `c60cd5fe…`) is kept under a dated name for provenance.
-- Evaluation: the unchanged Gen-8.2 harness (`sf82.tar`, same prompts, graders,
-  greedy decoding, two-turn repair and subprocess-isolated CUDA verification),
-  base bf16/sdpa on a single device, adapter attached from disk, batch 6 — the
-  12B arm's own settings — so the comparison with the baseline is paired.
-- Gate: `scripts/gen83_compare_and_promote.py --candidate 12B-Dense=<candidate>
-  --baseline 12B-Dense=gen82-12b-dense/receipt.json`; the per-family decision is
-  `models["12B-Dense"].decision`. The batch decision stays `hold` until the other
-  two sizes have candidate bundles.
+- Forge job `dh-b3b95143d31643fcba5f828a26c4981d` succeeded on Colab L4
+  (1.42 included units, $0 metered spend). See the
+  [training run](../../../docs/gen83-12b-dense-forge-run.md) for the checkpoint
+  hashes and the superseded run's provenance.
+- The int8 L4 full-157 evaluation reported in
+  [PR #647](https://github.com/joshuaswarren/SelfForge-Toolkit/pull/647) scored
+  105/157 versus 133/157 for the Gen-8.2 bf16 baseline. The evaluation bundle
+  is not included here. The result was **HOLD**; the training receipt and
+  artifact manifest are not promotion evidence.
 
 ## Publishing policy (unchanged)
 

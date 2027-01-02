@@ -51,12 +51,15 @@ def evidence(tmp_path, monkeypatch):
              base_weights_sha256=g44.WEIGHTS_SHA, adapter_sha256=g44.ADAPTER_SHA)
     base_receipt, adapted_receipt = base_dir / "receipt.json", adapted_dir / "receipt.json"
     for receipt, archive, adapter in ((base_receipt, base, None), (adapted_receipt, adapted, g44.ADAPTER_SHA)):
+        rows_sha = {suite: sha256((receipt.parent / f"{suite}.jsonl").read_bytes()).hexdigest()
+                    for suite in g44.gate.EXPECTED}
         _write(receipt, {"schema": g44.gate.INPUT_SCHEMA, "family": "12B-Dense", "base": g44.BASE,
                          "revision": g44.REVISION, "artifact_sha256": adapter or g44.WEIGHTS_SHA,
                          "base_weights_sha256": g44.WEIGHTS_SHA, "tokenizer_sha256": g44.TOKENIZER_SHA,
                          "adapter_sha256": adapter, "dtype": "bf16", "harness_bundle_sha256": g44.HARNESS_SHA,
                          "eval_summary": "summary.json", "prompt_token_ids": prompts, "settings_sha256": "1" * 64,
-                         "logits_sha256": sha256(archive.read_bytes()).hexdigest()})
+                         "logits_sha256": sha256(archive.read_bytes()).hexdigest(), "rows_sha256": rows_sha,
+                         "summary_sha256": sha256((receipt.parent / "summary.json").read_bytes()).hexdigest()})
     return base_receipt, adapted_receipt, base, adapted
 
 
@@ -123,6 +126,18 @@ def test_unmatched_or_unpinned_evidence_is_rejected(evidence, key, value, error)
     receipt[key] = value
     _write(path, receipt)
     with pytest.raises(ValueError, match=error):
+        g44.build_receipt(*evidence)
+
+
+def test_count_preserving_outcome_swap_is_rejected(evidence):
+    path = evidence[0].with_name("optbench_v4.jsonl")
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    passing = next(r for r in rows if r["passed"])
+    failing = next(r for r in rows if not r["passed"])
+    passing.update(passed=False, verdict="fail")
+    failing.update(passed=True, verdict="pass")
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    with pytest.raises(ValueError, match="rows_sha256 differs from evaluator receipt"):
         g44.build_receipt(*evidence)
 
 

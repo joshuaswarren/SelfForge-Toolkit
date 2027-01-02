@@ -6,9 +6,10 @@ and the archived Gen-8.2 adapter. In addition to the regular Gen-8.3 eval bundle
 format, each receipt must carry base, revision, dtype='bf16', adapter_sha256
 (explicit null for the un-adapted arm), base_weights_sha256, tokenizer_sha256,
 harness_bundle_sha256, settings_sha256 (digest of the shared decode and verifier
-settings), logits_sha256 (digest of the arm's NPZ), and prompt_token_ids. The
-latter maps every task ID to the actual first-turn input IDs observed by the
-evaluator. Archived Gen-8.2 outcomes alone cannot verify shared prompts.
+settings), summary_sha256 (digest of the summary JSON), rows_sha256 (map of
+suite name to its JSONL digest), logits_sha256 (digest of the arm's NPZ), and
+prompt_token_ids (map of task ID to the actual first-turn input IDs observed by
+the evaluator). Archived Gen-8.2 outcomes alone cannot verify shared prompts.
 
 For each logits NPZ, export task_ids, prefix_sha256 (one hex SHA-256 of the
 UTF-8 JSON array of input token IDs per task, compact separators), logits
@@ -120,6 +121,9 @@ def _load_run(path: Path, adapter: str | None) -> gate.EvalRun:
                         "tokenizer_sha256": TOKENIZER_SHA, "harness_bundle_sha256": HARNESS_SHA}.items():
         if name not in run.receipt or run.receipt[name] != value:
             raise ValueError(f"{path}: expected {name}={value!r}")
+    for name in ("summary_sha256", "rows_sha256"):
+        if run.receipt.get(name) != run.evidence[name]:
+            raise ValueError(f"{path}: {name} differs from evaluator receipt")
     return run
 
 

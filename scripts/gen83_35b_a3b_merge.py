@@ -19,6 +19,8 @@ import re
 import shutil
 from pathlib import Path
 
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
 ADAPTER_PREFIX = "base_model.model."
 
 
@@ -27,14 +29,27 @@ def sha256(path: Path) -> str:
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
-def verify_inputs(receipt: dict, base: Path, adapter: Path) -> None:
+def verify_forge_receipt(receipt: dict) -> str:
+    """Validate a Gen-8.3 35B-A3B Forge receipt and return its adapter SHA-256."""
     if (
         receipt.get("schema") != "selfforge-gen83-35b-a3b-forge-run/1"
         or receipt.get("family") != "35B-A3B"
         or receipt.get("generation") != "8.3"
-        or receipt["forge_job"]["state"] != "succeeded"
+        or receipt.get("forge_job", {}).get("state") != "succeeded"
     ):
         raise ValueError("expected a successful Gen-8.3 35B-A3B Forge receipt")
+    checkpoint = receipt.get("checkpoint", {})
+    files_sha = checkpoint.get("files_sha256", {})
+    adapter_sha = checkpoint.get("adapter_model_safetensors_sha256")
+    if not isinstance(adapter_sha, str) or not SHA256_RE.fullmatch(adapter_sha):
+        raise ValueError("invalid adapter_model_safetensors_sha256 in Forge receipt")
+    if files_sha.get("adapter/adapter_model.safetensors") != adapter_sha:
+        raise ValueError("inconsistent adapter hashes in Forge receipt")
+    return adapter_sha
+
+
+def verify_inputs(receipt: dict, base: Path, adapter: Path) -> None:
+    verify_forge_receipt(receipt)
     if sha256(base / "config.json") != receipt["base_model"]["config_sha256"]:
         raise ValueError("base config differs from the pinned snapshot")
     checkpoint = receipt["checkpoint"]
@@ -42,10 +57,6 @@ def verify_inputs(receipt: dict, base: Path, adapter: Path) -> None:
         expected = checkpoint["files_sha256"][f"adapter/{name}"]
         if sha256(adapter / name) != expected:
             raise ValueError(f"checkpoint hash mismatch: {name}")
-    if checkpoint["files_sha256"]["adapter/adapter_model.safetensors"] != checkpoint[
-        "adapter_model_safetensors_sha256"
-    ]:
-        raise ValueError("inconsistent adapter hashes in Forge receipt")
 
 
 def load_adapter(adapter: Path) -> tuple[dict, dict]:

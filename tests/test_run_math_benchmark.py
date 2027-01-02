@@ -254,3 +254,25 @@ def test_formal_receipt_gate_reads_marked_rows_only():
         "n_required": 3, "refused": ["lean/refused"], "unresolved": ["lean/undecided"]}
     assert bench.formal_receipt_gate({"tasks": []}) == {
         "n_required": 0, "refused": [], "unresolved": []}
+
+
+def test_benchmark_consumes_manifest_and_refuses_tampered_manifest(suite, tmp_path):
+    replies = _replay(tmp_path)
+    assert bench.main(["--responses", str(replies),
+                       "--manifest", str(hm.MANIFEST_PATH)]) == 0
+    report = json.loads(Path("benchmark_report.json").read_text())
+    assert report["manifest_file"] == hm.MANIFEST_PATH.name
+    assert report["manifest_file_sha256"] == hm.HELDOUT_MANIFEST_FILE_SHA256
+    md = Path("benchmark_report.md").read_text()
+    assert hm.HELDOUT_MANIFEST_FILE_SHA256 in md
+
+    tampered = json.loads(hm.MANIFEST_PATH.read_text(encoding="utf-8"))
+    tampered["tasks"][0]["sha256"] = "0" * 64
+    bad_manifest = tmp_path / "heldout_math_manifest.json"
+    bad_manifest.write_text(json.dumps(tampered, indent=2) + "\n", encoding="utf-8")
+    out = tmp_path / "bad_report.json"
+    assert bench.main(["--responses", str(replies),
+                       "--manifest", str(bad_manifest),
+                       "--out", str(out),
+                       "--md-out", str(tmp_path / "bad_report.md")]) == math_eval.REFUSE
+    assert not out.exists()

@@ -503,6 +503,85 @@ def test_cli_fails_on_a_mutated_fixture(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# Held-out task manifest file with per-task SHA256 checksums
+# ---------------------------------------------------------------------------
+
+def test_manifest_file_exists_and_matches_committed_tasks():
+    manifest_path = hm.MANIFEST_PATH
+    assert manifest_path.is_file()
+    assert hm.file_sha256(manifest_path) == hm.HELDOUT_MANIFEST_FILE_SHA256
+    doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+    suite = hm.load_from_manifest(manifest_path)
+    assert doc["schema"] == hm.MANIFEST_SCHEMA
+    assert doc["version"] == hm.VERSION
+    assert doc["split"] == hm.SPLIT
+    assert doc["fixture"] == FIXTURE.name
+    assert doc["fixture_sha256"] == hm.HELDOUT_MATH_SHA256
+    assert doc["manifest_sha256"] == hm.HELDOUT_MANIFEST_SHA256
+    assert doc["task_count"] == len(suite) == 56
+    assert len(doc["tasks"]) == len(suite)
+    for entry, task in zip(doc["tasks"], suite, strict=True):
+        assert entry["task_id"] == task.task_id
+        assert entry["domain"] == task.domain
+        assert entry["answer_kind"] == task.answer_kind
+        assert re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])
+        assert entry["sha256"] == hm.task_sha256(task)
+    assert hm.build_manifest(suite) == doc
+    assert json.dumps(doc, indent=2) + "\n" == manifest_path.read_text(encoding="utf-8")
+    assert suite.manifest_path == manifest_path
+    assert suite.manifest_file_sha256 == hm.HELDOUT_MANIFEST_FILE_SHA256
+
+
+def test_manifest_load_refuses_missing_tampered_and_traversal(tmp_path):
+    with pytest.raises(hm.FixtureDrift, match="manifest missing"):
+        hm.load_from_manifest(tmp_path / "missing.json")
+
+    shutil_fixture = tmp_path / FIXTURE.name
+    shutil_fixture.write_bytes(FIXTURE.read_bytes())
+    doc = json.loads(hm.MANIFEST_PATH.read_text(encoding="utf-8"))
+
+    # Tampering with a single task checksum trips the file pin first...
+    tampered = json.loads(json.dumps(doc))
+    tampered["tasks"][0]["sha256"] = "0" * 64
+    mp = tmp_path / "heldout_math_manifest.json"
+    mp.write_text(json.dumps(tampered, indent=2) + "\n", encoding="utf-8")
+    with pytest.raises(hm.FixtureDrift, match="manifest file drift"):
+        hm.load_from_manifest(mp)
+    # ...and still fails on the per-task checksum even when the file pin is given.
+    with pytest.raises(hm.FixtureDrift, match="hm-001"):
+        hm.load_from_manifest(mp, expected_manifest_file_sha256=hm.file_sha256(mp))
+
+    # Path traversal in the fixture reference is refused.
+    traversal = json.loads(json.dumps(doc))
+    traversal["fixture"] = "../heldout_math_tasks.json"
+    mp.write_text(json.dumps(traversal, indent=2) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="relative path"):
+        hm.load_from_manifest(mp, expected_manifest_file_sha256=hm.file_sha256(mp))
+
+
+def test_cli_verify_accepts_manifest_and_refuses_tampered(tmp_path):
+    r = subprocess.run(
+        [sys.executable, str(SCRIPT), "--verify", "--manifest", str(hm.MANIFEST_PATH)],
+        capture_output=True, text=True,
+    )
+    assert r.returncode == 0, r.stderr
+    receipt = json.loads(r.stdout)
+    assert receipt["manifest_file"] == hm.MANIFEST_PATH.name
+    assert receipt["manifest_file_sha256"] == hm.HELDOUT_MANIFEST_FILE_SHA256
+
+    doc = json.loads(hm.MANIFEST_PATH.read_text(encoding="utf-8"))
+    doc["tasks"][0]["sha256"] = "f" * 64
+    bad = tmp_path / "heldout_math_manifest.json"
+    bad.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    r_bad = subprocess.run(
+        [sys.executable, str(SCRIPT), "--verify", "--manifest", str(bad)],
+        capture_output=True, text=True,
+    )
+    assert r_bad.returncode == 1
+    assert "drift" in r_bad.stderr
+
+
+# ---------------------------------------------------------------------------
 # The split is fenced off from training corpora (firewall wiring)
 # ---------------------------------------------------------------------------
 

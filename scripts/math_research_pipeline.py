@@ -104,14 +104,15 @@ def _stage(name: str, code: int, **detail) -> dict:
 
 # ------------------------------------------------------------------ stages --
 
-def stage_frozen() -> dict:
-    """Load the frozen split; the pins are the whole check.
+def stage_frozen(manifest_path: Path = hm.MANIFEST_PATH) -> dict:
+    """Load the frozen split via its checksummed manifest; the pins are the whole check.
 
-    ``load_heldout_math`` raises ``FixtureDrift`` on a moved byte pin or
-    manifest pin and ``ValueError`` on a structurally invalid fixture, so
-    reaching the return at all means the 56 tasks are the ones committed.
+    ``load_from_manifest`` verifies the committed manifest file and delegates
+    to ``load_heldout_math``, raising ``FixtureDrift`` on any moved pin or
+    per-task checksum mismatch and ``ValueError`` on a structurally invalid
+    document.
     """
-    suite = hm.load_heldout_math()
+    suite = hm.load_from_manifest(manifest_path)
     return _stage("frozen", PASS, receipt=hm.build_receipt(suite),
                   task_ids=list(suite.by_id()))
 
@@ -170,9 +171,10 @@ def stage_lean(receipt_dir: Path) -> dict:
 
 
 def stage_refusal(responses: Path | None, endpoint: str | None,
-                  model: str | None) -> dict:
+                  model: str | None,
+                  manifest_path: Path = hm.MANIFEST_PATH) -> dict:
     """The calibrated refusal audit, on the replay or on the live endpoint."""
-    suite = hm.load_heldout_math()
+    suite = hm.load_from_manifest(manifest_path)
     if responses is not None:
         errors, replies = math_eval._read_responses(responses,
                                                     set(suite.by_id()))
@@ -189,7 +191,8 @@ def stage_refusal(responses: Path | None, endpoint: str | None,
 
 
 def stage_report(responses: Path | None, endpoint: str | None,
-                 model: str | None, out: Path, max_tokens: int) -> dict:
+                 model: str | None, out: Path, max_tokens: int,
+                 manifest_path: Path = hm.MANIFEST_PATH) -> dict:
     """Score the frozen split once and write the benchmark report."""
     out.parent.mkdir(parents=True, exist_ok=True)
     # ``run_math_benchmark`` also renders a markdown report, and its --md-out
@@ -204,7 +207,8 @@ def stage_report(responses: Path | None, endpoint: str | None,
             path.unlink()
     argv = (["--responses", str(responses)] if responses is not None
             else ["--endpoint", endpoint, "--model", model])
-    code = bench.main([*argv, "--max-tokens", str(max_tokens),
+    code = bench.main([*argv, "--manifest", str(manifest_path),
+                       "--max-tokens", str(max_tokens),
                        "--out", str(out), "--md-out", str(md_out)])
     if code not in _RANK:
         raise ValueError(f"run_math_benchmark returned {code!r}")
@@ -234,6 +238,8 @@ def assemble(args, stages: dict) -> dict:
         "split": hm.SPLIT,
         "fixture_sha256": frozen.get("fixture_sha256"),
         "manifest_sha256": frozen.get("manifest_sha256"),
+        "manifest_file": frozen.get("manifest_file"),
+        "manifest_file_sha256": frozen.get("manifest_file_sha256"),
         "source": "replay" if args.responses is not None else "endpoint",
         "model": args.model,
         "order": [n for n in STAGES if n in stages],
@@ -260,9 +266,10 @@ def assemble(args, stages: dict) -> dict:
 
 def pipeline(args) -> dict:
     """Run every stage; keep the evidence even when a stage refuses."""
+    manifest = getattr(args, "manifest", None) or hm.MANIFEST_PATH
     stages: dict = {}
     try:
-        stages["frozen"] = stage_frozen()
+        stages["frozen"] = stage_frozen(manifest)
     except (hm.FixtureDrift, ValueError) as exc:
         # Nothing downstream means anything against a split that moved.
         stages["frozen"] = _stage("frozen", REFUSE, error=str(exc))
@@ -275,10 +282,10 @@ def pipeline(args) -> dict:
     for name, run_stage in (
             ("lean", lambda: stage_lean(args.kernel_receipts)),
             ("refusal", lambda: stage_refusal(args.responses, args.endpoint,
-                                              args.model)),
+                                              args.model, manifest)),
             ("report", lambda: stage_report(args.responses, args.endpoint,
                                             args.model, args.out,
-                                            args.max_tokens))):
+                                            args.max_tokens, manifest))):
         try:
             stages[name] = run_stage()
         except Exception as exc:  # noqa: BLE001 - the report records its cause
@@ -297,6 +304,8 @@ def main(argv=None) -> int:
     src.add_argument("--endpoint", help="OpenAI-compatible base URL, e.g. http://127.0.0.1:8080/v1")
     ap.add_argument("--model", help="model ID for --endpoint")
     ap.add_argument("--max-tokens", type=int, default=256)
+    ap.add_argument("--manifest", type=Path, default=hm.MANIFEST_PATH,
+                    help="checksummed held-out task manifest (default: data/heldout_math_manifest.json)")
     ap.add_argument("--out-dir", type=Path, default=Path("."),
                     help="where the pipeline report and benchmark report land")
     ap.add_argument("--out", type=Path,

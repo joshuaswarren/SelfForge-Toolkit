@@ -52,6 +52,7 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA = "selfforge-heldout-math/1"
+MANIFEST_SCHEMA = "selfforge-heldout-math-manifest/1"
 VERSION = "HeldoutMath-1.0"
 SPLIT = "heldout"
 TASK_ID_PREFIX = "hm-"
@@ -72,6 +73,9 @@ MIN_TASKS = 50
 FIXTURE_PATH = (
     Path(__file__).absolute().parent.parent / "data" / "heldout_math_tasks.json"
 )
+MANIFEST_PATH = (
+    Path(__file__).absolute().parent.parent / "data" / "heldout_math_manifest.json"
+)
 
 # SHA-256 of data/heldout_math_tasks.json exactly as committed. Any edit --
 # answer, statement, ordering, whitespace -- must fail this check.
@@ -83,6 +87,12 @@ HELDOUT_MATH_SHA256 = (
 HELDOUT_MANIFEST_SHA256 = (
     "7a9a2cf3234231f57115a6f5c9ff88e185997cf5eb148806a33afa9bc81bb44e"
 )
+# SHA-256 of data/heldout_math_manifest.json exactly as committed.
+HELDOUT_MANIFEST_FILE_SHA256 = (
+    "8743df3e44aca7312ef5ac4e493530a7a76e02fd63ceebb42f43d5a2aef201d3"
+)
+
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
 _INT_RE = re.compile(r"[+-]?\d+")
 _FRACTION_RE = re.compile(r"[+-]?\d+/[+-]?\d+")
@@ -147,12 +157,22 @@ class MathSuite(Sequence[MathTask]):
     than quietly rewriting what a candidate is scored against.
     """
 
-    __slots__ = ("_path", "_sha256", "_tasks")
+    __slots__ = ("_path", "_sha256", "_tasks", "_manifest_path", "_manifest_file_sha256")
 
-    def __init__(self, tasks: Sequence[MathTask], *, path: Path, sha256: str) -> None:
+    def __init__(
+        self,
+        tasks: Sequence[MathTask],
+        *,
+        path: Path,
+        sha256: str,
+        manifest_path: Path | None = None,
+        manifest_file_sha256: str | None = None,
+    ) -> None:
         self._tasks: tuple[MathTask, ...] = tuple(tasks)
         self._path = path
         self._sha256 = sha256
+        self._manifest_path = manifest_path
+        self._manifest_file_sha256 = manifest_file_sha256
 
     def __getitem__(self, index):  # type: ignore[override]
         return self._tasks[index]
@@ -187,6 +207,14 @@ class MathSuite(Sequence[MathTask]):
     @property
     def sha256(self) -> str:
         return self._sha256
+
+    @property
+    def manifest_path(self) -> Path | None:
+        return self._manifest_path
+
+    @property
+    def manifest_file_sha256(self) -> str | None:
+        return self._manifest_file_sha256
 
     @property
     def tasks(self) -> tuple[MathTask, ...]:
@@ -267,6 +295,14 @@ def file_sha256(path: Path | str = FIXTURE_PATH) -> str:
     return h.hexdigest()
 
 
+def task_sha256(task: MathTask) -> str:
+    """Deterministic SHA-256 over one task's canonical definition."""
+    row = [task.task_id, task.domain, task.statement, task.expected, task.answer_kind]
+    return hashlib.sha256(
+        json.dumps(row, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
 def manifest_sha256(tasks: Sequence[MathTask] | None = None) -> str:
     """Deterministic SHA-256 over the canonical task table."""
     rows = [[t.task_id, t.domain, t.statement, t.expected, t.answer_kind]
@@ -274,6 +310,141 @@ def manifest_sha256(tasks: Sequence[MathTask] | None = None) -> str:
     return hashlib.sha256(
         json.dumps(rows, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
+
+
+def build_manifest(suite: MathSuite | None = None) -> dict[str, Any]:
+    """Build the checksummed held-out task manifest document for ``suite``."""
+    s = suite if suite is not None else load_heldout_math()
+    return {
+        "schema": MANIFEST_SCHEMA,
+        "version": VERSION,
+        "split": SPLIT,
+        "fixture": s.path.name,
+        "fixture_sha256": s.sha256,
+        "manifest_sha256": manifest_sha256(s.tasks),
+        "task_count": len(s),
+        "tasks": [
+            {
+                "task_id": t.task_id,
+                "domain": t.domain,
+                "answer_kind": t.answer_kind,
+                "sha256": task_sha256(t),
+            }
+            for t in s
+        ],
+    }
+
+
+def _resolve_manifest_fixture(manifest_dir: Path, fixture: Any, manifest_path: Path) -> Path:
+    if not isinstance(fixture, str) or not fixture.strip():
+        raise ValueError(f"{manifest_path}: 'fixture' must be a non-empty relative path")
+    rel = Path(fixture)
+    if rel.is_absolute() or ".." in rel.parts:
+        raise ValueError(
+            f"{manifest_path}: 'fixture' must be a relative path inside the manifest directory, got {fixture!r}"
+        )
+    candidate = manifest_dir / rel
+    base = manifest_dir.resolve()
+    resolved = candidate.resolve()
+    if resolved != base and base not in resolved.parents:
+        raise ValueError(
+            f"{manifest_path}: 'fixture' {fixture!r} resolves outside the manifest directory"
+        )
+    return candidate
+
+
+def _parse_manifest(doc: Any, path: Path) -> dict[str, Any]:
+    if not isinstance(doc, dict):
+        raise ValueError(f"{path}: manifest root must be an object")
+    for key, want in (("schema", MANIFEST_SCHEMA), ("version", VERSION), ("split", SPLIT)):
+        got = doc.get(key)
+        if got != want:
+            raise ValueError(f"{path}: {key} is {got!r}, want {want!r}")
+    _resolve_manifest_fixture(path.parent, doc.get("fixture"), path)
+    for key in ("fixture_sha256", "manifest_sha256"):
+        val = doc.get(key)
+        if not isinstance(val, str) or not _SHA256_RE.fullmatch(val):
+            raise ValueError(f"{path}: {key} must be a 64-char lowercase hex SHA-256")
+    count = doc.get("task_count")
+    if isinstance(count, bool) or not isinstance(count, int) or count < MIN_TASKS:
+        raise ValueError(f"{path}: task_count is {count!r}, want integer >= {MIN_TASKS}")
+    rows = doc.get("tasks")
+    if not isinstance(rows, list) or len(rows) != count:
+        raise ValueError(f"{path}: 'tasks' must be a list of length {count}")
+    seen: set[str] = set()
+    req = {"task_id", "domain", "answer_kind", "sha256"}
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict):
+            raise ValueError(f"{path}: manifest task #{i} is not an object")
+        if set(row) != req:
+            raise ValueError(f"{path}: manifest task #{i} fields {sorted(row)} != {sorted(req)}")
+        tid = row["task_id"]
+        if not isinstance(tid, str) or tid in seen:
+            raise ValueError(f"{path}: invalid or duplicate manifest task_id {tid!r}")
+        if not isinstance(row["sha256"], str) or not _SHA256_RE.fullmatch(row["sha256"]):
+            raise ValueError(f"{path}: {tid}: sha256 must be 64-char lowercase hex")
+        seen.add(tid)
+    return doc
+
+
+def _read_manifest(
+    manifest_path: Path,
+    expected_file_sha256: str | None = HELDOUT_MANIFEST_FILE_SHA256,
+) -> tuple[dict[str, Any], str]:
+    if not manifest_path.is_file():
+        raise FixtureDrift(f"{VERSION} manifest missing: {manifest_path}")
+    file_hash = file_sha256(manifest_path)
+    if expected_file_sha256 is not None and file_hash != expected_file_sha256:
+        raise FixtureDrift(
+            f"{VERSION} manifest file drift in {manifest_path.name}: {file_hash[:16]} != pinned "
+            f"{expected_file_sha256[:16]}"
+        )
+    try:
+        doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise FixtureDrift(f"{manifest_path}: manifest is not valid JSON ({exc})") from exc
+    return _parse_manifest(doc, manifest_path), file_hash
+
+
+def verify_manifest(
+    tasks: Sequence[MathTask],
+    *,
+    fixture_sha256: str,
+    table_sha256: str,
+    manifest_path: Path | str = MANIFEST_PATH,
+    expected_file_sha256: str | None = HELDOUT_MANIFEST_FILE_SHA256,
+) -> tuple[dict[str, Any], str]:
+    """Verify a held-out task manifest file against ``tasks`` and fixture digests."""
+    mp = Path(manifest_path)
+    doc, file_hash = _read_manifest(mp, expected_file_sha256)
+    if doc["fixture_sha256"] != fixture_sha256:
+        raise FixtureDrift(
+            f"{VERSION} manifest fixture_sha256 drift: {doc['fixture_sha256'][:16]} != "
+            f"{fixture_sha256[:16]}"
+        )
+    if doc["manifest_sha256"] != table_sha256:
+        raise FixtureDrift(
+            f"{VERSION} manifest table digest drift: {doc['manifest_sha256'][:16]} != "
+            f"{table_sha256[:16]}"
+        )
+    if doc["task_count"] != len(tasks):
+        raise FixtureDrift(
+            f"{VERSION} manifest task_count drift: {doc['task_count']} != {len(tasks)}"
+        )
+    for entry, task in zip(doc["tasks"], tasks, strict=True):
+        if (entry["task_id"], entry["domain"], entry["answer_kind"]) != (
+            task.task_id, task.domain, task.answer_kind
+        ):
+            raise FixtureDrift(
+                f"{VERSION} manifest metadata drift on {task.task_id}: {entry!r}"
+            )
+        want = task_sha256(task)
+        if entry["sha256"] != want:
+            raise FixtureDrift(
+                f"{VERSION} manifest task checksum drift on {task.task_id}: "
+                f"{entry['sha256'][:16]} != {want[:16]}"
+            )
+    return doc, file_hash
 
 
 def _parse_document(doc: Any, path: Path) -> list[MathTask]:
@@ -323,6 +494,8 @@ def load_heldout_math(
     path: Path | str = FIXTURE_PATH,
     expected_sha256: str = HELDOUT_MATH_SHA256,
     expected_manifest_sha256: str = HELDOUT_MANIFEST_SHA256,
+    manifest_path: Path | str | None = None,
+    expected_manifest_file_sha256: str | None = HELDOUT_MANIFEST_FILE_SHA256,
 ) -> MathSuite:
     """Load the frozen held-out math split, or raise on any drift."""
     p = Path(path)
@@ -349,7 +522,59 @@ def load_heldout_math(
             f"{VERSION} manifest drift: {manifest[:16]} != pinned "
             f"{expected_manifest_sha256[:16]}"
         )
-    return MathSuite(tasks, path=p, sha256=got)
+    mp: Path | None = Path(manifest_path) if manifest_path is not None else None
+    if mp is None and (
+        p == FIXTURE_PATH
+        and expected_sha256 == HELDOUT_MATH_SHA256
+        and expected_manifest_sha256 == HELDOUT_MANIFEST_SHA256
+    ):
+        mp = MANIFEST_PATH
+    mp_hash: str | None = None
+    if mp is not None:
+        _, mp_hash = verify_manifest(
+            tasks,
+            fixture_sha256=got,
+            table_sha256=manifest,
+            manifest_path=mp,
+            expected_file_sha256=expected_manifest_file_sha256,
+        )
+    return MathSuite(
+        tasks,
+        path=p,
+        sha256=got,
+        manifest_path=mp,
+        manifest_file_sha256=mp_hash,
+    )
+
+
+def load_from_manifest(
+    manifest_path: Path | str = MANIFEST_PATH,
+    *,
+    expected_manifest_file_sha256: str | None = HELDOUT_MANIFEST_FILE_SHA256,
+    expected_sha256: str | None = HELDOUT_MATH_SHA256,
+    expected_manifest_sha256: str | None = HELDOUT_MANIFEST_SHA256,
+) -> MathSuite:
+    """Load and verify the frozen held-out math split via its checksummed manifest."""
+    mp = Path(manifest_path)
+    doc, _ = _read_manifest(mp, expected_manifest_file_sha256)
+    if expected_sha256 is not None and doc["fixture_sha256"] != expected_sha256:
+        raise FixtureDrift(
+            f"{VERSION} manifest fixture_sha256 drift: {doc['fixture_sha256'][:16]} != pinned "
+            f"{expected_sha256[:16]}"
+        )
+    if expected_manifest_sha256 is not None and doc["manifest_sha256"] != expected_manifest_sha256:
+        raise FixtureDrift(
+            f"{VERSION} manifest table digest drift: {doc['manifest_sha256'][:16]} != pinned "
+            f"{expected_manifest_sha256[:16]}"
+        )
+    fixture_path = _resolve_manifest_fixture(mp.parent, doc["fixture"], mp)
+    return load_heldout_math(
+        path=fixture_path,
+        expected_sha256=doc["fixture_sha256"],
+        expected_manifest_sha256=doc["manifest_sha256"],
+        manifest_path=mp,
+        expected_manifest_file_sha256=expected_manifest_file_sha256,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -426,6 +651,8 @@ def build_receipt(suite: MathSuite | None = None) -> dict[str, Any]:
         "fixture": s.path.name,
         "fixture_sha256": s.sha256,
         "manifest_sha256": HELDOUT_MANIFEST_SHA256,
+        "manifest_file": s.manifest_path.name if s.manifest_path is not None else None,
+        "manifest_file_sha256": s.manifest_file_sha256,
         "tasks": len(s),
         "domains": s.domains(),
         "answer_kinds": {
@@ -437,18 +664,26 @@ def build_receipt(suite: MathSuite | None = None) -> dict[str, Any]:
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Frozen held-out math benchmark")
     ap.add_argument("--verify", action="store_true",
-                    help="check the fixture against its pins (default action)")
+                    help="check the fixture and manifest against their pins (default action)")
     ap.add_argument("--list", action="store_true", help="print task ids and statements")
     ap.add_argument("--domain", choices=DOMAINS, default=None,
                     help="restrict --list to one domain")
     ap.add_argument("--receipt", action="store_true",
                     help="print the selfforge-heldout-math/1 summary receipt")
-    ap.add_argument("--fixture", type=Path, default=FIXTURE_PATH,
+    ap.add_argument("--fixture", type=Path, default=None,
                     help="fixture path (must still match the pins)")
+    ap.add_argument("--manifest", type=Path, default=None,
+                    help="checksummed task manifest path (default: data/heldout_math_manifest.json)")
     args = ap.parse_args(argv)
 
     try:
-        suite = load_heldout_math(path=args.fixture)
+        if args.manifest is not None and args.fixture is None:
+            suite = load_from_manifest(args.manifest)
+        else:
+            suite = load_heldout_math(
+                path=args.fixture if args.fixture is not None else FIXTURE_PATH,
+                manifest_path=args.manifest,
+            )
     except (FixtureDrift, ValueError) as exc:
         print(f"held-out math: FAIL {exc}", file=sys.stderr)
         return 1

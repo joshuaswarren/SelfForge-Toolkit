@@ -119,8 +119,23 @@ def test_frozen_stage_carries_both_pins():
     assert stage["exit"] == 0 and stage["verdict"] == "pass"
     assert stage["receipt"]["fixture_sha256"] == hm.HELDOUT_MATH_SHA256
     assert stage["receipt"]["manifest_sha256"] == hm.HELDOUT_MANIFEST_SHA256
+    assert stage["receipt"]["manifest_file"] == hm.MANIFEST_PATH.name
+    assert stage["receipt"]["manifest_file_sha256"] == hm.HELDOUT_MANIFEST_FILE_SHA256
     assert stage["receipt"]["tasks"] == 56
     assert len(stage["task_ids"]) == 56
+
+
+def test_tampered_manifest_stops_pipeline_at_frozen_stage(tmp_path):
+    tampered = json.loads(hm.MANIFEST_PATH.read_text(encoding="utf-8"))
+    tampered["tasks"][0]["sha256"] = "0" * 64
+    bad_manifest = tmp_path / "heldout_math_manifest.json"
+    bad_manifest.write_text(json.dumps(tampered, indent=2) + "\n", encoding="utf-8")
+    assert run(tmp_path, "--manifest", str(bad_manifest)) == math_eval.REFUSE
+    report = pipeline_report(tmp_path)
+    assert report["order"] == ["frozen"]
+    assert report["verdict"] == "refuse"
+    assert "drift" in report["stages"]["frozen"]["error"]
+    assert not (tmp_path / "out" / "benchmark_report.json").exists()
 
 
 def test_drifted_fixture_stops_the_run_before_any_rollout(tmp_path, monkeypatch):

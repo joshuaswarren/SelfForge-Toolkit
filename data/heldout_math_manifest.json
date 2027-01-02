@@ -1,0 +1,347 @@
+{
+  "schema": "selfforge-heldout-math-manifest/1",
+  "version": "HeldoutMath-1.0",
+  "split": "heldout",
+  "fixture": "heldout_math_tasks.json",
+  "fixture_sha256": "8b5534d808f7a1bfaf7f87d462d0cbf68b9be710efcce9cf7e1f6a5aca0efa3c",
+  "manifest_sha256": "7a9a2cf3234231f57115a6f5c9ff88e185997cf5eb148806a33afa9bc81bb44e",
+  "task_count": 56,
+  "tasks": [
+    {
+      "task_id": "hm-001",
+      "domain": "series",
+      "answer_kind": "integer",
+      "sha256": "f52dcd14f13fff80b76b68ab2523711bf096e21391da8224887eb776d5d40dc9"
+    },
+    {
+      "task_id": "hm-002",
+      "domain": "series",
+      "answer_kind": "integer",
+      "sha256": "87fbb326a5d41aad48e9562bd9c649bd65f2b71cb74ecd98b4d65e3f3bf2cc9f"
+    },
+    {
+      "task_id": "hm-003",
+      "domain": "series",
+      "answer_kind": "integer",
+      "sha256": "32ef497d064014c263788af2c5bb873ddc36cd4b751ea41ced3af48b539a6889"
+    },
+    {
+      "task_id": "hm-004",
+      "domain": "series",
+      "answer_kind": "integer",
+      "sha256": "b2554168c086d04ef857befa7e4cb53f0bde57da138a189c558b3da94c4dcc92"
+    },
+    {
+      "task_id": "hm-005",
+      "domain": "series",
+      "answer_kind": "integer",
+      "sha256": "d36229ac8c5f38bc36703c13d958f464bfd3a677d42586ccb742ad7535df24aa"
+    },
+    {
+      "task_id": "hm-006",
+      "domain": "series",
+      "answer_kind": "integer",
+      "sha256": "fa053a5a933f5cb4c4d473ed4ea44aad1004353274e1984155466d085781db1f"
+    },
+    {
+      "task_id": "hm-007",
+      "domain": "series",
+      "answer_kind": "integer",
+      "sha256": "b0a4e3106f863b21312c7f4e753eb4c3b8d85ca5e2befe3cabc0d74ef0194e2a"
+    },
+    {
+      "task_id": "hm-008",
+      "domain": "modular",
+      "answer_kind": "integer",
+      "sha256": "7e264aab490cc01615644a15e11b243a2c28db0f05f8eae12bc296273ecd503d"
+    },
+    {
+      "task_id": "hm-009",
+      "domain": "modular",
+      "answer_kind": "integer",
+      "sha256": "76c23bcdf26660393698e620be528c8fbc555cec8cc39f4a8cae72920148c224"
+    },
+    {
+      "task_id": "hm-010",
+      "domain": "modular",
+      "answer_kind": "integer",
+      "sha256": "c5c7e2c539e23e293407a728edf73f87112dd5f53e7d1bc0f2c58209d0c5b04b"
+    },
+    {
+      "task_id": "hm-011",
+      "domain": "modular",
+      "answer_kind": "integer",
+      "sha256": "cb69bfccdb4a4e6bdff21c48639aeef0875dea6b7438bb96f03eab258be52002"
+    },
+    {
+      "task_id": "hm-012",
+      "domain": "modular",
+      "answer_kind": "integer",
+      "sha256": "aea8c229dfb6d0b6137790d6586caa1c997ee6c29dc501a994cf50606ab8f4ed"
+    },
+    {
+      "task_id": "hm-013",
+      "domain": "modular",
+      "answer_kind": "integer",
+      "sha256": "e05e56e1160a3a61aec0d2317c02dcf12fba797c083d5e4c0f6410b7a7dd2ffa"
+    },
+    {
+      "task_id": "hm-014",
+      "domain": "modular",
+      "answer_kind": "integer",
+      "sha256": "755607dd2116d1cb3a99d53ba982b7c28dde966e1cf290696591a2e4360e050b"
+    },
+    {
+      "task_id": "hm-015",
+      "domain": "numbertheory",
+      "answer_kind": "integer",
+      "sha256": "fd1eb13bd306ed161a56e87e68c7a4c9420f45d20ea2d2081a01c749f95e6153"
+    },
+    {
+      "task_id": "hm-016",
+      "domain": "numbertheory",
+      "answer_kind": "integer",
+      "sha256": "17abc6824e732ad786a4ac258cbdb6fcf12807e7ca8cfc7a8e77073e67c17540"
+    },
+    {
+      "task_id": "hm-017",
+      "domain": "numbertheory",
+      "answer_kind": "integer",
+      "sha256": "defb55603e42a09dae937d5089ebfd5ca8184a10f0e6f6f9395e414b49e00d02"
+    },
+    {
+      "task_id": "hm-018",
+      "domain": "numbertheory",
+      "answer_kind": "integer",
+      "sha256": "80ade40d38d1ba6f6775f5cd552f2e59913e010282f84f650856f354c70368bd"
+    },
+    {
+      "task_id": "hm-019",
+      "domain": "numbertheory",
+      "answer_kind": "integer",
+      "sha256": "01e678f04efc2dae5178f76c26c1ef77c4eef8bebc3073491f1bddc0e9a736a9"
+    },
+    {
+      "task_id": "hm-020",
+      "domain": "numbertheory",
+      "answer_kind": "integer",
+      "sha256": "f78aa827f0eff7ae2666984ed1c1751bfabd0935536b44e00cd085d0c5e62c46"
+    },
+    {
+      "task_id": "hm-021",
+      "domain": "numbertheory",
+      "answer_kind": "integer",
+      "sha256": "ca396dcc3be90058b2867355c300894154abc1b0921f9032990ad41f2b407481"
+    },
+    {
+      "task_id": "hm-022",
+      "domain": "combinatorics",
+      "answer_kind": "integer",
+      "sha256": "f5f614e40fdccb518595ea066396bfef8b61c700e1c299237fd57a0364a84888"
+    },
+    {
+      "task_id": "hm-023",
+      "domain": "combinatorics",
+      "answer_kind": "integer",
+      "sha256": "1d6b408d986efe36be16330affc105fe0bc5841eef260d9d6cbd473a8330fde6"
+    },
+    {
+      "task_id": "hm-024",
+      "domain": "combinatorics",
+      "answer_kind": "integer",
+      "sha256": "5c1bafa6f2912df15d2d279f7a63e5f8e7ac925960241b4942cabfc02a7ef00c"
+    },
+    {
+      "task_id": "hm-025",
+      "domain": "combinatorics",
+      "answer_kind": "integer",
+      "sha256": "992edf2ae1b8949996b8efa2d7f629f59b55127e44deae4171313e5567b7a172"
+    },
+    {
+      "task_id": "hm-026",
+      "domain": "combinatorics",
+      "answer_kind": "integer",
+      "sha256": "88082e51ea91297e72648a4c663c83da9efc2540b64f7b5ffb67cd339b2e3cd2"
+    },
+    {
+      "task_id": "hm-027",
+      "domain": "combinatorics",
+      "answer_kind": "integer",
+      "sha256": "46ccaa1bd8f1c533b5fcb464b9757891a18bb8dceb63ea4c917d1cfc8f0d5874"
+    },
+    {
+      "task_id": "hm-028",
+      "domain": "combinatorics",
+      "answer_kind": "integer",
+      "sha256": "36ae6120097e3280951939e89ea7861b8ea22a6a35461be9e7d20827d8607c9f"
+    },
+    {
+      "task_id": "hm-029",
+      "domain": "algebra",
+      "answer_kind": "integer",
+      "sha256": "99f267c6aba9015ea86267440caaf7f4103dbf506ff78ad96afd6ae80d7a73fb"
+    },
+    {
+      "task_id": "hm-030",
+      "domain": "algebra",
+      "answer_kind": "integer",
+      "sha256": "8a8d2c6e4f65cff0105275fb770460a404e8550b98d90d7e7d18dc50e0ef632f"
+    },
+    {
+      "task_id": "hm-031",
+      "domain": "algebra",
+      "answer_kind": "integer",
+      "sha256": "7476d90e7cc21481a43bb85396167fb7da311aa1c592a75441cf41755e23cee7"
+    },
+    {
+      "task_id": "hm-032",
+      "domain": "algebra",
+      "answer_kind": "integer",
+      "sha256": "52000b6e61a452d285fecee7dcfed3c6b23ae045b60188aec3e6c0691a2b4ef8"
+    },
+    {
+      "task_id": "hm-033",
+      "domain": "algebra",
+      "answer_kind": "integer",
+      "sha256": "baadef93f53b29dc547d600bcb8893e72e89c683fb7ad48bb77de2805fa219b7"
+    },
+    {
+      "task_id": "hm-034",
+      "domain": "algebra",
+      "answer_kind": "integer",
+      "sha256": "76ce92285d403190e348d184bc6cc4bb2a26cb74c6f1c01eeeb6e2cf6863f3e9"
+    },
+    {
+      "task_id": "hm-035",
+      "domain": "algebra",
+      "answer_kind": "integer",
+      "sha256": "7e61502866af93b513f9ea07655441b07781a1b5ac55fcacff2c9c62586f3d38"
+    },
+    {
+      "task_id": "hm-036",
+      "domain": "probability",
+      "answer_kind": "fraction",
+      "sha256": "0286a0e9b20a85cf7cbd4158e17a1a99578b3ebd6fc2458a88d5cde9e33fccb3"
+    },
+    {
+      "task_id": "hm-037",
+      "domain": "probability",
+      "answer_kind": "fraction",
+      "sha256": "7c18da98d6ec19bf20832de4ad77ee1a8087fb06435023157b030ce31648918f"
+    },
+    {
+      "task_id": "hm-038",
+      "domain": "probability",
+      "answer_kind": "fraction",
+      "sha256": "c9fd7bccaa5ae7a0897a1dd422dff97c02bb365efdb8843b29ab7fd627047caa"
+    },
+    {
+      "task_id": "hm-039",
+      "domain": "probability",
+      "answer_kind": "fraction",
+      "sha256": "2a600cc7da62136d61eaeae9129a5edb511f439ecf2f35fddccda1cf539bd813"
+    },
+    {
+      "task_id": "hm-040",
+      "domain": "probability",
+      "answer_kind": "fraction",
+      "sha256": "8817c731aeeabacb5000e69d1348a3065e6c39ed51e30fecc9672a7f5563cb06"
+    },
+    {
+      "task_id": "hm-041",
+      "domain": "probability",
+      "answer_kind": "fraction",
+      "sha256": "2a18cdb1eaef16b12f894fd87a9104f83826ae0042d19640d10c2ef082d2bd07"
+    },
+    {
+      "task_id": "hm-042",
+      "domain": "probability",
+      "answer_kind": "fraction",
+      "sha256": "3cf9ed5a32080119e8b728f70e26400fd50acf12714ed19a5aa7a6c37af24565"
+    },
+    {
+      "task_id": "hm-043",
+      "domain": "geometry",
+      "answer_kind": "fraction",
+      "sha256": "c46803f684f42c0072fbccac9c6e5b0db862c4100e838bf3fdc6056fd1bc9b67"
+    },
+    {
+      "task_id": "hm-044",
+      "domain": "geometry",
+      "answer_kind": "integer",
+      "sha256": "05ea0ef475e22385775d528237677c833d4d31e2f39c25552c89ffadd330babf"
+    },
+    {
+      "task_id": "hm-045",
+      "domain": "geometry",
+      "answer_kind": "integer",
+      "sha256": "af0384148785d6852def274c9ae17010b647bc4527a4edd7cb6b6eeff2b7f9b3"
+    },
+    {
+      "task_id": "hm-046",
+      "domain": "geometry",
+      "answer_kind": "integer",
+      "sha256": "40549f49fac1081b3febf6393f0448f8cadc539c21c8b75d3951959acf00d816"
+    },
+    {
+      "task_id": "hm-047",
+      "domain": "geometry",
+      "answer_kind": "integer",
+      "sha256": "c88a27b2502303ede904e32733b5335728a34a6cc2a8aa7b8cfb1a9c80c393fc"
+    },
+    {
+      "task_id": "hm-048",
+      "domain": "geometry",
+      "answer_kind": "integer",
+      "sha256": "7fa676e685c68ef98a4f84d1d7f6db6f14e69d9bc4d1f3ff584dbce04170567f"
+    },
+    {
+      "task_id": "hm-049",
+      "domain": "geometry",
+      "answer_kind": "integer",
+      "sha256": "7159f040a69d9cec632213c6a1e97aeac6aaafd8408ede79bcd092234a118645"
+    },
+    {
+      "task_id": "hm-050",
+      "domain": "word",
+      "answer_kind": "integer",
+      "sha256": "f7ba265626c12a4f776cf72dcd9df5424ee9c58601633c3e1d6c907b695ef665"
+    },
+    {
+      "task_id": "hm-051",
+      "domain": "word",
+      "answer_kind": "integer",
+      "sha256": "ee702ba76b373dc5b78c87e1d938cc254608822f83f45a7a84f56710b771cb3e"
+    },
+    {
+      "task_id": "hm-052",
+      "domain": "word",
+      "answer_kind": "fraction",
+      "sha256": "46933ce364e0b396ed80b37bcc7de7266ec4d49ce3f5fda6a4a5ce9017dfb7f9"
+    },
+    {
+      "task_id": "hm-053",
+      "domain": "word",
+      "answer_kind": "integer",
+      "sha256": "3cd1422344a7f2bcd2b4b218f5b849fe79dcd6632a1cd61a4f91a1e2e2ac3173"
+    },
+    {
+      "task_id": "hm-054",
+      "domain": "word",
+      "answer_kind": "integer",
+      "sha256": "eeb441a3b4ef61f74a5e317b95c7ffd36c9af8b77f8ee493fa3a621d0c89a547"
+    },
+    {
+      "task_id": "hm-055",
+      "domain": "word",
+      "answer_kind": "integer",
+      "sha256": "00a9110fbd1e93f4f61d8d7f29dfb6feed5095e88581f31642b498ee54e13484"
+    },
+    {
+      "task_id": "hm-056",
+      "domain": "word",
+      "answer_kind": "integer",
+      "sha256": "d7469db4f24ae65267039160bd5623c8e0d6d599d1652bef48270c9456845b32"
+    }
+  ]
+}

@@ -2,13 +2,13 @@
   "schema": "selfforge-scheduled-airgap-receipt/1",
   "verdict": "PASS",
   "outbound_cloud_calls": 0,
-  "recorded_at": "2027-01-01T13:23:02+00:00",
+  "recorded_at": "2027-01-02T09:42:25+00:00",
   "repository": "joshuaswarren/SelfForge-Toolkit",
-  "commit": "b199fbc4b37c4dbd5cc701ad715cac3c63130305",
-  "event": "workflow_dispatch",
-  "run_id": 53144048008,
+  "commit": "27dbaa0849c9059fc91384cd99341795b332d0d3",
+  "event": "schedule",
+  "run_id": 53279444348,
   "run_attempt": 1,
-  "ci_run_url": "https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/53144048008",
+  "ci_run_url": "https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/53279444348",
   "jobs": {
     "five-component-smoke": "success",
     "airgap-verdict": "success"

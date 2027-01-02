@@ -850,6 +850,13 @@ licenses + provenance beside each tree):
   a trace that shares an id, a rare 13-word window, or half of its windows with the training set.
   RSI rows and Remnic exports clear `scripts/trace_verifier.py` first, so a mutated trace refuses
   the load before the contamination check ever runs
+- `scripts/validate_g21_train_config.py`: validates the 594B Inkling 2 Small attention-only LoRA
+  training config (`configs/inkling2-small-594b-attn-lora.yaml`) against
+  `specs/inkling2_small_594b_attn_lora_train_config.schema.json` (all four trace sources required,
+  attention-only scope only), then recomputes from the checkout every pin and cross-receipt, every
+  row's verifier verdict, the row counts, the 13-gram split fingerprint and the zero overlap with
+  the held-out oracle sets (with planted controls). Always-on CI step; exit 0 passes, 1 refuses
+  (G21); see `docs/g21-train-config.md`
 - `scripts/export_gguf.sh` — merged → Q4_K_M GGUF (gates included)
 - `scripts/offline_upgrade_pack.py`: builds, verifies and applies a signed
   upgrade bundle for a stack with no internet access, from a file or a mirror on
@@ -867,7 +874,9 @@ licenses + provenance beside each tree):
 - `tests/` — pytest suite covering DPG, GSQ-RCO quantization, whole-program
   speedup-coverage grading, ArtRL + RSI-Audit, DPG A/B eval, and GGUF
   LoRA training
-- `configs/` — pinned run configs
+- `configs/` — pinned run configs, including `inkling2-small-594b-attn-lora.yaml`, the G21 594B
+  attention-only LoRA training config over the verified zero-contamination trace split
+  (`docs/g21-train-config.md`)
 
 ## BPB trackers for checkpoint series and code evals
 

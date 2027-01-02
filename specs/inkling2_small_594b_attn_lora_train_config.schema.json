@@ -1,0 +1,126 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SelfForge G21 Inkling 2 Small (594B) attention-only LoRA training config",
+  "description": "configs/inkling2-small-594b-attn-lora.yaml. The dataset manifest must name all four verified trace sources (kernel, inference, rsi, remnic), each file pinned by a lowercase SHA-256, and the LoRA scope is attention-only. scripts/validate_g21_train_config.py adds what no schema can: it recomputes every pin, row count, the split fingerprint and the zero-overlap audit from the checkout, and requires the LoRA block to agree with configs/fireworks-594b-lora.toml.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "goal", "base_model", "training_tier", "sampling", "budget", "lora", "dataset"],
+  "properties": {
+    "schema": {"const": "selfforge-g21-attn-lora-train-config/1"},
+    "goal": {"const": "G21"},
+    "base_model": {"const": "accounts/fireworks/models/inkling-2-small"},
+    "training_tier": {"const": "free"},
+    "sampling": {"const": false},
+    "budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["max_tokens", "tokens_per_step", "step_timeout_seconds"],
+      "properties": {
+        "max_tokens": {"type": "integer", "minimum": 1},
+        "tokens_per_step": {"type": "integer", "minimum": 1},
+        "step_timeout_seconds": {"type": "integer", "minimum": 1}
+      }
+    },
+    "lora": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scope", "rank", "alpha", "dropout", "target_modules"],
+      "properties": {
+        "scope": {"const": "attention-only"},
+        "rank": {"type": "integer", "minimum": 1, "maximum": 256},
+        "alpha": {"type": "integer", "minimum": 1, "maximum": 512},
+        "dropout": {"type": "number", "minimum": 0, "maximum": 1},
+        "target_modules": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"enum": ["q_proj", "k_proj", "v_proj", "o_proj"]}
+        }
+      }
+    },
+    "dataset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["manifest_schema", "contamination_policy", "sources", "split", "contamination_audit"],
+      "properties": {
+        "manifest_schema": {"const": "selfforge-g21-trace-manifest/1"},
+        "contamination_policy": {"const": "zero-contamination"},
+        "sources": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kernel", "inference", "rsi", "remnic"],
+          "properties": {
+            "kernel": {"$ref": "#/$defs/source"},
+            "inference": {"$ref": "#/$defs/source"},
+            "rsi": {"$ref": "#/$defs/source"},
+            "remnic": {"$ref": "#/$defs/source"}
+          }
+        },
+        "split": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["total_rows", "window_ngram", "fingerprint_sha256"],
+          "properties": {
+            "total_rows": {"type": "integer", "minimum": 1},
+            "window_ngram": {"type": "integer", "minimum": 1},
+            "fingerprint_sha256": {"$ref": "#/$defs/sha256"}
+          }
+        },
+        "contamination_audit": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["method", "window_ngram", "oracle_sets", "overlap_rows"],
+          "properties": {
+            "method": {"const": "selfforge-clean-trace-loader/1"},
+            "window_ngram": {"type": "integer", "minimum": 1},
+            "oracle_sets": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {"type": "string", "minLength": 1}
+            },
+            "overlap_rows": {"const": 0}
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "repoPath": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]*$",
+      "not": {"anyOf": [{"pattern": "(^|/)\\.\\.(/|$)"}, {"pattern": "\\s"}]}
+    },
+    "file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sha256"],
+      "properties": {
+        "path": {"$ref": "#/$defs/repoPath"},
+        "sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "crossReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path"],
+      "properties": {
+        "path": {"$ref": "#/$defs/repoPath"},
+        "sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "rows", "files"],
+      "properties": {
+        "format": {"type": "string", "minLength": 1},
+        "rows": {"type": "integer", "minimum": 1},
+        "files": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/file"}},
+        "cross_receipts": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/crossReceipt"}}
+      }
+    }
+  }
+}

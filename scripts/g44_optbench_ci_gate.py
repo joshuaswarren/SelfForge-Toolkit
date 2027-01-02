@@ -236,7 +236,7 @@ def _rows_fingerprint(rows: dict[str, dict[str, dict[str, Any]]]) -> str:
 def _parse_suite_rows(text: str, suite: str) -> dict[str, dict[str, Any]]:
     rows: dict[str, dict[str, Any]] = {}
     id_key = "task_id" if suite in promote.PAIRED else "id"
-    for line in text.splitlines():
+    for line in text.split("\n"):
         if not line.strip():
             continue
         row = promote._object(line)

@@ -774,6 +774,43 @@ def test_candidate_outside_g44_surface_and_verifier_runtime_error_fail(repo, cap
     assert "verifier error/timeout" in "; ".join(parsed["12b-qo-r6"]["reasons"])
 
 
+def test_u2028_in_base_jsonl_still_catches_copied_rows(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    r = tmp_path / "u2028_repo"
+    r.mkdir()
+    git(r, "init", "-q")
+    land_baseline(r, combined=133)
+    base_v5h = r / "data/receipts/gen83-12b-dense-evidence/gen82-12b-dense/eval/optbench_v5h.jsonl"
+    v5h_rows = [json.loads(line) for line in base_v5h.read_text(encoding="utf-8").split("\n") if line.strip()]
+    # Embed a raw U+2028 (ensure_ascii=False) inside a JSON string field.
+    v5h_rows[-1]["reason"] = "shape mismatch\u2028detail"
+    base_v5h.write_text(
+        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in v5h_rows),
+        encoding="utf-8",
+    )
+    commit(r)
+    git(r, "tag", "pre-g44")
+
+    orig_eval = tmp_path / "orig_u2028_eval"
+    shutil.copytree(base_v5h.parent, orig_eval)
+    gate._bundle(r / "data/receipts/alt-baseline", combined=134, fixture=False)
+    cfg = json.loads(CONFIG_SOURCE.read_text(encoding="utf-8"))
+    cfg["baseline"] = "data/receipts/alt-baseline/receipt.json"
+    write(r, gate.CONFIG, cfg)
+
+    land_candidate(r, "12b-qo-r8", combined=133)
+    r8_eval = r / "data/receipts/g44/12b-qo-r8/eval"
+    shutil.rmtree(r8_eval)
+    shutil.copytree(orig_eval, r8_eval)
+    commit(r)
+
+    assert gate.main(["check", "--base", "pre-g44", "--repo", str(r)]) == 1
+    parsed = {row["name"]: row for row in rows(capsys)}
+    assert parsed["12b-qo-r8"]["decision"] == "fail"
+    assert "copied bundle" in "; ".join(parsed["12b-qo-r8"]["reasons"])
+
+
 def test_workflow_file_structure_and_safety():
     raw = WORKFLOW_PATH.read_text(encoding="utf-8")
     workflow = yaml.safe_load(raw)

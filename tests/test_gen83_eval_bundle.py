@@ -74,13 +74,48 @@ def test_load_v4_receipt_normalizes_verdict_and_rejects_short(tmp_path):
     good = tmp_path / "v4.jsonl"
     good.write_text("".join(json.dumps(r) + "\n" for r in
                            [{"task_id": tid, "verdict": "pass" if i < 20 else "fail",
-                             "speedup": 2.0} for i, tid in enumerate(sorted(gate.EXPECTED[gate.V4]))]))
+                             "speedup": 2.0,
+                             **({"reason": "verifier worker timed out after 2s"} if i == 20 else {})}
+                            for i, tid in enumerate(sorted(gate.EXPECTED[gate.V4]))]))
     rows = producer.load_v4_receipt(good)
     assert len(rows) == 60 and sum(r["passed"] for r in rows) == 20
+    assert rows[20]["reason"] == "verifier worker timed out after 2s"
+    assert "reason" not in rows[0]
     short = tmp_path / "short.jsonl"
     short.write_text(json.dumps({"task_id": "opt-001", "verdict": "pass", "speedup": 2.0}) + "\n")
     with pytest.raises(ValueError, match="exactly"):
         producer.load_v4_receipt(short)
+
+
+def test_run_v5h_preserves_verifier_error_reason(monkeypatch):
+    import types
+
+    task = types.SimpleNamespace(task_id="v5-hld-001", min_speedup=1.0)
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "optbench_v5h",
+        types.SimpleNamespace(load_tasks_v5h=lambda: [task]),
+    )
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "optbench_v5_eval",
+        types.SimpleNamespace(
+            chat_with_usage=lambda *a, **kw: ("", {}),
+            run_task_eval=lambda *a, **kw: {
+                "verdict": "fail",
+                "speedup": None,
+                "reason": "verifier runtime error: OSError: device unavailable",
+            },
+        ),
+    )
+    rows = producer.run_v5h("http://127.0.0.1:0", "m", device="cpu")
+    assert rows == [{
+        "task_id": "v5-hld-001",
+        "passed": False,
+        "verdict": "fail",
+        "speedup": None,
+        "reason": "verifier runtime error: OSError: device unavailable",
+    }]
 
 
 def test_general_grader_matches_battery():

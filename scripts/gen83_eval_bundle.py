@@ -167,7 +167,7 @@ def run_general(endpoint: str, model: str) -> list[dict[str, Any]]:
 
 
 def _load_canary(path: Path) -> list[dict[str, Any]]:
-    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").split("\n") if line.strip()]
     expected = gate.EXPECTED[gate.CANARY]
     got = [r.get("id") for r in rows]
     if len(rows) != len(expected) or set(got) != expected or len(set(got)) != len(got):
@@ -215,10 +215,13 @@ def run_v5h(endpoint: str, model: str, *, device: str = "cuda") -> list[dict[str
             task, lambda messages, max_tokens: v5_eval.chat_with_usage(
                 endpoint, model, messages, max_tokens),
             verify_fn, turns=1, max_tokens=8192)
-        rows.append({"task_id": task.task_id,
-                     "passed": result.get("verdict") == "pass",
-                     "verdict": result.get("verdict"),
-                     "speedup": result.get("speedup")})
+        row = {"task_id": task.task_id,
+               "passed": result.get("verdict") == "pass",
+               "verdict": result.get("verdict"),
+               "speedup": result.get("speedup")}
+        if "reason" in result:
+            row["reason"] = result["reason"]
+        rows.append(row)
     return rows
 
 
@@ -228,11 +231,12 @@ def load_v4_receipt(path: Path) -> list[dict[str, Any]]:
     The evaluator's own ``verdict`` already folds parity and the
     MIN_SPEEDUP GPU-win rule, so ``passed`` mirrors it exactly.
     """
-    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").split("\n") if line.strip()]
     if len(rows) != len(gate.EXPECTED[gate.V4]) or {r.get("task_id") for r in rows} != gate.EXPECTED[gate.V4]:
         raise ValueError(f"OptBench-v4 receipt must cover exactly {sorted(gate.EXPECTED[gate.V4])}")
     return [{"task_id": r["task_id"], "passed": r["verdict"] == "pass",
-             "verdict": r["verdict"], "speedup": r.get("speedup")} for r in rows]
+             "verdict": r["verdict"], "speedup": r.get("speedup"),
+             **({"reason": r["reason"]} if "reason" in r else {})} for r in rows]
 
 
 def build_holdout_audit(corpus: Path, *, v4_tasks: Path | None, canary: Path,

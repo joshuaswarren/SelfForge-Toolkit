@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
 """Build the G44 receipt from a matched BF16 12B evaluation and full logits.
 
-Pass the un-adapted full-157 eval bundle used by gen83_compare_and_promote
-(with an explicit null adapter_sha256, base, revision, dtype='bf16' and
-harness_bundle_sha256). The comparator is the archived Gen-8.2 release, not a
-synthetic control. The same harness, prompts, decoding and verifier settings
-must be used for both arms.
+Pass two full-157 eval bundles from one matched evaluation of the pinned base
+and the archived Gen-8.2 adapter. In addition to the regular Gen-8.3 eval bundle
+format, each receipt must carry base, revision, dtype='bf16', adapter_sha256
+(explicit null for the un-adapted arm), base_weights_sha256, tokenizer_sha256,
+harness_bundle_sha256, settings_sha256 (digest of the shared decode and verifier
+settings), logits_sha256 (digest of the arm's NPZ), and prompt_token_ids. The
+latter maps every task ID to the actual first-turn input IDs observed by the
+evaluator. Archived Gen-8.2 outcomes alone cannot verify shared prompts.
 
 For each logits NPZ, export task_ids, prefix_sha256 (one hex SHA-256 of the
 UTF-8 JSON array of input token IDs per task, compact separators), logits
 (float32, one full-vocabulary row per task), and zero-dimensional string arrays
 base_weights_sha256 and adapter_sha256 (empty string for no adapter). Export
 raw logits at the final input position of each task's first-turn chat prompt,
-including its generation marker, before generation or sampling. Use the same
-pinned base, tokenizer and BF16 setup for both exports; do not score each arm
-on its own generated continuations. Prefix hashes must match by task ID.
+including its generation marker, before generation or sampling. Do not score
+each arm on its own generated continuations. Both exports' prefix hashes must
+match the evaluator's input IDs by task.
 
 This reducer does not run inference. Its inputs are evaluator artifacts.
 """
@@ -24,7 +27,8 @@ import argparse
 import json
 import re
 import sys
-from hashlib import file_digest
+from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from zipfile import BadZipFile
@@ -41,23 +45,23 @@ ROOT = Path(__file__).resolve().parents[1]
 REFERENCE = Path("data/receipts/gen83-12b-dense-evidence/gen82-12b-dense/receipt.json")
 BASE = "google/gemma-4-12B-it"
 REVISION = "43c9d014b231474fa7212dbb48a762566c2b255d"
+WEIGHTS_SHA = "5a84cb313260ac447237b890387116dfa8682e49a6b44bc585ae8353abbff18d"
+TOKENIZER_SHA = "9788bdb6a021b3170357cd3587b5d622b1177561ad3c5bf43d73728fd71aeacb"
 ADAPTER_SHA = "2d836286be8bd4d7ba3adbb8cdad066e7fb94daa78ba987aee9651b49bc5a26f"
 HARNESS_SHA = "e5775db3f69ae5cb99f0e2fb61d26eea00aebb2cdac1ba34d97b64f4ed31631b"
 VOCAB_SIZE = 262144
 TASK_IDS = frozenset().union(*gate.EXPECTED.values())
 
 
-def _sha256(path: Path) -> str:
-    with path.open("rb") as stream:
-        return file_digest(stream, "sha256").hexdigest()
-
-
-def _load_logits(path: Path, weights: str, adapter: str) -> dict[str, tuple[str, np.ndarray]]:
-    data = np.load(path, allow_pickle=False)
+def _load_logits(path: Path, run: gate.EvalRun, adapter: str) -> dict[str, np.ndarray]:
+    raw = path.read_bytes()
+    if sha256(raw).hexdigest() != run.receipt.get("logits_sha256"):
+        raise ValueError(f"{path}: logits digest does not match the evaluator receipt")
+    data = np.load(BytesIO(raw), allow_pickle=False)
     if not isinstance(data, np.lib.npyio.NpzFile):
         raise ValueError(f"{path}: expected an NPZ archive")
     with data:
-        for name, value in (("base_weights_sha256", weights), ("adapter_sha256", adapter)):
+        for name, value in (("base_weights_sha256", WEIGHTS_SHA), ("adapter_sha256", adapter)):
             field = data[name]
             if field.ndim != 0 or field.item() != value:
                 raise ValueError(f"{path}: unexpected {name}")
@@ -70,7 +74,18 @@ def _load_logits(path: Path, weights: str, adapter: str) -> dict[str, tuple[str,
         raise ValueError(f"{path}: missing tokenized prefix digests")
     if logits.shape != (n, VOCAB_SIZE) or logits.dtype != np.float32 or not np.isfinite(logits).all():
         raise ValueError(f"{path}: expected finite float32 logits for the full vocabulary")
-    return {tid: (prefix, row) for tid, prefix, row in zip(ids, prefixes, logits, strict=True)}
+    prompts = run.receipt.get("prompt_token_ids")
+    if not isinstance(prompts, dict) or prompts.keys() != TASK_IDS:
+        raise ValueError("evaluator receipt must record the tokenized first-turn prompt for each task")
+    for tid, prefix in zip(ids, prefixes, strict=True):
+        tokens = prompts[tid]
+        if not isinstance(tokens, list) or not tokens or any(
+            type(token) is not int or not 0 <= token < VOCAB_SIZE for token in tokens
+        ):
+            raise ValueError(f"{tid}: invalid evaluator prompt tokens")
+        if prefix != sha256(json.dumps(tokens, separators=(",", ":")).encode()).hexdigest():
+            raise ValueError(f"{tid}: logits prefix differs from the evaluator prompt")
+    return dict(zip(ids, logits, strict=True))
 
 
 def _log_softmax(logits: np.ndarray) -> np.ndarray:
@@ -79,32 +94,48 @@ def _log_softmax(logits: np.ndarray) -> np.ndarray:
 
 
 def forward_kl(unadapted: np.ndarray, adapted: np.ndarray) -> float:
-    """Compute KL(P_unadapted || P_adapted) in nats, clipping roundoff at zero."""
+    """Compute KL(P_unadapted || P_adapted) in nats without cancellation near equality."""
     p, q = _log_softmax(unadapted), _log_softmax(adapted)
-    return max(0.0, float(np.dot(np.exp(p), p - q)))
+    r = q - p
+    # E_p[exp(r) - 1 - r] = -E_p[r]. Use a Taylor expansion for tiny r,
+    # and exp(q) rather than exp(r) when the ratio could overflow.
+    tiny = np.abs(r) < 1e-4
+    moderate = (np.abs(r) < 1) & ~tiny
+    large = ~(tiny | moderate)
+    t = r[tiny]
+    total = np.dot(np.exp(p[tiny]), t * t * (0.5 + t * (1 / 6 + t / 24)))
+    m = r[moderate]
+    total += np.dot(np.exp(p[moderate]), np.expm1(m) - m)
+    total += np.sum(np.exp(q[large]) - np.exp(p[large]) * (1 + r[large]))
+    if not np.isfinite(total) or total < 0:
+        raise ValueError("invalid KL divergence")
+    return float(total)
 
 
-def build_receipt(unadapted_eval: Path, unadapted_logits: Path, adapted_logits: Path) -> dict:
-    base_run = gate.load_eval_run(unadapted_eval)
+def _load_run(path: Path, adapter: str | None) -> gate.EvalRun:
+    run = gate.load_eval_run(path)
     for name, value in {"schema": gate.INPUT_SCHEMA, "family": "12B-Dense", "base": BASE,
-                        "revision": REVISION, "adapter_sha256": None, "dtype": "bf16",
-                        "harness_bundle_sha256": HARNESS_SHA}.items():
-        if name not in base_run.receipt or base_run.receipt[name] != value:
-            raise ValueError(f"un-adapted eval: expected {name}={value!r}")
-    adapted_run = gate.load_eval_run(ROOT / REFERENCE)
-    weights = base_run.evidence["artifact_sha256"]
-    if adapted_run.evidence["artifact_sha256"] != ADAPTER_SHA or weights == ADAPTER_SHA:
-        raise ValueError("unexpected identity for the base or adapted artifact")
+                        "revision": REVISION, "adapter_sha256": adapter, "dtype": "bf16",
+                        "artifact_sha256": adapter or WEIGHTS_SHA, "base_weights_sha256": WEIGHTS_SHA,
+                        "tokenizer_sha256": TOKENIZER_SHA, "harness_bundle_sha256": HARNESS_SHA}.items():
+        if name not in run.receipt or run.receipt[name] != value:
+            raise ValueError(f"{path}: expected {name}={value!r}")
+    return run
 
-    base_logits = _load_logits(unadapted_logits, weights, "")
-    reference_logits = _load_logits(adapted_logits, weights, ADAPTER_SHA)
-    divergences = []
-    for task in sorted(TASK_IDS):
-        prefix, logits = base_logits[task]
-        ref_prefix, ref_logits = reference_logits[task]
-        if prefix != ref_prefix:
-            raise ValueError(f"{task}: un-adapted and adapted logits prefixes differ")
-        divergences.append(forward_kl(logits, ref_logits))
+
+def build_receipt(unadapted_eval: Path, adapted_eval: Path, unadapted_logits: Path, adapted_logits: Path) -> dict:
+    base_run = _load_run(unadapted_eval, None)
+    adapted_run = _load_run(adapted_eval, ADAPTER_SHA)
+    settings = base_run.receipt.get("settings_sha256")
+    if not isinstance(settings, str) or re.fullmatch(r"[0-9a-f]{64}", settings) is None:
+        raise ValueError("un-adapted eval lacks a settings digest")
+    if settings != adapted_run.receipt.get("settings_sha256"):
+        raise ValueError("eval settings differ between arms")
+    if base_run.receipt.get("prompt_token_ids") != adapted_run.receipt.get("prompt_token_ids"):
+        raise ValueError("evaluator prompts differ between arms")
+    base_logits = _load_logits(unadapted_logits, base_run, "")
+    reference_logits = _load_logits(adapted_logits, adapted_run, ADAPTER_SHA)
+    divergences = [forward_kl(base_logits[task], reference_logits[task]) for task in sorted(TASK_IDS)]
 
     adapted = {tid: passed for suite in gate.EXPECTED for tid, passed in adapted_run.outcomes(suite).items()}
     unadapted = {tid: passed for suite in gate.EXPECTED for tid, passed in base_run.outcomes(suite).items()}
@@ -112,8 +143,9 @@ def build_receipt(unadapted_eval: Path, unadapted_logits: Path, adapted_logits: 
     return {
         "schema": SCHEMA, "goal": "G44", "status": "measured",
         "unadapted": {"repo": BASE, "revision": REVISION, "adapter_sha256": None, **base_run.evidence},
-        "adapted": {"receipt_path": REFERENCE.as_posix(), "generation": "8.2", **adapted_run.evidence},
-        "evaluation": {"dtype": "bf16", "harness_bundle_sha256": HARNESS_SHA,
+        "adapted": {"release_receipt_path": REFERENCE.as_posix(), "generation": "8.2", **adapted_run.evidence},
+        "evaluation": {"dtype": "bf16", "harness_bundle_sha256": HARNESS_SHA, "settings_sha256": settings,
+                       "tokenizer_sha256": TOKENIZER_SHA,
                        "outcome": "final verifier pass (up to two turns)", "suites": list(gate.EXPECTED)},
         "mcnemar": {"method": "exact two-sided", "pairs": comparison["n_paired"],
                     "both_passed": comparison["both_passed"], "both_failed": comparison["neither_passed"],
@@ -122,19 +154,19 @@ def build_receipt(unadapted_eval: Path, unadapted_logits: Path, adapted_logits: 
         "kl_divergence": {"direction": "KL(unadapted || adapted)", "units": "nats", "mean": float(np.mean(divergences)),
                           "positions": len(divergences), "vocab_size": VOCAB_SIZE,
                           "position": "next token after each task's first-turn chat prompt",
-                          "unadapted_logits_sha256": _sha256(unadapted_logits),
-                          "adapted_logits_sha256": _sha256(adapted_logits)},
+                          "unadapted_logits_sha256": base_run.receipt["logits_sha256"],
+                          "adapted_logits_sha256": adapted_run.receipt["logits_sha256"]},
     }
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    for flag in ("unadapted-eval", "unadapted-logits", "adapted-logits", "out"):
+    for flag in ("unadapted-eval", "adapted-eval", "unadapted-logits", "adapted-logits", "out"):
         parser.add_argument(f"--{flag}", type=Path, required=True)
     args = parser.parse_args(argv)
     temporary = None
     try:
-        receipt = build_receipt(args.unadapted_eval, args.unadapted_logits, args.adapted_logits)
+        receipt = build_receipt(args.unadapted_eval, args.adapted_eval, args.unadapted_logits, args.adapted_logits)
         with NamedTemporaryFile(mode="w", encoding="utf-8", dir=args.out.parent, delete=False) as stream:
             temporary = Path(stream.name)
             stream.write(json.dumps(receipt, indent=2, allow_nan=False) + "\n")

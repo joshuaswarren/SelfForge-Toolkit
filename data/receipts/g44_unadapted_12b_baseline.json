@@ -17,8 +17,8 @@
   "mcnemar": null,
   "kl_divergence": null,
   "missing_evidence": [
-    "Adapter-free BF16 run of the full-157 suite at the pinned base revision, with verifier outcomes for all 157 tasks using the same evaluation harness and settings as the Gen-8.2 comparator.",
-    "Full-vocabulary next-token logits for both arms after each task's identical first-turn chat prompt. The archived Gen-8.2 outcome rows do not contain logits."
+    "Matched BF16 full-157 runs of the pinned 12B base without an adapter and with the Gen-8.2 release adapter, including verifier outcomes and first-turn prompt token IDs for all tasks.",
+    "Full-vocabulary next-token logits for both arms after each task's identical first-turn chat prompt. The archived Gen-8.2 outcome rows do not contain prompt token IDs or logits."
   ],
   "next_step": "Generate both missing artifacts on a CUDA evaluator, then run python3 scripts/g44_12b_baseline.py --help for the receipt inputs. Do not use the adapted 133/157 result as an un-adapted measurement."
 }

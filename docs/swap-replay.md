@@ -49,8 +49,9 @@ tokenizer, so a suite replayed without the tokenizer fails although its counts a
 
 `data/upgrade-pack-manifest.json` is a different file: the log of past base-model tag runs.
 
-[`data/receipts/swap_replay_four_model_2027-01-01.json`](../data/receipts/swap_replay_four_model_2027-01-01.json)
-records that command on a fresh clone at `80a59a8`, exit 0, 4/4 swaps verified:
+[`data/receipts/swap_replay_five_model_2027-01-01.json`](../data/receipts/swap_replay_five_model_2027-01-01.json)
+records that command in CI ([run 53219037774](https://github.com/joshuaswarren/SelfForge-Toolkit/actions/runs/53219037774))
+at `63196fd`, exit 0, 5/5 swaps verified:
 
 | Swap | Tokenizer revision | Workflow evals | Failure datasets | Remnic recall | Failed |
 |---|---|---:|---:|---:|---:|
@@ -58,10 +59,10 @@ records that command on a fresh clone at `80a59a8`, exit 0, 4/4 swaps verified:
 | Qwen2-7B | `Qwen/Qwen2-7B` at `453ed157` | 158/158 | 3/3 | 4/4 | 0 |
 | Qwen4-35B-A3B | `Qwen/Qwen4-35B-A3B` (`tokenizer-compat/`) at `c93e56b8` | 158/158 | 3/3 | 4/4 | 0 |
 | Gemma-4-12B-it | `google/gemma-4-12B-it` at `43c9d014` | 158/158 | 3/3 | 4/4 | 0 |
+| Inkling-2-Small | `thinkingmachines/Inkling-2-Small` at `885d78bf` | 158/158 | 3/3 | 4/4 | 0 |
 
-Its `receipt` is the command's output unchanged. The fields around it (command, commit, revisions,
-exit code) were added when it was recorded, before the command wrote the commit and the `gate.swaps`
-counts itself.
+Its `receipt` is the command's output unchanged, and its `gate` block names the commit and all five swaps. The
+fields around it (command, CI run, revisions, exit code) were added when it was recorded.
 
 The rest of this page describes the parts.
 

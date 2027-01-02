@@ -39,11 +39,10 @@ pytest.importorskip("tokenizers")
 WHEN = "2026-12-30T00:00:00Z"
 PINNED = gate.load_models(gate.MANIFEST)
 # The models of the committed run. A later drop adds to the manifest, not to that receipt.
-FOUR = [LLAMA, QWEN, QWEN4, GEMMA4]
-FIVE = [*FOUR, INKLING2]
-RUN = ROOT / "data/receipts/swap_replay_four_model_2027-01-01.json"
+FIVE = [LLAMA, QWEN, QWEN4, GEMMA4, INKLING2]
+RUN = ROOT / "data/receipts/swap_replay_five_model_2027-01-01.json"
 WORKFLOW = ROOT / ".github/workflows/swap-replay.yml"
-THREE = ROOT / "data/receipts/swap_replay_three_model_2027-01-01.json"
+FOUR = ROOT / "data/receipts/swap_replay_four_model_2027-01-01.json"
 
 
 def built(path: Path) -> dict[str, Path]:
@@ -52,9 +51,9 @@ def built(path: Path) -> dict[str, Path]:
             INKLING2: inkling2_file(path / "inkling2.json")}
 
 
-def frozen_baseline(swaps: list[str]) -> dict:
-    """The committed baseline, asking for `swaps` and not for a later drop."""
-    return {**json.loads((ROOT / "data/swap-replay-gate/baseline.json").read_text()), "swaps": swaps}
+def five_swap_baseline() -> dict:
+    """The committed baseline, asking for the five swaps these tests build and not for a later drop."""
+    return {**json.loads((ROOT / "data/swap-replay-gate/baseline.json").read_text()), "swaps": FIVE}
 
 
 @pytest.fixture
@@ -63,7 +62,7 @@ def folder(tmp_path, monkeypatch):
     path = tmp_path / "tokenizers"
     path.mkdir()
     pin(tmp_path, monkeypatch, built(path))
-    (tmp_path / "baseline.json").write_text(json.dumps(frozen_baseline(FIVE)))
+    (tmp_path / "baseline.json").write_text(json.dumps(five_swap_baseline()))
     monkeypatch.setattr(gate, "BASELINE", tmp_path / "baseline.json")
 
     def no_network(*args, **kwargs):
@@ -286,7 +285,7 @@ def test_a_request_without_its_workflow_eval_names_the_missing_suites(folder, in
 @pytest.mark.parametrize("kind", ["workflow_eval", "failure_dataset", "memory_recall"])
 def test_a_suite_missing_from_either_side_is_a_deviation(kind):
     receipt = json.loads(RUN.read_text())["receipt"]
-    baseline = frozen_baseline(FOUR)
+    baseline = five_swap_baseline()
     inputs = {(suite["kind"], suite["suite"]): suite["inputs"] for suite in baseline["suites"]}
     assert gate.deviations(receipt, inputs, baseline) == []
 
@@ -548,17 +547,22 @@ esac
         assert "PASS" in summary and "::error::Swap replay gate" not in done.stdout
 
 
-def test_the_committed_run_names_its_inputs_and_passes_every_suite_on_all_four_swaps():
+def test_the_committed_run_names_its_inputs_and_passes_every_suite_on_all_five_swaps():
     run = json.loads(RUN.read_text())
     assert run["command"] in (ROOT / "docs/swap-replay.md").read_text()
-    assert len(run["commit"]) == 40 and run["exit_code"] == 0
+    assert re.fullmatch(r"[0-9a-f]{40}", run["commit"]) and run["exit_code"] == 0
+    # The receipt itself names the commit under test, a clean checkout of it, and every swap.
+    verdict = run["receipt"]["gate"]
+    assert verdict["commit"] == run["commit"] and verdict["uncommitted_changes"] == []
+    assert [swap["model"] for swap in verdict["swaps"] if swap["pass"]] == FIVE
+    assert verdict["verified_swaps"] == verdict["required_swaps"] == 5
     # `receipt` is what the command wrote: its own serialization gives back the same bytes.
     receipt = run["receipt"]
     written = json.dumps(receipt, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n"
     assert hashlib.sha256(written.encode()).hexdigest() == run["receipt_sha256"]
-    assert gate.full_pass(receipt, FOUR) and receipt["gate"]["pass"] and receipt["gate"]["reference"] == "gate"
+    assert gate.full_pass(receipt, FIVE) and receipt["gate"]["pass"] and receipt["gate"]["reference"] == "gate"
 
-    assert [swap["model"] for swap in run["swaps"]] == FOUR
+    assert [swap["model"] for swap in run["swaps"]] == FIVE
     for swap, entry in zip(run["swaps"], receipt["swaps"], strict=True):
         _, url, digest = PINNED[swap["model"]]
         assert f"/{swap['revision_repo']}/resolve/{swap['revision']}/" in url
@@ -569,11 +573,11 @@ def test_the_committed_run_names_its_inputs_and_passes_every_suite_on_all_four_s
             assert suite["total"] > 0 and suite["failed"] == 0 and suite["passed"] == suite["total"]
 
 
-def test_a_receipt_without_the_fourth_swap_does_not_pass():
+def test_a_receipt_without_the_fifth_swap_does_not_pass():
     receipt = json.loads(RUN.read_text())["receipt"]
-    assert gate.full_pass(receipt, FOUR)
-    fourth = receipt["swaps"].pop()
-    assert fourth["model"] == GEMMA4 and not gate.full_pass(receipt, FOUR)
-    # The committed three-swap receipt passed the gate of its day and is one swap short of this one.
-    three = json.loads(THREE.read_text())["receipt"]
-    assert three["gate"]["pass"] and len(gate.verified_swaps(three)) == 3 and not gate.full_pass(three, FOUR)
+    assert gate.full_pass(receipt, FIVE)
+    fifth = receipt["swaps"].pop()
+    assert fifth["model"] == INKLING2 and not gate.full_pass(receipt, FIVE)
+    # The committed four-swap receipt passed the gate of its day and is one swap short of this one.
+    four = json.loads(FOUR.read_text())["receipt"]
+    assert four["gate"]["pass"] and len(gate.verified_swaps(four)) == 4 and not gate.full_pass(four, FIVE)

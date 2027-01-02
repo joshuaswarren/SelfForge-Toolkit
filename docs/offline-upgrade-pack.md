@@ -85,3 +85,11 @@ Only after that does `current` move, in one step. If anything fails before then,
 From a file, the script opens no connection. A test runs `apply` under
 `tools/ci_airgap_smoke.py` and requires `outbound_cloud_calls` to be 0. That gate
 also blocks loopback, so an `http://` source cannot be used under it.
+
+CI checks this on every pull request and every day, in the job
+`g16/offline-upgrade-egress`. It installs one `darkhorse` release, upgrades it to
+the next from a local bundle under the gate, and fails on any outbound call. The
+same upgrade with one call added must fail. The receipt is the run's
+`offline-upgrade-egress` artifact. Darkhorse is private, so both releases are
+stand-in files; `data/receipts/offline_upgrade_pack_five_component.json` records
+an install of its real source.

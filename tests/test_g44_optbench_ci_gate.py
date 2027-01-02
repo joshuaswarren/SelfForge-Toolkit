@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -255,7 +256,7 @@ def test_negative_control_catches_every_planted_violation(capsys):
     lines = capsys.readouterr().out.splitlines()
     assert any("synthetic fixtures only" in line and "not measured 12B scores" in line for line in lines)
     ok_lines = [line for line in lines if line.startswith("ok ")]
-    assert len(ok_lines) >= 18
+    assert len(ok_lines) >= 22
     assert all("fixture:" in line and "synthetic fixture, not a measured 12B score" in line for line in ok_lines)
     required_cases = {
         "fixture:valid-133": "decision=pass",
@@ -266,6 +267,10 @@ def test_negative_control_catches_every_planted_violation(capsys):
         "fixture:errored-row": "decision=fail",
         "fixture:errored-summary": "decision=fail",
         "fixture:rejected-as-measured": "decision=fail",
+        "fixture:ancestor-symlink-escape": "decision=fail",
+        "fixture:copied-eval-rows": "decision=fail",
+        "fixture:malformed-fixture-flag": "decision=fail",
+        "fixture:cancelled-status": "decision=fail",
     }
     for case_name, want_decision in required_cases.items():
         assert any(f"ok {case_name}: {want_decision}" in line for line in ok_lines), (
@@ -380,9 +385,9 @@ def test_symlinked_eval_summary_or_suite_escaping_receipt_dir_fails(repo, capsys
     assert gate.main(["check", "--base", "base", "--repo", str(repo)]) == 1
     parsed = {row["name"]: row for row in rows(capsys)}
     assert parsed["12b-qo-r6"]["decision"] == "fail"
-    assert "inside the receipt directory" in "; ".join(parsed["12b-qo-r6"]["reasons"])
+    assert "symlink" in "; ".join(parsed["12b-qo-r6"]["reasons"])
     assert parsed["12b-qo-r8"]["decision"] == "fail"
-    assert "inside the receipt directory" in "; ".join(parsed["12b-qo-r8"]["reasons"])
+    assert "symlink" in "; ".join(parsed["12b-qo-r8"]["reasons"])
 
 
 def test_wrong_or_missing_receipt_schema_fails(repo, capsys):
@@ -432,6 +437,135 @@ def test_baseline_retarget_cannot_launder_pinned_baseline_artifact_digest(repo, 
     parsed = {row["name"]: row for row in rows(capsys)}
     assert parsed["12b-qo-r6"]["decision"] == "fail"
     assert "artifact_sha256 must differ" in "; ".join(parsed["12b-qo-r6"]["reasons"])
+
+
+def test_in_place_baseline_digest_edit_cannot_launder_pinned_digest(repo, capsys):
+    base_path = repo / "data/receipts/gen83-12b-dense-evidence/gen82-12b-dense/receipt.json"
+    orig_base = json.loads(base_path.read_text(encoding="utf-8"))
+    orig_sha = orig_base["artifact_sha256"]
+    orig_base["artifact_sha256"] = "b" * 64
+    base_path.write_text(json.dumps(orig_base) + "\n", encoding="utf-8")
+
+    land_candidate(repo, "12b-qo-r6", combined=133)
+    r6_path = repo / "data/receipts/g44/12b-qo-r6/receipt.json"
+    r6 = json.loads(r6_path.read_text(encoding="utf-8"))
+    r6["artifact_sha256"] = orig_sha
+    r6_path.write_text(json.dumps(r6) + "\n", encoding="utf-8")
+    commit(repo)
+
+    assert gate.main(["check", "--base", "base", "--repo", str(repo)]) == 1
+    parsed = {row["name"]: row for row in rows(capsys)}
+    assert parsed["12b-qo-r6"]["decision"] == "fail"
+    assert "artifact_sha256 must differ" in "; ".join(parsed["12b-qo-r6"]["reasons"])
+
+
+def test_copied_baseline_eval_bundle_fails_even_with_distinct_digest(repo, capsys):
+    land_candidate(repo, "12b-qo-r6", combined=133)
+    base_eval = repo / "data/receipts/gen83-12b-dense-evidence/gen82-12b-dense/eval"
+    r6_eval = repo / "data/receipts/g44/12b-qo-r6/eval"
+    shutil.rmtree(r6_eval)
+    shutil.copytree(base_eval, r6_eval)
+    commit(repo)
+
+    assert gate.main(["check", "--base", "base", "--repo", str(repo)]) == 1
+    parsed = {row["name"]: row for row in rows(capsys)}
+    assert parsed["12b-qo-r6"]["decision"] == "fail"
+    assert "copied bundle" in "; ".join(parsed["12b-qo-r6"]["reasons"])
+
+
+def test_ancestor_symlink_escaping_checkout_fails(repo, tmp_path, capsys):
+    external = tmp_path / "external-g44"
+    gate._bundle(external / "12b-qo-r6", combined=133, lora_rank=6, lora_targets=["q_proj", "o_proj"], fixture=False)
+    (repo / "data/receipts/g44").symlink_to(external)
+    commit(repo)
+
+    assert gate.main(["check", "--base", "base", "--repo", str(repo)]) == 1
+    parsed = {row["name"]: row for row in rows(capsys)}
+    assert parsed["12b-qo-r6"]["decision"] == "fail"
+    assert "symlink" in "; ".join(parsed["12b-qo-r6"]["reasons"])
+
+
+def test_cannot_lower_floor_across_two_prs_even_when_scores_meet_base(repo, capsys):
+    write(repo, gate.CONFIG, config_text(min_combined_157=135))
+    land_candidate(repo, "12b-qo-r6", combined=135)
+    land_candidate(repo, "12b-qo-r8", combined=135)
+    commit(repo)
+    git(repo, "tag", "raised-135")
+
+    write(repo, gate.CONFIG, config_text(min_combined_157=133))
+    commit(repo)
+
+    assert gate.main(["check", "--base", "raised-135", "--repo", str(repo)]) == 1
+    err = capsys.readouterr().err
+    assert "cannot lower policy.min_combined_157 from 135 to 133" in err
+
+
+def test_surface_checks_fail_closed_on_unmapped_file_exact_file_and_empty_base(repo, capsys):
+    land_candidate(repo, "12b-qo-r6", combined=133)
+    commit(repo)
+    git(repo, "tag", "has-r6")
+
+    write(repo, "data/receipts/g44/unmapped/notes.txt", "partial\n")
+    commit(repo)
+    assert gate.main(["check", "--base", "has-r6", "--repo", str(repo)]) == 1
+    assert "unmapped" in capsys.readouterr().err
+    # Even with empty base (manual dispatch), the on-disk unmapped surface fails.
+    assert gate.main(["check", "--base", "", "--repo", str(repo)]) == 1
+    assert "unmapped" in capsys.readouterr().err
+    # Unresolved non-empty base exits 2 instead of failing open.
+    assert gate.main(["check", "--base", "nonexistent-ref", "--repo", str(repo)]) == 2
+    assert "cannot resolve --base ref" in capsys.readouterr().err
+
+
+def test_exact_surface_path_as_regular_file_fails(repo, capsys):
+    write(repo, "data/receipts/g44", "not a directory\n")
+    commit(repo)
+    assert gate.main(["check", "--base", "base", "--repo", str(repo)]) == 1
+    assert "must be a directory" in capsys.readouterr().err
+
+
+def test_malformed_fixture_flag_and_unrecognized_status_or_verdict_fail(repo, capsys):
+    land_candidate(repo, "12b-qo-r6", combined=133)
+    r6_path = repo / "data/receipts/g44/12b-qo-r6/receipt.json"
+    r6 = json.loads(r6_path.read_text(encoding="utf-8"))
+    r6["fixture"] = 1
+    r6_path.write_text(json.dumps(r6) + "\n", encoding="utf-8")
+
+    land_candidate(repo, "12b-qo-r8", combined=133)
+    r8_sum = repo / "data/receipts/g44/12b-qo-r8/eval/summary.json"
+    sd = json.loads(r8_sum.read_text(encoding="utf-8"))
+    sd["status"] = {"state": "timeout"}
+    r8_sum.write_text(json.dumps(sd) + "\n", encoding="utf-8")
+    commit(repo)
+
+    assert gate.main(["check", "--base", "base", "--repo", str(repo)]) == 1
+    parsed = {row["name"]: row for row in rows(capsys)}
+    assert parsed["12b-qo-r6"]["decision"] == "fail"
+    assert "must be a boolean" in "; ".join(parsed["12b-qo-r6"]["reasons"])
+    assert parsed["12b-qo-r8"]["decision"] == "fail"
+    assert "invalid status" in "; ".join(parsed["12b-qo-r8"]["reasons"])
+
+
+def test_cancelled_status_and_non_string_verdict_fail(repo, capsys):
+    land_candidate(repo, "12b-qo-r6", combined=133)
+    r6_sum = repo / "data/receipts/g44/12b-qo-r6/eval/summary.json"
+    sd = json.loads(r6_sum.read_text(encoding="utf-8"))
+    sd["status"] = "cancelled"
+    r6_sum.write_text(json.dumps(sd) + "\n", encoding="utf-8")
+
+    land_candidate(repo, "12b-qo-r8", combined=133)
+    r8_v4 = repo / "data/receipts/g44/12b-qo-r8/eval/general_5.jsonl"
+    g_rows = [json.loads(line) for line in r8_v4.read_text(encoding="utf-8").splitlines() if line.strip()]
+    g_rows[0]["verdict"] = {"unexpected": True}
+    r8_v4.write_text("".join(json.dumps(r) + "\n" for r in g_rows), encoding="utf-8")
+    commit(repo)
+
+    assert gate.main(["check", "--base", "base", "--repo", str(repo)]) == 1
+    parsed = {row["name"]: row for row in rows(capsys)}
+    assert parsed["12b-qo-r6"]["decision"] == "fail"
+    assert "invalid status" in "; ".join(parsed["12b-qo-r6"]["reasons"])
+    assert parsed["12b-qo-r8"]["decision"] == "fail"
+    assert "invalid verdict" in "; ".join(parsed["12b-qo-r8"]["reasons"])
 
 
 def test_workflow_file_structure_and_safety():

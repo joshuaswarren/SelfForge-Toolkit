@@ -33,5 +33,5 @@ jobs:
         run: python3 scripts/g44_optbench_ci_gate.py negative-control
       - name: check 12B q/o r=6/8 combined OptBench score >= 133/157
         env:
-          BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
+          BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || (github.event_name == 'workflow_dispatch' && 'origin/main' || github.event.before) }}
         run: python3 scripts/g44_optbench_ci_gate.py check --base "$BASE"

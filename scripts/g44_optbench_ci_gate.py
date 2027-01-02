@@ -45,8 +45,12 @@ COMBINED_TOTAL = sum(len(ids) for ids in promote.EXPECTED.values())
 DEFAULT_MIN_COMBINED_157 = 133
 REQUIRED_TARGETS = ("q_proj", "o_proj")
 REQUIRED_VARIANTS = {"12b-qo-r6": 6, "12b-qo-r8": 8}
-_BAD_STATUSES = frozenset({"skip", "skipped", "error", "errored", "incomplete", "aborted", "timeout"})
+_OK_RUN_STATUSES = frozenset({"ok", "pass", "passed", "complete", "completed", "success", "succeeded", "done"})
+_OK_ROW_STATUSES = _OK_RUN_STATUSES | frozenset({"fail", "failed"})
+_OK_RUN_VERDICTS = frozenset({"ok", "pass"})
+_OK_ROW_VERDICTS = frozenset({"pass", "fail"})
 _FIXTURE_KINDS = frozenset({"fixture", "synthetic", "mock", "negative-control"})
+_ZERO_OID = "0" * 40
 
 
 def _check_targets(
@@ -71,17 +75,21 @@ def _is_nonzero_count_or_flag(value: Any) -> bool:
     return True
 
 
-def _check_status_and_counts(doc: dict[str, Any], where: str) -> None:
-    status = doc.get("status")
-    promote._require(
-        not (isinstance(status, str) and status.strip().lower() in _BAD_STATUSES),
-        f"{where}: invalid status {status!r} (skipped or errored)",
-    )
-    verdict = doc.get("verdict")
-    promote._require(
-        not (isinstance(verdict, str) and verdict.strip().lower() in _BAD_STATUSES),
-        f"{where}: invalid verdict {verdict!r} (skipped or errored)",
-    )
+def _check_status_and_counts(doc: dict[str, Any], where: str, *, is_task_row: bool = False) -> None:
+    if "status" in doc and doc["status"] is not None:
+        status = doc["status"]
+        allowed_statuses = _OK_ROW_STATUSES if is_task_row else _OK_RUN_STATUSES
+        promote._require(
+            isinstance(status, str) and status.strip().lower() in allowed_statuses,
+            f"{where}: invalid status {status!r} (skipped, errored, or unrecognized)",
+        )
+    if "verdict" in doc and doc["verdict"] is not None:
+        verdict = doc["verdict"]
+        allowed_verdicts = _OK_ROW_VERDICTS if is_task_row else _OK_RUN_VERDICTS
+        promote._require(
+            isinstance(verdict, str) and verdict.strip().lower() in allowed_verdicts,
+            f"{where}: invalid verdict {verdict!r} (skipped, errored, or unrecognized)",
+        )
     for key in ("skipped", "skip"):
         promote._require(
             not _is_nonzero_count_or_flag(doc.get(key)),
@@ -103,20 +111,31 @@ def _check_no_skipped_or_errored(run: promote.EvalRun) -> None:
             _check_status_and_counts(section, f"eval_summary.{key}")
     for suite, suite_rows in run.rows.items():
         for task_id, row in suite_rows.items():
-            _check_status_and_counts(row, f"{suite}:{task_id}")
+            _check_status_and_counts(row, f"{suite}:{task_id}", is_task_row=True)
 
 
-def _is_fixture(receipt: dict[str, Any], summary: dict[str, Any]) -> bool:
-    for doc in (receipt, summary):
+def _classify_evidence_kind(receipt: dict[str, Any], summary: dict[str, Any]) -> str:
+    is_fixture = False
+    for doc_name, doc in (("receipt", receipt), ("eval_summary", summary)):
         for key in ("fixture", "synthetic", "is_fixture"):
-            val = doc.get(key)
-            if val is True or (isinstance(val, str) and val.strip().lower() not in ("", "false", "0", "no")):
-                return True
+            if key in doc and doc[key] is not None:
+                val = doc[key]
+                promote._require(type(val) is bool, f"{doc_name}: {key} must be a boolean, got {val!r}")
+                if val:
+                    is_fixture = True
         for key in ("evidence_kind", "kind", "source"):
-            val = doc.get(key)
-            if isinstance(val, str) and val.strip().lower() in _FIXTURE_KINDS:
-                return True
-    return False
+            if key in doc and doc[key] is not None:
+                val = doc[key]
+                promote._require(
+                    isinstance(val, str) and bool(val.strip()),
+                    f"{doc_name}: {key} must be a non-empty string, got {val!r}",
+                )
+                norm = val.strip().lower()
+                if norm in _FIXTURE_KINDS:
+                    is_fixture = True
+                elif key == "evidence_kind":
+                    promote._require(norm == "measured", f"{doc_name}: unrecognized evidence_kind {val!r}")
+    return "fixture" if is_fixture else "measured"
 
 
 def load_config(text: str, where: str) -> dict[str, Any]:
@@ -179,36 +198,101 @@ def effective_min_score(base_cfg: dict[str, Any] | None, own_cfg: dict[str, Any]
     return max(layers)
 
 
-def _pinned_baseline_sha(repo: Path, base: str, pinned: dict[str, Any] | None) -> str | None:
-    if pinned is None or not ci._resolves(repo, base):
-        return None
+def _validate_base(repo: Path, base: str) -> str:
+    if not base or base == _ZERO_OID:
+        return ""
+    if not ci._resolves(repo, base):
+        raise ci.GateError(f"cannot resolve --base ref {base!r}")
+    return base
+
+
+def _rows_fingerprint(rows_sha256: dict[str, str]) -> str:
+    return sha256(json.dumps(rows_sha256, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _pinned_baseline_evidence(repo: Path, base: str, pinned: dict[str, Any] | None) -> tuple[str | None, str | None]:
+    if pinned is None or not base or not ci._resolves(repo, base):
+        return None, None
     rel = pinned["baseline"]
     if not ci.git(repo, "ls-tree", "--name-only", base, "--", rel).strip():
-        return None
+        return None, None
+    artifact_sha: str | None = None
+    rows_fp: str | None = None
     try:
         receipt = promote._object(ci.git(repo, "show", f"{base}:{rel}"))
-        return promote._digest(receipt.get("artifact_sha256"), "pinned baseline artifact")
+        artifact_sha = promote._digest(receipt.get("artifact_sha256"), "pinned baseline artifact")
+        summary_rel = receipt.get("eval_summary")
+        if isinstance(summary_rel, str) and summary_rel.strip() and not Path(summary_rel).is_absolute():
+            summary_rel_path = (Path(rel).parent / summary_rel)
+            if ".." not in summary_rel_path.parts:
+                rows_sha: dict[str, str] = {}
+                for suite in promote.EXPECTED:
+                    suite_rel = summary_rel_path.with_name(f"{suite}.jsonl").as_posix()
+                    if not ci.git(repo, "ls-tree", "--name-only", base, "--", suite_rel).strip():
+                        rows_sha = {}
+                        break
+                    raw = ci.git(repo, "show", f"{base}:{suite_rel}").encode("utf-8")
+                    rows_sha[suite] = sha256(raw).hexdigest()
+                if len(rows_sha) == len(promote.EXPECTED):
+                    rows_fp = _rows_fingerprint(rows_sha)
     except (ValueError, ci.GateError):
-        return None
+        return artifact_sha, None
+    return artifact_sha, rows_fp
 
 
-def _check_bundle_containment(path: Path, summary_rel: Any) -> None:
+def _check_no_symlink_components(path: Path, anchor: Path, label: str) -> None:
+    try:
+        rel = path.relative_to(anchor)
+    except ValueError as exc:
+        raise ValueError(f"{label} must stay inside {anchor}") from exc
+    cur = anchor
+    for part in rel.parts:
+        cur = cur / part
+        promote._require(not cur.is_symlink(), f"{label} must not traverse a symlink ({cur.name})")
+
+
+def _check_receipt_path(path: Path, *, repo: Path | None = None) -> None:
+    promote._require(not path.is_symlink(), "receipt must not be a symlink")
     promote._require(not path.parent.is_symlink(), "receipt directory must not be a symlink")
+    if repo is not None:
+        _check_no_symlink_components(path, repo, "receipt")
+        promote._require(
+            path.resolve().is_relative_to(repo.resolve()),
+            "receipt must stay inside the repository",
+        )
+
+
+def _check_bundle_containment(path: Path, summary_rel: Any, *, repo: Path | None = None) -> None:
+    _check_receipt_path(path, repo=repo)
     promote._require(
-        isinstance(summary_rel, str) and ".." not in Path(summary_rel).parts,
+        isinstance(summary_rel, str) and bool(summary_rel.strip())
+        and not Path(summary_rel).is_absolute() and ".." not in Path(summary_rel).parts,
         "eval_summary must stay inside the receipt directory",
     )
     receipt_dir = path.parent.resolve()
+    repo_root = repo.resolve() if repo is not None else None
     summary_path = path.parent / summary_rel
+    _check_no_symlink_components(summary_path, path.parent, "eval_summary")
+    summary_resolved = summary_path.resolve()
     promote._require(
-        path.resolve().is_relative_to(receipt_dir) and summary_path.resolve().is_relative_to(receipt_dir),
+        path.resolve().is_relative_to(receipt_dir) and summary_resolved.is_relative_to(receipt_dir),
         "eval_summary must stay inside the receipt directory",
     )
+    if repo_root is not None:
+        promote._require(summary_resolved.is_relative_to(repo_root), "eval_summary must stay inside the repository")
     for suite in promote.EXPECTED:
+        suite_path = summary_path.with_name(f"{suite}.jsonl")
+        _check_no_symlink_components(suite_path, path.parent, f"{suite} rows")
+        suite_resolved = suite_path.resolve()
         promote._require(
-            summary_path.with_name(f"{suite}.jsonl").resolve().is_relative_to(receipt_dir),
+            suite_resolved.is_relative_to(receipt_dir),
             f"{suite} rows must stay inside the receipt directory",
         )
+        if repo_root is not None:
+            promote._require(
+                suite_resolved.is_relative_to(repo_root),
+                f"{suite} rows must stay inside the repository",
+            )
 
 
 def evaluate_receipt(
@@ -219,7 +303,9 @@ def evaluate_receipt(
     lora_rank: int | None = None,
     lora_targets: tuple[str, ...] | list[str] | None = None,
     disallow_artifact_sha256s: dict[str, str] | None = None,
+    disallow_rows_fingerprints: dict[str, str] | None = None,
     allow_fixture: bool = False,
+    repo: Path | None = None,
 ) -> dict[str, Any]:
     """Validate one full-157 receipt bundle and enforce the combined score floor."""
     reasons: list[str] = []
@@ -227,33 +313,50 @@ def evaluate_receipt(
     combined: int | None = None
     artifact_sha: str | None = None
     receipt_sha: str | None = None
+    rows_fp: str | None = None
     evidence_kind: str | None = None
+
+    try:
+        _check_receipt_path(path, repo=repo)
+    except ValueError as exc:
+        return {
+            "name": name, "state": "evaluated", "decision": "fail", "evidence_kind": None,
+            "combined_157": None, "min_combined_157": min_score, "combined_total": COMBINED_TOTAL,
+            "suites": {}, "reasons": [str(exc)],
+            "artifact_sha256": None, "receipt_sha256": None, "rows_fingerprint": None,
+        }
 
     if not path.is_file():
         return {
             "name": name, "state": "missing", "decision": "fail", "evidence_kind": None,
             "combined_157": None, "min_combined_157": min_score, "combined_total": COMBINED_TOTAL,
             "suites": {}, "reasons": [f"missing receipt at {path}"],
-            "artifact_sha256": None, "receipt_sha256": None,
+            "artifact_sha256": None, "receipt_sha256": None, "rows_fingerprint": None,
         }
 
     try:
+        receipt_text, _ = promote._load(path, "eval receipt")
+        raw_receipt = promote._object(receipt_text)
+        _check_bundle_containment(path, raw_receipt.get("eval_summary"), repo=repo)
         run = promote.load_eval_run(path)
         artifact_sha = run.evidence["artifact_sha256"]
         receipt_sha = run.evidence["receipt_sha256"]
-        is_fixture = _is_fixture(run.receipt, run.summary)
-        evidence_kind = "fixture" if is_fixture else "measured"
-        if is_fixture and not allow_fixture:
+        rows_fp = _rows_fingerprint(run.evidence["rows_sha256"])
+        evidence_kind = _classify_evidence_kind(run.receipt, run.summary)
+        if evidence_kind == "fixture" and not allow_fixture:
             raise ValueError("fixture receipt cannot be reported as a measured 12B score")
         promote._require(
             run.receipt.get("schema") == promote.INPUT_SCHEMA,
             f"expected schema {promote.INPUT_SCHEMA}, got {run.receipt.get('schema')!r}",
         )
-        _check_bundle_containment(path, run.receipt.get("eval_summary"))
         _check_no_skipped_or_errored(run)
         promote._require(run.receipt.get("family") == FAMILY, f"expected family {FAMILY}, got {run.receipt.get('family')!r}")
         if disallow_artifact_sha256s and artifact_sha in disallow_artifact_sha256s:
             raise ValueError(f"candidate artifact_sha256 must differ from {disallow_artifact_sha256s[artifact_sha]}")
+        if disallow_rows_fingerprints and rows_fp in disallow_rows_fingerprints:
+            raise ValueError(
+                f"candidate evaluation rows must differ from {disallow_rows_fingerprints[rows_fp]} (copied bundle)"
+            )
         if lora_rank is not None:
             got_rank = run.receipt.get("lora_rank")
             promote._require(type(got_rank) is int and got_rank == lora_rank,
@@ -274,7 +377,7 @@ def evaluate_receipt(
         "evidence_kind": evidence_kind,
         "combined_157": combined, "min_combined_157": min_score, "combined_total": COMBINED_TOTAL,
         "suites": suites, "reasons": reasons,
-        "artifact_sha256": artifact_sha, "receipt_sha256": receipt_sha,
+        "artifact_sha256": artifact_sha, "receipt_sha256": receipt_sha, "rows_fingerprint": rows_fp,
     }
 
 
@@ -311,6 +414,43 @@ def summarize(rows: list[dict[str, Any]], failed: list[str]) -> None:
             handle.write("\n".join(lines) + "\n")
 
 
+def _check_surface(repo: Path, own: dict[str, Any], touched: frozenset[str]) -> list[str]:
+    surface_root = SURFACE.rstrip("/")
+    candidate_dirs = [Path(own["candidates"][v]["receipt"]).parent.as_posix() for v in REQUIRED_VARIANTS]
+    issues: list[str] = []
+
+    def is_mapped(rel: str) -> bool:
+        return any(rel == d or rel.startswith(d + "/") or d.startswith(rel + "/") for d in candidate_dirs)
+
+    for path_str in sorted(touched):
+        if path_str == surface_root:
+            issues.append(f"{surface_root} must be a directory for G44 candidate receipts, not a file")
+        elif path_str.startswith(SURFACE) and not any(
+            path_str == d or path_str.startswith(d + "/") for d in candidate_dirs
+        ):
+            issues.append(f"unmapped path under {SURFACE}: {path_str}")
+
+    surface_path = repo / surface_root
+    if surface_path.is_symlink():
+        issues.append(f"{surface_root} must not be a symlink")
+    elif surface_path.exists():
+        if not surface_path.is_dir():
+            issues.append(f"{surface_root} must be a directory, not a file")
+        else:
+            stack = [surface_path]
+            while stack:
+                current = stack.pop()
+                for child in sorted(current.iterdir()):
+                    rel = child.relative_to(repo).as_posix()
+                    if child.is_symlink():
+                        issues.append(f"{rel} must not be a symlink")
+                    elif not is_mapped(rel):
+                        issues.append(f"unmapped entry under {SURFACE}: {rel}")
+                    elif child.is_dir() and not any(rel == d or rel.startswith(d + "/") for d in candidate_dirs):
+                        stack.append(child)
+    return issues
+
+
 def run_check(repo: Path, base: str) -> int:
     try:
         config_path = repo / CONFIG
@@ -319,57 +459,84 @@ def run_check(repo: Path, base: str) -> int:
     except (OSError, ValueError) as exc:
         raise ci.GateError(str(exc)) from exc
 
-    pinned = base_config(repo, base)
+    resolved_base = _validate_base(repo, base)
+    pinned = base_config(repo, resolved_base) if resolved_base else None
     min_score = effective_min_score(pinned, own)
-    touched = ci.changed_paths(repo, base)
+    touched = ci.changed_paths(repo, resolved_base) if resolved_base else frozenset()
 
-    baseline_row = evaluate_receipt("baseline", repo / own["baseline"], min_score=DEFAULT_MIN_COMBINED_157)
+    baseline_row = evaluate_receipt(
+        "baseline", repo / own["baseline"], min_score=DEFAULT_MIN_COMBINED_157, repo=repo,
+    )
     disallowed_shas: dict[str, str] = {}
+    disallowed_rows: dict[str, str] = {}
     if baseline_row["artifact_sha256"]:
         disallowed_shas[baseline_row["artifact_sha256"]] = "the Gen-8.2 baseline"
-    if pinned and pinned["baseline"] != own["baseline"]:
-        pinned_sha = _pinned_baseline_sha(repo, base, pinned)
+    if baseline_row["rows_fingerprint"]:
+        disallowed_rows[baseline_row["rows_fingerprint"]] = "the Gen-8.2 baseline"
+    if pinned is not None:
+        pinned_sha, pinned_rows = _pinned_baseline_evidence(repo, resolved_base, pinned)
         if pinned_sha and pinned_sha not in disallowed_shas:
             disallowed_shas[pinned_sha] = "the pinned Gen-8.2 baseline"
+        if pinned_rows and pinned_rows not in disallowed_rows:
+            disallowed_rows[pinned_rows] = "the pinned Gen-8.2 baseline"
+
     rows: list[dict[str, Any]] = [baseline_row]
     for variant in REQUIRED_VARIANTS:
         spec = own["candidates"][variant]
         receipt_rel = spec["receipt"]
         receipt_path = repo / receipt_rel
+        receipt_dir = receipt_path.parent
         pinned_rel = pinned["candidates"][variant]["receipt"] if pinned else receipt_rel
         retargeted = pinned_rel != receipt_rel
-        if receipt_path.is_file():
+        has_symlink_ancestor = False
+        try:
+            _check_receipt_path(receipt_path, repo=repo)
+        except ValueError:
+            has_symlink_ancestor = True
+
+        if receipt_path.is_file() or has_symlink_ancestor:
             row = evaluate_receipt(
                 variant, receipt_path, min_score=min_score,
                 lora_rank=spec["lora_rank"], lora_targets=spec["lora_targets"],
                 disallow_artifact_sha256s=disallowed_shas,
+                disallow_rows_fingerprints=disallowed_rows,
+                repo=repo,
             )
             if row["artifact_sha256"] and row["artifact_sha256"] not in disallowed_shas:
                 disallowed_shas[row["artifact_sha256"]] = variant
+            if row["rows_fingerprint"] and row["rows_fingerprint"] not in disallowed_rows:
+                disallowed_rows[row["rows_fingerprint"]] = variant
             rows.append(row)
-        elif _variant_touched(touched, receipt_rel) or retargeted:
-            reason = (
-                f"retargeted {variant} from {pinned_rel} to missing {receipt_rel}"
-                if retargeted
-                else f"touched {Path(receipt_rel).parent.as_posix()}/ without {receipt_rel}"
-            )
+        elif _variant_touched(touched, receipt_rel) or retargeted or receipt_dir.exists() or receipt_dir.is_symlink():
+            if retargeted:
+                reason = f"retargeted {variant} from {pinned_rel} to missing {receipt_rel}"
+            elif _variant_touched(touched, receipt_rel):
+                reason = f"touched {Path(receipt_rel).parent.as_posix()}/ without {receipt_rel}"
+            else:
+                reason = f"partial candidate directory {Path(receipt_rel).parent.as_posix()}/ without {receipt_rel}"
             rows.append({
                 "name": variant, "state": "missing", "decision": "fail", "evidence_kind": None,
                 "combined_157": None, "min_combined_157": min_score, "combined_total": COMBINED_TOTAL,
                 "suites": {}, "reasons": [reason],
-                "artifact_sha256": None, "receipt_sha256": None,
+                "artifact_sha256": None, "receipt_sha256": None, "rows_fingerprint": None,
             })
         else:
             rows.append({
                 "name": variant, "state": "pending", "decision": "pending", "evidence_kind": None,
                 "combined_157": None, "min_combined_157": min_score, "combined_total": COMBINED_TOTAL,
                 "suites": {}, "reasons": [], "artifact_sha256": None, "receipt_sha256": None,
+                "rows_fingerprint": None,
             })
 
     failed = [f"{r['name']}: {'; '.join(r['reasons'])}" for r in rows if r["decision"] == "fail"]
-    surface_touched = any(p.startswith(SURFACE) for p in touched)
-    if surface_touched and not any(r["name"] != "baseline" and r["state"] == "evaluated" for r in rows) and not failed:
-        failed.append(f"touched {SURFACE} with no evaluated G44 candidate receipt")
+    if pinned is not None and own["policy"]["min_combined_157"] < pinned["policy"]["min_combined_157"]:
+        failed.append(
+            f"{CONFIG}: cannot lower policy.min_combined_157 from "
+            f"{pinned['policy']['min_combined_157']} to {own['policy']['min_combined_157']}"
+        )
+    for issue in _check_surface(repo, own, touched):
+        if issue not in failed:
+            failed.append(issue)
 
     for row in rows:
         print(json.dumps(row, allow_nan=False))
@@ -410,7 +577,9 @@ def _bundle(
     eval_dir = root / "eval"
     eval_dir.mkdir(parents=True, exist_ok=True)
     counts = _split_combined(combined)
-    summary: dict[str, Any] = {"name": "fixture-eval" if fixture else "eval"}
+    bundle_seed = sha256(f"{root}/{family}/{combined}/{lora_rank}".encode()).hexdigest()
+    gen_s = round(1.0 + int(bundle_seed[:4], 16) / 65536.0, 4)
+    summary: dict[str, Any] = {"name": f"fixture-eval-{root.name}" if fixture else f"eval-{root.name}"}
     if fixture:
         summary["fixture"] = True
         summary["evidence_kind"] = "fixture"
@@ -418,7 +587,7 @@ def _bundle(
         id_key = "task_id" if suite in promote.PAIRED else "id"
         suite_rows = []
         for idx, tid in enumerate(sorted(promote.EXPECTED[suite])):
-            row: dict[str, Any] = {id_key: tid, "passed": idx < passing}
+            row: dict[str, Any] = {id_key: tid, "passed": idx < passing, "gen_s": gen_s}
             if suite in promote.PAIRED:
                 row.update(verdict="pass" if row["passed"] else "fail", speedup=1.5)
             suite_rows.append(row)
@@ -432,7 +601,7 @@ def _bundle(
     receipt: dict[str, Any] = {
         "schema": promote.INPUT_SCHEMA,
         "family": family,
-        "artifact_sha256": sha256(f"{root}/{family}/{combined}/{lora_rank}".encode()).hexdigest(),
+        "artifact_sha256": bundle_seed,
         "eval_summary": "eval/summary.json",
     }
     if fixture:
@@ -461,10 +630,14 @@ def negative_control() -> int:
 
         def run_case(name: str, receipt_path: Path, *, want_pass: bool, want_reason: str = "",
                      rank: int | None = 6, targets: tuple[str, ...] | None = REQUIRED_TARGETS,
-                     disallow: dict[str, str] | None = None, allow_fixture: bool = True) -> None:
+                     disallow: dict[str, str] | None = None,
+                     disallow_rows: dict[str, str] | None = None,
+                     allow_fixture: bool = True, repo: Path | None = None) -> None:
             row = evaluate_receipt(name, receipt_path, min_score=DEFAULT_MIN_COMBINED_157,
                                    lora_rank=rank, lora_targets=targets,
-                                   disallow_artifact_sha256s=disallow, allow_fixture=allow_fixture)
+                                   disallow_artifact_sha256s=disallow,
+                                   disallow_rows_fingerprints=disallow_rows,
+                                   allow_fixture=allow_fixture, repo=repo)
             checks.append((name, want_pass, want_reason, row))
 
         h133 = _bundle(root / "h133", combined=133, lora_rank=6, lora_targets=list(REQUIRED_TARGETS), fixture=True)
@@ -533,11 +706,41 @@ def negative_control() -> int:
         sym_summary = symlinked.parent / "eval" / "summary.json"
         sym_summary.unlink()
         sym_summary.symlink_to(h133.parent / "eval" / "summary.json")
-        run_case("fixture:symlink-escape", symlinked, want_pass=False, want_reason="inside the receipt directory")
+        run_case("fixture:symlink-escape", symlinked, want_pass=False, want_reason="symlink")
+
+        ext_dir = root / "external-target"
+        _bundle(ext_dir / "12b-qo-r6", combined=133, lora_rank=6, lora_targets=list(REQUIRED_TARGETS), fixture=True)
+        fake_repo = root / "fake-repo"
+        (fake_repo / "data" / "receipts").mkdir(parents=True)
+        (fake_repo / "data" / "receipts" / "g44").symlink_to(ext_dir)
+        run_case("fixture:ancestor-symlink-escape",
+                 fake_repo / "data" / "receipts" / "g44" / "12b-qo-r6" / "receipt.json",
+                 want_pass=False, want_reason="symlink", repo=fake_repo)
 
         h133_sha = json.loads(h133.read_text(encoding="utf-8"))["artifact_sha256"]
         run_case("fixture:duplicate-artifact-sha", h133, want_pass=False, want_reason="artifact_sha256 must differ",
                  disallow={h133_sha: "12b-qo-r6"})
+
+        h133_eval = evaluate_receipt("probe", h133, min_score=DEFAULT_MIN_COMBINED_157,
+                                     lora_rank=6, lora_targets=REQUIRED_TARGETS, allow_fixture=True)
+        run_case("fixture:copied-eval-rows", h133, want_pass=False, want_reason="copied bundle",
+                 disallow_rows={h133_eval["rows_fingerprint"]: "the Gen-8.2 baseline"})
+
+        bad_fixture_flag = _bundle(root / "bad-fixture-flag", combined=133, lora_rank=6,
+                                   lora_targets=list(REQUIRED_TARGETS), fixture=False)
+        bf_doc = json.loads(bad_fixture_flag.read_text(encoding="utf-8"))
+        bf_doc["fixture"] = 1
+        bad_fixture_flag.write_text(json.dumps(bf_doc) + "\n", encoding="utf-8")
+        run_case("fixture:malformed-fixture-flag", bad_fixture_flag, want_pass=False,
+                 want_reason="must be a boolean", allow_fixture=False)
+
+        cancelled_status = _bundle(root / "cancelled-status", combined=133, lora_rank=6,
+                                   lora_targets=list(REQUIRED_TARGETS), fixture=True)
+        cs_file = cancelled_status.parent / "eval" / "summary.json"
+        cs_doc = json.loads(cs_file.read_text(encoding="utf-8"))
+        cs_doc["status"] = "cancelled"
+        cs_file.write_text(json.dumps(cs_doc) + "\n", encoding="utf-8")
+        run_case("fixture:cancelled-status", cancelled_status, want_pass=False, want_reason="invalid status")
 
         run_case("fixture:wrong-family", _bundle(root / "fam", combined=140, family="30B-Dense",
                                                  lora_rank=6, lora_targets=list(REQUIRED_TARGETS), fixture=True),

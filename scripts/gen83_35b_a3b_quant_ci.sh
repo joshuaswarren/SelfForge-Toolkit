@@ -2,12 +2,13 @@
 # Build both Gen-8.3 35B-A3B quants on a trusted Mac Studio and keep only
 # logs/manifests in evidence. The fused BF16 checkpoint never fits beside the
 # base twice, so base and fused weights are freed as soon as each step no
-# longer needs them. Usage: gen83_35b_a3b_quant_ci.sh ADAPTER_DIR WORK_PARENT EVIDENCE_DIR
+# longer needs them. Usage:
+# gen83_35b_a3b_quant_ci.sh ADAPTER_DIR WORK_PARENT EVIDENCE_DIR EXPECTED_CHECKPOINT_TAG
 set -euo pipefail
 umask 077
 
-if [[ $# != 3 ]]; then
-    echo "usage: $0 ADAPTER_DIR WORK_PARENT EVIDENCE_DIR" >&2
+if [[ $# != 4 ]]; then
+    echo "usage: $0 ADAPTER_DIR WORK_PARENT EVIDENCE_DIR EXPECTED_CHECKPOINT_TAG" >&2
     exit 2
 fi
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -21,7 +22,10 @@ export PATH="/opt/homebrew/bin:$PATH"
 python=/opt/homebrew/bin/python3.13
 llama_commit=7b923e60af99239b876f33c192b736623ab573cf
 receipt="$root/data/receipts/gen83_35b_a3b_forge_receipt.json"
-[[ -f "$adapter/adapter_model.safetensors" && -f "$adapter/adapter_config.json" ]]
+# Compare the independently pinned tag and check the staged checkpoint before
+# downloading a base model, fusing weights, or invoking either quantizer.
+version_tag=$("$python" "$root/scripts/gen83_35b_a3b_manifest.py" preflight \
+    --forge-receipt "$receipt" --adapter-dir "$adapter" --expected-tag "$4")
 PYTHONPATH="$root/scripts" "$python" -c 'from gen83_35b_a3b_smoke import studio_model; print(studio_model())'
 llama-server --version >"$evidence/llama-version.log" 2>&1
 grep -Fq "commit ${llama_commit:0:9})" "$evidence/llama-version.log"
@@ -86,51 +90,23 @@ convert(hf_path="fused", mlx_path="mlx-4bit", quantize=True, q_group_size=64, q_
 log_run mlx-smoke "$py" "$root/scripts/gen83_35b_a3b_smoke.py" mlx mlx-4bit \
     --receipt "$evidence/mlx-inference.json"
 log_run gguf-convert "$py" llama/convert_hf_to_gguf.py fused --outfile model-bf16.gguf \
-    --outtype bf16 --model-name SelfForge-35B-A3B-Gen8.3
+    --outtype bf16 --model-name "SelfForge-${version_tag}"
 # The fused BF16 shards are only needed for the GGUF conversion.
 rm -- fused/*.safetensors
 log_run gguf-build llama-quantize model-bf16.gguf model-Q4_K_M.gguf Q4_K_M 4
 rm -- model-bf16.gguf
 log_run gguf-smoke "$py" "$root/scripts/gen83_35b_a3b_smoke.py" gguf model-Q4_K_M.gguf \
+    --expected-model-name "SelfForge-${version_tag}" \
     --receipt "$evidence/gguf-inference.json"
 
-# Hash the exact model files exercised above, without publishing model weights.
-PYTHONPATH="$root/scripts" "$py" - "$receipt" "$evidence" "$llama_commit" <<'PY'
-import json
-import os
-import sys
-from pathlib import Path
-
-from gen83_35b_a3b_merge import sha256
-
-source, evidence, commit = sys.argv[1:]
-forge = json.loads(Path(source).read_text())
-out = Path(evidence)
-
-
-def manifest(paths):
-    return [{"path": str(p), "bytes": p.stat().st_size, "sha256": sha256(p)} for p in paths]
-
-
-mlx_files = sorted(p for p in Path("mlx-4bit").iterdir() if p.is_file() and p.name != "README.md")
-receipt = {
-    "schema": "selfforge-gen83-35b-a3b-quant-smoke/1",
-    "forge_job_id": forge["forge_job_id"],
-    "adapter_sha256": forge["checkpoint"]["adapter_model_safetensors_sha256"],
-    "base_model": forge["base_model"],
-    "forge_receipt_sha256": sha256(Path(source)),
-    "toolkit_commit": os.getenv("TOOLKIT_REF"),
-    "llama_cpp_commit": commit,
-    "actions_run": os.getenv("GITHUB_RUN_ID"),
-    "actions_repository": os.getenv("GITHUB_REPOSITORY"),
-    "quants": {
-        "mlx": {"recipe": "4-bit affine, group size 64", "files": manifest(mlx_files)},
-        "gguf": {"recipe": "BF16 to Q4_K_M (text)", "files": manifest([Path("model-Q4_K_M.gguf")])},
-    },
-}
-for backend, quant in receipt["quants"].items():
-    quant["inference"] = json.loads((out / f"{backend}-inference.json").read_text())
-    quant["build_exit_code"] = 0
-(out / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
-print(json.dumps(receipt, indent=2))
-PY
+# Hash the exact model files exercised above, bind checkpoint version tags,
+# emit SHA256SUMS + VERSION_TAG + receipt.json, and verify all digests.
+"$py" "$root/scripts/gen83_35b_a3b_manifest.py" build \
+    --forge-receipt "$receipt" \
+    --mlx-dir "$work/mlx-4bit" \
+    --gguf-file "$work/model-Q4_K_M.gguf" \
+    --mlx-inference "$evidence/mlx-inference.json" \
+    --gguf-inference "$evidence/gguf-inference.json" \
+    --evidence-dir "$evidence" \
+    --llama-commit "$llama_commit" \
+    --work-root "$work"

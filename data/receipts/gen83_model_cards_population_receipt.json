@@ -21,7 +21,7 @@
       "parameters": "35B",
       "architecture": "Mixture of experts",
       "run_config_path": "configs/gen83-35b-a3b-run.json",
-      "run_config_sha256": "aecf33066da3d656128ebd0e7d253e7fc79a3df24c3736f095a9bffa688ffaaf",
+      "run_config_sha256": "954c48c4c5dfad420448286d5470df4d4d5e31c01458ab5ccf8b4113365de8ad",
       "base_model": {
         "repo": "Qwen/Qwen4-35B-A3B",
         "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
@@ -94,7 +94,7 @@
       "parameters": "30B",
       "architecture": "Dense",
       "run_config_path": "configs/gen83-30b-dense-run.json",
-      "run_config_sha256": "b04186274154422dc8d3b7cc1b6ed4c91f0f768903efbfdf72dc7b9737b0f093",
+      "run_config_sha256": "b3492f6cdcf4a235625bebb37b7ab161876b504584fc1b38993663cd9b0b94f9",
       "base_model": {
         "repo": "meta-models/Muse-Glimmer-1.5-30B",
         "revision": "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
@@ -161,7 +161,7 @@
       "parameters": "12B",
       "architecture": "Dense",
       "run_config_path": "configs/gen83-12b-dense-run.json",
-      "run_config_sha256": "3d4d9d2d9164c20fa4fb05760141cfaa82fac08bf127205af657308b6df7c6f9",
+      "run_config_sha256": "4bb05719ebda8e61c3875f900f61226cb1022430f78be105ecf6045736cca498",
       "base_model": {
         "repo": "google/gemma-4-12B-it",
         "revision": "43c9d014b231474fa7212dbb48a762566c2b255d",

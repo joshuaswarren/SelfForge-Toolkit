@@ -641,6 +641,16 @@ jobs:
           python scripts/kernel_spec_prover.py check --receipt /tmp/kernel-spec-proof-receipt.json
           python scripts/kernel_spec_prover.py check --receipt data/receipts/kernel_spec_proofs_receipt.json
 
+      # G44: Gen-8.3 configs carry no k_proj weights and the r=6 Gemma-4
+      # model graph attaches, saves, reloads, and runs a forward pass cleanly.
+      - name: G44 Gen-8.3 no-k_proj configs and r=6 model graph load gate
+        env:
+          GEN83_REQUIRE_PEFT: "1"
+        run: |
+          python scripts/gen83_kproj_graph_gate.py negative-control
+          python scripts/gen83_kproj_graph_gate.py check
+          python -m pytest -v tests/test_gen83_kproj_graph_gate.py
+
       # G21 train config: the committed 594B Inkling 2 Small attention-only LoRA
       # YAML must satisfy its JSON Schema (all four trace sources, attention-only
       # scope), agree with the Fireworks preset, and every pin, cross-receipt,

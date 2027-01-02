@@ -58,6 +58,20 @@ def test_reintroducing_kproj_into_any_gen83_config_fails(tmp_path):
         gate.validate_gen83_configs(cfg_dir)
 
 
+def test_30b_late_layer_48_51_kproj_is_rejected(tmp_path):
+    """Muse-Glimmer-1.5-30B has 52 layers (0..51); k_proj on layers 48..51 must fail closed."""
+    cfg_dir = _copy_gen83_configs(tmp_path / "configs")
+    p = cfg_dir / "gen83-30b-dense-run.json"
+    data = json.loads(p.read_text(encoding="utf-8"))
+    data["training"]["target_modules"] = (
+        r".*language_model.*\.(q_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)$"
+        r"|.*language_model\.layers\.(?:4[89]|5[01])\.self_attn\.[k]_proj$"
+    )
+    p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    with pytest.raises(ValueError, match="k_proj"):
+        gate.validate_gen83_configs(cfg_dir)
+
+
 def test_12b_config_rank_drift_from_r6_fails(tmp_path):
     cfg_dir = _copy_gen83_configs(tmp_path / "configs")
     p = cfg_dir / "gen83-12b-dense-run.json"

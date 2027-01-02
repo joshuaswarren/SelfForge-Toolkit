@@ -43,6 +43,14 @@ EXPECTED_R6_RANK = 6
 EXPECTED_R6_BASE_REPO = "google/gemma-4-12B-it"
 # Pinned google/gemma-4-12B-it text architecture: 40 sliding + 8 full = 48 layers.
 EXPECTED_12B_NUM_LAYERS = 48
+# Pinned meta-models/Muse-Glimmer-1.5-30B text architecture: 52 decoder layers.
+EXPECTED_30B_NUM_LAYERS = 52
+# Pinned Qwen/Qwen4-35B-A3B full-attention layers (10 of 40).
+EXPECTED_35B_FULL_ATTN_LAYERS = frozenset({3, 7, 11, 15, 19, 23, 27, 31, 35, 39})
+EXPECTED_CONFIG_LAYERS = {
+    "gen83-12b-dense-run.json": EXPECTED_12B_NUM_LAYERS,
+    "gen83-30b-dense-run.json": EXPECTED_30B_NUM_LAYERS,
+}
 EXPECTED_12B_LAYER_TYPES = tuple(
     "full_attention" if (idx + 1) % 6 == 0 else "sliding_attention"
     for idx in range(EXPECTED_12B_NUM_LAYERS)
@@ -157,17 +165,19 @@ def _check_35b_trainer_excludes_kproj(repo_root: Path) -> None:
     spec.loader.exec_module(mod)
     linear = SimpleNamespace(weight=SimpleNamespace(ndim=2))
     modules = [
-        (f"model.language_model.layers.3.self_attn.{p}", linear)
+        (f"model.language_model.layers.{layer}.self_attn.{p}", linear)
+        for layer in sorted(EXPECTED_35B_FULL_ATTN_LAYERS)
         for p in ("q_proj", "k_proj", "v_proj", "o_proj")
     ]
-    paths = mod.select_targets(modules, {3})
+    paths = mod.select_targets(modules, set(EXPECTED_35B_FULL_ATTN_LAYERS))
     if any("k_proj" in p for p in paths):
         raise ValueError(f"gen83_35b_a3b_forge_train.select_targets still selects k_proj: {paths}")
-    if set(paths) != {
-        "model.language_model.layers.3.self_attn.q_proj",
-        "model.language_model.layers.3.self_attn.v_proj",
-        "model.language_model.layers.3.self_attn.o_proj",
-    }:
+    expected_35b = {
+        f"model.language_model.layers.{layer}.self_attn.{p}"
+        for layer in EXPECTED_35B_FULL_ATTN_LAYERS
+        for p in ("q_proj", "v_proj", "o_proj")
+    }
+    if set(paths) != expected_35b:
         raise ValueError(f"gen83_35b_a3b_forge_train.select_targets unexpected targets: {paths}")
 
 
@@ -204,6 +214,7 @@ def validate_gen83_configs(configs_dir: Path, *, repo_root: Path | None = None) 
                 label=path.name,
                 required_suffixes=("q_proj", "o_proj"),
                 forbidden_suffixes=("k_proj", "v_proj", "gate_proj", "up_proj", "down_proj"),
+                num_layers=EXPECTED_12B_NUM_LAYERS,
             )
             r6_summary = {
                 "path": path.name,
@@ -218,6 +229,7 @@ def validate_gen83_configs(configs_dir: Path, *, repo_root: Path | None = None) 
                 label=path.name,
                 required_suffixes=("q_proj", "o_proj"),
                 forbidden_suffixes=("k_proj",),
+                num_layers=EXPECTED_CONFIG_LAYERS.get(path.name, max(EXPECTED_CONFIG_LAYERS.values())),
             )
 
     if repo_root is not None:
@@ -631,6 +643,17 @@ def run_negative_controls(configs_dir: Path) -> list[str]:
                 lambda d: d["training"].__setitem__(
                     "target_modules",
                     r".*language_model\.layers\.\d\.self_attn\.(q_proj|o_proj)$",
+                ),
+            )),
+        ))
+        results.append(_expect_failure(
+            "30b-late-layer-48-51-k_proj",
+            lambda: validate_gen83_configs(mutated_dir(
+                "c11", "gen83-30b-dense-run.json",
+                lambda d: d["training"].__setitem__(
+                    "target_modules",
+                    r".*language_model.*\.(q_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)$"
+                    r"|.*language_model\.layers\.(?:4[89]|5[01])\.self_attn\.[k]_proj$",
                 ),
             )),
         ))

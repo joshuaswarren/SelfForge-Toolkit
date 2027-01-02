@@ -1,0 +1,256 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SelfForge G27 compact 12B-30B domain-specialization config (16 GB zero-data-leak tier, DS-Flash class)",
+  "description": "configs/g27-compact-12b-30b-domain-specialization.yaml. A compact 12B-30B band QLoRA training config for the 16 GB zero-data-leak tier with hard non-swapping KV/RSS guards. The schema pins what must never be edited loose: zero swap bytes, an empty heldout_suites_used, zero contamination overlap_rows, a cgroup v2 launch scope with MemorySwapMax=0 verified before exec, the 16 GB tier, and the 30B upper band as a negative control that must not fit. scripts/g27_compact_training_config.py adds what no schema can: it recomputes the corpus SHA-256 and split counts, screens every row against the held-out oracle sets, estimates the deterministic training peak, sizes the DS-Flash serving plan with selfforge.memory_guard, and requires every number under `guards` to equal what the guard module computes.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "goal", "purpose", "tier", "parameter_band_billions", "selected_family", "base_model",
+               "domain_specialization", "training", "memory_budget", "guards", "ds_flash_target",
+               "upper_band_reference", "notes"],
+  "properties": {
+    "schema": {"const": "selfforge-g27-compact-training-config/1"},
+    "goal": {"const": "G27"},
+    "purpose": {"type": "string", "minLength": 1},
+    "tier": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "model_class", "ram_gib"],
+      "properties": {
+        "name": {"const": "16gb-zero-data-leak"},
+        "model_class": {"const": "ds-flash"},
+        "ram_gib": {"const": 16}
+      }
+    },
+    "parameter_band_billions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["min", "max"],
+      "properties": {
+        "min": {"const": 12},
+        "max": {"const": 30}
+      }
+    },
+    "selected_family": {"enum": ["12B-Dense", "30B-Dense"]},
+    "base_model": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repo", "revision", "config_sha256", "model_type", "license", "params_billions", "architecture"],
+      "properties": {
+        "repo": {"type": "string", "minLength": 1, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$"},
+        "revision": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "config_sha256": {"$ref": "#/$defs/sha256"},
+        "model_type": {"type": "string", "minLength": 1},
+        "license": {"type": "string", "minLength": 1},
+        "params_billions": {"type": "integer", "minimum": 1},
+        "architecture": {
+          "allOf": [
+            {"$ref": "#/$defs/architecture"},
+            {"required": ["weight_source_receipt"]}
+          ]
+        }
+      }
+    },
+    "domain_specialization": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["domains", "dataset", "contamination_audit"],
+      "properties": {
+        "domains": {
+          "type": "array", "minItems": 1, "uniqueItems": true,
+          "items": {"type": "string", "minLength": 1}
+        },
+        "dataset": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["path", "builder", "sha256", "rows", "train_rows", "val_rows", "heldout_suites_used"],
+          "properties": {
+            "path": {"$ref": "#/$defs/repoPath"},
+            "builder": {"$ref": "#/$defs/repoPath"},
+            "sha256": {"$ref": "#/$defs/sha256"},
+            "rows": {"type": "integer", "minimum": 1},
+            "train_rows": {"type": "integer", "minimum": 1},
+            "val_rows": {"type": "integer", "minimum": 0},
+            "heldout_suites_used": {"type": "array", "maxItems": 0}
+          }
+        },
+        "contamination_audit": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["method", "window_ngram", "oracle_sets", "overlap_rows"],
+          "properties": {
+            "method": {"const": "selfforge-gen8-dataset-hygiene/1"},
+            "window_ngram": {"type": "integer", "minimum": 1},
+            "oracle_sets": {
+              "type": "array", "minItems": 1, "uniqueItems": true,
+              "items": {"type": "string", "minLength": 1}
+            },
+            "overlap_rows": {"const": 0}
+          }
+        }
+      }
+    },
+    "training": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["quant", "compute_dtype", "lora_mode", "target_projections", "lora_r", "lora_alpha", "lora_dropout",
+                   "seq_len", "batch", "grad_accum", "epochs", "lr", "optim", "gradient_checkpointing", "ce_chunk",
+                   "train_on", "seed", "overfit_guard", "checkpoint"],
+      "properties": {
+        "quant": {"enum": ["nf4-double", "mlx-4bit-g64", "4bit", "q8_0", "bf16"]},
+        "compute_dtype": {"enum": ["bf16", "fp16", "fp32"]},
+        "lora_mode": {"enum": ["auto", "attention", "all"]},
+        "target_projections": {
+          "type": "array", "minItems": 1, "uniqueItems": true,
+          "items": {"enum": ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]}
+        },
+        "lora_r": {"type": "integer", "minimum": 1, "maximum": 256},
+        "lora_alpha": {"type": "integer", "minimum": 1, "maximum": 512},
+        "lora_dropout": {"type": "number", "minimum": 0, "maximum": 1},
+        "seq_len": {"type": "integer", "minimum": 1},
+        "batch": {"type": "integer", "minimum": 1},
+        "grad_accum": {"type": "integer", "minimum": 1},
+        "epochs": {"type": "integer", "minimum": 1},
+        "lr": {"type": "number", "exclusiveMinimum": 0},
+        "optim": {"enum": ["paged_adamw_8bit", "adamw_8bit", "adamw_fused", "adamw_torch"]},
+        "gradient_checkpointing": {"type": "boolean"},
+        "ce_chunk": {"type": "integer", "minimum": 1},
+        "train_on": {"const": "assistant_tokens_only"},
+        "seed": {"type": "integer", "minimum": 0},
+        "overfit_guard": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["token_acc_cap", "acc_cap_window"],
+          "properties": {
+            "token_acc_cap": {"type": "number", "exclusiveMinimum": 0, "maximum": 0.95},
+            "acc_cap_window": {"type": "integer", "minimum": 1}
+          }
+        },
+        "checkpoint": {"type": "string", "minLength": 1}
+      }
+    },
+    "memory_budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tier_gib", "hard_budget_bytes", "swap_bytes", "safety_margin_pct", "workspace_bytes",
+                   "memory_guard_profile", "profiles"],
+      "properties": {
+        "tier_gib": {"type": "integer", "minimum": 1, "maximum": 16},
+        "hard_budget_bytes": {"type": "integer", "minimum": 1},
+        "swap_bytes": {"const": 0},
+        "safety_margin_pct": {"type": "integer", "minimum": 10, "maximum": 90},
+        "workspace_bytes": {"type": "integer", "minimum": 1},
+        "memory_guard_profile": {"const": "16gb"},
+        "profiles": {
+          "type": "object", "minProperties": 1,
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["pool", "budget_bytes", "budget_rule"],
+            "properties": {
+              "pool": {"enum": ["unified", "vram", "ram", "hybrid"]},
+              "budget_bytes": {"type": "integer", "minimum": 1},
+              "budget_rule": {"type": "string", "minLength": 1}
+            }
+          }
+        }
+      }
+    },
+    "guards": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["profile", "policy", "desktop_reserve_bytes", "rss_ceiling_bytes", "swap_max_bytes",
+                   "kv_block_tokens", "min_context_tokens", "scope"],
+      "properties": {
+        "profile": {"const": "16gb"},
+        "policy": {"const": "fail-closed"},
+        "desktop_reserve_bytes": {"type": "integer", "minimum": 0},
+        "rss_ceiling_bytes": {"type": "integer", "minimum": 1},
+        "swap_max_bytes": {"const": 0},
+        "kv_block_tokens": {"type": "integer", "minimum": 1},
+        "min_context_tokens": {"type": "integer", "minimum": 1},
+        "scope": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["launcher", "backend", "memory_swap_max_bytes", "verify_before_exec"],
+          "properties": {
+            "launcher": {"const": "systemd-run"},
+            "backend": {"const": "cgroup-v2"},
+            "memory_swap_max_bytes": {"const": 0},
+            "verify_before_exec": {"const": true}
+          }
+        }
+      }
+    },
+    "ds_flash_target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["serving_quant", "speculator", "speculator_profile", "speculator_profile_id", "kv_dtype",
+                   "context_tokens", "fits_16gb"],
+      "properties": {
+        "serving_quant": {"type": "string", "minLength": 1},
+        "speculator": {"const": "dflash2"},
+        "speculator_profile": {"$ref": "#/$defs/repoPath"},
+        "speculator_profile_id": {"type": "string", "minLength": 1},
+        "kv_dtype": {"enum": ["bf16", "q8_0"]},
+        "context_tokens": {"type": "integer", "minimum": 1},
+        "fits_16gb": {"const": true}
+      }
+    },
+    "upper_band_reference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["family", "repo", "revision", "model_type", "params_billions", "expected_fits_16gb",
+                   "measured_l4_peak_gib", "measured_receipt", "architecture", "rationale"],
+      "properties": {
+        "family": {"enum": ["12B-Dense", "30B-Dense"]},
+        "repo": {"type": "string", "minLength": 1, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$"},
+        "revision": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "model_type": {"type": "string", "minLength": 1},
+        "params_billions": {"type": "integer", "minimum": 1},
+        "expected_fits_16gb": {"const": false},
+        "measured_l4_peak_gib": {"type": "number", "exclusiveMinimum": 0},
+        "measured_receipt": {"$ref": "#/$defs/repoPath"},
+        "architecture": {"$ref": "#/$defs/architecture"},
+        "rationale": {"type": "string", "minLength": 1}
+      }
+    },
+    "notes": {
+      "type": "array", "minItems": 1,
+      "items": {"type": "string", "minLength": 1}
+    }
+  },
+  "$defs": {
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "repoPath": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]*$",
+      "not": {"anyOf": [{"pattern": "(^|/)\\.\\.(/|$)"}, {"pattern": "\\s"}]}
+    },
+    "positiveInt": {"type": "integer", "minimum": 1},
+    "nonNegativeInt": {"type": "integer", "minimum": 0},
+    "architecture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bf16_weight_bytes", "quant_4bit_weight_bytes", "total_layers", "sliding_layers", "full_layers",
+                   "hidden_size", "intermediate_size", "num_attention_heads", "sliding_kv_heads", "sliding_head_dim",
+                   "full_kv_heads", "full_head_dim", "vocab_size"],
+      "properties": {
+        "bf16_weight_bytes": {"$ref": "#/$defs/positiveInt"},
+        "quant_4bit_weight_bytes": {"$ref": "#/$defs/positiveInt"},
+        "weight_source_receipt": {"$ref": "#/$defs/repoPath"},
+        "total_layers": {"$ref": "#/$defs/positiveInt"},
+        "sliding_layers": {"$ref": "#/$defs/nonNegativeInt"},
+        "full_layers": {"$ref": "#/$defs/positiveInt"},
+        "hidden_size": {"$ref": "#/$defs/positiveInt"},
+        "intermediate_size": {"$ref": "#/$defs/positiveInt"},
+        "num_attention_heads": {"$ref": "#/$defs/positiveInt"},
+        "sliding_kv_heads": {"$ref": "#/$defs/positiveInt"},
+        "sliding_head_dim": {"$ref": "#/$defs/positiveInt"},
+        "full_kv_heads": {"$ref": "#/$defs/positiveInt"},
+        "full_head_dim": {"$ref": "#/$defs/positiveInt"},
+        "vocab_size": {"$ref": "#/$defs/positiveInt"}
+      }
+    }
+  }
+}

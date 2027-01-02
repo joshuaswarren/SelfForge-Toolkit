@@ -862,6 +862,13 @@ licenses + provenance beside each tree):
   pass/fail verdict
 - `specs/airgap_integration_receipt.schema.json`: the format of the receipt for one
   air-gapped run of all five projects; see `docs/airgap-integration-receipt.md`
+- `scripts/g27_compact_training_config.py`: validates the G27 compact 12B-30B
+  domain-specialization config (`configs/g27-compact-12b-30b-domain-specialization.yaml`)
+  against `specs/g27_compact_12b_30b_domain_specialization.schema.json`, then
+  recomputes from the checkout the corpus pin, the zero-data-leak audit, the
+  deterministic training peak and the hard non-swapping KV/RSS guards bound to
+  `selfforge/memory_guard.py`; CI runs it on every PR (`.github/workflows/g27-memory-guard.yml`,
+  job `g27/compact-12b-30b-config`); see `docs/g27-compact-domain-specialization.md`
 - `tools/airgap_record.py`: writes the daily run's pass/fail receipt, which CI
   commits to the `airgap-receipts` branch
 - `tests/` — pytest suite covering DPG, GSQ-RCO quantization, whole-program

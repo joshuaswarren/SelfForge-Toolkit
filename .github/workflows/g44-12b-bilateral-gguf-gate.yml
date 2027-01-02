@@ -1,0 +1,68 @@
+name: g44-12b-bilateral-gguf-gate
+
+# Goal G44: 1-ULP bilateral baked 12B GGUF checksum and 16 GB Mac
+# zero-regression gate. Runs on every pull request and push to main regardless
+# of Squeal selection, fails closed on any planted fault, receipt drift, or
+# skipped test, and uploads the verified receipt artifact.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: g44-12b-bilateral-gguf-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  g44-12b-bilateral-gguf-gate:
+    name: g44/12b-bilateral-gguf-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install minimal verification dependencies
+        run: pip install numpy gguf pytest
+      - name: Run 12 planted negative controls (all must fail closed)
+        run: python3 scripts/g44_bilateral_gguf_gate.py negative-control
+      - name: Verify committed G44 1-ULP bilateral receipt reproduces byte-identically
+        run: python3 scripts/g44_bilateral_gguf_gate.py verify-receipt --receipt data/receipts/g44_12b_bilateral_gguf_gate.json
+      - name: Run deterministic end-to-end 1-ULP bilateral + 16 GB Mac self-check
+        run: python3 scripts/g44_bilateral_gguf_gate.py self-check --out "$RUNNER_TEMP/g44-1ulp-bilateral-receipt.json"
+      - name: Run G44 1-ULP bilateral & 16 GB Mac regression pytest suite (zero skips)
+        run: |
+          PYTHONPATH=. python3 -m pytest -v -rs -W error --junitxml="$RUNNER_TEMP/g44-junit.xml" \
+            tests/test_g44_bilateral_gguf_gate.py \
+            tests/test_bench_frozen_lora.py \
+            tests/test_g27_12b_quant_profile_16gb.py \
+            tests/test_memory_guard_16gb.py
+          python3 - "$RUNNER_TEMP/g44-junit.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          suite = ET.parse(sys.argv[1]).find(".//testsuite")
+          assert suite is not None, "missing junit testsuite"
+          total = int(suite.attrib["tests"])
+          skipped = int(suite.attrib["skipped"])
+          failures = int(suite.attrib["failures"])
+          errors = int(suite.attrib["errors"])
+          assert total >= 60, f"expected >=60 tests, got {total}"
+          assert skipped == 0, f"G44 bilateral GGUF gate must not skip tests (skipped={skipped})"
+          assert failures == 0 and errors == 0
+          print(f"G44 1-ULP bilateral GGUF + 16 GB Mac gate: {total} passed, 0 skipped")
+          PY
+      - name: Upload verified G44 bilateral GGUF receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: g44-12b-bilateral-gguf-receipt
+          path: ${{ runner.temp }}/g44-1ulp-bilateral-receipt.json
+          if-no-files-found: error

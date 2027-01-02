@@ -1,0 +1,44 @@
+{
+  "schema": "selfforge/swap-replay-baseline/v1",
+  "swaps": [
+    "meta-llama/Meta-Llama-3-8B",
+    "Qwen/Qwen2-7B",
+    "Qwen/Qwen4-35B-A3B",
+    "google/gemma-4-12B-it"
+  ],
+  "texts": 1697,
+  "suites": [
+    {
+      "failed": 0,
+      "kind": "workflow_eval",
+      "passed": 158,
+      "suite": "preexec",
+      "total": 158,
+      "inputs": {
+        "suite": "fefd0b5ec68d9350016253652c44245d3c677d97a9b4d3f769a0059aab53d281",
+        "reference preexec-reference-v2": "7393ef2b1f6e65a9920b88ff8f189375b58f41907816099ffa39a2ea1a5fd6f7"
+      }
+    },
+    {
+      "failed": 0,
+      "kind": "failure_dataset",
+      "passed": 3,
+      "suite": "curated",
+      "total": 3,
+      "inputs": {
+        "records": "79f85dd10949c91d84dda624506ba93dda388644846dccff585dfcefa66c6fec"
+      }
+    },
+    {
+      "failed": 0,
+      "kind": "memory_recall",
+      "passed": 4,
+      "suite": "remnic",
+      "total": 4,
+      "inputs": {
+        "snapshot": "3ac483b83c0f6930dd4c5ae75f86bbfcfc2c2427545728587dcde3048c7d4dd3",
+        "probes": "7396528dd3102e36ba90e7718501d42b00ee243e2e70575a635ee24bf0398971"
+      }
+    }
+  ]
+}

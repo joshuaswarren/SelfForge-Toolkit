@@ -1,0 +1,17 @@
+{
+  "adapter_sha256": "3cb5b42e9280c21b5078b28ec5550cb8803c7a2ec68f9c0a90cbc59a087eea34",
+  "base": "joshuaswarren/Muse-Glimmer-1.5-30B-Heretic",
+  "canary_ok": false,
+  "coding_canary_50": 47,
+  "general_5": 5,
+  "name": "30b-dense",
+  "optbench_v4": 51,
+  "optbench_v5h": 41,
+  "p1": 139,
+  "p2": 144,
+  "revision": "fdafc22b83f1f66c0e238e76bdf3e1133d45b666",
+  "seconds": 368.3,
+  "total": 157,
+  "voice": 11,
+  "voice_ok": false
+}

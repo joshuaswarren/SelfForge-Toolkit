@@ -1,0 +1,206 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/joshuaswarren/SelfForge-Toolkit/blob/main/specs/training_step_microbench_receipt.schema.json",
+  "title": "PyTorch QLoRA and GRPO training-step micro-benchmark receipt, version 1",
+  "description": "One fixed-seed run of the tiny-model QLoRA and GRPO training-step micro-benchmark on a selected PyTorch device. Records commit provenance, device availability, PyTorch version, per-workload timing, throughput, peak memory, per-step loss, and any unsupported or CPU-fallback ops. Verdict is PASS only when the requested device was available, both workloads ran on that device with zero unsupported or CPU-fallback ops, and losses remained finite and non-divergent.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "recorded_at",
+    "tested_commit",
+    "git_dirty",
+    "device",
+    "device_info",
+    "pytorch_version",
+    "hip_version",
+    "cuda_version",
+    "seed",
+    "verdict",
+    "failure_reasons",
+    "unsupported_ops",
+    "cpu_fallback_ops",
+    "workloads"
+  ],
+  "properties": {
+    "schema": {
+      "description": "Schema identifier; bump on breaking changes.",
+      "const": "selfforge-training-step-microbench/1"
+    },
+    "recorded_at": {
+      "description": "UTC timestamp when the benchmark run started.",
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$"
+    },
+    "tested_commit": {
+      "description": "Full 40-character lowercase git commit SHA of the tested checkout.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "git_dirty": {
+      "description": "True when the working tree had uncommitted changes at benchmark time.",
+      "type": "boolean"
+    },
+    "device": {
+      "description": "Device string requested via --device.",
+      "type": "string",
+      "minLength": 1
+    },
+    "device_info": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["requested", "resolved", "backend", "available", "device_name"],
+      "properties": {
+        "requested": {"type": "string", "minLength": 1},
+        "resolved": {"type": ["string", "null"]},
+        "backend": {"enum": ["cpu", "cuda", "hip", "mps", "xpu", "unknown"]},
+        "available": {"type": "boolean"},
+        "device_name": {"type": ["string", "null"]}
+      }
+    },
+    "pytorch_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "hip_version": {
+      "type": ["string", "null"]
+    },
+    "cuda_version": {
+      "type": ["string", "null"]
+    },
+    "seed": {
+      "type": "integer"
+    },
+    "verdict": {
+      "enum": ["PASS", "FAIL"]
+    },
+    "failure_reasons": {
+      "type": "array",
+      "items": {"type": "string", "minLength": 1}
+    },
+    "unsupported_ops": {
+      "description": "Sorted unique union of unsupported ops across all workloads.",
+      "type": "array",
+      "items": {"type": "string", "minLength": 1}
+    },
+    "cpu_fallback_ops": {
+      "description": "Sorted unique union of CPU-fallback ops across all workloads.",
+      "type": "array",
+      "items": {"type": "string", "minLength": 1}
+    },
+    "workloads": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["qlora", "grpo"],
+      "properties": {
+        "qlora": {"oneOf": [{"$ref": "#/$defs/workload"}, {"type": "null"}]},
+        "grpo": {"oneOf": [{"$ref": "#/$defs/workload"}, {"type": "null"}]}
+      }
+    }
+  },
+  "if": {
+    "properties": {"verdict": {"const": "PASS"}}
+  },
+  "then": {
+    "properties": {
+      "device_info": {
+        "properties": {
+          "resolved": {"type": "string", "minLength": 1},
+          "backend": {"enum": ["cpu", "cuda", "hip", "mps", "xpu"]},
+          "available": {"const": true}
+        }
+      },
+      "failure_reasons": {"maxItems": 0},
+      "unsupported_ops": {"maxItems": 0},
+      "cpu_fallback_ops": {"maxItems": 0},
+      "workloads": {
+        "properties": {
+          "qlora": {"$ref": "#/$defs/passing_workload"},
+          "grpo": {"$ref": "#/$defs/passing_workload"}
+        }
+      }
+    }
+  },
+  "else": {
+    "properties": {
+      "failure_reasons": {"minItems": 1}
+    }
+  },
+  "$defs": {
+    "workload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "steps",
+        "warmup_steps",
+        "tokens_per_step",
+        "median_step_time_ms",
+        "step_times_ms",
+        "tokens_per_second",
+        "peak_memory_bytes",
+        "memory_metric",
+        "per_step_loss",
+        "loss_initial",
+        "loss_final",
+        "loss_diverged",
+        "unsupported_ops",
+        "cpu_fallback_ops",
+        "executed_device",
+        "observed_op_count",
+        "error"
+      ],
+      "properties": {
+        "status": {"enum": ["pass", "fail"]},
+        "steps": {"type": "integer", "minimum": 1},
+        "warmup_steps": {"type": "integer", "minimum": 0},
+        "tokens_per_step": {"type": "integer", "minimum": 1},
+        "median_step_time_ms": {"type": ["number", "null"], "exclusiveMinimum": 0},
+        "step_times_ms": {
+          "type": "array",
+          "items": {"type": "number", "exclusiveMinimum": 0}
+        },
+        "tokens_per_second": {"type": ["number", "null"], "exclusiveMinimum": 0},
+        "peak_memory_bytes": {"type": ["integer", "null"], "minimum": 0},
+        "memory_metric": {"type": "string", "minLength": 1},
+        "per_step_loss": {
+          "type": "array",
+          "items": {"type": "number"}
+        },
+        "loss_initial": {"type": ["number", "null"]},
+        "loss_final": {"type": ["number", "null"]},
+        "loss_diverged": {"type": "boolean"},
+        "unsupported_ops": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1}
+        },
+        "cpu_fallback_ops": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1}
+        },
+        "executed_device": {"type": ["string", "null"]},
+        "observed_op_count": {"type": "integer", "minimum": 0},
+        "error": {"type": ["string", "null"]}
+      }
+    },
+    "passing_workload": {
+      "$ref": "#/$defs/workload",
+      "properties": {
+        "status": {"const": "pass"},
+        "median_step_time_ms": {"type": "number", "exclusiveMinimum": 0},
+        "step_times_ms": {"minItems": 1},
+        "tokens_per_second": {"type": "number", "exclusiveMinimum": 0},
+        "peak_memory_bytes": {"type": "integer", "minimum": 0},
+        "per_step_loss": {"minItems": 1},
+        "loss_initial": {"type": "number"},
+        "loss_final": {"type": "number"},
+        "loss_diverged": {"const": false},
+        "unsupported_ops": {"maxItems": 0},
+        "cpu_fallback_ops": {"maxItems": 0},
+        "executed_device": {"type": "string", "minLength": 1},
+        "observed_op_count": {"type": "integer", "minimum": 1},
+        "error": {"type": "null"}
+      }
+    }
+  }
+}

@@ -1,0 +1,79 @@
+name: g65-training-step-microbench
+
+# Goal G65: device-selectable PyTorch QLoRA and GRPO training-step
+# micro-benchmark with schema-validated JSON receipt, negative-control gate,
+# and unavailable-device fail-closed check. Runs on CPU on every pull request
+# and push to main regardless of Squeal selection. Makes no aurora-hip speed claim.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: g65-training-step-microbench-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  g65-cpu-microbench:
+    name: g65/training-step-microbench-cpu
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install CPU PyTorch and validation dependencies
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.6"
+          python -m pip install jsonschema pytest
+      - name: Run QLoRA and GRPO micro-benchmark on CPU and validate receipt
+        run: |
+          python3 scripts/bench_training_step.py --device cpu --seed 42 --steps 3 --warmup-steps 1 --out "$RUNNER_TEMP/g65-cpu-receipt.json"
+          python3 scripts/bench_training_step.py --check "$RUNNER_TEMP/g65-cpu-receipt.json"
+      - name: Run negative-control gate (honest accepted, silent CPU fallback and diverged loss rejected)
+        run: |
+          python3 scripts/bench_training_step.py --negative-control --out "$RUNNER_TEMP/g65-negative-control.json"
+          cat "$RUNNER_TEMP/g65-negative-control.json"
+      - name: Verify unavailable device exits non-zero and never reports pass
+        run: |
+          set +e
+          python3 scripts/bench_training_step.py --device cuda:99 --out "$RUNNER_TEMP/g65-unavailable-device.json"
+          rc=$?
+          set -e
+          test "$rc" -ne 0 || { echo "expected non-zero exit for unavailable device, got 0"; exit 1; }
+          ! python3 scripts/bench_training_step.py --check "$RUNNER_TEMP/g65-unavailable-device.json"
+      - name: Run G65 micro-benchmark pytest suite (zero skips)
+        run: |
+          python3 -m pytest -v -rs -W error --junitxml="$RUNNER_TEMP/g65-junit.xml" tests/test_bench_training_step.py
+          python3 - "$RUNNER_TEMP/g65-junit.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          suite = ET.parse(sys.argv[1]).find(".//testsuite")
+          assert suite is not None, "missing junit testsuite"
+          total = int(suite.attrib["tests"])
+          skipped = int(suite.attrib["skipped"])
+          failures = int(suite.attrib["failures"])
+          errors = int(suite.attrib["errors"])
+          assert total >= 16, f"expected >=16 tests, got {total}"
+          assert skipped == 0, f"G65 micro-benchmark gate must not skip tests (skipped={skipped})"
+          assert failures == 0 and errors == 0
+          print(f"G65 training-step micro-benchmark: {total} passed, 0 skipped")
+          PY
+      - name: Upload CPU benchmark receipt and negative-control report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: g65-training-step-microbench-cpu
+          path: |
+            ${{ runner.temp }}/g65-cpu-receipt.json
+            ${{ runner.temp }}/g65-negative-control.json
+            ${{ runner.temp }}/g65-unavailable-device.json
+          if-no-files-found: error

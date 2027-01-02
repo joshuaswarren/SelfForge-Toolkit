@@ -44,9 +44,11 @@ import json
 import math
 import random
 import re
+import subprocess
 import sys
 import time
 from collections import Counter
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -63,17 +65,54 @@ _FORBIDDEN_TASK_PREFIXES = (
     "v5-cfm-",
     "apl-hld-",
     "apl-knw-",
+    "oa-cfm-",
+    "hm-",
     "canary-",
+    "canary_",
 )
 _FORBIDDEN_SPLITS = frozenset({
     "heldout",
     "held_out",
     "held-out",
+    "held_out_expansion",
+    "apple_held_out",
     "holdout",
     "confirm",
     "private",
+    "private_confirm_manifest",
     "canary",
+    "coding_canary_50",
+    "coding-canary-50",
+    "rsi3-print-50",
 })
+_FORBIDDEN_SPLIT_SUBSTRINGS = (
+    "heldout",
+    "held_out",
+    "held-out",
+    "holdout",
+    "canary",
+    "confirm",
+    "private",
+)
+_FORBIDDEN_BENCHMARKS = frozenset({
+    "optbench-v5h",
+    "optbench_v5h",
+    "optbench-apple-heldout",
+    "optbench_apple_heldout",
+    "coding_canary_50",
+    "coding-canary-50",
+    "canary-50",
+    "canary_50",
+    "rsi3-print-50",
+    "heldout-math",
+    "heldout_math",
+})
+_FORBIDDEN_ID_RE = re.compile(
+    r"\b(?:v5-hld|v5-cfm|apl-hld|apl-knw|oa-cfm|canary)[-_]?\d+\b",
+    re.IGNORECASE,
+)
+_HEX_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+_HEX_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _FAIL_VERDICTS = frozenset({
     "fail",
     "error",
@@ -194,6 +233,24 @@ def _extract_raw_rows(path: Path, raw_bytes: bytes, expected_count: int) -> list
     raise ValueError(f"{path}: expected a JSONL stream, list of pairs, or bundle with 'pairs' list")
 
 
+def _iter_str_values(obj: Any) -> Iterator[str]:
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            yield from _iter_str_values(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _iter_str_values(v)
+
+
+def _is_forbidden_split(split: str) -> bool:
+    norm = split.strip().lower()
+    if norm in _FORBIDDEN_SPLITS:
+        return True
+    return any(tok in norm for tok in _FORBIDDEN_SPLIT_SUBSTRINGS)
+
+
 def _validate_contrastive_row(row: Any, idx: int, expected_count: int) -> dict[str, Any]:
     if not isinstance(row, dict):
         raise ValueError(f"row {idx}: expected JSON object")
@@ -225,8 +282,27 @@ def _validate_contrastive_row(row: Any, idx: int, expected_count: int) -> dict[s
         )
     split = top_split if top_split is not None else meta_split
     if split is not None:
-        if not isinstance(split, str) or not split.strip() or split.strip().lower() in _FORBIDDEN_SPLITS:
+        if not isinstance(split, str) or not split.strip() or _is_forbidden_split(split):
             raise ValueError(f"row {idx}: forbidden non-public split {split!r}")
+
+    top_bench, meta_bench = row.get("benchmark"), meta.get("benchmark")
+    if top_bench is not None and meta_bench is not None and top_bench != meta_bench:
+        raise ValueError(
+            f"row {idx}: conflicting benchmark ({top_bench!r} vs meta.benchmark {meta_bench!r})"
+        )
+    benchmark = top_bench if top_bench is not None else meta_bench
+    if benchmark is not None:
+        if not isinstance(benchmark, str) or not benchmark.strip():
+            raise ValueError(f"row {idx}: invalid benchmark {benchmark!r}")
+        if benchmark.strip().lower() in _FORBIDDEN_BENCHMARKS:
+            raise ValueError(f"row {idx}: forbidden held-out benchmark {benchmark!r}")
+
+    for text_val in _iter_str_values(row):
+        m = _FORBIDDEN_ID_RE.search(text_val)
+        if m is not None:
+            raise ValueError(
+                f"row {idx}: forbidden held-out/canary task reference {m.group(0)!r}"
+            )
 
     if "messages" in row and "chosen" in row and "rejected" in row:
         msgs, chosen_raw, rejected_raw = row["messages"], row["chosen"], row["rejected"]
@@ -280,6 +356,7 @@ def _validate_contrastive_row(row: Any, idx: int, expected_count: int) -> dict[s
     raw_pair_id = row.get("pair_id")
     if raw_pair_id is not None and (not isinstance(raw_pair_id, str) or not raw_pair_id.strip()):
         raise ValueError(f"row {idx}: invalid pair_id {raw_pair_id!r}")
+    pair_id = raw_pair_id.strip() if raw_pair_id is not None else f"pair-{idx:02d}"
 
     pass_at_1_gap = meta.get("pass_at_1_gap")
     if pass_at_1_gap is not None and not isinstance(pass_at_1_gap, bool):
@@ -290,7 +367,7 @@ def _validate_contrastive_row(row: Any, idx: int, expected_count: int) -> dict[s
         "chosen": chosen_text,
         "rejected": rejected_text,
         "prompt_is_messages": prompt_is_messages,
-        "pair_id": raw_pair_id or f"pair-{idx:02d}",
+        "pair_id": pair_id,
         "pair_index": pair_index if pair_index is not None else idx,
         "has_explicit_pair_id": raw_pair_id is not None,
         "has_explicit_pair_index": pair_index is not None,
@@ -304,6 +381,9 @@ def _validate_contrastive_row(row: Any, idx: int, expected_count: int) -> dict[s
 def load_contrastive_dpo_31(
     dataset_path: Path,
     expected_count: int = CONTRASTIVE_DPO_31_COUNT,
+    *,
+    canary_path: Path | None = None,
+    holdout_task_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Fail-closed loader for the Goal G44 31-pair contrastive DPO dataset.
 
@@ -311,8 +391,11 @@ def load_contrastive_dpo_31(
     (matching specs/contrastive_dpo_31.schema.json). Refuses wrong pair counts,
     skipped rows, duplicate pair IDs/indices, identical chosen/rejected text,
     tampered completion SHA-256 digests, non-finite numbers, and held-out
-    contamination.
+    OptBench or Canary contamination (both ID/split checks and n-gram/AST
+    hygiene checks via ``gen8_dataset_hygiene``).
     """
+    import gen8_dataset_hygiene as hygiene
+
     if expected_count < 1:
         raise ValueError(f"expected_count must be >= 1, got {expected_count}")
     if not dataset_path.is_file():
@@ -326,6 +409,13 @@ def load_contrastive_dpo_31(
             f"expected exactly {expected_count} contrastive pairs, got {len(raw_rows)}"
         )
 
+    benches = dict(hygiene.heldout_benches())
+    if canary_path is not None:
+        benches["coding-canary-50"] = hygiene.load_bench(canary_path)
+    extra_holdout_ids = {
+        tid.strip().lower() for tid in (holdout_task_ids or set()) if tid.strip()
+    }
+
     pairs: list[dict[str, Any]] = []
     seen_pair_ids: set[str] = set()
     seen_indices: set[int] = set()
@@ -335,6 +425,18 @@ def load_contrastive_dpo_31(
 
     for idx, row in enumerate(raw_rows):
         pair = _validate_contrastive_row(row, idx, expected_count)
+        if extra_holdout_ids:
+            row_id_overlap = sorted(hygiene.row_ids(row) & extra_holdout_ids)
+            if row_id_overlap:
+                raise ValueError(
+                    f"row {idx}: forbidden held-out/canary task_id overlap {row_id_overlap}"
+                )
+        hits = hygiene.contamination_hits(row, benches)
+        if hits:
+            hit_benches = ", ".join(h["bench"] for h in hits)
+            raise ValueError(
+                f"row {idx}: held-out contamination detected against {hit_benches}"
+            )
         pid = pair["pair_id"]
         if pid in seen_pair_ids:
             raise ValueError(f"row {idx}: duplicate pair_id {pid!r}")
@@ -370,6 +472,13 @@ def load_contrastive_dpo_31(
             "unique_tasks": len(task_ids),
             "unique_families": len(families),
             "pass_at_1_gap_pairs": pass_at_1_gap_pairs,
+        },
+        "holdout_overlap": {
+            "checked_benches": sorted(benches.keys()),
+            "canary_id_firewall": True,
+            "canary_bench_checked": canary_path is not None,
+            "optbench_holdout_overlap": 0,
+            "canary_holdout_overlap": 0,
         },
     }
 
@@ -872,6 +981,108 @@ def evaluate_pairwise_policy(
     }
 
 
+def resolve_tested_commit(root: Path | None = None) -> str | None:
+    """Return the HEAD commit SHA when `root` is a git checkout, else None."""
+    repo_root = (root or Path(__file__).resolve().parent.parent).resolve()
+    try:
+        top = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        if Path(top).resolve() != repo_root:
+            return None
+        commit = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--verify", "HEAD^{commit}"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        return commit or None
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def compute_artifact_checksum(path: str | Path | None) -> str | None:
+    """Deterministic SHA-256 of a local file or checkpoint/adapter directory."""
+    if path is None:
+        return None
+    p = Path(path)
+    if p.is_file():
+        return sha256_file(p)
+    if p.is_dir():
+        files = sorted(f for f in p.rglob("*") if f.is_file())
+        if not files:
+            raise ValueError(f"artifact directory is empty: {p}")
+        h = hashlib.sha256()
+        for f in files:
+            rel = f.relative_to(p).as_posix()
+            h.update(f"{rel} {sha256_file(f)}\n".encode("utf-8"))
+        return h.hexdigest()
+    return None
+
+
+def build_pending_pass_at_1_receipt(
+    *,
+    pending_reason: str,
+    tested_commit: str | None = None,
+    model: str | None = None,
+    dataset_path: str | None = None,
+    dataset_sha256: str | None = None,
+    lora_r: int | None = None,
+    target_modules: str | list[str] | None = None,
+) -> dict[str, Any]:
+    """Assemble an honest pending pass@1 delta receipt when no real run backs it."""
+    if not pending_reason or not pending_reason.strip():
+        raise ValueError("pending_reason must be non-empty")
+    receipt = {
+        "schema": PASS_AT_1_RECEIPT_SCHEMA,
+        "goal": "G44",
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "status": "pending",
+        "real_training_run": False,
+        "pending_reason": pending_reason.strip(),
+        "tested_commit": tested_commit,
+        "base_checksum": None,
+        "adapter_checksum": None,
+        "dataset": {
+            "path": dataset_path,
+            "sha256": dataset_sha256,
+            "target_pair_count": CONTRASTIVE_DPO_31_COUNT,
+            "pair_count": 0,
+            "encoded_count": 0,
+            "coverage": None,
+        },
+        "training": {
+            "model": model,
+            "objective": "dpo",
+            "lora_r": lora_r,
+            "target_modules": target_modules,
+            "initial_loss": None,
+            "final_loss": None,
+            "loss_delta": None,
+            "epoch_history": [],
+        },
+        "pairwise_contrastive_eval": None,
+        "optbench_pass_at_1": {
+            "measured": False,
+            "status": "pending",
+            "reason": pending_reason.strip(),
+            "baseline_pass_at_1": None,
+            "post_pass_at_1": None,
+            "pass_at_1_delta": None,
+            "per_task": [],
+        },
+        "per_task_results": [],
+        "pass_at_1_delta_summary": {
+            "metric_source": "pending_optbench_eval",
+            "pre_pass_at_1": None,
+            "post_pass_at_1": None,
+            "delta": None,
+            "lift_observed": False,
+        },
+    }
+    _assert_finite_tree(receipt, "receipt")
+    return receipt
+
+
 def build_pass_at_1_delta_receipt(
     *,
     dataset_info: dict[str, Any],
@@ -881,8 +1092,19 @@ def build_pass_at_1_delta_receipt(
     pre_eval: dict[str, Any],
     post_eval: dict[str, Any],
     optbench_eval: dict[str, Any] | None = None,
+    tested_commit: str | None = None,
+    base_checksum: str | None = None,
+    adapter_checksum: str | None = None,
+    pending_reason: str | None = None,
 ) -> dict[str, Any]:
-    """Assemble a strict, finite pass@1 delta receipt for contrastive DPO."""
+    """Assemble a strict, finite pass@1 delta receipt for contrastive DPO.
+
+    Names ``tested_commit``, ``base_checksum``, ``adapter_checksum``, and
+    ``per_task_results``. When no external paired OptBench eval backs the run
+    (or ``pending_reason`` is supplied), marks ``status`` explicitly as
+    ``"pending"`` rather than claiming a held-out pass@1 win from in-loop
+    training-pair preference accuracy alone.
+    """
     if not history:
         raise ValueError("training history must be non-empty")
     initial_loss = float(history[0]["loss"])
@@ -919,44 +1141,79 @@ def build_pass_at_1_delta_receipt(
         "per_pair": per_pair,
     }
 
-    if optbench_eval is not None:
-        optbench_block = optbench_eval
+    if optbench_eval is not None and pending_reason is None:
+        lift_observed = optbench_eval["pass_at_1_delta"] > 0.0
+        status = "pass" if lift_observed else "fail_no_lift"
+        optbench_block = {**optbench_eval, "status": status}
+        per_task_results = list(optbench_eval["per_task"])
+        resolved_pending_reason = None
+        real_training_run = True
         summary = {
             "metric_source": "optbench_paired_eval",
             "pre_pass_at_1": optbench_eval["baseline_pass_at_1"],
             "post_pass_at_1": optbench_eval["post_pass_at_1"],
             "delta": optbench_eval["pass_at_1_delta"],
-            "lift_observed": optbench_eval["pass_at_1_delta"] > 0.0,
+            "lift_observed": lift_observed,
+            "pairwise_preference_delta": pw_delta,
+            "pairwise_lift_observed": pw_delta > 0.0,
         }
     else:
-        optbench_block = {
-            "measured": False,
-            "reason": (
+        resolved_pending_reason = (
+            pending_reason.strip()
+            if pending_reason and pending_reason.strip()
+            else (
                 "no external --baseline-eval/--post-eval JSONL supplied; "
-                "pairwise_contrastive_eval reports in-loop preference pass@1 delta only"
-            ),
-            "baseline_pass_at_1": None,
-            "post_pass_at_1": None,
-            "pass_at_1_delta": None,
-        }
+                "pairwise_contrastive_eval reports in-loop preference delta only"
+            )
+        )
+        status = "pending"
+        real_training_run = False
+        per_task_results = (
+            list(optbench_eval["per_task"]) if optbench_eval is not None else []
+        )
+        optbench_block = (
+            {**optbench_eval, "status": "pending", "reason": resolved_pending_reason}
+            if optbench_eval is not None
+            else {
+                "measured": False,
+                "status": "pending",
+                "reason": resolved_pending_reason,
+                "baseline_pass_at_1": None,
+                "post_pass_at_1": None,
+                "pass_at_1_delta": None,
+                "per_task": [],
+            }
+        )
         summary = {
-            "metric_source": "pairwise_policy_preference",
-            "pre_pass_at_1": pre_eval["preference_pass_at_1"],
-            "post_pass_at_1": post_eval["preference_pass_at_1"],
-            "delta": pw_delta,
-            "lift_observed": pw_delta > 0.0,
+            "metric_source": "pending_optbench_eval",
+            "pre_pass_at_1": None,
+            "post_pass_at_1": None,
+            "delta": None,
+            "lift_observed": False,
+            "pairwise_preference_delta": pw_delta,
+            "pairwise_lift_observed": pw_delta > 0.0,
         }
+
+    dataset_block: dict[str, Any] = {
+        "path": dataset_info["path"],
+        "sha256": dataset_info["sha256"],
+        "pair_count": dataset_info["pair_count"],
+        "encoded_count": encoded_count,
+        "coverage": dataset_info["coverage"],
+    }
+    if "holdout_overlap" in dataset_info:
+        dataset_block["holdout_overlap"] = dataset_info["holdout_overlap"]
 
     receipt = {
         "schema": PASS_AT_1_RECEIPT_SCHEMA,
+        "goal": "G44",
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "dataset": {
-            "path": dataset_info["path"],
-            "sha256": dataset_info["sha256"],
-            "pair_count": dataset_info["pair_count"],
-            "encoded_count": encoded_count,
-            "coverage": dataset_info["coverage"],
-        },
+        "tested_commit": tested_commit,
+        "base_checksum": base_checksum,
+        "adapter_checksum": adapter_checksum,
+        "real_training_run": real_training_run,
+        "pending_reason": resolved_pending_reason,
+        "dataset": dataset_block,
         "training": {
             **training_cfg,
             "initial_loss": initial_loss,
@@ -966,8 +1223,9 @@ def build_pass_at_1_delta_receipt(
         },
         "pairwise_contrastive_eval": pairwise_block,
         "optbench_pass_at_1": optbench_block,
+        "per_task_results": per_task_results,
         "pass_at_1_delta_summary": summary,
-        "status": "pass" if summary["lift_observed"] else "fail_no_lift",
+        "status": status,
     }
     _assert_finite_tree(receipt, "receipt")
     return receipt
@@ -1032,8 +1290,16 @@ def main(argv: list[str] | None = None) -> int:
                     help="pre-DPO per-task OptBench eval JSONL/JSON for paired pass@1 delta")
     ap.add_argument("--post-eval", default=None,
                     help="post-DPO per-task OptBench eval JSONL/JSON for paired pass@1 delta")
+    ap.add_argument("--canary", default=None,
+                    help="optional Coding Canary-50 holdout JSONL checked for zero overlap "
+                    "in --dataset-31 mode")
+    ap.add_argument("--tested-commit", default=None,
+                    help="git commit SHA recorded on the pass@1 delta receipt "
+                    "(defaults to HEAD of this repo)")
+    ap.add_argument("--base-checksum", default=None,
+                    help="64-hex SHA-256 of the base model when --model is not a local path")
     ap.add_argument("--require-lift", action="store_true",
-                    help="exit 44 if the emitted pass@1 delta receipt shows no positive lift")
+                    help="exit 44 if the emitted pass@1 delta receipt does not pass with positive lift")
     ap.add_argument("--objective", choices=["dpo", "simpo"], default="dpo")
     ap.add_argument("--beta", type=float, default=None,
                     help="logit scale (default 0.1 dpo / 10.0 simpo)")
@@ -1068,6 +1334,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if bool(args.corpus) == bool(args.dataset_31):
         ap.error("specify exactly one of --corpus or --dataset-31")
+    if args.canary and not args.dataset_31:
+        ap.error("--canary requires --dataset-31")
     if bool(args.baseline_eval) != bool(args.post_eval):
         ap.error("--baseline-eval and --post-eval must be supplied together")
     if args.epochs < 1 or args.grad_accum < 1:
@@ -1078,10 +1346,46 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         ap.error(str(exc))
 
+    tested_commit: str | None = None
+    if args.tested_commit is not None:
+        cleaned_commit = args.tested_commit.strip().lower()
+        if not _HEX_COMMIT_RE.fullmatch(cleaned_commit):
+            ap.error("--tested-commit must be a 7-40 hex character git SHA")
+        tested_commit = cleaned_commit
+    else:
+        tested_commit = resolve_tested_commit()
+
+    explicit_base_checksum: str | None = None
+    if args.base_checksum is not None:
+        cleaned_sha = args.base_checksum.strip().lower()
+        if not _HEX_SHA256_RE.fullmatch(cleaned_sha):
+            ap.error("--base-checksum must be a 64-character hex SHA-256")
+        explicit_base_checksum = cleaned_sha
+
+    try:
+        local_base_checksum = compute_artifact_checksum(args.model)
+    except (ValueError, OSError) as exc:
+        log(f"base model checksum refused: {exc}")
+        return GATE_REFUSAL_EXIT
+    if (
+        explicit_base_checksum is not None
+        and local_base_checksum is not None
+        and explicit_base_checksum != local_base_checksum
+    ):
+        log(
+            f"base model checksum mismatch: --base-checksum={explicit_base_checksum} "
+            f"!= local {local_base_checksum}"
+        )
+        return GATE_REFUSAL_EXIT
+    base_checksum = explicit_base_checksum or local_base_checksum
+
     dataset_info: dict[str, Any] | None = None
     if args.dataset_31:
         try:
-            dataset_info = load_contrastive_dpo_31(Path(args.dataset_31))
+            dataset_info = load_contrastive_dpo_31(
+                Path(args.dataset_31),
+                canary_path=Path(args.canary) if args.canary else None,
+            )
         except (ValueError, OSError) as exc:
             log(f"31-pair dataset refused: {exc}")
             return GATE_REFUSAL_EXIT
@@ -1264,6 +1568,7 @@ def main(argv: list[str] | None = None) -> int:
                     "pass_at_1_gap_pairs": sum(1 for p in pairs if p.get("pass_at_1_gap") is True),
                 },
             }
+        adapter_checksum = compute_artifact_checksum(save_dir)
         receipt = build_pass_at_1_delta_receipt(
             dataset_info=dataset_info,
             encoded_count=len(encoded),
@@ -1286,12 +1591,17 @@ def main(argv: list[str] | None = None) -> int:
             pre_eval=pre_eval,
             post_eval=post_eval,
             optbench_eval=optbench_eval,
+            tested_commit=tested_commit,
+            base_checksum=base_checksum,
+            adapter_checksum=adapter_checksum,
         )
         assert receipt_path is not None
         with eval_artifacts.atomic_text(receipt_path) as fh:
             fh.write(json.dumps(receipt, indent=2, allow_nan=False) + "\n")
+        delta_val = receipt["pass_at_1_delta_summary"]["delta"]
+        delta_str = f"{delta_val:+.4f}" if delta_val is not None else "pending"
         log(f"wrote pass@1 delta receipt to {receipt_path} "
-            f"(status={receipt['status']}, delta={receipt['pass_at_1_delta_summary']['delta']:+.4f})")
+            f"(status={receipt['status']}, delta={delta_str})")
 
     report = {
         "model": args.model,
@@ -1322,9 +1632,7 @@ def main(argv: list[str] | None = None) -> int:
     (out / "report.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
     log(f"saved to {save_dir} + report.json")
 
-    if args.require_lift and (
-        receipt is None or not receipt["pass_at_1_delta_summary"]["lift_observed"]
-    ):
+    if args.require_lift and (receipt is None or receipt["status"] != "pass"):
         return GATE_REFUSAL_EXIT
     return 0
 

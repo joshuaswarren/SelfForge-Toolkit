@@ -340,19 +340,35 @@ def test_main_contrastive_dpo_31_loads_trains_and_emits_receipt(dpo_harness, tmp
     assert pw["post_mean_dpo_logratio_margin"] > 0.0
 
     summary = receipt["pass_at_1_delta_summary"]
-    assert summary["metric_source"] == "pairwise_policy_preference"
-    assert summary["delta"] == pytest.approx(pw["preference_pass_at_1_delta"])
-    assert summary["lift_observed"] is True
-    assert receipt["status"] == "pass"
+    assert summary["metric_source"] == "pending_optbench_eval"
+    assert summary["delta"] is None
+    assert summary["lift_observed"] is False
+    assert summary["pairwise_preference_delta"] == pytest.approx(pw["preference_pass_at_1_delta"])
+    assert summary["pairwise_lift_observed"] is True
+    assert receipt["status"] == "pending"
+    assert receipt["real_training_run"] is False
+    assert receipt["pending_reason"]
+    assert receipt["tested_commit"] == t.resolve_tested_commit()
+    assert receipt["base_checksum"] is None
+    assert receipt["adapter_checksum"] == t.compute_artifact_checksum(out / "adapter")
+    assert receipt["per_task_results"] == []
+    assert receipt["optbench_pass_at_1"]["status"] == "pending"
+    assert receipt["dataset"]["holdout_overlap"]["optbench_holdout_overlap"] == 0
+    assert receipt["dataset"]["holdout_overlap"]["canary_holdout_overlap"] == 0
 
     report = json.loads((out / "report.json").read_text(encoding="utf-8"))
     assert report["pairs_in"] == 31
     assert report["encoded"] == 31
     assert report["pass_at_1_receipt"]["sha256"] == t.sha256_file(receipt_path)
+    assert report["pass_at_1_receipt"]["status"] == "pending"
 
 
 def test_main_contrastive_dpo_31_with_paired_optbench_eval_receipt(dpo_harness, tmp_path):
     dataset = _write_jsonl(tmp_path / "dpo31.jsonl", _make_31_pairs())
+    base_dir = tmp_path / "base_model"
+    base_dir.mkdir()
+    (base_dir / "config.json").write_text('{"model_type":"gemma4"}', encoding="utf-8")
+    (base_dir / "model.safetensors").write_text("base-weights", encoding="utf-8")
     base_eval = _write_jsonl(
         tmp_path / "base_eval.jsonl",
         [{"task_id": f"v5-hld-{i:03d}", "verdict": "pass" if i < 5 else "fail"}
@@ -364,13 +380,14 @@ def test_main_contrastive_dpo_31_with_paired_optbench_eval_receipt(dpo_harness, 
          for i in range(10)],
     )
     receipt_out = tmp_path / "custom_receipt.json"
+    out_dir = tmp_path / "run_eval"
     rc = t.main([
-        "--model", "fake/gemma-4-12b-it",
+        "--model", str(base_dir),
         "--dataset-31", str(dataset),
         "--baseline-eval", str(base_eval),
         "--post-eval", str(post_eval),
         "--receipt-out", str(receipt_out),
-        "--out", str(tmp_path / "run_eval"),
+        "--out", str(out_dir),
         "--lr", "1e-2",
         "--epochs", "1",
         "--grad-accum", "1",
@@ -381,9 +398,17 @@ def test_main_contrastive_dpo_31_with_paired_optbench_eval_receipt(dpo_harness, 
     receipt = json.loads(receipt_out.read_text(encoding="utf-8"))
     ob = receipt["optbench_pass_at_1"]
     assert ob["measured"] is True
+    assert ob["status"] == "pass"
     assert ob["tasks_evaluated"] == 10
     assert ob["pass_at_1_delta"] == pytest.approx(0.3)
     assert ob["train_eval_overlap_count"] == 0
+    assert receipt["tested_commit"] == t.resolve_tested_commit()
+    assert receipt["base_checksum"] == t.compute_artifact_checksum(base_dir)
+    assert receipt["adapter_checksum"] == t.compute_artifact_checksum(out_dir / "adapter")
+    assert receipt["real_training_run"] is True
+    assert receipt["pending_reason"] is None
+    assert len(receipt["per_task_results"]) == 10
+    assert receipt["per_task_results"] == ob["per_task"]
     assert receipt["pass_at_1_delta_summary"]["metric_source"] == "optbench_paired_eval"
     assert receipt["pass_at_1_delta_summary"]["delta"] == pytest.approx(0.3)
     assert receipt["pass_at_1_delta_summary"]["lift_observed"] is True
@@ -579,7 +604,7 @@ def test_main_corpus_require_lift_overlap_and_receipt_collision(dpo_harness, tmp
     rows = _make_31_pairs()[:12]
     corpus = _write_jsonl(tmp_path / "corpus.jsonl", rows)
 
-    # --corpus + --require-lift emits a receipt instead of failing on receipt=None
+    # --corpus + --require-lift without paired eval emits a pending receipt and fails closed (44)
     out_lift = tmp_path / "run_corpus_lift"
     rc = t.main([
         "--model", "fake/gemma-4-12b-it",
@@ -591,8 +616,10 @@ def test_main_corpus_require_lift_overlap_and_receipt_collision(dpo_harness, tmp
         "--device", "cpu",
         "--require-lift",
     ])
-    assert rc == 0
-    assert (out_lift / "pass_at_1_delta_receipt.json").exists()
+    assert rc == 44
+    pending_receipt = json.loads((out_lift / "pass_at_1_delta_receipt.json").read_text(encoding="utf-8"))
+    assert pending_receipt["status"] == "pending"
+    assert pending_receipt["real_training_run"] is False
 
     # --corpus + paired eval refuses train/eval task_id overlap
     overlap_base = _write_jsonl(tmp_path / "ov_b.jsonl", [{"task_id": "oa-pub-001", "pass": False}])
@@ -620,3 +647,203 @@ def test_main_corpus_require_lift_overlap_and_receipt_collision(dpo_harness, tmp
     ])
     assert rc_col == 44
     assert dpo_harness == []
+
+
+def test_load_contrastive_dpo_31_proves_zero_overlap_with_optbench_and_canary_holdouts(tmp_path):
+    import heldout_math
+    import optbench_apple_heldout as apple_h
+    import optbench_v5h as v5h
+
+    dataset = _write_jsonl(tmp_path / "clean31.jsonl", _make_31_pairs())
+    canary_rows = [
+        {"id": f"canary-{i:02d}", "prompt": f"Implement deterministic canary task {i} using unique sentinel"}
+        for i in range(1, 51)
+    ]
+    canary_file = _write_jsonl(tmp_path / "canary50.jsonl", canary_rows)
+
+    loaded = t.load_contrastive_dpo_31(dataset, canary_path=canary_file)
+    assert loaded["pair_count"] == 31
+    assert len(loaded["pairs"]) == 31
+    for p in loaded["pairs"]:
+        assert p["chosen"].strip()
+        assert p["rejected"].strip()
+        assert p["chosen"].strip() != p["rejected"].strip()
+
+    loaded_ids = {p["task_id"].lower() for p in loaded["pairs"] if p["task_id"]}
+    optbench_holdout_ids = (
+        {task.task_id.lower() for task in v5h.load_tasks_v5h()}
+        | {task.task_id.lower() for task in apple_h.load_tasks_apple()}
+        | {k["id"].lower() for k in apple_h.APPLE_KNOWLEDGE}
+        | {task.task_id.lower() for task in heldout_math.load_heldout_math()}
+    )
+    canary_ids = {f"canary-{i:02d}" for i in range(1, 51)}
+    assert loaded_ids.isdisjoint(optbench_holdout_ids)
+    assert loaded_ids.isdisjoint(canary_ids)
+    assert loaded["holdout_overlap"]["optbench_holdout_overlap"] == 0
+    assert loaded["holdout_overlap"]["canary_holdout_overlap"] == 0
+    assert loaded["holdout_overlap"]["canary_bench_checked"] is True
+    assert {"optbench-v5h", "optbench-apple-heldout", "heldout-math", "coding-canary-50"} <= set(
+        loaded["holdout_overlap"]["checked_benches"]
+    )
+
+
+@pytest.mark.parametrize("bad_field,bad_val", [
+    ("task_id", "oa-cfm-001"),
+    ("task_id", "hm-001"),
+    ("task_id", "canary-01"),
+    ("task_id", "canary_50"),
+    ("split", "held_out_expansion"),
+    ("split", "apple_held_out"),
+    ("split", "coding_canary_50"),
+    ("benchmark", "optbench-v5h"),
+    ("benchmark", "optbench_apple_heldout"),
+    ("benchmark", "coding_canary_50"),
+])
+def test_load_contrastive_dpo_31_refuses_all_optbench_and_canary_holdout_markers(
+    tmp_path, bad_field, bad_val
+):
+    rows = _make_31_pairs()
+    if bad_field == "task_id":
+        rows[7] = _make_pair(7, task_id=bad_val)
+    elif bad_field == "split":
+        rows[7] = _make_pair(7, split=bad_val)
+    else:
+        rows[7]["benchmark"] = bad_val
+    path = _write_jsonl(tmp_path / f"bad_{bad_field}.jsonl", rows)
+    with pytest.raises(ValueError, match="held-out|forbidden|contamination|split|benchmark"):
+        t.load_contrastive_dpo_31(path)
+
+
+def test_load_contrastive_dpo_31_refuses_embedded_optbench_and_canary_content_leaks(tmp_path):
+    import optbench_apple_heldout as apple_h
+    import optbench_v5h as v5h
+
+    # 1. Embedded Canary task ID inside prompt text (even with a public task_id)
+    rows_canary_id = _make_31_pairs()
+    rows_canary_id[0]["messages"][1]["content"] = "Solve canary-17 from the coding canary suite."
+    with pytest.raises(ValueError, match="canary|forbidden"):
+        t.load_contrastive_dpo_31(_write_jsonl(tmp_path / "canary_text.jsonl", rows_canary_id))
+
+    # 2. Real OptBench-v5h spec content leak in prompt
+    v5h_task = v5h.load_tasks_v5h()[0]
+    rows_v5h_spec = _make_31_pairs()
+    rows_v5h_spec[1]["messages"][1]["content"] = v5h_task.spec
+    with pytest.raises(ValueError, match="contamination|optbench-v5h"):
+        t.load_contrastive_dpo_31(_write_jsonl(tmp_path / "v5h_spec.jsonl", rows_v5h_spec))
+
+    # 3. Real OptBench-Apple held-out knowledge question leak
+    apple_q = apple_h.APPLE_KNOWLEDGE[0]["question"]
+    rows_apple_q = _make_31_pairs()
+    rows_apple_q[2]["messages"][1]["content"] = apple_q
+    with pytest.raises(ValueError, match="contamination|optbench-apple-heldout"):
+        t.load_contrastive_dpo_31(_write_jsonl(tmp_path / "apple_q.jsonl", rows_apple_q))
+
+    # 4. External Canary-50 prompt content leak caught via canary_path
+    canary_prompt = (
+        "Write a pure Python function to compute the exact balanced ternary "
+        "representation of any signed integer with deterministic edge handling."
+    )
+    canary_file = _write_jsonl(
+        tmp_path / "canary.jsonl",
+        [{"id": "canary-01", "prompt": canary_prompt}],
+    )
+    rows_canary_text = _make_31_pairs()
+    rows_canary_text[3]["messages"][1]["content"] = canary_prompt
+    with pytest.raises(ValueError, match="contamination|coding-canary-50"):
+        t.load_contrastive_dpo_31(
+            _write_jsonl(tmp_path / "canary_leak.jsonl", rows_canary_text),
+            canary_path=canary_file,
+        )
+
+
+def test_main_refuses_mismatched_base_checksum_and_accepts_explicit_commit_and_checksum(
+    dpo_harness, tmp_path
+):
+    dataset = _write_jsonl(tmp_path / "dpo31.jsonl", _make_31_pairs())
+    base_dir = tmp_path / "local_base"
+    base_dir.mkdir()
+    (base_dir / "weights.bin").write_bytes(b"real-base-weights")
+
+    # Wrong --base-checksum against local base dir fails closed before loading weights
+    rc_bad = t.main([
+        "--model", str(base_dir),
+        "--base-checksum", "0" * 64,
+        "--dataset-31", str(dataset),
+        "--out", str(tmp_path / "run_bad_sha"),
+        "--device", "cpu",
+    ])
+    assert rc_bad == 44
+    assert dpo_harness == []
+
+    # Explicit --tested-commit and --base-checksum on remote model ID
+    explicit_commit = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+    explicit_base_sha = "f" * 64
+    base_eval = _write_jsonl(
+        tmp_path / "b.jsonl", [{"task_id": "v5-hld-001", "passed": False}]
+    )
+    post_eval = _write_jsonl(
+        tmp_path / "p.jsonl", [{"task_id": "v5-hld-001", "passed": True}]
+    )
+    out_ok = tmp_path / "run_explicit"
+    rc_ok = t.main([
+        "--model", "google/gemma-4-12B-it",
+        "--tested-commit", explicit_commit,
+        "--base-checksum", explicit_base_sha,
+        "--dataset-31", str(dataset),
+        "--baseline-eval", str(base_eval),
+        "--post-eval", str(post_eval),
+        "--out", str(out_ok),
+        "--epochs", "1",
+        "--grad-accum", "1",
+        "--device", "cpu",
+        "--require-lift",
+    ])
+    assert rc_ok == 0
+    receipt = json.loads((out_ok / "pass_at_1_delta_receipt.json").read_text(encoding="utf-8"))
+    assert receipt["tested_commit"] == explicit_commit
+    assert receipt["base_checksum"] == explicit_base_sha
+    assert receipt["adapter_checksum"] == t.compute_artifact_checksum(out_ok / "adapter")
+    assert receipt["per_task_results"] == [{
+        "task_id": "v5-hld-001",
+        "baseline_passed": False,
+        "post_passed": True,
+        "transition": "gain",
+    }]
+    assert receipt["status"] == "pass"
+
+
+def test_committed_g44_pass_at_1_receipt_is_valid_and_honestly_pending():
+    repo_root = Path(__file__).resolve().parent.parent
+    receipt_path = repo_root / "data" / "receipts" / "g44_contrastive_dpo_31_pass_at_1_receipt.json"
+    assert receipt_path.is_file()
+    raw = receipt_path.read_text(encoding="utf-8")
+    for forbidden in ("/home/", "/Users/", "/tmp/"):
+        assert forbidden not in raw
+    receipt = t._strict_json_loads(raw)
+    t._assert_finite_tree(receipt, "committed_receipt")
+    assert receipt["schema"] == t.PASS_AT_1_RECEIPT_SCHEMA
+    assert receipt["goal"] == "G44"
+    assert receipt["status"] == "pending"
+    assert receipt["real_training_run"] is False
+    assert isinstance(receipt["pending_reason"], str) and receipt["pending_reason"].strip()
+    assert receipt["base_checksum"] is None
+    assert receipt["adapter_checksum"] is None
+    assert receipt["per_task_results"] == []
+    assert receipt["optbench_pass_at_1"]["measured"] is False
+    assert receipt["optbench_pass_at_1"]["status"] == "pending"
+    assert "k_proj" not in receipt["training"]["target_modules"]
+    assert receipt["training"]["target_modules"] == ["q_proj", "o_proj"]
+
+    built = t.build_pending_pass_at_1_receipt(
+        pending_reason="waiting for 12B DPO run",
+        tested_commit="0123456789abcdef0123456789abcdef01234567",
+        model="google/gemma-4-12B-it",
+        lora_r=6,
+        target_modules=["q_proj", "o_proj"],
+    )
+    assert built["status"] == "pending"
+    assert built["real_training_run"] is False
+    assert built["tested_commit"] == "0123456789abcdef0123456789abcdef01234567"
+    assert built["base_checksum"] is None
+    assert built["adapter_checksum"] is None
+    assert built["per_task_results"] == []

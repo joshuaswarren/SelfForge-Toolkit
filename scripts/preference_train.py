@@ -122,6 +122,31 @@ _FAIL_VERDICTS = frozenset({
     "incorrect",
     "skipped",
 })
+_INCOMPLETE_STATUSES = frozenset({
+    "incomplete",
+    "partial",
+    "pending",
+    "running",
+    "aborted",
+    "interrupted",
+})
+_EVAL_CASE_IDENTITY_FIELDS = (
+    "benchmark",
+    "suite",
+    "dataset",
+    "split",
+    "tier",
+    "family",
+    "variant",
+    "regime",
+    "case_id",
+    "prompt",
+    "prompt_sha256",
+    "spec_sha256",
+    "input_sha256",
+)
+_EVAL_BUNDLE_IDENTITY_FIELDS = ("benchmark", "suite", "dataset", "split")
+_EVAL_BUNDLE_COUNT_FIELDS = ("total_tasks", "expected_tasks", "n_tasks", "tasks_evaluated")
 
 
 def log(msg: str) -> None:
@@ -208,6 +233,28 @@ def _extract_raw_rows(path: Path, raw_bytes: bytes, expected_count: int) -> list
     if isinstance(obj, list):
         return obj
     if isinstance(obj, dict) and isinstance(obj.get("pairs"), list):
+        bundle_split = obj.get("split")
+        if bundle_split is not None and (
+            not isinstance(bundle_split, str)
+            or not bundle_split.strip()
+            or _is_forbidden_split(bundle_split)
+        ):
+            raise ValueError(f"dataset declares forbidden non-public split {bundle_split!r}")
+        bundle_bench = obj.get("benchmark")
+        if bundle_bench is not None:
+            if not isinstance(bundle_bench, str) or not bundle_bench.strip():
+                raise ValueError(f"dataset declares invalid benchmark {bundle_bench!r}")
+            if bundle_bench.strip().lower() in _FORBIDDEN_BENCHMARKS:
+                raise ValueError(f"dataset declares forbidden held-out benchmark {bundle_bench!r}")
+        bundle_benches = obj.get("benchmarks")
+        if bundle_benches is not None:
+            if not isinstance(bundle_benches, list):
+                raise ValueError(f"dataset declares invalid benchmarks {bundle_benches!r}")
+            for b in bundle_benches:
+                if not isinstance(b, str) or not b.strip():
+                    raise ValueError(f"dataset declares invalid benchmark entry {b!r}")
+                if b.strip().lower() in _FORBIDDEN_BENCHMARKS:
+                    raise ValueError(f"dataset declares forbidden held-out benchmark {b!r}")
         for count_key in ("pair_count", "target_pair_count"):
             declared = obj.get(count_key)
             if declared is not None and (type(declared) is not int or declared != expected_count):
@@ -496,13 +543,37 @@ def parse_target_modules(spec: str) -> str | list[str]:
     return cleaned
 
 
-def _extract_eval_outcome(row: Any, idx: int, source: Path) -> tuple[str, bool]:
+def _extract_eval_outcome(row: Any, idx: int, source: Path) -> tuple[str, bool, dict[str, Any]]:
     if not isinstance(row, dict):
         raise ValueError(f"{source} row {idx}: expected JSON object")
-    task_id = row.get("task_id") or row.get("id") or row.get("eval_id")
-    if not isinstance(task_id, str) or not task_id.strip():
+
+    id_values: dict[str, str] = {}
+    for id_key in ("task_id", "id", "eval_id"):
+        if id_key in row and row[id_key] is not None:
+            raw_id = row[id_key]
+            if not isinstance(raw_id, str) or not raw_id.strip():
+                raise ValueError(f"{source} row {idx}: invalid {id_key} {raw_id!r}")
+            id_values[id_key] = raw_id.strip()
+    if not id_values:
         raise ValueError(f"{source} row {idx}: missing task_id")
-    task_id = task_id.strip()
+    unique_ids = set(id_values.values())
+    if len(unique_ids) > 1:
+        raise ValueError(
+            f"{source} row {idx}: conflicting task identifier fields {id_values!r}"
+        )
+    task_id = next(iter(unique_ids))
+
+    if row.get("complete") is False:
+        raise ValueError(f"{source} row {idx}: incomplete evaluation row for {task_id!r} (complete=false)")
+    row_status = row.get("status")
+    if row_status is not None:
+        if not isinstance(row_status, str):
+            raise ValueError(f"{source} row {idx}: status must be str")
+        if row_status.strip().lower() in _INCOMPLETE_STATUSES:
+            raise ValueError(
+                f"{source} row {idx}: incomplete evaluation row for {task_id!r} "
+                f"(status={row_status!r})"
+            )
 
     outcomes: list[bool] = []
     for key in ("pass", "passed", "solved"):
@@ -526,34 +597,69 @@ def _extract_eval_outcome(row: Any, idx: int, source: Path) -> tuple[str, bool]:
         raise ValueError(f"{source} row {idx}: missing pass/passed/solved/verdict field")
     if len(set(outcomes)) > 1:
         raise ValueError(f"{source} row {idx}: contradictory pass/fail fields for {task_id!r}")
-    return task_id, outcomes[0]
+
+    case_meta = {
+        field: row[field]
+        for field in _EVAL_CASE_IDENTITY_FIELDS
+        if field in row and row[field] is not None
+    }
+    return task_id, outcomes[0], case_meta
 
 
-def _load_eval_outcomes(path: Path) -> tuple[dict[str, bool], str]:
+def _load_eval_outcomes(
+    path: Path,
+) -> tuple[dict[str, bool], str, dict[str, dict[str, Any]], dict[str, Any]]:
     if not path.is_file():
         raise ValueError(f"eval results file not found: {path}")
     raw = path.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
     text = raw.decode("utf-8")
+    bundle_meta: dict[str, Any] = {}
     if path.suffix.lower() == ".json":
         obj = _strict_json_loads(text)
-        rows = (
-            obj if isinstance(obj, list)
-            else (obj.get("results", obj.get("tasks")) if isinstance(obj, dict) else None)
-        )
-        if not isinstance(rows, list):
+        if isinstance(obj, dict):
+            if obj.get("complete") is False:
+                raise ValueError(f"{path}: incomplete eval bundle (complete=false)")
+            bundle_status = obj.get("status")
+            if isinstance(bundle_status, str) and bundle_status.strip().lower() in _INCOMPLETE_STATUSES:
+                raise ValueError(
+                    f"{path}: incomplete eval bundle (status={bundle_status!r})"
+                )
+            rows = obj.get("results") if obj.get("results") is not None else obj.get("tasks")
+            if not isinstance(rows, list):
+                raise ValueError(f"{path}: expected list of per-task eval rows")
+            for count_key in _EVAL_BUNDLE_COUNT_FIELDS:
+                declared = obj.get(count_key)
+                if declared is not None and (type(declared) is not int or declared != len(rows)):
+                    raise ValueError(
+                        f"{path}: incomplete eval bundle declares "
+                        f"{count_key}={declared!r}, got {len(rows)} rows"
+                    )
+            bundle_meta = {
+                field: obj[field]
+                for field in _EVAL_BUNDLE_IDENTITY_FIELDS
+                if field in obj and obj[field] is not None
+            }
+        elif isinstance(obj, list):
+            rows = obj
+        else:
             raise ValueError(f"{path}: expected list of per-task eval rows")
     else:
         rows = [_strict_json_loads(line) for line in text.splitlines() if line.strip()]
     if not rows:
         raise ValueError(f"{path}: eval results file is empty")
     outcomes: dict[str, bool] = {}
+    case_meta_by_id: dict[str, dict[str, Any]] = {}
+    seen_lower: dict[str, str] = {}
     for idx, row in enumerate(rows):
-        tid, passed = _extract_eval_outcome(row, idx, path)
-        if tid in outcomes:
+        tid, passed, case_meta = _extract_eval_outcome(row, idx, path)
+        low_tid = tid.lower()
+        if low_tid in seen_lower:
             raise ValueError(f"{path}: duplicate task_id {tid!r}")
+        seen_lower[low_tid] = tid
         outcomes[tid] = passed
-    return outcomes, digest
+        case_meta_by_id[tid] = case_meta
+    return outcomes, digest, case_meta_by_id, bundle_meta
 
 
 def compute_paired_pass_at_1(
@@ -569,8 +675,15 @@ def compute_paired_pass_at_1(
         "baseline_eval": baseline_path,
         "post_eval": post_path,
     })
-    base_map, base_sha = _load_eval_outcomes(baseline_path)
-    post_map, post_sha = _load_eval_outcomes(post_path)
+    base_map, base_sha, base_case_meta, base_bundle_meta = _load_eval_outcomes(baseline_path)
+    post_map, post_sha, post_case_meta, post_bundle_meta = _load_eval_outcomes(post_path)
+
+    for field in sorted(set(base_bundle_meta) | set(post_bundle_meta)):
+        if base_bundle_meta.get(field) != post_bundle_meta.get(field):
+            raise ValueError(
+                f"baseline and post eval bundle {field!r} differ "
+                f"({base_bundle_meta.get(field)!r} vs {post_bundle_meta.get(field)!r})"
+            )
 
     base_ids, post_ids = set(base_map), set(post_map)
     if base_ids != post_ids:
@@ -581,7 +694,20 @@ def compute_paired_pass_at_1(
             f"(missing_in_post={missing_post}, missing_in_baseline={missing_base})"
         )
 
-    overlap = sorted((train_task_ids or set()) & base_ids)
+    for tid in sorted(base_ids):
+        b_meta = base_case_meta[tid]
+        p_meta = post_case_meta[tid]
+        for field in sorted(set(b_meta) | set(p_meta)):
+            if b_meta.get(field) != p_meta.get(field):
+                raise ValueError(
+                    f"baseline and post eval case metadata differ for {tid!r} on {field!r} "
+                    f"({b_meta.get(field)!r} vs {p_meta.get(field)!r})"
+                )
+
+    norm_train_ids = {
+        tid.strip().lower() for tid in (train_task_ids or set()) if tid and tid.strip()
+    }
+    overlap = sorted(tid for tid in base_ids if tid.lower() in norm_train_ids)
     if overlap:
         raise ValueError(
             f"train/eval task_id overlap detected ({len(overlap)} tasks): {overlap[:5]}"
@@ -1112,10 +1238,58 @@ def build_pass_at_1_delta_receipt(
     if not (math.isfinite(initial_loss) and math.isfinite(final_loss)):
         raise ValueError("non-finite training loss")
 
-    pre_by_id = {r["pair_id"]: r for r in pre_eval["per_pair"]}
+    pre_rows = pre_eval.get("per_pair")
+    post_rows = post_eval.get("per_pair")
+    if not isinstance(pre_rows, list) or not pre_rows:
+        raise ValueError("pre_eval.per_pair must be a non-empty list")
+    if not isinstance(post_rows, list) or not post_rows:
+        raise ValueError("post_eval.per_pair must be a non-empty list")
+    if pre_eval.get("pairs_evaluated") != len(pre_rows):
+        raise ValueError(
+            f"pre_eval pairs_evaluated ({pre_eval.get('pairs_evaluated')!r}) "
+            f"!= len(per_pair) ({len(pre_rows)})"
+        )
+    if post_eval.get("pairs_evaluated") != len(post_rows):
+        raise ValueError(
+            f"post_eval pairs_evaluated ({post_eval.get('pairs_evaluated')!r}) "
+            f"!= len(per_pair) ({len(post_rows)})"
+        )
+
+    pre_by_id: dict[str, dict[str, Any]] = {}
+    for r in pre_rows:
+        pid = r["pair_id"]
+        if pid in pre_by_id:
+            raise ValueError(f"pre_eval has duplicate pair_id {pid!r}")
+        pre_by_id[pid] = r
+
+    post_by_id: dict[str, dict[str, Any]] = {}
+    for r in post_rows:
+        pid = r["pair_id"]
+        if pid in post_by_id:
+            raise ValueError(f"post_eval has duplicate pair_id {pid!r}")
+        post_by_id[pid] = r
+
+    if set(pre_by_id) != set(post_by_id):
+        missing_post = sorted(set(pre_by_id) - set(post_by_id))[:5]
+        missing_pre = sorted(set(post_by_id) - set(pre_by_id))[:5]
+        raise ValueError(
+            f"pre_eval and post_eval pair sets differ "
+            f"(missing_in_post={missing_post}, missing_in_pre={missing_pre})"
+        )
+
     per_pair: list[dict[str, Any]] = []
-    for post_r in post_eval["per_pair"]:
+    for post_r in post_rows:
         pre_r = pre_by_id[post_r["pair_id"]]
+        if pre_r.get("pair_index") != post_r.get("pair_index"):
+            raise ValueError(
+                f"pre_eval and post_eval pair_index differ for {post_r['pair_id']!r} "
+                f"({pre_r.get('pair_index')!r} vs {post_r.get('pair_index')!r})"
+            )
+        if pre_r.get("task_id") != post_r.get("task_id"):
+            raise ValueError(
+                f"pre_eval and post_eval task_id differ for {post_r['pair_id']!r} "
+                f"({pre_r.get('task_id')!r} vs {post_r.get('task_id')!r})"
+            )
         per_pair.append({
             "pair_index": post_r["pair_index"],
             "pair_id": post_r["pair_id"],
@@ -1127,6 +1301,16 @@ def build_pass_at_1_delta_receipt(
             "pre_prefers_chosen": pre_r["prefers_chosen"],
             "post_prefers_chosen": post_r["prefers_chosen"],
         })
+
+    if optbench_eval is not None:
+        ob_per_task = optbench_eval.get("per_task")
+        if not isinstance(ob_per_task, list) or not ob_per_task:
+            raise ValueError("optbench_eval.per_task must be a non-empty list")
+        if optbench_eval.get("tasks_evaluated") != len(ob_per_task):
+            raise ValueError(
+                f"optbench_eval tasks_evaluated ({optbench_eval.get('tasks_evaluated')!r}) "
+                f"!= len(per_task) ({len(ob_per_task)})"
+            )
 
     pw_delta = post_eval["preference_pass_at_1"] - pre_eval["preference_pass_at_1"]
     pairwise_block = {
@@ -1235,7 +1419,9 @@ def build_pass_at_1_delta_receipt(
 
 def sha256_file(p: Path) -> str:
     h = hashlib.sha256()
-    h.update(p.read_bytes())
+    with p.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
     return h.hexdigest()
 
 

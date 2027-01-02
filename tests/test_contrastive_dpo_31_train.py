@@ -847,3 +847,222 @@ def test_committed_g44_pass_at_1_receipt_is_valid_and_honestly_pending():
     assert built["base_checksum"] is None
     assert built["adapter_checksum"] is None
     assert built["per_task_results"] == []
+
+
+def test_compute_paired_pass_at_1_rejects_incomplete_and_mismatched_comparisons(
+    dpo_harness, tmp_path
+):
+    # 1. Missing task in post eval (incomplete post set)
+    base_full = _write_jsonl(
+        tmp_path / "base_full.jsonl",
+        [{"task_id": f"v5-hld-{i:03d}", "passed": i < 2} for i in range(5)],
+    )
+    post_short = _write_jsonl(
+        tmp_path / "post_short.jsonl",
+        [{"task_id": f"v5-hld-{i:03d}", "passed": True} for i in range(4)],
+    )
+    with pytest.raises(ValueError, match="task sets differ"):
+        t.compute_paired_pass_at_1(base_full, post_short)
+
+    # CLI refuses incomplete paired eval before loading any model weights
+    dataset = _write_jsonl(tmp_path / "dpo31.jsonl", _make_31_pairs())
+    rc_short = t.main([
+        "--model", "fake/gemma-4-12b-it",
+        "--dataset-31", str(dataset),
+        "--baseline-eval", str(base_full),
+        "--post-eval", str(post_short),
+        "--out", str(tmp_path / "run_short"),
+        "--device", "cpu",
+    ])
+    assert rc_short == 44
+    assert dpo_harness == []
+
+    # 2. Half-supplied --baseline-eval or --post-eval rejected by CLI
+    with pytest.raises(SystemExit) as exc_base:
+        t.main([
+            "--model", "fake/gemma-4-12b-it",
+            "--dataset-31", str(dataset),
+            "--baseline-eval", str(base_full),
+            "--out", str(tmp_path / "run_half_base"),
+        ])
+    assert exc_base.value.code == 2
+    with pytest.raises(SystemExit) as exc_post:
+        t.main([
+            "--model", "fake/gemma-4-12b-it",
+            "--dataset-31", str(dataset),
+            "--post-eval", str(post_short),
+            "--out", str(tmp_path / "run_half_post"),
+        ])
+    assert exc_post.value.code == 2
+
+    # 3. Incomplete JSON bundle (declared total_tasks > rows, complete=false, status=incomplete)
+    rows_2 = [{"task_id": f"v5-hld-{i:03d}", "passed": True} for i in range(2)]
+    good_json = tmp_path / "good.json"
+    good_json.write_text(json.dumps({"total_tasks": 2, "results": rows_2}), encoding="utf-8")
+
+    trunc_json = tmp_path / "trunc.json"
+    trunc_json.write_text(json.dumps({"total_tasks": 5, "results": rows_2}), encoding="utf-8")
+    with pytest.raises(ValueError, match="incomplete eval bundle"):
+        t.compute_paired_pass_at_1(good_json, trunc_json)
+
+    incomplete_flag = tmp_path / "incomplete_flag.json"
+    incomplete_flag.write_text(json.dumps({"complete": False, "results": rows_2}), encoding="utf-8")
+    with pytest.raises(ValueError, match="incomplete eval bundle"):
+        t.compute_paired_pass_at_1(good_json, incomplete_flag)
+
+    partial_status = tmp_path / "partial.json"
+    partial_status.write_text(json.dumps({"status": "partial", "results": rows_2}), encoding="utf-8")
+    with pytest.raises(ValueError, match="incomplete eval bundle"):
+        t.compute_paired_pass_at_1(good_json, partial_status)
+
+    # 4. Incomplete per-task row (status=pending or complete=false)
+    pending_row = _write_jsonl(
+        tmp_path / "pending_row.jsonl",
+        [
+            {"task_id": "v5-hld-000", "passed": True},
+            {"task_id": "v5-hld-001", "passed": False, "status": "pending"},
+        ],
+    )
+    with pytest.raises(ValueError, match="incomplete evaluation row"):
+        t.compute_paired_pass_at_1(good_json, pending_row)
+
+    # 5. Case-insensitive duplicate task_id and conflicting id/eval_id
+    dup_case = _write_jsonl(
+        tmp_path / "dup_case.jsonl",
+        [
+            {"task_id": "v5-hld-000", "passed": True},
+            {"task_id": "V5-HLD-000", "passed": False},
+        ],
+    )
+    with pytest.raises(ValueError, match="duplicate task_id"):
+        t.compute_paired_pass_at_1(good_json, dup_case)
+
+    conflict_ids = _write_jsonl(
+        tmp_path / "conflict_ids.jsonl",
+        [{"task_id": "v5-hld-000", "eval_id": "v5-hld-999", "passed": True}],
+    )
+    with pytest.raises(ValueError, match="conflicting task identifier"):
+        t.compute_paired_pass_at_1(good_json, conflict_ids)
+
+    # 6. Case-variant train/eval overlap is rejected
+    b_ov = _write_jsonl(tmp_path / "ov_case_b.jsonl", [{"task_id": "OA-PUB-001", "passed": False}])
+    p_ov = _write_jsonl(tmp_path / "ov_case_p.jsonl", [{"task_id": "OA-PUB-001", "passed": True}])
+    with pytest.raises(ValueError, match="overlap"):
+        t.compute_paired_pass_at_1(b_ov, p_ov, train_task_ids={"oa-pub-001"})
+
+
+def test_compute_paired_pass_at_1_requires_identical_case_and_bundle_metadata(tmp_path):
+    # Reused task_id with different case workload metadata must be rejected
+    base_meta = _write_jsonl(
+        tmp_path / "base_meta.jsonl",
+        [{"task_id": "v5-hld-001", "family": "gemm", "variant": 0, "regime": "small", "passed": False}],
+    )
+    post_diff_family = _write_jsonl(
+        tmp_path / "post_diff_family.jsonl",
+        [{"task_id": "v5-hld-001", "family": "softmax", "variant": 0, "regime": "small", "passed": True}],
+    )
+    with pytest.raises(ValueError, match="case metadata differ"):
+        t.compute_paired_pass_at_1(base_meta, post_diff_family)
+
+    # Matching case metadata succeeds cleanly
+    post_same_meta = _write_jsonl(
+        tmp_path / "post_same_meta.jsonl",
+        [{"task_id": "v5-hld-001", "family": "gemm", "variant": 0, "regime": "small", "passed": True}],
+    )
+    ok = t.compute_paired_pass_at_1(base_meta, post_same_meta)
+    assert ok["pass_at_1_delta"] == pytest.approx(1.0)
+
+    # Mismatched bundle-level benchmark/split metadata must be rejected
+    b_bundle = tmp_path / "b_bundle.json"
+    p_bundle = tmp_path / "p_bundle.json"
+    b_bundle.write_text(
+        json.dumps({
+            "benchmark": "optbench_v5h",
+            "split": "heldout",
+            "results": [{"task_id": "v5-hld-001", "passed": False}],
+        }),
+        encoding="utf-8",
+    )
+    p_bundle.write_text(
+        json.dumps({
+            "benchmark": "optbench_apple",
+            "split": "heldout",
+            "results": [{"task_id": "v5-hld-001", "passed": True}],
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="bundle 'benchmark' differ"):
+        t.compute_paired_pass_at_1(b_bundle, p_bundle)
+
+
+def test_build_pass_at_1_delta_receipt_rejects_mismatched_pre_post_pairs():
+    def _eval_block(pair_ids: list[str], *, task_prefix: str = "oa-pub") -> dict:
+        rows = [
+            {
+                "pair_index": idx,
+                "pair_id": pid,
+                "task_id": f"{task_prefix}-{idx + 1:03d}",
+                "logp_chosen": -1.0,
+                "logp_rejected": -2.0,
+                "raw_margin": 1.0,
+                "dpo_logratio_margin": 0.5,
+                "prefers_chosen": True,
+            }
+            for idx, pid in enumerate(pair_ids)
+        ]
+        return {
+            "pairs_evaluated": len(rows),
+            "preference_pass_at_1": 1.0,
+            "mean_raw_margin": 1.0,
+            "mean_dpo_logratio_margin": 0.5,
+            "per_pair": rows,
+        }
+
+    ds_info = {
+        "path": "dpo31.jsonl",
+        "sha256": "a" * 64,
+        "pair_count": 31,
+        "coverage": {"unique_tasks": 31, "unique_families": 31, "pass_at_1_gap_pairs": 31},
+    }
+    history = [{"epoch": 0, "loss": 0.69, "acc": 0.5, "margin": 0.0}]
+    pre = _eval_block([f"pair-{i:02d}" for i in range(31)])
+    post_incomplete = _eval_block([f"pair-{i:02d}" for i in range(30)])
+    with pytest.raises(ValueError, match="pair sets differ"):
+        t.build_pass_at_1_delta_receipt(
+            dataset_info=ds_info,
+            encoded_count=31,
+            training_cfg={"objective": "dpo"},
+            history=history,
+            pre_eval=pre,
+            post_eval=post_incomplete,
+        )
+
+    post_diff_task = _eval_block([f"pair-{i:02d}" for i in range(31)], task_prefix="v5-pub")
+    with pytest.raises(ValueError, match="task_id differ"):
+        t.build_pass_at_1_delta_receipt(
+            dataset_info=ds_info,
+            encoded_count=31,
+            training_cfg={"objective": "dpo"},
+            history=history,
+            pre_eval=pre,
+            post_eval=post_diff_task,
+        )
+
+
+def test_load_contrastive_dpo_31_rejects_bundle_level_heldout_split_and_benchmark(tmp_path):
+    rows = _make_31_pairs()
+    bad_split = tmp_path / "bundle_heldout.json"
+    bad_split.write_text(
+        json.dumps({"split": "heldout", "pair_count": 31, "pairs": rows}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="split"):
+        t.load_contrastive_dpo_31(bad_split)
+
+    bad_bench = tmp_path / "bundle_bench.json"
+    bad_bench.write_text(
+        json.dumps({"benchmarks": ["optbench-v5h"], "pair_count": 31, "pairs": rows}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="benchmark"):
+        t.load_contrastive_dpo_31(bad_bench)

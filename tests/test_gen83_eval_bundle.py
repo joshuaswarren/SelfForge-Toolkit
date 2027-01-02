@@ -72,15 +72,77 @@ def test_build_bundle_refuses_contaminated_audit(tmp_path):
 
 def test_load_v4_receipt_normalizes_verdict_and_rejects_short(tmp_path):
     good = tmp_path / "v4.jsonl"
-    good.write_text("".join(json.dumps(r) + "\n" for r in
-                           [{"task_id": tid, "verdict": "pass" if i < 20 else "fail",
-                             "speedup": 2.0} for i, tid in enumerate(sorted(gate.EXPECTED[gate.V4]))]))
+    raw = []
+    for i, tid in enumerate(sorted(gate.EXPECTED[gate.V4])):
+        if i == 0:
+            # Parity pass below min_speedup (solved=False) must NOT count as a solve.
+            raw.append({"task_id": tid, "verdict": "pass", "solved": False, "speedup": 0.9, "min_speedup": 1.02})
+        elif i < 21:
+            raw.append({"task_id": tid, "verdict": "pass", "solved": True, "speedup": 2.0, "min_speedup": 1.02})
+        elif i == 21:
+            raw.append({"task_id": tid, "verdict": "fail", "solved": False, "speedup": None,
+                        "reason": "verify error: OSError: device unavailable"})
+        else:
+            raw.append({"task_id": tid, "verdict": "fail", "speedup": None})
+    good.write_text("".join(json.dumps(r) + "\n" for r in raw))
     rows = producer.load_v4_receipt(good)
     assert len(rows) == 60 and sum(r["passed"] for r in rows) == 20
+    assert rows[0]["passed"] is False and rows[0]["verdict"] == "fail"
+    assert rows[21]["reason"] == "verify error: OSError: device unavailable"
+    assert "reason" not in rows[0]
     short = tmp_path / "short.jsonl"
     short.write_text(json.dumps({"task_id": "opt-001", "verdict": "pass", "speedup": 2.0}) + "\n")
     with pytest.raises(ValueError, match="exactly"):
         producer.load_v4_receipt(short)
+
+
+@pytest.mark.parametrize("bad_patch,match", [
+    ({"verdict": "skipped"}, "verdict must be"),
+    ({"verdict": "error"}, "verdict must be"),
+    ({"status": "skipped"}, "invalid status"),
+    ({"status": None}, "invalid status"),
+    ({"skipped": True}, "skipped/errored"),
+    ({"error": "worker crash"}, "skipped/errored"),
+])
+def test_load_v4_receipt_rejects_skipped_errored_and_unrecognized_rows(tmp_path, bad_patch, match):
+    raw = [{"task_id": tid, "verdict": "pass", "solved": True, "speedup": 2.0}
+           for tid in sorted(gate.EXPECTED[gate.V4])]
+    raw[-1].update(bad_patch)
+    path = tmp_path / "bad_v4.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in raw), encoding="utf-8")
+    with pytest.raises(ValueError, match=match):
+        producer.load_v4_receipt(path)
+
+
+def test_run_v5h_preserves_verifier_error_reason(monkeypatch):
+    import types
+
+    task = types.SimpleNamespace(task_id="v5-hld-001", min_speedup=1.0)
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "optbench_v5h",
+        types.SimpleNamespace(load_tasks_v5h=lambda: [task]),
+    )
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "optbench_v5_eval",
+        types.SimpleNamespace(
+            chat_with_usage=lambda *a, **kw: ("", {}),
+            run_task_eval=lambda *a, **kw: {
+                "verdict": "fail",
+                "speedup": None,
+                "reason": "verifier runtime error: OSError: device unavailable",
+            },
+        ),
+    )
+    rows = producer.run_v5h("http://127.0.0.1:0", "m", device="cpu")
+    assert rows == [{
+        "task_id": "v5-hld-001",
+        "passed": False,
+        "verdict": "fail",
+        "speedup": None,
+        "reason": "verifier runtime error: OSError: device unavailable",
+    }]
 
 
 def test_general_grader_matches_battery():

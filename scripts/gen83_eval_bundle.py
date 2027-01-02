@@ -167,7 +167,7 @@ def run_general(endpoint: str, model: str) -> list[dict[str, Any]]:
 
 
 def _load_canary(path: Path) -> list[dict[str, Any]]:
-    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    rows = [gate._object(line) for line in path.read_text(encoding="utf-8").split("\n") if line.strip()]
     expected = gate.EXPECTED[gate.CANARY]
     got = [r.get("id") for r in rows]
     if len(rows) != len(expected) or set(got) != expected or len(set(got)) != len(got):
@@ -188,6 +188,32 @@ def run_canary(endpoint: str, model: str, path: Path, *, check: Any | None = Non
             ok = False  # an unreachable model fails the task; it never fabricates a pass
         out.append({"id": row["id"], "passed": ok})
     return out
+
+
+_OK_ROW_STATUSES = frozenset({"ok", "pass", "passed", "fail", "failed", "complete", "completed", "success", "succeeded", "done"})
+
+
+def _is_nonzero_marker(value: Any) -> bool:
+    if value is None or value is False:
+        return False
+    if type(value) is int:
+        return value != 0
+    if isinstance(value, (list, dict, str)):
+        return bool(value)
+    return True
+
+
+def _validate_optbench_row(row: dict[str, Any], where: str) -> None:
+    verdict = row.get("verdict")
+    if verdict not in ("pass", "fail"):
+        raise ValueError(f"{where}: verdict must be 'pass' or 'fail', got {verdict!r}")
+    if "status" in row:
+        status = row["status"]
+        if not (isinstance(status, str) and status.strip().lower() in _OK_ROW_STATUSES):
+            raise ValueError(f"{where}: invalid status {status!r}")
+    for key in ("skipped", "skip", "errored", "errors", "error"):
+        if key in row and _is_nonzero_marker(row[key]):
+            raise ValueError(f"{where}: skipped/errored row not allowed ({key}={row[key]!r})")
 
 
 def run_v5h(endpoint: str, model: str, *, device: str = "cuda") -> list[dict[str, Any]]:
@@ -215,24 +241,48 @@ def run_v5h(endpoint: str, model: str, *, device: str = "cuda") -> list[dict[str
             task, lambda messages, max_tokens: v5_eval.chat_with_usage(
                 endpoint, model, messages, max_tokens),
             verify_fn, turns=1, max_tokens=8192)
-        rows.append({"task_id": task.task_id,
-                     "passed": result.get("verdict") == "pass",
-                     "verdict": result.get("verdict"),
-                     "speedup": result.get("speedup")})
+        _validate_optbench_row(result, f"OptBench-v5h row {task.task_id!r}")
+        row = {"task_id": task.task_id,
+               "passed": result.get("verdict") == "pass",
+               "verdict": result.get("verdict"),
+               "speedup": result.get("speedup")}
+        if "reason" in result:
+            row["reason"] = result["reason"]
+        rows.append(row)
     return rows
 
 
 def load_v4_receipt(path: Path) -> list[dict[str, Any]]:
     """Normalize muse_glimmer_optbench_v4_endpoint rows into gate shape.
 
-    The evaluator's own ``verdict`` already folds parity and the
-    MIN_SPEEDUP GPU-win rule, so ``passed`` mirrors it exactly.
+    Honor ``solved`` (and ``min_speedup`` when present) so a parity pass below
+    the GPU speed bar is recorded as a fail rather than a solve.
     """
-    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    rows = [gate._object(line) for line in path.read_text(encoding="utf-8").split("\n") if line.strip()]
     if len(rows) != len(gate.EXPECTED[gate.V4]) or {r.get("task_id") for r in rows} != gate.EXPECTED[gate.V4]:
         raise ValueError(f"OptBench-v4 receipt must cover exactly {sorted(gate.EXPECTED[gate.V4])}")
-    return [{"task_id": r["task_id"], "passed": r["verdict"] == "pass",
-             "verdict": r["verdict"], "speedup": r.get("speedup")} for r in rows]
+    normalized: list[dict[str, Any]] = []
+    for r in rows:
+        _validate_optbench_row(r, f"OptBench-v4 row {r.get('task_id')!r}")
+        passed = r["verdict"] == "pass"
+        if "solved" in r:
+            if type(r["solved"]) is not bool:
+                raise ValueError(f"OptBench-v4 row {r.get('task_id')!r}: solved must be a boolean")
+            passed = passed and r["solved"]
+        if passed and r.get("min_speedup") is not None:
+            speedup, min_sp = r.get("speedup"), r["min_speedup"]
+            if type(speedup) not in (int, float) or type(min_sp) not in (int, float) or speedup < min_sp:
+                passed = False
+        row: dict[str, Any] = {
+            "task_id": r["task_id"],
+            "passed": passed,
+            "verdict": "pass" if passed else "fail",
+            "speedup": r.get("speedup"),
+        }
+        if "reason" in r:
+            row["reason"] = r["reason"]
+        normalized.append(row)
+    return normalized
 
 
 def build_holdout_audit(corpus: Path, *, v4_tasks: Path | None, canary: Path,

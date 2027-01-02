@@ -321,7 +321,7 @@ jobs:
                 "the aggregate gives a verdict on \($sum.suites | map(.suite) | tojson), the swaps replayed \($ran | map(.[1]) | tojson)"
               else ($sum.suites[] | "\(.kind) suite \(.suite | tojson)" as $suite |
                 if .pass != true or .parity != 1 then
-                  "\($suite) is at parity \(.parity) over all swaps, 1 required; below on \(.below_parity | tojson)"
+                  "\($suite) is at parity \(.parity + 0) over all swaps, 1 required; below on \(.below_parity | tojson)"
                 else empty end) end)
             ] | if length == 0 then "PASS" else .[] end
           ' "$receipt") || {

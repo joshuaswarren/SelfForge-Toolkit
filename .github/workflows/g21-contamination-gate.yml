@@ -1,0 +1,143 @@
+name: g21-contamination-gate
+
+# Goal G21: Gate the 594B Inkling 2 Small LoRA trainer on the zero-contamination
+# trace audit passing over the kernel, inference, RSI, and Remnic trace manifests.
+# Always runs on pull_request, push to main, and workflow_dispatch regardless of
+# Squeal selection, proving both clean-manifest pass and contaminated-trace refusal
+# with a logged receipt naming offending trace IDs.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: g21-contamination-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  g21-contamination-gate:
+    name: g21/contamination-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install CPU torch, numpy, safetensors, and pytest
+        run: |
+          pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.6"
+          pip install "numpy>=1.24,<3" "safetensors>=0.5" pytest
+
+      - name: Run contamination probe over kernel, inference, RSI, and Remnic trace manifests
+        run: |
+          set -euo pipefail
+          receipt="$RUNNER_TEMP/g21-contamination-pass.json"
+          python3 scripts/train_inkling_594b_attn_lora.py \
+            --audit-only \
+            --trace-manifest configs/g21-trace-manifests.json \
+            --audit-receipt "$receipt"
+          python3 - "$receipt" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          doc = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          assert doc["ok"] is True, f"expected clean audit: {doc}"
+          assert doc["overlapping"] == 0
+          assert doc["offending_trace_ids"] == []
+          for kind in ("kernel", "inference", "rsi", "remnic"):
+              kmeta = doc["kinds"][kind]
+              assert kmeta["rows"] > 0, f"{kind} manifest audited 0 rows"
+              assert kmeta["overlapping"] == 0
+              assert kmeta["offending_trace_ids"] == []
+          print(
+              "G21 contamination probe PASS:",
+              {k: doc["kinds"][k]["rows"] for k in ("kernel", "inference", "rsi", "remnic")},
+          )
+          PY
+
+      - name: Negative control — contaminated traces refuse training and log offending trace IDs
+        run: |
+          set -euo pipefail
+          refused_dir="$RUNNER_TEMP/g21-refused-ckpt"
+          refused_receipt="$RUNNER_TEMP/g21-contamination-refused.json"
+          rm -rf "$refused_dir" "$refused_receipt"
+          status=0
+          python3 scripts/train_inkling_594b_attn_lora.py \
+            --mock-stub \
+            --trace-manifest configs/g21-trace-manifests.json \
+            --train data/receipts/gen7_r6_triton_sft_corpus_sm89.jsonl \
+            --out-dir "$refused_dir" \
+            --audit-receipt "$refused_receipt" || status=$?
+          test "$status" -eq 44
+          test ! -e "$refused_dir"
+          python3 - "$refused_receipt" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          doc = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          assert doc["ok"] is False, f"expected refusal receipt: {doc}"
+          assert doc["training_started"] is False
+          assert doc["overlapping"] == 56, f"expected 56 contaminated kernel traces, got {doc['overlapping']}"
+          assert "49d42dc4e9b69660" in doc["offending_trace_ids"]
+          assert len(doc["offending_trace_ids"]) == 56
+          print(f"G21 negative control PASS: refused with {len(doc['offending_trace_ids'])} offending trace IDs logged")
+          PY
+
+      - name: Run contamination-gated 594B LoRA mock training and verify checkpoint
+        run: |
+          set -euo pipefail
+          ckpt="$RUNNER_TEMP/g21-gated-ckpt"
+          rm -rf "$ckpt"
+          python3 scripts/train_inkling_594b_attn_lora.py \
+            --mock-stub \
+            --trace-manifest configs/g21-trace-manifests.json \
+            --out-dir "$ckpt" \
+            --steps 2 \
+            --seed 42
+          python3 scripts/train_inkling_594b_attn_lora.py --verify "$ckpt"
+          (cd "$ckpt" && sha256sum -c SHA256SUMS)
+
+      - name: Run G21 contamination gate and trainer pytest suite (zero skips)
+        run: |
+          set -euo pipefail
+          junit="$RUNNER_TEMP/g21-contamination-junit.xml"
+          PYTHONPATH=. python3 -m pytest -v -rs -W error --junitxml="$junit" \
+            tests/test_clean_trace_loader.py \
+            tests/test_trace_verifier.py \
+            tests/test_train_inkling_594b_attn_lora.py
+          python3 - "$junit" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          suite = ET.parse(sys.argv[1]).find(".//testsuite")
+          assert suite is not None, "missing junit testsuite"
+          total = int(suite.attrib["tests"])
+          skipped = int(suite.attrib["skipped"])
+          failures = int(suite.attrib["failures"])
+          errors = int(suite.attrib["errors"])
+          assert total >= 80, f"expected >=80 tests, got {total}"
+          assert skipped == 0, f"G21 contamination gate must not skip tests (skipped={skipped})"
+          assert failures == 0 and errors == 0
+          print(f"G21 contamination gate suite: {total} passed, 0 skipped")
+          PY
+
+      - name: Upload G21 contamination audit receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: g21-contamination-gate-receipts
+          path: |
+            ${{ runner.temp }}/g21-contamination-pass.json
+            ${{ runner.temp }}/g21-contamination-refused.json
+            ${{ runner.temp }}/g21-gated-ckpt/train_receipt.json
+          if-no-files-found: error
+          retention-days: 7

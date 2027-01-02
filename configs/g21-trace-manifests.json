@@ -1,0 +1,21 @@
+{
+  "schema": "selfforge-g21-trace-manifests/1",
+  "goal": "G21",
+  "manifests": {
+    "kernel": [
+      "data/receipts/gen7_r6_triton_verified_traces_all.jsonl"
+    ],
+    "inference": [
+      "data/lxe_inference_techniques_pairs.jsonl"
+    ],
+    "rsi": [
+      "data/rsi_trace_harvest_sample/traces.jsonl"
+    ],
+    "remnic": [
+      "data/swap-replay/memory"
+    ]
+  },
+  "default_train": [
+    "data/distill_export_sample/distill-sft-12b.jsonl"
+  ]
+}

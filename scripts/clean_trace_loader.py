@@ -58,6 +58,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sys
 import unicodedata
 from collections import Counter
@@ -83,10 +84,39 @@ HELP = {
 }
 KINDS = tuple(HELP)
 REQUIRED = {"inference": ("prompt", "response")}
+TRACE_ID_KEYS = ("trace_id", "id", "task_id", "task")
+_REMNIC_RECORD_RE = re.compile(r"(?:the record |bundle\.json: )'([^']+)'")
 
 
 class Refused(ValueError):
     """The input is not what the flags say it is, or there is nothing to check."""
+
+    def __init__(self, message: str, *, offending_trace_ids: Sequence[str] = ()) -> None:
+        super().__init__(message)
+        self.offending_trace_ids: tuple[str, ...] = tuple(dict.fromkeys(offending_trace_ids))
+
+
+def trace_id_for_row(row: Mapping[str, Any], where: str, line: int) -> str:
+    """Stable identifier naming an offending trace row, falling back to ``where:line``."""
+    for key in TRACE_ID_KEYS:
+        val = row.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+        if isinstance(val, int) and not isinstance(val, bool):
+            return str(val)
+    return f"{where}:{line}"
+
+
+def _remnic_finding_ids(findings: Sequence[Mapping[str, str]]) -> list[str]:
+    ids: list[str] = []
+    for finding in findings:
+        detail = finding.get("detail", "")
+        match = _REMNIC_RECORD_RE.search(detail)
+        if match:
+            ids.append(match.group(1))
+        elif finding.get("where"):
+            ids.append(finding["where"])
+    return ids
 
 
 # ---- hashes ------------------------------------------------------------------------
@@ -159,7 +189,10 @@ def remnic_rows(root: Path, bundle: bytes) -> Iterator[tuple[int, dict[str, str]
     except tv.Refused as error:
         raise Refused(str(error)) from None
     if findings:
-        raise Refused(f"{root}/: {findings[0]['code']}: {findings[0]['detail']}")
+        raise Refused(
+            f"{root}/: {findings[0]['code']}: {findings[0]['detail']}",
+            offending_trace_ids=_remnic_finding_ids(findings),
+        )
     for i, record in enumerate(records, 1):
         yield i, {"id": record["path"], "text": record["content"]}
 
@@ -210,16 +243,20 @@ class Checked(NamedTuple):
     unscreened: int
     overlaps: list[dict[str, Any]]
     boilerplate: int
+    offending_ids: list[str] = []
 
 
 def check(rows: Iterable[tuple[int, Mapping[str, Any]]], where: str, kind: str, train: Training,
           *, clean: list[Mapping[str, Any]] | None = None) -> Checked:
     """Optionally retain screened, non-overlapping rows from the exact bytes audited."""
-    read, unscreened, overlaps, boilerplate = 0, 0, [], 0
+    read, unscreened, overlaps, boilerplate, offending_ids = 0, 0, [], 0, []
     for line, row in rows:
         problem = kind_problem(kind, row, f"{where}:{line}")
         if problem:
-            raise Refused(f"{where}:{line}: {problem}")
+            raise Refused(
+                f"{where}:{line}: {problem}",
+                offending_trace_ids=(trace_id_for_row(row, where, line),),
+            )
         read += 1
         ids = sorted(hygiene.row_ids(row) & train.ids)
         windows = row_hashes(row)
@@ -229,6 +266,7 @@ def check(rows: Iterable[tuple[int, Mapping[str, Any]]], where: str, kind: str, 
         rare = {h for h in common if train.carried[h] < BOILERPLATE_ROWS}
         containment = len(common) / len(windows) if windows else 0.0
         if ids or rare or containment >= MIN_CONTAINMENT:
+            offending_ids.append(trace_id_for_row(row, where, line))
             overlaps.append({"file": where, "line": line, "ids": ids, "shared": len(rare),
                              "containment": round(containment, 4), "sample": min(rare).hex() if rare else None})
             continue
@@ -236,7 +274,7 @@ def check(rows: Iterable[tuple[int, Mapping[str, Any]]], where: str, kind: str, 
             boilerplate += 1
         if windows and clean is not None:
             clean.append(row)
-    return Checked(read, unscreened, overlaps, boilerplate)
+    return Checked(read, unscreened, overlaps, boilerplate, offending_ids)
 
 
 def train_hashes(paths: Sequence[str]) -> Training:
@@ -273,24 +311,34 @@ def screen(inputs: Mapping[str, Sequence[str]], train: Training, *,
            clean: list[Mapping[str, Any]] | None = None) -> dict[str, Any]:
     """Audit against one training snapshot. Only use the collected rows after the full scan succeeds."""
     kinds: dict[str, Any] = {}
+    all_offending: set[str] = set()
     for kind, paths in inputs.items():
-        files, total = {}, Checked(0, 0, [], 0)
+        files, total = {}, Checked(0, 0, [], 0, [])
         for path in _files(paths, remnic=kind == "remnic"):
             data, rows = source(path, kind)
             files[str(path)] = hashlib.sha256(data).hexdigest()
             found = check(rows, str(path), kind, train, clean=clean)
-            total = Checked(total.rows + found.rows, total.unscreened + found.unscreened,
-                            total.overlaps + found.overlaps, total.boilerplate + found.boilerplate)
+            total = Checked(
+                total.rows + found.rows,
+                total.unscreened + found.unscreened,
+                total.overlaps + found.overlaps,
+                total.boilerplate + found.boilerplate,
+                total.offending_ids + found.offending_ids,
+            )
         if not total.rows:
             raise Refused(f"no {kind} traces in {sorted(files)}")
+        offending = sorted(set(total.offending_ids))
+        all_offending.update(offending)
         kinds[kind] = {"files": files, "rows": total.rows, "unscreened": total.unscreened,
-                       "overlaps": total.overlaps, "boilerplate_rows": total.boilerplate}
+                       "overlaps": total.overlaps, "offending_trace_ids": offending,
+                       "boilerplate_rows": total.boilerplate}
     overlapping = sum(len(k["overlaps"]) for k in kinds.values())
     if not overlapping and all(k["rows"] == k["unscreened"] for k in kinds.values()):
         raise Refused("no trace has a text of 13 words or more: there is nothing to check")
     return {"schema": SCHEMA, "ok": not overlapping, "boilerplate_min_rows": BOILERPLATE_ROWS,
             "min_containment": MIN_CONTAINMENT, "train": train.receipt, "kinds": kinds,
-            "read": sum(k["rows"] for k in kinds.values()), "overlapping": overlapping}
+            "read": sum(k["rows"] for k in kinds.values()), "overlapping": overlapping,
+            "offending_trace_ids": sorted(all_offending)}
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -306,7 +354,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         report = load(inputs, args.train)
     except (OSError, ValueError) as error:  # Refused, and a file that is not UTF-8
-        print(json.dumps({"schema": SCHEMA, "ok": False, "refused": str(error)}))
+        offending = list(error.offending_trace_ids) if isinstance(error, Refused) else []
+        print(json.dumps({"schema": SCHEMA, "ok": False, "refused": str(error), "offending_trace_ids": offending}))
         return 2
     print(json.dumps(report, indent=2))
     return 0 if report["ok"] else 1

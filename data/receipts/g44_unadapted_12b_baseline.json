@@ -1,0 +1,24 @@
+{
+  "schema": "selfforge-g44-12b-baseline/1",
+  "goal": "G44",
+  "status": "blocked",
+  "unadapted": {
+    "repo": "google/gemma-4-12B-it",
+    "revision": "43c9d014b231474fa7212dbb48a762566c2b255d",
+    "adapter_sha256": null,
+    "combined_157_passed": null
+  },
+  "adapted": {
+    "receipt_path": "data/receipts/gen83-12b-dense-evidence/gen82-12b-dense/receipt.json",
+    "generation": "8.2",
+    "artifact_sha256": "2d836286be8bd4d7ba3adbb8cdad066e7fb94daa78ba987aee9651b49bc5a26f",
+    "combined_157_passed": 133
+  },
+  "mcnemar": null,
+  "kl_divergence": null,
+  "missing_evidence": [
+    "Matched BF16 full-157 runs of the pinned 12B base without an adapter and with the Gen-8.2 release adapter, including verifier outcomes and first-turn prompt token IDs for all tasks.",
+    "Full-vocabulary next-token logits for both arms after each task's identical first-turn chat prompt. The archived Gen-8.2 outcome rows do not contain prompt token IDs or logits."
+  ],
+  "next_step": "Generate both missing artifacts on a CUDA evaluator, then run python3 scripts/g44_12b_baseline.py --help for the receipt inputs. Do not use the adapted 133/157 result as an un-adapted measurement."
+}

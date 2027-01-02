@@ -641,30 +641,6 @@ jobs:
           python scripts/kernel_spec_prover.py check --receipt /tmp/kernel-spec-proof-receipt.json
           python scripts/kernel_spec_prover.py check --receipt data/receipts/kernel_spec_proofs_receipt.json
 
-  # G27 zero-OOM KV gate: the committed sizing receipt must recompute from the
-  # checkout and every recommended 16 GB plan must stay inside the usable
-  # budget. Always runs (stdlib only): squeal's python selection never sees
-  # configs/*.json or data/receipts/*.json edits, so without this job a
-  # hand-edited receipt could claim a context the machine cannot hold.
-  g27-kv-sizer:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: committed G27 receipt recomputes; viable plans are zero-OOM
-        run: |
-          python3 scripts/kv_sizer_16gb.py --verify
-          # the recommended 16 GB serving plan for the lightweight profile fits
-          python3 scripts/kv_sizer_16gb.py plan --model selfforge-9b-q4-k-m --context 45056
-          # and the gate refuses plans that would OOM (exit 1, inverted here)
-          ! python3 scripts/kv_sizer_16gb.py plan --model selfforge-30b-dense-q4-k-m --context 2048
-
-      # G08 count gate: the committed harvest receipt must recompute from the
       # G08 count gate: the committed harvest receipt must recompute from the
       # checkout and report the rd-trajectory/1 count the inputs actually close.
       # It fails when the receipt was edited after the fact or its inputs moved;
@@ -696,3 +672,26 @@ jobs:
       # Squeal's python selection never sees .sh changes.
       - name: CloudRift launcher checks (stub rift, no GPU)
         run: bash tests/test_cloudrift_gen5.sh
+
+  # G27 zero-OOM KV gate: the committed sizing receipt must recompute from the
+  # checkout and every recommended 16 GB plan must stay inside the usable
+  # budget. Always runs (stdlib only): squeal's python selection never sees
+  # configs/*.json or data/receipts/*.json edits, so without this job a
+  # hand-edited receipt could claim a context the machine cannot hold.
+  g27-kv-sizer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: committed G27 receipt recomputes; viable plans are zero-OOM
+        run: |
+          python3 scripts/kv_sizer_16gb.py --verify
+          # the recommended 16 GB serving plan for the lightweight profile fits
+          python3 scripts/kv_sizer_16gb.py plan --model selfforge-9b-q4-k-m --context 45056
+          # and the gate refuses plans that would OOM (exit 1, inverted here)
+          ! python3 scripts/kv_sizer_16gb.py plan --model selfforge-30b-dense-q4-k-m --context 2048

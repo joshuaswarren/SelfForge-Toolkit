@@ -12,7 +12,8 @@ at its pinned path (docs/gen83-promotion-ci.md). Nothing here publishes anything
 | `gen82-12b-dense/` | The pinned Gen-8.2 12B-Dense baseline bundle (`gen83-eval-receipt/1`, generation 8.2): adapter `2d836286…`, full-157 evaluator outputs | final, validated with the gate's loader (v4 47/60, v5h 31/42) |
 | `holdout-audit/c60cd5fe-first-build.json` | Holdout audit of the corpus the first Gen-8.3 checkpoints trained on | final: 0 contamination hits, 19 exact duplicates → the gate's `_audit` **holds** |
 | `holdout-audit/91768e0d-rebuild.json` | Holdout audit of the rebuilt corpus (PR #647) | final: 729 in = 729 clean, 0 hits → `_audit` **passes** |
-| `gen83-12b-dense/` | The candidate bundle for the retrained 12B-Dense checkpoint | pending: the retrain has landed (receipt merged); its full-157 eval waits on Colab GPU capacity (see below) |
+| `gen83-12b-dense/` | The candidate bundle for the retrained 12B-Dense checkpoint | pending: a complete eval run (see below) |
+| `partial-int8-l4-20270101T235726Z/` | One real run of the retrained checkpoint on an L4 in int8: General-5 5/5, Canary-50 50/50, OptBench-v4 32/60 (29 at turn 1); v5h lost to the poll window | final as a partial record; not a gate bundle |
 
 ## Gen-8.2 baseline provenance
 
@@ -74,10 +75,17 @@ not yet fixed.
   generic HTTP 503 on every GPU tier from 08:32Z to about 12:28Z on 2027-01-01
   (the offer `GET` kept returning 200; balance unchanged), so each failed attempt
   cost 0 units.
-- **Eval: not yet run.** From 13:08Z to 17:30Z the same 503 met all 53
-  allocation attempts for the eval session (bf16 on H100/G4/A100 and int8 on L4;
-  no session was ever created, 0 units). A slow zero-cost catcher loop keeps
-  trying on the dispatch host; the method below is what it runs.
+- **Eval: one partial run, no complete run yet.** From 13:08Z to 17:30Z the 503
+  met all 53 allocation attempts (0 units). From 18:36Z L4 sessions allocated but
+  the tunnel stalled on single large uploads; the chain now uploads large files
+  in 48 MB parts and verifies them by sha256. The first complete upload led to
+  the run in `partial-int8-l4-20270101T235726Z/` (9.65 units): **General-5 5/5,
+  Canary-50 50/50, OptBench-v4 29/60 at turn 1 and 32/60 after repair, against
+  the baseline's 47/60** — 15 tasks regressed, 0 gained; 10 are correctness
+  failures, 4 are sub-1.5× speedups plausibly caused by the L4. The v5h leg was
+  cut off by the orchestrator's poll window. Even a perfect v5h would cap this
+  run at 126/157 < 133, so this checkpoint cannot pass the gate on this
+  measurement; a bf16 run on a ≥ 37 GiB tier is the paired verdict still owed.
 - Evaluation: the unchanged Gen-8.2 harness (`sf82.tar`, same prompts, graders,
   greedy decoding, two-turn repair and subprocess-isolated CUDA verification),
   base bf16/sdpa on a single device, adapter attached from disk, batch 6 — the

@@ -1,0 +1,5 @@
+{"id": "arithmetic", "passed": true, "gen_s": 2.362, "tokens": {"prompt_tokens": 28, "completion_tokens": 4, "reasoning_tokens": 0, "total_tokens": 32, "estimated": false}, "response": "391"}
+{"id": "capital", "passed": true, "gen_s": 2.362, "tokens": {"prompt_tokens": 27, "completion_tokens": 2, "reasoning_tokens": 0, "total_tokens": 29, "estimated": false}, "response": "Paris"}
+{"id": "extract_year", "passed": true, "gen_s": 2.362, "tokens": {"prompt_tokens": 38, "completion_tokens": 5, "reasoning_tokens": 0, "total_tokens": 43, "estimated": false}, "response": "1848"}
+{"id": "format_list", "passed": true, "gen_s": 2.362, "tokens": {"prompt_tokens": 26, "completion_tokens": 6, "reasoning_tokens": 0, "total_tokens": 32, "estimated": false}, "response": "Red, blue, green"}
+{"id": "summary_bound", "passed": true, "gen_s": 2.362, "tokens": {"prompt_tokens": 111, "completion_tokens": 26, "reasoning_tokens": 0, "total_tokens": 137, "estimated": false}, "response": "The coordinator batches fragments, scores them, writes receipts with token counts, and verifies kernels against a reference before banking speedups."}

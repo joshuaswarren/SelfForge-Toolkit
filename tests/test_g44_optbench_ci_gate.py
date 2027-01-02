@@ -811,6 +811,29 @@ def test_u2028_in_base_jsonl_still_catches_copied_rows(tmp_path, monkeypatch, ca
     assert "copied bundle" in "; ".join(parsed["12b-qo-r8"]["reasons"])
 
 
+def test_v4_verify_error_and_unsolved_or_slow_pass_fail(repo, capsys):
+    land_candidate(repo, "12b-qo-r6", combined=133)
+    r6_v5h = repo / "data/receipts/g44/12b-qo-r6/eval/optbench_v5h.jsonl"
+    v5h_rows = [json.loads(line) for line in r6_v5h.read_text(encoding="utf-8").split("\n") if line.strip()]
+    fail_row = next(row for row in v5h_rows if not row["passed"])
+    fail_row["reason"] = "verify error: OSError: device unavailable"
+    r6_v5h.write_text("".join(json.dumps(r) + "\n" for r in v5h_rows), encoding="utf-8")
+
+    land_candidate(repo, "12b-qo-r8", combined=133)
+    r8_v4 = repo / "data/receipts/g44/12b-qo-r8/eval/optbench_v4.jsonl"
+    v4_rows = [json.loads(line) for line in r8_v4.read_text(encoding="utf-8").split("\n") if line.strip()]
+    v4_rows[0]["solved"] = False
+    r8_v4.write_text("".join(json.dumps(r) + "\n" for r in v4_rows), encoding="utf-8")
+    commit(repo)
+
+    assert gate.main(["check", "--base", "base", "--repo", str(repo)]) == 1
+    parsed = {row["name"]: row for row in rows(capsys)}
+    assert parsed["12b-qo-r6"]["decision"] == "fail"
+    assert "verifier error/timeout" in "; ".join(parsed["12b-qo-r6"]["reasons"])
+    assert parsed["12b-qo-r8"]["decision"] == "fail"
+    assert "solved" in "; ".join(parsed["12b-qo-r8"]["reasons"])
+
+
 def test_workflow_file_structure_and_safety():
     raw = WORKFLOW_PATH.read_text(encoding="utf-8")
     workflow = yaml.safe_load(raw)

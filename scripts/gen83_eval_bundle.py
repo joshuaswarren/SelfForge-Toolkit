@@ -167,7 +167,7 @@ def run_general(endpoint: str, model: str) -> list[dict[str, Any]]:
 
 
 def _load_canary(path: Path) -> list[dict[str, Any]]:
-    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").split("\n") if line.strip()]
+    rows = [gate._object(line) for line in path.read_text(encoding="utf-8").split("\n") if line.strip()]
     expected = gate.EXPECTED[gate.CANARY]
     got = [r.get("id") for r in rows]
     if len(rows) != len(expected) or set(got) != expected or len(set(got)) != len(got):
@@ -228,15 +228,33 @@ def run_v5h(endpoint: str, model: str, *, device: str = "cuda") -> list[dict[str
 def load_v4_receipt(path: Path) -> list[dict[str, Any]]:
     """Normalize muse_glimmer_optbench_v4_endpoint rows into gate shape.
 
-    The evaluator's own ``verdict`` already folds parity and the
-    MIN_SPEEDUP GPU-win rule, so ``passed`` mirrors it exactly.
+    Honor ``solved`` (and ``min_speedup`` when present) so a parity pass below
+    the GPU speed bar is recorded as a fail rather than a solve.
     """
-    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").split("\n") if line.strip()]
+    rows = [gate._object(line) for line in path.read_text(encoding="utf-8").split("\n") if line.strip()]
     if len(rows) != len(gate.EXPECTED[gate.V4]) or {r.get("task_id") for r in rows} != gate.EXPECTED[gate.V4]:
         raise ValueError(f"OptBench-v4 receipt must cover exactly {sorted(gate.EXPECTED[gate.V4])}")
-    return [{"task_id": r["task_id"], "passed": r["verdict"] == "pass",
-             "verdict": r["verdict"], "speedup": r.get("speedup"),
-             **({"reason": r["reason"]} if "reason" in r else {})} for r in rows]
+    normalized: list[dict[str, Any]] = []
+    for r in rows:
+        passed = r.get("verdict") == "pass"
+        if "solved" in r:
+            if type(r["solved"]) is not bool:
+                raise ValueError(f"OptBench-v4 row {r.get('task_id')!r}: solved must be a boolean")
+            passed = passed and r["solved"]
+        if passed and r.get("min_speedup") is not None:
+            speedup, min_sp = r.get("speedup"), r["min_speedup"]
+            if type(speedup) not in (int, float) or type(min_sp) not in (int, float) or speedup < min_sp:
+                passed = False
+        row: dict[str, Any] = {
+            "task_id": r["task_id"],
+            "passed": passed,
+            "verdict": "pass" if passed else "fail",
+            "speedup": r.get("speedup"),
+        }
+        if "reason" in r:
+            row["reason"] = r["reason"]
+        normalized.append(row)
+    return normalized
 
 
 def build_holdout_audit(corpus: Path, *, v4_tasks: Path | None, canary: Path,

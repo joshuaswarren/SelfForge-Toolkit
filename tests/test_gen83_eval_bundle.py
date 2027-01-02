@@ -72,14 +72,23 @@ def test_build_bundle_refuses_contaminated_audit(tmp_path):
 
 def test_load_v4_receipt_normalizes_verdict_and_rejects_short(tmp_path):
     good = tmp_path / "v4.jsonl"
-    good.write_text("".join(json.dumps(r) + "\n" for r in
-                           [{"task_id": tid, "verdict": "pass" if i < 20 else "fail",
-                             "speedup": 2.0,
-                             **({"reason": "verifier worker timed out after 2s"} if i == 20 else {})}
-                            for i, tid in enumerate(sorted(gate.EXPECTED[gate.V4]))]))
+    raw = []
+    for i, tid in enumerate(sorted(gate.EXPECTED[gate.V4])):
+        if i == 0:
+            # Parity pass below min_speedup (solved=False) must NOT count as a solve.
+            raw.append({"task_id": tid, "verdict": "pass", "solved": False, "speedup": 0.9, "min_speedup": 1.02})
+        elif i < 21:
+            raw.append({"task_id": tid, "verdict": "pass", "solved": True, "speedup": 2.0, "min_speedup": 1.02})
+        elif i == 21:
+            raw.append({"task_id": tid, "verdict": "fail", "solved": False, "speedup": None,
+                        "reason": "verify error: OSError: device unavailable"})
+        else:
+            raw.append({"task_id": tid, "verdict": "fail", "speedup": None})
+    good.write_text("".join(json.dumps(r) + "\n" for r in raw))
     rows = producer.load_v4_receipt(good)
     assert len(rows) == 60 and sum(r["passed"] for r in rows) == 20
-    assert rows[20]["reason"] == "verifier worker timed out after 2s"
+    assert rows[0]["passed"] is False and rows[0]["verdict"] == "fail"
+    assert rows[21]["reason"] == "verify error: OSError: device unavailable"
     assert "reason" not in rows[0]
     short = tmp_path / "short.jsonl"
     short.write_text(json.dumps({"task_id": "opt-001", "verdict": "pass", "speedup": 2.0}) + "\n")

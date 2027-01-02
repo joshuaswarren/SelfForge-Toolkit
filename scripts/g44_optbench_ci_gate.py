@@ -51,7 +51,7 @@ _OK_RUN_STATUSES = frozenset({"ok", "pass", "passed", "complete", "completed", "
 _OK_ROW_STATUSES = _OK_RUN_STATUSES | frozenset({"fail", "failed"})
 _OK_RUN_VERDICTS = frozenset({"ok", "pass"})
 _OK_ROW_VERDICTS = frozenset({"pass", "fail"})
-_VERIFIER_ERROR_PREFIXES = ("verifier worker ", "verifier runtime error:")
+_VERIFIER_ERROR_PREFIXES = ("verifier worker ", "verifier runtime error:", "verify error:")
 _FIXTURE_KINDS = frozenset({"fixture", "synthetic", "mock", "negative-control"})
 _ZERO_OID = "0" * 40
 
@@ -96,6 +96,19 @@ def _check_status_and_counts(doc: dict[str, Any], where: str, *, is_task_row: bo
     reason = doc.get("reason")
     if isinstance(reason, str) and reason.strip().lower().startswith(_VERIFIER_ERROR_PREFIXES):
         raise ValueError(f"{where}: verifier error/timeout not allowed ({reason!r})")
+    if is_task_row:
+        if "solved" in doc:
+            solved = doc["solved"]
+            promote._require(
+                type(solved) is bool and solved == doc.get("passed"),
+                f"{where}: solved ({solved!r}) disagrees with passed ({doc.get('passed')!r})",
+            )
+        if doc.get("passed") is True and doc.get("min_speedup") is not None:
+            speedup, min_sp = doc.get("speedup"), doc["min_speedup"]
+            promote._require(
+                type(speedup) in (int, float) and type(min_sp) in (int, float) and speedup >= min_sp,
+                f"{where}: speedup {speedup!r} is below min_speedup {min_sp!r}",
+            )
     for key in ("skipped", "skip"):
         promote._require(
             not _is_nonzero_count_or_flag(doc.get(key)),

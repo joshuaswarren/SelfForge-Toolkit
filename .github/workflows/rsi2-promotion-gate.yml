@@ -4,10 +4,37 @@ name: RSI-2 promotion gate
 # score is below the threshold in configs/rsi2-holdout-gate.json, or while any
 # regressed skill is active without a retirement record. Runs on every pull
 # request, without a path filter, because it is a required check.
+#
+# A workflow_dispatch or workflow_call with outcomes_run_id downloads the live
+# pawl-holdout-outcomes artifact, automatically retires any skill scoring below
+# threshold from rsi2/skills/, emits retirement receipts to the job log and step
+# summary, and optionally opens a verified retirement pull request.
 on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      outcomes_run_id:
+        description: "Workflow run ID holding the pawl-holdout-outcomes artifact (blank for gate check only)"
+        type: string
+        required: false
+        default: ""
+      open_pr:
+        description: "Commit automated retirements to a branch and open a pull request"
+        type: boolean
+        required: false
+        default: false
+  workflow_call:
+    inputs:
+      outcomes_run_id:
+        type: string
+        required: false
+        default: ""
+      open_pr:
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -28,7 +55,72 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      # Prove automated retirement removes failing skills and emits a receipt before trusting check.
+      - name: negative-control (automated PAWL retirement and gate blocks)
+        run: python3 scripts/rsi2_holdout_gate.py negative-control
       - name: check every promotion and active skill against its PAWL holdout score
         env:
-          BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
+          BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before || 'HEAD') }}
         run: python3 scripts/rsi2_holdout_gate.py check --base "$BASE"
+
+  live-retire:
+    needs: holdout-gate
+    if: ${{ github.event_name != 'pull_request' && inputs.outcomes_run_id != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: ${{ inputs.open_pr == true && github.repository == 'joshuaswarren/SelfForge-Toolkit' }}
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: pawl-holdout-outcomes
+          run-id: ${{ inputs.outcomes_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/pawl-holdout-outcomes
+      - name: run live PAWL holdout retirement sweep and emit receipts
+        run: |
+          set -euo pipefail
+          python3 scripts/rsi2_holdout_gate.py retire \
+            --outcomes-dir "$RUNNER_TEMP/pawl-holdout-outcomes" \
+            --receipt-out "$RUNNER_TEMP/retirement-receipts.jsonl"
+          echo "Remaining active skill pool:"
+          python3 scripts/rsi2_holdout_gate.py active
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pawl-retirement-receipts
+          path: ${{ runner.temp }}/retirement-receipts.jsonl
+          if-no-files-found: ignore
+      - name: commit retired skills and open retirement pull request
+        if: ${{ inputs.open_pr == true && github.repository == 'joshuaswarren/SelfForge-Toolkit' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUTCOMES_RUN_ID: ${{ inputs.outcomes_run_id }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$(git status --porcelain -- rsi2/)" ]]; then
+            echo "No active skills changed; skipping retirement PR."
+            exit 0
+          fi
+          branch="g09/pawl-retire-${GITHUB_RUN_ID}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          git add -A -- rsi2/
+          git commit -m "G09: Automated PAWL holdout skill retirement (run ${OUTCOMES_RUN_ID})"
+          python3 scripts/rsi2_holdout_gate.py check --base HEAD~1
+          git push origin "HEAD:${branch}"
+          gh pr create \
+            --base main \
+            --head "$branch" \
+            --title "G09: Automated PAWL holdout skill retirement (run ${OUTCOMES_RUN_ID})" \
+            --body "Automated retirement from live PAWL holdout outcomes artifact (run ${OUTCOMES_RUN_ID}). Every failing skill was removed from \`rsi2/skills/\`, its retirement receipt was emitted to the job log and ledger, and \`rsi2_holdout_gate.py check\` verified the commit."

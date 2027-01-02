@@ -48,7 +48,11 @@ add up to, which bytes they are for and how old they claim to be.
         --outcomes outcomes.jsonl
 
     # what CI runs
+    python3 scripts/rsi2_holdout_gate.py negative-control
     python3 scripts/rsi2_holdout_gate.py check --base origin/main
+
+    # automated PAWL holdout retirement sweep over the active skill pool
+    python3 scripts/rsi2_holdout_gate.py retire --outcomes-dir pawl-outcomes/
 
     # the active pool: skills in the checkout with a ledger entry that is not retired
     python3 scripts/rsi2_holdout_gate.py active
@@ -473,10 +477,9 @@ def summary(rows: Sequence[Mapping[str, Any]]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def run_check(repo: Path, base: str) -> int:
-    rows = check(repo, base, datetime.now(timezone.utc))
+def emit_rows(rows: Sequence[Mapping[str, Any]], empty_message: str) -> int:
     if not rows:
-        print("no RSI-2 promotion in this change, and no regressed skill is active")
+        print(empty_message)
         return 0
     for row in rows:
         print(json.dumps(row))
@@ -484,6 +487,244 @@ def run_check(repo: Path, base: str) -> int:
         with open(target, "a", encoding="utf-8") as f:
             f.write(summary(rows))
     return int(any(row["action"] in ("reject", "hold") for row in rows))
+
+
+def run_check(repo: Path, base: str) -> int:
+    rows = check(repo, base, datetime.now(timezone.utc))
+    return emit_rows(rows, "no RSI-2 promotion in this change, and no regressed skill is active")
+
+
+def outcome_files(outcomes_dir: Path) -> list[tuple[str, Path]]:
+    if not outcomes_dir.is_dir():
+        raise GateError(f"{outcomes_dir}: expected a directory of <skill>.jsonl files")
+    entries = []
+    for entry in sorted(outcomes_dir.iterdir()):
+        if entry.is_symlink() or not entry.is_file() or entry.suffix != ".jsonl":
+            raise GateError(f"{entry}: expected regular <skill>.jsonl files only")
+        name = entry.name.removesuffix(".jsonl")
+        if not NAME.fullmatch(name):
+            raise GateError(f"{entry.name}: skill name must match {NAME.pattern}")
+        entries.append((name, entry))
+    return entries
+
+
+def present_files(repo: Path, kind: str, name: str) -> list[str]:
+    return [rel for rel in artifact_files(repo, kind, name) if (repo / rel).exists() or (repo / rel).is_symlink()]
+
+
+def already_retired_row(repo: Path, name: str, raw_outcomes: list[Any], settings: Settings,
+                        now: datetime) -> dict[str, Any] | None:
+    path = request_path(repo, "skill", name)
+    if not path.is_file():
+        return None
+    existing = read_json(path)
+    if existing.get("status") != "retired":
+        return None
+    if present_files(repo, "skill", name):
+        raise ValueError(still_active(name))
+    if existing.get("outcomes") != raw_outcomes:
+        raise ValueError(f"skill {name} is retired; not a promotion candidate")
+    record = {key: existing.pop(key) for key in existing.keys() - REQUEST_KEYS}
+    evidence = parse_request(existing, "skill", name)
+    if not valid_retirement(repo, name, record, evidence):
+        previous = promoted_skill(repo, "HEAD", "skill", name)
+        expected = evaluate(evidence, previous, settings, now).get("retirement", {})
+        if not same_record(record, expected):
+            raise ValueError(f"invalid retirement receipt for retired skill {name}")
+    return {
+        "kind": "skill", "skill_id": name, "timestamp": record["timestamp"],
+        "threshold": record["threshold"], "eval_score": record["eval_score"], "action": "retire",
+        **{arm: {"passed": evidence.passed[arm], "total": evidence.total[arm]} for arm in ARMS},
+        "retirement": record, "removed_files": [],
+        "ledger_path": path.relative_to(repo).as_posix(),
+        "reason": "promoted skill regressed below the holdout threshold",
+    }
+
+
+def retire_skill(repo: Path, name: str, outcomes: Path, active: set[str], settings: Settings,
+                 now: datetime) -> dict[str, Any]:
+    row = reject_row("skill", name, settings, now)
+    try:
+        raw_outcomes = read_jsonl(outcomes)
+        if (retired := already_retired_row(repo, name, raw_outcomes, settings, now)) is not None:
+            return retired
+        if name not in active:
+            return {**row, "reason": "skill is not in the active pool"}
+        previous = promoted_skill(repo, "HEAD", "skill", name)
+        files = artifact_files(repo, "skill", name)
+        request = {"schema": SCHEMA, "kind": "skill", "name": name,
+                   "artifact_sha256": artifact_sha256(repo, "skill", name, files), "outcomes": raw_outcomes}
+        evidence = parse_request(request, "skill", name)
+        result = evaluate(evidence, previous, settings, now)
+        if result["action"] == "retire":
+            ledger = record_request(repo, request, result, files)
+            return {"kind": "skill", "skill_id": name, **result, "removed_files": list(files),
+                    "ledger_path": ledger.relative_to(repo).as_posix()}
+        if result["action"] == "promote":
+            ledger = record_request(repo, request, result, files)
+            return {"kind": "skill", "skill_id": name, **result,
+                    "ledger_path": ledger.relative_to(repo).as_posix()}
+        return {"kind": "skill", "skill_id": name, **result}
+    except (OSError, ValueError) as e:
+        return {**row, "reason": str(e)}
+
+
+def retire(repo: Path, outcomes_dir: Path, now: datetime) -> list[dict[str, Any]]:
+    own = parse_settings((repo / CONFIG).read_text(encoding="utf-8"), CONFIG)
+    settings = effective_settings(load_settings(repo, "HEAD"), own)
+    entries = outcome_files(outcomes_dir)
+    active = set(active_skills(repo))
+    rows = [retire_skill(repo, name, path, active, settings, now) for name, path in entries]
+    evaluated = {name for name, _ in entries}
+    untouched = sorted(active - evaluated)
+    return rows + [row for name in untouched if (row := audit(repo, name, settings, now))]
+
+
+def write_receipts(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = "".join(json.dumps(row) + "\n" for row in rows if row["action"] == "retire")
+    with TemporaryDirectory(dir=path.parent) as tmp:
+        staged = Path(tmp) / path.name
+        staged.write_text(lines, encoding="utf-8")
+        staged.replace(path)
+
+
+def run_retire(repo: Path, outcomes_dir: Path, receipt_out: Path | None = None) -> int:
+    rows = retire(repo, outcomes_dir, datetime.now(timezone.utc))
+    if receipt_out is not None:
+        write_receipts(receipt_out, rows)
+    return emit_rows(rows, "no active RSI-2 skills to evaluate")
+
+
+def _control_git(repo: Path, *args: str) -> None:
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull}
+    done = subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=control", "-c", "user.email=control@example.com",
+         "-c", "commit.gpgsign=false", *args],
+        capture_output=True, text=True, env=env,
+    )
+    if done.returncode:
+        raise GateError(f"git {args[0]}: {done.stderr.strip()}")
+
+
+def _control_outcomes(treatment: tuple[int, int], control: tuple[int, int], at: datetime) -> list[dict[str, Any]]:
+    iso = at.isoformat()
+    return [{"task_id": f"{arm}-{i}", "arm": arm, "passed": i < passed, "at": iso}
+            for arm, (passed, total) in (("treatment", treatment), ("control", control))
+            for i in range(total)]
+
+
+def _control_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def _control_promote(repo: Path, name: str, rows: list[dict[str, Any]]) -> None:
+    _control_write(repo / ROOT / DIRS["skill"] / name / "BODY.md", f"skill {name}\n")
+    outcomes = repo.parent / f"{name}.jsonl"
+    _control_write(outcomes, "".join(json.dumps(r) + "\n" for r in rows))
+    files = artifact_files(repo, "skill", name)
+    request = {"schema": SCHEMA, "kind": "skill", "name": name,
+               "artifact_sha256": artifact_sha256(repo, "skill", name, files), "outcomes": rows}
+    evidence = parse_request(request, "skill", name)
+    result = evaluate(evidence, None, load_settings(repo, "HEAD"), datetime.now(timezone.utc))
+    if result["action"] != "promote":
+        raise GateError(f"negative-control setup: expected {name} to promote, got {result}")
+    record_request(repo, request, result, files)
+
+
+def _verify_negative_controls(tmp_repo: Path, root: Path, passing_new: list[dict[str, Any]],
+                              short_new: list[dict[str, Any]], n: int, now: datetime) -> None:
+    repromote_dir = root / "repromote"
+    _control_write(repromote_dir / "regressed.jsonl", "".join(json.dumps(r) + "\n" for r in passing_new))
+    repromote = retire(tmp_repo, repromote_dir, now)
+    if repromote[0]["action"] != "reject":
+        raise GateError(f"negative-control: retired skill was not excluded: {repromote}")
+
+    short_dir = root / "short"
+    _control_write(short_dir / "healthy.jsonl", "".join(json.dumps(r) + "\n" for r in short_new))
+    held = retire(tmp_repo, short_dir, now)
+    if held[0]["action"] != "hold" or active_skills(tmp_repo) != ["healthy"]:
+        raise GateError(f"negative-control: undersampled outcomes did not hold: {held}")
+
+    healthy_ledger = request_path(tmp_repo, "skill", "healthy")
+    later = _control_outcomes((0, n), (n, n), now + timedelta(minutes=1))
+    _control_write(healthy_ledger, json.dumps({**read_json(healthy_ledger), "outcomes": later}))
+    _control_git(tmp_repo, "add", "-A")
+    _control_git(tmp_repo, "commit", "-qm", "unrecorded regression")
+    blocked = {r["skill_id"]: r for r in check(tmp_repo, "retired", now + timedelta(minutes=1))}
+    if blocked["healthy"]["action"] != "reject" or "retirement" not in blocked["healthy"]:
+        raise GateError(f"negative-control: unrecorded regression was not blocked with receipt: {blocked}")
+
+    _control_write(healthy_ledger, json.dumps({
+        **read_json(healthy_ledger), **blocked["healthy"]["retirement"],
+    }))
+    _control_git(tmp_repo, "add", "-A")
+    _control_git(tmp_repo, "commit", "-qm", "retirement receipt with leftover skill file")
+    leftover = {r["skill_id"]: r for r in check(tmp_repo, "retired", now + timedelta(minutes=1))}
+    if leftover["healthy"]["action"] != "reject" or "active pool" not in leftover["healthy"]["reason"]:
+        raise GateError(f"negative-control: leftover retired skill file was not rejected: {leftover}")
+
+
+def run_negative_control(repo: Path) -> int:
+    """Exercise automated PAWL holdout retirement and every gate block rule in an isolated git repo."""
+    settings_text = (repo / CONFIG).read_text(encoding="utf-8")
+    settings = parse_settings(settings_text, CONFIG)
+    n = max(settings.min_samples_per_arm, 8)
+    while Fraction(n, n + 2) < settings.threshold:
+        n *= 2
+    now = datetime.now(timezone.utc)
+    passing_old = _control_outcomes((n, n), (0, n), now - timedelta(days=1))
+    passing_new = _control_outcomes((n, n), (0, n), now)
+    failing_new = _control_outcomes((0, n), (n, n), now)
+    short_new = _control_outcomes((n - 1, n - 1), (0, n), now)
+
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        tmp_repo = root / "repo"
+        tmp_repo.mkdir()
+        _control_git(tmp_repo, "init", "-q")
+        _control_write(tmp_repo / CONFIG, settings_text)
+        _control_git(tmp_repo, "add", "-A")
+        _control_git(tmp_repo, "commit", "-qm", "init")
+        _control_promote(tmp_repo, "healthy", passing_old)
+        _control_promote(tmp_repo, "regressed", passing_old)
+        _control_git(tmp_repo, "add", "-A")
+        _control_git(tmp_repo, "commit", "-qm", "promote skills")
+        _control_git(tmp_repo, "tag", "promoted")
+        if active_skills(tmp_repo) != ["healthy", "regressed"]:
+            raise GateError("negative-control: promoted skills did not enter active pool")
+
+        outcomes_dir = root / "outcomes"
+        _control_write(outcomes_dir / "healthy.jsonl", "".join(json.dumps(r) + "\n" for r in passing_new))
+        _control_write(outcomes_dir / "regressed.jsonl", "".join(json.dumps(r) + "\n" for r in failing_new))
+
+        rows = retire(tmp_repo, outcomes_dir, now)
+        by_skill = {r["skill_id"]: r for r in rows}
+        if (by_skill["healthy"]["action"] != "promote"
+                or by_skill["regressed"]["action"] != "retire"
+                or active_skills(tmp_repo) != ["healthy"]
+                or (tmp_repo / "rsi2/skills/regressed").exists()):
+            raise GateError(f"negative-control: automated retirement failed: {rows}")
+
+        repeat = {r["skill_id"]: r for r in retire(tmp_repo, outcomes_dir, now)}
+        if (repeat["regressed"]["action"] != "retire"
+                or repeat["regressed"]["removed_files"] != []
+                or repeat["regressed"]["retirement"] != by_skill["regressed"]["retirement"]):
+            raise GateError(f"negative-control: retirement was not idempotent: {repeat}")
+
+        _control_git(tmp_repo, "add", "-A")
+        _control_git(tmp_repo, "commit", "-qm", "retire regressed skill")
+        _control_git(tmp_repo, "tag", "retired")
+        verified = {r["skill_id"]: r for r in check(tmp_repo, "promoted", now)}
+        if verified["regressed"]["action"] != "retire" or verified["healthy"]["action"] != "promote":
+            raise GateError(f"negative-control: check did not accept verified retirement: {verified}")
+
+        _verify_negative_controls(tmp_repo, root, passing_new, short_new, n, now)
+
+    emit_rows(rows, "no active RSI-2 skills to evaluate")
+    print("ok negative-control: automated PAWL retirement and 4 negative controls verified")
+    return 0
 
 
 def record_request(repo: Path, request: Mapping[str, Any], result: Mapping[str, Any],
@@ -532,6 +773,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     p = sub.add_parser("check", help="decide every promotion between --base and HEAD")
     p.add_argument("--base", required=True, help="commit or ref the change is compared with")
     sub.add_parser("active", help="list the active skill pool")
+    p = sub.add_parser("retire", help="evaluate active skills against live PAWL outcomes and retire regressions")
+    p.add_argument("--outcomes-dir", type=Path, required=True, help="directory of <skill>.jsonl PAWL outcome files")
+    p.add_argument("--receipt-out", type=Path, default=None, help="optional path to write retirement receipts JSONL")
+    sub.add_parser("negative-control", help="verify automated PAWL retirement and gate blocks in a clean git repo")
     p = sub.add_parser("request", help="write the evidence file for one artifact; retire a skill that regressed")
     p.add_argument("--kind", required=True, choices=tuple(DIRS))
     p.add_argument("--name", required=True)
@@ -542,6 +787,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return run_check(args.repo, args.base)
         if args.command == "active":
             return run_active(args.repo)
+        if args.command == "retire":
+            return run_retire(args.repo, args.outcomes_dir, args.receipt_out)
+        if args.command == "negative-control":
+            return run_negative_control(args.repo)
         return run_request(args.repo, args.kind, args.name, args.outcomes)
     except (GateError, OSError, ValueError) as e:
         print(f"error: {e}", file=sys.stderr)

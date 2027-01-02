@@ -388,6 +388,8 @@ files. The job log and summary show the score of every promotion.
 
 ```bash
 python3 scripts/rsi2_holdout_gate.py request --kind skill --name <name> --outcomes outcomes.jsonl
+python3 scripts/rsi2_holdout_gate.py retire --outcomes-dir pawl-outcomes/ --receipt-out receipts.jsonl
+python3 scripts/rsi2_holdout_gate.py negative-control
 python3 scripts/rsi2_holdout_gate.py check --base origin/main   # after committing
 ```
 
@@ -395,10 +397,18 @@ The outcomes format is at the top of the script. The request file is public, so
 use task IDs that reveal nothing.
 
 To re-evaluate a promoted skill, run `request` again with newer PAWL outcomes
-on the same skill files. If the score drops below threshold, `request` retires the
-skill: it deletes the files in `rsi2/skills/<name>/`, prints a receipt and writes it
-to the ledger entry at `rsi2/promotions/skills/<name>.json`. The receipt records
-`status: retired`, the failing score, threshold and latest outcome time (UTC).
+on the same skill files, or run `retire --outcomes-dir <dir>` across a batch of
+`<skill>.jsonl` live PAWL outcome files. If any skill's score drops below the
+threshold in `configs/rsi2-holdout-gate.json`, `retire` (and `request`) removes
+its evaluated files from `rsi2/skills/<name>/`, writes the retirement receipt
+atomically to `rsi2/promotions/skills/<name>.json`, and emits the receipt JSON
+to stdout (and `$GITHUB_STEP_SUMMARY`). The receipt records `status: retired`,
+the failing score, threshold and latest outcome time (UTC). Re-running `retire`
+with the same outcomes is idempotent; untouched active skills are still audited.
+The `RSI-2 promotion gate` workflow runs `negative-control` and `check` on every
+pull request and push to `main`, and accepts `outcomes_run_id` (plus optional
+`open_pr`) via `workflow_dispatch` / `workflow_call` to run `retire` against a
+live `pawl-holdout-outcomes` artifact and emit receipts to the job log.
 Commit both changes. CI verifies the retirement against the base commit and
 reports `retire`, not a promotion; it rejects a receipt whose skill files remain.
 `python3 scripts/rsi2_holdout_gate.py active` lists the skills still in the pool.

@@ -482,3 +482,201 @@ def test_cli_ingest_verify_and_refusal_exit_codes(tmp_path):
     )
     assert bad_verify.returncode == ingest_mod.REFUSE
     assert json.loads(bad_verify.stdout)["ok"] is False
+
+
+def test_prepare_corpus_ingests_forge_traces_into_corpus_and_provenance(tmp_path):
+    script = ROOT / "scripts" / "prepare_corpus.py"
+    corpus_dir = tmp_path / "forge_corpus"
+    corpus_file = corpus_dir / "corpus.jsonl"
+    prov_file = corpus_dir / "provenance.json"
+    out_dir = tmp_path / "prepared_1"
+
+    secret_token = "ghp_" + "Z" * 24
+    batch1 = _write_jsonl(
+        tmp_path / "harvest_1.jsonl",
+        [
+            _passing_flat("Explain list comprehensions.", "They build lists concisely."),
+            _passing_chat("How do I open a file safely?", "Use a with open(...) context manager."),
+            {
+                "messages": [{"role": "user", "content": "How should I redact keys?"}],
+                "chosen": "Use api_key=[REDACTED] in logs.",
+                "rejected": "Print the raw key.",
+                "verified": True,
+            },
+            # Must be rejected before corpus.jsonl or train.jsonl
+            {"prompt": "Unverified row", "response": "Should not enter"},
+            {"prompt": "Failed row", "response": "Should not enter", "status": "failed"},
+            _passing_flat("Leaked secret", f"token={secret_token}"),
+        ],
+    )
+
+    proc1 = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--corpus",
+            str(corpus_file),
+            "--forge-traces",
+            str(batch1),
+            "--out",
+            str(out_dir),
+            "--valid-frac",
+            "0.25",
+            "--seed",
+            "7",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc1.returncode == 0, proc1.stderr
+    rep1 = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
+    assert rep1["rows_in"] == 3
+    assert rep1["skipped"] == 0
+    assert rep1["train_rows"] + rep1["valid_rows"] == 3
+    assert rep1["forge_trace_ingest"]["ok"] is True
+    assert rep1["forge_trace_ingest"]["appended"] == 3
+    assert rep1["forge_trace_ingest"]["corpus_rows"] == 3
+    assert rep1["forge_trace_ingest"]["rejected"] == {
+        "unverified": 1,
+        "failed": 1,
+        "unsafe_text": 1,
+    }
+
+    assert corpus_file.is_file() and prov_file.is_file()
+    assert stat.S_IMODE(corpus_file.stat().st_mode) == 0o600
+    assert stat.S_IMODE(prov_file.stat().st_mode) == 0o600
+    assert secret_token not in corpus_file.read_text(encoding="utf-8")
+    assert secret_token not in (out_dir / "train.jsonl").read_text(encoding="utf-8")
+    assert ingest_mod.verify_corpus_provenance(corpus_dir)["corpus_rows"] == 3
+
+    # Second incremental run with duplicate + new trace appends only the new row
+    batch2 = _write_jsonl(
+        tmp_path / "harvest_2.jsonl",
+        [
+            _passing_flat("Explain list comprehensions.", "They build lists concisely."),
+            _passing_flat("Explain decorators.", "Decorators wrap callables to extend behavior."),
+        ],
+    )
+    out_dir_2 = tmp_path / "prepared_2"
+    proc2 = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--corpus",
+            str(corpus_file),
+            "--forge-traces",
+            str(batch2),
+            "--out",
+            str(out_dir_2),
+            "--valid-frac",
+            "0.25",
+            "--seed",
+            "7",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc2.returncode == 0, proc2.stderr
+    rep2 = json.loads((out_dir_2 / "report.json").read_text(encoding="utf-8"))
+    assert rep2["rows_in"] == 4
+    assert rep2["train_rows"] + rep2["valid_rows"] == 4
+    assert rep2["forge_trace_ingest"]["appended"] == 1
+    assert rep2["forge_trace_ingest"]["duplicates"] == 1
+    assert rep2["forge_trace_ingest"]["corpus_rows"] == 4
+    assert ingest_mod.verify_corpus_provenance(corpus_dir)["corpus_rows"] == 4
+
+
+def test_prepare_corpus_dir_target_and_eval_corpus_holdout_screen_forge_traces(tmp_path):
+    eval_dir = tmp_path / "heldout"
+    eval_dir.mkdir()
+    holdout_text = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen"
+    _write_jsonl(eval_dir / "eval.jsonl", [{"task_id": "eval-99", "prompt": holdout_text}])
+
+    traces = _write_jsonl(
+        tmp_path / "harvest.jsonl",
+        [
+            _passing_flat(holdout_text, "Contaminated answer."),
+            _passing_flat("Clean question about tuples.", "Tuples are immutable sequences."),
+        ],
+    )
+    corpus_dir = tmp_path / "corpus_dir"
+    out_dir = tmp_path / "out"
+
+    rc = prepare_corpus.main(
+        [
+            "--corpus",
+            str(corpus_dir),
+            "--forge-traces",
+            str(traces),
+            "--eval-corpus",
+            str(eval_dir),
+            "--out",
+            str(out_dir),
+        ]
+    )
+    assert rc == 0
+    rep = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
+    assert rep["forge_trace_ingest"]["appended"] == 1
+    assert rep["forge_trace_ingest"]["rejected"] == {"contamination": 1}
+    assert rep["rows_in"] == 1
+    assert rep["train_rows"] == 1
+    assert holdout_text not in (corpus_dir / "corpus.jsonl").read_text(encoding="utf-8")
+    assert ingest_mod.verify_corpus_provenance(corpus_dir)["corpus_rows"] == 1
+
+
+def test_prepare_corpus_verifies_existing_forge_provenance_and_refuses_tampering(tmp_path):
+    traces = _write_jsonl(
+        tmp_path / "harvest.jsonl",
+        [_passing_flat("What is a dict?", "A hash table mapping keys to values.")],
+    )
+    corpus_dir = tmp_path / "corpus_dir"
+    ingest_mod.ingest_traces([traces], corpus_dir, now=T0)
+
+    out_ok = tmp_path / "out_ok"
+    rc = prepare_corpus.main(["--corpus", str(corpus_dir / "corpus.jsonl"), "--out", str(out_ok)])
+    assert rc == 0
+    rep = json.loads((out_ok / "report.json").read_text(encoding="utf-8"))
+    assert rep["forge_trace_provenance"]["ok"] is True
+    assert rep["forge_trace_provenance"]["corpus_rows"] == 1
+
+    # Tamper corpus.jsonl without updating provenance.json -> fail closed before creating --out
+    with (corpus_dir / "corpus.jsonl").open("a", encoding="utf-8") as handle:
+        handle.write(
+            json.dumps({"messages": [{"role": "user", "content": "x"}, {"role": "assistant", "content": "y"}]}) + "\n"
+        )
+    out_tampered = tmp_path / "out_tampered"
+    rc_bad = prepare_corpus.main(["--corpus", str(corpus_dir / "corpus.jsonl"), "--out", str(out_tampered)])
+    assert rc_bad == ingest_mod.REFUSE
+    assert not (out_tampered / "train.jsonl").exists()
+
+    # Non-selfforge provenance.json (e.g. Darkhorse manifest without selfforge schema) still works when not ingesting
+    foreign_dir = tmp_path / "foreign_corpus"
+    foreign_dir.mkdir()
+    _write_jsonl(foreign_dir / "corpus.jsonl", [_passing_flat("Q", "A")])
+    (foreign_dir / "provenance.json").write_text(json.dumps({"output_jsonl": "corpus.jsonl"}), encoding="utf-8")
+    out_foreign = tmp_path / "out_foreign"
+    assert prepare_corpus.main(["--corpus", str(foreign_dir / "corpus.jsonl"), "--out", str(out_foreign)]) == 0
+    foreign_rep = json.loads((out_foreign / "report.json").read_text(encoding="utf-8"))
+    assert "forge_trace_provenance" not in foreign_rep
+
+
+def test_prepare_corpus_refuses_non_corpus_jsonl_target_with_forge_traces(tmp_path):
+    traces = _write_jsonl(tmp_path / "harvest.jsonl", [_passing_flat("Q", "A")])
+    bad_target = tmp_path / "other.jsonl"
+    out_dir = tmp_path / "out_refused"
+
+    rc = prepare_corpus.main(
+        [
+            "--corpus",
+            str(bad_target),
+            "--forge-traces",
+            str(traces),
+            "--out",
+            str(out_dir),
+        ]
+    )
+    assert rc == ingest_mod.REFUSE
+    assert not bad_target.exists()
+    assert not out_dir.exists()

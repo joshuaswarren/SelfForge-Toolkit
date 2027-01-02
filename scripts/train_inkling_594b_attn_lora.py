@@ -1,14 +1,23 @@
 #!/usr/bin/env python3
 """G21 Attention-Only QKV (rank 8) LoRA trainer for 594B Inkling 2 Small.
 
-Trains an Attention-Only LoRA adapter (rank 8, QKV projections only) on a
-structurally faithful mock 594B Inkling 2 Small MoE stub with every
-non-attention and non-QKV weight frozen, then writes a PEFT-compatible adapter
-checkpoint (``adapter_config.json``, ``adapter_model.safetensors``), a
-deterministic ``train_receipt.json``, and a GNU-compatible ``SHA256SUMS`` file.
+Gates every training run on the zero-contamination trace audit
+(``scripts/clean_trace_loader.py``) across all four required trace manifests
+(``kernel``, ``inference``, ``rsi``, ``remnic``) before allocating or updating
+any model weights. If any trace fails the contamination or integrity probe, the
+trainer refuses to start (exit 44) and writes a logged JSON receipt naming the
+offending trace IDs.
+
+When the audit passes, trains an Attention-Only LoRA adapter (rank 8, QKV
+projections only) on a structurally faithful mock 594B Inkling 2 Small MoE stub
+with every non-attention and non-QKV weight frozen, then writes a
+PEFT-compatible adapter checkpoint (``adapter_config.json``,
+``adapter_model.safetensors``), a deterministic ``train_receipt.json`` carrying
+the passing contamination audit, and a GNU-compatible ``SHA256SUMS`` file.
 
 Usage::
 
+    python3 scripts/train_inkling_594b_attn_lora.py --audit-only
     python3 scripts/train_inkling_594b_attn_lora.py --mock-stub --out-dir out/ckpt
     python3 scripts/train_inkling_594b_attn_lora.py --verify out/ckpt
     (cd out/ckpt && sha256sum -c SHA256SUMS)
@@ -35,13 +44,20 @@ import torch.nn as nn
 import torch.nn.functional as F
 from safetensors.torch import load_file, save_file
 
-_REPO_ROOT = str(Path(__file__).resolve().parents[1])
-if _REPO_ROOT not in sys.path:
-    sys.path.insert(0, _REPO_ROOT)
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+_REPO_ROOT_PATH = _SCRIPTS_DIR.parent
+for _path in (str(_REPO_ROOT_PATH), str(_SCRIPTS_DIR)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
 
+import clean_trace_loader  # noqa: E402
 from selfforge import lora_scope, tensor_xray  # noqa: E402
 
 SCHEMA = "selfforge-g21-inkling-594b-attn-lora/1"
+CONTAMINATION_GATE_SCHEMA = "selfforge-g21-contamination-gate/1"
+TRACE_MANIFEST_SCHEMA = "selfforge-g21-trace-manifests/1"
+REQUIRED_TRACE_KINDS = ("kernel", "inference", "rsi", "remnic")
+DEFAULT_TRACE_MANIFEST = _REPO_ROOT_PATH / "configs" / "g21-trace-manifests.json"
 INKLING_2_SMALL_MODEL = "accounts/fireworks/models/inkling-2-small"
 DECLARED_594B_PARAMETERS = 594_000_000_000
 REQUIRED_LORA_RANK = 8
@@ -69,6 +85,205 @@ ARTIFACT_FILES = ("adapter_config.json", "adapter_model.safetensors", "train_rec
 
 class Refused(ValueError):
     """Input, configuration, freeze invariant, or checkpoint verification failed."""
+
+
+class ContaminationGateFailed(Refused):
+    """Zero-contamination trace audit failed; carries the logged failure receipt."""
+
+    def __init__(self, message: str, receipt: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.receipt = receipt
+
+
+# ---- Zero-contamination trace audit gate -----------------------------------
+
+
+def _resolve_manifest_path(raw: str, manifest_path: Path) -> str:
+    candidate = Path(raw)
+    if candidate.is_absolute():
+        return str(candidate)
+    repo_candidate = _REPO_ROOT_PATH / candidate
+    if repo_candidate.exists():
+        return str(repo_candidate)
+    return str(manifest_path.parent / candidate)
+
+
+def load_trace_manifest(path: Path) -> tuple[dict[str, list[str]], list[str]]:
+    """Load kernel/inference/rsi/remnic trace manifest paths and optional default_train."""
+    if not path.is_file():
+        raise Refused(f"trace manifest not found: {path}")
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise Refused(f"trace manifest {path} is not valid JSON: {exc}") from None
+    if not isinstance(doc, dict) or doc.get("schema") != TRACE_MANIFEST_SCHEMA:
+        raise Refused(f"trace manifest {path} must carry schema {TRACE_MANIFEST_SCHEMA!r}")
+    manifests = doc.get("manifests")
+    if not isinstance(manifests, dict):
+        raise Refused(f"trace manifest {path} missing 'manifests' mapping")
+
+    resolved: dict[str, list[str]] = {}
+    for kind in REQUIRED_TRACE_KINDS:
+        raw_list = manifests.get(kind, [])
+        if not isinstance(raw_list, list) or not all(isinstance(p, str) and p.strip() for p in raw_list):
+            raise Refused(f"trace manifest {path} field manifests.{kind} must be a list of paths")
+        resolved[kind] = [_resolve_manifest_path(p, path) for p in raw_list]
+
+    default_train_raw = doc.get("default_train", [])
+    if not isinstance(default_train_raw, list) or not all(isinstance(p, str) and p.strip() for p in default_train_raw):
+        raise Refused(f"trace manifest {path} field default_train must be a list of paths")
+    default_train = [_resolve_manifest_path(p, path) for p in default_train_raw]
+    return resolved, default_train
+
+
+def _write_audit_receipt(path: Path, receipt: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _failure_receipt(
+    *,
+    reason: str,
+    offending_trace_ids: Sequence[str] = (),
+    offending_by_kind: Mapping[str, list[str]] | None = None,
+    read: int = 0,
+    overlapping: int = 0,
+    train: Mapping[str, Any] | None = None,
+    kinds: Mapping[str, Any] | None = None,
+    manifest_path: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "schema": CONTAMINATION_GATE_SCHEMA,
+        "probe_schema": clean_trace_loader.SCHEMA,
+        "goal": "G21",
+        "ok": False,
+        "training_started": False,
+        "reason": reason,
+        "required_kinds": list(REQUIRED_TRACE_KINDS),
+        "manifest_path": manifest_path,
+        "read": read,
+        "overlapping": overlapping,
+        "offending_trace_ids": sorted(set(offending_trace_ids)),
+        "offending_by_kind": dict(offending_by_kind or {}),
+        "train": dict(train) if train is not None else None,
+        "kinds": dict(kinds) if kinds is not None else {},
+    }
+
+
+def run_contamination_gate(
+    inputs: Mapping[str, Sequence[str]],
+    train_paths: Sequence[str],
+    *,
+    manifest_path: str | None = None,
+) -> dict[str, Any]:
+    """Run the four-manifest zero-contamination trace probe; raise ContaminationGateFailed on any failure."""
+    missing = [kind for kind in REQUIRED_TRACE_KINDS if not inputs.get(kind)]
+    if missing:
+        reason = f"missing required trace manifest kind(s): {', '.join(missing)}"
+        raise ContaminationGateFailed(reason, _failure_receipt(reason=reason, manifest_path=manifest_path))
+    if not train_paths:
+        reason = "contamination audit requires at least one training corpus path (--train or --dataset)"
+        raise ContaminationGateFailed(reason, _failure_receipt(reason=reason, manifest_path=manifest_path))
+
+    ordered_inputs = {kind: list(inputs[kind]) for kind in REQUIRED_TRACE_KINDS}
+    try:
+        report = clean_trace_loader.load(ordered_inputs, list(train_paths))
+    except (OSError, ValueError) as exc:
+        offending = list(exc.offending_trace_ids) if isinstance(exc, clean_trace_loader.Refused) else []
+        suffix = f"; offending trace IDs: {', '.join(offending)}" if offending else ""
+        reason = f"contamination probe refused input: {exc}{suffix}"
+        raise ContaminationGateFailed(
+            reason,
+            _failure_receipt(reason=reason, offending_trace_ids=offending, manifest_path=manifest_path),
+        ) from None
+
+    kinds_out: dict[str, Any] = {}
+    offending_by_kind: dict[str, list[str]] = {}
+    for kind in REQUIRED_TRACE_KINDS:
+        kdata = report["kinds"][kind]
+        kind_ids = list(kdata.get("offending_trace_ids", ()))
+        if kind_ids:
+            offending_by_kind[kind] = kind_ids
+        kinds_out[kind] = {
+            "files": kdata["files"],
+            "rows": kdata["rows"],
+            "unscreened": kdata["unscreened"],
+            "boilerplate_rows": kdata["boilerplate_rows"],
+            "overlapping": len(kdata["overlaps"]),
+            "offending_trace_ids": kind_ids,
+        }
+        if kdata["overlaps"]:
+            kinds_out[kind]["overlaps"] = kdata["overlaps"]
+
+    all_offending = list(report.get("offending_trace_ids", ()))
+    if not report.get("ok") or report.get("overlapping", 0) > 0 or all_offending:
+        failed_kinds = ", ".join(sorted(offending_by_kind)) or "unknown"
+        id_preview = ", ".join(all_offending[:20])
+        if len(all_offending) > 20:
+            id_preview += f", ... (+{len(all_offending) - 20} more)"
+        reason = (
+            f"contamination probe failed: {report['overlapping']} trace(s) failed across {failed_kinds}; "
+            f"offending trace IDs: {id_preview}"
+        )
+        raise ContaminationGateFailed(
+            reason,
+            _failure_receipt(
+                reason=reason,
+                offending_trace_ids=all_offending,
+                offending_by_kind=offending_by_kind,
+                read=report["read"],
+                overlapping=report["overlapping"],
+                train=report["train"],
+                kinds=kinds_out,
+                manifest_path=manifest_path,
+            ),
+        )
+
+    return {
+        "schema": CONTAMINATION_GATE_SCHEMA,
+        "probe_schema": clean_trace_loader.SCHEMA,
+        "goal": "G21",
+        "ok": True,
+        "required_kinds": list(REQUIRED_TRACE_KINDS),
+        "manifest_path": manifest_path,
+        "read": report["read"],
+        "overlapping": 0,
+        "offending_trace_ids": [],
+        "offending_by_kind": {},
+        "train": report["train"],
+        "kinds": kinds_out,
+    }
+
+
+def resolve_audit_inputs(args: argparse.Namespace) -> tuple[dict[str, list[str]], list[str], str | None]:
+    """Resolve the four trace manifest kinds and audited training corpus paths from CLI args."""
+    explicit_kinds = {
+        kind: list(getattr(args, kind))
+        for kind in REQUIRED_TRACE_KINDS
+        if getattr(args, kind, None)
+    }
+    manifest_used: str | None = None
+    manifest_inputs: dict[str, list[str]] = {}
+    default_train: list[str] = []
+
+    if args.trace_manifest is not None:
+        manifest_inputs, default_train = load_trace_manifest(args.trace_manifest)
+        manifest_used = str(args.trace_manifest)
+    elif not explicit_kinds:
+        manifest_inputs, default_train = load_trace_manifest(DEFAULT_TRACE_MANIFEST)
+        manifest_used = str(DEFAULT_TRACE_MANIFEST)
+
+    inputs = {kind: explicit_kinds.get(kind, manifest_inputs.get(kind, [])) for kind in REQUIRED_TRACE_KINDS}
+
+    train_paths: list[str] = list(args.train or ())
+    if args.dataset is not None:
+        ds_str = str(args.dataset)
+        if ds_str not in train_paths:
+            train_paths.append(ds_str)
+    elif not train_paths:
+        train_paths = list(default_train)
+
+    return inputs, train_paths, manifest_used
 
 
 # ---- Mock 594B Inkling 2 Small MoE stub ------------------------------------
@@ -606,6 +821,7 @@ def save_adapter_checkpoint(
     alpha: float,
     freeze_audit: Mapping[str, Any],
     training_metrics: Mapping[str, Any],
+    contamination_audit: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Atomically write adapter checkpoint, receipt, and ``SHA256SUMS`` into ``out_dir``."""
     if out_dir.exists():
@@ -650,6 +866,7 @@ def save_adapter_checkpoint(
                 "attention_only": True,
             },
             "freeze_audit": dict(freeze_audit),
+            "contamination_audit": dict(contamination_audit),
             "training": dict(training_metrics),
             "checkpoint": {
                 "files": checkpoint_files,
@@ -747,6 +964,28 @@ def verify_adapter_checkpoint(ckpt_dir: Path) -> dict[str, Any]:
         or freeze.get("base_weights_unchanged") is not True
     ):
         raise Refused(f"train_receipt.json freeze audit did not pass: {freeze}")
+    contam = receipt.get("contamination_audit")
+    if (
+        not isinstance(contam, dict)
+        or contam.get("schema") != CONTAMINATION_GATE_SCHEMA
+        or contam.get("ok") is not True
+        or contam.get("overlapping") != 0
+        or contam.get("offending_trace_ids") != []
+    ):
+        raise Refused(f"train_receipt.json contamination_audit did not pass: {contam}")
+    contam_kinds = contam.get("kinds")
+    if not isinstance(contam_kinds, dict):
+        raise Refused("train_receipt.json contamination_audit missing kinds summary")
+    for kind in REQUIRED_TRACE_KINDS:
+        kmeta = contam_kinds.get(kind)
+        if (
+            not isinstance(kmeta, dict)
+            or not isinstance(kmeta.get("rows"), int)
+            or kmeta["rows"] <= 0
+            or kmeta.get("overlapping") != 0
+            or kmeta.get("offending_trace_ids") != []
+        ):
+            raise Refused(f"train_receipt.json contamination_audit missing clean {kind!r} manifest: {kmeta}")
     recorded_files = (receipt.get("checkpoint") or {}).get("files") or {}
     for name in ("adapter_config.json", "adapter_model.safetensors"):
         if recorded_files.get(name) != sums[name]:
@@ -772,11 +1011,56 @@ def verify_adapter_checkpoint(ckpt_dir: Path) -> dict[str, Any]:
 # ---- CLI -------------------------------------------------------------------
 
 
+def _run_audit_only(args: argparse.Namespace) -> dict[str, Any]:
+    try:
+        inputs, train_paths, manifest_used = resolve_audit_inputs(args)
+        receipt = run_contamination_gate(inputs, train_paths, manifest_path=manifest_used)
+    except ContaminationGateFailed as exc:
+        if args.audit_receipt is not None:
+            _write_audit_receipt(args.audit_receipt, exc.receipt)
+            raise ContaminationGateFailed(f"{exc}; receipt: {args.audit_receipt}", exc.receipt) from None
+        raise
+    if args.audit_receipt is not None:
+        _write_audit_receipt(args.audit_receipt, receipt)
+    return receipt
+
+
 def _run_mock_training(args: argparse.Namespace) -> dict[str, Any]:
     if args.out_dir is None:
         raise Refused("--mock-stub requires --out-dir")
+    if args.out_dir.exists():
+        raise Refused(f"output directory already exists: {args.out_dir}")
     if args.steps <= 0 or args.batch_size <= 0 or args.seq_len < 2:
         raise Refused("steps and batch-size must be >= 1, seq-len must be >= 2")
+    if type(args.lora_rank) is not int or args.lora_rank != REQUIRED_LORA_RANK:
+        raise Refused(f"G21 requires LoRA rank {REQUIRED_LORA_RANK}, got {args.lora_rank!r}")
+    if (
+        isinstance(args.lora_alpha, bool)
+        or not isinstance(args.lora_alpha, (int, float))
+        or not math.isfinite(args.lora_alpha)
+        or args.lora_alpha <= 0
+    ):
+        raise Refused(f"lora_alpha must be positive and finite, got {args.lora_alpha!r}")
+    if isinstance(args.lr, bool) or not isinstance(args.lr, (int, float)) or not math.isfinite(args.lr) or args.lr <= 0:
+        raise Refused(f"lr must be positive and finite, got {args.lr!r}")
+
+    default_receipt = args.out_dir.resolve().with_name(args.out_dir.resolve().name + ".contamination_audit.json")
+    receipt_path = args.audit_receipt if args.audit_receipt is not None else default_receipt
+    try:
+        inputs, train_paths, manifest_used = resolve_audit_inputs(args)
+        contamination_audit = run_contamination_gate(inputs, train_paths, manifest_path=manifest_used)
+    except ContaminationGateFailed as exc:
+        _write_audit_receipt(receipt_path, exc.receipt)
+        raise ContaminationGateFailed(f"{exc}; receipt: {receipt_path}", exc.receipt) from None
+    except Refused as exc:
+        failure = _failure_receipt(reason=str(exc))
+        _write_audit_receipt(receipt_path, failure)
+        raise ContaminationGateFailed(f"{exc}; receipt: {receipt_path}", failure) from None
+
+    if args.audit_receipt is not None:
+        _write_audit_receipt(args.audit_receipt, contamination_audit)
+    else:
+        default_receipt.unlink(missing_ok=True)
 
     stub_cfg = Inkling594BStubConfig(
         num_hidden_layers=args.num_layers,
@@ -837,6 +1121,7 @@ def _run_mock_training(args: argparse.Namespace) -> dict[str, Any]:
         alpha=args.lora_alpha,
         freeze_audit=freeze_audit,
         training_metrics=metrics,
+        contamination_audit=contamination_audit,
     )
 
 
@@ -848,9 +1133,33 @@ def build_parser() -> argparse.ArgumentParser:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--mock-stub", action="store_true", help="train on the mock 594B Inkling 2 Small stub")
     mode.add_argument("--verify", type=Path, metavar="DIR", help="verify an existing adapter checkpoint and SHA256SUMS")
+    mode.add_argument(
+        "--audit-only",
+        action="store_true",
+        help="run the four-manifest zero-contamination trace audit without starting training",
+    )
 
     parser.add_argument("--out-dir", type=Path, help="destination checkpoint directory (must not exist)")
     parser.add_argument("--dataset", type=Path, help="optional JSONL training dataset (messages, prompt/response, or text)")
+    parser.add_argument(
+        "--trace-manifest",
+        type=Path,
+        help="JSON manifest naming kernel, inference, rsi, and remnic trace paths (default: configs/g21-trace-manifests.json)",
+    )
+    for kind in REQUIRED_TRACE_KINDS:
+        parser.add_argument(f"--{kind}", nargs="+", metavar="PATH", help=clean_trace_loader.HELP[kind])
+    parser.add_argument(
+        "--train",
+        nargs="+",
+        metavar="PATH",
+        help="training corpus JSONL files/directories audited against the four trace manifests",
+    )
+    parser.add_argument(
+        "--audit-receipt",
+        type=Path,
+        metavar="PATH",
+        help="write the zero-contamination audit receipt JSON to PATH (default on refusal: <out-dir>.contamination_audit.json)",
+    )
     parser.add_argument("--lora-rank", type=int, default=REQUIRED_LORA_RANK, help="LoRA rank (G21 requires 8)")
     parser.add_argument("--lora-alpha", type=float, default=16.0, help="LoRA alpha scaling")
     parser.add_argument("--steps", type=int, default=4, help="number of optimizer steps")
@@ -867,7 +1176,12 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        result = verify_adapter_checkpoint(args.verify) if args.verify is not None else _run_mock_training(args)
+        if args.verify is not None:
+            result = verify_adapter_checkpoint(args.verify)
+        elif args.audit_only:
+            result = _run_audit_only(args)
+        else:
+            result = _run_mock_training(args)
     except (OSError, ValueError) as exc:
         print(f"train_inkling_594b_attn_lora: {exc}", file=sys.stderr)
         return REFUSE

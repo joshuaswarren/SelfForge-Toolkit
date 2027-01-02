@@ -359,3 +359,43 @@ def test_a_directory_of_training_files_is_read(tmp_path, capsys):
                         "--train", str(corpus)])
     report = json.loads(capsys.readouterr().out)
     assert code == 1 and report["train"]["rows"] == 2 and len(report["train"]["files"]) == 2
+
+
+def test_offending_trace_ids_reported_for_text_leaks_across_all_four_kinds(tmp_path, capsys):
+    leaked = words(77, 40)
+    code, report = run(
+        tmp_path,
+        {
+            "kernel": [kernel(trace_id="k-leak-1", task_id="k-task-1", optimized_code=leaked)],
+            "inference": [inference(id="i-leak-2", response=leaked)],
+            "rsi": [rsi(trace_id="r-leak-3", task_id="r-task-3", source=leaked)],
+            "remnic": {"facts/remnic-leak-4.md": leaked},
+        },
+        [{"prompt": "Explain this optimization", "response": leaked}],
+        capsys,
+    )
+    assert code == 1 and report["ok"] is False and report["overlapping"] == 4
+    assert report["kinds"]["kernel"]["offending_trace_ids"] == ["k-leak-1"]
+    assert report["kinds"]["inference"]["offending_trace_ids"] == ["i-leak-2"]
+    assert report["kinds"]["rsi"]["offending_trace_ids"] == ["r-leak-3"]
+    assert report["kinds"]["remnic"]["offending_trace_ids"] == ["facts/remnic-leak-4.md"]
+    assert report["offending_trace_ids"] == [
+        "facts/remnic-leak-4.md",
+        "i-leak-2",
+        "k-leak-1",
+        "r-leak-3",
+    ]
+
+
+def test_refusal_receipt_names_offending_trace_id_on_integrity_failure(tmp_path, capsys):
+    root = remnic(tmp_path / "memory", {"facts/tampered.md": words(4)}, tamper={"facts/tampered.md": words(5)})
+    train_path = jsonl(tmp_path / "train.jsonl", [inference(prompt=words(6), response=words(7))])
+    code = loader.main(["--remnic", str(root), "--train", str(train_path)])
+    report = json.loads(capsys.readouterr().out)
+    assert code == 2 and report["ok"] is False
+    assert "facts/tampered.md" in report["offending_trace_ids"]
+
+    bad_rsi = rsi(trace_id="r-truncated-9", task_id="r-task-9", meta={"finish_reason": "length"})
+    code2, report2 = run(tmp_path / "rsi_bad", {"rsi": [bad_rsi]}, [inference(prompt=words(8), response=words(9))], capsys)
+    assert code2 == 2 and report2["ok"] is False
+    assert report2["offending_trace_ids"] == ["r-truncated-9"]

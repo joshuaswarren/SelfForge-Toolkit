@@ -4,10 +4,13 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import random
+import string
 import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
@@ -291,12 +294,17 @@ def test_cli_refuses_non_rank_8_or_invalid_args_and_leaves_no_partial_dir(tmp_pa
 def test_deterministic_reproducibility_and_dataset_jsonl_input(tmp_path: Path):
     dataset = tmp_path / "traces.jsonl"
     rows = [
-        {"prompt": "Optimize RMSNorm backward kernel", "response": "Use fused warp reduction."},
+        {
+            "prompt": "Optimize the fused RMSNorm backward pass kernel for hopper streaming multiprocessors with warp reductions.",
+            "response": "Keep normalized activations in shared memory registers and accumulate partial variance sums using warp shuffle instructions.",
+        },
         {"messages": [
-            {"role": "user", "content": "Fuse QKV attention projection"},
-            {"role": "assistant", "content": "Pack Q, K, V projections with rank-8 LoRA adapters."},
+            {"role": "user", "content": "Explain how to pack query key value projections with rank eight LoRA adapters without touching experts."},
+            {"role": "assistant", "content": "Freeze every base matrix including routers and routed experts while training low rank factors on QKV linear layers."},
         ]},
-        {"text": "Inkling 2 Small 594B attention-only LoRA QKV training trace."},
+        {
+            "text": "Inkling Two Small five hundred ninety four billion parameter attention only LoRA QKV training trace for deterministic replay."
+        },
     ]
     dataset.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
 
@@ -318,6 +326,9 @@ def test_deterministic_reproducibility_and_dataset_jsonl_input(tmp_path: Path):
     receipt = json.loads((run_a / "train_receipt.json").read_text(encoding="utf-8"))
     assert receipt["training"]["dataset_rows"] == 3
     assert receipt["training"]["dataset_sha256"] == hashlib.sha256(dataset.read_bytes()).hexdigest()
+    assert receipt["contamination_audit"]["ok"] is True
+    assert receipt["contamination_audit"]["overlapping"] == 0
+    assert receipt["contamination_audit"]["offending_trace_ids"] == []
 
 
 def test_hybrid_layer_schedule_skips_recurrent_layers():
@@ -346,3 +357,253 @@ def test_hybrid_layer_schedule_skips_recurrent_layers():
     for name, param in model.named_parameters():
         if name.startswith("model.layers.0."):
             assert not param.requires_grad, f"recurrent layer param {name} must stay frozen"
+
+
+# ---- G21 zero-contamination trace audit gate -------------------------------
+
+
+def _words(seed: int, n: int = 24) -> str:
+    rng = random.Random(seed)
+    return " ".join("".join(rng.choices(string.ascii_lowercase, k=6)) for _ in range(n))
+
+
+def _write_jsonl(path: Path, rows: list[dict]) -> Path:
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    return path
+
+
+def _write_remnic_export(root: Path, records: dict[str, str], *, tamper: dict[str, str] | None = None) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    files = [
+        {"path": p, "sha256": hashlib.sha256(t.encode("utf-8")).hexdigest(), "bytes": len(t.encode("utf-8"))}
+        for p, t in records.items()
+    ]
+    manifest = {"format": "openclaw-engram-export", "schemaVersion": 1, "files": files}
+    (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    bundle = {
+        "manifest": manifest,
+        "records": [{"path": p, "content": (tamper or {}).get(p, t)} for p, t in records.items()],
+    }
+    (root / "bundle.json").write_text(json.dumps(bundle), encoding="utf-8")
+    return root
+
+
+def _build_four_manifests(tmp_path: Path, *, leak_kind: str | None = None, leak_text: str | None = None) -> dict[str, Path]:
+    kernel_row = {
+        "schema": "selfforge-rsi3-verified-trace/6",
+        "trace_id": "kernel-trace-101",
+        "task_id": "kernel-task-101",
+        "verified": True,
+        "optimized_code": leak_text if leak_kind == "kernel" else _words(101),
+        "baseline_code": _words(102),
+    }
+    inference_row = {
+        "schema": "lxe-inference-technique-pair/1",
+        "id": "inference-trace-202",
+        "prompt": _words(201),
+        "response": leak_text if leak_kind == "inference" else _words(202),
+    }
+    rsi_row = {
+        "trace_id": "rsi-trace-303",
+        "task_id": "rsi-task-303",
+        "prompt": _words(301),
+        "source": leak_text if leak_kind == "rsi" else _words(302),
+        "proposer_model": "SelfForge-35B",
+        "verdict": "pass",
+        "meta": {"finish_reason": "stop"},
+    }
+    remnic_records = {
+        "facts/remnic-trace-404.md": leak_text if leak_kind == "remnic" else _words(401),
+    }
+    train_row = {
+        "prompt": "Write a verified optimization trace for the target model.",
+        "response": leak_text if leak_text is not None else _words(501),
+    }
+    return {
+        "kernel": _write_jsonl(tmp_path / "kernel.jsonl", [kernel_row]),
+        "inference": _write_jsonl(tmp_path / "inference.jsonl", [inference_row]),
+        "rsi": _write_jsonl(tmp_path / "rsi.jsonl", [rsi_row]),
+        "remnic": _write_remnic_export(tmp_path / "remnic", remnic_records),
+        "train": _write_jsonl(tmp_path / "train.jsonl", [train_row]),
+    }
+
+
+def test_audit_only_passes_on_committed_four_manifests_and_verify_requires_audit(tmp_path: Path):
+    audit_receipt = tmp_path / "audit-pass.json"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--audit-only",
+            "--trace-manifest", str(ROOT / "configs" / "g21-trace-manifests.json"),
+            "--audit-receipt", str(audit_receipt),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    doc = json.loads(proc.stdout)
+    assert doc == json.loads(audit_receipt.read_text(encoding="utf-8"))
+    assert doc["schema"] == trainer.CONTAMINATION_GATE_SCHEMA
+    assert doc["ok"] is True
+    assert doc["overlapping"] == 0
+    assert doc["offending_trace_ids"] == []
+    assert set(doc["kinds"]) == {"kernel", "inference", "rsi", "remnic"}
+    assert all(doc["kinds"][k]["rows"] > 0 for k in ("kernel", "inference", "rsi", "remnic"))
+
+    # A checkpoint whose train_receipt.json omits or falsifies contamination_audit is refused by --verify.
+    ckpt_dir = tmp_path / "ckpt"
+    assert trainer.main(["--mock-stub", "--out-dir", str(ckpt_dir), "--steps", "2", "--seed", "7"]) == 0
+    receipt_path = ckpt_dir / "train_receipt.json"
+    tampered = json.loads(receipt_path.read_text(encoding="utf-8"))
+    tampered["contamination_audit"]["ok"] = False
+    receipt_path.write_text(json.dumps(tampered, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _rewrite_sha256sums(ckpt_dir)
+    assert trainer.main(["--verify", str(ckpt_dir)]) == trainer.REFUSE
+
+
+@pytest.mark.parametrize(
+    "leak_kind, expected_trace_id",
+    [
+        ("kernel", "kernel-trace-101"),
+        ("inference", "inference-trace-202"),
+        ("rsi", "rsi-trace-303"),
+        ("remnic", "facts/remnic-trace-404.md"),
+    ],
+)
+def test_trainer_refuses_to_start_when_any_manifest_trace_is_contaminated(
+    tmp_path: Path, monkeypatch, capsys, leak_kind: str, expected_trace_id: str
+):
+    leaked = _words(999, 36)
+    paths = _build_four_manifests(tmp_path, leak_kind=leak_kind, leak_text=leaked)
+    out_dir = tmp_path / "refused-ckpt"
+
+    # Prove training genuinely refuses to start (no model allocation, no optimizer steps).
+    def _must_not_start(*args, **kwargs):
+        raise AssertionError("trainer started despite contamination failure")
+
+    monkeypatch.setattr(trainer, "MockInkling594BModel", _must_not_start)
+    monkeypatch.setattr(trainer, "train_loop", _must_not_start)
+
+    rc = trainer.main([
+        "--mock-stub",
+        "--out-dir", str(out_dir),
+        "--kernel", str(paths["kernel"]),
+        "--inference", str(paths["inference"]),
+        "--rsi", str(paths["rsi"]),
+        "--remnic", str(paths["remnic"]),
+        "--train", str(paths["train"]),
+    ])
+    err = capsys.readouterr().err
+    assert rc == trainer.REFUSE
+    assert not out_dir.exists(), "contaminated run must not create output directory"
+
+    receipt_path = out_dir.resolve().with_name(out_dir.resolve().name + ".contamination_audit.json")
+    assert receipt_path.is_file(), "refused run must write a logged contamination audit receipt"
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert receipt["schema"] == trainer.CONTAMINATION_GATE_SCHEMA
+    assert receipt["ok"] is False
+    assert receipt["training_started"] is False
+    assert expected_trace_id in receipt["offending_trace_ids"]
+    assert expected_trace_id in receipt["offending_by_kind"][leak_kind]
+    assert expected_trace_id in err
+
+
+def test_trainer_refuses_to_start_on_integrity_failure_and_logs_offending_id(tmp_path: Path, monkeypatch, capsys):
+    paths = _build_four_manifests(tmp_path)
+    tampered_remnic = _write_remnic_export(
+        tmp_path / "tampered-remnic",
+        {"facts/tampered-memory.md": _words(410)},
+        tamper={"facts/tampered-memory.md": _words(411)},
+    )
+    out_dir = tmp_path / "refused-tampered"
+    receipt_path = tmp_path / "tampered-receipt.json"
+
+    def _must_not_start(*args, **kwargs):
+        raise AssertionError("trainer started despite Remnic integrity failure")
+
+    monkeypatch.setattr(trainer, "MockInkling594BModel", _must_not_start)
+    rc = trainer.main([
+        "--mock-stub",
+        "--out-dir", str(out_dir),
+        "--kernel", str(paths["kernel"]),
+        "--inference", str(paths["inference"]),
+        "--rsi", str(paths["rsi"]),
+        "--remnic", str(tampered_remnic),
+        "--train", str(paths["train"]),
+        "--audit-receipt", str(receipt_path),
+    ])
+    err = capsys.readouterr().err
+    assert rc == trainer.REFUSE
+    assert not out_dir.exists()
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert receipt["ok"] is False
+    assert receipt["training_started"] is False
+    assert "facts/tampered-memory.md" in receipt["offending_trace_ids"]
+    assert "facts/tampered-memory.md" in err
+
+
+def test_trainer_refuses_when_dataset_leaks_trace_even_with_clean_train_flag(tmp_path: Path, monkeypatch):
+    leaked = _words(888, 36)
+    paths = _build_four_manifests(tmp_path, leak_kind="kernel", leak_text=leaked)
+    clean_train = _write_jsonl(tmp_path / "clean_train.jsonl", [{"prompt": _words(701), "response": _words(702)}])
+    evil_dataset = _write_jsonl(tmp_path / "evil_dataset.jsonl", [{"prompt": "Explain kernel", "response": leaked}])
+    out_dir = tmp_path / "bypass-attempt"
+    receipt_path = tmp_path / "bypass-receipt.json"
+
+    def _must_not_start(*args, **kwargs):
+        raise AssertionError("trainer started despite contaminated --dataset")
+
+    monkeypatch.setattr(trainer, "MockInkling594BModel", _must_not_start)
+    rc = trainer.main([
+        "--mock-stub",
+        "--dataset", str(evil_dataset),
+        "--out-dir", str(out_dir),
+        "--kernel", str(paths["kernel"]),
+        "--inference", str(paths["inference"]),
+        "--rsi", str(paths["rsi"]),
+        "--remnic", str(paths["remnic"]),
+        "--train", str(clean_train),
+        "--audit-receipt", str(receipt_path),
+    ])
+    assert rc == trainer.REFUSE
+    assert not out_dir.exists()
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert receipt["ok"] is False
+    assert "kernel-trace-101" in receipt["offending_trace_ids"]
+
+
+def test_trainer_refuses_when_any_required_manifest_kind_is_missing(tmp_path: Path, monkeypatch):
+    paths = _build_four_manifests(tmp_path)
+    out_dir = tmp_path / "missing-remnic"
+    receipt_path = tmp_path / "missing-receipt.json"
+
+    def _must_not_start(*args, **kwargs):
+        raise AssertionError("trainer started with incomplete trace manifests")
+
+    monkeypatch.setattr(trainer, "MockInkling594BModel", _must_not_start)
+    rc = trainer.main([
+        "--mock-stub",
+        "--out-dir", str(out_dir),
+        "--kernel", str(paths["kernel"]),
+        "--inference", str(paths["inference"]),
+        "--rsi", str(paths["rsi"]),
+        "--train", str(paths["train"]),
+        "--audit-receipt", str(receipt_path),
+    ])
+    assert rc == trainer.REFUSE
+    assert not out_dir.exists()
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert receipt["ok"] is False
+    assert "remnic" in receipt["reason"]
+
+
+def test_g21_contamination_gate_workflow_covers_all_four_manifests_and_refusal():
+    workflow = (ROOT / ".github" / "workflows" / "g21-contamination-gate.yml").read_text(encoding="utf-8")
+    assert "pull_request:" in workflow
+    assert "branches: [main]" in workflow
+    assert "configs/g21-trace-manifests.json" in workflow
+    assert "train_inkling_594b_attn_lora.py" in workflow
+    assert "offending_trace_ids" in workflow
+    assert "skipped == 0" in workflow

@@ -42,6 +42,10 @@
     "checkpoint": "peft adapter (safetensors), not merged"
   },
   "supersedes_config_sha256": "3d4d9d2d9164c20fa4fb05760141cfaa82fac08bf127205af657308b6df7c6f9",
+  "supersedes_training": {
+    "lora_r": 64,
+    "lora_alpha": 128
+  },
   "forge_dispatch": {
     "queue_provider": "colab",
     "gpu": "L4",

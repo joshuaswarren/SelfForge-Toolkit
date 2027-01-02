@@ -1,0 +1,252 @@
+{
+  "schema": "selfforge-g27-12b-quant-profile-16gb/1",
+  "goal": "G27",
+  "family": "12B-Dense",
+  "verdict": "PASS",
+  "source_receipt": {
+    "path": "data/receipts/gen83_12b_dense_quant_smoke.json",
+    "sha256": "1d10a784199607706a0c6182fe07c0517cdcc3d8717542c3d1da9381501f68ab",
+    "schema": "selfforge-gen83-12b-dense-quant-smoke/1",
+    "forge_job_id": "dh-3de9aac8acc644fb844ba32e0d0ad1f8",
+    "adapter_sha256": "63df10abd2b70d0e403613f55abb0a40456eb4d1da921b020f8b91fa837a2fe0",
+    "forge_receipt_sha256": "5b01183c259d62ec25bcdc22be2a2f3ead10eb62bbe2a651e11c6b7434f7f237",
+    "actions_run": "53108755130",
+    "base_model": {
+      "repo": "google/gemma-4-12B-it",
+      "revision": "43c9d014b231474fa7212dbb48a762566c2b255d",
+      "config_sha256": "478c46e8d2c52d5c2d85bf67e3b3e8c90e7c9d91086cee27e3c267907e936bd9",
+      "model_type": "gemma4_unified"
+    }
+  },
+  "architecture": {
+    "model_type": "gemma4_unified_text",
+    "config_sha256": "478c46e8d2c52d5c2d85bf67e3b3e8c90e7c9d91086cee27e3c267907e936bd9",
+    "total_layers": 48,
+    "sliding_layers": 40,
+    "sliding_kv_heads": 8,
+    "sliding_head_dim": 256,
+    "sliding_window": 1024,
+    "full_layers": 8,
+    "full_kv_heads": 1,
+    "full_head_dim": 512,
+    "attention_k_eq_v": true,
+    "kv_tensors_counted_per_layer": 2,
+    "max_position_embeddings": 262144,
+    "kv_block_tokens": 256
+  },
+  "quant_artifacts": {
+    "mlx-4bit-g64": {
+      "backend": "mlx",
+      "recipe": "4-bit affine, group size 64",
+      "weights_bytes": 6803923520,
+      "bundle_bytes": 6836245257,
+      "file_count": 9,
+      "manifest_sha256": "7414518fcdf4e60965331e4e57da6c8f5240664b48cd2239c44560a9adbe4723",
+      "smoke_crashes": 0,
+      "smoke_completion_tokens": 11,
+      "smoke_machine": "Mac13,2",
+      "smoke_device": "Metal"
+    },
+    "gguf-q4-k-m": {
+      "backend": "gguf",
+      "recipe": "BF16 to Q4_K_M (text)",
+      "weights_bytes": 7381391200,
+      "bundle_bytes": 7381391200,
+      "file_count": 1,
+      "manifest_sha256": "487e2e0a59ea33058d5d0d8736d967f7d69001985122f46bba3a4e377dec379b",
+      "smoke_crashes": 0,
+      "smoke_completion_tokens": 11,
+      "smoke_machine": "Mac13,2",
+      "smoke_device": "Metal"
+    }
+  },
+  "profiles": {
+    "16gb-unified": {
+      "machine": {
+        "pool": "unified",
+        "memory_bytes": 17179869184,
+        "budget_bytes": 12884901888,
+        "budget_rule": "0.75 * 16 GiB unified wired ceiling",
+        "target_context_tokens": 16384,
+        "min_context_tokens": 8192
+      },
+      "recommended_quant": "mlx-4bit-g64",
+      "quants": {
+        "mlx-4bit-g64": {
+          "weights_bytes": 6803923520,
+          "kv_dtype": "bf16",
+          "context_tokens": 16384,
+          "kv_bytes": 603979776,
+          "kv_q8_0_bytes": 320864256,
+          "workspace_bytes": 268435456,
+          "required_bytes": 8164708224,
+          "budget_bytes": 12884901888,
+          "headroom_bytes": 4720193664,
+          "swap_bytes": 0,
+          "fits": true,
+          "max_context_bf16": 262144,
+          "max_context_q8_0": 262144
+        },
+        "gguf-q4-k-m": {
+          "weights_bytes": 7381391200,
+          "kv_dtype": "bf16",
+          "context_tokens": 16384,
+          "kv_bytes": 603979776,
+          "kv_q8_0_bytes": 320864256,
+          "workspace_bytes": 268435456,
+          "required_bytes": 8857669440,
+          "budget_bytes": 12884901888,
+          "headroom_bytes": 4027232448,
+          "swap_bytes": 0,
+          "fits": true,
+          "max_context_bf16": 262144,
+          "max_context_q8_0": 262144
+        }
+      }
+    },
+    "16gb-ram-cpu": {
+      "machine": {
+        "pool": "ram",
+        "memory_bytes": 17179869184,
+        "available_bytes": 12884901888,
+        "desktop_reserve_bytes": 2147483648,
+        "budget_bytes": 10737418240,
+        "budget_rule": "min(0.75 * 16 GiB, 12 GiB available - 2 GiB reserve), MemorySwapMax=0",
+        "target_context_tokens": 16384,
+        "min_context_tokens": 8192
+      },
+      "recommended_quant": "gguf-q4-k-m",
+      "quants": {
+        "gguf-q4-k-m": {
+          "weights_bytes": 7381391200,
+          "kv_dtype": "bf16",
+          "context_tokens": 16384,
+          "kv_bytes": 603979776,
+          "kv_q8_0_bytes": 320864256,
+          "workspace_bytes": 268435456,
+          "required_bytes": 8857669440,
+          "budget_bytes": 10737418240,
+          "headroom_bytes": 1879748800,
+          "swap_bytes": 0,
+          "fits": true,
+          "max_context_bf16": 167936,
+          "max_context_q8_0": 262144
+        }
+      }
+    },
+    "16gb-ram-6gb-vram": {
+      "machine": {
+        "pool": "hybrid",
+        "memory_bytes": 17179869184,
+        "host_budget_bytes": 10737418240,
+        "vram_bytes": 6442450944,
+        "vram_budget_bytes": 5798205849,
+        "budget_rule": "0.90 * 6 GiB VRAM full-offload ceiling; 10 GiB host RSS ceiling, MemorySwapMax=0",
+        "target_context_tokens": 8192,
+        "min_context_tokens": 8192
+      },
+      "recommended_quant": "gguf-q4-k-m",
+      "quants": {
+        "gguf-q4-k-m": {
+          "weights_bytes": 7381391200,
+          "kv_dtype": "bf16",
+          "context_tokens": 8192,
+          "kv_bytes": 469762048,
+          "workspace_bytes": 268435456,
+          "required_bytes": 8857669440,
+          "vram_budget_bytes": 5798205849,
+          "vram_headroom_bytes": -3059463591,
+          "host_budget_bytes": 10737418240,
+          "host_headroom_bytes": 1879748800,
+          "swap_bytes": 0,
+          "fits_full_vram": false,
+          "requires_hybrid_split": true,
+          "fits_host_rss": true
+        }
+      }
+    }
+  },
+  "negative_controls": {
+    "bf16-unquantized": {
+      "source": "pinned HF google/gemma-4-12B-it@43c9d014b231 model.safetensors",
+      "weights_bytes": 23919549408,
+      "expected_fits": false,
+      "profiles": {
+        "16gb-unified": {
+          "weights_bytes": 23919549408,
+          "kv_dtype": "bf16",
+          "context_tokens": 16384,
+          "kv_bytes": 603979776,
+          "kv_q8_0_bytes": 320864256,
+          "workspace_bytes": 268435456,
+          "required_bytes": 28703459290,
+          "budget_bytes": 12884901888,
+          "headroom_bytes": -15818557402,
+          "swap_bytes": 0,
+          "fits": false,
+          "max_context_bf16": 0,
+          "max_context_q8_0": 0
+        },
+        "16gb-ram-cpu": {
+          "weights_bytes": 23919549408,
+          "kv_dtype": "bf16",
+          "context_tokens": 16384,
+          "kv_bytes": 603979776,
+          "kv_q8_0_bytes": 320864256,
+          "workspace_bytes": 268435456,
+          "required_bytes": 28703459290,
+          "budget_bytes": 10737418240,
+          "headroom_bytes": -17966041050,
+          "swap_bytes": 0,
+          "fits": false,
+          "max_context_bf16": 0,
+          "max_context_q8_0": 0
+        }
+      }
+    },
+    "q8_0-planning-bound": {
+      "source": "lower-bound Q8_0 bytes = (pinned BF16 bytes / 2) * 34 / 32",
+      "weights_bytes": 12707260623,
+      "expected_fits": false,
+      "profiles": {
+        "16gb-unified": {
+          "weights_bytes": 12707260623,
+          "kv_dtype": "bf16",
+          "context_tokens": 16384,
+          "kv_bytes": 603979776,
+          "kv_q8_0_bytes": 320864256,
+          "workspace_bytes": 268435456,
+          "required_bytes": 15248712748,
+          "budget_bytes": 12884901888,
+          "headroom_bytes": -2363810860,
+          "swap_bytes": 0,
+          "fits": false,
+          "max_context_bf16": 0,
+          "max_context_q8_0": 0
+        },
+        "16gb-ram-cpu": {
+          "weights_bytes": 12707260623,
+          "kv_dtype": "bf16",
+          "context_tokens": 16384,
+          "kv_bytes": 603979776,
+          "kv_q8_0_bytes": 320864256,
+          "workspace_bytes": 268435456,
+          "required_bytes": 15248712748,
+          "budget_bytes": 10737418240,
+          "headroom_bytes": -4511294508,
+          "swap_bytes": 0,
+          "fits": false,
+          "max_context_bf16": 0,
+          "max_context_q8_0": 0
+        }
+      }
+    }
+  },
+  "scope": {
+    "artifact_measurement_host": "Mac13,2 (from data/receipts/gen83_12b_dense_quant_smoke.json)",
+    "physical_16gb_host_measured": false,
+    "sizing_basis": "deterministic zero-swap memory bounds over measured quant byte totals and pinned config.json KV geometry",
+    "kv_conservatism": "counts K and V separately (2x) despite attention_k_eq_v=true",
+    "promotion_or_quality_claim": false
+  }
+}

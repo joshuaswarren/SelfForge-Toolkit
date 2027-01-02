@@ -96,6 +96,22 @@ def test_adapter_tensor_validator_rejects_kproj_and_wrong_rank():
     with pytest.raises(ValueError, match="expected rank 6"):
         gate.validate_adapter_tensors(wrong_rank, expected_rank=6)
 
+    with_v = {
+        **good,
+        "base_model.model.model.language_model.layers.0.self_attn.v_proj.lora_A.weight": torch.zeros(6, 64),
+        "base_model.model.model.language_model.layers.0.self_attn.v_proj.lora_B.weight": torch.zeros(32, 6),
+    }
+    with pytest.raises(ValueError, match="disallowed modules"):
+        gate.validate_adapter_tensors(with_v, expected_rank=6)
+
+    with_visual = {
+        **good,
+        "base_model.model.model.visual.blocks.0.attn.q_proj.lora_A.weight": torch.zeros(6, 32),
+        "base_model.model.model.visual.blocks.0.attn.q_proj.lora_B.weight": torch.zeros(32, 6),
+    }
+    with pytest.raises(ValueError, match="disallowed modules"):
+        gate.validate_adapter_tensors(with_visual, expected_rank=6)
+
 
 def test_real_tiny_gemma4_unified_module_tree_matches_only_q_and_o_proj():
     torch = pytest.importorskip("torch")
@@ -131,11 +147,32 @@ def test_validate_r6_model_graph_end_to_end_with_peft():
     assert summary["lora_alpha"] == 12
     assert summary["k_proj_tensors"] == 0
     assert summary["adapted_module_count"] == 4
+    assert summary["adapted_modules"] == [
+        "base_model.model.model.language_model.layers.0.self_attn.o_proj",
+        "base_model.model.model.language_model.layers.0.self_attn.q_proj",
+        "base_model.model.model.language_model.layers.1.self_attn.o_proj",
+        "base_model.model.model.language_model.layers.1.self_attn.q_proj",
+    ]
     assert summary["reloaded_bit_exact"] is True
     assert summary["merged_forward_finite"] is True
 
 
-def test_validate_r6_model_graph_rejects_kproj_in_fake_peft(monkeypatch):
+def test_validate_r6_model_graph_fails_when_kproj_reintroduced_with_peft(tmp_path):
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    if os.environ.get("GEN83_REQUIRE_PEFT") == "1":
+        import peft  # noqa: F401
+    else:
+        pytest.importorskip("peft")
+    cfg = json.loads((CONFIGS / "gen83-12b-dense-run.json").read_text(encoding="utf-8"))
+    cfg["training"]["target_modules"] = r".*language_model.*\.(q_proj|k_proj|o_proj)$"
+    bad_cfg = tmp_path / "gen83-12b-dense-run.json"
+    bad_cfg.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    with pytest.raises(ValueError, match="k_proj"):
+        gate.validate_r6_model_graph(bad_cfg)
+
+
+def test_validate_r6_model_graph_rejects_kproj_in_fake_peft(monkeypatch, tmp_path):
     """Exercise validate_r6_model_graph save/reload/k_proj-guard even when peft is absent."""
     torch = pytest.importorskip("torch")
     pytest.importorskip("transformers")
@@ -212,8 +249,28 @@ def test_validate_r6_model_graph_rejects_kproj_in_fake_peft(monkeypatch):
     assert summary["lora_r"] == 6
     assert summary["k_proj_tensors"] == 0
     assert summary["adapted_module_count"] == 4
+    assert summary["adapted_modules"] == [
+        "base_model.model.model.language_model.layers.0.self_attn.o_proj",
+        "base_model.model.model.language_model.layers.0.self_attn.q_proj",
+        "base_model.model.model.language_model.layers.1.self_attn.o_proj",
+        "base_model.model.model.language_model.layers.1.self_attn.q_proj",
+    ]
     assert summary["reloaded_bit_exact"] is True
     assert summary["merged_forward_finite"] is True
+
+    # Negative controls: adding k_proj or v_proj back must fail validate_r6_model_graph.
+    cfg = json.loads((CONFIGS / "gen83-12b-dense-run.json").read_text(encoding="utf-8"))
+    cfg["training"]["target_modules"] = r".*language_model.*\.(q_proj|k_proj|o_proj)$"
+    with_k = tmp_path / "with-kproj.json"
+    with_k.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    with pytest.raises(ValueError, match="k_proj"):
+        gate.validate_r6_model_graph(with_k)
+
+    cfg["training"]["target_modules"] = r".*language_model.*\.(q_proj|v_proj|o_proj)$"
+    with_v = tmp_path / "with-vproj.json"
+    with_v.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    with pytest.raises(ValueError, match="disallowed modules"):
+        gate.validate_r6_model_graph(with_v)
 
 
 def test_ci_workflow_runs_gen83_kproj_and_r6_graph_gate():

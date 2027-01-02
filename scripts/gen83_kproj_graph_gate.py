@@ -240,8 +240,9 @@ def validate_adapter_tensors(
     state_dict: Mapping[str, Any],
     *,
     expected_rank: int = EXPECTED_R6_RANK,
+    allowed_suffixes: tuple[str, ...] = ("q_proj", "o_proj"),
 ) -> dict[str, Any]:
-    """Verify an adapter state dict has zero k_proj keys, finite values, and exact rank."""
+    """Verify an adapter state dict targets only allowed language_model modules at exact rank."""
     import torch
 
     if not state_dict:
@@ -268,8 +269,17 @@ def validate_adapter_tensors(
     incomplete = [m for m, s in sides.items() if s != {"A", "B"}]
     if incomplete:
         raise ValueError(f"adapter modules missing lora_A or lora_B: {incomplete}")
-    if not any(m.endswith(".q_proj") for m in sides) or not any(m.endswith(".o_proj") for m in sides):
-        raise ValueError(f"adapter must cover q_proj and o_proj; got {sorted(sides)}")
+    disallowed = [
+        m for m in sorted(sides)
+        if ".language_model." not in m
+        or ".visual." in m
+        or not any(m.endswith(f".{suffix}") for suffix in allowed_suffixes)
+    ]
+    if disallowed:
+        raise ValueError(f"adapter targets disallowed modules outside {allowed_suffixes}: {disallowed}")
+    for suffix in allowed_suffixes:
+        if not any(m.endswith(f".{suffix}") for m in sides):
+            raise ValueError(f"adapter must cover {suffix}; got {sorted(sides)}")
 
     return {
         "rank": expected_rank,

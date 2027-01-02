@@ -1,0 +1,234 @@
+{
+  "schema": "selfforge-gen83-model-cards-population/1",
+  "goal": "G54",
+  "config": "configs/gen83-promotion-ci.json",
+  "config_sha256": "7a1cd5b8612a4d18986e73166b4d291655692a810fb603d7af6611e3edd30e55",
+  "policy": {
+    "min_optbench_delta_passes": 1,
+    "min_coding_canary_50": 48
+  },
+  "decision": "hold",
+  "populated": false,
+  "blocked": [
+    "35B-A3B: no candidate receipt at the pinned path data/receipts/gen83/35b-a3b/receipt.json - a publishing change needs all three sizes evaluated",
+    "30B-Dense: no candidate receipt at the pinned path data/receipts/gen83/30b-dense/receipt.json - a publishing change needs all three sizes evaluated",
+    "12B-Dense: no candidate receipt at the pinned path data/receipts/gen83/12b-dense/receipt.json - a publishing change needs all three sizes evaluated"
+  ],
+  "families": {
+    "35B-A3B": {
+      "family": "35B-A3B",
+      "release_model": "35B",
+      "parameters": "35B",
+      "architecture": "Mixture of experts",
+      "run_config_path": "configs/gen83-35b-a3b-run.json",
+      "run_config_sha256": "954c48c4c5dfad420448286d5470df4d4d5e31c01458ab5ccf8b4113365de8ad",
+      "base_model": {
+        "repo": "Qwen/Qwen4-35B-A3B",
+        "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+        "license": "apache-2.0",
+        "architectures": [
+          "Qwen4MoeForConditionalGeneration"
+        ],
+        "model_type": "qwen4_moe"
+      },
+      "training_corpus": {
+        "path": "data/gen83_12b_dense_corpus.jsonl",
+        "sha256": "91768e0d8ff42a422ee41ac5a0d5b403c76cd326ca8f48e7c4215a56a41b4c02",
+        "rows": 729,
+        "train_rows": 649,
+        "val_rows": 80,
+        "supersedes_sha256": "c60cd5fe8f39f3a0c79a120d3c9605431288dd7a644e9f2e92889a268478efab",
+        "sources": [
+          "data/lxe_inference_techniques_pairs.jsonl",
+          "data/applesilicon_m5m6_specialist_pairs.jsonl",
+          "data/agentic_safety_calib.jsonl",
+          "general-5-shaped synthetic rows (seeded)"
+        ]
+      },
+      "forge_run": {
+        "receipt_path": "data/receipts/gen83_35b_a3b_forge_receipt.json",
+        "receipt_sha256": "1df7318316ee8117ed8667f06b4f85fe0e938831f4b6b916574408b39de3615d",
+        "forge_job_id": "dh-57db786d6e114a63996f13a84abecf54",
+        "adapter_sha256": "ac7eedc81d350155cc7ce0148cfa599de9446f25075d10a1216b81eb11770bf9",
+        "trained_corpus_sha256": "c60cd5fe8f39f3a0c79a120d3c9605431288dd7a644e9f2e92889a268478efab",
+        "corpus_matches_run_config": false,
+        "final_train_loss": 1.709399,
+        "eval_loss": 1.966571,
+        "optimizer_steps": 82
+      },
+      "quant_smoke": {
+        "receipt_path": "data/receipts/gen83_35b_a3b_quant_smoke.json",
+        "receipt_sha256": "7ad62b137ea8940cc6474ab4ed9f583f52fcca1d2e0d7fc1e9e727095bde7b02",
+        "adapter_sha256": "ac7eedc81d350155cc7ce0148cfa599de9446f25075d10a1216b81eb11770bf9",
+        "mlx_exit_code": 0,
+        "gguf_exit_code": 0
+      },
+      "pinned_candidate_receipt": "data/receipts/gen83/35b-a3b/receipt.json",
+      "pinned_baseline_receipt": "data/receipts/gen82/35b-a3b/receipt.json",
+      "promotion_gate": {
+        "family": "35B-A3B",
+        "state": "unevaluated",
+        "decision": "hold",
+        "reasons": [
+          "no candidate receipt at the pinned path data/receipts/gen83/35b-a3b/receipt.json"
+        ],
+        "optbench": {},
+        "floors": {},
+        "prefix_leaks": null,
+        "artifact_sha256": null,
+        "receipt_sha256": null
+      },
+      "standing_card": {
+        "facts_path": "data/model-cards/35B.facts.json",
+        "card_path": "data/model-cards/35B/README.md",
+        "present": true,
+        "template_verified": true,
+        "card_sha256": "2840cf92fb9f3a7775505dfbb4c69d04963595656a52316cdd22c2629bf9bf0a",
+        "verified_gen83_eval": false,
+        "facts_source": "the documented G43 example receipt (docs/g43-hf-release-tag.md), not a measured run; the trusted full-157 evaluator's receipt replaces these facts before a real release"
+      }
+    },
+    "30B-Dense": {
+      "family": "30B-Dense",
+      "release_model": "30B-Dense",
+      "parameters": "30B",
+      "architecture": "Dense",
+      "run_config_path": "configs/gen83-30b-dense-run.json",
+      "run_config_sha256": "b3492f6cdcf4a235625bebb37b7ab161876b504584fc1b38993663cd9b0b94f9",
+      "base_model": {
+        "repo": "meta-models/Muse-Glimmer-1.5-30B",
+        "revision": "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+        "license": "apache-2.0",
+        "architectures": [
+          "MuseGlimmerForConditionalGeneration"
+        ],
+        "model_type": "muse_glimmer"
+      },
+      "training_corpus": {
+        "path": "data/gen83_30b_dense_corpus.jsonl",
+        "sha256": "b54b32c168a24e7c1eda990bdab7de6bd456995ff10a649902d0146aebc34163",
+        "rows": 769,
+        "train_rows": 689,
+        "val_rows": 80,
+        "supersedes_sha256": null,
+        "sources": [
+          "data/lxe_inference_techniques_pairs.jsonl",
+          "data/applesilicon_m5m6_specialist_pairs.jsonl",
+          "data/agentic_safety_calib.jsonl",
+          "general-5-shaped synthetic rows (seeded)"
+        ]
+      },
+      "forge_run": {
+        "receipt_path": "data/receipts/gen83_30b_dense_forge_receipt.json",
+        "receipt_sha256": "4e66084e612444e5c2cb8af430e85066b6eedd4ca948e9a230a4813476a369ec",
+        "forge_job_id": "dh-7e03c742efd047a282fc0b1130a1331c",
+        "adapter_sha256": "6eaea6b0ae71efb0c9a271b225d31e7fcfe254117d9fe09ed21c85edc880b89a",
+        "trained_corpus_sha256": "b54b32c168a24e7c1eda990bdab7de6bd456995ff10a649902d0146aebc34163",
+        "corpus_matches_run_config": true,
+        "final_train_loss": 2.025098,
+        "eval_loss": 1.955723,
+        "optimizer_steps": 87
+      },
+      "quant_smoke": null,
+      "pinned_candidate_receipt": "data/receipts/gen83/30b-dense/receipt.json",
+      "pinned_baseline_receipt": "data/receipts/gen82/30b-dense/receipt.json",
+      "promotion_gate": {
+        "family": "30B-Dense",
+        "state": "unevaluated",
+        "decision": "hold",
+        "reasons": [
+          "no candidate receipt at the pinned path data/receipts/gen83/30b-dense/receipt.json"
+        ],
+        "optbench": {},
+        "floors": {},
+        "prefix_leaks": null,
+        "artifact_sha256": null,
+        "receipt_sha256": null
+      },
+      "standing_card": {
+        "facts_path": "data/model-cards/30B-Dense.facts.json",
+        "card_path": "data/model-cards/30B-Dense/README.md",
+        "present": true,
+        "template_verified": true,
+        "card_sha256": "9a137b793ec730bac0bd0a5f770e1dacbb241e0ceafd9b5cb265ec9eac40d370",
+        "verified_gen83_eval": false,
+        "facts_source": "the documented G43 example receipt (docs/g43-hf-release-tag.md), not a measured run; the trusted full-157 evaluator's receipt replaces these facts before a real release"
+      }
+    },
+    "12B-Dense": {
+      "family": "12B-Dense",
+      "release_model": "12B-Dense",
+      "parameters": "12B",
+      "architecture": "Dense",
+      "run_config_path": "configs/gen83-12b-dense-run.json",
+      "run_config_sha256": "4bb05719ebda8e61c3875f900f61226cb1022430f78be105ecf6045736cca498",
+      "base_model": {
+        "repo": "google/gemma-4-12B-it",
+        "revision": "43c9d014b231474fa7212dbb48a762566c2b255d",
+        "license": "apache-2.0",
+        "architectures": [
+          "Gemma4UnifiedForConditionalGeneration"
+        ],
+        "model_type": "gemma4_unified"
+      },
+      "training_corpus": {
+        "path": "data/gen83_12b_dense_corpus.jsonl",
+        "sha256": "91768e0d8ff42a422ee41ac5a0d5b403c76cd326ca8f48e7c4215a56a41b4c02",
+        "rows": 729,
+        "train_rows": 649,
+        "val_rows": 80,
+        "supersedes_sha256": "c60cd5fe8f39f3a0c79a120d3c9605431288dd7a644e9f2e92889a268478efab",
+        "sources": [
+          "data/lxe_inference_techniques_pairs.jsonl",
+          "data/applesilicon_m5m6_specialist_pairs.jsonl",
+          "data/agentic_safety_calib.jsonl",
+          "general-5-shaped synthetic rows (seeded)"
+        ]
+      },
+      "forge_run": {
+        "receipt_path": "data/receipts/gen83_12b_dense_forge_receipt.json",
+        "receipt_sha256": "5b01183c259d62ec25bcdc22be2a2f3ead10eb62bbe2a651e11c6b7434f7f237",
+        "forge_job_id": "dh-3de9aac8acc644fb844ba32e0d0ad1f8",
+        "adapter_sha256": "63df10abd2b70d0e403613f55abb0a40456eb4d1da921b020f8b91fa837a2fe0",
+        "trained_corpus_sha256": "c60cd5fe8f39f3a0c79a120d3c9605431288dd7a644e9f2e92889a268478efab",
+        "corpus_matches_run_config": false,
+        "final_train_loss": 2.159761,
+        "eval_loss": 2.400856,
+        "optimizer_steps": 82
+      },
+      "quant_smoke": {
+        "receipt_path": "data/receipts/gen83_12b_dense_quant_smoke.json",
+        "receipt_sha256": "1d10a784199607706a0c6182fe07c0517cdcc3d8717542c3d1da9381501f68ab",
+        "adapter_sha256": "63df10abd2b70d0e403613f55abb0a40456eb4d1da921b020f8b91fa837a2fe0",
+        "mlx_exit_code": 0,
+        "gguf_exit_code": 0
+      },
+      "pinned_candidate_receipt": "data/receipts/gen83/12b-dense/receipt.json",
+      "pinned_baseline_receipt": "data/receipts/gen82/12b-dense/receipt.json",
+      "promotion_gate": {
+        "family": "12B-Dense",
+        "state": "unevaluated",
+        "decision": "hold",
+        "reasons": [
+          "no candidate receipt at the pinned path data/receipts/gen83/12b-dense/receipt.json"
+        ],
+        "optbench": {},
+        "floors": {},
+        "prefix_leaks": null,
+        "artifact_sha256": null,
+        "receipt_sha256": null
+      },
+      "standing_card": {
+        "facts_path": "data/model-cards/12B-Dense.facts.json",
+        "card_path": "data/model-cards/12B-Dense/README.md",
+        "present": true,
+        "template_verified": true,
+        "card_sha256": "92285913a2b058e40aed14f0fb78b113de0fa9216aee8201a4188837146dfc57",
+        "verified_gen83_eval": false,
+        "facts_source": "the documented G43 example receipt (docs/g43-hf-release-tag.md), not a measured run; the trusted full-157 evaluator's receipt replaces these facts before a real release"
+      }
+    }
+  },
+  "populated_cards": {},
+  "next_step": "Once all three Gen-8.3 candidate bundles (data/receipts/gen83/<family>/receipt.json) and Gen-8.2 baseline bundles (data/receipts/gen82/<family>/receipt.json) pass scripts/gen83_ci_gate.py, run: python3 scripts/gen83_populate_model_cards.py populate --out-dir <dir>"
+}

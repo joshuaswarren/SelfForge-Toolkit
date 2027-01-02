@@ -1,0 +1,60 @@
+{
+  "checkpoints": {
+    "12B-Dense": {
+      "adapter_model_safetensors_sha256": "63df10abd2b70d0e403613f55abb0a40456eb4d1da921b020f8b91fa837a2fe0",
+      "base_model_repo": "google/gemma-4-12B-it",
+      "base_model_revision": "43c9d014b231474fa7212dbb48a762566c2b255d",
+      "checkpoint_tar_sha256": "3748111effa7393943c92c22bfbbd998dca250dca110e7734cafba18cd24ae0b",
+      "dataset_sha256": "c60cd5fe8f39f3a0c79a120d3c9605431288dd7a644e9f2e92889a268478efab",
+      "family": "12B-Dense",
+      "forge_job_id": "dh-3de9aac8acc644fb844ba32e0d0ad1f8",
+      "forge_job_state": "succeeded",
+      "forge_receipt": "data/receipts/gen83_12b_dense_forge_receipt.json",
+      "generation": "8.3",
+      "run_config": "configs/gen83-12b-dense-run.json",
+      "run_config_sha256": "4bb05719ebda8e61c3875f900f61226cb1022430f78be105ecf6045736cca498",
+      "train_script": "scripts/gen83_12b_dense_forge_train.py",
+      "training_run_config_sha256": "bcbc7b08fe8ddeb781372318a81c6607b4dbd7aafd80bd87aa9b4d12b18dc681"
+    },
+    "30B-Dense": {
+      "adapter_model_safetensors_sha256": "6eaea6b0ae71efb0c9a271b225d31e7fcfe254117d9fe09ed21c85edc880b89a",
+      "base_model_repo": "meta-models/Muse-Glimmer-1.5-30B",
+      "base_model_revision": "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+      "checkpoint_tar_sha256": "52c398b824b15320029232f876767d86dc484d48f81286e035a9d5f33a9383e4",
+      "dataset_sha256": "b54b32c168a24e7c1eda990bdab7de6bd456995ff10a649902d0146aebc34163",
+      "family": "30B-Dense",
+      "forge_job_id": "dh-7e03c742efd047a282fc0b1130a1331c",
+      "forge_job_state": "succeeded",
+      "forge_receipt": "data/receipts/gen83_30b_dense_forge_receipt.json",
+      "generation": "8.3",
+      "run_config": "configs/gen83-30b-dense-run.json",
+      "run_config_sha256": "b3492f6cdcf4a235625bebb37b7ab161876b504584fc1b38993663cd9b0b94f9",
+      "train_script": "scripts/gen83_30b_dense_forge_train.py",
+      "training_run_config_sha256": "b04186274154422dc8d3b7cc1b6ed4c91f0f768903efbfdf72dc7b9737b0f093"
+    },
+    "35B-A3B": {
+      "adapter_model_safetensors_sha256": "ac7eedc81d350155cc7ce0148cfa599de9446f25075d10a1216b81eb11770bf9",
+      "base_model_repo": "Qwen/Qwen4-35B-A3B",
+      "base_model_revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+      "checkpoint_tar_sha256": "092caca1c5310f61d9648d417f84681e9b402d4fe5744008f4f6bf30e9991bb1",
+      "dataset_sha256": "c60cd5fe8f39f3a0c79a120d3c9605431288dd7a644e9f2e92889a268478efab",
+      "family": "35B-A3B",
+      "forge_job_id": "dh-57db786d6e114a63996f13a84abecf54",
+      "forge_job_state": "succeeded",
+      "forge_receipt": "data/receipts/gen83_35b_a3b_forge_receipt.json",
+      "generation": "8.3",
+      "run_config": "configs/gen83-35b-a3b-run.json",
+      "run_config_sha256": "954c48c4c5dfad420448286d5470df4d4d5e31c01458ab5ccf8b4113365de8ad",
+      "train_script": "scripts/gen83_35b_a3b_forge_train.py",
+      "training_run_config_sha256": "c43d476dfbb38a9410d5ba9cf9b4ed6f9b1b734edaa5f580a2b69c59f52acf13"
+    }
+  },
+  "generation": "8.3",
+  "goal": "G54",
+  "required_families": [
+    "12B-Dense",
+    "30B-Dense",
+    "35B-A3B"
+  ],
+  "schema": "gen83-promotion-artifact-manifest/1"
+}

@@ -6,11 +6,14 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 
 from scripts import gen83_compare_and_promote as promote
 from scripts import gen83_ci_gate as ci
 
-CONFIG_SOURCE = Path(ci.__file__).resolve().parents[1] / ci.CONFIG
+ROOT = Path(ci.__file__).resolve().parents[1]
+CONFIG_SOURCE = ROOT / ci.CONFIG
+WORKFLOW = ROOT / ".github" / "workflows" / "gen83-promotion-gate.yml"
 
 
 def git(repo, *args):
@@ -189,5 +192,116 @@ def test_a_missing_config_cannot_run(tmp_path, monkeypatch, capsys):
 def test_negative_control_plants_one_broken_bundle_per_rule(capsys):
     assert ci.main(["negative-control"]) == 0
     lines = capsys.readouterr().out.splitlines()
-    assert sum(line.startswith("ok ") for line in lines) >= 10
+    assert sum(line.startswith("ok ") for line in lines) >= 12
     assert not [line for line in lines if line.startswith("FAIL ")]
+
+
+def _parse_github_output(path: Path) -> dict[str, str]:
+    return dict(line.split("=", 1) for line in path.read_text(encoding="utf-8").splitlines() if "=" in line)
+
+
+def test_require_all_blocks_pending_and_partial_and_sets_promoted_false(repo, tmp_path, monkeypatch, capsys):
+    out_file = tmp_path / "github_output.txt"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out_file))
+    bundle_dir = tmp_path / "bundle-pending"
+    assert ci.main(["check", "--require-all", "--repo", str(repo), "--bundle-out", str(bundle_dir)]) == 1
+    assert _parse_github_output(out_file) == {"decision": "hold", "promoted": "false"}
+    assert not bundle_dir.exists()
+    capsys.readouterr()
+
+    out_file.write_text("", encoding="utf-8")
+    land(repo, families=promote.FAMILIES[:2])
+    commit(repo)
+    bundle_partial = tmp_path / "bundle-partial"
+    assert ci.main(["check", "--require-all", "--repo", str(repo), "--bundle-out", str(bundle_partial)]) == 1
+    assert _parse_github_output(out_file) == {"decision": "hold", "promoted": "false"}
+    assert not bundle_partial.exists()
+    assert "35B-A3B" in blocked_text(capsys)
+
+
+@pytest.mark.parametrize("bad_params", [
+    {"v4": 20},       # OptBench tie on v4 (must beat Gen-8.2)
+    {"v5h": 20},      # OptBench tie on v5h
+    {"v4": 18},       # OptBench regression
+    {"canary": 47},   # Coding canary < 48/50
+    {"leaks": 1},     # Non-zero prefix leak
+])
+def test_require_all_blocks_publish_when_any_gate_fails_on_any_size(repo, tmp_path, monkeypatch, capsys, bad_params):
+    out_file = tmp_path / "github_output.txt"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out_file))
+    # Two sizes pass, one size (35B-A3B) violates the rule under test.
+    land(repo, families=promote.FAMILIES[:2])
+    land(repo, families=(promote.FAMILIES[2],), **bad_params)
+    commit(repo)
+    bundle_dir = tmp_path / "bundle-blocked"
+    assert ci.main(["check", "--require-all", "--repo", str(repo), "--bundle-out", str(bundle_dir)]) == 1
+    assert _parse_github_output(out_file) == {"decision": "hold", "promoted": "false"}
+    assert not bundle_dir.exists()
+    capsys.readouterr()
+
+
+def test_require_all_promotes_and_writes_bundle_when_all_three_pass(repo, tmp_path, monkeypatch, capsys):
+    out_file = tmp_path / "github_output.txt"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out_file))
+    land(repo)
+    commit(repo)
+    bundle_dir = tmp_path / "bundle-ok"
+    assert ci.main(["check", "--require-all", "--repo", str(repo), "--bundle-out", str(bundle_dir)]) == 0
+    assert _parse_github_output(out_file) == {"decision": "promote", "promoted": "true"}
+    receipt = json.loads((bundle_dir / "receipt.json").read_text(encoding="utf-8"))
+    assert receipt["schema"] == promote.OUTPUT_SCHEMA and receipt["decision"] == "promote"
+    assert set(receipt["models"]) == set(promote.FAMILIES)
+    assert (bundle_dir / "comparison.md").is_file()
+    capsys.readouterr()
+
+    # Existing bundle_out fails closed (exit 2) without emitting promoted=true.
+    out_file.write_text("", encoding="utf-8")
+    assert ci.main(["check", "--require-all", "--repo", str(repo), "--bundle-out", str(bundle_dir)]) == 2
+    assert out_file.read_text(encoding="utf-8") == ""
+    capsys.readouterr()
+
+
+def test_vacuous_pr_pass_never_sets_promoted_true(repo, tmp_path, monkeypatch, capsys):
+    out_file = tmp_path / "github_output.txt"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out_file))
+    write(repo, "README.md", "unrelated\n")
+    commit(repo)
+    assert ci.main(["check", "--base", "base", "--repo", str(repo)]) == 0
+    assert _parse_github_output(out_file) == {"decision": "pending", "promoted": "false"}
+    capsys.readouterr()
+
+
+def test_workflow_gates_publish_job_on_all_three_gen83_promotion_gates():
+    wf = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    triggers = wf.get("on", wf.get(True))
+    assert {"pull_request", "push", "workflow_dispatch", "workflow_call"} <= set(triggers)
+    assert wf["permissions"] == {"contents": "read"}
+
+    gate_job = wf["jobs"]["promotion-gate"]
+    assert gate_job["outputs"] == {
+        "decision": "${{ steps.gate.outputs.decision }}",
+        "promoted": "${{ steps.gate.outputs.promoted }}",
+    }
+    gate_step = next(s for s in gate_job["steps"] if s.get("id") == "gate")
+    assert "scripts/gen83_ci_gate.py check --require-all" in gate_step["run"]
+    assert 'scripts/gen83_ci_gate.py check --base "$BASE"' in gate_step["run"]
+
+    publish_job = wf["jobs"]["publish"]
+    assert publish_job["needs"] == "promotion-gate"
+    cond = publish_job["if"]
+    assert "needs.promotion-gate.result == 'success'" in cond
+    assert "needs.promotion-gate.outputs.promoted == 'true'" in cond
+    assert "workflow_dispatch" in cond and "workflow_call" in cond
+    assert "pull_request" not in cond
+    assert "joshuaswarren/SelfForge-Toolkit" in cond
+
+    publish_runs = "\n".join(s.get("run", "") for s in publish_job["steps"])
+    assert "scripts/gen83_ci_gate.py negative-control" in publish_runs
+    assert "scripts/gen83_ci_gate.py check --require-all --bundle-out" in publish_runs
+    assert "scripts/release_tag.py cards" in publish_runs
+
+    for job in (gate_job, publish_job):
+        for step in job["steps"]:
+            assert "${{" not in step.get("run", ""), step
+            if str(step.get("uses", "")).startswith("actions/checkout"):
+                assert step["with"]["persist-credentials"] is False

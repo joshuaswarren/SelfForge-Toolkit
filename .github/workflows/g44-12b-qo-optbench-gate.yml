@@ -29,7 +29,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: negative-control (planted regressions and tampered receipts must fail)
+      - name: negative-control (synthetic fixtures only — not measured 12B scores)
         run: python3 scripts/g44_optbench_ci_gate.py negative-control
       - name: check 12B q/o r=6/8 combined OptBench score >= 133/157
         env:

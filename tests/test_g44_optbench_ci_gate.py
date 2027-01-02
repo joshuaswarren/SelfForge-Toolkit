@@ -40,15 +40,16 @@ def config_text(min_combined_157=None):
     return json.dumps(config) + "\n"
 
 
-def land_baseline(repo, *, combined=133):
+def land_baseline(repo, *, combined=133, fixture=False):
     gate._bundle(
         repo / "data" / "receipts" / "gen83-12b-dense-evidence" / "gen82-12b-dense",
         combined=combined,
+        fixture=fixture,
     )
 
 
 def land_candidate(repo, variant, *, combined=133, family="12B-Dense",
-                   lora_rank=None, lora_targets=("q_proj", "o_proj")):
+                   lora_rank=None, lora_targets=("q_proj", "o_proj"), fixture=False):
     rank = 6 if variant == "12b-qo-r6" else 8
     gate._bundle(
         repo / "data" / "receipts" / "g44" / variant,
@@ -56,6 +57,7 @@ def land_candidate(repo, variant, *, combined=133, family="12B-Dense",
         family=family,
         lora_rank=rank if lora_rank is None else lora_rank,
         lora_targets=list(lora_targets),
+        fixture=fixture,
     )
 
 
@@ -82,6 +84,7 @@ def test_real_repo_baseline_passes_gate(capsys):
     parsed = {row["name"]: row for row in rows(capsys)}
     assert parsed["baseline"]["decision"] == "pass"
     assert parsed["baseline"]["combined_157"] == 133
+    assert parsed["baseline"]["evidence_kind"] == "measured"
 
 
 def test_candidates_at_and_above_133_pass(repo, capsys):
@@ -250,8 +253,98 @@ def test_broken_or_missing_config_exits_2(tmp_path, monkeypatch, capsys):
 def test_negative_control_catches_every_planted_violation(capsys):
     assert gate.main(["negative-control"]) == 0
     lines = capsys.readouterr().out.splitlines()
-    assert sum(line.startswith("ok ") for line in lines) >= 12
+    assert any("synthetic fixtures only" in line and "not measured 12B scores" in line for line in lines)
+    ok_lines = [line for line in lines if line.startswith("ok ")]
+    assert len(ok_lines) >= 18
+    assert all("fixture:" in line and "synthetic fixture, not a measured 12B score" in line for line in ok_lines)
+    required_cases = {
+        "fixture:valid-133": "decision=pass",
+        "fixture:score-132": "decision=fail",
+        "fixture:missing-receipt": "decision=fail",
+        "fixture:skipped-row": "decision=fail",
+        "fixture:skipped-summary": "decision=fail",
+        "fixture:errored-row": "decision=fail",
+        "fixture:errored-summary": "decision=fail",
+        "fixture:rejected-as-measured": "decision=fail",
+    }
+    for case_name, want_decision in required_cases.items():
+        assert any(f"ok {case_name}: {want_decision}" in line for line in ok_lines), (
+            f"missing expected negative-control line for {case_name}"
+        )
     assert not [line for line in lines if line.startswith("FAIL ")]
+
+
+def test_skipped_or_errored_task_rows_fail_even_above_133(repo, capsys):
+    land_candidate(repo, "12b-qo-r6", combined=140)
+    r6_v4 = repo / "data/receipts/g44/12b-qo-r6/eval/optbench_v4.jsonl"
+    v4_rows = [json.loads(line) for line in r6_v4.read_text(encoding="utf-8").splitlines() if line.strip()]
+    v4_rows[-1]["skipped"] = True
+    r6_v4.write_text("".join(json.dumps(r) + "\n" for r in v4_rows), encoding="utf-8")
+
+    land_candidate(repo, "12b-qo-r8", combined=140)
+    r8_v5h = repo / "data/receipts/g44/12b-qo-r8/eval/optbench_v5h.jsonl"
+    v5h_rows = [json.loads(line) for line in r8_v5h.read_text(encoding="utf-8").splitlines() if line.strip()]
+    v5h_rows[-1]["error"] = "verifier worker timed out"
+    r8_v5h.write_text("".join(json.dumps(r) + "\n" for r in v5h_rows), encoding="utf-8")
+    commit(repo)
+
+    assert gate.main(["check", "--base", "base", "--repo", str(repo)]) == 1
+    parsed = {row["name"]: row for row in rows(capsys)}
+    assert parsed["12b-qo-r6"]["decision"] == "fail"
+    assert "skipped" in "; ".join(parsed["12b-qo-r6"]["reasons"])
+    assert parsed["12b-qo-r8"]["decision"] == "fail"
+    assert "errored" in "; ".join(parsed["12b-qo-r8"]["reasons"])
+
+
+def test_skipped_or_errored_status_verdict_and_summary_counts_fail(repo, capsys):
+    land_candidate(repo, "12b-qo-r6", combined=135)
+    r6_canary = repo / "data/receipts/g44/12b-qo-r6/eval/coding_canary_50.jsonl"
+    c_rows = [json.loads(line) for line in r6_canary.read_text(encoding="utf-8").splitlines() if line.strip()]
+    c_rows[0]["status"] = "skipped"
+    r6_canary.write_text("".join(json.dumps(r) + "\n" for r in c_rows), encoding="utf-8")
+
+    land_candidate(repo, "12b-qo-r8", combined=135)
+    r8_sum_path = repo / "data/receipts/g44/12b-qo-r8/eval/summary.json"
+    r8_sum = json.loads(r8_sum_path.read_text(encoding="utf-8"))
+    r8_sum["combined_157"]["errored"] = 1
+    r8_sum_path.write_text(json.dumps(r8_sum) + "\n", encoding="utf-8")
+    commit(repo)
+
+    assert gate.main(["check", "--base", "base", "--repo", str(repo)]) == 1
+    parsed = {row["name"]: row for row in rows(capsys)}
+    assert parsed["12b-qo-r6"]["decision"] == "fail"
+    assert "skipped" in "; ".join(parsed["12b-qo-r6"]["reasons"])
+    assert parsed["12b-qo-r8"]["decision"] == "fail"
+    assert "errored" in "; ".join(parsed["12b-qo-r8"]["reasons"])
+
+
+def test_zero_skipped_and_zero_errored_fields_pass(repo, capsys):
+    land_candidate(repo, "12b-qo-r6", combined=133)
+    sum_path = repo / "data/receipts/g44/12b-qo-r6/eval/summary.json"
+    summary = json.loads(sum_path.read_text(encoding="utf-8"))
+    summary["combined_157"].update(skipped=0, errored=0, errors=0)
+    sum_path.write_text(json.dumps(summary) + "\n", encoding="utf-8")
+    v4_path = repo / "data/receipts/g44/12b-qo-r6/eval/optbench_v4.jsonl"
+    v4_rows = [json.loads(line) for line in v4_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    v4_rows[0].update(skipped=False, error=None)
+    v4_path.write_text("".join(json.dumps(r) + "\n" for r in v4_rows), encoding="utf-8")
+    commit(repo)
+
+    assert gate.main(["check", "--base", "base", "--repo", str(repo)]) == 0
+    parsed = {row["name"]: row for row in rows(capsys)}
+    assert parsed["12b-qo-r6"]["decision"] == "pass"
+    assert parsed["12b-qo-r6"]["evidence_kind"] == "measured"
+
+
+def test_fixture_labelled_receipt_is_rejected_by_check_mode(repo, capsys):
+    land_candidate(repo, "12b-qo-r6", combined=140, fixture=True)
+    commit(repo)
+
+    assert gate.main(["check", "--base", "base", "--repo", str(repo)]) == 1
+    parsed = {row["name"]: row for row in rows(capsys)}
+    assert parsed["12b-qo-r6"]["decision"] == "fail"
+    assert parsed["12b-qo-r6"]["evidence_kind"] == "fixture"
+    assert "fixture receipt cannot be reported as a measured 12B score" in "; ".join(parsed["12b-qo-r6"]["reasons"])
 
 
 def test_candidates_cannot_share_artifact_sha256(repo, capsys):
@@ -324,7 +417,7 @@ def test_baseline_retarget_cannot_launder_pinned_baseline_artifact_digest(repo, 
     orig_base = json.loads(
         (repo / "data/receipts/gen83-12b-dense-evidence/gen82-12b-dense/receipt.json").read_text(encoding="utf-8")
     )
-    gate._bundle(repo / "data/receipts/alt-baseline", combined=133)
+    gate._bundle(repo / "data/receipts/alt-baseline", combined=133, fixture=False)
     cfg = json.loads((repo / gate.CONFIG).read_text(encoding="utf-8"))
     cfg["baseline"] = "data/receipts/alt-baseline/receipt.json"
     write(repo, gate.CONFIG, cfg)

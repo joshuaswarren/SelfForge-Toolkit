@@ -45,15 +45,78 @@ COMBINED_TOTAL = sum(len(ids) for ids in promote.EXPECTED.values())
 DEFAULT_MIN_COMBINED_157 = 133
 REQUIRED_TARGETS = ("q_proj", "o_proj")
 REQUIRED_VARIANTS = {"12b-qo-r6": 6, "12b-qo-r8": 8}
+_BAD_STATUSES = frozenset({"skip", "skipped", "error", "errored", "incomplete", "aborted", "timeout"})
+_FIXTURE_KINDS = frozenset({"fixture", "synthetic", "mock", "negative-control"})
 
 
-def _check_targets(value: Any, label: str) -> list[str]:
+def _check_targets(
+    value: Any, label: str, *, expected: tuple[str, ...] | list[str] = REQUIRED_TARGETS
+) -> list[str]:
+    want = list(expected)
     promote._require(
-        isinstance(value, list) and len(value) == len(REQUIRED_TARGETS)
-        and all(isinstance(t, str) for t in value) and set(value) == set(REQUIRED_TARGETS),
-        f"{label} must be exactly {list(REQUIRED_TARGETS)}",
+        isinstance(value, list) and len(value) == len(want)
+        and all(isinstance(t, str) for t in value) and set(value) == set(want),
+        f"{label} must be exactly {want}",
     )
     return list(value)
+
+
+def _is_nonzero_count_or_flag(value: Any) -> bool:
+    if value is None or value is False:
+        return False
+    if type(value) is int:
+        return value != 0
+    if isinstance(value, (list, dict, str)):
+        return bool(value)
+    return True
+
+
+def _check_status_and_counts(doc: dict[str, Any], where: str) -> None:
+    status = doc.get("status")
+    promote._require(
+        not (isinstance(status, str) and status.strip().lower() in _BAD_STATUSES),
+        f"{where}: invalid status {status!r} (skipped or errored)",
+    )
+    verdict = doc.get("verdict")
+    promote._require(
+        not (isinstance(verdict, str) and verdict.strip().lower() in _BAD_STATUSES),
+        f"{where}: invalid verdict {verdict!r} (skipped or errored)",
+    )
+    for key in ("skipped", "skip"):
+        promote._require(
+            not _is_nonzero_count_or_flag(doc.get(key)),
+            f"{where}: skipped case(s) not allowed ({key}={doc.get(key)!r})",
+        )
+    for key in ("errored", "errors", "error"):
+        promote._require(
+            not _is_nonzero_count_or_flag(doc.get(key)),
+            f"{where}: errored case(s) not allowed ({key}={doc.get(key)!r})",
+        )
+
+
+def _check_no_skipped_or_errored(run: promote.EvalRun) -> None:
+    _check_status_and_counts(run.receipt, "receipt")
+    _check_status_and_counts(run.summary, "eval_summary")
+    for key in (*promote.EXPECTED, COMBINED):
+        section = run.summary.get(key)
+        if isinstance(section, dict):
+            _check_status_and_counts(section, f"eval_summary.{key}")
+    for suite, suite_rows in run.rows.items():
+        for task_id, row in suite_rows.items():
+            _check_status_and_counts(row, f"{suite}:{task_id}")
+
+
+def _is_fixture(receipt: dict[str, Any], summary: dict[str, Any]) -> bool:
+    for doc in (receipt, summary):
+        for key in ("fixture", "synthetic", "is_fixture"):
+            val = doc.get(key)
+            if val is True or (isinstance(val, str) and val.strip().lower() not in ("", "false", "0", "no")):
+                return True
+        for key in ("evidence_kind", "kind", "source"):
+            val = doc.get(key)
+            if isinstance(val, str) and val.strip().lower() in _FIXTURE_KINDS:
+                return True
+    return False
 
 
 def load_config(text: str, where: str) -> dict[str, Any]:
@@ -130,6 +193,7 @@ def _pinned_baseline_sha(repo: Path, base: str, pinned: dict[str, Any] | None) -
 
 
 def _check_bundle_containment(path: Path, summary_rel: Any) -> None:
+    promote._require(not path.parent.is_symlink(), "receipt directory must not be a symlink")
     promote._require(
         isinstance(summary_rel, str) and ".." not in Path(summary_rel).parts,
         "eval_summary must stay inside the receipt directory",
@@ -155,6 +219,7 @@ def evaluate_receipt(
     lora_rank: int | None = None,
     lora_targets: tuple[str, ...] | list[str] | None = None,
     disallow_artifact_sha256s: dict[str, str] | None = None,
+    allow_fixture: bool = False,
 ) -> dict[str, Any]:
     """Validate one full-157 receipt bundle and enforce the combined score floor."""
     reasons: list[str] = []
@@ -162,10 +227,11 @@ def evaluate_receipt(
     combined: int | None = None
     artifact_sha: str | None = None
     receipt_sha: str | None = None
+    evidence_kind: str | None = None
 
     if not path.is_file():
         return {
-            "name": name, "state": "missing", "decision": "fail",
+            "name": name, "state": "missing", "decision": "fail", "evidence_kind": None,
             "combined_157": None, "min_combined_157": min_score, "combined_total": COMBINED_TOTAL,
             "suites": {}, "reasons": [f"missing receipt at {path}"],
             "artifact_sha256": None, "receipt_sha256": None,
@@ -175,11 +241,16 @@ def evaluate_receipt(
         run = promote.load_eval_run(path)
         artifact_sha = run.evidence["artifact_sha256"]
         receipt_sha = run.evidence["receipt_sha256"]
+        is_fixture = _is_fixture(run.receipt, run.summary)
+        evidence_kind = "fixture" if is_fixture else "measured"
+        if is_fixture and not allow_fixture:
+            raise ValueError("fixture receipt cannot be reported as a measured 12B score")
         promote._require(
             run.receipt.get("schema") == promote.INPUT_SCHEMA,
             f"expected schema {promote.INPUT_SCHEMA}, got {run.receipt.get('schema')!r}",
         )
         _check_bundle_containment(path, run.receipt.get("eval_summary"))
+        _check_no_skipped_or_errored(run)
         promote._require(run.receipt.get("family") == FAMILY, f"expected family {FAMILY}, got {run.receipt.get('family')!r}")
         if disallow_artifact_sha256s and artifact_sha in disallow_artifact_sha256s:
             raise ValueError(f"candidate artifact_sha256 must differ from {disallow_artifact_sha256s[artifact_sha]}")
@@ -188,7 +259,7 @@ def evaluate_receipt(
             promote._require(type(got_rank) is int and got_rank == lora_rank,
                              f"lora_rank must be {lora_rank}, got {got_rank!r}")
         if lora_targets is not None:
-            _check_targets(run.receipt.get("lora_targets"), "lora_targets")
+            _check_targets(run.receipt.get("lora_targets"), "lora_targets", expected=lora_targets)
         suites = {suite: run.summary[suite]["passed"] for suite in promote.EXPECTED}
         combined = sum(suites.values())
         promote.check_counts(run.summary.get(COMBINED), COMBINED, COMBINED_TOTAL, combined)
@@ -200,6 +271,7 @@ def evaluate_receipt(
 
     return {
         "name": name, "state": "evaluated", "decision": "fail" if reasons else "pass",
+        "evidence_kind": evidence_kind,
         "combined_157": combined, "min_combined_157": min_score, "combined_total": COMBINED_TOTAL,
         "suites": suites, "reasons": reasons,
         "artifact_sha256": artifact_sha, "receipt_sha256": receipt_sha,
@@ -220,7 +292,12 @@ def summarize(rows: list[dict[str, Any]], failed: list[str]) -> None:
         "|---|---|---|---:|---:|---|",
     ]
     for row in rows:
-        score = f"{row['combined_157']}/{row['combined_total']}" if row["combined_157"] is not None else "n/a"
+        if row.get("evidence_kind") == "fixture":
+            score = "fixture (not measured)"
+        elif row["combined_157"] is not None:
+            score = f"{row['combined_157']}/{row['combined_total']}"
+        else:
+            score = "n/a"
         notes = "; ".join(row["reasons"]) if row["reasons"] else "ok"
         lines.append(
             f"| {row['name']} | {row['state']} | {row['decision'].upper()} | "
@@ -277,14 +354,14 @@ def run_check(repo: Path, base: str) -> int:
                 else f"touched {Path(receipt_rel).parent.as_posix()}/ without {receipt_rel}"
             )
             rows.append({
-                "name": variant, "state": "missing", "decision": "fail",
+                "name": variant, "state": "missing", "decision": "fail", "evidence_kind": None,
                 "combined_157": None, "min_combined_157": min_score, "combined_total": COMBINED_TOTAL,
                 "suites": {}, "reasons": [reason],
                 "artifact_sha256": None, "receipt_sha256": None,
             })
         else:
             rows.append({
-                "name": variant, "state": "pending", "decision": "pending",
+                "name": variant, "state": "pending", "decision": "pending", "evidence_kind": None,
                 "combined_157": None, "min_combined_157": min_score, "combined_total": COMBINED_TOTAL,
                 "suites": {}, "reasons": [], "artifact_sha256": None, "receipt_sha256": None,
             })
@@ -322,12 +399,21 @@ def _bundle(
     family: str = FAMILY,
     lora_rank: int | None = None,
     lora_targets: list[str] | None = None,
+    fixture: bool = True,
 ) -> Path:
-    """Write a valid full-157 receipt bundle for negative-control and tests."""
+    """Write a full-157 receipt bundle for negative-control fixtures and tests.
+
+    By default ``fixture=True`` stamps explicit synthetic-fixture metadata so
+    fixtures are labelled as fixtures and rejected if submitted as measured
+    12B scores.
+    """
     eval_dir = root / "eval"
     eval_dir.mkdir(parents=True, exist_ok=True)
     counts = _split_combined(combined)
-    summary: dict[str, Any] = {"name": "eval"}
+    summary: dict[str, Any] = {"name": "fixture-eval" if fixture else "eval"}
+    if fixture:
+        summary["fixture"] = True
+        summary["evidence_kind"] = "fixture"
     for suite, passing in counts.items():
         id_key = "task_id" if suite in promote.PAIRED else "id"
         suite_rows = []
@@ -349,6 +435,10 @@ def _bundle(
         "artifact_sha256": sha256(f"{root}/{family}/{combined}/{lora_rank}".encode()).hexdigest(),
         "eval_summary": "eval/summary.json",
     }
+    if fixture:
+        receipt["fixture"] = True
+        receipt["evidence_kind"] = "fixture"
+        receipt["fixture_label"] = "synthetic negative-control fixture (not a measured 12B score)"
     if lora_rank is not None:
         receipt["lora_rank"] = lora_rank
     if lora_targets is not None:
@@ -359,75 +449,120 @@ def _bundle(
 
 
 def negative_control() -> int:
-    """Plant one broken receipt per rule and verify each fails before trusting CI."""
+    """Plant synthetic fixture bundles per rule and verify each passes or fails as required.
+
+    All cases use synthetic fixtures labelled as fixtures, never measured 12B scores.
+    """
     failures: list[str] = []
+    print("# G44 negative-control (synthetic fixtures only — not measured 12B scores)")
     with TemporaryDirectory() as tmp:
         root = Path(tmp)
         checks: list[tuple[str, bool, str, dict[str, Any]]] = []
 
         def run_case(name: str, receipt_path: Path, *, want_pass: bool, want_reason: str = "",
                      rank: int | None = 6, targets: tuple[str, ...] | None = REQUIRED_TARGETS,
-                     disallow: dict[str, str] | None = None) -> None:
+                     disallow: dict[str, str] | None = None, allow_fixture: bool = True) -> None:
             row = evaluate_receipt(name, receipt_path, min_score=DEFAULT_MIN_COMBINED_157,
                                    lora_rank=rank, lora_targets=targets,
-                                   disallow_artifact_sha256s=disallow)
+                                   disallow_artifact_sha256s=disallow, allow_fixture=allow_fixture)
             checks.append((name, want_pass, want_reason, row))
 
-        h133 = _bundle(root / "h133", combined=133, lora_rank=6, lora_targets=list(REQUIRED_TARGETS))
-        run_case("honest-133", h133, want_pass=True)
-        run_case("honest-134", _bundle(root / "h134", combined=134, lora_rank=8, lora_targets=list(REQUIRED_TARGETS)),
+        h133 = _bundle(root / "h133", combined=133, lora_rank=6, lora_targets=list(REQUIRED_TARGETS), fixture=True)
+        run_case("fixture:valid-133", h133, want_pass=True)
+        run_case("fixture:valid-134",
+                 _bundle(root / "h134", combined=134, lora_rank=8, lora_targets=list(REQUIRED_TARGETS), fixture=True),
                  want_pass=True, rank=8)
-        run_case("score-132", _bundle(root / "s132", combined=132, lora_rank=6, lora_targets=list(REQUIRED_TARGETS)),
+        run_case("fixture:score-132",
+                 _bundle(root / "s132", combined=132, lora_rank=6, lora_targets=list(REQUIRED_TARGETS), fixture=True),
                  want_pass=False, want_reason="132/157 < 133/157")
+        run_case("fixture:missing-receipt", root / "absent" / "receipt.json",
+                 want_pass=False, want_reason="missing receipt")
 
-        tampered = _bundle(root / "tampered", combined=132, lora_rank=6, lora_targets=list(REQUIRED_TARGETS))
+        skipped_row = _bundle(root / "skipped-row", combined=133, lora_rank=6,
+                              lora_targets=list(REQUIRED_TARGETS), fixture=True)
+        skipped_jsonl = skipped_row.parent / "eval" / "optbench_v4.jsonl"
+        s_rows = [json.loads(line) for line in skipped_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
+        s_rows[-1]["skipped"] = True
+        skipped_jsonl.write_text("".join(json.dumps(r) + "\n" for r in s_rows), encoding="utf-8")
+        run_case("fixture:skipped-row", skipped_row, want_pass=False, want_reason="skipped")
+
+        skipped_sum = _bundle(root / "skipped-summary", combined=133, lora_rank=6,
+                              lora_targets=list(REQUIRED_TARGETS), fixture=True)
+        skipped_sum_file = skipped_sum.parent / "eval" / "summary.json"
+        ss = json.loads(skipped_sum_file.read_text(encoding="utf-8"))
+        ss[COMBINED]["skipped"] = 1
+        skipped_sum_file.write_text(json.dumps(ss) + "\n", encoding="utf-8")
+        run_case("fixture:skipped-summary", skipped_sum, want_pass=False, want_reason="skipped")
+
+        errored_row = _bundle(root / "errored-row", combined=133, lora_rank=6,
+                              lora_targets=list(REQUIRED_TARGETS), fixture=True)
+        errored_jsonl = errored_row.parent / "eval" / "optbench_v5h.jsonl"
+        e_rows = [json.loads(line) for line in errored_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
+        e_rows[-1]["error"] = "verifier worker timeout"
+        errored_jsonl.write_text("".join(json.dumps(r) + "\n" for r in e_rows), encoding="utf-8")
+        run_case("fixture:errored-row", errored_row, want_pass=False, want_reason="errored")
+
+        errored_sum = _bundle(root / "errored-summary", combined=133, lora_rank=6,
+                              lora_targets=list(REQUIRED_TARGETS), fixture=True)
+        errored_sum_file = errored_sum.parent / "eval" / "summary.json"
+        es = json.loads(errored_sum_file.read_text(encoding="utf-8"))
+        es["optbench_v4"]["errored"] = 1
+        errored_sum_file.write_text(json.dumps(es) + "\n", encoding="utf-8")
+        run_case("fixture:errored-summary", errored_sum, want_pass=False, want_reason="errored")
+
+        run_case("fixture:rejected-as-measured", h133, want_pass=False,
+                 want_reason="fixture receipt cannot be reported as a measured 12B score", allow_fixture=False)
+
+        tampered = _bundle(root / "tampered", combined=132, lora_rank=6,
+                           lora_targets=list(REQUIRED_TARGETS), fixture=True)
         summary_file = tampered.parent / "eval" / "summary.json"
         summary = json.loads(summary_file.read_text(encoding="utf-8"))
         summary[COMBINED]["passed"] = 133
         summary_file.write_text(json.dumps(summary) + "\n", encoding="utf-8")
-        run_case("tampered-summary", tampered, want_pass=False, want_reason="combined_157")
+        run_case("fixture:tampered-summary", tampered, want_pass=False, want_reason="combined_157")
 
-        wrong_schema = _bundle(root / "schema", combined=140, lora_rank=6, lora_targets=list(REQUIRED_TARGETS))
+        wrong_schema = _bundle(root / "schema", combined=140, lora_rank=6,
+                               lora_targets=list(REQUIRED_TARGETS), fixture=True)
         schema_doc = json.loads(wrong_schema.read_text(encoding="utf-8"))
         schema_doc["schema"] = "other/1"
         wrong_schema.write_text(json.dumps(schema_doc) + "\n", encoding="utf-8")
-        run_case("wrong-schema", wrong_schema, want_pass=False, want_reason=promote.INPUT_SCHEMA)
+        run_case("fixture:wrong-schema", wrong_schema, want_pass=False, want_reason=promote.INPUT_SCHEMA)
 
-        symlinked = _bundle(root / "symlink", combined=133, lora_rank=6, lora_targets=list(REQUIRED_TARGETS))
+        symlinked = _bundle(root / "symlink", combined=133, lora_rank=6,
+                            lora_targets=list(REQUIRED_TARGETS), fixture=True)
         sym_summary = symlinked.parent / "eval" / "summary.json"
         sym_summary.unlink()
         sym_summary.symlink_to(h133.parent / "eval" / "summary.json")
-        run_case("symlink-escape", symlinked, want_pass=False, want_reason="inside the receipt directory")
+        run_case("fixture:symlink-escape", symlinked, want_pass=False, want_reason="inside the receipt directory")
 
         h133_sha = json.loads(h133.read_text(encoding="utf-8"))["artifact_sha256"]
-        run_case("duplicate-artifact-sha", h133, want_pass=False, want_reason="artifact_sha256 must differ",
+        run_case("fixture:duplicate-artifact-sha", h133, want_pass=False, want_reason="artifact_sha256 must differ",
                  disallow={h133_sha: "12b-qo-r6"})
 
-        run_case("wrong-family", _bundle(root / "fam", combined=140, family="30B-Dense",
-                                         lora_rank=6, lora_targets=list(REQUIRED_TARGETS)),
+        run_case("fixture:wrong-family", _bundle(root / "fam", combined=140, family="30B-Dense",
+                                                 lora_rank=6, lora_targets=list(REQUIRED_TARGETS), fixture=True),
                  want_pass=False, want_reason="12B-Dense")
-        run_case("wrong-rank", _bundle(root / "rank", combined=140, lora_rank=16,
-                                       lora_targets=list(REQUIRED_TARGETS)),
+        run_case("fixture:wrong-rank", _bundle(root / "rank", combined=140, lora_rank=16,
+                                               lora_targets=list(REQUIRED_TARGETS), fixture=True),
                  want_pass=False, want_reason="lora_rank")
-        run_case("wrong-targets", _bundle(root / "targets", combined=140, lora_rank=6,
-                                          lora_targets=["q_proj", "k_proj", "v_proj", "o_proj"]),
+        run_case("fixture:wrong-targets", _bundle(root / "targets", combined=140, lora_rank=6,
+                                                  lora_targets=["q_proj", "k_proj", "v_proj", "o_proj"], fixture=True),
                  want_pass=False, want_reason="lora_targets")
 
-        incomplete = _bundle(root / "incomplete", combined=133, lora_rank=6, lora_targets=list(REQUIRED_TARGETS))
+        incomplete = _bundle(root / "incomplete", combined=133, lora_rank=6,
+                             lora_targets=list(REQUIRED_TARGETS), fixture=True)
         (incomplete.parent / "eval" / "optbench_v4.jsonl").write_text("", encoding="utf-8")
-        run_case("missing-suite-rows", incomplete, want_pass=False, want_reason="incomplete task coverage")
+        run_case("fixture:missing-suite-rows", incomplete, want_pass=False, want_reason="incomplete task coverage")
 
-        run_case("baseline-132", _bundle(root / "base132", combined=132),
+        run_case("fixture:baseline-132", _bundle(root / "base132", combined=132, fixture=True),
                  want_pass=False, want_reason="132/157 < 133/157", rank=None, targets=None)
-        run_case("missing-receipt", root / "absent" / "receipt.json",
-                 want_pass=False, want_reason="missing receipt")
 
         for name, want_pass, want_reason, row in checks:
             passed = row["decision"] == "pass"
             joined = "; ".join(row["reasons"])
             ok = (passed == want_pass) and (not want_reason or want_reason in joined)
             if ok:
-                print(f"ok {name}: decision={row['decision']}")
+                print(f"ok {name}: decision={row['decision']} (synthetic fixture, not a measured 12B score)")
             else:
                 failures.append(f"{name}: decision={row['decision']} reasons={row['reasons']}")
                 print(f"FAIL {name}: decision={row['decision']} reasons={row['reasons']}")

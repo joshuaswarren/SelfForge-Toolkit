@@ -314,10 +314,14 @@ def test_scope_selects_full_attention_projections_and_nothing_else():
     layers = job.full_attention_layers(kinds, 40)
     assert layers == {3, 7, 11, 15, 19, 23, 27, 31, 35, 39}
     paths = job.select_targets(modules, layers)
-    assert len(paths) == 40 and all(re.search(r"\.layers\.(3|7|11|15|19|23|27|31|35|39)\.self_attn\.[qkvo]_proj$", p) for p in paths)
-    assert not any(any(bad in p for p in paths) for bad in ("visual", "mtp", "indexer", "experts", "linear_attn", "lm_head", "ngram"))
-    # The repo's resolver agrees on the same modules for the same schedule.
-    assert paths == lora_target_scope.projection_paths(SimpleNamespace(named_modules=lambda: iter(modules)), layers)
+    assert len(paths) == 30 and all(re.search(r"\.layers\.(3|7|11|15|19|23|27|31|35|39)\.self_attn\.[qvo]_proj$", p) for p in paths)
+    assert not any(any(bad in p for p in paths) for bad in ("k_proj", "visual", "mtp", "indexer", "experts", "linear_attn", "lm_head", "ngram"))
+    # The repo's resolver agrees on the same modules for the same schedule minus k_proj.
+    repo_paths = [
+        p for p in lora_target_scope.projection_paths(SimpleNamespace(named_modules=lambda: iter(modules)), layers)
+        if not p.endswith(".k_proj")
+    ]
+    assert paths == repo_paths
 
 
 def test_scope_regex_matches_exactly_the_selected_paths_like_the_repo_regex():
@@ -328,6 +332,7 @@ def test_scope_regex_matches_exactly_the_selected_paths_like_the_repo_regex():
     mine = {n for n in names if re.fullmatch(regex, n)}
     theirs = {n for n in names if re.fullmatch(repo_regex, n)}
     assert mine == theirs == set(paths)
+    assert not any("k_proj" in n for n in mine)
 
 
 def test_scope_refuses_an_incomplete_schedule_or_a_layer_without_projections():

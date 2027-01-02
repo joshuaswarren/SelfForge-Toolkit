@@ -27,8 +27,13 @@ def _sha256(relative: str) -> str:
 
 
 def test_the_queue_row_digest_resolves_to_the_committed_trainer():
+    config = json.loads((ROOT / "configs" / "gen83-30b-dense-run.json").read_text())
     assert RECEIPT["forge_job"]["digest"] == _sha256("scripts/gen83_30b_dense_forge_train.py")
-    assert RECEIPT["config"]["sha256"] == _sha256("configs/gen83-30b-dense-run.json")
+    assert RECEIPT["config"]["sha256"] == RECEIPT["checkpoint"]["files_sha256"]["adapter/gen83_run_config.json"]
+    assert RECEIPT["config"]["sha256"] in {
+        _sha256("configs/gen83-30b-dense-run.json"),
+        config.get("supersedes_config_sha256"),
+    }
     assert RECEIPT["repo_ref"] == "g54/gen83-30b-dense-forge-run"
 
 

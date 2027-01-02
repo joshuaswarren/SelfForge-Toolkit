@@ -652,6 +652,11 @@ licenses + provenance beside each tree):
 - `scripts/fireworks_594b_client.py` — Fireworks 594B rollout sampling with
   hard $0 free-tier quota tracking and a session receipt at 300+ rollouts
   (`docs/fireworks-594b-sampling.md`)
+- `scripts/train_inkling_594b_attn_lora.py` — G21 Attention-Only LoRA trainer
+  for 594B Inkling 2 Small: runs on a mock 594B MoE stub, freezes all
+  non-attention and non-QKV weights, attaches rank-8 LoRA to QKV projections
+  only, and writes a PEFT adapter checkpoint with `train_receipt.json` and
+  `SHA256SUMS` (`--verify` rechecks hashes, rank 8, and QKV-only scope)
 - `scripts/eval_heldout.py` — frozen held-out + safety/format probes
 - `scripts/heldout_math.py` — frozen held-out math split (56 tasks across 8
   domains, each a statement with its exact expected result) behind a loader

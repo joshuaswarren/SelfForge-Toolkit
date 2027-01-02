@@ -1,0 +1,230 @@
+# G27: compact 12B-30B domain-specialization config for the 16 GB zero-data-leak tier.
+#
+# Schema: specs/g27_compact_12b_30b_domain_specialization.schema.json (Draft 2020-12).
+# Gate:   .github/workflows/g27-memory-guard.yml, job g27/compact-12b-30b-config, runs on
+#         every pull request and push to main and fails when
+#         `python3 scripts/g27_compact_training_config.py validate --config <this file>`
+#         exits nonzero. The validator checks the schema, then recomputes from the
+#         checkout what no schema can: the corpus pin, the zero-leak audit, the
+#         deterministic training peak, and the guard numbers below.
+#
+# DS-Flash-class 16 GB target
+# ---------------------------
+# "DS-Flash" names the deployment class this config targets (the term is defined
+# here): a Domain-Specialized model from the compact 12B-30B SelfForge band
+# served "Flash"-style on a 16 GB host. One process holds, at the same time:
+#   * the quantized model weights (SelfForge-12B-Dense, mlx-4bit-g64, measured
+#     6,803,923,520 B in data/receipts/g27_12b_quant_profile_16gb.json),
+#   * the DFlash-2 speculative drafter (docs/apple-silicon-sizing.md: ~0.4-0.8 GB
+#     plus a small draft-side KV; pinned as 600,000,000 B in
+#     configs/g27-lightweight-profile.json, id dflash2-fp8-block),
+#   * a zero-OOM KV cache for 16,384 tokens of context (the target context the
+#     same receipt plans for 16gb-unified), and
+#   nothing is ever paged out to swap. `ds_flash_target` below is that plan;
+#     the validator runs it through selfforge.memory_guard.size_kv_rss and
+#     refuses the config when the guard would refuse the plan.
+#
+# Hard non-swapping KV/RSS guards
+# -------------------------------
+# `guards` binds this config to selfforge/memory_guard.py PROFILE_16GB (#686).
+#     RSS ceiling   10 GiB = 12 GiB available - 2 GiB desktop reserve. The
+#                   deterministic training peak (9.45 GiB) and the DS-Flash
+#                   serving plan (7.73 GiB) must both sit under it; the looser
+#                   12 GiB / 14.5 GiB pool budgets in `memory_budget.profiles`
+#                   never relax it.
+#     Swap          0. Both the training worker and the serving worker launch
+#                   inside a systemd-run cgroup v2 scope carrying MemoryMax=<plan
+#                   RSS> and MemorySwapMax=0, verified by the guard's isolated
+#                   --verify-scope pre-exec check. The validator builds that
+#                   scope with memory_guard.scope_argv and parses it back, so a
+#                   guard that stopped emitting MemorySwapMax=0 refuses here.
+#     KV            block-aligned to 256 tokens, minimum 8,192 tokens, sized
+#                   against the RSS ceiling with the desktop reserve kept free.
+#     Policy        fail-closed: a refused plan is never retried unguarded.
+# Every number in `guards` must equal what the guard module computes; drift in
+# either direction (config or code) fails validation.
+#
+# Zero-data-leak tier
+# --------------------
+# The training split learns nothing from a held-out suite:
+#   * `heldout_suites_used` is pinned empty by the schema (maxItems 0).
+#   * The corpus is pinned by SHA-256 and row counts (649 train / 80 val).
+#   * `contamination_audit` is recomputed, not asserted: every row is screened by
+#     scripts/gen8_dataset_hygiene.py against the three held-out oracle sets
+#     (OptBench-v5h, OptBench-Apple held-out, the frozen held-out math split)
+#     for shared 13-gram windows, task ids, short docs and code identity; two
+#     planted controls must trip the same gate so the zero is proven.
+#   * train and val share no row id and no messages payload.
+#
+# Band. 12B-30B compact SelfForge models. 12B-Dense is the largest member that
+# trains and serves on 16 GB with zero swap; 30B-Dense is pinned below as the
+# over-budget negative control (21.05 GiB measured on a Colab L4).
+schema: selfforge-g27-compact-training-config/1
+goal: G27
+purpose: Compact 12B-30B band domain-specialized QLoRA training config validated to fit within a 16 GB zero-swap memory budget
+
+tier:
+  name: 16gb-zero-data-leak
+  model_class: ds-flash
+  ram_gib: 16
+
+parameter_band_billions:
+  min: 12
+  max: 30
+
+selected_family: 12B-Dense
+
+base_model:
+  repo: google/gemma-4-12B-it
+  revision: 43c9d014b231474fa7212dbb48a762566c2b255d
+  config_sha256: 478c46e8d2c52d5c2d85bf67e3b3e8c90e7c9d91086cee27e3c267907e936bd9
+  model_type: gemma4_unified
+  license: apache-2.0
+  params_billions: 12
+  architecture:
+    bf16_weight_bytes: 23919549408
+    quant_4bit_weight_bytes: 6803923520
+    weight_source_receipt: data/receipts/g27_12b_quant_profile_16gb.json
+    total_layers: 48
+    sliding_layers: 40
+    full_layers: 8
+    hidden_size: 3840
+    intermediate_size: 15360
+    num_attention_heads: 16
+    sliding_kv_heads: 8
+    sliding_head_dim: 256
+    full_kv_heads: 1
+    full_head_dim: 512
+    vocab_size: 262144
+
+domain_specialization:
+  domains: [inference_optimization, apple_silicon_m5m6, agentic_safety, general_replay]
+  dataset:
+    path: data/gen83_12b_dense_corpus.jsonl
+    builder: scripts/gen83_12b_dense_corpus.py
+    sha256: 91768e0d8ff42a422ee41ac5a0d5b403c76cd326ca8f48e7c4215a56a41b4c02
+    rows: 729
+    train_rows: 649
+    val_rows: 80
+    # Pinned empty by the schema: no held-out suite contributes a training row.
+    heldout_suites_used: []
+  # Recomputed by the validator against the hygiene gate's oracle sets; the
+  # schema pins overlap_rows to 0. Rows whose only hit is the bare split-marker
+  # word are counted in the receipt as split_marker_only_rows, never refused.
+  contamination_audit:
+    method: selfforge-gen8-dataset-hygiene/1
+    window_ngram: 13
+    oracle_sets: [optbench-v5h, optbench-apple-heldout, heldout-math]
+    overlap_rows: 0
+
+training:
+  quant: nf4-double
+  compute_dtype: bf16
+  lora_mode: attention
+  target_projections: [q_proj, k_proj, v_proj, o_proj]
+  lora_r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  seq_len: 1024
+  batch: 1
+  grad_accum: 8
+  epochs: 1
+  lr: 1.5e-05
+  optim: paged_adamw_8bit
+  gradient_checkpointing: true
+  ce_chunk: 128
+  train_on: assistant_tokens_only
+  seed: 10815
+  overfit_guard:
+    token_acc_cap: 0.95
+    acc_cap_window: 3
+  checkpoint: peft adapter (safetensors), not merged
+
+memory_budget:
+  tier_gib: 16
+  hard_budget_bytes: 17179869184
+  swap_bytes: 0
+  safety_margin_pct: 15
+  workspace_bytes: 1073741824
+  memory_guard_profile: 16gb
+  # Per-pool planning budgets. The host-RAM ceiling that actually binds is the
+  # guard's rss_ceiling_bytes in `guards` below, which is lower than both.
+  profiles:
+    16gb-unified:
+      pool: unified
+      budget_bytes: 12884901888
+      budget_rule: 0.75 * 16 GiB unified wired ceiling (matches G27 12B quant profile)
+    16gb-vram:
+      pool: vram
+      budget_bytes: 15569256448
+      budget_rule: 16 GiB VRAM minus 1.5 GiB CUDA driver/allocator reserve
+
+# Hard non-swapping KV/RSS guards (see the header). Each numeric value is
+# checked against selfforge/memory_guard.py; none of them is advisory.
+guards:
+  profile: 16gb
+  policy: fail-closed
+  desktop_reserve_bytes: 2147483648
+  rss_ceiling_bytes: 10737418240
+  swap_max_bytes: 0
+  kv_block_tokens: 256
+  min_context_tokens: 8192
+  scope:
+    launcher: systemd-run
+    backend: cgroup-v2
+    memory_swap_max_bytes: 0
+    verify_before_exec: true
+
+# The DS-Flash-class 16 GB serving plan: 12B-Dense mlx-4bit-g64 + DFlash-2 +
+# 16,384-token KV, admitted by the guard with zero swap. Geometry and bytes
+# come from the committed receipts, never from this file: the validator reads
+# the drafter from the lightweight profile and the KV math from the quant
+# profile, then sizes the plan with memory_guard.size_kv_rss.
+ds_flash_target:
+  serving_quant: mlx-4bit-g64
+  speculator: dflash2
+  speculator_profile: configs/g27-lightweight-profile.json
+  speculator_profile_id: dflash2-fp8-block
+  kv_dtype: bf16
+  context_tokens: 16384
+  fits_16gb: true
+
+upper_band_reference:
+  family: 30B-Dense
+  repo: meta-models/Muse-Glimmer-1.5-30B
+  revision: 4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa
+  model_type: muse_glimmer
+  params_billions: 30
+  # The upper band is a negative control: the schema pins this to false and the
+  # validator recomputes the 30B peak to confirm it exceeds 16 GB.
+  expected_fits_16gb: false
+  measured_l4_peak_gib: 21.05
+  measured_receipt: data/receipts/gen83_30b_dense_forge_receipt.json
+  architecture:
+    bf16_weight_bytes: 55730000000
+    quant_4bit_weight_bytes: 16857746637
+    total_layers: 52
+    sliding_layers: 39
+    full_layers: 13
+    hidden_size: 6656
+    intermediate_size: 26624
+    num_attention_heads: 32
+    sliding_kv_heads: 2
+    sliding_head_dim: 128
+    full_kv_heads: 2
+    full_head_dim: 128
+    vocab_size: 202000
+  rationale: Muse-Glimmer-1.5-30B 4-bit weights (~15.7 GiB) plus training state exceed 16 GB (21.05 GiB measured on Colab L4); 12B-Dense is the largest model in the 12B-30B band that fits within 16 GB with zero swap.
+
+notes:
+  - >-
+    Scoped to the 12B-30B compact SelfForge band: 12B-Dense (google/gemma-4-12B-it) fits both 16 GB unified
+    (12 GiB wired ceiling) and 16 GB VRAM (14.5 GiB usable ceiling) with zero swap; 30B-Dense is pinned as an
+    over-budget negative control.
+  - >-
+    Surgical full-attention-only LoRA (lora_mode='attention', r=16/alpha=32) + NF4 double-quant + paged_adamw_8bit
+    + gradient checkpointing + 128-token chunked CE keeps peak training memory under 10 GiB while preserving domain
+    specialization across inference optimization, Apple Silicon M5/M6, agentic safety, and general replay.
+  - >-
+    The DS-Flash serving plan and the training peak are both bounded by the guard's 10 GiB RSS ceiling, which is
+    tighter than either pool budget; both launch in a cgroup v2 scope with MemorySwapMax=0.

@@ -1,0 +1,121 @@
+{
+  "adapter": {
+    "adapter_model_safetensors_sha256": "78dde5634d1e429ff4418340661c9802afac105e2a71629422b18c3dd2446c15",
+    "attached_via": "peft.PeftModel.from_pretrained(base, adapter_dir, is_trainable=False)",
+    "checkpoint_tar_sha256": "782de4577dc2d9e1d4da3ba48e2615d52d5e44f9fbf74d9479d8f54502a8da0b",
+    "config": {
+      "lora_alpha": 128,
+      "lora_dropout": 0.05,
+      "peft_type": "LORA",
+      "r": 64,
+      "target_modules": ".*language_model.*\\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)$",
+      "task_type": "CAUSAL_LM"
+    },
+    "files_sha256": {
+      "README.md": "9b2e5b9cf3395b6cf9fd09f4c22d21f43bd39a3cb2264735503ebef72662d187",
+      "adapter_config.json": "b2c0fb2c4cf20af98d4bf63cfef7bfbeab2f55275660ba055e8f797ef7d67a5e",
+      "adapter_model.safetensors": "78dde5634d1e429ff4418340661c9802afac105e2a71629422b18c3dd2446c15",
+      "chat_template.jinja": "ae53464bf3be25802b3a5b37def7fd89667067d7577049b3b2d74c4d8de4c6d4",
+      "gen83_run_config.json": "3d4d9d2d9164c20fa4fb05760141cfaa82fac08bf127205af657308b6df7c6f9",
+      "tokenizer.json": "9788bdb6a021b3170357cd3587b5d622b1177561ad3c5bf43d73728fd71aeacb",
+      "tokenizer_config.json": "437a59ae3f93ae415eed009fabba9a8bf7c2024ff359a712e766ee7f09809a5a"
+    },
+    "forge_job_id": "dh-b3b95143d31643fcba5f828a26c4981d",
+    "forge_receipt": "data/receipts/gen83_12b_dense_forge_receipt.json",
+    "forge_receipt_sha256": "92b1031be70af3e661b4ba0b037203ab55870df4e7fae194095152635ffc239c",
+    "path": "/content/checkpoints/adapter",
+    "training_corpus_sha256": "91768e0d8ff42a422ee41ac5a0d5b403c76cd326ca8f48e7c4215a56a41b4c02"
+  },
+  "base_model": {
+    "class": "Gemma4UnifiedForConditionalGeneration",
+    "config_sha256": "478c46e8d2c52d5c2d85bf67e3b3e8c90e7c9d91086cee27e3c267907e936bd9",
+    "repo": "google/gemma-4-12B-it",
+    "revision": "43c9d014b231474fa7212dbb48a762566c2b255d"
+  },
+  "combined_157": {
+    "pass_at_1": 99,
+    "passed": 105,
+    "total": 157,
+    "wall_s": 19584.3
+  },
+  "elapsed_seconds": 19700.4,
+  "environment": {
+    "gpu_query_error": "ValueError: invalid literal for int() with base 10: '23034 MiB'",
+    "peft": "0.22.0",
+    "python": "3.13.18",
+    "torch": "2.14.1+cu130",
+    "transformers": "5.24.1"
+  },
+  "family": "12B-Dense",
+  "finished_utc": "2027-01-02T10:12:52.384832+00:00",
+  "gen82_12b_dense_reference": {
+    "adapter_sha256": "2d836286be8bd4d7ba3adbb8cdad066e7fb94daa78ba987aee9651b49bc5a26f",
+    "coding_canary_50": 50,
+    "general_5": 5,
+    "optbench_v4": 47,
+    "optbench_v5h": 31,
+    "total": 133
+  },
+  "generation": "8.3",
+  "harness": {
+    "attn_implementation": "sdpa",
+    "batch_size": 2,
+    "bundle": "sf82.tar",
+    "bundle_sha256": "e5775db3f69ae5cb99f0e2fb61d26eea00aebb2cdac1ba34d97b64f4ed31631b",
+    "coding_canary_50": "batch 12, 256 new tokens, greedy, rsi3_canary.score_reply",
+    "device_map": "auto",
+    "dispatch": {
+      "paid": false,
+      "queue_provider": "colab",
+      "session": "g54-12b-eval-20270102T043348Z",
+      "spend_usd": 0,
+      "tier_policy": "free_only"
+    },
+    "evaluator": "run_colab_surgical_fa.eval_bf16_full_157",
+    "general_5": "batch 5, 256 new tokens, greedy, bench_gen7_dense_vs_moe._grade_general",
+    "optbench_v4": "60 tasks, 2-turn, 1024 new tokens, verify_v4_isolated(timing_iters=25, min-speedup 1.5)",
+    "optbench_v5h": "42 tasks, 2-turn, 1536 new tokens, verify_v5h_isolated(timing_iters=10), live slow-bench timing",
+    "precision": "int8",
+    "prompt_rendering": "direct_reply.render_direct_reply",
+    "quantization_config": "BitsAndBytesConfig {\n  \"_load_in_4bit\": false,\n  \"_load_in_8bit\": true,\n  \"bnb_4bit_compute_dtype\": \"float32\",\n  \"bnb_4bit_quant_storage\": \"uint8\",\n  \"bnb_4bit_quant_type\": \"fp4\",\n  \"bnb_4bit_use_double_quant\": false,\n  \"llm_int8_enable_fp32_cpu_offload\": false,\n  \"llm_int8_has_fp16_weight\": false,\n  \"llm_int8_skip_modules\": null,\n  \"llm_int8_threshold\": 6.0,\n  \"load_in_4bit\": false,\n  \"load_in_8bit\": true,\n  \"quant_method\": \"bitsandbytes\"\n}\n",
+    "recheck": "runner.verify_suite",
+    "seed": 20261228,
+    "toolkit_commit": "1fe9e6fbdb9b42e8233f7cf941f3c9d2d93c0fe1"
+  },
+  "hugging_face_uploads": 0,
+  "outputs": [
+    "out/gen83_12b/complete.json",
+    "out/gen83_12b/eval/coding_canary_50.jsonl",
+    "out/gen83_12b/eval/general_5.jsonl",
+    "out/gen83_12b/eval/optbench_v4.jsonl",
+    "out/gen83_12b/eval/optbench_v5h.jsonl",
+    "out/gen83_12b/eval/summary.json"
+  ],
+  "purpose": "Gen-8.3 SelfForge-12B-Dense full-157 int8 evaluation on the unchanged Gen-8.2 harness (paired vs Gen-8.2 12B-Dense bf16; precision and batch differ from the baseline)",
+  "schema": "selfforge-gen83-12b-dense-eval/1",
+  "scores": {
+    "p1": 99,
+    "p2": 105,
+    "total": 157
+  },
+  "started_utc": "2027-01-02T04:44:32.026740+00:00",
+  "suites": {
+    "coding_canary_50": {
+      "passed": 50,
+      "total": 50
+    },
+    "general_5": {
+      "passed": 5,
+      "total": 5
+    },
+    "optbench_v4": {
+      "passed": 32,
+      "total": 60
+    },
+    "optbench_v5h": {
+      "passed": 18,
+      "total": 42
+    }
+  },
+  "training_performed": false
+}

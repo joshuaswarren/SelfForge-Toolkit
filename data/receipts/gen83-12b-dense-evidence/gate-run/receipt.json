@@ -1,0 +1,111 @@
+{
+  "schema": "gen83-promotion-gate/1",
+  "decision": "hold",
+  "models": {
+    "12B-Dense": {
+      "decision": "hold",
+      "reasons": [
+        "optbench_v4: solve-count regression vs Gen-8.2 (-15)",
+        "optbench_v5h: solve-count regression vs Gen-8.2 (-13)"
+      ],
+      "candidate": {
+        "artifact_sha256": "78dde5634d1e429ff4418340661c9802afac105e2a71629422b18c3dd2446c15",
+        "receipt_sha256": "7fe3125866b4abc7163e9ccd4f3d99f222e3efe720d6ebfbf728784360692f6a",
+        "summary_sha256": "53441038178733c66d106096eee867c94631e2418d61f0b9d22226f442e263ba",
+        "rows_sha256": {
+          "general_5": "4dd4cc9e557b00c64dad547a437e62b687031ca0ce2303fa73415c568c53c190",
+          "coding_canary_50": "9aa7e72a4f9cd96820f2a0b2eee61ddbc3cf215244a4e09b10bdbd30cb09edb4",
+          "optbench_v4": "80397c6ca35c3550717e9cf6e38d0444510018747ba68c6500dc18eef761d6ba",
+          "optbench_v5h": "3a2699cb4f9e1573f2007fc52332fda15e5976a0fb390c643df81133ab0512ab"
+        }
+      },
+      "baseline": {
+        "artifact_sha256": "2d836286be8bd4d7ba3adbb8cdad066e7fb94daa78ba987aee9651b49bc5a26f",
+        "receipt_sha256": "02ff0e5f4209b32598919bdc34570b21a63d8e5277ab36f882e08522a67a4f54",
+        "summary_sha256": "70f4d7ee6ebb9b6c4a27c649e8ecb587ba160218defcfc30a9566c9bf15f00c4",
+        "rows_sha256": {
+          "optbench_v4": "fcd47248978a9536c1c5bac459fc9df7d8e59571d05d3a74c6f80dd610613f4d",
+          "optbench_v5h": "f8fcc4a5ed2eb9aad76731aa2f2598a578ba4c523bc2bc0fe521f11f148110d5"
+        }
+      },
+      "contamination_audit": {
+        "receipt_sha256": "416a5c3ac5e762c17b8173adf7d177f35bb6aae20c7811077572eda9905c7e23",
+        "corpus_sha256": "91768e0d8ff42a422ee41ac5a0d5b403c76cd326ca8f48e7c4215a56a41b4c02",
+        "rows_scanned": 729,
+        "contaminated": 0
+      },
+      "floors": {
+        "general_5": {
+          "passed": 5,
+          "total": 5,
+          "min_passed": 5,
+          "ok": true
+        },
+        "coding_canary_50": {
+          "passed": 50,
+          "total": 50,
+          "min_passed": 48,
+          "ok": true
+        }
+      },
+      "comparisons": {
+        "optbench_v4": {
+          "n_paired": 60,
+          "candidate_passed": 32,
+          "baseline_passed": 47,
+          "candidate_only": 0,
+          "baseline_only": 15,
+          "both_passed": 32,
+          "neither_passed": 13,
+          "delta_passes": -15,
+          "delta_percentage_points": -25.0,
+          "mcnemar_p_two_sided_exact": 6.103515625e-05
+        },
+        "optbench_v5h": {
+          "n_paired": 42,
+          "candidate_passed": 18,
+          "baseline_passed": 31,
+          "candidate_only": 4,
+          "baseline_only": 17,
+          "both_passed": 14,
+          "neither_passed": 7,
+          "delta_passes": -13,
+          "delta_percentage_points": -30.952380952380953,
+          "mcnemar_p_two_sided_exact": 0.007197380065917969
+        }
+      }
+    },
+    "30B-Dense": {
+      "decision": "hold",
+      "reasons": [
+        "missing Gen-8.3 receipt",
+        "missing Gen-8.2 receipt"
+      ],
+      "candidate": null,
+      "baseline": null,
+      "contamination_audit": null,
+      "floors": {},
+      "comparisons": {}
+    },
+    "35B-A3B": {
+      "decision": "hold",
+      "reasons": [
+        "missing Gen-8.3 receipt",
+        "missing Gen-8.2 receipt"
+      ],
+      "candidate": null,
+      "baseline": null,
+      "contamination_audit": null,
+      "floors": {},
+      "comparisons": {}
+    }
+  },
+  "policy": {
+    "max_contaminated_rows": 0,
+    "min_passed": {
+      "general_5": 5,
+      "coding_canary_50": 48
+    },
+    "min_optbench_delta_passes": 0
+  }
+}

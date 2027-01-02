@@ -1,0 +1,15 @@
+{
+  "artifact_sha256": "78dde5634d1e429ff4418340661c9802afac105e2a71629422b18c3dd2446c15",
+  "corpus_sha256": "91768e0d8ff42a422ee41ac5a0d5b403c76cd326ca8f48e7c4215a56a41b4c02",
+  "eval_gpu": "NVIDIA L4 (23034 MiB): per the session orchestrator's nvidia-smi query and the Colab session hardware (gpu-l4-...); the driver's own gpu_facts() failed to parse nvidia-smi output (gpu_query_error in eval_run_receipt.json)",
+  "eval_precision": "int8",
+  "eval_run_receipt": "eval_run_receipt.json",
+  "eval_summary": "eval/summary.json",
+  "family": "12B-Dense",
+  "forge_job_id": "dh-b3b95143d31643fcba5f828a26c4981d",
+  "forge_receipt": "../../gen83_12b_dense_forge_receipt.json",
+  "forge_receipt_sha256": "92b1031be70af3e661b4ba0b037203ab55870df4e7fae194095152635ffc239c",
+  "generation": "8.3",
+  "holdout": "holdout.json",
+  "schema": "gen83-eval-receipt/1"
+}

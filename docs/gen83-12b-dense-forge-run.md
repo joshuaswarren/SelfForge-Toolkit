@@ -118,8 +118,32 @@ corpus; state `succeeded`): full receipt in
 
 The trained checkpoint stays in the synced `checkpoints.tar` under
 `forge/runs/dh-b3b95143…/` on the dispatch host; the receipt records its
-digests. Promotion against the Gen-8.2 baselines is the separate
-compare-and-promote gate.
+digests.
+
+### Gate result: hold (2027-01-02)
+
+The retrained checkpoint was evaluated with the unchanged Gen-8.2 harness
+(`sf82.tar` `e5775db3…`) in int8 on a Colab L4 (no ≥ 37 GiB tier was
+allocatable; 15.35 included units, $0) and compared against the Gen-8.2
+12B-Dense baseline by `scripts/gen83_compare_and_promote.py`. Evidence and the
+gate's own output: `data/receipts/gen83-12b-dense-evidence/`.
+
+| suite | retrained (int8, L4) | Gen-8.2 (bf16, RTX PRO 6000) | gate |
+| --- | --- | --- | --- |
+| General-5 | 5/5 | 5/5 | floor ok |
+| Canary-50 | 50/50 | 50/50 | floor ok |
+| OptBench-v4 | 29/60 turn 1, 32/60 after repair | 21/60, 47/60 | −15, p = 6.1e-5 |
+| OptBench-v5h | 15/42 turn 1, 18/42 after repair | 26/42, 31/42 | −13, p = 0.0072 |
+| Combined-157 | 99 / 105 / 157 | 102 / 133 / 157 | **hold** |
+
+Holdout audit on `91768e0d…`: 729 rows, 0 contaminated (passes). Decision
+`models["12B-Dense"].decision = "hold"`, batch `hold`. The two-turn repair
+gains +3 and +3 for this checkpoint where the baseline gains +26 and +5. Of the
+32 per-task regressions across the two legs (15 on v4, 17 on v5h), 28 are
+code-correctness failures — the kind int8 or a slower GPU does not explain —
+and 4 are sub-1.5× speedup-bar misses where the baseline measured 2.8–6.6× on
+the same task (plausibly the L4); 4 tasks were gained on v5h. The checkpoint is
+not promoted and nothing is published.
 
 Allocation took 19 queue attempts: Colab's assignment backend answered the
 `POST /tun/m/assign` with a generic HTTP 503 on every GPU tier from 08:32Z to

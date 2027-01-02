@@ -186,6 +186,8 @@ def test_manifest_verify_cannot_be_weakened_by_dropping_12b_from_required_famili
     "missing_training_keys",
     "config_digest_drift",
     "training_hyperparameter_drift",
+    "bad_supersedes_training",
+    "supersedes_training_without_config_sha",
     "loose_base_revision",
     "null_checkpoint",
 ])
@@ -242,6 +244,16 @@ def test_manifest_verify_rejects_broken_12b_checkpoint_evidence(tmp_path, monkey
         cpath.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
         # Even when the attacker refreshes the manifest's current-config digest,
         # the hyperparameters still must match the Forge receipt's training record.
+        doc["checkpoints"]["12B-Dense"]["run_config_sha256"] = sha256(cpath.read_bytes()).hexdigest()
+    elif mutation == "bad_supersedes_training":
+        cfg = json.loads(cpath.read_text(encoding="utf-8"))
+        cfg["supersedes_training"]["lora_r"] = 32
+        cpath.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+        doc["checkpoints"]["12B-Dense"]["run_config_sha256"] = sha256(cpath.read_bytes()).hexdigest()
+    elif mutation == "supersedes_training_without_config_sha":
+        cfg = json.loads(cpath.read_text(encoding="utf-8"))
+        cfg.pop("supersedes_config_sha256", None)
+        cpath.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
         doc["checkpoints"]["12B-Dense"]["run_config_sha256"] = sha256(cpath.read_bytes()).hexdigest()
     elif mutation == "loose_base_revision":
         doc["checkpoints"]["12B-Dense"]["base_model_revision"] = "main"

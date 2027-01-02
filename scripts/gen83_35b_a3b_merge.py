@@ -19,7 +19,16 @@ import re
 import shutil
 from pathlib import Path
 
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
 ADAPTER_PREFIX = "base_model.model."
+ADAPTER_INPUTS = (
+    "adapter_config.json",
+    "adapter_model.safetensors",
+    "chat_template.jinja",
+    "tokenizer.json",
+    "tokenizer_config.json",
+)
 
 
 def sha256(path: Path) -> str:
@@ -27,25 +36,54 @@ def sha256(path: Path) -> str:
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
-def verify_inputs(receipt: dict, base: Path, adapter: Path) -> None:
+def verify_forge_receipt(receipt: dict) -> str:
+    """Validate a Gen-8.3 35B-A3B Forge receipt and return its adapter SHA-256."""
+    if not isinstance(receipt, dict):
+        raise ValueError("expected a successful Gen-8.3 35B-A3B Forge receipt")
+    forge_job = receipt.get("forge_job")
     if (
         receipt.get("schema") != "selfforge-gen83-35b-a3b-forge-run/1"
         or receipt.get("family") != "35B-A3B"
         or receipt.get("generation") != "8.3"
-        or receipt["forge_job"]["state"] != "succeeded"
+        or not isinstance(forge_job, dict)
+        or forge_job.get("state") != "succeeded"
     ):
         raise ValueError("expected a successful Gen-8.3 35B-A3B Forge receipt")
-    if sha256(base / "config.json") != receipt["base_model"]["config_sha256"]:
-        raise ValueError("base config differs from the pinned snapshot")
-    checkpoint = receipt["checkpoint"]
-    for name in ("adapter_config.json", "adapter_model.safetensors"):
-        expected = checkpoint["files_sha256"][f"adapter/{name}"]
+    forge_job_id = receipt.get("forge_job_id")
+    if not isinstance(forge_job_id, str) or not forge_job_id.strip():
+        raise ValueError("invalid forge_job_id in Forge receipt")
+    if not isinstance(receipt.get("base_model"), dict):
+        raise ValueError("invalid base_model in Forge receipt")
+    checkpoint = receipt.get("checkpoint")
+    if not isinstance(checkpoint, dict):
+        raise ValueError("invalid checkpoint in Forge receipt")
+    files_sha = checkpoint.get("files_sha256")
+    if not isinstance(files_sha, dict):
+        raise ValueError("invalid files_sha256 in Forge receipt")
+    adapter_sha = checkpoint.get("adapter_model_safetensors_sha256")
+    if not isinstance(adapter_sha, str) or not SHA256_RE.fullmatch(adapter_sha):
+        raise ValueError("invalid adapter_model_safetensors_sha256 in Forge receipt")
+    if files_sha.get("adapter/adapter_model.safetensors") != adapter_sha:
+        raise ValueError("inconsistent adapter hashes in Forge receipt")
+    return adapter_sha
+
+
+def verify_checkpoint_files(receipt: dict, adapter: Path) -> None:
+    """Verify every adapter file used to build the fused checkpoint."""
+    verify_forge_receipt(receipt)
+    files_sha = receipt["checkpoint"]["files_sha256"]
+    for name in ADAPTER_INPUTS:
+        expected = files_sha.get(f"adapter/{name}")
+        if not isinstance(expected, str) or not SHA256_RE.fullmatch(expected):
+            raise ValueError(f"missing or invalid checkpoint digest: {name}")
         if sha256(adapter / name) != expected:
             raise ValueError(f"checkpoint hash mismatch: {name}")
-    if checkpoint["files_sha256"]["adapter/adapter_model.safetensors"] != checkpoint[
-        "adapter_model_safetensors_sha256"
-    ]:
-        raise ValueError("inconsistent adapter hashes in Forge receipt")
+
+
+def verify_inputs(receipt: dict, base: Path, adapter: Path) -> None:
+    verify_checkpoint_files(receipt, adapter)
+    if sha256(base / "config.json") != receipt["base_model"].get("config_sha256"):
+        raise ValueError("base config differs from the pinned snapshot")
 
 
 def load_adapter(adapter: Path) -> tuple[dict, dict]:
@@ -165,7 +203,7 @@ def copy_support_files(base: Path, adapter: Path, output: Path) -> None:
     adapter (what the training run actually tokenized with)."""
     from_base = ["config.json", "generation_config.json", "preprocessor_config.json",
                  "processor_config.json", "video_preprocessor_config.json"]
-    from_adapter = ["chat_template.jinja", "tokenizer.json", "tokenizer_config.json"]
+    from_adapter = ADAPTER_INPUTS[2:]
     for name in from_base:
         if (base / name).is_file():
             stripped = _without_remote_code(base / name)

@@ -201,16 +201,46 @@ def _entry_from_repo(repo: Path, family: str) -> dict[str, Any]:
 
 
 def _training_consistent(family: str, cfg: dict[str, Any], receipt: dict[str, Any]) -> None:
-    """Every pinned training hyperparameter must exist in both records and agree."""
+    """Every pinned training hyperparameter must exist in both records and agree.
+
+    An explicit config supersession (``supersedes_config_sha256`` plus a
+    ``supersedes_training`` map whose values match the historical Forge receipt)
+    may intentionally update named hyperparameters ahead of a retrain without
+    weakening detection of unannounced drift.
+    """
     cfg_training = cfg.get("training") or {}
     receipt_training = receipt.get("training") or {}
     if not isinstance(cfg_training, dict) or not isinstance(receipt_training, dict):
         raise ValueError(f"{family}: training metadata must be an object in run_config and Forge receipt")
+
+    supersedes_sha = cfg.get("supersedes_config_sha256")
+    supersedes_training = cfg.get("supersedes_training")
+    has_valid_supersession = (
+        isinstance(supersedes_sha, str)
+        and bool(SHA256_RE.fullmatch(supersedes_sha))
+        and isinstance(supersedes_training, dict)
+    )
+    if supersedes_training is not None and not has_valid_supersession:
+        raise ValueError(
+            f"{family}: supersedes_training requires a valid 64-hex supersedes_config_sha256 and dict value"
+        )
+
     for key in TRAINING_CONFIG_KEYS:
         if key not in cfg_training or key not in receipt_training:
             raise ValueError(f"{family}: training.{key} missing from run_config or Forge receipt")
-        if cfg_training[key] != receipt_training[key]:
-            raise ValueError(f"{family}: training.{key} drifted between run_config and Forge receipt")
+        if (
+            isinstance(cfg_training[key], bool) == isinstance(receipt_training[key], bool)
+            and cfg_training[key] == receipt_training[key]
+        ):
+            continue
+        if (
+            has_valid_supersession
+            and key in supersedes_training
+            and isinstance(supersedes_training[key], bool) == isinstance(receipt_training[key], bool)
+            and supersedes_training[key] == receipt_training[key]
+        ):
+            continue
+        raise ValueError(f"{family}: training.{key} drifted between run_config and Forge receipt")
 
 
 def build_manifest(repo: Path) -> dict[str, Any]:

@@ -30,16 +30,21 @@
     "seq_len": 1024,
     "epochs": 1,
     "lr": 0.000015,
-    "lora_r": 64,
-    "lora_alpha": 128,
+    "lora_r": 6,
+    "lora_alpha": 12,
     "lora_dropout": 0.05,
-    "target_modules": ".*language_model.*\\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)$",
+    "target_modules": ".*language_model.*\\.(q_proj|o_proj)$",
     "batch": 1,
     "grad_accum": 8,
     "optim": "adamw_fused",
     "seed": 10815,
     "train_on": "assistant_tokens_only",
     "checkpoint": "peft adapter (safetensors), not merged"
+  },
+  "supersedes_config_sha256": "3d4d9d2d9164c20fa4fb05760141cfaa82fac08bf127205af657308b6df7c6f9",
+  "supersedes_training": {
+    "lora_r": 64,
+    "lora_alpha": 128
   },
   "forge_dispatch": {
     "queue_provider": "colab",
@@ -60,7 +65,7 @@
     "eval_suite_after_promotion": "scripts/gen83_compare_and_promote.py (outside this run)"
   },
   "notes": [
-    "Hyperparameters follow configs/five-domain.json SelfForge-12B (lr 1.5e-5, dropout 0.05) and the Forge defaults (LoRA r64/alpha128).",
+    "Hyperparameters follow configs/five-domain.json SelfForge-12B (lr 1.5e-5, dropout 0.05) with the Goal G44 MRI LoRA scope (q/o projections only at r=6, alpha=12; key projections excluded).",
     "This run trains the candidate checkpoint; the Gen-8.3 vs Gen-8.2 release decision stays with the offline compare-and-promote gate."
   ]
 }

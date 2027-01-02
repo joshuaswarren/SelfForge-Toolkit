@@ -20,6 +20,7 @@ CI = ROOT / ".github" / "workflows" / "ci.yml"
 # contract that Squeal may select no pytest file for the edits they cover.
 PYTHON_JOB_GATES = (
     "kernel spec proof verification",
+    "G44 Gen-8.3 no-k_proj configs and r=6 model graph load gate",  # needs GEN83_REQUIRE_PEFT and the venv
     "G08 harvest receipt must reproduce and count honestly",
     "G08 SFT holdout receipt integrity",
     "G27 12B 16 GB quant profile receipt integrity",

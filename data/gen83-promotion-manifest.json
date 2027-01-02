@@ -12,7 +12,7 @@
       "forge_receipt": "data/receipts/gen83_12b_dense_forge_receipt.json",
       "generation": "8.3",
       "run_config": "configs/gen83-12b-dense-run.json",
-      "run_config_sha256": "3d4d9d2d9164c20fa4fb05760141cfaa82fac08bf127205af657308b6df7c6f9",
+      "run_config_sha256": "4bb05719ebda8e61c3875f900f61226cb1022430f78be105ecf6045736cca498",
       "train_script": "scripts/gen83_12b_dense_forge_train.py",
       "training_run_config_sha256": "bcbc7b08fe8ddeb781372318a81c6607b4dbd7aafd80bd87aa9b4d12b18dc681"
     },
@@ -28,7 +28,7 @@
       "forge_receipt": "data/receipts/gen83_30b_dense_forge_receipt.json",
       "generation": "8.3",
       "run_config": "configs/gen83-30b-dense-run.json",
-      "run_config_sha256": "b04186274154422dc8d3b7cc1b6ed4c91f0f768903efbfdf72dc7b9737b0f093",
+      "run_config_sha256": "b3492f6cdcf4a235625bebb37b7ab161876b504584fc1b38993663cd9b0b94f9",
       "train_script": "scripts/gen83_30b_dense_forge_train.py",
       "training_run_config_sha256": "b04186274154422dc8d3b7cc1b6ed4c91f0f768903efbfdf72dc7b9737b0f093"
     },
@@ -44,7 +44,7 @@
       "forge_receipt": "data/receipts/gen83_35b_a3b_forge_receipt.json",
       "generation": "8.3",
       "run_config": "configs/gen83-35b-a3b-run.json",
-      "run_config_sha256": "aecf33066da3d656128ebd0e7d253e7fc79a3df24c3736f095a9bffa688ffaaf",
+      "run_config_sha256": "954c48c4c5dfad420448286d5470df4d4d5e31c01458ab5ccf8b4113365de8ad",
       "train_script": "scripts/gen83_35b_a3b_forge_train.py",
       "training_run_config_sha256": "c43d476dfbb38a9410d5ba9cf9b4ed6f9b1b734edaa5f580a2b69c59f52acf13"
     }

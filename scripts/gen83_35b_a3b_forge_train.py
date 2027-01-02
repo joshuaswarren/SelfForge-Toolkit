@@ -20,8 +20,8 @@ Pipeline
 3. Download the base snapshot at the pinned revision (ungated, Apache-2.0) and the
    stock ``tokenizer-compat/`` tokenizer. The root tokenizer carries a
    ``trust_remote_code`` auto_map and is never used: no remote code runs.
-4. NF4 double-quantized QLoRA on the q/k/v/o projections of the full-attention
-   layers only (routers, experts, linear-attention layers, the vision tower, the
+4. NF4 double-quantized QLoRA on the q/v/o projections of the full-attention
+   layers only (key projections, routers, experts, linear-attention layers, the vision tower, the
    MTP head and the n-gram table stay frozen), assistant-only loss masking, one
    epoch over the train split. The Qwen4 template renders an empty ``<think></think>``
    scaffold before every answer-only turn; it is masked, never supervised.
@@ -70,13 +70,14 @@ SNAPSHOT_PATTERNS = ["config.json", "generation_config.json", "model.safetensors
 
 START = time.time()
 
-# Only direct children of text-stack attention modules (selfforge/lora_scope.py).
-# This deliberately cannot select a vision tower, MTP layer, MoE expert, router,
-# indexer, PLE table or linear-attention projection.
+# Only direct children of text-stack attention modules (selfforge/lora_scope.py),
+# with k_proj excluded for Gen-8.3 (Goal G44). This deliberately cannot select
+# a vision tower, MTP layer, MoE expert, router, indexer, PLE table, k_proj, or
+# linear-attention projection.
 TEXT_PROJECTION = re.compile(
     r"(?:(?:model\.)?(?:language_model|text_model)\.(?:model\.)?|model\.|transformer\.)?"
     r"layers\.(\d+)\.(?:self_attn|attention|attn)\."
-    r"(?:q_proj|k_proj|v_proj|o_proj|qkv_proj|qkv|query_key_value|out_proj|dense|Wqkv)"
+    r"(?:q_proj|v_proj|o_proj|qkv_proj|qkv|query_key_value|out_proj|dense|Wqkv)"
 )
 FULL_ATTENTION = frozenset({"full_attention", "indexed_attention"})
 THINK_OPEN, THINK_CLOSE, IM_END = "<think>", "</think>", "<|im_end|>"

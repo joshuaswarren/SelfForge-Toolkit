@@ -39,7 +39,7 @@
     "lora_r": 64,
     "lora_alpha": 128,
     "lora_dropout": 0.05,
-    "lora_targets": "q/k/v/o projections of the checkpoint-declared full-attention layers only; routers, routed and shared experts, linear-attention layers, the vision tower, the MTP head and the n-gram PLE table stay frozen",
+    "lora_targets": "q/v/o projections of the checkpoint-declared full-attention layers only; key projections, routers, routed and shared experts, linear-attention layers, the vision tower, the MTP head and the n-gram PLE table stay frozen",
     "batch": 1,
     "grad_accum": 8,
     "optim": "adamw_fused",
@@ -48,6 +48,7 @@
     "loss_mask": "assistant tail (content + <|im_end|>); the empty <think></think> scaffold the Qwen4 template emits before an answer-only turn is masked, never supervised",
     "checkpoint": "peft adapter (safetensors), not merged"
   },
+  "supersedes_config_sha256": "aecf33066da3d656128ebd0e7d253e7fc79a3df24c3736f095a9bffa688ffaaf",
   "placement": {
     "profile": "configs/five-domain.json colab-a100 (min_gib 38, seq_len 2048)",
     "min_gpu_gib": 38,
@@ -100,7 +101,7 @@
   },
   "notes": [
     "Hyperparameters follow configs/five-domain.json SelfForge-35B (Qwen/Qwen4-35B-A3B, lr 2e-5, dropout 0.05, colab-a100 profile seq 2048) and the Forge defaults (LoRA r64/alpha128); one epoch like the 12B-Dense Gen-8.3 run.",
-    "LoRA scope is the five-domain recipe's surgical policy (scripts/five_domain_recipe.py targets: attention projections on full_attention|indexed_attention layers), re-derived inside the standalone job from text_config.layer_types and verified against the trainable parameter names.",
+    "LoRA scope is the five-domain recipe's surgical policy minus key projections (q/v/o attention projections on full_attention|indexed_attention layers), re-derived inside the standalone job from text_config.layer_types and verified against the trainable parameter names.",
     "The worker preflight reads placement.* before downloading the 105.84 GiB snapshot, so an undersized runtime is refused at no training cost.",
     "This run trains the candidate checkpoint; the Gen-8.3 vs Gen-8.2 release decision stays with the offline compare-and-promote gate."
   ]

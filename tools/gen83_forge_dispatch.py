@@ -10,6 +10,7 @@ construction.
 Families (``--family``, default ``12B-Dense``):
 
 - ``12B-Dense``: ``configs/gen83-12b-dense-run.json`` + ``scripts/gen83_12b_dense_forge_train.py``
+- ``30B-Dense``: ``configs/gen83-30b-dense-run.json`` + ``scripts/gen83_30b_dense_forge_train.py``
 - ``35B-A3B``:   ``configs/gen83-35b-a3b-run.json`` + ``scripts/gen83_35b_a3b_forge_train.py``
 
 Everything the queue needs (provider, GPU tier, tier policy, budgets, timeout, the
@@ -55,6 +56,10 @@ FAMILIES = {
         "script": "scripts/gen83_12b_dense_forge_train.py",
         "config": "configs/gen83-12b-dense-run.json",
     },
+    "30B-Dense": {
+        "script": "scripts/gen83_30b_dense_forge_train.py",
+        "config": "configs/gen83-30b-dense-run.json",
+    },
     "35B-A3B": {
         "script": "scripts/gen83_35b_a3b_forge_train.py",
         "config": "configs/gen83-35b-a3b-run.json",
@@ -72,12 +77,25 @@ def paths(family: str) -> tuple[Path, Path]:
 
 
 def queue():
-    src = Path(os.environ.get("DARKHORSE_SRC", "~/src/darkhorse-g54")).expanduser()
-    if not (src / "darkhorse" / "forge" / "compute" / "queue.py").is_file():
-        sys.exit(f"Darkhorse checkout with forge.compute not found at {src} (set DARKHORSE_SRC)")
-    sys.path.insert(0, str(src))
-    from darkhorse.forge.compute import queue as forge_queue  # noqa: PLC0415
-    return forge_queue
+    override = os.environ.get("DARKHORSE_SRC")
+    candidates = [Path(override).expanduser()] if override else [
+        Path("~/src/darkhorse-g54").expanduser(),
+        Path("~/src/darkhorse").expanduser(),
+    ]
+    for src in candidates:
+        if (src / "darkhorse" / "forge" / "compute" / "queue.py").is_file():
+            if str(src) not in sys.path:
+                sys.path.insert(0, str(src))
+            from darkhorse.forge.compute import queue as forge_queue  # noqa: PLC0415
+            return forge_queue
+    if not override:
+        try:
+            from darkhorse.forge.compute import queue as forge_queue  # noqa: PLC0415
+            return forge_queue
+        except ImportError:
+            pass
+    looked = ", ".join(str(p) for p in candidates)
+    sys.exit(f"Darkhorse checkout with forge.compute not found at {looked} (set DARKHORSE_SRC)")
 
 
 def config(family: str = DEFAULT_FAMILY) -> dict:
@@ -175,16 +193,14 @@ def apply_provider_env(family: str = DEFAULT_FAMILY) -> None:
             os.environ.setdefault("CLOUDRIFT_RECIPE", str(fallback["recipe"]))
 
 
-def add(family: str = DEFAULT_FAMILY, *, promo_expires: str = "", allow_paid: bool = False) -> dict:
-    script, _ = paths(family)
+def plan(family: str = DEFAULT_FAMILY, *, promo_expires: str = "", allow_paid: bool = False) -> dict:
+    """Validate the family run config and return the exact Forge queue.add() call plan."""
+    script, config_path = paths(family)
     cfg = config(family)
     dispatch = cfg["forge_dispatch"]
     if cfg.get("family") != family or dispatch.get("script") != str(script.relative_to(REPO)):
-        raise SystemExit(f"refused: {paths(family)[1]} is not the {family} run config")
+        raise SystemExit(f"refused: {config_path} is not the {family} run config")
     goal = str(cfg.get("goal") or "").strip() or None
-    # A Darkhorse Job predating the crew-goal field (the staging copy that owns the
-    # 12B/30B queue rows) refuses an unknown keyword: send the goal only when set.
-    goal_kwarg = {"goal": goal} if goal else {}
     credits: tuple = ()
     if allow_paid:
         provider, kwargs = budgeted_fallback(dispatch)
@@ -192,8 +208,29 @@ def add(family: str = DEFAULT_FAMILY, *, promo_expires: str = "", allow_paid: bo
         provider, credits, kwargs = promo_slice(dispatch, promo_expires)
     else:
         provider, kwargs = str(dispatch["queue_provider"]), enqueue_kwargs(dispatch)
-    row = queue().add(provider, script, promo_credits=credits, **goal_kwarg, **kwargs)
-    return row
+    return {
+        "family": family,
+        "provider": provider,
+        "script": script,
+        "config": config_path,
+        "promo_credits": credits,
+        "goal": goal,
+        "kwargs": kwargs,
+    }
+
+
+def add(family: str = DEFAULT_FAMILY, *, promo_expires: str = "", allow_paid: bool = False) -> dict:
+    spec = plan(family, promo_expires=promo_expires, allow_paid=allow_paid)
+    # A Darkhorse Job predating the crew-goal field (the staging copy that owns the
+    # 12B/30B queue rows) refuses an unknown keyword: send the goal only when set.
+    goal_kwarg = {"goal": spec["goal"]} if spec["goal"] else {}
+    return queue().add(
+        spec["provider"],
+        spec["script"],
+        promo_credits=spec["promo_credits"],
+        **goal_kwarg,
+        **spec["kwargs"],
+    )
 
 
 def main() -> int:

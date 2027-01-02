@@ -56,12 +56,10 @@ one city per row, and `build()` refuses duplicate row content (exit 44). Its aud
 729 in = 729 clean, 0 exact/AST/near duplicates, 0 contaminated, 0 hits on all nine
 benches. `tests/test_gen83_12b_dense_corpus.py` pins all of this; both audits
 are committed under `data/receipts/gen83-12b-dense-evidence/holdout-audit/`.
-Until the retrain on the rebuilt corpus lands, the receipt below describes the
-run that trained on `c60cd5fe…` (its checkpoint cannot promote); the retrain's
-receipt replaces it and the first is kept under a dated name. The 35B-A3B run
-shares this corpus file and still carries the superseded build in its committed
-receipt (retrain pending); the 30B-Dense corpus has the same defect (18 exact
-duplicates in `b54b32c1…`).
+The 12B-Dense retrain below used the rebuilt corpus. The 35B-A3B run shares this
+corpus file and still carries the superseded build in its committed receipt
+(retrain pending); the 30B-Dense corpus has the same defect (18 exact duplicates
+in `b54b32c1…`).
 
 ## Dispatch path
 
@@ -100,27 +98,43 @@ carries every acceptance field:
 
 ## Results
 
-Forge job `dh-3de9aac8acc644fb844ba32e0d0ad1f8` (the succeeded job; earlier
-attempts hit transient Colab L4 503s or the sync bug below, all at 0.00–1.47
-included units and 0 USD): full receipt in
+Forge job `dh-b3b95143d31643fcba5f828a26c4981d` (the retrain on the rebuilt
+corpus; state `succeeded`): full receipt in
 `data/receipts/gen83_12b_dense_forge_receipt.json`.
 
 | acceptance field | value |
 | --- | --- |
-| Forge job | `dh-3de9aac8acc644fb844ba32e0d0ad1f8`, state `succeeded`, tier `subscription_included`, GPU `NVIDIA L4` |
-| dataset hash | `c60cd5fe8f39f3a0c79a120d3c9605431288dd7a644e9f2e92889a268478efab` (re-verified by the job from the committed corpus bytes; 649 train / 80 val, `assistant_tail` masking on every row) |
+| Forge job | `dh-b3b95143d31643fcba5f828a26c4981d`, state `succeeded`, tier `subscription_included`, GPU `NVIDIA L4`; 1991 s end to end |
+| dataset hash | `91768e0d8ff42a422ee41ac5a0d5b403c76cd326ca8f48e7c4215a56a41b4c02` (re-verified by the job from the committed corpus bytes; 649 train / 80 val, `assistant_tail` masking on every row) |
 | base-model revision | `google/gemma-4-12B-it` @ `43c9d014b231474fa7212dbb48a762566c2b255d` (snapshot `config.json` sha256 `478c46e8…`) |
-| final training loss | `2.159761` (mean of the last 10 optimizer steps; 82 steps, 649 micro-batches) |
-| eval loss | `2.400856` over the 80 held-back val rows |
-| checkpoint | PEFT adapter, `adapter_model.safetensors` sha256 `63df10abd2b70d0e403613f55abb0a40456eb4d1da921b020f8b91fa837a2fe0` |
-| acceptance load + generation | adapter reloaded fresh from disk; one real greedy 128-token generation from val row `lxe/speculative/rejected-drafter-alternatives-survey` (output sha256 `49f4a8f8…`, 29.5 s) |
-| metered spend | `spend_usd: 0`, `allow_paid: false`, `tier_policy: free_only`; provider-measured `compute_units_used: 1.45` — included-credit Colab units, no paid quota |
+| reported final training loss | `2.189052` (82 optimizer steps, 649 micro-batches; training time 1751 s) |
+| eval loss | `2.379668` over the 80 held-back val rows |
+| checkpoint | PEFT adapter, `adapter_model.safetensors` sha256 `78dde5634d1e429ff4418340661c9802afac105e2a71629422b18c3dd2446c15`; `checkpoints.tar` sha256 `782de4577dc2d9e1d4da3ba48e2615d52d5e44f9fbf74d9479d8f54502a8da0b` |
+| acceptance load + generation | adapter reloaded fresh from disk; one real greedy 128-token generation from val row `lxe/methodology/profile-on-real-hardware-first` (output sha256 `01480745…`) |
+| metered spend | `spend_usd: 0`, `allow_paid: false`, `tier_policy: free_only`; provider-measured `compute_units_used: 1.42` — included-credit Colab units, no paid quota |
 | environment | torch 2.14.1+cu130, transformers 5.24.1, peft 0.22.0, bitsandbytes 0.51.0, Python 3.13.18 (Colab L4 runtime) |
 
-The trained checkpoint stays in the synced `checkpoints.tar` under
-`forge/runs/dh-3de9aac8…/` on the dispatch host; the receipt records its
-digests. Promotion against the Gen-8.2 baselines is the separate
-compare-and-promote gate.
+The synced `checkpoints.tar` and unpacked adapter are on the Forge dispatch
+host under `forge/runs/dh-b3b95143d31643fcba5f828a26c4981d/`. The archive and all
+seven adapter files were verified against the receipt. The `12B-Dense` entry in
+`data/gen83-promotion-manifest.json` points to this run. Recording a checkpoint
+does not promote it; promotion uses the separate compare-and-promote gate.
+
+Allocation took 19 queue attempts: Colab's assignment backend answered the
+`POST /tun/m/assign` with a generic HTTP 503 on every GPU tier from 08:32Z to
+about 12:28Z on 2027-01-01 (110 consecutive failures across A100, G4, H100 and
+L4 in the CLI log; the offer `GET` kept returning 200, balance unchanged), so
+each failed attempt cost 0 units.
+
+#### Provenance: the first checkpoint
+
+`dh-3de9aac8acc644fb844ba32e0d0ad1f8` trained on the first corpus build
+`c60cd5fe…` (adapter `63df10ab…`, tar `3748111e…`, final training loss
+`2.159761`, eval loss `2.400856`, 1.45 units). Its receipt is kept as
+`data/receipts/gen83_12b_dense_forge_receipt-2026-12-31-dup-corpus.json`. It
+cannot promote: the gate's holdout audit holds on the 19 duplicate rows in
+that build (see *Why the corpus was rebuilt*). The archived 12B-Dense quant
+smoke receipt still describes this first checkpoint, not the retrained adapter.
 
 ### Dispatch-host note
 

@@ -1,20 +1,20 @@
 {
   "checkpoints": {
     "12B-Dense": {
-      "adapter_model_safetensors_sha256": "63df10abd2b70d0e403613f55abb0a40456eb4d1da921b020f8b91fa837a2fe0",
+      "adapter_model_safetensors_sha256": "78dde5634d1e429ff4418340661c9802afac105e2a71629422b18c3dd2446c15",
       "base_model_repo": "google/gemma-4-12B-it",
       "base_model_revision": "43c9d014b231474fa7212dbb48a762566c2b255d",
-      "checkpoint_tar_sha256": "3748111effa7393943c92c22bfbbd998dca250dca110e7734cafba18cd24ae0b",
-      "dataset_sha256": "c60cd5fe8f39f3a0c79a120d3c9605431288dd7a644e9f2e92889a268478efab",
+      "checkpoint_tar_sha256": "782de4577dc2d9e1d4da3ba48e2615d52d5e44f9fbf74d9479d8f54502a8da0b",
+      "dataset_sha256": "91768e0d8ff42a422ee41ac5a0d5b403c76cd326ca8f48e7c4215a56a41b4c02",
       "family": "12B-Dense",
-      "forge_job_id": "dh-3de9aac8acc644fb844ba32e0d0ad1f8",
+      "forge_job_id": "dh-b3b95143d31643fcba5f828a26c4981d",
       "forge_job_state": "succeeded",
       "forge_receipt": "data/receipts/gen83_12b_dense_forge_receipt.json",
       "generation": "8.3",
       "run_config": "configs/gen83-12b-dense-run.json",
       "run_config_sha256": "3d4d9d2d9164c20fa4fb05760141cfaa82fac08bf127205af657308b6df7c6f9",
       "train_script": "scripts/gen83_12b_dense_forge_train.py",
-      "training_run_config_sha256": "bcbc7b08fe8ddeb781372318a81c6607b4dbd7aafd80bd87aa9b4d12b18dc681"
+      "training_run_config_sha256": "3d4d9d2d9164c20fa4fb05760141cfaa82fac08bf127205af657308b6df7c6f9"
     },
     "30B-Dense": {
       "adapter_model_safetensors_sha256": "6eaea6b0ae71efb0c9a271b225d31e7fcfe254117d9fe09ed21c85edc880b89a",
